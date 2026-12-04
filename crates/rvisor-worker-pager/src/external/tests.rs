@@ -1,3 +1,9 @@
+use std::fs::{self, File};
+use std::sync::Arc;
+
+use rvisor_blob::{BlobError, BucketMountGrant, ExternalPin};
+use rvisor_protocol::TenantId;
+
 use super::*;
 
 struct DummyFetcher;
@@ -186,4 +192,63 @@ fn cold_detach_leased_entry_does_not_unlink_replacement_inode() {
         file_dev_ino(&fs::symlink_metadata(&cache_path).unwrap()),
         id2
     );
+}
+
+#[test]
+fn invalidate_object_unlinks_and_reclaims_tenant_and_global_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = ExternalCache::with_budgets(
+        tmp.path(),
+        4096,
+        Some(65_536),
+        Some(65_536),
+        Arc::new(DummyFetcher),
+    )
+    .unwrap();
+
+    let tenant_a: TenantId = 40;
+    let tenant_b: TenantId = 41;
+    let hash_a = external_object_hash("bkt", "data/file.bin", &ExternalPin::Etag("e1".into()));
+    let hash_b = external_object_hash("bkt", "data/file.bin", &ExternalPin::Etag("e1".into()));
+
+    let dir_a = tmp.path().join("ext").join(tenant_a.to_string());
+    let dir_b = tmp.path().join("ext").join(tenant_b.to_string());
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let path_a = dir_a.join(&hash_a);
+    let path_b = dir_b.join(&hash_b);
+    fs::write(&path_a, vec![1u8; 4096]).unwrap();
+    fs::write(&path_b, vec![2u8; 4096]).unwrap();
+
+    let id_a = file_dev_ino(&fs::symlink_metadata(&path_a).unwrap());
+    let id_b = file_dev_ino(&fs::symlink_metadata(&path_b).unwrap());
+    assert!(cache.commit_fetched_unit_with_identity(
+        &(tenant_a, hash_a),
+        &path_a,
+        Some(("bkt", "data/file.bin")),
+        4096,
+        0,
+        None,
+        id_a,
+    ));
+    assert!(cache.commit_fetched_unit_with_identity(
+        &(tenant_b, hash_b),
+        &path_b,
+        Some(("bkt", "data/file.bin")),
+        4096,
+        0,
+        None,
+        id_b,
+    ));
+    assert_eq!(cache.stats().accounted_bytes, 8192);
+    assert_eq!(cache.tenant_bytes(tenant_a), 4096);
+    assert_eq!(cache.tenant_bytes(tenant_b), 4096);
+
+    // Invalidating tenant_a's object must not affect tenant_b's cached copy.
+    cache.invalidate_object(tenant_a, "bkt", "data/file.bin");
+    assert!(!path_a.exists());
+    assert!(path_b.exists());
+    assert_eq!(cache.stats().accounted_bytes, 4096);
+    assert_eq!(cache.tenant_bytes(tenant_a), 0);
+    assert_eq!(cache.tenant_bytes(tenant_b), 4096);
 }

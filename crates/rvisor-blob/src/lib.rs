@@ -6,6 +6,7 @@
 //! Re-exports the wire [`BlobId`], [`BlobTag`], [`BlobClass`], [`HashAlgorithm`],
 //! and [`Digest`] types from `rvisor-protocol`.
 
+pub mod bucket_mount;
 pub mod envelope;
 pub mod error;
 pub mod external;
@@ -26,6 +27,11 @@ pub mod vivid_snapshot;
 
 pub use rvisor_protocol::{BlobClass, BlobId, BlobTag, Digest, HashAlgorithm};
 
+pub use bucket_mount::{
+    BucketProvider, BucketUri, DEFAULT_MULTIPART_PART_SIZE, DEFAULT_MULTIPART_THRESHOLD,
+    ExternalListEntry, ExternalListPage, MAX_MULTIPART_PARTS, MIN_MULTIPART_PART_SIZE,
+    MultipartUploadConfig,
+};
 pub use envelope::{
     COLD_BOOT_SPEC_VERSION, ColdBootOptions, ColdBootSpec, ENVELOPE_HEADER_LEN, IndexEnvelope,
     IndexKind, MAX_SPEC_NET_POLICY_BYTES, MAX_SPEC_PATH_BYTES, MAX_SPEC_USER_BYTES,
@@ -34,7 +40,8 @@ pub use envelope::{
 pub use error::BlobError;
 pub use external::{
     BucketMountGrant, ExternalCacheKey, ExternalObjectMeta, ExternalObjectRef, ExternalPin,
-    ExternalRangeStore, validate_key_within_prefix,
+    ExternalRangeStore, normalize_and_validate_prefix, validate_key_within_prefix,
+    validate_prefix_within_grant,
 };
 pub use frame::{
     Codec, FRAME_ENTRY_LEN, FRAME_FLAG_RAW, FRAMED_MAGIC, FRAMED_PREFIX_LEN, FRAMED_VERSION,

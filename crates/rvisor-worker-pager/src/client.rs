@@ -13,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rvisor_blob::{BlobClass, BlobId, BlobMeta, ExternalPin};
+use rvisor_blob::{BlobClass, BlobId, BlobMeta, ExternalListPage, ExternalObjectMeta, ExternalPin};
 use rvisor_protocol::JobId;
 use rvisor_ring::{
     DEFAULT_SPIN_ITERS, MemfdRegion, RingConfig, RingEndpoint, RingPair, RingPairConfig, SpinPolicy,
@@ -55,7 +55,11 @@ const fn request_uses_spin_budget(req: &PagerRequest) -> bool {
         | PagerRequest::PeerRelease { .. } => true,
         PagerRequest::PutMemfd { .. }
         | PagerRequest::PeerPull { .. }
-        | PagerRequest::VolumeRelay { .. } => false,
+        | PagerRequest::VolumeRelay { .. }
+        | PagerRequest::HeadExternal { .. }
+        | PagerRequest::ListExternal { .. }
+        | PagerRequest::PutExternal { .. }
+        | PagerRequest::DeleteExternal { .. } => false,
     }
 }
 
@@ -364,6 +368,107 @@ impl PagerClient {
             PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
             other => Err(PagerError::Protocol(format!(
                 "unexpected response to ResolveExternal: {other:?}"
+            ))),
+        }
+    }
+
+    /// Issue an authorized `HeadObject` on a mounted external bucket object to obtain its byte
+    /// size, content pin (`VersionId` or `ETag`), and optional last-modified timestamp.
+    pub fn head_external(
+        &mut self,
+        grant_id: u32,
+        key: impl Into<String>,
+    ) -> Result<ExternalObjectMeta, PagerError> {
+        let req = PagerRequest::HeadExternal {
+            grant_id,
+            key: key.into(),
+        };
+        let (resp, _) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::ExternalHead {
+                size,
+                pin,
+                last_modified_unix_ms,
+            } => Ok(ExternalObjectMeta {
+                size,
+                pin,
+                last_modified_unix_ms,
+            }),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to HeadExternal: {other:?}"
+            ))),
+        }
+    }
+
+    /// Issue an authorized `ListObjectsV2` on a mounted external bucket under `prefix`.
+    pub fn list_external(
+        &mut self,
+        grant_id: u32,
+        prefix: impl Into<String>,
+        delimiter: Option<&str>,
+        continuation_token: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> Result<ExternalListPage, PagerError> {
+        let req = PagerRequest::ListExternal {
+            grant_id,
+            prefix: prefix.into(),
+            delimiter: delimiter.map(str::to_owned),
+            continuation_token: continuation_token.map(str::to_owned),
+            max_keys,
+        };
+        let (resp, _) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::ExternalList { page } => Ok(page),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to ListExternal: {other:?}"
+            ))),
+        }
+    }
+
+    /// Upload `[offset, offset + len)` from `fd` (passed via `SCM_RIGHTS`) into a writable
+    /// mounted external bucket object, returning the new content pin (`VersionId` or `ETag`).
+    pub fn put_external_fd(
+        &mut self,
+        grant_id: u32,
+        key: impl Into<String>,
+        fd: BorrowedFd<'_>,
+        offset: u64,
+        len: u64,
+    ) -> Result<ExternalPin, PagerError> {
+        let req = PagerRequest::PutExternal {
+            grant_id,
+            key: key.into(),
+            offset,
+            len,
+        };
+        let (resp, _) = self.call(&req, Some(fd))?;
+        match resp {
+            PagerResponse::ExternalPutComplete { pin } => Ok(pin),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to PutExternal: {other:?}"
+            ))),
+        }
+    }
+
+    /// Delete an object from a writable mounted external bucket.
+    pub fn delete_external(
+        &mut self,
+        grant_id: u32,
+        key: impl Into<String>,
+    ) -> Result<(), PagerError> {
+        let req = PagerRequest::DeleteExternal {
+            grant_id,
+            key: key.into(),
+        };
+        let (resp, _) = self.call(&req, None)?;
+        match resp {
+            PagerResponse::Ok => Ok(()),
+            PagerResponse::Error { code, message } => Err(PagerError::from_wire(code, message)),
+            other => Err(PagerError::Protocol(format!(
+                "unexpected response to DeleteExternal: {other:?}"
             ))),
         }
     }

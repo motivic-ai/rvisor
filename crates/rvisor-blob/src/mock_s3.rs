@@ -4,7 +4,7 @@
 //! M5 registry/GC, M9 volumes). Binds strictly to `127.0.0.1:0` (ephemeral port) and
 //! terminates its listener and worker threads cleanly on [`Drop`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -38,9 +38,18 @@ struct MockBucket {
     objects: HashMap<String, Vec<MockObjectVersion>>,
 }
 
+#[derive(Debug)]
+struct MockMultipartUpload {
+    bucket: String,
+    key: String,
+    parts: BTreeMap<u32, (String, Vec<u8>)>,
+}
+
 struct MockS3State {
     buckets: RwLock<HashMap<String, MockBucket>>,
+    multipart_uploads: RwLock<HashMap<String, MockMultipartUpload>>,
     next_version: AtomicU64,
+    next_upload_id: AtomicU64,
     latency_ns: AtomicU64,
     clock_offset_ms: AtomicI64,
     require_auth: AtomicBool,
@@ -78,7 +87,9 @@ impl MockS3Server {
 
         let state = Arc::new(MockS3State {
             buckets: RwLock::new(HashMap::new()),
+            multipart_uploads: RwLock::new(HashMap::new()),
             next_version: AtomicU64::new(1),
+            next_upload_id: AtomicU64::new(1),
             latency_ns: AtomicU64::new(0),
             clock_offset_ms: AtomicI64::new(0),
             require_auth: AtomicBool::new(false),
@@ -247,6 +258,15 @@ impl MockS3Server {
             .get(bucket)
             .and_then(|b| b.objects.get(key))
             .map_or(0, Vec::len)
+    }
+
+    /// Return the number of currently active (in-progress) multipart uploads.
+    pub fn active_multipart_uploads(&self) -> usize {
+        self.state
+            .multipart_uploads
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 
@@ -546,6 +566,12 @@ fn dispatch_request(req: &ParsedHttpRequest, state: &MockS3State) -> MockHttpRes
                     return handle_put_bucket_lifecycle(&bucket_name, req, state);
                 }
             }
+            if !key.is_empty()
+                && query_param(&req.query, "uploadId").is_some()
+                && query_param(&req.query, "partNumber").is_some()
+            {
+                return handle_upload_part(&bucket_name, &key, req, state);
+            }
             if req_header(&req.headers, "x-amz-copy-source").is_some() {
                 return handle_copy_object(&bucket_name, &key, req, state);
             }
@@ -566,9 +592,20 @@ fn dispatch_request(req: &ParsedHttpRequest, state: &MockS3State) -> MockHttpRes
             handle_get_or_head(&bucket_name, &key, req, state, false)
         }
         "HEAD" => handle_get_or_head(&bucket_name, &key, req, state, true),
-        "DELETE" => handle_delete(&bucket_name, &key, req, state),
+        "DELETE" => {
+            if !key.is_empty() && query_param(&req.query, "uploadId").is_some() {
+                return handle_abort_multipart(&bucket_name, &key, req, state);
+            }
+            handle_delete(&bucket_name, &key, req, state)
+        }
         "POST" if key.is_empty() && req.query.iter().any(|(k, _)| k == "delete") => {
             handle_delete_objects(&bucket_name, req, state)
+        }
+        "POST" if !key.is_empty() && req.query.iter().any(|(k, _)| k == "uploads") => {
+            handle_create_multipart(&bucket_name, &key, state)
+        }
+        "POST" if !key.is_empty() && query_param(&req.query, "uploadId").is_some() => {
+            handle_complete_multipart(&bucket_name, &key, req, state)
         }
         _ => MockHttpResponse::xml_error(
             405,
@@ -1218,6 +1255,263 @@ fn handle_delete_objects(
     }
 }
 
+fn handle_create_multipart(bucket_name: &str, key: &str, state: &MockS3State) -> MockHttpResponse {
+    {
+        let buckets = state.buckets.read().unwrap_or_else(|e| e.into_inner());
+        if !buckets.contains_key(bucket_name) {
+            return MockHttpResponse::xml_error(
+                404,
+                "Not Found",
+                "NoSuchBucket",
+                "Bucket not found",
+            );
+        }
+    }
+    let id_num = state.next_upload_id.fetch_add(1, Ordering::Relaxed);
+    let upload_id = format!("mpu-{id_num}");
+    state
+        .multipart_uploads
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            upload_id.clone(),
+            MockMultipartUpload {
+                bucket: bucket_name.to_owned(),
+                key: key.to_owned(),
+                parts: BTreeMap::new(),
+            },
+        );
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <InitiateMultipartUploadResult>\
+         <Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId>\
+         </InitiateMultipartUploadResult>",
+        xml_escape(bucket_name),
+        xml_escape(key),
+        xml_escape(&upload_id),
+    );
+    MockHttpResponse {
+        status: 200,
+        reason: "OK",
+        headers: vec![("Content-Type".into(), "application/xml".into())],
+        body: xml.into_bytes(),
+        suppress_body: false,
+    }
+}
+
+fn handle_upload_part(
+    bucket_name: &str,
+    key: &str,
+    req: &ParsedHttpRequest,
+    state: &MockS3State,
+) -> MockHttpResponse {
+    let Some(upload_id) = query_param(&req.query, "uploadId") else {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "InvalidArgument",
+            "Missing uploadId",
+        );
+    };
+    let Some(part_number) = query_param(&req.query, "partNumber")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| (1..=10_000).contains(&n))
+    else {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "InvalidArgument",
+            "Invalid partNumber",
+        );
+    };
+    let mut uploads = state
+        .multipart_uploads
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(upload) = uploads.get_mut(upload_id) else {
+        return MockHttpResponse::xml_error(
+            404,
+            "Not Found",
+            "NoSuchUpload",
+            "The specified multipart upload does not exist",
+        );
+    };
+    if upload.bucket != bucket_name || upload.key != key {
+        return MockHttpResponse::xml_error(
+            404,
+            "Not Found",
+            "NoSuchUpload",
+            "Multipart upload bucket or key mismatch",
+        );
+    }
+    let etag = compute_etag(&req.body);
+    upload
+        .parts
+        .insert(part_number, (etag.clone(), req.body.clone()));
+    MockHttpResponse {
+        status: 200,
+        reason: "OK",
+        headers: vec![("ETag".into(), etag)],
+        body: Vec::new(),
+        suppress_body: false,
+    }
+}
+
+fn handle_complete_multipart(
+    bucket_name: &str,
+    key: &str,
+    req: &ParsedHttpRequest,
+    state: &MockS3State,
+) -> MockHttpResponse {
+    let Some(upload_id) = query_param(&req.query, "uploadId") else {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "InvalidArgument",
+            "Missing uploadId",
+        );
+    };
+    let Ok(xml) = std::str::from_utf8(&req.body) else {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "MalformedXML",
+            "CompleteMultipartUpload body is not UTF-8",
+        );
+    };
+    let mut part_numbers = Vec::new();
+    for block in iter_xml_blocks(xml, "Part") {
+        let Some(pn) = parse_xml_tag(block, "PartNumber").and_then(|s| s.parse::<u32>().ok())
+        else {
+            return MockHttpResponse::xml_error(
+                400,
+                "Bad Request",
+                "MalformedXML",
+                "Part missing valid PartNumber",
+            );
+        };
+        part_numbers.push(pn);
+    }
+    if part_numbers.is_empty() {
+        return MockHttpResponse::xml_error(
+            400,
+            "Bad Request",
+            "MalformedXML",
+            "CompleteMultipartUpload requires at least one Part",
+        );
+    }
+
+    let upload = {
+        let mut uploads = state
+            .multipart_uploads
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(u) = uploads.remove(upload_id) else {
+            return MockHttpResponse::xml_error(
+                404,
+                "Not Found",
+                "NoSuchUpload",
+                "The specified multipart upload does not exist",
+            );
+        };
+        u
+    };
+    if upload.bucket != bucket_name || upload.key != key {
+        return MockHttpResponse::xml_error(
+            404,
+            "Not Found",
+            "NoSuchUpload",
+            "Multipart upload bucket or key mismatch",
+        );
+    }
+
+    let mut combined = Vec::new();
+    for pn in &part_numbers {
+        let Some((_, data)) = upload.parts.get(pn) else {
+            return MockHttpResponse::xml_error(
+                400,
+                "Bad Request",
+                "InvalidPart",
+                "One or more of the specified parts could not be found",
+            );
+        };
+        combined.extend_from_slice(data);
+    }
+
+    let mut buckets = state.buckets.write().unwrap_or_else(|e| e.into_inner());
+    let Some(bucket) = buckets.get_mut(bucket_name) else {
+        return MockHttpResponse::xml_error(404, "Not Found", "NoSuchBucket", "Bucket not found");
+    };
+
+    let etag = compute_etag(&combined);
+    let ts_ms = now_unix_ms_with_offset(state.clock_offset_ms.load(Ordering::Relaxed));
+    let version_id = if bucket.versioned {
+        let v = state.next_version.fetch_add(1, Ordering::Relaxed);
+        Some(format!("v{v}"))
+    } else {
+        None
+    };
+
+    let entry = MockObjectVersion {
+        version_id: version_id.clone(),
+        etag: etag.clone(),
+        data: combined,
+        last_modified_unix_ms: ts_ms,
+    };
+    let versions = bucket.objects.entry(key.to_owned()).or_default();
+    if bucket.versioned {
+        versions.push(entry);
+    } else {
+        versions.clear();
+        versions.push(entry);
+    }
+
+    let resp_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <CompleteMultipartUploadResult>\
+         <Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag>\
+         </CompleteMultipartUploadResult>",
+        xml_escape(bucket_name),
+        xml_escape(key),
+        xml_escape(&etag),
+    );
+    let mut headers = vec![
+        ("Content-Type".into(), "application/xml".into()),
+        ("ETag".into(), etag),
+    ];
+    if let Some(vid) = version_id {
+        headers.push(("x-amz-version-id".into(), vid));
+    }
+    MockHttpResponse {
+        status: 200,
+        reason: "OK",
+        headers,
+        body: resp_xml.into_bytes(),
+        suppress_body: false,
+    }
+}
+
+fn handle_abort_multipart(
+    bucket_name: &str,
+    key: &str,
+    req: &ParsedHttpRequest,
+    state: &MockS3State,
+) -> MockHttpResponse {
+    if let Some(upload_id) = query_param(&req.query, "uploadId") {
+        let mut uploads = state
+            .multipart_uploads
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = uploads.get(upload_id)
+            && existing.bucket == bucket_name
+            && existing.key == key
+        {
+            uploads.remove(upload_id);
+        }
+    }
+    MockHttpResponse::simple(204, "No Content", Vec::new())
+}
+
 fn handle_list_v2(
     bucket_name: &str,
     req: &ParsedHttpRequest,
@@ -1229,6 +1523,7 @@ fn handle_list_v2(
     };
 
     let prefix = query_param(&req.query, "prefix").unwrap_or("");
+    let delimiter = query_param(&req.query, "delimiter").filter(|d| !d.is_empty());
     let continuation_token = query_param(&req.query, "continuation-token");
     let server_cap = state.max_list_keys.load(Ordering::Relaxed);
     let max_keys = query_param(&req.query, "max-keys")
@@ -1236,27 +1531,55 @@ fn handle_list_v2(
         .map_or(server_cap, |q| q.min(server_cap))
         .max(1);
 
-    let mut entries: Vec<(&String, &MockObjectVersion)> = bucket
-        .objects
-        .iter()
-        .filter(|(k, v)| k.starts_with(prefix) && !v.is_empty())
-        .filter_map(|(k, v)| v.last().map(|latest| (k, latest)))
-        .collect();
-    entries.sort_by_key(|(a, _)| *a);
+    enum ListItem<'a> {
+        Object(&'a str, &'a MockObjectVersion),
+        CommonPrefix(String),
+    }
 
-    let filtered: Vec<(&String, &MockObjectVersion)> = if let Some(tok) = continuation_token {
-        entries
-            .into_iter()
-            .filter(|(k, _)| k.as_str() > tok)
-            .collect()
+    impl ListItem<'_> {
+        fn name(&self) -> &str {
+            match self {
+                Self::Object(k, _) => k,
+                Self::CommonPrefix(p) => p.as_str(),
+            }
+        }
+    }
+
+    let mut items: Vec<ListItem<'_>> = Vec::new();
+    let mut common_prefixes: BTreeSet<String> = BTreeSet::new();
+
+    for (k, v) in &bucket.objects {
+        if !k.starts_with(prefix) {
+            continue;
+        }
+        let Some(latest) = v.last() else {
+            continue;
+        };
+        if let Some(delim) = delimiter {
+            let rest = &k[prefix.len()..];
+            if let Some(pos) = rest.find(delim) {
+                let cp = &k[..prefix.len() + pos + delim.len()];
+                common_prefixes.insert(cp.to_owned());
+                continue;
+            }
+        }
+        items.push(ListItem::Object(k.as_str(), latest));
+    }
+    for cp in common_prefixes {
+        items.push(ListItem::CommonPrefix(cp));
+    }
+    items.sort_by(|a, b| a.name().cmp(b.name()));
+
+    let filtered: Vec<ListItem<'_>> = if let Some(tok) = continuation_token {
+        items.into_iter().filter(|it| it.name() > tok).collect()
     } else {
-        entries
+        items
     };
 
     let is_truncated = filtered.len() > max_keys;
     let page = &filtered[..filtered.len().min(max_keys)];
     let next_token = if is_truncated {
-        page.last().map(|(k, _)| k.as_str())
+        page.last().map(ListItem::name)
     } else {
         None
     };
@@ -1266,6 +1589,9 @@ fn handle_list_v2(
     xml.push_str("<ListBucketResult>");
     xml.push_str(&format!("<Name>{}</Name>", xml_escape(bucket_name)));
     xml.push_str(&format!("<Prefix>{}</Prefix>", xml_escape(prefix)));
+    if let Some(delim) = delimiter {
+        xml.push_str(&format!("<Delimiter>{}</Delimiter>", xml_escape(delim)));
+    }
     xml.push_str(&format!("<KeyCount>{}</KeyCount>", page.len()));
     xml.push_str(&format!("<MaxKeys>{max_keys}</MaxKeys>"));
     xml.push_str(&format!(
@@ -1278,16 +1604,25 @@ fn handle_list_v2(
             xml_escape(tok)
         ));
     }
-    for (k, obj) in page {
-        xml.push_str("<Contents>");
-        xml.push_str(&format!("<Key>{}</Key>", xml_escape(k)));
-        xml.push_str(&format!(
-            "<LastModified>{}</LastModified>",
-            format_iso8601_utc_ms(obj.last_modified_unix_ms)
-        ));
-        xml.push_str(&format!("<ETag>{}</ETag>", xml_escape(&obj.etag)));
-        xml.push_str(&format!("<Size>{}</Size>", obj.data.len()));
-        xml.push_str("</Contents>");
+    for item in page {
+        if let ListItem::Object(k, obj) = item {
+            xml.push_str("<Contents>");
+            xml.push_str(&format!("<Key>{}</Key>", xml_escape(k)));
+            xml.push_str(&format!(
+                "<LastModified>{}</LastModified>",
+                format_iso8601_utc_ms(obj.last_modified_unix_ms)
+            ));
+            xml.push_str(&format!("<ETag>{}</ETag>", xml_escape(&obj.etag)));
+            xml.push_str(&format!("<Size>{}</Size>", obj.data.len()));
+            xml.push_str("</Contents>");
+        }
+    }
+    for item in page {
+        if let ListItem::CommonPrefix(cp) = item {
+            xml.push_str("<CommonPrefixes>");
+            xml.push_str(&format!("<Prefix>{}</Prefix>", xml_escape(cp)));
+            xml.push_str("</CommonPrefixes>");
+        }
     }
     xml.push_str("</ListBucketResult>");
 

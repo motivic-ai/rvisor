@@ -4,7 +4,7 @@
 //! unguessable content hashes, and external buckets may be unversioned and mutated by outside
 //! writers. [`ExternalRangeStore`] enforces three invariants:
 //!
-//! 1. **Per-tenant grant authorization:** every read is checked against a worker-registered
+//! 1. **Per-tenant grant authorization:** every operation is checked against a worker-registered
 //!    [`BucketMountGrant`] belonging to `tenant_id`, rejecting unknown grants, path traversal
 //!    (`..`), and prefix escapes with [`BlobError::Unauthorized`].
 //! 2. **Strict tenant-keyed caching:** [`ExternalCacheKey`] includes `tenant_id`, so bytes
@@ -14,6 +14,9 @@
 //!    (`If-Match: "<etag>"`). An HTTP `412 Precondition Failed` or `404 Not Found` on a pinned
 //!    read maps cleanly to [`BlobError::ExternalContentChanged`].
 
+mod list;
+mod write;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,10 +24,11 @@ use std::sync::{Arc, RwLock};
 
 use crate::error::BlobError;
 use crate::s3::{
-    HttpTransport, ParsedEndpoint, PlainHttpTransport, http_status_err, normalize_etag,
-    parse_content_range_total, quote_etag, validate_bucket_name,
+    HttpResponse, HttpTransport, ParsedEndpoint, PlainHttpTransport, http_status_err,
+    normalize_etag, parse_content_range_total, quote_etag, validate_bucket_name,
 };
 use crate::sigv4::{S3Credentials, parse_http_date_ms};
+use crate::tls::RustlsHttpTransport;
 
 /// Worker-registered mount grant authorizing a tenant to access objects under `prefix` in an
 /// external S3-compatible bucket.
@@ -88,7 +92,7 @@ pub struct ExternalObjectRef {
     pub grant_id: u32,
     /// Object key within the granted bucket and prefix.
     pub key: String,
-    /// Content pin obtained from `HeadObject` (version ID or ETag).
+    /// Content pin obtained from `HeadObject` or `PutObject` (version ID or ETag).
     pub pin: ExternalPin,
 }
 
@@ -113,21 +117,21 @@ pub struct ExternalObjectMeta {
 }
 
 #[derive(Clone)]
-struct RegisteredGrant {
-    grant: BucketMountGrant,
-    endpoint: ParsedEndpoint,
-    normalized_prefix: String,
+pub(super) struct RegisteredGrant {
+    pub(super) grant: BucketMountGrant,
+    pub(super) endpoint: ParsedEndpoint,
+    pub(super) normalized_prefix: String,
 }
 
 type CacheEntryKey = (ExternalCacheKey, u64, usize);
 
-/// Tenant-authorized, content-pinned ranged reader for Bring-Your-Own-Bucket (BYOB) mounts.
+/// Tenant-authorized, content-pinned ranged reader/writer for Bring-Your-Own-Bucket (BYOB) mounts.
 pub struct ExternalRangeStore {
     grants: RwLock<HashMap<(u64, u32), RegisteredGrant>>,
     grant_epoch: AtomicU64,
     cache: RwLock<HashMap<CacheEntryKey, Vec<u8>>>,
-    transport: Arc<dyn HttpTransport>,
-    path_style: bool,
+    pub(super) transport: Arc<dyn HttpTransport>,
+    pub(super) path_style: bool,
 }
 
 impl fmt::Debug for ExternalRangeStore {
@@ -152,6 +156,12 @@ impl ExternalRangeStore {
     /// Construct an [`ExternalRangeStore`] using the built-in [`PlainHttpTransport`].
     pub fn new() -> Self {
         Self::with_transport(Arc::new(PlainHttpTransport::default()))
+    }
+
+    /// Construct an [`ExternalRangeStore`] using [`RustlsHttpTransport`], supporting both
+    /// `http://` and `https://` endpoints with WebPKI certificate verification and keep-alive.
+    pub fn new_tls() -> Self {
+        Self::with_transport(Arc::new(RustlsHttpTransport::default()))
     }
 
     /// Construct an [`ExternalRangeStore`] backed by a custom [`HttpTransport`].
@@ -293,23 +303,7 @@ impl ExternalRangeStore {
                     .and_then(parse_http_date_ms)
                     .or_else(|| resp.header("date").and_then(parse_http_date_ms));
 
-                let pin = if let Some(vid) = resp
-                    .header("x-amz-version-id")
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty() && *v != "null")
-                {
-                    ExternalPin::VersionId(vid.to_owned())
-                } else if let Some(etag) = resp
-                    .header("etag")
-                    .map(normalize_etag)
-                    .filter(|e| !e.is_empty())
-                {
-                    ExternalPin::Etag(etag)
-                } else {
-                    return Err(BlobError::InvalidFormat(
-                        "external HEAD response missing both x-amz-version-id and ETag".into(),
-                    ));
-                };
+                let pin = extract_pin_from_response(&resp, "external HEAD")?;
 
                 let obj_ref = ExternalObjectRef {
                     grant_id,
@@ -531,65 +525,6 @@ impl ExternalRangeStore {
         Ok(bytes)
     }
 
-    /// Write an object to an external bucket when the grant is writable (`read_only == false`).
-    pub fn put_object(
-        &self,
-        tenant_id: u64,
-        grant_id: u32,
-        key: &str,
-        data: &[u8],
-    ) -> Result<ExternalObjectRef, BlobError> {
-        let reg = self.resolve_authorized_grant(tenant_id, grant_id, key)?;
-        if reg.grant.read_only {
-            return Err(BlobError::Unauthorized(format!(
-                "grant {grant_id} for tenant {tenant_id} is read-only"
-            )));
-        }
-        let req = reg.endpoint.build_signed_request(
-            &reg.grant.bucket,
-            self.path_style,
-            key,
-            "PUT",
-            &[],
-            &[("content-type".into(), "application/octet-stream".into())],
-            data.to_vec(),
-            &reg.grant.region,
-            &reg.grant.credentials,
-        );
-        let resp = self.transport.send(req)?;
-        match resp.status {
-            200 | 201 | 204 => {
-                let pin = if let Some(vid) = resp
-                    .header("x-amz-version-id")
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty() && *v != "null")
-                {
-                    ExternalPin::VersionId(vid.to_owned())
-                } else if let Some(etag) = resp
-                    .header("etag")
-                    .map(normalize_etag)
-                    .filter(|e| !e.is_empty())
-                {
-                    ExternalPin::Etag(etag)
-                } else {
-                    return Err(BlobError::InvalidFormat(
-                        "external PUT response missing both x-amz-version-id and ETag".into(),
-                    ));
-                };
-                Ok(ExternalObjectRef {
-                    grant_id,
-                    key: key.to_owned(),
-                    pin,
-                })
-            }
-            401 | 403 => Err(BlobError::Unauthorized(format!(
-                "external bucket s3://{}/{} denied PUT (HTTP {})",
-                reg.grant.bucket, key, resp.status
-            ))),
-            _ => Err(http_status_err(&resp)),
-        }
-    }
-
     /// Number of entries currently stored in the tenant-keyed range cache.
     pub fn cache_len(&self) -> usize {
         self.cache.read().unwrap_or_else(|e| e.into_inner()).len()
@@ -603,14 +538,21 @@ impl ExternalRangeStore {
             .clear();
     }
 
-    fn resolve_authorized_grant(
+    pub(super) fn purge_key_cache(&self, tenant_id: u64, bucket: &str, key: &str) {
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(ck, _, _), _| {
+                !(ck.tenant_id == tenant_id && ck.bucket == bucket && ck.key == key)
+            });
+    }
+
+    pub(super) fn resolve_grant_only(
         &self,
         tenant_id: u64,
         grant_id: u32,
-        key: &str,
     ) -> Result<RegisteredGrant, BlobError> {
-        let reg = self
-            .grants
+        self.grants
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(tenant_id, grant_id))
@@ -619,14 +561,46 @@ impl ExternalRangeStore {
                 BlobError::Unauthorized(format!(
                     "no mount grant {grant_id} registered for tenant {tenant_id}"
                 ))
-            })?;
+            })
+    }
+
+    pub(super) fn resolve_authorized_grant(
+        &self,
+        tenant_id: u64,
+        grant_id: u32,
+        key: &str,
+    ) -> Result<RegisteredGrant, BlobError> {
+        let reg = self.resolve_grant_only(tenant_id, grant_id)?;
         validate_key_within_prefix(&reg.normalized_prefix, key)?;
         Ok(reg)
     }
 }
 
+pub(super) fn extract_pin_from_response(
+    resp: &HttpResponse,
+    op: &str,
+) -> Result<ExternalPin, BlobError> {
+    if let Some(vid) = resp
+        .header("x-amz-version-id")
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "null")
+    {
+        Ok(ExternalPin::VersionId(vid.to_owned()))
+    } else if let Some(etag) = resp
+        .header("etag")
+        .map(normalize_etag)
+        .filter(|e| !e.is_empty())
+    {
+        Ok(ExternalPin::Etag(etag))
+    } else {
+        Err(BlobError::InvalidFormat(format!(
+            "{op} response missing both x-amz-version-id and ETag"
+        )))
+    }
+}
+
 fn verify_response_pin(
-    resp: &crate::s3::HttpResponse,
+    resp: &HttpResponse,
     bucket: &str,
     obj: &ExternalObjectRef,
 ) -> Result<(), BlobError> {
@@ -661,12 +635,14 @@ fn verify_response_pin(
     Ok(())
 }
 
-fn normalize_and_validate_prefix(prefix: &str) -> Result<String, BlobError> {
+/// Normalize and validate a bucket mount grant prefix, rejecting traversal and unsafe characters.
+pub fn normalize_and_validate_prefix(prefix: &str) -> Result<String, BlobError> {
     let trimmed = prefix.trim_start_matches('/');
     if trimmed.is_empty() {
         return Ok(String::new());
     }
     if trimmed.contains('\\')
+        || trimmed.ends_with("//")
         || trimmed
             .bytes()
             .any(|b| b < 0x20 || b == 0x7F || b == b'?' || b == b'#')
@@ -740,3 +716,70 @@ pub fn validate_key_within_prefix(prefix: &str, key: &str) -> Result<(), BlobErr
         "external key {key:?} escapes authorized prefix {prefix:?}"
     )))
 }
+
+/// Validate that a `ListObjectsV2` prefix stays strictly within `grant_prefix` without path
+/// traversal, returning the effective prefix to send to the object store.
+///
+/// An empty `list_prefix` defaults to `grant_prefix`.
+pub fn validate_prefix_within_grant(
+    grant_prefix: &str,
+    list_prefix: &str,
+) -> Result<String, BlobError> {
+    let norm_grant = grant_prefix.trim_start_matches('/');
+    if list_prefix.is_empty() {
+        return Ok(norm_grant.to_owned());
+    }
+    if list_prefix.starts_with('/') || list_prefix.contains('\\') {
+        return Err(BlobError::Unauthorized(format!(
+            "list prefix {list_prefix:?} contains forbidden leading slash or backslash"
+        )));
+    }
+    if list_prefix
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7F || b == b'?' || b == b'#')
+    {
+        return Err(BlobError::Unauthorized(format!(
+            "list prefix {list_prefix:?} contains forbidden control or query character"
+        )));
+    }
+    let lower = list_prefix.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err(BlobError::Unauthorized(format!(
+            "list prefix {list_prefix:?} contains forbidden percent-encoded path sequence"
+        )));
+    }
+    let body = list_prefix.trim_end_matches('/');
+    for seg in body.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(BlobError::Unauthorized(format!(
+                "list prefix {list_prefix:?} contains forbidden path traversal or empty segment"
+            )));
+        }
+    }
+
+    if norm_grant.is_empty() {
+        return Ok(list_prefix.to_owned());
+    }
+
+    let grant_base = norm_grant.trim_end_matches('/');
+    if norm_grant.ends_with('/') {
+        if list_prefix.starts_with(norm_grant) {
+            return Ok(list_prefix.to_owned());
+        }
+        if list_prefix == grant_base {
+            return Ok(norm_grant.to_owned());
+        }
+    } else if list_prefix == norm_grant
+        || (list_prefix.starts_with(norm_grant)
+            && list_prefix.as_bytes().get(norm_grant.len()) == Some(&b'/'))
+    {
+        return Ok(list_prefix.to_owned());
+    }
+
+    Err(BlobError::Unauthorized(format!(
+        "list prefix {list_prefix:?} escapes authorized grant prefix {grant_prefix:?}"
+    )))
+}
+
+#[cfg(test)]
+mod tests;

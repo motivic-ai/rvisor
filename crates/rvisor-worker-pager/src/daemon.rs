@@ -16,11 +16,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobId, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, DEFAULT_FILL_UNIT, DEFAULT_LEAF_SIZE,
-    ExternalRangeStore, LocalDirStore, S3Config, S3Store, Tier, TieredStore, hex_encode,
-    parse_blob_id_hex,
+    BlobId, BucketMountGrant, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, DEFAULT_FILL_UNIT,
+    DEFAULT_LEAF_SIZE, ExternalRangeStore, LocalDirStore, S3Config, S3Credentials, S3Store, Tier,
+    TieredStore, hex_encode, parse_blob_id_hex,
 };
+use rvisor_common::base64;
 use rvisor_common::fs::{atomic_write_file, write_addr_file as write_socket_addr_file};
+use rvisor_common::json;
 use rvisor_protocol::{BINARY_VERSION_TAG, JobId, PlacementEpoch, TenantId};
 use rvisor_ring::{
     DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig, SpinPolicy,
@@ -214,6 +216,32 @@ impl DaemonShared {
         Ok(())
     }
 
+    fn add_bucket_grant(
+        &self,
+        job_id: JobId,
+        mut grant: BucketMountGrant,
+    ) -> Result<(), PagerError> {
+        let mut sandboxes = self.sandboxes.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = sandboxes.get_mut(&job_id) else {
+            return Err(PagerError::Unauthorized(format!(
+                "sandbox {job_id:?} is not registered with pager"
+            )));
+        };
+        // Always stamp tenant_id authoritatively from the registered sandbox.
+        grant.tenant_id = entry.tenant_id;
+        self.external.register_grant_for_sandbox(entry, &grant)?;
+        if let Some(existing) = entry
+            .bucket_grants
+            .iter_mut()
+            .find(|g| g.grant_id == grant.grant_id)
+        {
+            *existing = grant;
+        } else {
+            entry.bucket_grants.push(grant);
+        }
+        Ok(())
+    }
+
     fn unregister_sandbox(&self, job_id: JobId) {
         self.sandboxes
             .write()
@@ -312,11 +340,11 @@ impl Drop for PagerDaemon {
 }
 
 impl PagerDaemon {
-    /// Construct a new [`PagerDaemon`] with the default [`ExternalRangeStore`]-backed external
-    /// bucket fetcher.
+    /// Construct a new [`PagerDaemon`] with the default TLS-capable [`ExternalRangeStore`]-backed
+    /// external bucket fetcher (supports both `http://` and `https://` endpoints).
     pub fn new(config: PagerConfig, store: Arc<dyn PagerBlobStore>) -> Result<Self, PagerError> {
         let ext_fetcher: Arc<dyn ExternalFetcher> = Arc::new(ExternalRangeStoreFetcher::new(
-            Arc::new(ExternalRangeStore::new()),
+            Arc::new(ExternalRangeStore::new_tls()),
         ));
         Self::with_external_fetcher(config, store, ext_fetcher)
     }
@@ -401,6 +429,16 @@ impl PagerDaemon {
     /// Called by `rvisor-worker` at spawn time (and again after a pager restart).
     pub fn register_sandbox(&self, reg: SandboxRegistration) -> Result<(), PagerError> {
         self.shared.register_sandbox(reg)
+    }
+
+    /// Dynamically attach (or replace) an external [`BucketMountGrant`] on an already-registered
+    /// sandbox. `grant.tenant_id` is stamped authoritatively from the sandbox's registration.
+    pub fn add_bucket_grant(
+        &self,
+        job_id: JobId,
+        grant: BucketMountGrant,
+    ) -> Result<(), PagerError> {
+        self.shared.add_bucket_grant(job_id, grant)
     }
 
     /// Unregister `job_id`, releasing all held blob pins, its `max_job_bytes` charge, volume
@@ -1128,6 +1166,56 @@ fn dispatch_request(
             let reply = relay.forward_authorized(&reg, volume_id, seq, &payload)?;
             Ok((PagerResponse::VolumeRelayReply { payload: reply }, None))
         }
+        PagerRequest::HeadExternal { grant_id, key } => {
+            let (_obj_ref, meta) = shared.external.head(&reg, grant_id, &key)?;
+            Ok((
+                PagerResponse::ExternalHead {
+                    size: meta.size,
+                    pin: meta.pin,
+                    last_modified_unix_ms: meta.last_modified_unix_ms,
+                },
+                None,
+            ))
+        }
+        PagerRequest::ListExternal {
+            grant_id,
+            prefix,
+            delimiter,
+            continuation_token,
+            max_keys,
+        } => {
+            let page = shared.external.list(
+                &reg,
+                grant_id,
+                &prefix,
+                delimiter.as_deref(),
+                continuation_token.as_deref(),
+                max_keys,
+            )?;
+            Ok((PagerResponse::ExternalList { page }, None))
+        }
+        PagerRequest::PutExternal {
+            grant_id,
+            key,
+            offset,
+            len,
+        } => {
+            let fd = attached_fd.ok_or_else(|| {
+                PagerError::Protocol("PutExternal missing attached staging file descriptor".into())
+            })?;
+            let file = fs::File::from(fd);
+            let obj_ref = shared
+                .external
+                .put_from_fd(&reg, grant_id, &key, &file, offset, len)?;
+            Ok((
+                PagerResponse::ExternalPutComplete { pin: obj_ref.pin },
+                None,
+            ))
+        }
+        PagerRequest::DeleteExternal { grant_id, key } => {
+            shared.external.delete(&reg, grant_id, &key)?;
+            Ok((PagerResponse::Ok, None))
+        }
     }
 }
 
@@ -1138,7 +1226,14 @@ fn send_response(
     resp: &PagerResponse,
     out_fd: Option<OwnedFd>,
 ) -> Result<(), PagerError> {
-    let encoded = encode_response(version, req_id, resp)?;
+    let encoded = match encode_response(version, req_id, resp) {
+        Ok(bytes) => bytes,
+        Err(err) if !matches!(resp, PagerResponse::Error { .. }) => {
+            drop(out_fd);
+            return send_error_response(endpoint, version, req_id, &err);
+        }
+        Err(err) => return Err(err),
+    };
     if let Some(fd) = out_fd {
         endpoint.send_all_fds(&req_id.to_le_bytes(), &[fd.as_fd()])?;
     }
@@ -2010,6 +2105,28 @@ fn dispatch_admin_line(line: &str, shared: &Arc<DaemonShared>) -> String {
                 Err(err) => format!("ERR {err}"),
             }
         }
+        ["ADD_GRANT", shard_s, seq_s, grant_id_s, ro_s, b64_json] => {
+            let (Ok(shard), Ok(sequence), Ok(grant_id)) = (
+                shard_s.parse::<u16>(),
+                seq_s.parse::<u64>(),
+                grant_id_s.parse::<u32>(),
+            ) else {
+                return "ERR invalid numeric argument in ADD_GRANT".to_owned();
+            };
+            let read_only = match *ro_s {
+                "0" => false,
+                "1" => true,
+                _ => return "ERR invalid read_only flag in ADD_GRANT (expected 0 or 1)".to_owned(),
+            };
+            let grant = match decode_admin_grant_json(grant_id, read_only, b64_json) {
+                Ok(g) => g,
+                Err(err) => return format!("ERR {err}"),
+            };
+            match shared.add_bucket_grant(JobId { shard, sequence }, grant) {
+                Ok(()) => "OK".to_owned(),
+                Err(err) => format!("ERR {err}"),
+            }
+        }
         _ => format!("ERR unknown admin command: {line:?}"),
     }
 }
@@ -2092,14 +2209,9 @@ impl PagerAdminClient {
         self.expect_ok(&cmd, "REGISTER")
     }
 
-    /// Register `reg` (its job, tenant, epoch, volume allowlist and `SO_PEERCRED` uid / pid
-    /// expectations; bucket grants cannot be sent over this socket).
+    /// Register `reg` (its job, tenant, epoch, volume allowlist, `SO_PEERCRED` uid / pid
+    /// expectations, and any attached external bucket grants).
     pub fn register(&mut self, reg: &SandboxRegistration) -> Result<(), PagerError> {
-        if !reg.bucket_grants.is_empty() {
-            return Err(PagerError::InvalidRequest(
-                "bucket grants cannot be registered over the admin socket".into(),
-            ));
-        }
         let mut cmd = register_line(
             reg.job_id,
             reg.tenant_id,
@@ -2112,7 +2224,29 @@ impl PagerAdminClient {
         if let Some(pid) = reg.expected_peer_pid {
             cmd.push_str(&format!(" pid={pid}"));
         }
-        self.expect_ok(&cmd, "REGISTER")
+        self.expect_ok(&cmd, "REGISTER")?;
+        for grant in &reg.bucket_grants {
+            self.add_bucket_grant(reg.job_id, grant)?;
+        }
+        Ok(())
+    }
+
+    /// Attach (or replace) an external [`BucketMountGrant`] for an already-registered sandbox
+    /// over the `0o600` admin Unix socket (credentials never appear on CLI argv).
+    pub fn add_bucket_grant(
+        &mut self,
+        job_id: JobId,
+        grant: &BucketMountGrant,
+    ) -> Result<(), PagerError> {
+        let b64 = encode_admin_grant_json(grant);
+        let cmd = format!(
+            "ADD_GRANT {} {} {} {} {b64}",
+            job_id.shard,
+            job_id.sequence,
+            grant.grant_id,
+            u8::from(grant.read_only)
+        );
+        self.expect_ok(&cmd, "ADD_GRANT")
     }
 
     /// Start recording the ranges `job_id` resolves, in first-touch order.
@@ -2189,6 +2323,83 @@ fn register_line(
         "REGISTER {} {} {} {} {}",
         job_id.shard, job_id.sequence, tenant_id, placement_epoch.0, vols
     )
+}
+
+fn encode_admin_grant_json(grant: &BucketMountGrant) -> String {
+    let mut map = json::Map::new();
+    map.insert("bucket".into(), json::Value::String(grant.bucket.clone()));
+    map.insert("prefix".into(), json::Value::String(grant.prefix.clone()));
+    map.insert(
+        "endpoint".into(),
+        json::Value::String(grant.endpoint.clone()),
+    );
+    map.insert("region".into(), json::Value::String(grant.region.clone()));
+    map.insert(
+        "access_key_id".into(),
+        json::Value::String(grant.credentials.access_key_id.clone()),
+    );
+    map.insert(
+        "secret_access_key".into(),
+        json::Value::String(grant.credentials.secret_access_key.clone()),
+    );
+    if let Some(tok) = &grant.credentials.session_token {
+        map.insert("session_token".into(), json::Value::String(tok.clone()));
+    }
+    let payload = json::to_string(&json::Value::Object(map));
+    base64::encode_std(payload.as_bytes())
+}
+
+fn decode_admin_grant_json(
+    grant_id: u32,
+    read_only: bool,
+    b64_json: &str,
+) -> Result<BucketMountGrant, PagerError> {
+    let raw = base64::decode_std(b64_json)
+        .map_err(|e| PagerError::InvalidRequest(format!("invalid base64 grant payload: {e}")))?;
+    let val = json::parse_slice(&raw, MAX_ADMIN_LINE_BYTES)
+        .map_err(|e| PagerError::InvalidRequest(format!("invalid JSON grant payload: {e}")))?;
+    let obj = json::as_object(&val)
+        .map_err(|e| PagerError::InvalidRequest(format!("invalid grant JSON object: {e}")))?;
+
+    let bucket = json::req_str(obj, "bucket")
+        .map_err(|e| PagerError::InvalidRequest(format!("grant field error: {e}")))?
+        .to_owned();
+    let prefix = json::opt_str(obj, "prefix")
+        .map_err(|e| PagerError::InvalidRequest(format!("grant field error: {e}")))?
+        .unwrap_or("")
+        .to_owned();
+    let endpoint = json::req_str(obj, "endpoint")
+        .map_err(|e| PagerError::InvalidRequest(format!("grant field error: {e}")))?
+        .to_owned();
+    let region = json::req_str(obj, "region")
+        .map_err(|e| PagerError::InvalidRequest(format!("grant field error: {e}")))?
+        .to_owned();
+    let access_key_id = json::req_str(obj, "access_key_id")
+        .map_err(|e| PagerError::InvalidRequest(format!("grant field error: {e}")))?
+        .to_owned();
+    let secret_access_key = json::req_str(obj, "secret_access_key")
+        .map_err(|e| PagerError::InvalidRequest(format!("grant field error: {e}")))?
+        .to_owned();
+    let session_token = json::opt_str(obj, "session_token")
+        .map_err(|e| PagerError::InvalidRequest(format!("grant field error: {e}")))?
+        .map(str::to_owned);
+
+    let mut credentials = S3Credentials::new(access_key_id, secret_access_key);
+    if let Some(tok) = session_token {
+        credentials = credentials.with_session_token(tok);
+    }
+
+    Ok(BucketMountGrant {
+        // Authoritatively overwritten by `DaemonShared::add_bucket_grant`.
+        tenant_id: 0,
+        grant_id,
+        bucket,
+        prefix,
+        endpoint,
+        region,
+        credentials,
+        read_only,
+    })
 }
 
 fn encode_stats(s: &CacheStats) -> String {
