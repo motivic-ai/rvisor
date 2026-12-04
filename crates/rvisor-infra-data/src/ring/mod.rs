@@ -1,5 +1,12 @@
 //! Bounded append log (`Ring`) primitive with monotonic sequence numbers, per-reader cursors,
 //! lag detection, long-poll wakeup, and zero-copy batch ingestion.
+//!
+//! ## Server-Side Ring Cursors (`#1440`)
+//!
+//! Server-side per-reader cursors (`RingFetch` with `from_seq = u64::MAX` and `RingSeek`) are
+//! **best-effort and leader-local** — they are held in leader memory and are not replicated
+//! through Raft. Callers requiring failover-safe resumption across leader changes or restarts
+//! must track their last processed sequence number and pass an explicit `from_seq`.
 
 mod fetch;
 mod snapshot;

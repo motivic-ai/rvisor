@@ -6,13 +6,15 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::FencingToken;
 use rvisor_protocol::wire::rvdt::{
     DATA_FRAME_MAGIC, DATA_PROTO_VERSION, FLAG_RESPONSE, FRAME_HEADER_LEN, MAX_DATA_FRAME_LEN,
-    OP_CREATE_OR_OPEN, OP_LOCK_ACQUIRE, OP_LOCK_RELEASE, OP_LOCK_RENEW, OP_OPEN_SESSION, STATUS_OK,
+    OP_CREATE_OR_OPEN, OP_LOCK_ACQUIRE, OP_LOCK_RELEASE, OP_LOCK_RENEW, OP_OPEN_OBJECT,
+    OP_OPEN_SESSION, STATUS_OK,
 };
 
 use super::super::guardian::{HeldLeaseRecord, LeaseKind};
 use super::{
     LOCK_ACQUIRE_RESP_LEN, LOCK_MODE_REENTRANT, LOCK_MODE_SHARED, LOCK_RELEASE_RESP_LEN,
-    LOCK_RENEW_RESP_LEN, MAX_CAPTURE_BYTES, OBJECT_KIND_RLOCK, OBJECT_KIND_RWLOCK, ScopeState,
+    LOCK_RENEW_RESP_LEN, MAX_CAPTURE_BYTES, OBJECT_KIND_RLOCK, OBJECT_KIND_RWLOCK,
+    OPEN_OBJECT_RESP_KIND_LEN, ScopeState,
 };
 
 /// In-flight guest lock RPC awaiting its upstream `RVDT` reply on the same `(stream_id, opcode)`.
@@ -35,7 +37,7 @@ pub(super) struct PendingLockOp {
 
 #[derive(Clone, Debug)]
 pub(super) enum CaptureKind {
-    Object { kind_raw: u8 },
+    Object { kind_raw: u8, read_resp_kind: bool },
     Session,
     LockAcquire(PendingLockOp),
     LockRenew(PendingLockOp),
@@ -45,7 +47,15 @@ pub(super) enum CaptureKind {
 impl CaptureKind {
     pub(super) const fn target_len(&self) -> usize {
         match self {
-            Self::Object { .. } | Self::Session => 8,
+            Self::Object {
+                read_resp_kind: true,
+                ..
+            } => OPEN_OBJECT_RESP_KIND_LEN,
+            Self::Object {
+                read_resp_kind: false,
+                ..
+            }
+            | Self::Session => 8,
             Self::LockAcquire(_) => LOCK_ACQUIRE_RESP_LEN,
             Self::LockRenew(_) => LOCK_RENEW_RESP_LEN,
             Self::LockRelease(_) => LOCK_RELEASE_RESP_LEN,
@@ -88,7 +98,7 @@ impl RxTracker {
         &mut self,
         mut bytes: &[u8],
         scope: &ScopeState,
-        pending_creates: &mut HashMap<u64, u8>,
+        pending_creates: &mut HashMap<u64, (u16, u8)>,
         pending_sessions: &mut HashSet<u64>,
         pending_locks: &mut HashMap<u64, PendingLockOp>,
     ) {
@@ -140,11 +150,23 @@ impl RxTracker {
                 // Match BOTH opcode and stream_id so a pipelined Ping (or mismatched opcode)
                 // reusing the same stream_id can never forge an allowed ID or corrupt
                 // LeaseGuardian.
-                self.capture = if opcode == OP_CREATE_OR_OPEN
-                    && let Some(kind_raw) = pending_creates.remove(&stream_id)
+                self.capture = if matches!(opcode, OP_CREATE_OR_OPEN | OP_OPEN_OBJECT)
+                    && pending_creates
+                        .get(&stream_id)
+                        .is_some_and(|&(expected_op, _)| expected_op == opcode)
                 {
-                    (status == STATUS_OK && payload_len >= 8)
-                        .then_some(CaptureKind::Object { kind_raw })
+                    let (_, kind_raw) = pending_creates.remove(&stream_id).expect("checked");
+                    if status == STATUS_OK && payload_len >= 8 {
+                        let read_resp_kind = opcode == OP_OPEN_OBJECT
+                            && kind_raw == 0
+                            && payload_len >= OPEN_OBJECT_RESP_KIND_LEN;
+                        Some(CaptureKind::Object {
+                            kind_raw,
+                            read_resp_kind,
+                        })
+                    } else {
+                        None
+                    }
                 } else if opcode == OP_OPEN_SESSION && pending_sessions.remove(&stream_id) {
                     (status == STATUS_OK && payload_len >= 8).then_some(CaptureKind::Session)
                 } else if matches!(opcode, OP_LOCK_ACQUIRE | OP_LOCK_RELEASE | OP_LOCK_RENEW)
@@ -179,10 +201,14 @@ impl RxTracker {
 
 pub(super) fn apply_capture(kind: CaptureKind, buf: &[u8], scope: &ScopeState) {
     match kind {
-        CaptureKind::Object { kind_raw } => {
+        CaptureKind::Object {
+            kind_raw,
+            read_resp_kind,
+        } => {
             let id = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let effective_kind = if read_resp_kind { buf[9] } else { kind_raw };
             scope.allow_object(id);
-            scope.record_lock_kind(id, kind_raw);
+            scope.record_lock_kind(id, effective_kind);
         }
         CaptureKind::Session => {
             let id = u64::from_le_bytes(buf[0..8].try_into().unwrap());

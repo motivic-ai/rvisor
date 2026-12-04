@@ -365,8 +365,33 @@ impl WorkerRelayDataFile {
         new_job_id: JobId,
         new_namespace: Option<String>,
     ) -> Arc<Self> {
-        let namespace = new_namespace.or_else(|| self.namespace().map(str::to_owned));
-        Self::new(vfs, self.relay_sock.clone(), new_job_id, namespace)
+        self.clone_for_new_sandbox_with_scope(vfs, new_job_id, new_namespace.map(DataScope::new))
+    }
+
+    /// Create a fresh [`WorkerRelayDataFile`] for a cloned sandbox backed by the same local
+    /// `WorkerDataDaemon` socket path, with zero inherited shared-memory sessions, buffers,
+    /// session/object grants, or [`LeaseGuardian`].
+    ///
+    /// Matches [`super::DataFile::clone_for_new_sandbox`] semantics: if `new_scope` is
+    /// `Some(scope)`, installs that fresh [`DataScope`]; if `None` and `self` was scoped,
+    /// preserves only the pinned `namespace` with empty `allowed_objects`, empty
+    /// `allowed_sessions`, and `guardian: None` so a clone never drops namespace pinning,
+    /// inherits parent grants, or aliases the parent's [`LeaseGuardian`].
+    pub fn clone_for_new_sandbox_with_scope(
+        &self,
+        vfs: &Vfs,
+        new_job_id: JobId,
+        new_scope: Option<DataScope>,
+    ) -> Arc<Self> {
+        let scope = match new_scope {
+            Some(s) => Some(ScopeState::new(s)),
+            None => self
+                .shared
+                .scope
+                .as_ref()
+                .map(|existing| ScopeState::new(DataScope::new(existing.namespace()))),
+        };
+        Self::build(vfs, self.relay_sock.clone(), new_job_id, scope)
     }
 
     fn conn(&self, ctx: &FileOpContext<'_>) -> Result<Arc<RelayConn>, Errno> {

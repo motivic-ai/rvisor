@@ -10,16 +10,17 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_protocol::wire::rvdt::{
     DATA_FRAME_MAGIC, DATA_PROTO_VERSION, FLAG_CANCEL, FLAG_GRANT, FLAG_RESPONSE, FRAME_HEADER_LEN,
     KNOWN_FLAGS_MASK, MAX_DATA_FRAME_LEN, OP_CANCEL_STREAM, OP_CREATE_OR_OPEN, OP_LOCK_ACQUIRE,
-    OP_LOCK_RELEASE, OP_LOCK_RENEW, STATUS_INVALID_ARGUMENT, STATUS_INVALID_FRAME,
-    STATUS_UNAUTHORIZED,
+    OP_LOCK_RELEASE, OP_LOCK_RENEW, OP_OPEN_OBJECT, STATUS_INVALID_ARGUMENT, STATUS_INVALID_FRAME,
+    STATUS_OK, STATUS_UNAUTHORIZED,
 };
 
 use super::rx::{PendingLockOp, RxTracker};
 use super::{
     MAX_CREATE_PAYLOAD, MAX_LOCAL_REPLY_BYTES, MAX_LOCK_PAYLOAD, MAX_PENDING_CAPTURES,
     MIN_CREATE_PAYLOAD, MIN_LOCK_ACQUIRE_PAYLOAD, MIN_LOCK_RELEASE_PAYLOAD, MIN_LOCK_RENEW_PAYLOAD,
-    OpcodeClass, ScopeState, classify_opcode, make_error_frame, parse_create_or_open_scope_fields,
-    parse_lock_request_fields, unix_now_ms,
+    MIN_OPEN_PAYLOAD, OpcodeClass, ScopeState, classify_opcode, make_error_frame,
+    parse_create_or_open_scope_fields, parse_lock_request_fields, parse_open_object_scope_fields,
+    unix_now_ms,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -48,6 +49,12 @@ enum TxState {
         buf: Vec<u8>,
         target: usize,
     },
+    BufferOpen {
+        hdr: [u8; FRAME_HEADER_LEN],
+        stream_id: u64,
+        buf: Vec<u8>,
+        target: usize,
+    },
     BufferLock {
         hdr: [u8; FRAME_HEADER_LEN],
         opcode: u16,
@@ -71,8 +78,9 @@ pub(crate) struct ConnFilter {
     tx: TxState,
     /// Validated header/prefix/create bytes waiting to flush to the upstream socket.
     tx_out: VecDeque<u8>,
-    /// Stream IDs of forwarded `CreateOrOpenObject` requests awaiting a reply, mapped to `kind`.
-    pending_creates: HashMap<u64, u8>,
+    /// Stream IDs of forwarded `CreateOrOpenObject` / `OpenObject` requests awaiting a reply,
+    /// mapped to `(expected_opcode, kind)`.
+    pending_creates: HashMap<u64, (u16, u8)>,
     /// Stream IDs of forwarded `OpenSession` requests awaiting a reply.
     pending_sessions: HashSet<u64>,
     /// Stream IDs of forwarded `LockAcquire` / `LockRenew` / `LockRelease` requests awaiting a
@@ -331,6 +339,24 @@ impl ConnFilter {
                         }
                     }
                 }
+                TxState::BufferOpen {
+                    hdr,
+                    stream_id,
+                    buf,
+                    target,
+                } => {
+                    let take = slice.len().min(*target - buf.len());
+                    buf.extend_from_slice(&slice[..take]);
+                    consumed += take;
+                    if buf.len() == *target {
+                        let hdr = *hdr;
+                        let stream_id = *stream_id;
+                        let payload = std::mem::take(buf);
+                        if self.handle_open_object(hdr, stream_id, payload) {
+                            produced_reply = true;
+                        }
+                    }
+                }
                 TxState::BufferLock {
                     hdr,
                     opcode,
@@ -427,6 +453,7 @@ impl ConnFilter {
         let version = u16::from_le_bytes([hdr[4], hdr[5]]);
         let flags = u16::from_le_bytes([hdr[6], hdr[7]]);
         let opcode = u16::from_le_bytes([hdr[8], hdr[9]]);
+        let status = u16::from_le_bytes([hdr[10], hdr[11]]);
         let stream_id = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
         let payload_len = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
 
@@ -434,6 +461,7 @@ impl ConnFilter {
             || version != DATA_PROTO_VERSION
             || (flags & !KNOWN_FLAGS_MASK) != 0
             || (flags & (FLAG_RESPONSE | FLAG_GRANT)) != 0
+            || status != STATUS_OK
             || payload_len > MAX_DATA_FRAME_LEN
         {
             let sid = if magic == DATA_FRAME_MAGIC {
@@ -629,6 +657,33 @@ impl ConnFilter {
                 };
                 false
             }
+            OpcodeClass::OpenObject => {
+                if payload_len < MIN_OPEN_PAYLOAD {
+                    return self.reject_frame(
+                        opcode,
+                        stream_id,
+                        payload_len,
+                        STATUS_INVALID_FRAME,
+                        "truncated OpenObject payload",
+                    );
+                }
+                if payload_len > MAX_CREATE_PAYLOAD {
+                    return self.reject_frame(
+                        opcode,
+                        stream_id,
+                        payload_len,
+                        STATUS_INVALID_ARGUMENT,
+                        "OpenObject payload exceeds sandbox limit",
+                    );
+                }
+                self.tx = TxState::BufferOpen {
+                    hdr,
+                    stream_id,
+                    buf: Vec::with_capacity(payload_len),
+                    target: payload_len,
+                };
+                false
+            }
             OpcodeClass::Forbidden => unreachable!("handled above"),
         }
     }
@@ -682,7 +737,54 @@ impl ConnFilter {
             ));
             return true;
         }
-        self.pending_creates.insert(stream_id, kind_raw);
+        self.pending_creates
+            .insert(stream_id, (OP_CREATE_OR_OPEN, kind_raw));
+        self.tx_out.extend(hdr);
+        self.tx_out.extend(payload);
+        false
+    }
+
+    fn handle_open_object(
+        &mut self,
+        hdr: [u8; FRAME_HEADER_LEN],
+        stream_id: u64,
+        payload: Vec<u8>,
+    ) -> bool {
+        self.tx = TxState::Header {
+            buf: [0u8; FRAME_HEADER_LEN],
+            len: 0,
+        };
+        let Some((namespace, kind_raw)) = parse_open_object_scope_fields(&payload) else {
+            self.local_replies.extend(make_error_frame(
+                OP_OPEN_OBJECT,
+                stream_id,
+                STATUS_INVALID_FRAME,
+                "malformed OpenObject payload",
+            ));
+            return true;
+        };
+        if namespace != self.scope.namespace() {
+            self.local_replies.extend(make_error_frame(
+                OP_OPEN_OBJECT,
+                stream_id,
+                STATUS_UNAUTHORIZED,
+                "namespace not permitted in sandbox scope",
+            ));
+            return true;
+        }
+        if self.pending_creates.contains_key(&stream_id)
+            || self.pending_creates.len() >= MAX_PENDING_CAPTURES
+        {
+            self.local_replies.extend(make_error_frame(
+                OP_OPEN_OBJECT,
+                stream_id,
+                STATUS_INVALID_FRAME,
+                "duplicate or too many in-flight OpenObject stream ids",
+            ));
+            return true;
+        }
+        self.pending_creates
+            .insert(stream_id, (OP_OPEN_OBJECT, kind_raw));
         self.tx_out.extend(hdr);
         self.tx_out.extend(payload);
         false

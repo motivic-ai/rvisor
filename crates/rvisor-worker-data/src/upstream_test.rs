@@ -25,15 +25,34 @@ fn flush_failure_after_complete_submission_keeps_the_request_sent() {
 
 #[test]
 fn ring_fetch_is_not_classified_as_idempotent_read() {
-    assert!(!is_idempotent_read_opcode(0x0102)); // RingFetch advances reader cursor
-    assert!(!is_idempotent_read_opcode(0x0101)); // RingAppend
-    assert!(!is_idempotent_read_opcode(0x0201)); // QueuePut
-    assert!(!is_idempotent_read_opcode(0x0202)); // QueueGet
-    assert!(!is_idempotent_read_opcode(0x0401)); // CounterAdd
-    assert!(!is_idempotent_read_opcode(0x0501)); // LockAcquire
-    assert!(is_idempotent_read_opcode(0x0002)); // Ping
-    assert!(is_idempotent_read_opcode(0x0301)); // DictGet
-    assert!(is_idempotent_read_opcode(0x0402)); // CounterGet
+    use rvisor_protocol::wire::rvdt::*;
+
+    assert!(!is_idempotent_read_opcode(OP_RING_FETCH)); // RingFetch advances reader cursor
+    assert!(!is_idempotent_read_opcode(OP_RING_SEEK)); // RingSeek mutates reader cursor
+    assert!(!is_idempotent_read_opcode(OP_RING_APPEND));
+    assert!(!is_idempotent_read_opcode(OP_QUEUE_PUT));
+    assert!(!is_idempotent_read_opcode(OP_QUEUE_GET));
+    assert!(!is_idempotent_read_opcode(OP_COUNTER_ADD));
+    assert!(!is_idempotent_read_opcode(OP_LOCK_ACQUIRE));
+
+    for op in [
+        OP_PING,
+        OP_OPEN_OBJECT,
+        OP_OBJECT_SCAN,
+        OP_QUEUE_PEEK,
+        OP_DICT_GET,
+        OP_DICT_SCAN,
+        OP_COUNTER_GET,
+    ] {
+        assert!(
+            is_idempotent_read_opcode(op),
+            "opcode 0x{op:04x} must be classified as idempotent read"
+        );
+        assert!(
+            is_pure_read_opcode(op),
+            "opcode 0x{op:04x} must be classified as pure read"
+        );
+    }
 }
 
 #[test]
@@ -161,4 +180,14 @@ fn validate_rvdt_request_frame_rejects_flag_grant_unknown_flags_and_grant_presen
         validate_rvdt_request_frame(&make_req(0, RVDT_OPCODE_GRANT_PRESENT)),
         Err(WorkerDataError::Protocol(_))
     ));
+
+    let mut non_zero_status = make_req(0, RVDT_OPCODE_PING);
+    non_zero_status[10..12].copy_from_slice(&1u16.to_le_bytes());
+    assert!(
+        matches!(
+            validate_rvdt_request_frame(&non_zero_status),
+            Err(WorkerDataError::Protocol(ref msg)) if msg.contains("status 0")
+        ),
+        "non-zero request status must be rejected"
+    );
 }

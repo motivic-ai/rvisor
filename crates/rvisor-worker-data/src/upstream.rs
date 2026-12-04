@@ -52,6 +52,7 @@ pub const RVDT_FLAG_RESPONSE: u16 = rvisor_protocol::wire::rvdt::FLAG_RESPONSE;
 const RVDT_FLAG_STREAM_END: u16 = rvisor_protocol::wire::rvdt::FLAG_STREAM_END;
 const RVDT_FLAG_GRANT: u16 = rvisor_protocol::wire::rvdt::FLAG_GRANT;
 const RVDT_KNOWN_FLAGS: u16 = rvisor_protocol::wire::rvdt::KNOWN_FLAGS_MASK;
+const RVDT_STATUS_OK: u16 = rvisor_protocol::wire::rvdt::STATUS_OK;
 const RVDT_STATUS_FENCING_TOKEN_STALE: u16 =
     rvisor_protocol::wire::rvdt::STATUS_FENCING_TOKEN_STALE;
 
@@ -100,26 +101,25 @@ pub const fn is_idempotent_read_opcode(opcode: u16) -> bool {
             | OP_PING
             | OP_LIST_OBJECTS
             | OP_BLOB_ROOTS
+            | OP_OPEN_OBJECT
+            | OP_OBJECT_SCAN
             | OP_RING_STATS
             | OP_QUEUE_STATS
+            | OP_QUEUE_PEEK
             | OP_DICT_GET
             | OP_DICT_KEYS
             | OP_DICT_LEN
+            | OP_DICT_SCAN
             | OP_COUNTER_GET
             | OP_LOCK_CHECK
             | OP_FUTURE_AWAIT
     )
 }
 
-/// Opcodes that change nothing: [`is_idempotent_read_opcode`] and four reads that are not
-/// retried. An unusable answer to one of them is a protocol error, not an unknown outcome.
+/// Opcodes that change nothing (identical to [`is_idempotent_read_opcode`]). An unusable answer to
+/// one of them is a protocol error, not an unknown outcome.
 pub const fn is_pure_read_opcode(opcode: u16) -> bool {
-    use rvisor_protocol::wire::rvdt::*;
     is_idempotent_read_opcode(opcode)
-        || matches!(
-            opcode,
-            OP_OPEN_OBJECT | OP_OBJECT_SCAN | OP_QUEUE_PEEK | OP_DICT_SCAN
-        )
 }
 
 /// Configured upstream `rvisor-infra-data` endpoint.
@@ -800,6 +800,12 @@ fn validate_rvdt_request_frame(payload: &[u8]) -> Result<u16, WorkerDataError> {
         return Err(WorkerDataError::Protocol(
             "RVDT request frame must not relay GrantPresent".into(),
         ));
+    }
+    let status = u16::from_le_bytes([payload[10], payload[11]]);
+    if status != RVDT_STATUS_OK {
+        return Err(WorkerDataError::Protocol(format!(
+            "RVDT request frame must have status 0 (got {status})"
+        )));
     }
     let payload_len =
         u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]) as usize;
