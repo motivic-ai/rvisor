@@ -25,11 +25,12 @@ use rvisor_infra_log::raft::{
     WalDurability,
 };
 use rvisor_infra_svid::{
-    DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, PeerPolicy,
-    RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TwoLoopAuthority, build_mtls_client_config,
-    build_mtls_server_config, now_unix_secs,
+    DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, DataGrantIssuer,
+    DataGrantKeyPair, DataGrantVerifier, PeerPolicy, RotatingSvidStore, SvidId, SvidRole,
+    SvidRoleKind, TwoLoopAuthority, build_mtls_client_config, build_mtls_server_config,
+    now_unix_secs,
 };
-use rvisor_protocol::LeaderTerm;
+use rvisor_protocol::{Attempt, DataGrant, LeaderTerm, PlacementEpoch};
 
 const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(10);
 const TRUST_DOMAIN: &str = "rvisor.test";
@@ -129,6 +130,34 @@ fn assert_unauthorized_for_role(err: &DataError, role: &str, forbidden_substring
         assert!(
             !msg.contains(forbidden_substring),
             "Unauthorized message must not echo object name '{forbidden_substring}': {msg}"
+        );
+    }
+}
+
+fn assert_unauthorized_sync(
+    err: &DataError,
+    role: &str,
+    opcode: Opcode,
+    forbidden_substring: &str,
+) {
+    assert_eq!(
+        err.status_code(),
+        StatusCode::Unauthorized,
+        "expected Unauthorized (status 12), got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains(role),
+        "Unauthorized sync message must name role '{role}': {msg}"
+    );
+    assert!(
+        msg.contains(&format!("{opcode:?}")),
+        "Unauthorized sync message must name opcode '{opcode:?}': {msg}"
+    );
+    if !forbidden_substring.is_empty() {
+        assert!(
+            !msg.contains(forbidden_substring),
+            "Unauthorized sync message must not echo object name '{forbidden_substring}': {msg}"
         );
     }
 }
@@ -278,7 +307,7 @@ fn mtls_reserved_namespace_role_rules_all_primitives() {
             }],
         )
         .expect_err("worker sync_dict_delta reserved");
-    assert_unauthorized_for_role(&err, "worker", "functions");
+    assert_unauthorized_sync(&err, "worker", Opcode::SyncDictDelta, "functions");
 
     let err = worker
         .sync_counter_delta(
@@ -292,7 +321,7 @@ fn mtls_reserved_namespace_role_rules_all_primitives() {
             }],
         )
         .expect_err("worker sync_counter_delta reserved");
-    assert_unauthorized_for_role(&err, "worker", "ctrl-counter");
+    assert_unauthorized_sync(&err, "worker", Opcode::SyncCounterDelta, "ctrl-counter");
 
     // `ListObjects("")` as `worker` omits every reserved object and counts only ordinary objects.
     let worker_all = worker.list_objects("", None).expect("worker list all");
@@ -814,18 +843,20 @@ fn mtls_reserved_namespace_role_rules_all_primitives() {
         "autoscaler",
         "",
     );
-    assert_unauthorized_for_role(
+    assert_unauthorized_sync(
         &autoscaler
             .sync_dict_delta(RESERVED_NS, "functions", 2, &[])
             .expect_err("autoscaler sync dict"),
         "autoscaler",
+        Opcode::SyncDictDelta,
         "functions",
     );
-    assert_unauthorized_for_role(
+    assert_unauthorized_sync(
         &autoscaler
             .sync_counter_delta(RESERVED_NS, "ctrl-counter", 2, &[])
             .expect_err("autoscaler sync counter"),
         "autoscaler",
+        Opcode::SyncCounterDelta,
         "ctrl-counter",
     );
 
@@ -2642,4 +2673,199 @@ fn open_object_and_object_scan_role_rules_on_mtls() {
     drop(worker);
     drop(api);
     handle.shutdown();
+}
+
+#[test]
+fn sync_opcodes_restricted_to_data_node_and_unauthenticated() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-sync"),
+    );
+    let svc = Arc::new(DataService::in_memory());
+    let handle = DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&svc), srv_cfg)
+        .expect("bind_tcp_tls")
+        .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+        .spawn();
+    let addr = tcp_addr(handle.bound_addr());
+
+    let connect = |role: &SvidRole| {
+        DataClient::connect_tcp_tls_default_name(addr, make_client_cfg(&authority, role))
+            .expect("connect mtls")
+    };
+
+    let sample_dict_delta = [DictDeltaEntry {
+        key: b"k".to_vec(),
+        deleted: false,
+        hlc_ms: 1_000,
+        logical: 1,
+        region_id: 2,
+        value: b"v".to_vec(),
+    }];
+    let sample_counter_delta = [CounterDeltaSlot {
+        region_id: 2,
+        pos: 7,
+        neg: 0,
+    }];
+
+    // Every non-DataNode SPIFFE role (including api, autoscaler, worker, switch, edge, scheduler,
+    // non-data log, and membership) must be refused on both reserved and ordinary namespaces
+    // without creating any object.
+    let all_roles: &[(&str, SvidRole)] = &[
+        ("api", SvidRole::api(REGION_US, "api-sync")),
+        ("autoscaler", SvidRole::autoscaler(REGION_US, "as-sync")),
+        ("worker", SvidRole::worker(REGION_US, "w-sync")),
+        ("switch", SvidRole::switch(REGION_US, "sw-sync")),
+        ("edge", SvidRole::edge(REGION_US, "edge-sync")),
+        ("scheduler", SvidRole::scheduler(REGION_US, "sched-sync")),
+        ("log", SvidRole::log(REGION_US, "0", "log-sync")),
+        ("membership", SvidRole::membership(REGION_US, "mem-sync")),
+    ];
+    for (role_label, role) in all_roles {
+        let mut cli = connect(role);
+        for ns in ["rvisor.test", "tenant-a"] {
+            let dict_name = format!("sync-dict-{role_label}");
+            let err = cli
+                .sync_dict_delta(ns, &dict_name, 2, &sample_dict_delta)
+                .expect_err("non-DataNode sync_dict_delta must fail");
+            assert_unauthorized_sync(&err, role_label, Opcode::SyncDictDelta, &dict_name);
+
+            let counter_name = format!("sync-counter-{role_label}");
+            let err = cli
+                .sync_counter_delta(ns, &counter_name, 2, &sample_counter_delta)
+                .expect_err("non-DataNode sync_counter_delta must fail");
+            assert_unauthorized_sync(&err, role_label, Opcode::SyncCounterDelta, &counter_name);
+        }
+    }
+
+    // Verify zero objects were created by any refused call.
+    let mut api = connect(&SvidRole::api(REGION_US, "api-check"));
+    assert!(
+        api.list_objects("", None)
+            .expect("api list_objects")
+            .is_empty(),
+        "refused sync calls must not create any objects"
+    );
+
+    // Peer DataNode succeeds on both reserved and ordinary namespaces.
+    let mut peer = connect(&SvidRole::log(REGION_EU, DEFAULT_DATA_SVID_SHARD, "peer-1"));
+    for ns in ["rvisor.test", "tenant-a"] {
+        assert_eq!(
+            peer.sync_dict_delta(ns, "peer-dict", 2, &sample_dict_delta)
+                .expect("DataNode sync_dict_delta"),
+            1
+        );
+        assert_eq!(
+            peer.sync_counter_delta(ns, "peer-counter", 2, &sample_counter_delta)
+                .expect("DataNode sync_counter_delta"),
+            7
+        );
+    }
+    assert_eq!(api.list_objects("", None).unwrap().len(), 4);
+
+    drop(peer);
+    drop(api);
+    handle.shutdown();
+
+    // Caller::Job (worker presenting a valid job grant) is refused on both namespaces without
+    // creating any object.
+    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(11).unwrap());
+    let audience = format!("{TRUST_DOMAIN}/{DEFAULT_DATA_SVID_SHARD}");
+    let grant_svc = Arc::new(DataService::in_memory());
+    assert!(grant_svc.require_grants(
+        DataGrantVerifier::new([issuer.active_public_key()]),
+        audience.clone(),
+    ));
+    let grant_srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-grant-sync"),
+    );
+    let grant_handle =
+        DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&grant_svc), grant_srv_cfg)
+            .expect("bind_tcp_tls grant")
+            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+            .spawn();
+    let grant_addr = tcp_addr(grant_handle.bound_addr());
+
+    let worker_role = SvidRole::worker(REGION_US, "w-grant");
+    let worker_uri = SvidId::from_role(TRUST_DOMAIN, &worker_role)
+        .unwrap()
+        .to_spiffe_uri();
+    let not_after_unix_ms = (now_unix_secs() as u64).saturating_mul(1000) + 3_600_000;
+    let grant = DataGrant {
+        kid: 11,
+        job_id: JobId::new(0, 77),
+        incarnation: 1,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        worker_id: 1,
+        not_after_unix_ms,
+        ephemeral_kinds: 0,
+        audience,
+        namespace: "tenant-a".into(),
+        holder: worker_uri,
+        entries: Vec::new(),
+    };
+    let mut job_client = DataClient::connect_tcp_tls_default_name(
+        grant_addr,
+        make_client_cfg(&authority, &worker_role),
+    )
+    .expect("connect grant worker");
+    let grant_slot = job_client
+        .present_grant(&issuer.issue(&grant).unwrap())
+        .expect("present grant");
+    job_client.act_under_grant(Some(grant_slot));
+
+    for ns in ["rvisor.test", "tenant-a"] {
+        let err = job_client
+            .sync_dict_delta(ns, "job-dict", 2, &sample_dict_delta)
+            .expect_err("Caller::Job sync_dict_delta must fail");
+        assert_eq!(err.status_code(), StatusCode::Unauthorized);
+
+        let err = job_client
+            .sync_counter_delta(ns, "job-counter", 2, &sample_counter_delta)
+            .expect_err("Caller::Job sync_counter_delta must fail");
+        assert_eq!(err.status_code(), StatusCode::Unauthorized);
+    }
+
+    let mut grant_api = DataClient::connect_tcp_tls_default_name(
+        grant_addr,
+        make_client_cfg(&authority, &SvidRole::api(REGION_US, "api-grant-check")),
+    )
+    .expect("connect grant api");
+    assert!(
+        grant_api
+            .list_objects("", None)
+            .expect("grant_api list_objects")
+            .is_empty(),
+        "refused Caller::Job sync calls must not create any objects"
+    );
+    drop(job_client);
+    drop(grant_api);
+    grant_handle.shutdown();
+
+    // Unauthenticated listener (Caller::None) still allows both sync opcodes on both namespaces.
+    let plain_handle = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::new(DataService::in_memory()),
+    )
+    .expect("bind plain tcp")
+    .spawn();
+    let mut plain = DataClient::connect(plain_handle.bound_addr()).expect("connect plain tcp");
+    for ns in ["rvisor.test", "tenant-a"] {
+        assert_eq!(
+            plain
+                .sync_dict_delta(ns, "plain-dict", 2, &sample_dict_delta)
+                .expect("Caller::None sync_dict_delta"),
+            1
+        );
+        assert_eq!(
+            plain
+                .sync_counter_delta(ns, "plain-counter", 2, &sample_counter_delta)
+                .expect("Caller::None sync_counter_delta"),
+            7
+        );
+    }
+    drop(plain);
+    plain_handle.shutdown();
 }

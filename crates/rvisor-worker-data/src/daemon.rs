@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::JobId;
+use rvisor_protocol::{BINARY_VERSION_TAG, JobId};
 use rvisor_ring::{
     PeerCred, RingConfig, RingEndpoint, RingError, RingPair, RingPairConfig, SpinPolicy, peer_cred,
 };
@@ -1913,7 +1913,7 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
     let cli = match parse_cli_args(args)? {
         CliParseOutcome::Help => {
             println!(
-                "rvisor-worker-data (v{})\n\n\
+                "rvisor-worker-data ({BINARY_VERSION_TAG})\n\n\
                  USAGE:\n  \
                  rvisor-worker-data --listen unix://<PATH> [--ring-capacity <BYTES>]\n                     \
                  [--max-msg-len <BYTES>] [--spin-iters <N>]\n                     \
@@ -1924,13 +1924,12 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
                   --tls-trust-domain <DOMAIN> --tls-region <REGION>\n                      \
                   [--tls-shard <SHARD>] [--tls-server-name <SNI>]\n                      \
                   [--tls-reload-interval-ms <MS>]]\n\n\
-                 --tls-reload-interval-ms <MS>  SVID PEM hot-reload poll interval in ms (default: {DEFAULT_SVID_RELOAD_INTERVAL_MS}, 0 disables; SIGHUP always reloads)",
-                env!("CARGO_PKG_VERSION")
+                 --tls-reload-interval-ms <MS>  SVID PEM hot-reload poll interval in ms (default: {DEFAULT_SVID_RELOAD_INTERVAL_MS}, 0 disables; SIGHUP always reloads)"
             );
             return Ok(());
         }
         CliParseOutcome::Version => {
-            println!("rvisor-worker-data {}", env!("CARGO_PKG_VERSION"));
+            println!("rvisor-worker-data {BINARY_VERSION_TAG}");
             return Ok(());
         }
         CliParseOutcome::Run(cli) => cli,

@@ -525,6 +525,8 @@ fn cli_mtls_startup_validation_fails_closed() {
         .arg(REGION_US)
         .arg("--node-id")
         .arg("1")
+        .arg("--durability")
+        .arg("memory")
         .arg("--tls-cert")
         .arg(&pw.cert_path)
         .arg("--tls-key")
@@ -539,6 +541,38 @@ fn cli_mtls_startup_validation_fails_closed() {
         !out.status.success(),
         "worker cert in --node-id Raft mode must exit non-zero"
     );
+
+    // 5. Raft mode without --state-dir and without explicit --durability memory fails loudly.
+    for args in [&["--node-id", "1"][..], &["--raft-node-id=1"][..]] {
+        let out = Command::new(BIN)
+            .args(args)
+            .output()
+            .expect("run raft mode without state-dir or durability");
+        assert!(
+            !out.status.success(),
+            "Raft mode with {args:?} must exit non-zero"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--state-dir") && stderr.contains("--durability memory"),
+            "stderr must explain required --state-dir or --durability memory: {stderr}"
+        );
+    }
+
+    // 6. -V and --version print `rvisor-infra-data <BINARY_VERSION_TAG>` and exit 0.
+    let expected_version = format!(
+        "rvisor-infra-data {}\n",
+        rvisor_protocol::BINARY_VERSION_TAG
+    );
+    for flag in ["-V", "--version"] {
+        let out = Command::new(BIN).arg(flag).output().expect("run --version");
+        assert!(
+            out.status.success(),
+            "{flag} must exit 0: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_version);
+    }
 }
 
 // ============================================================================

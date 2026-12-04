@@ -81,7 +81,7 @@ use super::scope::{
 
 use rvisor_protocol::wire::rvdt::{
     DATA_FRAME_MAGIC, DATA_OBJECT_ID_LOCAL_BIT as LOCAL_OBJECT_ID_BIT, DATA_PROTO_VERSION,
-    FLAG_DURABLE, FLAG_RESPONSE, FLAG_STREAM_END, FRAME_HEADER_LEN, KNOWN_FLAGS_MASK,
+    FLAG_DURABLE, FLAG_GRANT, FLAG_RESPONSE, FLAG_STREAM_END, FRAME_HEADER_LEN, KNOWN_FLAGS_MASK,
     MAX_DATA_FRAME_LEN, OP_CREATE_OR_OPEN, OP_HELLO, OP_PING, OP_QUEUE_ACK, OP_QUEUE_GET,
     OP_QUEUE_NACK, OP_QUEUE_PUT, OP_RING_APPEND, OP_RING_FETCH, OP_RING_SEEK, STATUS_DRAINING,
     STATUS_FENCING_TOKEN_STALE, STATUS_INTERNAL_ERROR, STATUS_INVALID_ARGUMENT,
@@ -670,20 +670,7 @@ impl RelayConn {
 
                         // Semantic header validation: framing is still intact, so we can discard
                         // the body without allocating and reply with InvalidFrame.
-                        let bad_header_msg = if version != DATA_PROTO_VERSION {
-                            Some(format!("unsupported RVDT protocol version {version}"))
-                        } else if (flags & !KNOWN_FLAGS_MASK) != 0 {
-                            Some(format!(
-                                "unknown RVDT frame flags 0x{:04x}",
-                                flags & !KNOWN_FLAGS_MASK
-                            ))
-                        } else if (flags & FLAG_RESPONSE) != 0 {
-                            Some("unexpected FLAG_RESPONSE on guest request".to_owned())
-                        } else if status != STATUS_OK {
-                            Some(format!("non-zero status {status} on guest request"))
-                        } else {
-                            None
-                        };
+                        let bad_header_msg = validate_guest_request_header(version, flags, status);
                         if let Some(msg) = bad_header_msg {
                             let mut reply = Vec::new();
                             append_error_frame(
@@ -2774,6 +2761,25 @@ impl<'a> RvdtReader<'a> {
     }
 }
 
+fn validate_guest_request_header(version: u16, flags: u16, status: u16) -> Option<String> {
+    if version != DATA_PROTO_VERSION {
+        Some(format!("unsupported RVDT protocol version {version}"))
+    } else if (flags & !KNOWN_FLAGS_MASK) != 0 {
+        Some(format!(
+            "unknown RVDT frame flags 0x{:04x}",
+            flags & !KNOWN_FLAGS_MASK
+        ))
+    } else if (flags & FLAG_RESPONSE) != 0 {
+        Some("unexpected FLAG_RESPONSE on guest request".to_owned())
+    } else if (flags & FLAG_GRANT) != 0 {
+        Some("unexpected FLAG_GRANT on guest request".to_owned())
+    } else if status != STATUS_OK {
+        Some(format!("non-zero status {status} on guest request"))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod relay_outcome_tests {
     use super::*;
@@ -2841,5 +2847,57 @@ mod relay_outcome_tests {
         assert!(result.is_none());
         client.close();
         handle.shutdown();
+    }
+
+    #[test]
+    fn validate_upstream_reply_accepts_flag_grant_and_rejects_unknown_flags() {
+        assert_eq!(KNOWN_FLAGS_MASK, 0x003F);
+
+        let req = ParsedHeader {
+            raw_hdr: [0u8; FRAME_HEADER_LEN],
+            flags: FLAG_GRANT,
+            opcode: OP_PING,
+            stream_id: 9,
+        };
+        let make_reply = |flags: u16| -> Vec<u8> {
+            let mut hdr = vec![0u8; FRAME_HEADER_LEN];
+            hdr[0..4].copy_from_slice(&DATA_FRAME_MAGIC);
+            hdr[4..6].copy_from_slice(&DATA_PROTO_VERSION.to_le_bytes());
+            hdr[6..8].copy_from_slice(&flags.to_le_bytes());
+            hdr[8..10].copy_from_slice(&OP_PING.to_le_bytes());
+            hdr[10..12].copy_from_slice(&STATUS_OK.to_le_bytes());
+            hdr[12..20].copy_from_slice(&9u64.to_le_bytes());
+            hdr
+        };
+
+        assert!(validate_upstream_reply(
+            req,
+            &make_reply(FLAG_RESPONSE | FLAG_STREAM_END | FLAG_GRANT)
+        ));
+        for unknown_bit in [0x0040u16, 0x8000u16] {
+            assert!(
+                !validate_upstream_reply(
+                    req,
+                    &make_reply(FLAG_RESPONSE | FLAG_STREAM_END | unknown_bit)
+                ),
+                "unknown flag bit {unknown_bit:#06x} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn guest_request_with_flag_grant_is_rejected_with_invalid_frame() {
+        assert!(validate_guest_request_header(DATA_PROTO_VERSION, 0, STATUS_OK).is_none());
+        let err = validate_guest_request_header(DATA_PROTO_VERSION, FLAG_GRANT, STATUS_OK)
+            .expect("guest request with FLAG_GRANT must be rejected");
+        assert!(err.contains("FLAG_GRANT"), "unexpected error: {err}");
+        for unknown_bit in [0x0040u16, 0x8000u16] {
+            let err = validate_guest_request_header(DATA_PROTO_VERSION, unknown_bit, STATUS_OK)
+                .expect("unknown flag bit must be rejected");
+            assert!(
+                err.contains("unknown RVDT frame flags"),
+                "unexpected error for {unknown_bit:#06x}: {err}"
+            );
+        }
     }
 }

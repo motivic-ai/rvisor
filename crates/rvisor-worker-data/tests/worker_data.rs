@@ -750,6 +750,33 @@ fn cli_run_data_relay_main_help_version_and_exit_after() {
     run_data_relay_main(&["--help".into()]).unwrap();
     run_data_relay_main(&["--version".into()]).unwrap();
 
+    let bin = env!("CARGO_BIN_EXE_rvisor-worker-data");
+    let expected_version = format!(
+        "rvisor-worker-data {}\n",
+        rvisor_protocol::BINARY_VERSION_TAG
+    );
+    for flag in ["-V", "--version"] {
+        let out = Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("run rvisor-worker-data --version");
+        assert!(out.status.success(), "{flag} must exit 0");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_version);
+    }
+    let help = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run rvisor-worker-data --help");
+    assert!(help.status.success(), "--help must exit 0");
+    assert!(
+        String::from_utf8_lossy(&help.stdout).starts_with(&format!(
+            "rvisor-worker-data ({})",
+            rvisor_protocol::BINARY_VERSION_TAG
+        )),
+        "unexpected --help header: {}",
+        String::from_utf8_lossy(&help.stdout)
+    );
+
     let dir = TempTestDir::new("cli");
     let sock = dir.path().join("cli.sock");
     run_data_relay_main(&[

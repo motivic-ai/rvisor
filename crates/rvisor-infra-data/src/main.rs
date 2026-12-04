@@ -34,6 +34,7 @@ use rvisor_infra_svid::{DataGrantVerifier, SvidRoleKind, parse_data_grant_key_fi
 use rvisor_infra_svid::{
     PemReloadOutcome, PemReloadTrigger, PemSvidReloadHandle, PemSvidReloader, spawn_pem_reloader,
 };
+use rvisor_protocol::BINARY_VERSION_TAG;
 
 const PEER_ADDR_FILE_WAIT: Duration = Duration::from_secs(60);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(3_000);
@@ -88,6 +89,12 @@ struct CliArgs {
     raft_max_snapshot_bytes: u64,
 }
 
+enum CliParseOutcome {
+    Help,
+    Version,
+    Run(Box<CliArgs>),
+}
+
 fn usage() -> &'static str {
     "Usage: rvisor-infra-data [OPTIONS]\n\n\
      High-throughput binary RVDT v2 data primitives service.\n\n\
@@ -98,14 +105,15 @@ fn usage() -> &'static str {
        --addr-file <path>               Atomically write the bound client address once listening\n\
        --region <name>                  Local region name (default: local)\n\
        --region-id <u32>                Local numeric region ID (default: 1)\n\
-       --durability <mode>              WAL mode: memory | buffered | fdatasync (default: fdatasync if --state-dir, else memory)\n\
+       --durability <mode>              WAL mode: memory | buffered | fdatasync (default: fdatasync if --state-dir, else memory in standalone mode; Raft mode requires --state-dir or explicit --durability memory)\n\
        --remote-region <name=addr>      Remote regional leader endpoint (repeatable)\n\
        --blob-spill-threshold <bytes>   Large-value blob spill threshold in bytes (default: 65536)\n\
        --max-connections <count>        Maximum concurrent client connections (default: 1024)\n\
        --shutdown-timeout-ms <ms>       How long SIGTERM/SIGINT waits for connections to drain (default: 3000)\n\
+       -V, --version                    Print version and exit\n\
        -h, --help                       Print this help message and exit\n\n\
      Raft replication (one regional group; every member lists every other member):\n\
-       --node-id <u64>                  This node's Raft ID (>= 1); enables Raft mode\n\
+       --raft-node-id <u64>             This node's Raft ID (>= 1); enables Raft mode (alias: --node-id); requires --state-dir or explicit --durability memory\n\
        --raft-listen <host:port>        Raft peer listen address (default: 127.0.0.1:0)\n\
        --raft-addr-file <path>          Atomically write the bound Raft address once listening\n\
        --raft-peer <id>=<raft>[,<client>]  Another member (repeatable); <client> is returned in NotLeader redirects; either address may be @<path> to wait up to 60s for that member's --raft-addr-file / --addr-file\n\
@@ -174,7 +182,7 @@ fn is_unix_endpoint(spec: &str) -> bool {
         || spec.starts_with("./")
 }
 
-fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
+fn parse_args(args: &[String]) -> Result<CliParseOutcome, String> {
     let mut listen = String::from("127.0.0.1:0");
     let mut state_dir: Option<PathBuf> = None;
     let mut blob_dir: Option<PathBuf> = None;
@@ -209,7 +217,10 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     while i < args.len() {
         let raw = &args[i];
         if raw == "-h" || raw == "--help" {
-            return Ok(None);
+            return Ok(CliParseOutcome::Help);
+        }
+        if raw == "-V" || raw == "--version" {
+            return Ok(CliParseOutcome::Version);
         }
 
         let (flag, inline_val) = match raw.split_once('=') {
@@ -252,13 +263,13 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                     }
                 });
             }
-            "--node-id" => {
+            "--raft-node-id" | "--node-id" => {
                 let v = next_val()?;
                 let id = v
                     .parse::<NodeId>()
-                    .map_err(|_| format!("invalid --node-id `{v}`"))?;
+                    .map_err(|_| format!("invalid {flag} `{v}`"))?;
                 if id == 0 {
-                    return Err("--node-id must be >= 1".into());
+                    return Err(format!("{flag} must be >= 1"));
                 }
                 node_id = Some(id);
             }
@@ -366,6 +377,11 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         None => {
             if state_dir.is_some() {
                 DurabilityMode::WalFdatasyncGroupCommit
+            } else if node_id.is_some() {
+                return Err(
+                    "Raft mode (--raft-node-id / --node-id) requires --state-dir <DIR> or explicit --durability memory"
+                        .into(),
+                );
             } else {
                 DurabilityMode::InMemory
             }
@@ -414,7 +430,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                 || raft_lease_margin_ms.is_some()
             {
                 return Err(
-                    "--raft-listen, --raft-addr-file, --raft-peer, --raft-lease-reads, --no-raft-lease-reads and --raft-lease-margin-ms require --node-id"
+                    "--raft-listen, --raft-addr-file, --raft-peer, --raft-lease-reads, --no-raft-lease-reads and --raft-lease-margin-ms require --raft-node-id / --node-id"
                         .into(),
                 );
             }
@@ -512,7 +528,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         );
     }
 
-    Ok(Some(CliArgs {
+    Ok(CliParseOutcome::Run(Box::new(CliArgs {
         listen,
         state_dir,
         blob_dir,
@@ -529,7 +545,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         shutdown_timeout,
         raft_compact_bytes,
         raft_max_snapshot_bytes,
-    }))
+    })))
 }
 
 /// Resolve an address spec: a literal address, or `@<path>` naming an addr file that another
@@ -691,9 +707,16 @@ fn stop_on_signals(stop: &Arc<AtomicBool>, limit: Duration) -> Result<(), String
 
 fn run() -> Result<(), String> {
     let raw_args: Vec<String> = env::args().skip(1).collect();
-    let Some(cli) = parse_args(&raw_args)? else {
-        print!("{}", usage());
-        return Ok(());
+    let cli = match parse_args(&raw_args)? {
+        CliParseOutcome::Help => {
+            print!("{}", usage());
+            return Ok(());
+        }
+        CliParseOutcome::Version => {
+            println!("rvisor-infra-data {BINARY_VERSION_TAG}");
+            return Ok(());
+        }
+        CliParseOutcome::Run(cli) => *cli,
     };
     let mtls = match cli.tls {
         Some(ref tls) => Some(
@@ -877,9 +900,62 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Option<CliArgs>, String> {
+    fn parse_outcome(args: &[&str]) -> Result<CliParseOutcome, String> {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         parse_args(&owned)
+    }
+
+    fn parse(args: &[&str]) -> Result<Option<CliArgs>, String> {
+        match parse_outcome(args)? {
+            CliParseOutcome::Help | CliParseOutcome::Version => Ok(None),
+            CliParseOutcome::Run(cli) => Ok(Some(*cli)),
+        }
+    }
+
+    #[test]
+    fn parse_args_version_and_help() {
+        assert!(matches!(
+            parse_outcome(&["-V"]),
+            Ok(CliParseOutcome::Version)
+        ));
+        assert!(matches!(
+            parse_outcome(&["--version"]),
+            Ok(CliParseOutcome::Version)
+        ));
+        assert!(matches!(parse_outcome(&["-h"]), Ok(CliParseOutcome::Help)));
+        assert!(matches!(
+            parse_outcome(&["--help"]),
+            Ok(CliParseOutcome::Help)
+        ));
+    }
+
+    #[test]
+    fn raft_mode_requires_state_dir_or_explicit_memory_durability() {
+        let err = parse(&["--node-id", "1"]).err().unwrap();
+        assert!(err.contains("--state-dir"), "{err}");
+        assert!(err.contains("--durability memory"), "{err}");
+
+        let err = parse(&["--raft-node-id=1"]).err().unwrap();
+        assert!(err.contains("--state-dir"), "{err}");
+        assert!(err.contains("--durability memory"), "{err}");
+
+        let mem = parse(&["--node-id", "1", "--durability", "memory"])
+            .expect("explicit memory durability")
+            .unwrap();
+        assert_eq!(mem.durability, DurabilityMode::InMemory);
+        assert_eq!(mem.raft.unwrap().node_id, 1);
+
+        let inline = parse(&["--raft-node-id=1", "--durability=memory"])
+            .expect("inline --raft-node-id and --durability")
+            .unwrap();
+        assert_eq!(inline.durability, DurabilityMode::InMemory);
+        assert_eq!(inline.raft.unwrap().node_id, 1);
+
+        let disk = parse(&["--raft-node-id=2", "--state-dir=/tmp/raft-state"])
+            .expect("raft with state-dir defaults to fdatasync")
+            .unwrap();
+        assert_eq!(disk.durability, DurabilityMode::WalFdatasyncGroupCommit);
+        assert_eq!(disk.raft.unwrap().node_id, 2);
     }
 
     #[test]
@@ -900,21 +976,29 @@ mod tests {
 
     #[test]
     fn raft_lease_flags_default_and_validation() {
-        let cli = parse(&["--node-id", "1"])
+        let cli = parse(&["--node-id", "1", "--durability", "memory"])
             .expect("default raft args")
             .unwrap();
         let raft = cli.raft.expect("raft config");
         assert!(raft.lease_reads);
         assert_eq!(raft.lease_margin_ms, DEFAULT_LEASE_MARGIN_MS);
 
-        let cli = parse(&["--node-id", "1", "--no-raft-lease-reads"])
-            .expect("disable lease reads")
-            .unwrap();
+        let cli = parse(&[
+            "--node-id",
+            "1",
+            "--durability",
+            "memory",
+            "--no-raft-lease-reads",
+        ])
+        .expect("disable lease reads")
+        .unwrap();
         assert!(!cli.raft.unwrap().lease_reads);
 
         let cli = parse(&[
             "--node-id",
             "1",
+            "--durability",
+            "memory",
             "--raft-lease-reads",
             "--raft-lease-margin-ms",
             "20",
@@ -926,17 +1010,29 @@ mod tests {
         assert_eq!(raft.lease_margin_ms, 20);
 
         // Margin below MIN_LEASE_MARGIN_MS or >= DEFAULT_ELECTION_TIMEOUT_MIN_MS is rejected.
-        assert!(parse(&["--node-id", "1", "--raft-lease-margin-ms", "1"]).is_err());
         assert!(
             parse(&[
                 "--node-id",
                 "1",
+                "--durability",
+                "memory",
+                "--raft-lease-margin-ms",
+                "1"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--node-id",
+                "1",
+                "--durability",
+                "memory",
                 "--raft-lease-margin-ms",
                 &DEFAULT_ELECTION_TIMEOUT_MIN_MS.to_string(),
             ])
             .is_err()
         );
-        // Raft lease flags require --node-id.
+        // Raft lease flags require --raft-node-id / --node-id.
         assert!(parse(&["--no-raft-lease-reads"]).is_err());
         assert!(parse(&["--raft-lease-margin-ms", "30"]).is_err());
     }

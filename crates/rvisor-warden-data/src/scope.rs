@@ -19,7 +19,7 @@ use rvisor_protocol::FencingToken;
 use super::guardian::{DEFAULT_SAFETY_MARGIN, HeldLeaseRecord, LeaseGuardian, LeaseKind};
 
 use rvisor_protocol::wire::rvdt::{
-    DATA_FRAME_MAGIC, DATA_PROTO_VERSION, FLAG_CANCEL, FLAG_RESPONSE, FLAG_STREAM_END,
+    DATA_FRAME_MAGIC, DATA_PROTO_VERSION, FLAG_CANCEL, FLAG_GRANT, FLAG_RESPONSE, FLAG_STREAM_END,
     FRAME_HEADER_LEN, KNOWN_FLAGS_MASK, MAX_DATA_FRAME_LEN, OP_CANCEL_STREAM, OP_CLOSE_SESSION,
     OP_CREATE_OR_OPEN, OP_HEARTBEAT_SESSION, OP_HELLO, OP_LOCK_ACQUIRE, OP_LOCK_RELEASE,
     OP_LOCK_RENEW, OP_OPEN_SESSION, OP_PING, STATUS_INVALID_ARGUMENT, STATUS_INVALID_FRAME,
@@ -972,7 +972,7 @@ impl ConnFilter {
         if magic != DATA_FRAME_MAGIC
             || version != DATA_PROTO_VERSION
             || (flags & !KNOWN_FLAGS_MASK) != 0
-            || (flags & FLAG_RESPONSE) != 0
+            || (flags & (FLAG_RESPONSE | FLAG_GRANT)) != 0
             || payload_len > MAX_DATA_FRAME_LEN
         {
             let sid = if magic == DATA_FRAME_MAGIC {
@@ -1475,12 +1475,14 @@ pub(crate) fn read_and_observe(
 
 /// Action returned by [`UpstreamFrameFilter::check_upstream_request`] for one validated
 /// synchronous `RVDT` v2 request frame.
+#[derive(Debug)]
 pub(crate) struct UpstreamRequestAction {
     /// Target `object_id` hint for `WardenDataClient::upstream_relay` (`0` when not object-scoped).
     pub(crate) target_object_id: u64,
     pending: Option<PendingUpstreamCapture>,
 }
 
+#[derive(Debug)]
 enum PendingUpstreamCapture {
     Create { stream_id: u64, kind_raw: u8 },
     Session { stream_id: u64 },
@@ -1524,7 +1526,7 @@ impl UpstreamFrameFilter {
         if magic != DATA_FRAME_MAGIC
             || version != DATA_PROTO_VERSION
             || (flags & !KNOWN_FLAGS_MASK) != 0
-            || (flags & FLAG_RESPONSE) != 0
+            || (flags & (FLAG_RESPONSE | FLAG_GRANT)) != 0
             || payload_len > MAX_DATA_FRAME_LEN as usize
             || FRAME_HEADER_LEN.checked_add(payload_len) != Some(raw_frame.len())
         {
@@ -1794,6 +1796,45 @@ impl UpstreamFrameFilter {
         let need = capture.target_len();
         if payload.len() >= need {
             apply_capture(capture, &payload[..need], scope);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ping_request(flags: u16) -> Vec<u8> {
+        let mut frame = vec![0u8; FRAME_HEADER_LEN];
+        frame[0..4].copy_from_slice(&DATA_FRAME_MAGIC);
+        frame[4..6].copy_from_slice(&DATA_PROTO_VERSION.to_le_bytes());
+        frame[6..8].copy_from_slice(&flags.to_le_bytes());
+        frame[8..10].copy_from_slice(&OP_PING.to_le_bytes());
+        frame[12..20].copy_from_slice(&1u64.to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn check_upstream_request_rejects_flag_grant_and_unknown_flags() {
+        assert_eq!(KNOWN_FLAGS_MASK, 0x003F);
+        let scope = ScopeState::new(DataScope::new("tenant-a"));
+
+        assert!(
+            UpstreamFrameFilter::check_upstream_request(&scope, &make_ping_request(0)).is_ok(),
+            "valid guest request flags must be accepted"
+        );
+
+        for rejected_bit in [FLAG_GRANT, 0x0040u16, 0x8000u16] {
+            let err_frame = UpstreamFrameFilter::check_upstream_request(
+                &scope,
+                &make_ping_request(rejected_bit),
+            )
+            .expect_err("FLAG_GRANT and unknown flag bits must be rejected on guest requests");
+            let status = u16::from_le_bytes([err_frame[10], err_frame[11]]);
+            assert_eq!(
+                status, STATUS_INVALID_FRAME,
+                "flag bit {rejected_bit:#06x} must return STATUS_INVALID_FRAME"
+            );
         }
     }
 }

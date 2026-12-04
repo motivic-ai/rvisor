@@ -19,8 +19,9 @@ use rustls::{ClientConfig, ServerConfig};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::proto::{BinReader, BinWriter, Opcode};
 use rvisor_infra_data::{
-    BoundAddress, Consistency, CreateOrOpenReq, DataClient, DataError, DataServer, DataService,
-    DataServiceConfig, LocalWalDataLog, LockMode, ObjectKind, StatusCode, SystemClock,
+    BoundAddress, Consistency, CreateOrOpenReq, DEFAULT_DATA_SVID_SHARD, DataClient, DataError,
+    DataServer, DataService, DataServiceConfig, LocalWalDataLog, LockMode, ObjectKind, StatusCode,
+    SystemClock,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, PeerPolicy,
@@ -644,9 +645,9 @@ fn mtls_zero_downtime_two_loop_key_rotation_live_server() {
 fn mtls_cross_region_crdt_sync_and_global_forwarding() {
     let authority = new_authority();
 
-    let role_us = SvidRole::log("us-west", "data", "us-node-1");
-    let role_eu = SvidRole::log("eu-west", "data", "eu-node-1");
-    let role_ap = SvidRole::log("ap-south", "data", "ap-node-1");
+    let role_us = SvidRole::log("us-west", DEFAULT_DATA_SVID_SHARD, "us-node-1");
+    let role_eu = SvidRole::log("eu-west", DEFAULT_DATA_SVID_SHARD, "eu-node-1");
+    let role_ap = SvidRole::log("ap-south", DEFAULT_DATA_SVID_SHARD, "ap-node-1");
     let role_client_us = SvidRole::worker("us-west", "worker-us");
     let role_client_eu = SvidRole::worker("eu-west", "worker-eu");
 
@@ -706,6 +707,7 @@ fn mtls_cross_region_crdt_sync_and_global_forwarding() {
     });
     let srv_us = DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&svc_us), srv_us_cfg)
         .expect("bind us-west")
+        .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
         .spawn();
     let addr_us = tcp_addr(srv_us.bound_addr());
 
@@ -720,6 +722,7 @@ fn mtls_cross_region_crdt_sync_and_global_forwarding() {
     });
     let srv_eu = DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&svc_eu), srv_eu_cfg)
         .expect("bind eu-west")
+        .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
         .spawn();
     let addr_eu = tcp_addr(srv_eu.bound_addr());
 
