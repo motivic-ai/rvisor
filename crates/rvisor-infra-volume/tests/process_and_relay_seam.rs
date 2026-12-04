@@ -1990,3 +1990,439 @@ fn oversized_extents_publish_and_readback_through_pager_relay() {
     drop(mount_a);
     pager.shutdown();
 }
+
+#[repr(C, align(4096))]
+#[derive(Clone)]
+struct SeamAlignedPage([u8; 4096]);
+
+struct SeamTestHost {
+    next_id: AtomicU64,
+    monotonic_ns: AtomicU64,
+    regions: Mutex<std::collections::HashMap<rvisor_kernel_core::RegionId, Box<[SeamAlignedPage]>>>,
+}
+
+impl SeamTestHost {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            monotonic_ns: AtomicU64::new(1_000_000_000),
+            regions: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+impl rvisor_kernel_core::Host for SeamTestHost {
+    fn page_size(&self) -> usize {
+        4096
+    }
+
+    fn alloc_region(
+        &self,
+        len: usize,
+    ) -> Result<rvisor_kernel_core::HostRegion, rvisor_kernel_core::HostError> {
+        if len == 0 {
+            return Err(rvisor_kernel_core::HostError::InvalidArgument);
+        }
+        let pages = len.div_ceil(4096);
+        let actual_len = pages * 4096;
+        let backing = vec![SeamAlignedPage([0u8; 4096]); pages].into_boxed_slice();
+        let base = backing.as_ptr() as usize;
+        let id = rvisor_kernel_core::RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        self.regions.lock().unwrap().insert(id, backing);
+        Ok(rvisor_kernel_core::HostRegion {
+            id,
+            base,
+            len: actual_len,
+        })
+    }
+
+    fn alloc_backing(
+        &self,
+        len: usize,
+    ) -> Result<rvisor_kernel_core::HostRegion, rvisor_kernel_core::HostError> {
+        self.alloc_region(len)
+    }
+
+    fn map_readonly_private(
+        &self,
+        _source_id: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<rvisor_kernel_core::HostRegion, rvisor_kernel_core::HostError> {
+        Err(rvisor_kernel_core::HostError::Unsupported)
+    }
+
+    fn release_region(
+        &self,
+        region: rvisor_kernel_core::RegionId,
+    ) -> Result<(), rvisor_kernel_core::HostError> {
+        self.regions
+            .lock()
+            .unwrap()
+            .remove(&region)
+            .ok_or(rvisor_kernel_core::HostError::NotFound)?;
+        Ok(())
+    }
+
+    fn discard_pages(
+        &self,
+        _region: rvisor_kernel_core::RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Result<(), rvisor_kernel_core::HostError> {
+        Ok(())
+    }
+
+    fn dirty_pages(
+        &self,
+        _region: rvisor_kernel_core::RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+        _bitmap_out: &mut [u64],
+    ) -> Result<usize, rvisor_kernel_core::HostError> {
+        Err(rvisor_kernel_core::HostError::Unsupported)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), rvisor_kernel_core::HostError> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        Ok(())
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        self.monotonic_ns.fetch_add(1_000_000, Ordering::AcqRel)
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.monotonic_nanos()
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        1_750_000_000_000_000_000u64.saturating_add(self.monotonic_nanos())
+    }
+
+    fn write_console(&self, _bytes: &[u8]) {}
+}
+
+fn ensure_seam_test_host() {
+    static HOST: std::sync::OnceLock<SeamTestHost> = std::sync::OnceLock::new();
+    let h = HOST.get_or_init(SeamTestHost::new);
+    let _ = rvisor_kernel_core::init_host(h);
+}
+
+#[test]
+fn volume_fs_recall_retry_end_to_end_through_pager_relay_and_real_volume_process() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
+
+    use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags as FsOpenFlags, Vfs};
+    use rvisor_kernel_table::QuiescenceDomain;
+    use rvisor_warden_volume::{VolumeFs, VolumeFsConfig, VolumeFsRegistry};
+
+    ensure_seam_test_host();
+
+    let tmp = TempDir::new("vfs-recall-retry");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    let cache_dir = tmp.path().join("pager-cache");
+    let addr_file = tmp.path().join("volume.addr");
+    let pager_sock = tmp.path().join("pager.sock");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    // 1. Spawn the real `rvisor-infra-volume` binary.
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let _child_guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let announced = line
+        .trim()
+        .strip_prefix("listening=")
+        .expect("stdout must start with listening=");
+    let vol_addr: SocketAddr = announced.parse().expect("valid SocketAddr");
+
+    let volume_id = 420u64;
+    let mut admin_vol = VolumeClient::connect_tcp(vol_addr).unwrap();
+    let create_resp = admin_vol
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id,
+                config: VolumeConfig {
+                    tenant_id: 9,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+        .unwrap();
+    assert!(matches!(create_resp, VolumeResponse::VolumeCreated { .. }));
+
+    // 2. Start PagerDaemon wired to the real volume service.
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+        .unwrap()
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).unwrap(),
+        ));
+    let job_a = JobId::new(4, 201);
+    let job_b = JobId::new(4, 202);
+    pager
+        .register_sandbox(
+            SandboxRegistration::new(job_a, 9, PlacementEpoch(1))
+                .with_volume_allowlist(vec![volume_id]),
+        )
+        .unwrap();
+    pager
+        .register_sandbox(
+            SandboxRegistration::new(job_b, 9, PlacementEpoch(1))
+                .with_volume_allowlist(vec![volume_id]),
+        )
+        .unwrap();
+    pager.bind_unix(&pager_sock).unwrap();
+
+    // 3. Connect two SharedVolumeMounts through PagerDaemon relay and mount both as VolumeFs.
+    let make_mount = |job_id: JobId| {
+        let client = Arc::new(Mutex::new(
+            PagerClient::connect_unix(job_id, &pager_sock).unwrap(),
+        ));
+        let tx_client = Arc::clone(&client);
+        let transport = RelayVolumeTransport::new(volume_id, move |vid, seq, frame| {
+            let mut c = tx_client.lock().unwrap_or_else(|e| e.into_inner());
+            c.volume_relay_call(vid, seq, frame)
+                .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+        });
+        let uploader = PagerBlobBridge {
+            client: Arc::clone(&client),
+        };
+        let reader_bridge = PagerBlobBridge { client };
+        Arc::new(
+            SharedVolumeMount::mount(
+                MountConfig::new(volume_id, job_id, PlacementEpoch(1)),
+                transport,
+                uploader,
+                reader_bridge,
+            )
+            .unwrap(),
+        )
+    };
+
+    let mount_a = make_mount(job_a);
+    let mount_b = make_mount(job_b);
+
+    let make_vfs = || {
+        let domain = QuiescenceDomain::new();
+        let thread = domain.register();
+        let vfs = Vfs::new(Arc::clone(&domain)).unwrap();
+        let root_mem =
+            MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+        vfs.mount_root(&thread, root_mem.filesystem(), MountFlags::EMPTY)
+            .unwrap();
+        let ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+        let fds = FdTable::with_default_limit();
+        vfs.mkdir(&thread, ctx, b"/vol", 0o755).unwrap();
+        (domain, thread, vfs, root_mem, ctx, fds)
+    };
+
+    let (_dom_a, thread_a, vfs_a, _mem_a, ctx_a, fds_a) = make_vfs();
+    let (_dom_b, thread_b, vfs_b, _mem_b, ctx_b, fds_b) = make_vfs();
+
+    let handle_a = VolumeFs::mount_shared_at(
+        &vfs_a,
+        &thread_a,
+        ctx_a,
+        b"/vol",
+        Arc::clone(&mount_a),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        VolumeFsRegistry::global(),
+    )
+    .unwrap();
+    let _handle_b = VolumeFs::mount_shared_at(
+        &vfs_b,
+        &thread_b,
+        ctx_b,
+        b"/vol",
+        Arc::clone(&mount_b),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        VolumeFsRegistry::global(),
+    )
+    .unwrap();
+
+    // 4. Spawn a 25 ms recall poll loop on Mount A with RAII stop+join guard.
+    struct PollerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for PollerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let handled = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let handled_bg = Arc::clone(&handled);
+    let vol_fs_a = Arc::clone(handle_a.volume_fs());
+    let _poller = PollerGuard {
+        stop,
+        handle: Some(std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Ok(outcomes) = vol_fs_a.poll_and_handle_recalls(true)
+                    && !outcomes.is_empty()
+                {
+                    handled_bg.fetch_add(outcomes.len(), Ordering::AcqRel);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })),
+    };
+
+    // 5. File lease contention: Mount A opens and writes `/vol/contend.txt` (holding Exclusive),
+    //    Mount B opens for WRONLY with ZERO EAGAIN errors.
+    let fd_a = vfs_a
+        .open(
+            &thread_a,
+            ctx_a,
+            &fds_a,
+            b"/vol/contend.txt",
+            FsOpenFlags::CREAT | FsOpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    vfs_a
+        .write(&thread_a, &fds_a, fd_a, b"payload-from-a")
+        .unwrap();
+
+    let fd_b = vfs_b
+        .open(
+            &thread_b,
+            ctx_b,
+            &fds_b,
+            b"/vol/contend.txt",
+            FsOpenFlags::WRONLY,
+            0,
+        )
+        .expect("Mount B open(WRONLY) must retry transparently across real file lease recall");
+    vfs_b
+        .write(&thread_b, &fds_b, fd_b, b"updated-by-b!!")
+        .unwrap();
+    vfs_b.close(&thread_b, &fds_b, fd_b).unwrap();
+
+    let rfd_b = vfs_b
+        .open(
+            &thread_b,
+            ctx_b,
+            &fds_b,
+            b"/vol/contend.txt",
+            FsOpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let n = vfs_b.read(&thread_b, &fds_b, rfd_b, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"updated-by-b!!");
+    vfs_b.close(&thread_b, &fds_b, rfd_b).unwrap();
+
+    // 6. Dir lease contention: Mount A holds a dir lease on `/vol/work` with a buffered file;
+    //    Mount B performs create, mkdir, rename, and unlink with ZERO EAGAIN errors.
+    vfs_a.mkdir(&thread_a, ctx_a, b"/vol/work", 0o755).unwrap();
+    let work_ino = handle_a
+        .resolve_vol_ino(vfs_a.stat(&thread_a, ctx_a, b"/vol/work").unwrap().ino)
+        .unwrap();
+    mount_a.acquire_dir_lease(work_ino).unwrap();
+    let fd_dir_a = vfs_a
+        .open(
+            &thread_a,
+            ctx_a,
+            &fds_a,
+            b"/vol/work/from_a.txt",
+            FsOpenFlags::CREAT | FsOpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    vfs_a
+        .write(&thread_a, &fds_a, fd_dir_a, b"from-a-dir-lease")
+        .unwrap();
+    vfs_a.close(&thread_a, &fds_a, fd_dir_a).unwrap();
+
+    let fd_create_b = vfs_b
+        .open(
+            &thread_b,
+            ctx_b,
+            &fds_b,
+            b"/vol/work/from_b.txt",
+            FsOpenFlags::CREAT | FsOpenFlags::WRONLY,
+            0o644,
+        )
+        .expect("Mount B create must retry transparently across real dir lease recall");
+    vfs_b
+        .write(&thread_b, &fds_b, fd_create_b, b"b-data")
+        .unwrap();
+    vfs_b.close(&thread_b, &fds_b, fd_create_b).unwrap();
+
+    mount_a.acquire_dir_lease(work_ino).unwrap();
+    vfs_b
+        .mkdir(&thread_b, ctx_b, b"/vol/work/sub", 0o755)
+        .expect("Mount B mkdir must retry transparently across real dir lease recall");
+
+    mount_a.acquire_dir_lease(work_ino).unwrap();
+    vfs_b
+        .rename(
+            &thread_b,
+            ctx_b,
+            b"/vol/work/from_b.txt",
+            b"/vol/work/renamed_b.txt",
+            0,
+        )
+        .expect("Mount B rename must retry transparently across real dir lease recall");
+
+    mount_a.acquire_dir_lease(work_ino).unwrap();
+    vfs_b
+        .unlink(&thread_b, ctx_b, b"/vol/work/renamed_b.txt")
+        .expect("Mount B unlink must retry transparently across real dir lease recall");
+
+    // Verify Mount B observes Mount A's flushed dir-lease file.
+    let rfd_dir = vfs_b
+        .open(
+            &thread_b,
+            ctx_b,
+            &fds_b,
+            b"/vol/work/from_a.txt",
+            FsOpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let n2 = vfs_b.read(&thread_b, &fds_b, rfd_dir, &mut buf).unwrap();
+    assert_eq!(&buf[..n2], b"from-a-dir-lease");
+    vfs_b.close(&thread_b, &fds_b, rfd_dir).unwrap();
+
+    assert!(
+        handled.load(Ordering::Acquire) >= 2,
+        "Mount A recall poller must have handled file and dir recalls against real service"
+    );
+
+    let _ = vfs_a.close(&thread_a, &fds_a, fd_a);
+}
