@@ -10012,9 +10012,13 @@ impl DataService {
                 let session_id = if ephemeral { req.session_id } else { 0 };
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
                 cat.next_object_id = cat.next_object_id.max(next_object_id);
-                if cat.by_id.contains_key(&object_id) {
-                    return Ok(());
-                }
+                let replacing_provisional = match cat.by_id.get(&object_id) {
+                    Some(existing) if existing.logged_in_wal_fast.load(Ordering::Acquire) => {
+                        return Ok(());
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
                 if session_id != 0
                     && let Err(err) = self
                         .sessions
@@ -10032,6 +10036,27 @@ impl DataService {
                         SessionReplayMode::LocalCompactedPrefix => {}
                     }
                 }
+                let evicted_provisional = if replacing_provisional {
+                    let prev = cat.by_id.remove(&object_id).expect("checked above");
+                    if !prev.meta.ephemeral
+                        && cat.get_by_name(&prev.meta.namespace, &prev.meta.name) == Some(object_id)
+                    {
+                        cat.remove_by_name(&prev.meta.namespace, &prev.meta.name);
+                    }
+                    if prev.meta.ephemeral
+                        && prev.meta.session_id != 0
+                        && prev.meta.session_id != session_id
+                    {
+                        self.sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .detach_ephemeral(prev.meta.session_id, object_id);
+                    }
+                    self.reaper.retire(&prev);
+                    Some(prev)
+                } else {
+                    None
+                };
                 let durable_default = req.durable_default || req.kind.always_durable();
                 if durable_default {
                     self.any_durable_default.store(true, Ordering::Relaxed);
@@ -10066,6 +10091,11 @@ impl DataService {
                 cat.by_id.insert(object_id, entry);
                 if !ephemeral {
                     cat.insert_by_name(&req.namespace, req.name, object_id);
+                }
+                drop(cat);
+                if let Some(prev) = evicted_provisional {
+                    prev.retire_resynced();
+                    prev.close_and_wake();
                 }
             }
             WAL_CMD_SESSION_OPEN => {
@@ -10151,9 +10181,11 @@ impl DataService {
                 let Some(entry) = cat.by_id.remove(&object_id) else {
                     return Ok(());
                 };
-                if !entry.meta.ephemeral {
+                if !entry.meta.ephemeral
+                    && cat.get_by_name(&entry.meta.namespace, &entry.meta.name) == Some(object_id)
+                {
                     cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
-                } else if entry.meta.session_id != 0 {
+                } else if entry.meta.ephemeral && entry.meta.session_id != 0 {
                     self.sessions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
