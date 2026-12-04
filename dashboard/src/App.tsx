@@ -91,6 +91,18 @@ function deriveSandboxSummary(sandboxes: readonly RawSandbox[]): SandboxSummary 
   };
 }
 
+function deriveWorkersSummary(workers: readonly WorkersResponse['workers'][number][]) {
+  let ready = 0;
+  let draining = 0;
+  let reclaimable = 0;
+  for (const w of workers) {
+    if (w.draining || w.state === 'draining') draining += 1;
+    else ready += 1;
+    if (w.reclaimable) reclaimable += 1;
+  }
+  return { total: workers.length, ready, draining, reclaimable };
+}
+
 async function fetchJsonWithBytes(url: string, signal: AbortSignal): Promise<FetchBytesResult> {
   const sent = epochNow();
   try {
@@ -319,7 +331,8 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
 
     try {
       if (view === 'sandboxes') {
-        const allSandboxes: RawSandbox[] = [];
+        let singlePageSandboxes: RawSandbox[] | null = null;
+        let combinedSandboxes: RawSandbox[] | null = null;
         let summary: SandboxSummary | undefined;
         let totalBytes = 0;
         let firstSent = epochNow();
@@ -358,7 +371,16 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
             return;
           }
           const data = parsedObj as unknown as SandboxesResponse;
-          allSandboxes.push(...data.sandboxes);
+          if (page === 0) {
+            singlePageSandboxes = data.sandboxes;
+          } else {
+            if (combinedSandboxes === null) {
+              combinedSandboxes = singlePageSandboxes ? singlePageSandboxes.slice() : [];
+            }
+            for (let i = 0; i < data.sandboxes.length; i++) {
+              combinedSandboxes.push(data.sandboxes[i]);
+            }
+          }
           if (data.summary) {
             summary = data.summary;
           }
@@ -372,6 +394,7 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
           nextCursor = rawNext;
         }
 
+        const allSandboxes = combinedSandboxes ?? singlePageSandboxes ?? [];
         const effectiveSummary = summary ?? deriveSandboxSummary(allSandboxes);
         const { addedIds } = store.applySnapshot(allSandboxes, effectiveSummary);
         const applied = epochNow();
@@ -437,8 +460,11 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
           return;
         }
         const parsed = parsedObj as unknown as WorkersResponse;
+        const normalizedWorkers: WorkersResponse = parsed.summary
+          ? parsed
+          : { ...parsed, summary: deriveWorkersSummary(parsed.workers) };
         setWorkersForbidden(false);
-        setWorkersData(parsed);
+        setWorkersData(normalizedWorkers);
         const readMs = Date.now();
         lastGoodReadMsRef.current.workers = readMs;
         const applied = epochNow();
