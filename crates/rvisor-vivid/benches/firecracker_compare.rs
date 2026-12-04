@@ -138,6 +138,7 @@ mod bench {
         pss_kib: u64,
         pss_anon_kib: u64,
         pss_file_kib: u64,
+        pss_shmem_kib: u64,
         rss_kib: u64,
         vm_hwm_kib: u64,
     }
@@ -215,6 +216,8 @@ mod bench {
                     out.pss_anon_kib = val;
                 } else if let Some(val) = parse_kib_field(line, "Pss_File:") {
                     out.pss_file_kib = val;
+                } else if let Some(val) = parse_kib_field(line, "Pss_Shmem:") {
+                    out.pss_shmem_kib = val;
                 } else if let Some(val) = parse_kib_field(line, "Rss:") {
                     out.rss_kib = val;
                 }
@@ -334,9 +337,12 @@ mod bench {
         }
     }
 
-    /// Evicts `path` from the host page cache via GNU coreutils `dd iflag=nocache`
+    /// Syncs and evicts `path` from the host page cache via GNU coreutils `dd iflag=nocache`
     /// (`posix_fadvise(..., POSIX_FADV_DONTNEED)`) without requiring `unsafe` or root.
     fn evict_page_cache(path: &Path) {
+        if let Ok(f) = OpenOptions::new().read(true).open(path) {
+            let _ = f.sync_all();
+        }
         let mut if_arg = std::ffi::OsString::from("if=");
         if_arg.push(path.as_os_str());
         let status = Command::new("dd")
@@ -514,7 +520,7 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
                 ram_bytes,
                 vcpus: 1,
                 initrd: None,
-                extra_cmdline: String::from("init=/sbin/vivid-init"),
+                extra_cmdline: String::from("quiet init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: CONSOLE_OUT_CAP,
                     input_capacity: CONSOLE_IN_CAP,
@@ -535,7 +541,9 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
                 ram_bytes,
                 vcpus: 1,
                 initrd: None,
-                extra_cmdline: String::from("init=/sbin/rvisor-vivid-agent rvisor.agent=/dev/hvc1"),
+                extra_cmdline: String::from(
+                    "quiet init=/sbin/rvisor-vivid-agent rvisor.agent=/dev/hvc1",
+                ),
                 console: ConsoleConfig {
                     output_capacity: CONSOLE_OUT_CAP,
                     input_capacity: CONSOLE_IN_CAP,
@@ -561,7 +569,8 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
             }
         }
 
-        /// Waits for `marker` appearing at or after `cursor` in the console snapshot, returning
+        /// Waits for `marker` appearing at or after `cursor` in the console snapshot using
+        /// `ConsoleOutput`'s condition-variable wakeups, returning
         /// `(slice_between_cursor_and_marker, new_cursor)`.
         fn wait_console_marker(
             machine: &X86_64Machine,
@@ -570,24 +579,29 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
             deadline: Instant,
         ) -> (String, usize) {
             let out = machine.console_output();
-            loop {
+            if !out.wait_for(marker, deadline) {
                 let snap = out.snapshot();
-                let start = cursor.min(snap.len());
-                let slice = &snap[start..];
-                if let Some(pos) = slice.windows(marker.len()).position(|w| w == marker) {
-                    let segment = String::from_utf8_lossy(&slice[..pos]).into_owned();
-                    return (segment, start + pos + marker.len());
-                }
-                if Instant::now() >= deadline {
-                    let tail_start = snap.len().saturating_sub(2048);
-                    panic!(
-                        "timed out waiting for marker {:?}\n--- hvc0 tail ---\n{}",
-                        String::from_utf8_lossy(marker),
-                        String::from_utf8_lossy(&snap[tail_start..])
-                    );
-                }
-                thread::sleep(Duration::from_micros(250));
+                let tail_start = snap.len().saturating_sub(2048);
+                panic!(
+                    "timed out waiting for marker {:?}\n--- hvc0 tail ---\n{}",
+                    String::from_utf8_lossy(marker),
+                    String::from_utf8_lossy(&snap[tail_start..])
+                );
             }
+            let snap = out.snapshot();
+            let start = cursor.min(snap.len());
+            let slice = &snap[start..];
+            let pos = slice
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "marker {:?} found before cursor {cursor}",
+                        String::from_utf8_lossy(marker)
+                    )
+                });
+            let segment = String::from_utf8_lossy(&slice[..pos]).into_owned();
+            (segment, start + pos + marker.len())
         }
 
         pub(super) fn run(args: &[String]) {
@@ -1333,7 +1347,7 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
                 "PUT",
                 "/boot-source",
                 &format!(
-                    r#"{{"kernel_image_path":"{}","boot_args":"console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/vivid-init"}}"#,
+                    r#"{{"kernel_image_path":"{}","boot_args":"console=ttyS0 reboot=k panic=1 pci=off quiet root=/dev/vda rw init=/sbin/vivid-init"}}"#,
                     vmlinux.display()
                 ),
             );
@@ -1765,6 +1779,12 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
                 "KiB",
             );
             fmt_u64_row(
+                "idle_pss_shmem",
+                &vu_collect(|t| t.idle_mem.pss_shmem_kib),
+                &fu_collect(|t| t.idle_mem.pss_shmem_kib),
+                "KiB",
+            );
+            fmt_u64_row(
                 "idle_rss",
                 &vu_collect(|t| t.idle_mem.rss_kib),
                 &fu_collect(|t| t.idle_mem.rss_kib),
@@ -1780,6 +1800,12 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
                 "active_pss_anon_32m",
                 &vu_collect(|t| t.active_mem.pss_anon_kib),
                 &fu_collect(|t| t.active_mem.pss_anon_kib),
+                "KiB",
+            );
+            fmt_u64_row(
+                "active_pss_shmem_32m",
+                &vu_collect(|t| t.active_mem.pss_shmem_kib),
+                &fu_collect(|t| t.active_mem.pss_shmem_kib),
                 "KiB",
             );
             fmt_u64_row(
