@@ -56,6 +56,11 @@ const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
 /// v3 adds `total_expired` to the queue snapshot header and `expire_at_ms` to each queue entry.
 /// Older versions are refused.
 const DATA_SNAPSHOT_VERSION: u16 = 4;
+/// Dedicated non-colliding ID space for unlogged local handles of remote `Consistency::Global`
+/// objects homed in another region. Local/logged object IDs occupy `1..REMOTE_ALIAS_ID_BASE`,
+/// while remote-global alias handles occupy `REMOTE_ALIAS_ID_BASE..u64::MAX` and are allocated
+/// monotonically for the lifetime of the `DataService` without ever resetting on snapshot restore.
+pub(crate) const REMOTE_ALIAS_ID_BASE: u64 = 1u64 << 63;
 
 // WAL command record discriminants
 const WAL_CMD_CREATE_OBJECT: u8 = 1;
@@ -1811,6 +1816,11 @@ pub struct DataService {
     /// replacement during `recover_leadership` / `sync_from_log` / `restore_snapshot` never hands
     /// out a session ID that was already allocated in flight.
     min_next_session_id: AtomicU64,
+    /// Process-lifetime monotonic allocator for unlogged local handles of remote `Global`
+    /// objects (`>= REMOTE_ALIAS_ID_BASE`). Never reset on snapshot restore or leadership
+    /// recovery so a stale remote alias handle can never collide with a newly created local
+    /// object or a later remote alias.
+    next_remote_alias_id: AtomicU64,
     /// Serializes lazy `WAL_CMD_SESSION_ID_FLOOR` block reservations on a local WAL so no
     /// ordinary session ID is returned before the floor covering it is durably committed.
     local_session_floor_gate: Mutex<()>,
@@ -1902,6 +1912,7 @@ impl DataService {
             reaper: Arc::new(ReaperRegistry::new()),
             session_lifecycle_gate: RwLock::new(()),
             min_next_session_id: AtomicU64::new(1),
+            next_remote_alias_id: AtomicU64::new(REMOTE_ALIAS_ID_BASE),
             local_session_floor_gate: Mutex::new(()),
             grant_check: OnceLock::new(),
             grant_fences: Mutex::new(HashMap::new()),
@@ -6518,11 +6529,32 @@ impl DataService {
                     self.leadership_error(msg)
                 });
             }
-            let object_id = cat.next_object_id;
-            let Some(next_object_id) = object_id.checked_add(1) else {
-                return Err(DataError::InvalidArgument(
-                    "object ID space exhausted".into(),
-                ));
+            let (object_id, next_local_object_id) = if is_remote_global {
+                let id = self
+                    .next_remote_alias_id
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                        cur.checked_add(1)
+                    })
+                    .map_err(|_| {
+                        DataError::Timeout(
+                            "home answered CREATE before local alias allocation failed: remote alias object ID space exhausted"
+                                .into(),
+                        )
+                    })?;
+                (id, None)
+            } else {
+                let id = cat.next_object_id;
+                if id >= REMOTE_ALIAS_ID_BASE {
+                    return Err(DataError::InvalidArgument(
+                        "object ID space exhausted".into(),
+                    ));
+                }
+                let Some(next_id) = id.checked_add(1) else {
+                    return Err(DataError::InvalidArgument(
+                        "object ID space exhausted".into(),
+                    ));
+                };
+                (id, Some(next_id))
             };
             if ephemeral && req.session_id != 0 {
                 self.sessions
@@ -6539,7 +6571,9 @@ impl DataService {
                         }
                     })?;
             }
-            cat.next_object_id = next_object_id;
+            if let Some(next_object_id) = next_local_object_id {
+                cat.next_object_id = next_object_id;
+            }
 
             let standalone_expires_at_ms = if ephemeral && req.session_id == 0 {
                 let ttl = if req.ttl_ms == 0 {
@@ -9929,6 +9963,11 @@ impl DataService {
         let last_applied_index = r.read_u64()?;
         let last_applied_term = LeaderTerm(r.read_u64()?);
         let mut next_object_id = r.read_u64()?;
+        if next_object_id > REMOTE_ALIAS_ID_BASE {
+            return Err(DataError::InvalidFrame(format!(
+                "snapshot next_object_id ({next_object_id}) exceeds local object ID space"
+            )));
+        }
         let object_count = r.read_checked_count(16)?;
 
         let mut by_id = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
@@ -9940,6 +9979,11 @@ impl DataService {
 
         for _ in 0..object_count {
             let object_id = r.read_u64()?;
+            if object_id >= REMOTE_ALIAS_ID_BASE {
+                return Err(DataError::InvalidFrame(format!(
+                    "snapshot object_id ({object_id}) is in reserved remote alias space"
+                )));
+            }
             let req = CreateOrOpenReq::decode(&mut r)?;
             let body_bytes = r.read_bytes_slice()?;
 
@@ -10214,6 +10258,11 @@ impl DataService {
                     Some(r.read_u64()?)
                 };
                 finish(r)?;
+                if object_id >= REMOTE_ALIAS_ID_BASE {
+                    return Err(WalApplyError::Rejected(DataError::InvalidArgument(
+                        format!("object ID {object_id} is in reserved remote alias space"),
+                    )));
+                }
                 let Some(next_object_id) = object_id.checked_add(1) else {
                     return Err(WalApplyError::Rejected(DataError::InvalidArgument(
                         "object ID has no successor".into(),
