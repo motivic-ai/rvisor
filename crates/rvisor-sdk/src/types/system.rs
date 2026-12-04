@@ -36,7 +36,7 @@ impl HealthStatus {
     }
 }
 
-/// Version metadata returned by `GET /v1/version`.
+/// Version metadata returned by `GET /internal/v1/version`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VersionInfo {
     pub binary_version: u64,
@@ -206,7 +206,7 @@ pub(crate) fn attach_ticket_response_from_json(val: &JsonValue) -> Result<Attach
     Ok(resp)
 }
 
-/// Worker summary returned by `GET /v1/workers`.
+/// Worker summary returned by `GET /internal/v1/workers`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkerInfo {
     pub worker_id: WorkerId,

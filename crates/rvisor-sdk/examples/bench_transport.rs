@@ -302,8 +302,8 @@ fn bench_seq_create(server: &BenchServer, keep_alive: bool, warmup: usize, iters
         .with_request_id([0x42; 16])
         .with_image("demo/spinloop:latest")
         .with_tier(JobTier::OnDemand)
-        .with_cpu_millis(1000)
-        .with_memory_mib(256);
+        .with_vcpus(1.0)
+        .with_ram_mib(256);
 
     for _ in 0..warmup {
         assert_eq!(client.create_sandbox(&req).unwrap().job_id.sequence, 1);

@@ -29,20 +29,33 @@ fn rvisor_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor")
 }
 
-fn run_cli(url: &str, api_key: Option<&str>, args: &[&str]) -> Output {
+fn run_cli_with_internal(
+    url: &str,
+    internal_url: Option<&str>,
+    api_key: Option<&str>,
+    args: &[&str],
+) -> Output {
     let mut cmd = Command::new(rvisor_bin());
     cmd.env_remove("RVISOR_API_URL")
+        .env_remove("RVISOR_INTERNAL_URL")
         .env_remove("RVISOR_GATEWAY_URL")
         .env_remove("RVISOR_PLATFORM_GATEWAY_URL")
         .env_remove("RVISOR_API_KEY")
         .env_remove("RVISOR_RPC_URL")
         .arg("--url")
         .arg(url);
+    if let Some(iurl) = internal_url {
+        cmd.arg("--internal-url").arg(iurl);
+    }
     if let Some(key) = api_key {
         cmd.arg("--api-key").arg(key);
     }
     cmd.args(args);
     cmd.output().expect("execute rvisor CLI")
+}
+
+fn run_cli(url: &str, api_key: Option<&str>, args: &[&str]) -> Output {
+    run_cli_with_internal(url, None, api_key, args)
 }
 
 fn assert_no_key_leak(out: &Output, label: &str) {
@@ -204,7 +217,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
         Some("-abc123.thumb")
     );
 
-    // 2. cert-store via --cert-file / --key-file (JSON).
+    // 2. cert-store via --cert-file / --key-file (JSON; server assigns cert-*).
     let r_store = run_cli(
         &url,
         key,
@@ -213,7 +226,6 @@ fn cli_ingress_acme_and_certs_against_sim() {
             "admin",
             "ingress",
             "cert-store",
-            "77",
             "--cert-file",
             cert_path_s,
             "--key-file",
@@ -231,7 +243,15 @@ fn cli_ingress_acme_and_certs_against_sim() {
     );
     assert_no_key_leak(&r_store, "cert-store json");
     let v_store = parse_json(std::str::from_utf8(&r_store.stdout).unwrap().trim()).unwrap();
-    assert_eq!(v_store.get("cert_id").and_then(JsonValue::as_u64), Some(77));
+    let cert_id = v_store
+        .get("cert_id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    assert!(
+        cert_id.starts_with("cert-"),
+        "unexpected cert_id: {cert_id}"
+    );
     assert_eq!(
         v_store.get("hostname").and_then(JsonValue::as_str),
         Some("cli.example.com")
@@ -249,25 +269,25 @@ fn cli_ingress_acme_and_certs_against_sim() {
         .expect("certificates array");
     assert_eq!(certs.len(), 1);
     assert_eq!(
-        certs[0].get("cert_id").and_then(JsonValue::as_u64),
-        Some(77)
+        certs[0].get("cert_id").and_then(JsonValue::as_str),
+        Some(cert_id.as_str())
     );
 
     let r_list_text = run_cli(&url, key, &["admin", "ingress", "cert-list"]);
     assert!(r_list_text.status.success());
     assert_no_key_leak(&r_list_text, "cert-list human");
     let s_list = String::from_utf8_lossy(&r_list_text.stdout);
-    assert!(s_list.contains("cert_id=77"));
+    assert!(s_list.contains(&format!("cert_id={cert_id}")));
 
     // 4. cert-get (human & JSON).
-    let r_get_cert = run_cli(&url, key, &["admin", "ingress", "cert-get", "77"]);
+    let r_get_cert = run_cli(&url, key, &["admin", "ingress", "cert-get", &cert_id]);
     assert!(r_get_cert.status.success());
     assert_no_key_leak(&r_get_cert, "cert-get human");
     let s_cert = String::from_utf8_lossy(&r_get_cert.stdout);
-    assert!(s_cert.contains("cert_id: 77"));
+    assert!(s_cert.contains(&format!("cert_id: {cert_id}")));
     assert!(s_cert.contains("hostname: cli.example.com"));
 
-    // 4b. Wildcard cert stored under tenant 0 (`PLATFORM_WILDCARD_TENANT_ID`) and queried via `--tenant 0`.
+    // 4b. Wildcard cert stored via `--wildcard` on internal routes and queried via `--wildcard`.
     let r_store_wc = run_cli(
         &url,
         key,
@@ -276,7 +296,6 @@ fn cli_ingress_acme_and_certs_against_sim() {
             "admin",
             "ingress",
             "cert-store",
-            "88",
             "--cert-file",
             cert_path_s,
             "--key-file",
@@ -291,7 +310,15 @@ fn cli_ingress_acme_and_certs_against_sim() {
     );
     assert_no_key_leak(&r_store_wc, "wildcard cert-store json");
     let v_wc = parse_json(std::str::from_utf8(&r_store_wc.stdout).unwrap().trim()).unwrap();
-    assert_eq!(v_wc.get("cert_id").and_then(JsonValue::as_u64), Some(88));
+    let wc_cert_id = v_wc
+        .get("cert_id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    assert!(
+        wc_cert_id.starts_with("cert-"),
+        "unexpected wildcard cert_id: {wc_cert_id}"
+    );
     assert_eq!(v_wc.get("tenant_id").and_then(JsonValue::as_u64), Some(0));
     assert_eq!(
         v_wc.get("is_wildcard").and_then(JsonValue::as_bool),
@@ -301,14 +328,14 @@ fn cli_ingress_acme_and_certs_against_sim() {
     let r_list_wc = run_cli(
         &url,
         key,
-        &["--json", "admin", "ingress", "cert-list", "--tenant", "0"],
+        &["--json", "admin", "ingress", "cert-list", "--wildcard"],
     );
     assert!(
         r_list_wc.status.success(),
-        "cert-list --tenant 0 failed: {}",
+        "cert-list --wildcard failed: {}",
         String::from_utf8_lossy(&r_list_wc.stderr)
     );
-    assert_no_key_leak(&r_list_wc, "cert-list --tenant 0");
+    assert_no_key_leak(&r_list_wc, "cert-list --wildcard");
     let v_list_wc = parse_json(std::str::from_utf8(&r_list_wc.stdout).unwrap().trim()).unwrap();
     assert_eq!(
         v_list_wc.get("tenant_id").and_then(JsonValue::as_u64),
@@ -320,27 +347,32 @@ fn cli_ingress_acme_and_certs_against_sim() {
         .expect("wildcard certificates array");
     assert_eq!(wc_certs.len(), 1);
     assert_eq!(
-        wc_certs[0].get("cert_id").and_then(JsonValue::as_u64),
-        Some(88)
+        wc_certs[0].get("cert_id").and_then(JsonValue::as_str),
+        Some(wc_cert_id.as_str())
     );
 
     let r_get_wc = run_cli(
         &url,
         key,
         &[
-            "--json", "admin", "ingress", "cert-get", "88", "--tenant", "0",
+            "--json",
+            "admin",
+            "ingress",
+            "cert-get",
+            &wc_cert_id,
+            "--wildcard",
         ],
     );
     assert!(
         r_get_wc.status.success(),
-        "cert-get 88 --tenant 0 failed: {}",
+        "cert-get --wildcard failed: {}",
         String::from_utf8_lossy(&r_get_wc.stderr)
     );
-    assert_no_key_leak(&r_get_wc, "cert-get 88 --tenant 0");
+    assert_no_key_leak(&r_get_wc, "cert-get --wildcard");
     let v_get_wc = parse_json(std::str::from_utf8(&r_get_wc.stdout).unwrap().trim()).unwrap();
     assert_eq!(
-        v_get_wc.get("cert_id").and_then(JsonValue::as_u64),
-        Some(88)
+        v_get_wc.get("cert_id").and_then(JsonValue::as_str),
+        Some(wc_cert_id.as_str())
     );
     assert_eq!(
         v_get_wc.get("tenant_id").and_then(JsonValue::as_u64),
@@ -355,14 +387,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
     let r_missing_key = run_cli(
         &url,
         key,
-        &[
-            "admin",
-            "ingress",
-            "cert-store",
-            "78",
-            "--cert-file",
-            cert_path_s,
-        ],
+        &["admin", "ingress", "cert-store", "--cert-file", cert_path_s],
     );
     assert_eq!(r_missing_key.status.code(), Some(2));
 
@@ -373,7 +398,6 @@ fn cli_ingress_acme_and_certs_against_sim() {
             "admin",
             "ingress",
             "cert-store",
-            "78",
             "--cert-file",
             cert_path_s,
             "--cert-pem",
@@ -384,7 +408,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
     );
     assert_eq!(r_both_certs.status.code(), Some(2));
 
-    let r_zero_id = run_cli(
+    let r_unexpected_pos = run_cli(
         &url,
         key,
         &[
@@ -398,13 +422,14 @@ fn cli_ingress_acme_and_certs_against_sim() {
             key_path_s,
         ],
     );
-    assert!(!r_zero_id.status.success());
-    assert_no_key_leak(&r_zero_id, "cert-store zero id error");
+    assert_eq!(r_unexpected_pos.status.code(), Some(2));
+    assert_no_key_leak(&r_unexpected_pos, "cert-store unexpected positional error");
 }
 
 struct LiveApi {
     child: Child,
     http_url: String,
+    internal_url: String,
     _dir: tempfile::TempDir,
 }
 
@@ -436,16 +461,22 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     let dir = tempdir("live");
     let admin_key = "rvk_cli_live_ingress_certs_admin";
     let mut cmd = Command::new(bin);
-    cmd.args(["--listen", "127.0.0.1:0"])
-        .arg("--state-dir")
-        .arg(dir.path().join("state"))
-        .args(["--api-key", admin_key, "--ready-timeout-ms", "200"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args([
+        "--listen",
+        "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
+    ])
+    .arg("--state-dir")
+    .arg(dir.path().join("state"))
+    .args(["--api-key", admin_key, "--ready-timeout-ms", "200"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
 
     let mut api = LiveApi {
         child: cmd.spawn().expect("spawn rvisor-infra-api"),
         http_url: String::new(),
+        internal_url: String::new(),
         _dir: dir,
     };
     let stdout = api.child.stdout.take().unwrap();
@@ -457,13 +488,14 @@ fn cli_ingress_acme_and_certs_against_live_api() {
             }
         }
     });
-    loop {
+    while api.http_url.is_empty() || api.internal_url.is_empty() {
         let line = rx
             .recv_timeout(Duration::from_secs(15))
-            .expect("rvisor-infra-api did not report listening address");
+            .expect("rvisor-infra-api did not report listening and internal_listen addresses");
         if let Some(addr) = line.strip_prefix("listening=") {
             api.http_url = format!("http://{addr}");
-            break;
+        } else if let Some(addr) = line.strip_prefix("internal_listen=") {
+            api.internal_url = format!("http://{addr}");
         }
     }
 
@@ -473,8 +505,9 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     fs::write(&key_path, SAMPLE_KEY_PEM).unwrap();
 
     let host = "cli-live.example.com";
-    let r_reg = run_cli(
+    let r_reg = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
         &["--json", "admin", "ingress", "domain-register", host],
     );
@@ -485,8 +518,9 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         .and_then(JsonValue::as_str)
         .expect("txt_token");
 
-    let r_acme_set = run_cli(
+    let r_acme_set = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
         &[
             "--json",
@@ -504,8 +538,9 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         String::from_utf8_lossy(&r_acme_set.stderr)
     );
 
-    let r_acme_get = run_cli(
+    let r_acme_get = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
         &["--json", "admin", "ingress", "acme-get", host, "live_tok"],
     );
@@ -516,8 +551,9 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         Some("live_tok.auth")
     );
 
-    let r_ver = run_cli(
+    let r_ver = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
         &[
             "--json",
@@ -531,15 +567,15 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     );
     assert!(r_ver.status.success());
 
-    let r_store = run_cli(
+    let r_store = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
         &[
             "--json",
             "admin",
             "ingress",
             "cert-store",
-            "501",
             "--cert-file",
             cert_path.to_str().unwrap(),
             "--key-file",
@@ -554,35 +590,47 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         String::from_utf8_lossy(&r_store.stderr)
     );
     assert_no_key_leak(&r_store, "live cert-store");
+    let v_store = parse_json(std::str::from_utf8(&r_store.stdout).unwrap().trim()).unwrap();
+    let live_cert_id = v_store
+        .get("cert_id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    assert!(live_cert_id.starts_with("cert-"));
 
-    let r_list = run_cli(
+    let r_list = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
         &["--json", "admin", "ingress", "cert-list"],
     );
     assert!(r_list.status.success());
     assert_no_key_leak(&r_list, "live cert-list");
 
-    let r_get = run_cli(
+    let r_get = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
-        &["--json", "admin", "ingress", "cert-get", "501"],
+        &["--json", "admin", "ingress", "cert-get", &live_cert_id],
     );
     assert!(r_get.status.success());
     assert_no_key_leak(&r_get, "live cert-get");
     let v_get = parse_json(std::str::from_utf8(&r_get.stdout).unwrap().trim()).unwrap();
-    assert_eq!(v_get.get("cert_id").and_then(JsonValue::as_u64), Some(501));
+    assert_eq!(
+        v_get.get("cert_id").and_then(JsonValue::as_str),
+        Some(live_cert_id.as_str())
+    );
 
-    // Wildcard cert stored under tenant 0 (`PLATFORM_WILDCARD_TENANT_ID`) and queried via `--tenant 0`.
-    let r_store_wc = run_cli(
+    // Wildcard cert stored via `--wildcard` on internal listener and queried via `--wildcard`.
+    let r_store_wc = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
         &[
             "--json",
             "admin",
             "ingress",
             "cert-store",
-            "502",
             "--cert-file",
             cert_path.to_str().unwrap(),
             "--key-file",
@@ -596,18 +644,26 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         String::from_utf8_lossy(&r_store_wc.stderr)
     );
     assert_no_key_leak(&r_store_wc, "live wildcard cert-store");
+    let v_wc_store = parse_json(std::str::from_utf8(&r_store_wc.stdout).unwrap().trim()).unwrap();
+    let live_wc_id = v_wc_store
+        .get("cert_id")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_owned();
+    assert!(live_wc_id.starts_with("cert-"));
 
-    let r_list_wc = run_cli(
+    let r_list_wc = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
-        &["--json", "admin", "ingress", "cert-list", "--tenant", "0"],
+        &["--json", "admin", "ingress", "cert-list", "--wildcard"],
     );
     assert!(
         r_list_wc.status.success(),
-        "live cert-list --tenant 0 failed: {}",
+        "live cert-list --wildcard failed: {}",
         String::from_utf8_lossy(&r_list_wc.stderr)
     );
-    assert_no_key_leak(&r_list_wc, "live cert-list --tenant 0");
+    assert_no_key_leak(&r_list_wc, "live cert-list --wildcard");
     let v_list_wc = parse_json(std::str::from_utf8(&r_list_wc.stdout).unwrap().trim()).unwrap();
     assert_eq!(
         v_list_wc.get("tenant_id").and_then(JsonValue::as_u64),
@@ -618,30 +674,38 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         .and_then(JsonValue::as_array)
         .expect("live wildcard certificates array");
     assert!(
-        wc_certs.iter().any(
-            |c| c.get("cert_id").and_then(JsonValue::as_u64) == Some(502)
-                && c.get("is_wildcard").and_then(JsonValue::as_bool) == Some(true)
-        ),
-        "expected wildcard cert 502 in live --tenant 0 listing: {wc_certs:?}"
+        wc_certs
+            .iter()
+            .any(
+                |c| c.get("cert_id").and_then(JsonValue::as_str) == Some(live_wc_id.as_str())
+                    && c.get("is_wildcard").and_then(JsonValue::as_bool) == Some(true)
+            ),
+        "expected wildcard cert {live_wc_id} in live --wildcard listing: {wc_certs:?}"
     );
 
-    let r_get_wc = run_cli(
+    let r_get_wc = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
         &[
-            "--json", "admin", "ingress", "cert-get", "502", "--tenant", "0",
+            "--json",
+            "admin",
+            "ingress",
+            "cert-get",
+            &live_wc_id,
+            "--wildcard",
         ],
     );
     assert!(
         r_get_wc.status.success(),
-        "live cert-get 502 --tenant 0 failed: {}",
+        "live cert-get --wildcard failed: {}",
         String::from_utf8_lossy(&r_get_wc.stderr)
     );
-    assert_no_key_leak(&r_get_wc, "live cert-get 502 --tenant 0");
+    assert_no_key_leak(&r_get_wc, "live cert-get --wildcard");
     let v_get_wc = parse_json(std::str::from_utf8(&r_get_wc.stdout).unwrap().trim()).unwrap();
     assert_eq!(
-        v_get_wc.get("cert_id").and_then(JsonValue::as_u64),
-        Some(502)
+        v_get_wc.get("cert_id").and_then(JsonValue::as_str),
+        Some(live_wc_id.as_str())
     );
     assert_eq!(
         v_get_wc.get("tenant_id").and_then(JsonValue::as_u64),

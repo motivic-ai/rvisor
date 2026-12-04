@@ -12,8 +12,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rvisor_sdk::{
-    Client, ClientConfig, CreateSandboxRequest, Error, ExecRequest, ExitReason, ForkRequest, JobId,
-    JobTier, PreemptionOutcome, SnapshotMode, SnapshotRequest, TerminateOutcome, WaitOptions,
+    AdminClient, Client, ClientConfig, CreateSandboxRequest, Error, ExecRequest, ExitReason,
+    ForkRequest, JobId, JobTier, PreemptionOutcome, SnapshotMode, SnapshotRequest,
+    TerminateOutcome, WaitOptions,
 };
 
 #[derive(Clone, Debug)]
@@ -213,16 +214,13 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
         Arc::new(
             move |req, _| match (req.method.as_str(), req.target.as_str()) {
                 ("GET", "/healthz") => http_json("200 OK", r#"{"status":"ok"}"#, true),
-                ("POST", "/v1/sandboxes?wait=false") => {
+                ("POST", "/v1/sandboxes") => {
                     assert_eq!(
                         req.headers.get("authorization").map(String::as_str),
                         Some("Bearer test-key-123")
                     );
                     let parsed = parse_json(&req.body).unwrap();
-                    assert_eq!(
-                        parsed.get("request_id").and_then(JsonValue::as_str),
-                        Some("0102030405060708090a0b0c0d0e0f10")
-                    );
+                    assert_eq!(parsed.get("request_id"), None);
                     assert_eq!(
                         req.headers.get("idempotency-key").map(String::as_str),
                         Some("0102030405060708090a0b0c0d0e0f10")
@@ -232,22 +230,9 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                         parsed.get("preemption_outcome").and_then(JsonValue::as_str),
                         Some("stop")
                     );
-                    assert_eq!(
-                        parsed.get("cpu_millis").and_then(JsonValue::as_u64),
-                        Some(500)
-                    );
-                    assert_eq!(
-                        parsed.get("memory_mib").and_then(JsonValue::as_u64),
-                        Some(128)
-                    );
-                    assert_eq!(
-                        parsed.get("shape_class").and_then(JsonValue::as_u64),
-                        Some(7)
-                    );
-                    assert_eq!(
-                        parsed.get("wait_ready").and_then(JsonValue::as_bool),
-                        Some(false)
-                    );
+                    assert_eq!(parsed.get("vcpus").and_then(JsonValue::as_f64), Some(0.5));
+                    assert_eq!(parsed.get("ram_mib").and_then(JsonValue::as_u64), Some(256));
+                    assert_eq!(parsed.get("wait").and_then(JsonValue::as_bool), Some(false));
                     http_json(
                         "201 Created",
                         r#"{"job_id":"job-000000000000001a","state":"running","worker_id":"worker-0000000000001","attempt":1,"epoch":1,"control_endpoint":"unix:///tmp/w1","tier":"spot","preemption_outcome":"stop"}"#,
@@ -275,7 +260,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                     r#"{"sandboxes":[{"job_id":"job-000000000000001a","state":"running","worker_id":"worker-0000000000001"}]}"#,
                     true,
                 ),
-                ("GET", "/v1/workers") => http_json(
+                ("GET", "/internal/v1/workers") => http_json(
                     "200 OK",
                     r#"{"workers":[{"worker_id":"worker-0000000000001","state":"ready","endpoint":"127.0.0.1:9000","arch":"x86_64","reclaimable":false,"active_jobs":1}]}"#,
                     true,
@@ -299,7 +284,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                 ),
                 ("POST", "/v1/sandboxes/job-000000000000001a/snapshot") => http_json(
                     "200 OK",
-                    r#"{"snapshot_id":"snap-2","manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+                    r#"{"snapshot_id":"snap-000000000000000000000002"}"#,
                     true,
                 ),
                 ("POST", "/v1/sandboxes/job-000000000000001a/fork") => http_json(
@@ -327,22 +312,20 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
     );
 
     let cfg = ClientConfig::new(server.url()).with_api_key("test-key-123");
-    let client = Client::new(cfg).unwrap();
+    let client = Client::new(cfg.clone()).unwrap();
+    let admin = AdminClient::new(cfg).unwrap();
 
     assert!(client.health().unwrap().is_ok());
 
     let create_req = CreateSandboxRequest::new()
         .with_request_id([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
         .with_image("demo/spinloop")
-        .with_spec_digest([0xaa; 32])
-        .with_image_digest([0xbb; 32])
         .with_tier(JobTier::Spot)
         .with_preemption_outcome(PreemptionOutcome::Stop)
-        .with_cpu_millis(500)
-        .with_memory_mib(128)
-        .with_shape_class(7)
+        .with_vcpus(0.5)
+        .with_ram_mib(256)
         .with_deadline_unix_ms(1_800_000_000_000)
-        .with_wait_ready(false);
+        .with_wait(false);
     let created = client.create_sandbox(&create_req).unwrap();
     assert_eq!(created.job_id, JobId::new(0, 42));
     assert_eq!(created.tier, Some(JobTier::Spot));
@@ -352,7 +335,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].job_id, JobId::new(0, 42));
 
-    let workers = client.admin().list_workers().unwrap();
+    let workers = admin.list_workers().unwrap();
     assert_eq!(workers.len(), 1);
     assert_eq!(workers[0].worker_id, 1);
     assert_eq!(workers[0].reclaimable, Some(false));
@@ -395,7 +378,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
             &SnapshotRequest::new(SnapshotMode::Template),
         )
         .unwrap();
-    assert_eq!(snap.snapshot_id, "snap-2");
+    assert_eq!(snap.snapshot_id, "snap-000000000000000000000002");
 
     let forked = client
         .fork_sandbox(JobId::new(0, 42), &ForkRequest::new())
@@ -412,8 +395,8 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
     assert!(ni.is_not_implemented());
     assert_eq!(ni.status_code(), Some(501));
 
-    // All sequential calls reused a single keep-alive TCP connection!
-    assert_eq!(server.accepted_connections(), 1);
+    // Sequential calls reused keep-alive TCP connections (1 for Client, 1 for AdminClient).
+    assert!(server.accepted_connections() <= 2);
     assert!(server.captured_requests().len() >= 11);
 }
 
@@ -438,7 +421,7 @@ fn accepts_bare_json_arrays_and_json_responses() {
                 r#"[{"job_id":"job-0000000000000007","state":"exited"}]"#,
                 true,
             ),
-            ("GET", "/v1/workers") => http_json(
+            ("GET", "/internal/v1/workers") => http_json(
                 "200 OK",
                 r#"[{"worker_id":"worker-0000000000002","state":"ready"}]"#,
                 true,
@@ -465,8 +448,9 @@ fn accepts_bare_json_arrays_and_json_responses() {
     assert_eq!(got.exit.as_ref().map(|e| e.exit_code), Some(0));
     assert_eq!(got.exit.as_ref().map(|e| e.exit_count), Some(1));
 
+    let admin = AdminClient::connect(server.url()).unwrap();
     assert_eq!(client.list_sandboxes().unwrap().len(), 1);
-    assert_eq!(client.admin().list_workers().unwrap().len(), 1);
+    assert_eq!(admin.list_workers().unwrap().len(), 1);
 
     let term = handle.terminate(None).unwrap();
     assert_eq!(term.status, TerminateOutcome::AlreadyExited);
@@ -535,7 +519,7 @@ fn post_is_retried_after_a_reused_socket_drops_only_with_an_idempotency_key() {
                 }
                 return http_json("200 OK", r#"{"exit_code":0,"stdout":"","stderr":""}"#, true);
             }
-            if req.target == "/v1/sandboxes?wait=false" {
+            if req.target == "/v1/sandboxes" {
                 if seen_creates.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Vec::new();
                 }
@@ -558,7 +542,7 @@ fn post_is_retried_after_a_reused_socket_drops_only_with_an_idempotency_key() {
     assert_eq!(server.accepted_connections(), 1);
 
     assert!(client.health().unwrap().is_ok());
-    let create = CreateSandboxRequest::new().with_wait_ready(false);
+    let create = CreateSandboxRequest::new().with_wait(false);
     assert_eq!(
         client.create_sandbox(&create).unwrap().job_id,
         JobId::new(0, 1)
@@ -582,7 +566,7 @@ fn wait_for_exit_times_out_and_malformed_http_is_rejected() {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello"
                     .to_vec()
             }
-            "/v1/workers" => {
+            "/internal/v1/workers" => {
                 // Truncated Content-Length body.
                 b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec()
             }
@@ -606,11 +590,9 @@ fn wait_for_exit_times_out_and_malformed_http_is_rejected() {
         .unwrap_err();
     assert!(timeout_err.is_timeout());
 
+    let admin = AdminClient::new(ClientConfig::new(server.url()).with_keep_alive(false)).unwrap();
     assert!(matches!(client.health(), Err(Error::Protocol(_))));
-    assert!(matches!(
-        client.admin().list_workers(),
-        Err(Error::Protocol(_))
-    ));
+    assert!(matches!(admin.list_workers(), Err(Error::Protocol(_))));
     assert!(matches!(client.list_sandboxes(), Err(Error::Protocol(_))));
 
     let status_err = client
@@ -657,12 +639,10 @@ fn rejects_malformed_chunked_responses() {
     );
 
     let client = Client::connect(server.url()).unwrap();
+    let admin = AdminClient::connect(server.url()).unwrap();
     assert!(matches!(client.health(), Err(Error::Protocol(_))));
     assert!(matches!(client.list_sandboxes(), Err(Error::Protocol(_))));
-    assert!(matches!(
-        client.admin().list_workers(),
-        Err(Error::Protocol(_))
-    ));
+    assert!(matches!(admin.list_workers(), Err(Error::Protocol(_))));
 }
 
 #[test]
@@ -709,7 +689,7 @@ fn rejects_unsupported_transfer_encodings_leading_plus_and_excessive_1xx() {
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
                     .to_vec()
             }
-            "/v1/workers" => {
+            "/internal/v1/workers" => {
                 // Leading '+' in Content-Length must be rejected.
                 b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\nConnection: close\r\n\r\n[]".to_vec()
             }
@@ -731,12 +711,10 @@ fn rejects_unsupported_transfer_encodings_leading_plus_and_excessive_1xx() {
     );
 
     let client = Client::connect(server.url()).unwrap();
+    let admin = AdminClient::connect(server.url()).unwrap();
     assert!(matches!(client.health(), Err(Error::Protocol(_))));
     assert!(matches!(client.list_sandboxes(), Err(Error::Protocol(_))));
-    assert!(matches!(
-        client.admin().list_workers(),
-        Err(Error::Protocol(_))
-    ));
+    assert!(matches!(admin.list_workers(), Err(Error::Protocol(_))));
     assert!(matches!(
         client.get_sandbox(JobId::new(0, 1)),
         Err(Error::Protocol(_))
@@ -803,10 +781,10 @@ fn inline_spec_create_serializes_image_argv_env_tty_and_parses_spec_digest() {
     let client = Client::connect(server.url()).unwrap();
     let req = CreateSandboxRequest::new()
         .with_image("ubuntu")
-        .with_argv(["/bin/bash", "-i"])
+        .with_command(["/bin/bash", "-i"])
         .with_env_var("TERM", "xterm-256color")
         .with_tty(true)
-        .with_wait_ready(true);
+        .with_wait(true);
     let info = client.create_sandbox(&req).unwrap();
     assert_eq!(info.job_id, JobId::new(0, 7));
     assert_eq!(info.image.as_deref(), Some("ubuntu"));
@@ -814,7 +792,10 @@ fn inline_spec_create_serializes_image_argv_env_tty_and_parses_spec_digest() {
 
     let body = seen_body.lock().unwrap().clone();
     assert!(body.contains(r#""image":"ubuntu""#), "body={body}");
-    assert!(body.contains(r#""argv":["/bin/bash","-i"]"#), "body={body}");
+    assert!(
+        body.contains(r#""command":["/bin/bash","-i"]"#),
+        "body={body}"
+    );
     assert!(
         body.contains(r#""env":{"TERM":"xterm-256color"}"#),
         "body={body}"

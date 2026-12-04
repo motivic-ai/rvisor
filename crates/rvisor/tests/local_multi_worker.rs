@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use rvisor::local::{LocalMode, LocalStack, LocalUpOptions, TempDirGuard, WorkerKind};
 use rvisor_sdk::{
-    Client, ClientConfig, CreateSandboxRequest, JobTier, PreemptionOutcome, WaitOptions,
-    generate_request_id,
+    AdminClient, Client, ClientConfig, CreateSandboxRequest, JobTier, PreemptionOutcome,
+    WaitOptions, generate_request_id,
 };
 
 fn rvisor_bin() -> &'static Path {
@@ -86,8 +86,14 @@ fn local_up_multi_null_workers_registers_two_workers_and_reaps_on_drop() {
     let stack = LocalStack::start(&opts).expect("start multi-worker local stack");
     let api_addr = stack.api_addr();
     let client = Client::new(ClientConfig::new(stack.api_url())).expect("build client");
+    let admin = AdminClient::new(ClientConfig::new(
+        stack
+            .internal_api_url()
+            .expect("real stack exposes internal_api_url"),
+    ))
+    .expect("build admin client");
 
-    let workers = client.admin().list_workers().expect("list workers");
+    let workers = admin.list_workers().expect("list workers");
     assert_eq!(
         workers.len(),
         2,

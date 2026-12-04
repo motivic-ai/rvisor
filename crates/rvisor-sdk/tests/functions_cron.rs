@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Unit, validation, JSON roundtrip, and live `rvisor-infra-api` integration tests
-//! for `/v1/functions*`, `/v1/internal/functions`, `/v1/triggers/cron*`, and
-//! `/v1/internal/triggers/cron`.
+//! for `/v1/functions*`, `/internal/v1/functions`, `/v1/triggers/cron*`, and
+//! `/internal/v1/triggers/cron`.
 
 mod common;
 use common::{JsonValue, parse_json};
@@ -17,12 +17,13 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    Client, ClientConfig, CreateCronTriggerRequest, CreateFunctionPoolRequest, CreateTenantRequest,
-    CronTrigger, CronTriggerList, DeleteCronTriggerResponse, DeleteFunctionPoolResponse, Error,
-    FunctionPool, FunctionPoolList, FunctionQueueSample, FunctionRevision, FunctionRevisionStatus,
-    FunctionStatus, JobRuntime, JobTier, MAX_SCALE_WINDOW_MS, RetireFunctionRevisionResponse,
-    ScaleFunctionRequest, ScaleFunctionResponse, UpdateCronTriggerRequest,
-    UpdateFunctionPoolRequest, validate_cron_trigger_name, validate_function_name,
+    AdminClient, Client, ClientConfig, CreateCronTriggerRequest, CreateFunctionPoolRequest,
+    CreateTenantRequest, CronTrigger, CronTriggerList, DeleteCronTriggerResponse,
+    DeleteFunctionPoolResponse, Error, FunctionPool, FunctionPoolList, FunctionQueueSample,
+    FunctionRevision, FunctionRevisionStatus, FunctionStatus, JobRuntime, JobTier,
+    MAX_SCALE_WINDOW_MS, RetireFunctionRevisionResponse, ScaleFunctionRequest,
+    ScaleFunctionResponse, UpdateCronTriggerRequest, UpdateFunctionPoolRequest,
+    validate_cron_trigger_name, validate_function_name,
 };
 
 const ADMIN_KEY: &str = "rvk_sdk_fn_cron_test_admin";
@@ -30,6 +31,7 @@ const ADMIN_KEY: &str = "rvk_sdk_fn_cron_test_admin";
 struct LiveApi {
     child: Child,
     http_url: String,
+    internal_http_url: String,
     _dir: tempfile::TempDir,
 }
 
@@ -59,16 +61,22 @@ fn start_live_api() -> Option<LiveApi> {
     };
     let dir = common::tempdir("rvisor-sdk-fn-cron-live-");
     let mut cmd = Command::new(bin);
-    cmd.args(["--listen", "127.0.0.1:0"])
-        .arg("--state-dir")
-        .arg(dir.path().join("state"))
-        .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args([
+        "--listen",
+        "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
+    ])
+    .arg("--state-dir")
+    .arg(dir.path().join("state"))
+    .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
 
     let mut api = LiveApi {
         child: cmd.spawn().expect("spawn rvisor-infra-api"),
         http_url: String::new(),
+        internal_http_url: String::new(),
         _dir: dir,
     };
     let stdout = api.child.stdout.take().unwrap();
@@ -80,15 +88,20 @@ fn start_live_api() -> Option<LiveApi> {
             }
         }
     });
-    loop {
+    let mut http = None;
+    let mut internal_http = None;
+    while http.is_none() || internal_http.is_none() {
         let line = rx
             .recv_timeout(Duration::from_secs(15))
             .expect("rvisor-infra-api did not report listening address");
         if let Some(addr) = line.strip_prefix("listening=") {
-            api.http_url = format!("http://{addr}");
-            break;
+            http = Some(format!("http://{addr}"));
+        } else if let Some(addr) = line.strip_prefix("internal_listen=") {
+            internal_http = Some(format!("http://{addr}"));
         }
     }
+    api.http_url = http.unwrap();
+    api.internal_http_url = internal_http.unwrap();
     Some(api)
 }
 
@@ -128,22 +141,18 @@ fn function_and_cron_name_validation_enforces_dns_label_rules() {
 fn function_and_cron_json_roundtrips() {
     let rev1 = FunctionRevision {
         revision: 1,
-        queue_object_id: 77,
         image: Some("registry.local/infer:v1".to_owned()),
-        spec_digest: None,
         created_at_unix_ms: 1_700_000_000_000,
         current: true,
     };
     let pool = FunctionPool {
+        id: "func-000000000000000000000001".to_owned(),
         name: "infer".to_owned(),
         tenant_id: 2,
         revision: 1,
         image: Some("registry.local/infer:v1".to_owned()),
-        spec_digest: None,
-        queue_object_id: 77,
-        shape_class: 1,
-        cpu_millis: 2000,
-        memory_mib: 1024,
+        vcpus: 2.0,
+        ram_mib: 1024,
         tier: JobTier::Spot,
         runtime: JobRuntime::Rvisor,
         target_concurrency: 4,
@@ -155,11 +164,10 @@ fn function_and_cron_json_roundtrips() {
         scaledown_window_ms: 60_000,
         stale_after_ms: 10_000,
         queue_age_target_ms: Some(250),
+        max_queued: None,
         created_at_unix_ms: 1_700_000_000_000,
         updated_at_unix_ms: 1_700_000_001_000,
-        next_revision: Some(2),
-        revisions: Some(vec![rev1]),
-        current: None,
+        revisions: vec![rev1],
     };
     let pool_rt = FunctionPool::from_json_str(&pool.to_json_string()).unwrap();
     assert_eq!(pool, pool_rt);
@@ -248,7 +256,7 @@ fn function_and_cron_json_roundtrips() {
 
     let del = DeleteFunctionPoolResponse {
         deleted: true,
-        name: "infer".to_owned(),
+        id: "func-000000000000000000000001".to_owned(),
     };
     let del_rt = DeleteFunctionPoolResponse::from_json_str(&del.to_json_string()).unwrap();
     assert_eq!(del, del_rt);
@@ -256,6 +264,7 @@ fn function_and_cron_json_roundtrips() {
     // Strict response parsing: zero-value rejections, wrong types, and missing required fields.
     let valid_pool_val = parse_json(&pool.to_json_string()).unwrap();
     let bad_pool_patches: &[(&str, common::JsonValue)] = &[
+        ("id", common::JsonValue::from("")),
         ("revision", common::JsonValue::from(0u64)),
         ("max_concurrency", common::JsonValue::from(0u64)),
         ("max_concurrency", common::JsonValue::from(true)),
@@ -263,7 +272,7 @@ fn function_and_cron_json_roundtrips() {
         ("tenant_id", parse_json("1.5").unwrap()),
         ("tenant_id", common::JsonValue::from("1")),
         ("tenant_id", common::JsonValue::from(true)),
-        ("cpu_millis", common::JsonValue::from(1u64 << 32)),
+        ("ram_mib", common::JsonValue::from(1u64 << 32)),
         ("min_replicas", common::JsonValue::from(-1i64)),
         ("min_replicas", parse_json("1.0").unwrap()),
         ("min_replicas", common::JsonValue::from("0")),
@@ -279,11 +288,8 @@ fn function_and_cron_json_roundtrips() {
         ("name", common::JsonValue::from(123u64)),
         ("name", common::JsonValue::from("")),
         ("image", common::JsonValue::from(123u64)),
-        ("spec_digest", common::JsonValue::from(true)),
         ("tier", common::JsonValue::from(123u64)),
         ("runtime", common::JsonValue::from("vm")),
-        ("current", common::JsonValue::from("true")),
-        ("next_revision", common::JsonValue::from(0u64)),
     ];
     for (k, v) in bad_pool_patches {
         let mut obj = valid_pool_val.as_object().unwrap().clone();
@@ -309,13 +315,12 @@ fn function_and_cron_json_roundtrips() {
     }
 
     // FunctionRevision strictness: revision=0, missing/wrong created_at_unix_ms, non-string image.
-    let valid_rev_val = parse_json(&pool.revisions.as_ref().unwrap()[0].to_json_string()).unwrap();
+    let valid_rev_val = parse_json(&pool.revisions[0].to_json_string()).unwrap();
     for (k, v) in [
         ("revision", common::JsonValue::from(0u64)),
         ("created_at_unix_ms", common::JsonValue::Null),
         ("created_at_unix_ms", common::JsonValue::from(true)),
         ("image", common::JsonValue::from(42u64)),
-        ("spec_digest", common::JsonValue::from(false)),
         ("current", common::JsonValue::from("true")),
     ] {
         let mut obj = valid_rev_val.as_object().unwrap().clone();
@@ -338,7 +343,7 @@ fn function_and_cron_json_roundtrips() {
     }
 
     // RetireFunctionRevisionResponse and DeleteFunctionPoolResponse require JSON bool `deleted`
-    // and non-empty string `name`.
+    // and non-empty string `name` / `id`.
     for raw in [
         r#"{"name":"infer","revision":2}"#,
         r#"{"deleted":null,"name":"infer","revision":2}"#,
@@ -356,12 +361,12 @@ fn function_and_cron_json_roundtrips() {
         );
     }
     for raw in [
-        r#"{"name":"infer"}"#,
-        r#"{"deleted":null,"name":"infer"}"#,
-        r#"{"deleted":"true","name":"infer"}"#,
-        r#"{"deleted":1,"name":"infer"}"#,
-        r#"{"deleted":true,"name":123}"#,
-        r#"{"deleted":true,"name":""}"#,
+        r#"{"id":"func-1"}"#,
+        r#"{"deleted":null,"id":"func-1"}"#,
+        r#"{"deleted":"true","id":"func-1"}"#,
+        r#"{"deleted":1,"id":"func-1"}"#,
+        r#"{"deleted":true,"id":123}"#,
+        r#"{"deleted":true,"id":""}"#,
     ] {
         assert!(
             matches!(
@@ -398,24 +403,25 @@ fn function_and_cron_json_roundtrips() {
 
     // Cron trigger roundtrip with null optional fields.
     let trigger = CronTrigger {
-        schedule_id: 7,
+        id: "cron-000000000000000000000007".to_owned(),
         tenant_id: 3,
         name: "nightly".to_owned(),
         expr: "0 2 * * *".to_owned(),
         target_function: Some("backup-fn".to_owned()),
         target_image: None,
+        command: None,
         spec_digest: None,
         at_least_once: true,
         cancel_existing_run: false,
         enabled: true,
-        next_firing_unix_sec: Some(1_700_006_400),
-        last_fired_unix_sec: None,
+        next_firing_unix_ms: Some(1_700_006_400_000),
+        last_fired_unix_ms: None,
         created_at_unix_ms: 1_700_000_000_000,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     let trig_json = trigger.to_json_string();
     assert!(trig_json.contains(r#""target_image":null"#));
-    assert!(trig_json.contains(r#""last_fired_unix_sec":null"#));
+    assert!(trig_json.contains(r#""last_fired_unix_ms":null"#));
     let trig_rt = CronTrigger::from_json_str(&trig_json).unwrap();
     assert_eq!(trigger, trig_rt);
 
@@ -427,7 +433,7 @@ fn function_and_cron_json_roundtrips() {
 
     let del_trig = DeleteCronTriggerResponse {
         deleted: true,
-        name: "nightly".to_owned(),
+        id: "cron-000000000000000000000007".to_owned(),
     };
     let del_trig_rt = DeleteCronTriggerResponse::from_json_str(&del_trig.to_json_string()).unwrap();
     assert_eq!(del_trig, del_trig_rt);
@@ -436,47 +442,47 @@ fn function_and_cron_json_roundtrips() {
 #[test]
 fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
     let client = Client::connect("http://127.0.0.1:1").unwrap();
+    let admin = AdminClient::connect("http://127.0.0.1:1").unwrap();
 
     // Missing both image and spec_digest.
-    let missing_img = CreateFunctionPoolRequest::new("infer", 10);
+    let missing_img = CreateFunctionPoolRequest::new("infer");
     assert!(matches!(
         client.create_function(&missing_img),
         Err(Error::InvalidInput(_))
     ));
 
-    // Zero queue_object_id / cpu / memory / concurrency / stale_after / queue_age_target.
+    // Zero vcpus / ram_mib / concurrency / stale_after / queue_age_target.
     for bad in [
-        CreateFunctionPoolRequest::new("infer", 0).with_image("img"),
-        CreateFunctionPoolRequest::new("infer", 1)
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
-            .with_cpu_millis(0),
-        CreateFunctionPoolRequest::new("infer", 1)
+            .with_vcpus(0.0),
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
-            .with_memory_mib(0),
-        CreateFunctionPoolRequest::new("infer", 1)
+            .with_ram_mib(0),
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
             .with_target_concurrency(0),
-        CreateFunctionPoolRequest::new("infer", 1)
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
             .with_max_concurrency(0),
-        CreateFunctionPoolRequest::new("infer", 1)
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
             .with_target_concurrency(4)
             .with_max_concurrency(2),
-        CreateFunctionPoolRequest::new("infer", 1)
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
             .with_min_replicas(10)
             .with_max_replicas(5),
-        CreateFunctionPoolRequest::new("infer", 1)
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
             .with_scaleup_window_ms(MAX_SCALE_WINDOW_MS + 1),
-        CreateFunctionPoolRequest::new("infer", 1)
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
             .with_scaledown_window_ms(MAX_SCALE_WINDOW_MS + 1),
-        CreateFunctionPoolRequest::new("infer", 1)
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
             .with_stale_after_ms(0),
-        CreateFunctionPoolRequest::new("infer", 1)
+        CreateFunctionPoolRequest::new("infer")
             .with_image("img")
             .with_queue_age_target_ms(0),
     ] {
@@ -544,15 +550,11 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
         sampled_at_unix_ms: 100,
     };
     assert!(matches!(
-        client
-            .admin()
-            .scale_internal_function(&ScaleFunctionRequest::new(1, "infer", 0, 1, sample.clone())),
+        admin.scale_internal_function(&ScaleFunctionRequest::new(1, "infer", 0, 1, sample.clone())),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client
-            .admin()
-            .scale_internal_function(&ScaleFunctionRequest::new(1, "BAD", 1, 1, sample)),
+        admin.scale_internal_function(&ScaleFunctionRequest::new(1, "BAD", 1, 1, sample)),
         Err(Error::InvalidInput(_))
     ));
 
@@ -574,11 +576,7 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
 
     // Non-function routes sharing append_tenant_query must keep rejecting tenant_id=0.
     assert!(matches!(
-        client.delete_snapshot_for_tenant(&"aa".repeat(32), 0),
-        Err(Error::InvalidInput(_))
-    ));
-    assert!(matches!(
-        client.admin().frontend_quotas(Some(0)),
+        client.delete_snapshot_for_tenant("snap-0123456789abcdef01234567", 0),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
@@ -586,11 +584,11 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.admin().list_service_tokens("svc", Some(0)),
+        client.list_service_tokens("svc", Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.admin().list_workspace_service_tokens(Some(0)),
+        client.list_workspace_service_tokens(Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
@@ -690,7 +688,30 @@ fn conflict_next_revision_parser_enforces_ascii_word_boundary_and_u64_bounds() {
 
 #[test]
 fn public_and_internal_function_pool_required_fields_enforced() {
-    let base = r#"{
+    let base_public = r#"{
+        "id": "func-000000000000000000000001",
+        "name": "infer",
+        "tenant_id": 1,
+        "revision": 1,
+        "image": "registry.local/infer:v1",
+        "vcpus": 1.0,
+        "ram_mib": 512,
+        "tier": "spot",
+        "runtime": "rvisor",
+        "target_concurrency": 2,
+        "max_concurrency": 4,
+        "min_replicas": 0,
+        "max_replicas": 8,
+        "buffer_replicas": 0,
+        "scaleup_window_ms": 0,
+        "scaledown_window_ms": 60000,
+        "stale_after_ms": 10000,
+        "created_at_unix_ms": 1700000000000,
+        "updated_at_unix_ms": 1700000000000
+    }"#;
+    let missing_revs_str = base_public.to_owned();
+
+    let base_internal = r#"{
         "name": "infer",
         "tenant_id": 1,
         "revision": 1,
@@ -712,25 +733,7 @@ fn public_and_internal_function_pool_required_fields_enforced() {
         "created_at_unix_ms": 1700000000000,
         "updated_at_unix_ms": 1700000000000
     }"#;
-    let base_obj = common::parse_json(base)
-        .unwrap()
-        .as_object()
-        .unwrap()
-        .clone();
-    let rev_val = common::parse_json(
-        r#"{"revision":1,"queue_object_id":77,"image":"registry.local/infer:v1","created_at_unix_ms":1700000000000,"current":true}"#,
-    )
-    .unwrap();
-
-    let mut missing_next = base_obj.clone();
-    missing_next.insert("revisions".into(), common::JsonValue::Array(vec![rev_val]));
-    let missing_next_str = common::JsonValue::Object(missing_next).to_json_string();
-
-    let mut missing_revs = base_obj.clone();
-    missing_revs.insert("next_revision".into(), common::JsonValue::from(2u64));
-    let missing_revs_str = common::JsonValue::Object(missing_revs).to_json_string();
-
-    let missing_current_str = common::JsonValue::Object(base_obj).to_json_string();
+    let missing_current_str = base_internal.to_owned();
 
     let serve_once = |status_line: &'static str,
                       body: String|
@@ -750,51 +753,50 @@ fn public_and_internal_function_pool_required_fields_enforced() {
         (format!("http://{addr}"), h)
     };
 
-    for bad_public in [&missing_next_str, &missing_revs_str] {
-        let (url, h) = serve_once("201 Created", bad_public.clone());
-        let client = Client::connect(url).unwrap();
-        let req = CreateFunctionPoolRequest::new("infer", 77).with_image("registry.local/infer:v1");
-        let err = client.create_function(&req).unwrap_err();
-        h.join().unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+    let bad_public = &missing_revs_str;
+    let (url, h) = serve_once("201 Created", bad_public.clone());
+    let client = Client::connect(url).unwrap();
+    let req = CreateFunctionPoolRequest::new("infer").with_image("registry.local/infer:v1");
+    let err = client.create_function(&req).unwrap_err();
+    h.join().unwrap();
+    assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
 
-        let (url, h) = serve_once("200 OK", bad_public.clone());
-        let client = Client::connect(url).unwrap();
-        let err = client.get_function("infer", None).unwrap_err();
-        h.join().unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+    let (url, h) = serve_once("200 OK", bad_public.clone());
+    let client = Client::connect(url).unwrap();
+    let err = client.get_function("infer", None).unwrap_err();
+    h.join().unwrap();
+    assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
 
-        let (url, h) = serve_once("200 OK", bad_public.clone());
-        let client = Client::connect(url).unwrap();
-        let err = client
-            .update_function(
-                "infer",
-                &UpdateFunctionPoolRequest::new().with_min_replicas(1),
-                None,
-            )
-            .unwrap_err();
-        h.join().unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+    let (url, h) = serve_once("200 OK", bad_public.clone());
+    let client = Client::connect(url).unwrap();
+    let err = client
+        .update_function(
+            "infer",
+            &UpdateFunctionPoolRequest::new().with_min_replicas(1),
+            None,
+        )
+        .unwrap_err();
+    h.join().unwrap();
+    assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
 
-        let (url, h) = serve_once("200 OK", bad_public.clone());
-        let client = Client::connect(url).unwrap();
-        let err = client.rollback_function("infer", 1, None).unwrap_err();
-        h.join().unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+    let (url, h) = serve_once("200 OK", bad_public.clone());
+    let client = Client::connect(url).unwrap();
+    let err = client.rollback_function("infer", 1, None).unwrap_err();
+    h.join().unwrap();
+    assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
 
-        let (url, h) = serve_once("200 OK", format!(r#"{{"functions":[{bad_public}]}}"#));
-        let client = Client::connect(url).unwrap();
-        let err = client.list_functions(None).unwrap_err();
-        h.join().unwrap();
-        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
-    }
+    let (url, h) = serve_once("200 OK", format!(r#"{{"functions":[{bad_public}]}}"#));
+    let client = Client::connect(url).unwrap();
+    let err = client.list_functions(None).unwrap_err();
+    h.join().unwrap();
+    assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
 
     let (url, h) = serve_once(
         "200 OK",
         format!(r#"{{"functions":[{missing_current_str}]}}"#),
     );
-    let client = Client::connect(url).unwrap();
-    let err = client.admin().list_internal_functions().unwrap_err();
+    let admin = AdminClient::connect(url).unwrap();
+    let err = admin.list_internal_functions().unwrap_err();
     h.join().unwrap();
     assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
 }
@@ -859,60 +861,50 @@ fn mutating_function_calls_are_not_retried_on_reused_socket_drop() {
 
     let client =
         Client::new(ClientConfig::new(format!("http://{addr}")).with_api_key("k")).unwrap();
-    let sample = FunctionQueueSample {
-        queued: 1,
-        in_flight: 0,
-        oldest_queued_age_ms: 10,
-        sampled_at_unix_ms: 100,
-    };
-
-    type Case<'a> = (&'static str, Box<dyn Fn() -> Result<(), Error> + 'a>);
-    let cases: [Case<'_>; 5] = [
+    type MutatingCase = (&'static str, Box<dyn Fn() -> Result<(), Error>>);
+    let cases: [MutatingCase; 4] = [
         (
             "create",
-            Box::new(|| {
-                client
-                    .create_function(&CreateFunctionPoolRequest::new("infer", 77).with_image("img"))
-                    .map(|_| ())
+            Box::new({
+                let client = client.clone();
+                move || {
+                    client
+                        .create_function(&CreateFunctionPoolRequest::new("infer").with_image("img"))
+                        .map(|_| ())
+                }
             }),
         ),
         (
             "update",
-            Box::new(|| {
-                client
-                    .update_function(
-                        "infer",
-                        &UpdateFunctionPoolRequest::new().with_min_replicas(1),
-                        None,
-                    )
-                    .map(|_| ())
+            Box::new({
+                let client = client.clone();
+                move || {
+                    client
+                        .update_function(
+                            "infer",
+                            &UpdateFunctionPoolRequest::new().with_min_replicas(1),
+                            None,
+                        )
+                        .map(|_| ())
+                }
             }),
         ),
         (
             "rollback",
-            Box::new(|| client.rollback_function("infer", 1, None).map(|_| ())),
-        ),
-        (
-            "retire",
-            Box::new(|| {
-                client
-                    .retire_function_revision("infer", 1, None)
-                    .map(|_| ())
+            Box::new({
+                let client = client.clone();
+                move || client.rollback_function("infer", 1, None).map(|_| ())
             }),
         ),
         (
-            "scale",
-            Box::new(|| {
-                client
-                    .admin()
-                    .scale_internal_function(&ScaleFunctionRequest::new(
-                        1,
-                        "infer",
-                        1,
-                        1,
-                        sample.clone(),
-                    ))
-                    .map(|_| ())
+            "retire",
+            Box::new({
+                let client = client.clone();
+                move || {
+                    client
+                        .retire_function_revision("infer", 1, None)
+                        .map(|_| ())
+                }
             }),
         ),
     ];
@@ -957,26 +949,30 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
         return;
     };
     let admin = Client::new(ClientConfig::new(&api.http_url).with_api_key(ADMIN_KEY)).unwrap();
+    let admin_internal =
+        AdminClient::new(ClientConfig::new(&api.internal_http_url).with_api_key(ADMIN_KEY))
+            .unwrap();
     let unauth = Client::connect(&api.http_url).unwrap();
+    let unauth_internal = AdminClient::connect(&api.internal_http_url).unwrap();
 
     // Provision two tenants with distinct API keys.
     let mut t10 = CreateTenantRequest::new(10);
     t10.name = Some("fn-tenant-a".to_owned());
-    admin.admin().create_tenant(&t10).unwrap();
+    admin_internal.create_tenant(&t10).unwrap();
     let mut t20 = CreateTenantRequest::new(20);
     t20.name = Some("fn-tenant-b".to_owned());
-    admin.admin().create_tenant(&t20).unwrap();
-    let key_a = admin
-        .admin()
+    admin_internal.create_tenant(&t20).unwrap();
+    let key_a = admin_internal
         .issue_tenant_key(10, Some("k-a"), None)
         .unwrap()
         .api_key;
-    let key_b = admin
-        .admin()
+    let key_b = admin_internal
         .issue_tenant_key(20, Some("k-b"), None)
         .unwrap()
         .api_key;
-    let tenant_a = Client::new(ClientConfig::new(&api.http_url).with_api_key(key_a)).unwrap();
+    let tenant_a = Client::new(ClientConfig::new(&api.http_url).with_api_key(&key_a)).unwrap();
+    let tenant_a_internal =
+        AdminClient::new(ClientConfig::new(&api.internal_http_url).with_api_key(&key_a)).unwrap();
     let tenant_b = Client::new(ClientConfig::new(&api.http_url).with_api_key(key_b)).unwrap();
 
     // Unauthenticated -> 401.
@@ -985,18 +981,16 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
         Some(401)
     );
     assert_eq!(
-        unauth
-            .admin()
+        unauth_internal
             .list_internal_functions()
             .unwrap_err()
             .status_code(),
         Some(401)
     );
 
-    // Non-admin /v1/internal/functions -> 403.
+    // Non-admin /internal/v1/functions -> 403.
     assert_eq!(
-        tenant_a
-            .admin()
+        tenant_a_internal
             .list_internal_functions()
             .unwrap_err()
             .status_code(),
@@ -1004,7 +998,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     );
 
     // Non-admin runtime: bare -> 403.
-    let bare_req = CreateFunctionPoolRequest::new("bare-fn", 100)
+    let bare_req = CreateFunctionPoolRequest::new("bare-fn")
         .with_image("registry.local/bare:v1")
         .with_runtime(JobRuntime::Bare);
     assert_eq!(
@@ -1016,7 +1010,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     );
 
     // Tenant spoof -> 403.
-    let spoof_req = CreateFunctionPoolRequest::new("spoof", 101)
+    let spoof_req = CreateFunctionPoolRequest::new("spoof")
         .with_image("registry.local/img:v1")
         .with_tenant_id(20);
     assert_eq!(
@@ -1030,25 +1024,24 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     // Tenant A creates "infer" with defaults.
     let created = tenant_a
         .create_function(
-            &CreateFunctionPoolRequest::new("infer", 77)
+            &CreateFunctionPoolRequest::new("infer")
                 .with_image("registry.local/infer:v1")
                 .with_target_concurrency(2)
                 .with_max_concurrency(6),
         )
         .expect("create function");
+    assert!(created.id.starts_with("func-"));
     assert_eq!(created.name, "infer");
     assert_eq!(created.tenant_id, 10);
     assert_eq!(created.revision, 1);
-    assert_eq!(created.next_revision, Some(2));
-    assert_eq!(created.queue_object_id, 77);
     assert_eq!(created.tier, JobTier::Spot);
     assert_eq!(created.runtime, JobRuntime::Rvisor);
     assert_eq!(created.target_concurrency, 2);
     assert_eq!(created.max_concurrency, 6);
     assert_eq!(created.min_replicas, 0);
     assert_eq!(created.max_replicas, 16);
-    assert_eq!(created.revisions.as_ref().unwrap().len(), 1);
-    assert!(created.revisions.as_ref().unwrap()[0].current);
+    assert_eq!(created.revisions.len(), 1);
+    assert!(created.revisions[0].current);
 
     // Status initially reports sample = None.
     let status0 = tenant_a.get_function_status("infer", None).expect("status");
@@ -1058,7 +1051,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     assert!(status0.revisions[0].current);
     assert_eq!(status0.revisions[0].sample, None);
 
-    // Non-admin /v1/internal/functions/scale -> 403.
+    // Non-admin /internal/v1/functions/scale -> 403.
     let sample = FunctionQueueSample {
         queued: 3,
         in_flight: 1,
@@ -1066,8 +1059,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
         sampled_at_unix_ms: 1_700_000_005_000,
     };
     assert_eq!(
-        tenant_a
-            .admin()
+        tenant_a_internal
             .scale_internal_function(&ScaleFunctionRequest::new(
                 10,
                 "infer",
@@ -1079,9 +1071,8 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
             .status_code(),
         Some(403)
     );
-    // Admin /v1/internal/functions/scale with desired=0 records the queue sample.
-    let scaled = admin
-        .admin()
+    // Admin /internal/v1/functions/scale with desired=0 records the queue sample.
+    let scaled = admin_internal
         .scale_internal_function(&ScaleFunctionRequest::new(
             10,
             "infer",
@@ -1099,7 +1090,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     assert_eq!(
         tenant_a
             .create_function(
-                &CreateFunctionPoolRequest::new("infer", 77).with_image("registry.local/infer:v1"),
+                &CreateFunctionPoolRequest::new("infer").with_image("registry.local/infer:v1"),
             )
             .unwrap_err()
             .status_code(),
@@ -1109,13 +1100,11 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     // Tenant B can create its own "infer" and cannot see tenant A's "only-a".
     tenant_a
         .create_function(
-            &CreateFunctionPoolRequest::new("only-a", 78).with_image("registry.local/a:v1"),
+            &CreateFunctionPoolRequest::new("only-a").with_image("registry.local/a:v1"),
         )
         .unwrap();
     tenant_b
-        .create_function(
-            &CreateFunctionPoolRequest::new("infer", 202).with_image("registry.local/b:v1"),
-        )
+        .create_function(&CreateFunctionPoolRequest::new("infer").with_image("registry.local/b:v1"))
         .unwrap();
 
     assert!(
@@ -1157,9 +1146,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     let op_v2 = admin
         .update_function(
             "bare-fn",
-            &UpdateFunctionPoolRequest::new()
-                .with_image("registry.local/bare:v2")
-                .with_queue_object_id(109),
+            &UpdateFunctionPoolRequest::new().with_image("registry.local/bare:v2"),
             Some(0),
         )
         .unwrap();
@@ -1178,8 +1165,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
             .deleted
     );
 
-    let internal = admin
-        .admin()
+    let internal = admin_internal
         .list_internal_functions()
         .expect("internal functions");
     assert_eq!(internal.functions.len(), 4);
@@ -1195,7 +1181,6 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
             "infer",
             &UpdateFunctionPoolRequest::new()
                 .with_image("registry.local/infer:v2")
-                .with_queue_object_id(79)
                 .with_expected_revision(9),
             None,
         )
@@ -1235,7 +1220,6 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
             "infer",
             &UpdateFunctionPoolRequest::new()
                 .with_image("registry.local/infer:v2")
-                .with_queue_object_id(79)
                 .with_tier(JobTier::OnDemand)
                 .with_max_concurrency(10)
                 .with_min_replicas(2)
@@ -1246,17 +1230,16 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
         )
         .unwrap();
     assert_eq!(patched.revision, 2);
-    assert_eq!(patched.next_revision, Some(3));
     assert_eq!(patched.image.as_deref(), Some("registry.local/infer:v2"));
     assert_eq!(patched.tier, JobTier::OnDemand);
     assert_eq!(patched.max_concurrency, 10);
     assert_eq!(patched.min_replicas, 2);
     assert_eq!(patched.max_replicas, 32);
     assert_eq!(patched.queue_age_target_ms, Some(250));
-    assert_eq!(patched.revisions.as_ref().unwrap().len(), 2);
+    assert_eq!(patched.revisions.len(), 2);
 
     // Internal discovery now reports current revision first, then draining revisions ascending.
-    let internal_after_v2 = admin.admin().list_internal_functions().unwrap();
+    let internal_after_v2 = admin_internal.list_internal_functions().unwrap();
     let infer_rows: Vec<_> = internal_after_v2
         .functions
         .iter()
@@ -1264,9 +1247,9 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
         .collect();
     assert_eq!(infer_rows.len(), 2);
     assert_eq!(infer_rows[0].revision, 2);
-    assert_eq!(infer_rows[0].current, Some(true));
+    assert!(infer_rows[0].current);
     assert_eq!(infer_rows[1].revision, 1);
-    assert_eq!(infer_rows[1].current, Some(false));
+    assert!(!infer_rows[1].current);
     assert_eq!(infer_rows[1].min_replicas, 0);
 
     // Drop min_replicas back to 0 so rollback doesn't try to spawn replicas without spec_digest.
@@ -1284,15 +1267,13 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     // Roll back to revision 1, then retire non-current revision 2.
     let rolled = tenant_a.rollback_function("infer", 1, None).unwrap();
     assert_eq!(rolled.revision, 1);
-    assert_eq!(rolled.next_revision, Some(3));
-    assert_eq!(rolled.queue_object_id, 77);
 
     let retired = tenant_a.retire_function_revision("infer", 2, None).unwrap();
     assert!(retired.deleted);
     assert_eq!(retired.name, "infer");
     assert_eq!(retired.revision, 2);
     let after_retire = tenant_a.get_function("infer", None).unwrap();
-    assert_eq!(after_retire.revisions.as_ref().unwrap().len(), 1);
+    assert_eq!(after_retire.revisions.len(), 1);
 
     // Server-side 400 when PATCH violates min_replicas > max_replicas against stored record.
     assert_eq!(
@@ -1310,7 +1291,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     // DELETE and subsequent 404.
     let del = tenant_a.delete_function("infer", None).unwrap();
     assert!(del.deleted);
-    assert_eq!(del.name, "infer");
+    assert_eq!(del.id, created.id);
     assert!(
         tenant_a
             .get_function("infer", None)
@@ -1324,26 +1305,29 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
     let Some(api) = start_live_api() else {
         return;
     };
-    let admin = Client::new(ClientConfig::new(&api.http_url).with_api_key(ADMIN_KEY)).unwrap();
+    let admin_internal =
+        AdminClient::new(ClientConfig::new(&api.internal_http_url).with_api_key(ADMIN_KEY))
+            .unwrap();
     let unauth = Client::connect(&api.http_url).unwrap();
+    let unauth_internal = AdminClient::connect(&api.internal_http_url).unwrap();
 
     let mut t30 = CreateTenantRequest::new(30);
     t30.name = Some("cron-tenant-a".to_owned());
-    admin.admin().create_tenant(&t30).unwrap();
+    admin_internal.create_tenant(&t30).unwrap();
     let mut t40 = CreateTenantRequest::new(40);
     t40.name = Some("cron-tenant-b".to_owned());
-    admin.admin().create_tenant(&t40).unwrap();
-    let key_a = admin
-        .admin()
+    admin_internal.create_tenant(&t40).unwrap();
+    let key_a = admin_internal
         .issue_tenant_key(30, Some("k-a"), None)
         .unwrap()
         .api_key;
-    let key_b = admin
-        .admin()
+    let key_b = admin_internal
         .issue_tenant_key(40, Some("k-b"), None)
         .unwrap()
         .api_key;
-    let tenant_a = Client::new(ClientConfig::new(&api.http_url).with_api_key(key_a)).unwrap();
+    let tenant_a = Client::new(ClientConfig::new(&api.http_url).with_api_key(&key_a)).unwrap();
+    let tenant_a_internal =
+        AdminClient::new(ClientConfig::new(&api.internal_http_url).with_api_key(&key_a)).unwrap();
     let tenant_b = Client::new(ClientConfig::new(&api.http_url).with_api_key(key_b)).unwrap();
 
     // Unauthenticated -> 401.
@@ -1352,18 +1336,16 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
         Some(401)
     );
     assert_eq!(
-        unauth
-            .admin()
+        unauth_internal
             .list_internal_cron_triggers(None)
             .unwrap_err()
             .status_code(),
         Some(401)
     );
 
-    // Non-admin /v1/internal/triggers/cron -> 403.
+    // Non-admin /internal/v1/triggers/cron -> 403.
     assert_eq!(
-        tenant_a
-            .admin()
+        tenant_a_internal
             .list_internal_cron_triggers(None)
             .unwrap_err()
             .status_code(),
@@ -1389,6 +1371,7 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
                 .with_target_function("backup-fn"),
         )
         .expect("create cron trigger");
+    assert!(created.id.starts_with("cron-"));
     assert_eq!(created.tenant_id, 30);
     assert_eq!(created.name, "nightly-backup");
     assert_eq!(created.expr, "0 2 * * *");
@@ -1396,7 +1379,7 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
     assert!(created.at_least_once);
     assert!(!created.cancel_existing_run);
     assert!(created.enabled);
-    assert!(created.next_firing_unix_sec.is_some());
+    assert!(created.next_firing_unix_ms.is_some());
 
     // Duplicate -> 409.
     assert_eq!(
@@ -1413,7 +1396,7 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
     // Tenant B cross-tenant isolation.
     assert!(
         tenant_b
-            .get_cron_trigger("nightly-backup", None)
+            .get_cron_trigger(&created.id, None)
             .unwrap_err()
             .is_not_found()
     );
@@ -1438,17 +1421,19 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
     assert!(!created_b.at_least_once);
     assert!(created_b.cancel_existing_run);
 
-    // Admin sees both via /v1/internal/triggers/cron and can filter by tenant_id.
-    let all_internal = admin.admin().list_internal_cron_triggers(None).unwrap();
+    // Admin sees both via /internal/v1/triggers/cron and can filter by tenant_id.
+    let all_internal = admin_internal.list_internal_cron_triggers(None).unwrap();
     assert_eq!(all_internal.triggers.len(), 2);
-    let filtered_internal = admin.admin().list_internal_cron_triggers(Some(40)).unwrap();
+    let filtered_internal = admin_internal
+        .list_internal_cron_triggers(Some(40))
+        .unwrap();
     assert_eq!(filtered_internal.triggers.len(), 1);
     assert_eq!(filtered_internal.triggers[0].tenant_id, 40);
 
-    // PATCH updates expr, flags, targets, and disabling clears next_firing_unix_sec.
+    // PATCH updates expr, flags, targets, and disabling clears next_firing_unix_ms.
     let patched = tenant_a
         .update_cron_trigger(
-            "nightly-backup",
+            &created.id,
             &UpdateCronTriggerRequest::new()
                 .with_expr("*/15 * * * *")
                 .with_at_least_once(false)
@@ -1469,23 +1454,21 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
 
     let disabled = tenant_a
         .update_cron_trigger(
-            "nightly-backup",
+            &created.id,
             &UpdateCronTriggerRequest::new().with_enabled(false),
             None,
         )
         .unwrap();
     assert!(!disabled.enabled);
-    assert_eq!(disabled.next_firing_unix_sec, None);
+    assert_eq!(disabled.next_firing_unix_ms, None);
 
     // DELETE and subsequent 404.
-    let del = tenant_a
-        .delete_cron_trigger("nightly-backup", None)
-        .unwrap();
+    let del = tenant_a.delete_cron_trigger(&created.id, None).unwrap();
     assert!(del.deleted);
-    assert_eq!(del.name, "nightly-backup");
+    assert_eq!(del.id, created.id);
     assert!(
         tenant_a
-            .get_cron_trigger("nightly-backup", None)
+            .get_cron_trigger(&created.id, None)
             .unwrap_err()
             .is_not_found()
     );

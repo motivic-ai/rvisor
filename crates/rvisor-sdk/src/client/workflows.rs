@@ -1,4 +1,4 @@
-use crate::client::{Client, append_tenant_query, ensure_success};
+use crate::client::{AdminClient, Client, append_tenant_query, ensure_success};
 use crate::error::Result;
 use crate::json::parse_json;
 use crate::workflows::{
@@ -148,9 +148,11 @@ impl Client {
         let val = parse_json(resp.body_str()?.trim())?;
         WorkflowRun::from_json_value(&val)
     }
+}
 
-    /// `POST /v1/workflows/<name>/runs/<run_id>/runner[?tenant_id=<id>]` — claim runner ownership
-    /// for a workflow run at the given attempt.
+impl AdminClient {
+    /// `POST /internal/v1/workflows/<name>/runs/<run_id>/runner[?tenant_id=<id>]` — claim runner
+    /// ownership for a workflow run at the given attempt (internal listener).
     pub fn claim_workflow_runner(
         &self,
         name: &str,
@@ -161,7 +163,7 @@ impl Client {
         validate_run_id(run_id)?;
         let payload = req.to_json_value()?.to_json_string();
         let path = append_tenant_query(
-            format!("/v1/workflows/{name}/runs/{run_id}/runner"),
+            format!("/internal/v1/workflows/{name}/runs/{run_id}/runner"),
             req.tenant_id,
         )?;
         let headers = [("Content-Type", "application/json")];
@@ -173,8 +175,8 @@ impl Client {
         WorkflowRun::from_json_value(&val)
     }
 
-    /// `POST /v1/workflows/<name>/runs/<run_id>/steps/<step_key>[?tenant_id=<id>]` — record or
-    /// advance a durable step checkpoint on a running workflow.
+    /// `POST /internal/v1/workflows/<name>/runs/<run_id>/steps/<step_key>[?tenant_id=<id>]` — record
+    /// or advance a durable step checkpoint on a running workflow (internal listener).
     pub fn record_workflow_step(
         &self,
         name: &str,
@@ -187,7 +189,7 @@ impl Client {
         validate_step_key(step_key)?;
         let payload = req.to_json_value()?.to_json_string();
         let path = append_tenant_query(
-            format!("/v1/workflows/{name}/runs/{run_id}/steps/{step_key}"),
+            format!("/internal/v1/workflows/{name}/runs/{run_id}/steps/{step_key}"),
             req.tenant_id,
         )?;
         let headers = [("Content-Type", "application/json")];

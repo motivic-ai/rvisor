@@ -14,8 +14,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    Client, ClientConfig, CreateMode, CreateSandboxRequest, Error, ExecStreamRequest, JobId,
-    JobTier, PreemptionOutcome, SnapshotMode, SnapshotRequest,
+    Client, ClientConfig, CreateSandboxRequest, Error, ExecStreamRequest, JobId, JobTier,
+    PreemptionOutcome, ResumeSandboxRequest, SnapshotMode, SnapshotRequest,
 };
 
 const ADMIN_KEY: &str = "rvk_sdk_rpc_test_admin";
@@ -107,56 +107,7 @@ fn create_req() -> CreateSandboxRequest {
     CreateSandboxRequest::new()
         .with_tier(JobTier::Spot)
         .with_preemption_outcome(PreemptionOutcome::Stop)
-        .with_wait_ready(false)
-}
-
-#[test]
-fn resume_without_digest_sends_zero_over_rvrp() {
-    use rvisor_rpc::{RequestContext, RpcError, RpcHandler, RvrpServer, edge};
-
-    struct Restore;
-    impl RpcHandler for Restore {
-        fn handle_unary(&self, ctx: &RequestContext, body: &[u8]) -> Result<Vec<u8>, RpcError> {
-            assert_eq!(ctx.method_id, edge::METHOD_RESTORE_SANDBOX);
-            let req = edge::RestoreSandboxRequest::decode(body)?;
-            assert_eq!(req.mode, edge::RestoreMode::Resume);
-            assert_eq!(req.job_id, JobId::new(1, 7).to_string());
-            assert_eq!(req.manifest_digest, [0; 32]);
-            assert_eq!(
-                (req.tier, req.preemption),
-                (edge::JobTier::OnDemand, edge::PreemptionOutcome::Move)
-            );
-            Ok(edge::RestoreSandboxResponse {
-                deduplicated: true,
-                sandbox: edge::SandboxRecord {
-                    job_id: req.job_id,
-                    state: edge::SandboxState::Exited,
-                    tier: edge::JobTier::Spot,
-                    preemption: edge::PreemptionOutcome::Stop,
-                    worker_id: 7,
-                    attempt: 1,
-                    epoch: 2,
-                    cpu_millis: 1000,
-                    memory_mib: 512,
-                    exit_code: 137,
-                    exit_count: 1,
-                    name: String::new(),
-                    last_snapshot: [0; 32],
-                    exit_reason: edge::SandboxExitReason::Killed,
-                },
-            }
-            .encode())
-        }
-    }
-
-    let server = RvrpServer::start(Default::default(), std::sync::Arc::new(Restore)).unwrap();
-    let client = Client::new(ClientConfig::new(format!("rvrp://{}", server.addr()))).unwrap();
-    let id = JobId::new(1, 7);
-    let info = client.resume_sandbox(id, None).unwrap();
-    assert_eq!(info.job_id, id);
-    assert_eq!(info.tier, Some(JobTier::Spot));
-    assert_eq!(info.preemption_outcome, Some(PreemptionOutcome::Stop));
-    assert_eq!(info.exit.unwrap().reason, rvisor_sdk::ExitReason::Killed);
+        .with_wait(false)
 }
 
 #[test]
@@ -223,32 +174,27 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
     assert_eq!(chunks[0].seq, 0);
     assert_eq!(chunks[0].data, b"hello");
 
-    let resume = CreateSandboxRequest::resume(JobId::new(0, 999_999_998))
-        .with_mode(CreateMode::Resume)
-        .with_wait_ready(false);
-    let err = client.create_sandbox(&resume).unwrap_err();
-    assert!(err.to_string().contains("rvrp:RestoreSandbox"), "{err}");
+    let resume = ResumeSandboxRequest::new().with_wait(false);
+    let err = client
+        .resume_sandbox(JobId::new(0, 999_999_998), &resume)
+        .unwrap_err();
+    assert!(err.is_not_found(), "{err}");
 
-    // Clone and resume WITH manifest_digest route over RVRP RestoreSandbox.
-    let clone_req = CreateSandboxRequest::clone_from([0xab; 32])
+    let clone_req = CreateSandboxRequest::new()
         .with_tier(JobTier::Spot)
-        .with_name("cloned-box")
-        .with_wait_ready(false);
-    let clone_err = client.create_sandbox(&clone_req).unwrap_err();
+        .with_wait(false);
+    let clone_err = client
+        .clone_snapshot_with("snap-0123456789abcdef01234567", &clone_req)
+        .unwrap_err();
     assert!(clone_err.is_not_found(), "{clone_err}");
-    assert!(
-        clone_err.to_string().contains("rvrp:RestoreSandbox"),
-        "clone did not route over RVRP RestoreSandbox: {clone_err}"
-    );
 
-    let resume_manifest = CreateSandboxRequest::resume_from(JobId::new(0, 999_999_997), [0xab; 32])
-        .with_wait_ready(false);
-    let resume_err = client.create_sandbox(&resume_manifest).unwrap_err();
+    let resume_snap = ResumeSandboxRequest::new()
+        .with_snapshot_id("snap-0123456789abcdef01234567")
+        .with_wait(false);
+    let resume_err = client
+        .resume_sandbox(JobId::new(0, 999_999_997), &resume_snap)
+        .unwrap_err();
     assert!(resume_err.is_not_found(), "{resume_err}");
-    assert!(
-        resume_err.to_string().contains("rvrp:RestoreSandbox"),
-        "resume with manifest_digest did not route over RVRP RestoreSandbox: {resume_err}"
-    );
 
     // Snapshot with Fork/Stop routes over RVRP SnapshotSandbox.
     let snap_pending = client
@@ -301,10 +247,6 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
         rpc_only.get_sandbox(created.job_id).unwrap().job_id,
         created.job_id
     );
-    assert!(matches!(
-        rpc_only.admin().list_workers(),
-        Err(Error::InvalidConfig(_))
-    ));
     let rpc_only_tpl = rpc_only
         .snapshot_sandbox(
             created.job_id,

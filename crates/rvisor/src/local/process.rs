@@ -385,6 +385,9 @@ pub fn install_termination_flag() -> Arc<AtomicBool> {
 
 pub fn format_env_file(stack: &LocalStack, api_key: Option<&str>) -> String {
     let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
+    if let Some(ref internal_url) = stack.internal_api_url {
+        content.push_str(&format!("RVISOR_INTERNAL_URL={internal_url}\n"));
+    }
     if let Some(ref rpc_url) = stack.rpc_url {
         content.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
     }

@@ -1,4 +1,4 @@
-use rvisor_sdk::{SnapshotMode, SnapshotRequest, parse_digest, parse_job_id};
+use rvisor_sdk::{SnapshotMode, SnapshotRequest, parse_job_id, validate_snapshot_id};
 
 use super::args::{CliExit, EXIT_OK, GlobalOpts, next_value, parse_u64, try_consume_global};
 use super::help::print_subcommand_help;
@@ -91,10 +91,6 @@ pub(crate) fn cmd_snapshot_create(
             println!("mode: {}", format_cli_snapshot_mode(mode));
         }
         println!("snapshot_id: {}", resp.snapshot_id);
-        println!("manifest_digest: {}", resp.manifest_digest);
-        if let Some(parts) = resp.captured_parts {
-            println!("captured_parts: {parts}");
-        }
     }
     Ok(EXIT_OK)
 }
@@ -103,7 +99,7 @@ pub(crate) fn parse_snapshot_delete_args(
     global: &mut GlobalOpts,
     args: &[String],
 ) -> Result<Option<(String, Option<u64>)>, CliExit> {
-    let mut digest_arg: Option<String> = None;
+    let mut snap_arg: Option<String> = None;
     let mut tenant_id: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
@@ -116,8 +112,8 @@ pub(crate) fn parse_snapshot_delete_args(
                 let raw = next_value(args, &mut i, "--tenant-id")?;
                 tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
             }
-            arg if !arg.starts_with('-') && digest_arg.is_none() => {
-                digest_arg = Some(arg.to_owned());
+            arg if !arg.starts_with('-') && snap_arg.is_none() => {
+                snap_arg = Some(arg.to_owned());
             }
             _ => {
                 if !try_consume_global(args, &mut i, global)? {
@@ -131,36 +127,31 @@ pub(crate) fn parse_snapshot_delete_args(
         i += 1;
     }
 
-    let digest_raw = digest_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor snapshot rm <64-HEX> [--tenant-id N] [--json]")
+    let snap_raw = snap_arg.ok_or_else(|| {
+        CliExit::usage("usage: rvisor snapshot rm <snap-...> [--tenant-id N] [--json]")
     })?;
-    let digest_bytes = parse_digest(&digest_raw).map_err(CliExit::from_sdk)?;
-    let mut digest_hex = String::with_capacity(64);
-    for b in digest_bytes {
-        use std::fmt::Write as _;
-        let _ = write!(digest_hex, "{b:02x}");
-    }
-    Ok(Some((digest_hex, tenant_id)))
+    let snap_id = validate_snapshot_id(&snap_raw).map_err(CliExit::from_sdk)?;
+    Ok(Some((snap_id, tenant_id)))
 }
 
 pub(crate) fn cmd_snapshot_delete(
     global: &mut GlobalOpts,
     args: &[String],
 ) -> Result<i32, CliExit> {
-    let Some((digest_hex, tenant_id)) = parse_snapshot_delete_args(global, args)? else {
+    let Some((snap_id, tenant_id)) = parse_snapshot_delete_args(global, args)? else {
         return Ok(EXIT_OK);
     };
     let client = global.build_client()?;
     let resp = match tenant_id {
-        Some(tid) => client.delete_snapshot_for_tenant(&digest_hex, tid),
-        None => client.delete_snapshot(&digest_hex),
+        Some(tid) => client.delete_snapshot_for_tenant(&snap_id, tid),
+        None => client.delete_snapshot(&snap_id),
     }
     .map_err(CliExit::from_sdk)?;
     if global.json {
         println!("{}", resp.to_json_string());
     } else {
         println!("deleted: {}", resp.deleted);
-        println!("manifest_digest: {}", resp.manifest_digest);
+        println!("id: {}", resp.id);
     }
     Ok(EXIT_OK)
 }

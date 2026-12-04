@@ -2,7 +2,7 @@
 
 //! Unit (mock HTTP) and live (`rvisor-infra-api`) tests for service bearer tokens
 //! (`/v1/services/<service_id>/tokens[/{token_id}]`, `/v1/service-tokens[/{token_id}]`)
-//! and ingress `auth_mode` (`public` | `bearer_token`).
+//! and ingress `auth` (`public` | `token`).
 
 mod common;
 use common::parse_json;
@@ -17,9 +17,9 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    Client, ClientConfig, CreateTenantRequest, Error, IngressLookupResponse, IngressRouteRecord,
-    IssuedServiceToken, JobId, RevokedServiceToken, ServiceAuthMode, ServiceTokenList,
-    ServiceTokenMetadata, ServiceTokenScope, UpsertIngressRouteRequest,
+    AdminClient, Client, ClientConfig, CreateTenantRequest, Error, IngressLookupResponse,
+    IngressRouteRecord, IssuedServiceToken, JobId, RevokedServiceToken, ServiceAuthMode,
+    ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope, UpsertIngressRouteRequest,
 };
 
 // ---------------------------------------------------------------------------
@@ -140,26 +140,26 @@ impl Drop for MockServer {
 #[test]
 fn service_auth_mode_and_token_types_roundtrip_and_redaction() {
     assert_eq!(ServiceAuthMode::Public.as_str(), "public");
-    assert_eq!(ServiceAuthMode::BearerToken.as_str(), "bearer_token");
+    assert_eq!(ServiceAuthMode::Token.as_str(), "token");
     assert_eq!(
         "public".parse::<ServiceAuthMode>().unwrap(),
         ServiceAuthMode::Public
     );
     assert_eq!(
-        "bearer_token".parse::<ServiceAuthMode>().unwrap(),
-        ServiceAuthMode::BearerToken
+        "token".parse::<ServiceAuthMode>().unwrap(),
+        ServiceAuthMode::Token
     );
     assert_eq!(ServiceAuthMode::Public.to_string(), "public");
-    assert_eq!(ServiceAuthMode::BearerToken.to_string(), "bearer_token");
+    assert_eq!(ServiceAuthMode::Token.to_string(), "token");
     assert!(matches!(
         "invalid".parse::<ServiceAuthMode>().unwrap_err(),
         Error::InvalidInput(_)
     ));
 
-    // UpsertIngressRouteRequest with auth_mode (single_job & replica_pool)
+    // UpsertIngressRouteRequest with auth (single_job & replica_pool)
     let single =
         UpsertIngressRouteRequest::single_job("web.apps.rvisor.local", JobId::new(0, 7), 8080)
-            .with_auth_mode(ServiceAuthMode::Public);
+            .with_auth(ServiceAuthMode::Public);
     let single_json = parse_json(&single.to_json_string().unwrap()).unwrap();
     let single_target = single_json
         .as_object()
@@ -173,12 +173,12 @@ fn service_auth_mode_and_token_types_roundtrip_and_redaction() {
         Some("single_job")
     );
     assert_eq!(
-        single_target.get("auth_mode").and_then(|v| v.as_str()),
+        single_target.get("auth").and_then(|v| v.as_str()),
         Some("public")
     );
 
     let pool = UpsertIngressRouteRequest::replica_pool("api.apps.rvisor.local", "svc-api")
-        .with_auth_mode(ServiceAuthMode::BearerToken);
+        .with_auth(ServiceAuthMode::Token);
     let pool_json = parse_json(&pool.to_json_string().unwrap()).unwrap();
     let pool_target = pool_json
         .as_object()
@@ -196,11 +196,11 @@ fn service_auth_mode_and_token_types_roundtrip_and_redaction() {
         Some("svc-api")
     );
     assert_eq!(
-        pool_target.get("auth_mode").and_then(|v| v.as_str()),
-        Some("bearer_token")
+        pool_target.get("auth").and_then(|v| v.as_str()),
+        Some("token")
     );
 
-    // IngressRouteRecord & IngressLookupResponse auth_mode roundtrip
+    // IngressRouteRecord & IngressLookupResponse auth roundtrip
     let route = IngressRouteRecord {
         hostname: "api.apps.rvisor.local".into(),
         tenant_id: 5,
@@ -209,12 +209,11 @@ fn service_auth_mode_and_token_types_roundtrip_and_redaction() {
         target_kind: "replica_pool".into(),
         job_id: None,
         service_id: Some("svc-api".into()),
-        network_id: 5,
+        network_id: Some(5),
         port: None,
         tls_mode: None,
-        auth_mode: Some(ServiceAuthMode::BearerToken),
-        cert_id: Some(1),
-        directory_version: 2,
+        auth: Some(ServiceAuthMode::Token),
+        cert_id: Some("cert-000000000000000000000001".into()),
         updated_at_unix_ms: 1234,
     };
     assert_eq!(
@@ -223,12 +222,12 @@ fn service_auth_mode_and_token_types_roundtrip_and_redaction() {
     );
 
     let lookup_val = parse_json(
-        r#"{"routable":true,"hostname":"api.apps.rvisor.local","directory_version":2,"tenant_id":5,"domain_kind":"platform_wildcard","exposure_mode":"shared_proxy","target":{"kind":"replica_pool","service_id":"svc-api","auth_mode":"bearer_token"},"cert_id":1,"ownership_state":"platform_wildcard"}"#,
+        r#"{"routable":true,"hostname":"api.apps.rvisor.local","directory_version":2,"tenant_id":5,"domain_kind":"platform_wildcard","exposure_mode":"shared_proxy","target":{"kind":"replica_pool","service_id":"svc-api","auth":"token"},"cert_id":"cert-000000000000000000000001","ownership_state":"platform_wildcard"}"#,
     )
     .unwrap();
     let lookup = IngressLookupResponse::from_json_str(&lookup_val.to_json_string()).unwrap();
     assert_eq!(lookup.service_id.as_deref(), Some("svc-api"));
-    assert_eq!(lookup.auth_mode, Some(ServiceAuthMode::BearerToken));
+    assert_eq!(lookup.auth, Some(ServiceAuthMode::Token));
     assert_eq!(
         IngressLookupResponse::from_json_str(&lookup.to_json_string()).unwrap(),
         lookup
@@ -269,8 +268,8 @@ fn service_auth_mode_and_token_types_roundtrip_and_redaction() {
     );
 
     let revoked = RevokedServiceToken {
-        revoked: true,
-        token_id: "tok123".into(),
+        deleted: true,
+        id: "tok123".into(),
     };
     assert_eq!(
         RevokedServiceToken::from_json_str(&revoked.to_json_string()).unwrap(),
@@ -295,7 +294,7 @@ fn mock_server_all_six_service_token_endpoints_and_validation() {
         ("DELETE", "/v1/services/svc-1/tokens/t-svc?tenant_id=7") => (
             200,
             "OK",
-            r#"{"revoked":true,"token_id":"t-svc"}"#.into(),
+            r#"{"deleted":true,"id":"t-svc"}"#.into(),
         ),
         ("POST", "/v1/service-tokens") => (
             201,
@@ -310,7 +309,7 @@ fn mock_server_all_six_service_token_endpoints_and_validation() {
         ("DELETE", "/v1/service-tokens/t-ws?tenant_id=9") => (
             200,
             "OK",
-            r#"{"revoked":true,"token_id":"t-ws"}"#.into(),
+            r#"{"deleted":true,"id":"t-ws"}"#.into(),
         ),
         _ => (
             404,
@@ -324,7 +323,6 @@ fn mock_server_all_six_service_token_endpoints_and_validation() {
 
     // Service-scoped issue/list/revoke with tenant_id and label
     let issued_svc = client
-        .admin()
         .issue_service_token("svc-1", Some("ci"), Some(7))
         .unwrap();
     assert_eq!(issued_svc.metadata.token_id, "t-svc");
@@ -334,41 +332,30 @@ fn mock_server_all_six_service_token_endpoints_and_validation() {
     );
     assert_eq!(issued_svc.token, "rvst_t-svc.secret1");
 
-    let listed_svc = client
-        .admin()
-        .list_service_tokens("svc-1", Some(7))
-        .unwrap();
+    let listed_svc = client.list_service_tokens("svc-1", Some(7)).unwrap();
     assert_eq!(listed_svc.tenant_id, 7);
     assert_eq!(listed_svc.tokens.len(), 1);
 
     let revoked_svc = client
-        .admin()
         .revoke_service_token("svc-1", "t-svc", Some(7))
         .unwrap();
-    assert!(revoked_svc.revoked);
-    assert_eq!(revoked_svc.token_id, "t-svc");
+    assert!(revoked_svc.deleted);
+    assert_eq!(revoked_svc.id, "t-svc");
 
     // Workspace-scoped issue (no label, no tenant_id), list (with tenant_id), revoke (with tenant_id)
-    let issued_ws = client
-        .admin()
-        .issue_workspace_service_token(None, None)
-        .unwrap();
+    let issued_ws = client.issue_workspace_service_token(None, None).unwrap();
     assert_eq!(issued_ws.metadata.scope, ServiceTokenScope::Workspace);
     assert_eq!(issued_ws.token, "rvst_t-ws.secret2");
 
-    let listed_ws = client
-        .admin()
-        .list_workspace_service_tokens(Some(9))
-        .unwrap();
+    let listed_ws = client.list_workspace_service_tokens(Some(9)).unwrap();
     assert_eq!(listed_ws.tenant_id, 9);
     assert_eq!(listed_ws.tokens.len(), 1);
 
     let revoked_ws = client
-        .admin()
         .revoke_workspace_service_token("t-ws", Some(9))
         .unwrap();
-    assert!(revoked_ws.revoked);
-    assert_eq!(revoked_ws.token_id, "t-ws");
+    assert!(revoked_ws.deleted);
+    assert_eq!(revoked_ws.id, "t-ws");
 
     // Verify captured request bodies
     let reqs = srv.requests();
@@ -378,39 +365,35 @@ fn mock_server_all_six_service_token_endpoints_and_validation() {
 
     // Client-side validation errors (no HTTP calls made)
     assert!(matches!(
-        client.admin().issue_service_token("../bad", None, None),
+        client.issue_service_token("../bad", None, None),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.admin().issue_service_token("", None, None),
+        client.issue_service_token("", None, None),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.admin().list_service_tokens("svc-1", Some(0)),
+        client.list_service_tokens("svc-1", Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.admin().revoke_service_token("svc-1", "bad/id", None),
+        client.revoke_service_token("svc-1", "bad/id", None),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.admin().issue_workspace_service_token(None, Some(0)),
+        client.issue_workspace_service_token(None, Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.admin().list_workspace_service_tokens(Some(0)),
+        client.list_workspace_service_tokens(Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client
-            .admin()
-            .revoke_workspace_service_token("bad?id", None),
+        client.revoke_workspace_service_token("bad?id", None),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client
-            .admin()
-            .revoke_workspace_service_token("tok", Some(0)),
+        client.revoke_workspace_service_token("tok", Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert_eq!(srv.requests().len(), 6);
@@ -425,6 +408,7 @@ const ADMIN_KEY: &str = "rvk_sdk_service_tokens_admin";
 struct LiveApi {
     child: Child,
     http: String,
+    internal_http: String,
     _dir: tempfile::TempDir,
 }
 
@@ -460,15 +444,21 @@ fn start_live_api() -> Option<LiveApi> {
     };
     let dir = common::tempdir("rvisor-sdk-svctok-live-");
     let mut cmd = Command::new(bin);
-    cmd.args(["--listen", "127.0.0.1:0"])
-        .arg("--state-dir")
-        .arg(dir.path().join("state"))
-        .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args([
+        "--listen",
+        "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
+    ])
+    .arg("--state-dir")
+    .arg(dir.path().join("state"))
+    .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
     let mut api = LiveApi {
         child: cmd.spawn().expect("spawn rvisor-infra-api"),
         http: String::new(),
+        internal_http: String::new(),
         _dir: dir,
     };
     let stdout = api.child.stdout.take().unwrap();
@@ -481,66 +471,68 @@ fn start_live_api() -> Option<LiveApi> {
         }
     });
     let mut http = None;
-    while http.is_none() {
+    let mut internal_http = None;
+    while http.is_none() || internal_http.is_none() {
         let line = rx
             .recv_timeout(Duration::from_secs(15))
             .expect("rvisor-infra-api did not report its listening address");
         if let Some(a) = line.strip_prefix("listening=") {
             http = Some(a.to_owned());
+        } else if let Some(a) = line.strip_prefix("internal_listen=") {
+            internal_http = Some(a.to_owned());
         }
     }
     api.http = format!("http://{}", http.unwrap());
+    api.internal_http = format!("http://{}", internal_http.unwrap());
     Some(api)
 }
 
 #[test]
-fn live_api_service_tokens_and_ingress_auth_mode() {
+fn live_api_service_tokens_and_ingress_auth() {
     let Some(api) = start_live_api() else {
         return;
     };
 
     let admin = Client::new(ClientConfig::new(&api.http).with_api_key(ADMIN_KEY)).unwrap();
+    let admin_internal =
+        AdminClient::new(ClientConfig::new(&api.internal_http).with_api_key(ADMIN_KEY)).unwrap();
 
     // 1. Create a tenant with an API key.
     let mut treq = CreateTenantRequest::new(42);
     treq.name = Some("acme".into());
     treq.issue_key = true;
-    let tenant = admin.admin().create_tenant(&treq).expect("create tenant");
+    let tenant = admin_internal.create_tenant(&treq).expect("create tenant");
     let tenant_key = tenant.api_key.clone().expect("tenant api_key");
     let tenant_client = Client::new(ClientConfig::new(&api.http).with_api_key(tenant_key)).unwrap();
 
-    // 2. Create replica_pool ingress routes with auth_mode=bearer_token and auth_mode=public.
-    let bearer_req = UpsertIngressRouteRequest::replica_pool("svc-a.apps.rvisor.local", "svc-a")
-        .with_auth_mode(ServiceAuthMode::BearerToken);
-    let bearer_route = tenant_client
-        .admin()
-        .upsert_ingress_route(&bearer_req)
-        .expect("upsert bearer_token route");
-    assert_eq!(bearer_route.service_id.as_deref(), Some("svc-a"));
-    assert_eq!(bearer_route.auth_mode, Some(ServiceAuthMode::BearerToken));
+    // 2. Create replica_pool ingress routes with auth=token and auth=public.
+    let token_req = UpsertIngressRouteRequest::replica_pool("svc-a.apps.rvisor.local", "svc-a")
+        .with_auth(ServiceAuthMode::Token);
+    let token_route = tenant_client
+        .upsert_ingress_route(&token_req)
+        .expect("upsert token route");
+    assert_eq!(token_route.service_id.as_deref(), Some("svc-a"));
+    assert_eq!(token_route.auth, Some(ServiceAuthMode::Token));
 
     let public_req =
         UpsertIngressRouteRequest::replica_pool("svc-pub.apps.rvisor.local", "svc-pub")
-            .with_auth_mode(ServiceAuthMode::Public);
+            .with_auth(ServiceAuthMode::Public);
     let public_route = tenant_client
-        .admin()
         .upsert_ingress_route(&public_req)
         .expect("upsert public route");
     assert_eq!(public_route.service_id.as_deref(), Some("svc-pub"));
-    assert_eq!(public_route.auth_mode, Some(ServiceAuthMode::Public));
+    assert_eq!(public_route.auth, Some(ServiceAuthMode::Public));
 
-    // Verify ingress lookup exposes auth_mode for replica_pool.
-    let lookup = admin
-        .admin()
+    // Verify ingress lookup exposes auth for replica_pool.
+    let lookup = admin_internal
         .lookup_ingress("svc-a.apps.rvisor.local")
         .expect("lookup svc-a");
     assert!(lookup.routable);
     assert_eq!(lookup.service_id.as_deref(), Some("svc-a"));
-    assert_eq!(lookup.auth_mode, Some(ServiceAuthMode::BearerToken));
+    assert_eq!(lookup.auth, Some(ServiceAuthMode::Token));
 
     // 3. Issue service token as tenant key, and a second one as admin with tenant_id.
     let t_svc1 = tenant_client
-        .admin()
         .issue_service_token("svc-a", Some("tenant-ci"), None)
         .expect("tenant issue service token");
     assert!(t_svc1.token.starts_with("rvst_"));
@@ -552,7 +544,6 @@ fn live_api_service_tokens_and_ingress_auth_mode() {
     assert_eq!(t_svc1.metadata.label, "tenant-ci");
 
     let t_svc2 = admin
-        .admin()
         .issue_service_token("svc-a", Some("admin-mint"), Some(42))
         .expect("admin issue service token");
     assert_eq!(t_svc2.metadata.tenant_id, 42);
@@ -560,35 +551,30 @@ fn live_api_service_tokens_and_ingress_auth_mode() {
 
     // 4. List service tokens (both as tenant and as admin).
     let svc_list = tenant_client
-        .admin()
         .list_service_tokens("svc-a", None)
         .expect("tenant list service tokens");
     assert_eq!(svc_list.tenant_id, 42);
     assert_eq!(svc_list.tokens.len(), 2);
 
     let svc_list_admin = admin
-        .admin()
         .list_service_tokens("svc-a", Some(42))
         .expect("admin list service tokens");
     assert_eq!(svc_list_admin.tokens.len(), 2);
 
     // 5. Issue workspace tokens (as tenant key and as admin with tenant_id).
     let t_ws1 = tenant_client
-        .admin()
         .issue_workspace_service_token(Some("ws-1"), None)
         .expect("tenant issue workspace token");
     assert_eq!(t_ws1.metadata.tenant_id, 42);
     assert_eq!(t_ws1.metadata.scope, ServiceTokenScope::Workspace);
 
     let t_ws2 = admin
-        .admin()
         .issue_workspace_service_token(Some("ws-admin"), Some(42))
         .expect("admin issue workspace token");
     assert_eq!(t_ws2.metadata.tenant_id, 42);
     assert_eq!(t_ws2.metadata.scope, ServiceTokenScope::Workspace);
 
     let ws_list = tenant_client
-        .admin()
         .list_workspace_service_tokens(None)
         .expect("list workspace tokens");
     assert_eq!(ws_list.tenant_id, 42);
@@ -596,14 +582,12 @@ fn live_api_service_tokens_and_ingress_auth_mode() {
 
     // 6. Revoke service token and workspace token, confirm double-revoke returns 404.
     let rev_svc = tenant_client
-        .admin()
         .revoke_service_token("svc-a", &t_svc1.metadata.token_id, None)
         .expect("revoke service token");
-    assert!(rev_svc.revoked);
-    assert_eq!(rev_svc.token_id, t_svc1.metadata.token_id);
+    assert!(rev_svc.deleted);
+    assert_eq!(rev_svc.id, t_svc1.metadata.token_id);
 
     let err_svc = tenant_client
-        .admin()
         .revoke_service_token("svc-a", &t_svc1.metadata.token_id, None)
         .unwrap_err();
     assert!(
@@ -612,14 +596,12 @@ fn live_api_service_tokens_and_ingress_auth_mode() {
     );
 
     let rev_ws = admin
-        .admin()
         .revoke_workspace_service_token(&t_ws2.metadata.token_id, Some(42))
         .expect("admin revoke workspace token");
-    assert!(rev_ws.revoked);
-    assert_eq!(rev_ws.token_id, t_ws2.metadata.token_id);
+    assert!(rev_ws.deleted);
+    assert_eq!(rev_ws.id, t_ws2.metadata.token_id);
 
     let err_ws = admin
-        .admin()
         .revoke_workspace_service_token(&t_ws2.metadata.token_id, Some(42))
         .unwrap_err();
     assert!(
@@ -630,7 +612,6 @@ fn live_api_service_tokens_and_ingress_auth_mode() {
     // Remaining lists have 1 token each.
     assert_eq!(
         tenant_client
-            .admin()
             .list_service_tokens("svc-a", None)
             .unwrap()
             .tokens
@@ -639,7 +620,6 @@ fn live_api_service_tokens_and_ingress_auth_mode() {
     );
     assert_eq!(
         tenant_client
-            .admin()
             .list_workspace_service_tokens(None)
             .unwrap()
             .tokens

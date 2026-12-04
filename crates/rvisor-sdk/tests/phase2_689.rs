@@ -20,10 +20,10 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    ApiVersionInfo, AttachKind, AttachTargetKind, AttachTicketRequest, AttachTicketResponse,
-    BINARY_VERSION, BINARY_VERSION_TAG, Client, ClientConfig, CreateSandboxRequest, Error,
-    GpuRequirement, GuestArch, GuestOs, JobId, JobSchedulingConstraints, ResourceRange,
-    X_RVISOR_BINARY_VERSION_HEADER, generate_request_id,
+    AdminClient, ApiVersionInfo, AttachKind, AttachTargetKind, AttachTicketRequest,
+    AttachTicketResponse, BINARY_VERSION, BINARY_VERSION_TAG, Client, ClientConfig,
+    CreateSandboxRequest, Error, GpuRequirement, GuestArch, GuestOs, JobId, ResourceRange,
+    X_RVISOR_BINARY_VERSION_HEADER,
 };
 
 const ADMIN_KEY: &str = "rvk_sdk_phase2_689_admin";
@@ -159,6 +159,7 @@ impl Drop for MockServer {
 struct LiveApi {
     child: Child,
     http: String,
+    internal_http: String,
     rpc: Option<String>,
     _dir: tempfile::TempDir,
 }
@@ -189,18 +190,24 @@ fn start_live_api(with_rpc: bool) -> Option<LiveApi> {
     };
     let dir = common::tempdir("rvisor-sdk-phase2-api-");
     let mut cmd = Command::new(bin);
-    cmd.args(["--listen", "127.0.0.1:0"])
-        .arg("--state-dir")
-        .arg(dir.path().join("state"))
-        .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args([
+        "--listen",
+        "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
+    ])
+    .arg("--state-dir")
+    .arg(dir.path().join("state"))
+    .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
     if with_rpc {
         cmd.args(["--rpc-listen", "127.0.0.1:0"]);
     }
     let mut api = LiveApi {
         child: cmd.spawn().expect("spawn rvisor-infra-api"),
         http: String::new(),
+        internal_http: String::new(),
         rpc: None,
         _dir: dir,
     };
@@ -214,18 +221,22 @@ fn start_live_api(with_rpc: bool) -> Option<LiveApi> {
         }
     });
     let mut http = None;
+    let mut internal_http = None;
     let mut rpc = None;
-    while http.is_none() || (with_rpc && rpc.is_none()) {
+    while http.is_none() || internal_http.is_none() || (with_rpc && rpc.is_none()) {
         let line = rx
             .recv_timeout(Duration::from_secs(15))
             .expect("rvisor-infra-api did not report its addresses");
         if let Some(a) = line.strip_prefix("listening=") {
             http = Some(a.to_owned());
+        } else if let Some(a) = line.strip_prefix("internal_listen=") {
+            internal_http = Some(a.to_owned());
         } else if let Some(a) = line.strip_prefix("rpc_listen=") {
             rpc = Some(a.to_owned());
         }
     }
     api.http = format!("http://{}", http.unwrap());
+    api.internal_http = format!("http://{}", internal_http.unwrap());
     api.rpc = rpc.map(|a| format!("rvrp://{a}"));
     Some(api)
 }
@@ -251,7 +262,7 @@ fn constraints_builders_validation_and_json_serialization() {
         .with_sensitive(false);
 
     req.validate().expect("valid constraints");
-    let json = parse_json(&req.to_json_string(generate_request_id()).unwrap()).unwrap();
+    let json = parse_json(&req.to_json_string().unwrap()).unwrap();
     assert_eq!(json.get("arch").and_then(|v| v.as_str()), Some("aarch64"));
     assert_eq!(json.get("os").and_then(|v| v.as_str()), Some("linux"));
     assert_eq!(
@@ -278,8 +289,7 @@ fn constraints_builders_validation_and_json_serialization() {
         .with_ram_mib(512)
         .with_sensitive(true);
     sensitive_ok.validate().expect("sensitive fixed is valid");
-    let sensitive_json =
-        parse_json(&sensitive_ok.to_json_string(generate_request_id()).unwrap()).unwrap();
+    let sensitive_json = parse_json(&sensitive_ok.to_json_string().unwrap()).unwrap();
     assert_eq!(
         sensitive_json.get("sensitive").and_then(|v| v.as_bool()),
         Some(true)
@@ -359,21 +369,6 @@ fn constraints_builders_validation_and_json_serialization() {
                 kind: "h100".into(),
                 count: 0,
             })
-            .validate(),
-        Err(Error::InvalidInput(_))
-    ));
-    // Legacy cpu_millis/memory_mib conflict with constraints.
-    assert!(matches!(
-        CreateSandboxRequest::new()
-            .with_cpu_millis(1000)
-            .with_region("us-west")
-            .validate(),
-        Err(Error::InvalidInput(_))
-    ));
-    assert!(matches!(
-        CreateSandboxRequest::new()
-            .with_memory_mib(512)
-            .with_constraints(JobSchedulingConstraints::default())
             .validate(),
         Err(Error::InvalidInput(_))
     ));
@@ -489,7 +484,7 @@ fn attach_ticket_json_serialization_and_validation() {
 fn mock_http_sends_binary_version_header_and_handles_all_phase2_endpoints() {
     let srv = MockServer::start(|req| {
         match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/version") => (
+        ("GET", "/internal/v1/version") => (
             200,
             "OK",
             "application/json",
@@ -498,7 +493,7 @@ fn mock_http_sends_binary_version_header_and_handles_all_phase2_endpoints() {
                 r#"{{"binary_version":{BINARY_VERSION},"binary_version_tag":"{BINARY_VERSION_TAG}","protocol_version":1,"record_version":2}}"#
             ),
         ),
-        ("POST", "/v1/sandboxes?wait=false") => (
+        ("POST", "/v1/sandboxes") => (
             201,
             "Created",
             "application/json",
@@ -531,8 +526,15 @@ fn mock_http_sends_binary_version_header_and_handles_all_phase2_endpoints() {
     )
     .unwrap();
 
-    // 1. GET /v1/version
-    let ver = client.version().expect("version");
+    let admin = AdminClient::new(
+        ClientConfig::new(&srv.addr)
+            .with_api_key(ADMIN_KEY)
+            .with_keep_alive(false),
+    )
+    .unwrap();
+
+    // 1. GET /internal/v1/version
+    let ver = admin.version().expect("version");
     assert_eq!(ver.binary_version, BINARY_VERSION);
     assert_eq!(ver.binary_version_tag, BINARY_VERSION_TAG);
     assert_eq!(ver.header_tag.as_deref(), Some(BINARY_VERSION_TAG));
@@ -541,7 +543,7 @@ fn mock_http_sends_binary_version_header_and_handles_all_phase2_endpoints() {
     let created = client
         .create_sandbox(
             &CreateSandboxRequest::new()
-                .with_wait_ready(false)
+                .with_wait(false)
                 .with_region("eu-west")
                 .with_vcpus(0.5)
                 .with_vcpus_limit(2.0)
@@ -622,8 +624,8 @@ fn mock_http_version_plaintext_fallback() {
             "v1\n".to_owned(),
         )
     });
-    let client = Client::new(ClientConfig::new(&srv.addr).with_keep_alive(false)).unwrap();
-    let ver = client.version().expect("plaintext version");
+    let admin = AdminClient::new(ClientConfig::new(&srv.addr).with_keep_alive(false)).unwrap();
+    let ver = admin.version().expect("plaintext version");
     assert_eq!(ver.binary_version, 1);
     assert_eq!(ver.binary_version_tag, "v1");
     assert_eq!(ver.header_tag.as_deref(), Some("v1"));
@@ -642,8 +644,11 @@ fn live_api_version_constraints_and_attach_ticket() {
     )
     .unwrap();
 
-    // 1. GET /v1/version
-    let ver = client.version().expect("live /v1/version");
+    let admin =
+        AdminClient::new(ClientConfig::new(&api.internal_http).with_api_key(ADMIN_KEY)).unwrap();
+
+    // 1. GET /internal/v1/version
+    let ver = admin.version().expect("live /internal/v1/version");
     assert_eq!(ver.binary_version, BINARY_VERSION);
     assert_eq!(ver.binary_version_tag, BINARY_VERSION_TAG);
     assert_eq!(ver.header_tag.as_deref(), Some(BINARY_VERSION_TAG));
@@ -652,7 +657,7 @@ fn live_api_version_constraints_and_attach_ticket() {
     let created = client
         .create_sandbox(
             &CreateSandboxRequest::new()
-                .with_wait_ready(false)
+                .with_wait(false)
                 .with_region("us-west")
                 .with_arch(GuestArch::X86_64)
                 .with_cpu_caps(["avx2"])
@@ -666,7 +671,7 @@ fn live_api_version_constraints_and_attach_ticket() {
 
     // 3. Invalid constraints rejected client-side before hitting server.
     let bad = CreateSandboxRequest::new()
-        .with_wait_ready(false)
+        .with_wait(false)
         .with_vcpus(0.25)
         .with_vcpus_limit(1.0)
         .with_sensitive(true);

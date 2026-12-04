@@ -6,11 +6,11 @@ use common::{JsonNumber, JsonObject, JsonValue, parse_json};
 use std::collections::BTreeMap;
 
 use rvisor_sdk::{
-    ClientConfig, CreateMode, CreateSandboxRequest, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL,
-    ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL, Error, ExecRequest, ExitReason, JobId,
-    JobTier, PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, generate_request_id,
-    job_tier_str, parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_tier,
-    parse_preemption_outcome, parse_request_id, resolve_api_key_with, resolve_api_url_with,
+    AdminClient, ClientConfig, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_RPC_CA_CERT,
+    ENV_RPC_SERVER_NAME, ENV_RPC_URL, Error, ExecRequest, ExitReason, JobId, JobTier,
+    PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, generate_request_id, job_tier_str,
+    parse_digest, parse_exit_reason, parse_job_id, parse_job_tier, parse_preemption_outcome,
+    parse_request_id, resolve_api_key_with, resolve_api_url_with, validate_snapshot_id,
 };
 
 #[test]
@@ -213,10 +213,11 @@ fn ids_hex_and_enums_roundtrip() {
     assert_eq!(digest, [0xaa; 32]);
     assert_eq!(decode_hex::<2>("AbCd", "test").unwrap(), [0xab, 0xcd]);
 
-    assert_eq!(parse_create_mode("create").unwrap(), CreateMode::Create);
-    assert_eq!(parse_create_mode("CLONE").unwrap(), CreateMode::Clone);
-    assert_eq!(parse_create_mode("RESUME").unwrap(), CreateMode::Resume);
-    assert!(parse_create_mode("other").is_err());
+    assert_eq!(
+        validate_snapshot_id("snap-0123456789abcdef01234567").unwrap(),
+        "snap-0123456789abcdef01234567"
+    );
+    assert!(validate_snapshot_id("not-a-snap").is_err());
 
     assert_eq!(parse_job_tier("on-demand").unwrap(), JobTier::OnDemand);
     assert_eq!(parse_job_tier("spot").unwrap(), JobTier::Spot);
@@ -287,37 +288,23 @@ fn request_validation_and_config_errors() {
         Err(Error::InvalidInput(_))
     ));
 
-    let resume_without_id = CreateSandboxRequest::new().with_mode(CreateMode::Resume);
-    let client = rvisor_sdk::Client::connect("http://127.0.0.1:1").unwrap();
-    assert!(matches!(
-        client.create_sandbox(&resume_without_id),
-        Err(Error::InvalidInput(_))
-    ));
-
-    let clone_without_digest = CreateSandboxRequest::new().with_mode(CreateMode::Clone);
-    assert!(matches!(
-        client.create_sandbox(&clone_without_digest),
-        Err(Error::InvalidInput(_))
-    ));
-
     // Snapshot JSON roundtrip (both full fields and minimal fields).
     let snap_full = rvisor_sdk::Snapshot::from_json_str(
-        r#"{"job_id":"job-000g000000000009","mode":"fork","snapshot_id":"ab","manifest_digest":"ab","captured_parts":3}"#,
+        r#"{"job_id":"job-000g000000000009","mode":"fork","snapshot_id":"snap-0123456789abcdef01234567"}"#,
     )
     .unwrap();
     assert_eq!(snap_full.job_id, Some(JobId::new(1, 9)));
     assert_eq!(snap_full.mode, Some(SnapshotMode::Fork));
-    assert_eq!(snap_full.captured_parts, Some(3));
+    assert_eq!(snap_full.snapshot_id, "snap-0123456789abcdef01234567");
     let snap_rt = rvisor_sdk::Snapshot::from_json_str(&snap_full.to_json_string()).unwrap();
     assert_eq!(snap_rt, snap_full);
 
-    let snap_legacy = rvisor_sdk::SnapshotResponse::from_json_str(
-        r#"{"snapshot_id":"s1","manifest_digest":"cd"}"#,
+    let snap_min = rvisor_sdk::SnapshotResponse::from_json_str(
+        r#"{"snapshot_id":"snap-0123456789abcdef01234568"}"#,
     )
     .unwrap();
-    assert_eq!(snap_legacy.job_id, None);
-    assert_eq!(snap_legacy.mode, None);
-    assert_eq!(snap_legacy.captured_parts, None);
+    assert_eq!(snap_min.job_id, None);
+    assert_eq!(snap_min.mode, None);
 
     // IPv6 loopback and default port 80 URLs parse cleanly.
     assert_eq!(
@@ -470,9 +457,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
 
     let del_alias = DeleteAliasResponse {
         deleted: true,
-        alias: "api".into(),
-        tenant_id: 7,
-        job_id: JobId::new(1, 42),
+        id: "api".into(),
     };
     assert_eq!(
         DeleteAliasResponse::from_json_str(&del_alias.to_json_string()).unwrap(),
@@ -541,12 +526,11 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         target_kind: "single_job".into(),
         job_id: Some(JobId::new(0, 5)),
         service_id: None,
-        network_id: 9,
+        network_id: Some(9),
         port: Some(8080),
         tls_mode: Some("terminate".into()),
-        auth_mode: None,
+        auth: None,
         cert_id: None,
-        directory_version: 3,
         updated_at_unix_ms: 999,
     };
     assert_eq!(
@@ -556,8 +540,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
 
     let del_route = DeleteIngressRouteResponse {
         deleted: true,
-        hostname: "app.example.com".into(),
-        directory_version: 4,
+        id: "app.example.com".into(),
     };
     assert_eq!(
         DeleteIngressRouteResponse::from_json_str(&del_route.to_json_string()).unwrap(),
@@ -565,7 +548,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
     );
 
     let lookup_json = parse_json(
-        r#"{"routable":true,"hostname":"app.example.com","directory_version":3,"tenant_id":9,"domain_kind":"custom","exposure_mode":"shared_proxy","target":{"kind":"single_job","job_id":"job-0000000000000005","port":8080},"cert_id":0,"ownership_state":"verified"}"#,
+        r#"{"routable":true,"hostname":"app.example.com","directory_version":3,"tenant_id":9,"domain_kind":"custom","exposure_mode":"shared_proxy","target":{"kind":"single_job","job_id":"job-0000000000000005","port":8080},"ownership_state":"verified"}"#,
     )
     .unwrap();
     let lookup = IngressLookupResponse::from_json_str(&lookup_json.to_json_string()).unwrap();
@@ -589,23 +572,23 @@ fn m5_types_roundtrip_and_path_segment_validation() {
     assert!(!format!("{secret_trec:?}").contains("rvk_super_secret_trec"));
     assert!(format!("{secret_trec:?}").contains("<redacted>"));
 
-    // Client rejects tenant_id == 0 before issuing any network request.
-    let dummy_client =
-        rvisor_sdk::Client::new(rvisor_sdk::ClientConfig::new("http://127.0.0.1:1")).unwrap();
+    // AdminClient rejects tenant_id == 0 before issuing any network request.
+    let dummy_admin =
+        AdminClient::new(rvisor_sdk::ClientConfig::new("http://127.0.0.1:1")).unwrap();
     assert!(matches!(
-        dummy_client.admin().get_tenant(0),
+        dummy_admin.get_tenant(0),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        dummy_client.admin().issue_tenant_key(0, None, None),
+        dummy_admin.issue_tenant_key(0, None, None),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        dummy_client.admin().list_tenant_keys(0),
+        dummy_admin.list_tenant_keys(0),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        dummy_client.admin().get_tenant_quotas(0),
+        dummy_admin.get_tenant_quotas(0),
         Err(Error::InvalidInput(_))
     ));
 
@@ -615,7 +598,6 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         ownership_state: "pending_ownership".into(),
         txt_token: Some("tok-123".into()),
         owner_since_unix_ms: None,
-        directory_version: 2,
         updated_at_unix_ms: 500,
     };
     assert_eq!(

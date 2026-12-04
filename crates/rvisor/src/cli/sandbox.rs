@@ -3,18 +3,18 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    CreateMode, CreateSandboxRequest, ExecRequest, ForkRequest, GpuRequirement, GuestArch, GuestOs,
-    ResourceRange, SandboxInfo, SchedulingConstraints, WaitOptions, exit_reason_str,
-    format_worker_id, job_runtime_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id,
+    CreateSandboxRequest, ExecRequest, ForkRequest, GpuRequirement, GuestArch, GuestOs,
+    ResourceRange, ResumeSandboxRequest, SandboxInfo, SchedulingConstraints, WaitOptions,
+    exit_reason_str, format_worker_id, job_runtime_str, job_tier_str, parse_digest, parse_job_id,
     parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
-    preemption_outcome_str,
+    preemption_outcome_str, validate_snapshot_id,
 };
 
 use crate::json::{JsonObject, JsonValue, parse_json};
 
 use super::args::{
-    CliExit, EXIT_ERROR, EXIT_OK, GlobalOpts, next_value, parse_f64, parse_u32, parse_u64,
-    retry_unavailable, try_consume_global,
+    CliExit, EXIT_ERROR, EXIT_OK, GlobalOpts, next_value, parse_f64, parse_u64, retry_unavailable,
+    try_consume_global,
 };
 use super::console;
 use super::duration::{parse_cpu_millis, parse_duration_ms, parse_size_mib};
@@ -131,33 +131,16 @@ pub(crate) fn parse_create_args(
                 let raw = next_value(args, &mut i, "--request-id")?;
                 req.request_id = Some(parse_request_id(&raw).map_err(CliExit::from_sdk)?);
             }
-            "--mode" => {
-                let raw = next_value(args, &mut i, "--mode")?;
-                req.mode = parse_create_mode(&raw).map_err(CliExit::from_sdk)?;
-            }
             "--runtime" => {
                 let raw = next_value(args, &mut i, "--runtime")?;
                 req.runtime = Some(parse_job_runtime(&raw).map_err(CliExit::from_sdk)?);
             }
-            "--job-id" | "--sandbox-id" => {
-                let flag = args[i].clone();
-                let raw = next_value(args, &mut i, &flag)?;
-                req.job_id = Some(parse_job_id(&raw).map_err(CliExit::from_sdk)?);
-            }
             "--image" => {
                 req.image = Some(next_value(args, &mut i, "--image")?);
-            }
-            "--image-digest" => {
-                let raw = next_value(args, &mut i, "--image-digest")?;
-                req.image_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
             }
             "--spec-digest" => {
                 let raw = next_value(args, &mut i, "--spec-digest")?;
                 req.spec_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
-            }
-            "--manifest-digest" => {
-                let raw = next_value(args, &mut i, "--manifest-digest")?;
-                req.manifest_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
             }
             "--tier" => {
                 let raw = next_value(args, &mut i, "--tier")?;
@@ -203,19 +186,16 @@ pub(crate) fn parse_create_args(
                 disk_set_by_uniform = true;
                 cf.any_set = true;
             }
-            "--shape-class" => {
-                let raw = next_value(args, &mut i, "--shape-class")?;
-                req.shape_class = Some(parse_u32(&raw, "--shape-class")?);
-            }
             "--deadline-unix-ms" => {
                 let raw = next_value(args, &mut i, "--deadline-unix-ms")?;
                 req.deadline_unix_ms = Some(parse_u64(&raw, "--deadline-unix-ms")?);
             }
-            "--name" => {
-                req.name = Some(next_value(args, &mut i, "--name")?);
+            "--wait" => req.wait = Some(true),
+            "--no-wait" => req.wait = Some(false),
+            "--wait-timeout" => {
+                let raw = next_value(args, &mut i, "--wait-timeout")?;
+                req.wait_timeout_ms = Some(parse_duration_ms(&raw, "--wait-timeout")?);
             }
-            "--wait" | "--wait-ready" => req.wait_ready = Some(true),
-            "--no-wait" => req.wait_ready = Some(false),
             "--arch" => {
                 let raw = next_value(args, &mut i, "--arch")?;
                 cf.arch = Some(GuestArch::parse(&raw).map_err(|e| CliExit::usage(e.to_string()))?);
@@ -505,7 +485,7 @@ pub(crate) fn cmd_logs(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
     let client = global.build_client()?;
 
     if !follow {
-        let out = retry_unavailable(|| client.sandbox_output(id, offset), || false)
+        let out = retry_unavailable(|| client.sandbox_logs(id, offset), || false)
             .map_err(CliExit::from_console)?;
         if global.json {
             let mut obj = JsonObject::new();
@@ -528,7 +508,7 @@ pub(crate) fn cmd_logs(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
 
     let mut cursor = offset;
     loop {
-        let out = retry_unavailable(|| client.sandbox_output(id, cursor), || false)
+        let out = retry_unavailable(|| client.sandbox_logs(id, cursor), || false)
             .map_err(CliExit::from_console)?;
         if !out.data.is_empty() {
             let mut stdout = io::stdout().lock();
@@ -694,7 +674,7 @@ pub(crate) fn cmd_exec(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                 return Ok(EXIT_OK);
             }
             "--" => {
-                req.cmd.extend(args[i + 1..].iter().cloned());
+                req.command.extend(args[i + 1..].iter().cloned());
                 break;
             }
             "-e" | "--env" => {
@@ -719,7 +699,7 @@ pub(crate) fn cmd_exec(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                     id_arg = Some(arg.to_owned());
                 } else {
                     // First command token starts the guest argv verbatim.
-                    req.cmd.extend(args[i..].iter().cloned());
+                    req.command.extend(args[i..].iter().cloned());
                     break;
                 }
             }
@@ -738,7 +718,7 @@ pub(crate) fn cmd_exec(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
     let id_str = id_arg.ok_or_else(|| {
         CliExit::usage("usage: rvisor exec <job_id> [options] -- <cmd> [args...]")
     })?;
-    if req.cmd.is_empty() {
+    if req.command.is_empty() {
         return Err(CliExit::usage("exec requires a command to run"));
     }
 
@@ -765,7 +745,7 @@ pub(crate) fn cmd_exec(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
 }
 
 pub(crate) fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
-    let mut manifest_digest = None;
+    let mut snapshot_id: Option<String> = None;
     let mut req = CreateSandboxRequest::new();
     let mut i = 0;
     while i < args.len() {
@@ -774,9 +754,9 @@ pub(crate) fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
                 print_subcommand_help("clone");
                 return Ok(EXIT_OK);
             }
-            "--manifest-digest" => {
-                let raw = next_value(args, &mut i, "--manifest-digest")?;
-                manifest_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            "--snapshot-id" => {
+                let raw = next_value(args, &mut i, "--snapshot-id")?;
+                snapshot_id = Some(validate_snapshot_id(&raw).map_err(CliExit::from_sdk)?);
             }
             "--request-id" => {
                 let raw = next_value(args, &mut i, "--request-id")?;
@@ -793,11 +773,13 @@ pub(crate) fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             }
             "--cpu" => {
                 let raw = next_value(args, &mut i, "--cpu")?;
-                req.cpu_millis = Some(parse_cpu_millis(&raw, "--cpu")?);
+                let millis = parse_cpu_millis(&raw, "--cpu")?;
+                req = req.with_vcpus(millis as f32 / 1000.0);
             }
             "--memory" => {
                 let raw = next_value(args, &mut i, "--memory")?;
-                req.memory_mib = Some(parse_size_mib(&raw, "--memory")?);
+                let mib = parse_size_mib(&raw, "--memory")?;
+                req = req.with_ram_mib(u64::from(mib));
             }
             "--disk" => {
                 let raw = next_value(args, &mut i, "--disk")?;
@@ -806,11 +788,15 @@ pub(crate) fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
                     .get_or_insert_with(SchedulingConstraints::default)
                     .disk_mib = disk_mib;
             }
-            "--name" => {
-                req.name = Some(next_value(args, &mut i, "--name")?);
+            "--wait" => req.wait = Some(true),
+            "--no-wait" => req.wait = Some(false),
+            "--wait-timeout" => {
+                let raw = next_value(args, &mut i, "--wait-timeout")?;
+                req.wait_timeout_ms = Some(parse_duration_ms(&raw, "--wait-timeout")?);
             }
-            "--wait" | "--wait-ready" => req.wait_ready = Some(true),
-            "--no-wait" => req.wait_ready = Some(false),
+            arg if !arg.starts_with('-') && snapshot_id.is_none() => {
+                snapshot_id = Some(validate_snapshot_id(arg).map_err(CliExit::from_sdk)?);
+            }
             _ => {
                 if !try_consume_global(args, &mut i, global)? {
                     return Err(CliExit::usage(format!(
@@ -823,21 +809,20 @@ pub(crate) fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
         i += 1;
     }
 
-    let digest = manifest_digest.ok_or_else(|| {
-        CliExit::usage("usage: rvisor clone --manifest-digest <64-HEX> [OPTIONS]")
-    })?;
-    req.mode = CreateMode::Clone;
-    req.manifest_digest = Some(digest);
+    let snap_id = snapshot_id
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox clone <snap-...> [OPTIONS]"))?;
 
     let client = global.build_client()?;
-    let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
+    let info = client
+        .clone_snapshot_with(&snap_id, &req)
+        .map_err(CliExit::from_sdk)?;
     print_sandbox(&info, global.json);
     Ok(EXIT_OK)
 }
 
 pub(crate) fn cmd_resume(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut id_arg: Option<String> = None;
-    let mut req = CreateSandboxRequest::new();
+    let mut req = ResumeSandboxRequest::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -845,43 +830,20 @@ pub(crate) fn cmd_resume(global: &mut GlobalOpts, args: &[String]) -> Result<i32
                 print_subcommand_help("resume");
                 return Ok(EXIT_OK);
             }
-            "--manifest-digest" => {
-                let raw = next_value(args, &mut i, "--manifest-digest")?;
-                req.manifest_digest = Some(parse_digest(&raw).map_err(CliExit::from_sdk)?);
+            "--snapshot-id" => {
+                let raw = next_value(args, &mut i, "--snapshot-id")?;
+                req.snapshot_id = Some(validate_snapshot_id(&raw).map_err(CliExit::from_sdk)?);
             }
             "--request-id" => {
                 let raw = next_value(args, &mut i, "--request-id")?;
                 req.request_id = Some(parse_request_id(&raw).map_err(CliExit::from_sdk)?);
             }
-            "--tier" => {
-                let raw = next_value(args, &mut i, "--tier")?;
-                req.tier = parse_job_tier(&raw).map_err(CliExit::from_sdk)?;
+            "--wait" => req.wait = Some(true),
+            "--no-wait" => req.wait = Some(false),
+            "--wait-timeout" => {
+                let raw = next_value(args, &mut i, "--wait-timeout")?;
+                req.wait_timeout_ms = Some(parse_duration_ms(&raw, "--wait-timeout")?);
             }
-            "--preemption-outcome" => {
-                let raw = next_value(args, &mut i, "--preemption-outcome")?;
-                req.preemption_outcome =
-                    Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
-            }
-            "--cpu" => {
-                let raw = next_value(args, &mut i, "--cpu")?;
-                req.cpu_millis = Some(parse_cpu_millis(&raw, "--cpu")?);
-            }
-            "--memory" => {
-                let raw = next_value(args, &mut i, "--memory")?;
-                req.memory_mib = Some(parse_size_mib(&raw, "--memory")?);
-            }
-            "--disk" => {
-                let raw = next_value(args, &mut i, "--disk")?;
-                let disk_mib = u64::from(parse_size_mib(&raw, "--disk")?);
-                req.constraints
-                    .get_or_insert_with(SchedulingConstraints::default)
-                    .disk_mib = disk_mib;
-            }
-            "--name" => {
-                req.name = Some(next_value(args, &mut i, "--name")?);
-            }
-            "--wait" | "--wait-ready" => req.wait_ready = Some(true),
-            "--no-wait" => req.wait_ready = Some(false),
             arg if !arg.starts_with('-') && id_arg.is_none() => {
                 id_arg = Some(arg.to_owned());
             }
@@ -898,14 +860,12 @@ pub(crate) fn cmd_resume(global: &mut GlobalOpts, args: &[String]) -> Result<i32
     }
 
     let id_str = id_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor resume <job_id> [--manifest-digest <64-HEX>] [OPTIONS]")
+        CliExit::usage("usage: rvisor sandbox resume <job_id> [--snapshot-id <snap-...>] [OPTIONS]")
     })?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
-    req.mode = CreateMode::Resume;
-    req.job_id = Some(id);
 
     let client = global.build_client()?;
-    let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
+    let info = client.resume_sandbox(id, &req).map_err(CliExit::from_sdk)?;
     print_sandbox(&info, global.json);
     Ok(EXIT_OK)
 }
@@ -933,8 +893,12 @@ pub(crate) fn cmd_fork(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                 req.preemption_outcome =
                     Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
             }
-            "--wait" | "--wait-ready" => req.wait_ready = Some(true),
-            "--no-wait" => req.wait_ready = Some(false),
+            "--wait" => req.wait = Some(true),
+            "--no-wait" => req.wait = Some(false),
+            "--wait-timeout" => {
+                let raw = next_value(args, &mut i, "--wait-timeout")?;
+                req.wait_timeout_ms = Some(parse_duration_ms(&raw, "--wait-timeout")?);
+            }
             arg if !arg.starts_with('-') && id_arg.is_none() => {
                 id_arg = Some(arg.to_owned());
             }
@@ -995,8 +959,8 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
     if let Some(ref region) = info.region {
         println!("region: {region}");
     }
-    if let Some(ref snap) = info.last_snapshot {
-        println!("last_snapshot: {snap}");
+    if let Some(ref snap) = info.last_snapshot_id {
+        println!("last_snapshot_id: {snap}");
     }
     if let Some(ref exit) = info.exit {
         println!(

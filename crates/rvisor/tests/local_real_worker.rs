@@ -246,7 +246,6 @@ fn create_running_guest(env: &StackEnv) {
         .env("RVISOR_API_URL", &env["RVISOR_API_URL"])
         .args(["--json", "sandbox", "create", "--wait"])
         .args(["--spec-digest", &env["RVISOR_SPEC_DIGEST"]])
-        .args(["--image-digest", &env["RVISOR_IMAGE_DIGEST"]])
         .output()
         .expect("run rvisor create");
     let created_text = String::from_utf8_lossy(&created.stdout);

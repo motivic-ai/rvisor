@@ -115,9 +115,9 @@ pub(crate) fn cmd_version(global: &mut GlobalOpts, args: &[String]) -> Result<i3
         i += 1;
     }
 
-    let server = if check_server || global.url.is_some() {
-        let client = global.build_client()?;
-        Some(client.version().map_err(CliExit::from_sdk)?)
+    let server = if check_server || global.internal_url.is_some() || global.url.is_some() {
+        let admin = global.build_admin_client()?;
+        Some(admin.version().map_err(CliExit::from_sdk)?)
     } else {
         None
     };

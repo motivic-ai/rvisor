@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
 //! Phase 2 (`#402`) Rust SDK snapshot lifecycle tests:
-//! 1. `SandboxInfo::last_snapshot` parsing on `GET /v1/sandboxes/<id>`, `GET /v1/sandboxes`,
+//! 1. `SandboxInfo::last_snapshot_id` parsing on `GET /v1/sandboxes/<id>`, `GET /v1/sandboxes`,
 //!    JSON round-trip, and plain-text `key=value` format.
 //! 2. `DELETE /v1/snapshots/<manifest_hex64>[?tenant_id=N]` via `Client::delete_snapshot` and
 //!    `Client::delete_snapshot_for_tenant`, including JSON + plain-text responses, `404
 //!    snapshot_not_found`, and strict client-side digest validation without hitting the network.
 //! 3. Resuming a stopped sandbox without an explicit `manifest_digest` (`resume_sandbox(id, None)`
-//!    and `resume_last_snapshot(id)`), omitting `manifest_digest` on the wire so the control plane
-//!    defaults to `last_snapshot`.
+//!    and `resume_last_snapshot(id)`), omitting `snapshot_id` on the wire so the control plane
+//!    defaults to `last_snapshot_id`.
 
 mod common;
 use common::parse_json;
@@ -22,8 +22,8 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    ApiDeletedSnapshot, Client, ClientConfig, CreateSandboxRequest, Error, JobId, SandboxInfo,
-    parse_digest, validate_snapshot_manifest_digest,
+    Client, ClientConfig, DeleteResponse, Error, JobId, ResumeSandboxRequest, SandboxInfo,
+    validate_snapshot_id,
 };
 
 #[derive(Clone, Debug)]
@@ -151,20 +151,17 @@ impl Drop for MockServer {
 }
 
 #[test]
-fn sandbox_info_last_snapshot_json_list_and_kv() {
-    let snap_hex = "aa".repeat(32);
-    let snap_upper = "BB".repeat(32);
-    let snap_lower = "bb".repeat(32);
+fn sandbox_info_last_snapshot_id_json_list() {
+    let snap_a = "snap-0123456789abcdef01234567";
+    let snap_b = "snap-fedcba9876543210fedcba98";
 
-    let snap_hex_c = snap_hex.clone();
-    let snap_upper_c = snap_upper.clone();
     let srv = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/sandboxes/job-0000000000000001") => (
             200,
             "OK",
             "application/json",
             format!(
-                r#"{{"job_id":"job-0000000000000001","state":"stopped","last_snapshot":"{snap_hex_c}"}}"#
+                r#"{{"job_id":"job-0000000000000001","state":"stopped","last_snapshot_id":"{snap_a}"}}"#
             ),
         ),
         ("GET", "/v1/sandboxes/job-0000000000000002") => (
@@ -178,7 +175,7 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
             "OK",
             "application/json",
             format!(
-                r#"{{"job_id":"job-0000000000000003","state":"stopped","last_snapshot":"{snap_upper_c}"}}"#
+                r#"{{"job_id":"job-0000000000000003","state":"stopped","last_snapshot_id":"{snap_b}"}}"#
             ),
         ),
         ("GET", "/v1/sandboxes") => (
@@ -186,7 +183,7 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
             "OK",
             "application/json",
             format!(
-                r#"{{"sandboxes":[{{"job_id":"job-0000000000000001","state":"stopped","last_snapshot":"{snap_hex_c}"}},{{"job_id":"job-0000000000000002","state":"running","last_snapshot":null}}]}}"#
+                r#"{{"sandboxes":[{{"job_id":"job-0000000000000001","state":"stopped","last_snapshot_id":"{snap_a}"}},{{"job_id":"job-0000000000000002","state":"running","last_snapshot_id":null}}]}}"#
             ),
         ),
         _ => (
@@ -201,29 +198,26 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
 
     let stopped = client.get_sandbox(JobId::new(0, 1)).expect("get 0:1");
     assert_eq!(stopped.state, "stopped");
-    assert_eq!(stopped.last_snapshot.as_deref(), Some(snap_hex.as_str()));
+    assert_eq!(stopped.last_snapshot_id.as_deref(), Some(snap_a));
 
-    // JSON round-trip preserves last_snapshot.
+    // JSON round-trip preserves last_snapshot_id.
     let roundtrip = SandboxInfo::from_json_str(&stopped.to_json_string()).expect("roundtrip");
-    assert_eq!(roundtrip.last_snapshot, stopped.last_snapshot);
+    assert_eq!(roundtrip.last_snapshot_id, stopped.last_snapshot_id);
 
     let running = client.get_sandbox(JobId::new(0, 2)).expect("get 0:2");
-    assert_eq!(running.last_snapshot, None);
+    assert_eq!(running.last_snapshot_id, None);
 
-    let upper_stopped = client.get_sandbox(JobId::new(0, 3)).expect("get 0:3");
-    assert_eq!(
-        upper_stopped.last_snapshot.as_deref(),
-        Some(snap_lower.as_str())
-    );
+    let other_stopped = client.get_sandbox(JobId::new(0, 3)).expect("get 0:3");
+    assert_eq!(other_stopped.last_snapshot_id.as_deref(), Some(snap_b));
 
     let listed = client.list_sandboxes().expect("list sandboxes");
     assert_eq!(listed.len(), 2);
-    assert_eq!(listed[0].last_snapshot.as_deref(), Some(snap_hex.as_str()));
-    assert_eq!(listed[1].last_snapshot, None);
+    assert_eq!(listed[0].last_snapshot_id.as_deref(), Some(snap_a));
+    assert_eq!(listed[1].last_snapshot_id, None);
 
-    // Invalid last_snapshot in JSON is rejected as Error::Protocol.
+    // Invalid last_snapshot_id in JSON is rejected as Error::Protocol.
     let bad_val = parse_json(
-        r#"{"job_id":"job-0000000000000009","state":"stopped","last_snapshot":"not-hex"}"#,
+        r#"{"job_id":"job-0000000000000009","state":"stopped","last_snapshot_id":"not-snap"}"#,
     )
     .expect("parse json");
     assert!(matches!(
@@ -231,7 +225,7 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
         Err(Error::Protocol(_))
     ));
     let bad_type =
-        parse_json(r#"{"job_id":"job-0000000000000009","state":"stopped","last_snapshot":123}"#)
+        parse_json(r#"{"job_id":"job-0000000000000009","state":"stopped","last_snapshot_id":123}"#)
             .expect("parse json");
     assert!(matches!(
         SandboxInfo::from_json_str(&bad_type.to_json_string()),
@@ -240,16 +234,10 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
 }
 
 #[test]
-fn delete_snapshot_success_tenant_id_plain_text_and_404() {
-    let digest_a = "aa".repeat(32);
-    let digest_b = "bb".repeat(32);
-    let digest_c = "cc".repeat(32);
-    let digest_missing = "dd".repeat(32);
-
-    let da = digest_a.clone();
-    let db = digest_b.clone();
-    let dc = digest_c.clone();
-    let dm = digest_missing.clone();
+fn delete_snapshot_success_tenant_id_and_404() {
+    let snap_a = "snap-0123456789abcdef01234561";
+    let snap_b = "snap-0123456789abcdef01234562";
+    let snap_missing = "snap-0123456789abcdef01234563";
 
     let srv = MockServer::start(move |req| {
         if req.method != "DELETE" {
@@ -260,32 +248,29 @@ fn delete_snapshot_success_tenant_id_plain_text_and_404() {
                 r#"{"error":"method_not_allowed"}"#.to_owned(),
             );
         }
-        if req.path == format!("/v1/snapshots/{da}") {
+        if req.path == format!("/v1/snapshots/{snap_a}") {
             return (
                 200,
                 "OK",
                 "application/json",
-                format!(r#"{{"deleted":true,"manifest_digest":"{da}"}}"#),
+                format!(r#"{{"deleted":true,"id":"{snap_a}"}}"#),
             );
         }
-        if req.path == format!("/v1/snapshots/{db}?tenant_id=42") {
+        if req.path == format!("/v1/snapshots/{snap_b}?tenant_id=42") {
             return (
                 200,
                 "OK",
                 "application/json",
-                format!(r#"{{"deleted":true,"manifest_digest":"{db}"}}"#),
+                format!(r#"{{"deleted":true,"id":"{snap_b}"}}"#),
             );
         }
-        if req.path == format!("/v1/snapshots/{dc}") {
-            return (200, "OK", "text/plain", format!("deleted {dc}\n"));
-        }
-        if req.path == format!("/v1/snapshots/{dm}") {
+        if req.path == format!("/v1/snapshots/{snap_missing}") {
             return (
                 404,
                 "Not Found",
                 "application/json",
                 format!(
-                    r#"{{"error":"snapshot_not_found","message":"snapshot manifest `{dm}` not found"}}"#
+                    r#"{{"error":"snapshot_not_found","message":"snapshot `{snap_missing}` not found"}}"#
                 ),
             );
         }
@@ -299,51 +284,34 @@ fn delete_snapshot_success_tenant_id_plain_text_and_404() {
 
     let client = srv.client();
 
-    // Uppercase hex input is normalized to lowercase on the wire.
-    let res_a = client
-        .delete_snapshot(&digest_a.to_ascii_uppercase())
-        .expect("delete snapshot a");
+    let res_a = client.delete_snapshot(snap_a).expect("delete snapshot a");
     assert_eq!(
         res_a,
-        ApiDeletedSnapshot {
+        DeleteResponse {
             deleted: true,
-            manifest_digest: digest_a.clone(),
+            id: snap_a.to_owned(),
         }
     );
 
-    // Explicit tenant_id variant appends `?tenant_id=<u64>`.
     let res_b = client
-        .delete_snapshot_for_tenant(&digest_b, 42)
+        .delete_snapshot_for_tenant(snap_b, 42)
         .expect("delete snapshot b for tenant 42");
     assert_eq!(
         res_b,
-        ApiDeletedSnapshot {
+        DeleteResponse {
             deleted: true,
-            manifest_digest: digest_b.clone(),
+            id: snap_b.to_owned(),
         }
     );
 
-    // Plain-text fallback `deleted <hex64>\n`.
-    let res_c = client
-        .delete_snapshot(&digest_c)
-        .expect("delete snapshot c plain text");
-    assert_eq!(
-        res_c,
-        ApiDeletedSnapshot {
-            deleted: true,
-            manifest_digest: digest_c.clone(),
-        }
-    );
-
-    // 404 snapshot_not_found surfaces as Error::NotFound with path & message.
     let err = client
-        .delete_snapshot(&digest_missing)
+        .delete_snapshot(snap_missing)
         .expect_err("missing snapshot should 404");
     match err {
         Error::NotFound { path, message } => {
-            assert_eq!(path, format!("/v1/snapshots/{digest_missing}"));
+            assert_eq!(path, format!("/v1/snapshots/{snap_missing}"));
             assert!(
-                message.contains(&digest_missing),
+                message.contains(snap_missing),
                 "unexpected 404 message: {message}"
             );
         }
@@ -351,19 +319,18 @@ fn delete_snapshot_success_tenant_id_plain_text_and_404() {
     }
 
     let recorded = srv.recorded();
-    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded.len(), 3);
     assert_eq!(recorded[0].method, "DELETE");
-    assert_eq!(recorded[0].path, format!("/v1/snapshots/{digest_a}"));
+    assert_eq!(recorded[0].path, format!("/v1/snapshots/{snap_a}"));
     assert_eq!(
         recorded[1].path,
-        format!("/v1/snapshots/{digest_b}?tenant_id=42")
+        format!("/v1/snapshots/{snap_b}?tenant_id=42")
     );
-    assert_eq!(recorded[2].path, format!("/v1/snapshots/{digest_c}"));
-    assert_eq!(recorded[3].path, format!("/v1/snapshots/{digest_missing}"));
+    assert_eq!(recorded[2].path, format!("/v1/snapshots/{snap_missing}"));
 }
 
 #[test]
-fn delete_snapshot_rejects_invalid_digests_without_hitting_network() {
+fn delete_snapshot_rejects_invalid_ids_without_hitting_network() {
     let srv = MockServer::start(|_| {
         (
             500,
@@ -374,31 +341,19 @@ fn delete_snapshot_rejects_invalid_digests_without_hitting_network() {
     });
     let client = srv.client();
 
-    let zero = "00".repeat(32);
-    let too_short = "aa".repeat(31);
-    let too_long = "aa".repeat(33);
-    let padded = format!(" {} ", "aa".repeat(32));
-    let query_inject = format!("{}?tenant_id=1", "aa".repeat(32));
     let invalid_cases = [
         "",
-        "not-a-digest",
-        zero.as_str(),
-        too_short.as_str(),
-        too_long.as_str(),
+        "not-a-snap",
+        "snap-",
         "../etc/passwd",
         "../../v1/sandboxes",
-        "aa/bb",
-        "aa\\bb",
-        padded.as_str(),
-        query_inject.as_str(),
+        "snap-0123/4567",
+        "snap-0123?tenant_id=1",
     ];
 
     for bad in invalid_cases {
         assert!(
-            matches!(
-                validate_snapshot_manifest_digest(bad),
-                Err(Error::InvalidInput(_))
-            ),
+            matches!(validate_snapshot_id(bad), Err(Error::InvalidInput(_))),
             "expected InvalidInput for `{bad}`"
         );
         assert!(
@@ -416,17 +371,17 @@ fn delete_snapshot_rejects_invalid_digests_without_hitting_network() {
 
     assert!(
         srv.recorded().is_empty(),
-        "client-side validation must reject invalid digests before sending HTTP requests"
+        "client-side validation must reject invalid snapshot IDs before sending HTTP requests"
     );
 }
 
 #[test]
-fn resume_without_manifest_digest_defaults_to_last_snapshot() {
+fn resume_endpoint_omits_snapshot_id_by_default_and_forwards_when_set() {
     let srv = MockServer::start(|req| {
-        if req.method == "POST" && req.path == "/v1/sandboxes" {
+        if req.method == "POST" && req.path == "/v1/sandboxes/job-0000000000000007/resume" {
             return (
-                201,
-                "Created",
+                200,
+                "OK",
                 "application/json",
                 r#"{"job_id":"job-0000000000000007","state":"running"}"#.to_owned(),
             );
@@ -442,59 +397,49 @@ fn resume_without_manifest_digest_defaults_to_last_snapshot() {
     let client = srv.client();
     let id = JobId::new(0, 7);
 
-    // 1. resume_sandbox(id, None) omits manifest_digest so API uses last_snapshot.
+    // 1. resume_sandbox(id, default) omits snapshot_id so API uses last_snapshot_id.
     let resumed1 = client
-        .resume_sandbox(id, None)
-        .expect("resume_sandbox None");
+        .resume_sandbox(id, &ResumeSandboxRequest::new())
+        .expect("resume_sandbox default");
     assert_eq!(resumed1.job_id, id);
     assert_eq!(resumed1.state, "running");
 
-    // 2. resume_last_snapshot(id) companion also omits manifest_digest.
+    // 2. resume_last_snapshot(id) also omits snapshot_id.
     let resumed2 = client
         .resume_last_snapshot(id)
         .expect("resume_last_snapshot");
     assert_eq!(resumed2.job_id, id);
 
-    // 3. Explicit manifest_digest is still forwarded when provided.
-    let explicit_hex = "ee".repeat(32);
-    let explicit_digest = parse_digest(&explicit_hex).expect("parse digest");
+    // 3. Explicit snapshot_id is forwarded when provided.
+    let explicit_snap = "snap-0123456789abcdef01234567";
     let resumed3 = client
-        .resume_sandbox(id, Some(explicit_digest))
-        .expect("resume_sandbox Some");
+        .resume_sandbox(
+            id,
+            &ResumeSandboxRequest::new()
+                .with_snapshot_id(explicit_snap)
+                .with_wait(false),
+        )
+        .expect("resume_sandbox explicit");
     assert_eq!(resumed3.job_id, id);
 
-    // 4. Direct CreateSandboxRequest::resume(id) omits manifest_digest.
-    let req = CreateSandboxRequest::resume(id);
-    let resumed4 = client.create_sandbox(&req).expect("create_sandbox resume");
-    assert_eq!(resumed4.job_id, id);
-
     let recorded = srv.recorded();
-    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded.len(), 3);
 
-    for idx in [0usize, 1, 3] {
+    for idx in [0usize, 1] {
         let payload = parse_json(&recorded[idx].body).expect("parse request json");
         let obj = payload.as_object().expect("json object");
-        assert_eq!(obj.get("mode").and_then(|v| v.as_str()), Some("resume"));
-        assert_eq!(
-            obj.get("job_id").and_then(|v| v.as_str()),
-            Some("job-0000000000000007")
-        );
         assert!(
-            !obj.contains_key("manifest_digest"),
-            "request {idx} must omit manifest_digest when resuming from last_snapshot: {}",
+            !obj.contains_key("snapshot_id"),
+            "request {idx} must omit snapshot_id when resuming from last_snapshot_id: {}",
             recorded[idx].body
         );
     }
 
     let payload2 = parse_json(&recorded[2].body).expect("parse explicit request json");
     let obj2 = payload2.as_object().expect("json object");
-    assert_eq!(obj2.get("mode").and_then(|v| v.as_str()), Some("resume"));
     assert_eq!(
-        obj2.get("job_id").and_then(|v| v.as_str()),
-        Some("job-0000000000000007")
+        obj2.get("snapshot_id").and_then(|v| v.as_str()),
+        Some(explicit_snap)
     );
-    assert_eq!(
-        obj2.get("manifest_digest").and_then(|v| v.as_str()),
-        Some(explicit_hex.as_str())
-    );
+    assert_eq!(obj2.get("wait").and_then(|v| v.as_bool()), Some(false));
 }

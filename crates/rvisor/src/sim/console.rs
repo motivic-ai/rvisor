@@ -1,6 +1,6 @@
 //! The simulator's console: `GET /v1/sandboxes/<id>/attach` (`rvisor-console/1`) in front of a
 //! scripted shell that behaves like a terminal in cooked mode, and
-//! `GET /v1/sandboxes/<id>/output`.
+//! `GET /v1/sandboxes/<id>/logs`.
 //!
 //! The shell echoes what it reads, prints `sim$ ` and knows `echo TEXT`, `exit [N]`,
 //! `signal N` (exit as if killed by signal N), `flood KIB` (print that much, until Ctrl-C),

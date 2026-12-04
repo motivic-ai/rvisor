@@ -68,7 +68,7 @@ pub enum ConsoleEvent<'a> {
     Exit(ConsoleExit),
 }
 
-/// Output of a sandbox from `GET /v1/sandboxes/<id>/output`.
+/// Output of a sandbox from `GET /v1/sandboxes/<id>/logs`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxOutput {
     /// Offset of the first byte of `data`.

@@ -26,13 +26,13 @@ pub(crate) fn validate_ingress_segment(value: &str, field: &str) -> Result<Strin
     Ok(value.to_owned())
 }
 
-/// ACME HTTP-01 challenge record returned by `PUT` / `GET /v1/ingress/acme/<host>/<token>`.
+/// ACME HTTP-01 challenge record returned by `PUT /v1/ingress/acme/<host>/<token>` or
+/// `GET /internal/v1/ingress/acme/<host>/<token>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AcmeChallengeRecord {
     pub hostname: String,
     pub token: String,
     pub key_authorization: String,
-    pub directory_version: u64,
 }
 
 impl AcmeChallengeRecord {
@@ -48,10 +48,6 @@ impl AcmeChallengeRecord {
         obj.insert(
             "key_authorization".into(),
             JsonValue::from(self.key_authorization.as_str()),
-        );
-        obj.insert(
-            "directory_version".into(),
-            JsonValue::from(self.directory_version),
         );
         JsonValue::Object(obj)
     }
@@ -83,30 +79,24 @@ impl AcmeChallengeRecord {
                 Error::Protocol("missing `key_authorization` in ACME challenge record".into())
             })?
             .to_owned();
-        let directory_version = obj
-            .get("directory_version")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
         Ok(Self {
             hostname,
             token,
             key_authorization,
-            directory_version,
         })
     }
 }
 
-/// Request payload for `POST /v1/ingress/certs`.
+/// Request payload for `POST /v1/ingress/certs` (or `POST /internal/v1/ingress/wildcard-certs`).
 ///
+/// `cert_id` is server-assigned (`cert-*`) and is never provided by the caller.
 /// [`fmt::Debug`] always redacts `private_key` to `"<redacted>"` so private key
 /// material is never emitted into logs or error diagnostics.
 #[derive(Clone, Eq, PartialEq)]
 pub struct StoreCertificateRequest {
-    pub cert_id: u64,
     pub cert_chain_pem: String,
     pub private_key: String,
     pub hostname: Option<String>,
-    pub is_wildcard: bool,
     pub tenant_id: Option<u64>,
     pub expires_at_unix_ms: Option<u64>,
 }
@@ -114,11 +104,9 @@ pub struct StoreCertificateRequest {
 impl fmt::Debug for StoreCertificateRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoreCertificateRequest")
-            .field("cert_id", &self.cert_id)
             .field("cert_chain_pem", &self.cert_chain_pem)
             .field("private_key", &"<redacted>")
             .field("hostname", &self.hostname)
-            .field("is_wildcard", &self.is_wildcard)
             .field("tenant_id", &self.tenant_id)
             .field("expires_at_unix_ms", &self.expires_at_unix_ms)
             .finish()
@@ -126,17 +114,11 @@ impl fmt::Debug for StoreCertificateRequest {
 }
 
 impl StoreCertificateRequest {
-    pub fn new(
-        cert_id: u64,
-        cert_chain_pem: impl Into<String>,
-        private_key: impl Into<String>,
-    ) -> Self {
+    pub fn new(cert_chain_pem: impl Into<String>, private_key: impl Into<String>) -> Self {
         Self {
-            cert_id,
             cert_chain_pem: cert_chain_pem.into(),
             private_key: private_key.into(),
             hostname: None,
-            is_wildcard: false,
             tenant_id: None,
             expires_at_unix_ms: None,
         }
@@ -144,11 +126,6 @@ impl StoreCertificateRequest {
 
     pub fn hostname(mut self, hostname: impl Into<String>) -> Self {
         self.hostname = Some(hostname.into());
-        self
-    }
-
-    pub fn wildcard(mut self, is_wildcard: bool) -> Self {
-        self.is_wildcard = is_wildcard;
         self
     }
 
@@ -168,11 +145,6 @@ impl StoreCertificateRequest {
     }
 
     pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
-        if self.cert_id == 0 {
-            return Err(Error::InvalidInput(
-                "cert_id must be a non-zero unsigned integer".into(),
-            ));
-        }
         if self.cert_chain_pem.trim().is_empty() {
             return Err(Error::InvalidInput(
                 "cert_chain_pem must not be empty".into(),
@@ -192,7 +164,6 @@ impl StoreCertificateRequest {
         }
 
         let mut obj = JsonObject::new();
-        obj.insert("cert_id".into(), JsonValue::from(self.cert_id));
         obj.insert(
             "cert_chain_pem".into(),
             JsonValue::from(self.cert_chain_pem.as_str()),
@@ -203,9 +174,6 @@ impl StoreCertificateRequest {
         );
         if let Some(ref host) = validated_host {
             obj.insert("hostname".into(), JsonValue::from(host.as_str()));
-        }
-        if self.is_wildcard {
-            obj.insert("is_wildcard".into(), JsonValue::from(true));
         }
         if let Some(tid) = self.tenant_id {
             obj.insert("tenant_id".into(), JsonValue::from(tid));
@@ -221,7 +189,7 @@ impl StoreCertificateRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CertificateMetadata {
     pub tenant_id: u64,
-    pub cert_id: u64,
+    pub cert_id: String,
     pub hostname: Option<String>,
     pub is_wildcard: bool,
     pub cert_chain_pem: String,
@@ -238,7 +206,7 @@ impl CertificateMetadata {
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
-        obj.insert("cert_id".into(), JsonValue::from(self.cert_id));
+        obj.insert("cert_id".into(), JsonValue::from(self.cert_id.as_str()));
         if let Some(ref h) = self.hostname {
             obj.insert("hostname".into(), JsonValue::from(h.as_str()));
         }
@@ -273,8 +241,10 @@ impl CertificateMetadata {
             .ok_or_else(|| Error::Protocol("missing `tenant_id` in certificate metadata".into()))?;
         let cert_id = obj
             .get("cert_id")
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| Error::Protocol("missing `cert_id` in certificate metadata".into()))?;
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Protocol("missing `cert_id` in certificate metadata".into()))?
+            .to_owned();
         let hostname = obj
             .get("hostname")
             .and_then(JsonValue::as_str)

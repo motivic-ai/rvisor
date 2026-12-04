@@ -295,7 +295,7 @@ fn read_only_methods_and_path_validation() {
     for method in ["POST", "DELETE", "PUT"] {
         let resp = send_raw_http(
             server.addr(),
-            &format!("{method} /v1/frontend/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            &format!("{method} /v1/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n"),
         );
         assert_eq!(resp.status, 405, "method {method}");
         assert_eq!(
@@ -347,7 +347,7 @@ fn proxy_get_and_head_forward_auth_and_redact_key() {
 
     let resp = send_raw_http(
         server.addr(),
-        "GET /v1/frontend/sandboxes?limit=10 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /v1/sandboxes?limit=10 HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert_eq!(resp.status, 200);
     assert_eq!(
@@ -359,7 +359,7 @@ fn proxy_get_and_head_forward_auth_and_redact_key() {
     assert!(body_str.contains("[redacted]"));
 
     let upstream_req = captured.lock().unwrap().clone();
-    assert!(upstream_req.starts_with("GET /v1/frontend/sandboxes?limit=10 HTTP/1.1\r\n"));
+    assert!(upstream_req.starts_with("GET /v1/sandboxes?limit=10 HTTP/1.1\r\n"));
     assert!(upstream_req.contains(&format!("Authorization: Bearer {secret}\r\n")));
 
     // HEAD request
@@ -376,7 +376,7 @@ fn proxy_get_and_head_forward_auth_and_redact_key() {
 
     let head_resp = send_raw_http(
         head_server.addr(),
-        "HEAD /v1/frontend/sandboxes?limit=10 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "HEAD /v1/sandboxes?limit=10 HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert_eq!(head_resp.status, 200);
     assert!(head_resp.body.is_empty());
@@ -384,7 +384,7 @@ fn proxy_get_and_head_forward_auth_and_redact_key() {
         head_cap
             .lock()
             .unwrap()
-            .starts_with("HEAD /v1/frontend/sandboxes?limit=10 HTTP/1.1\r\n")
+            .starts_with("HEAD /v1/sandboxes?limit=10 HTTP/1.1\r\n")
     );
 }
 
@@ -399,7 +399,7 @@ fn proxy_chunked_response_decoded_and_bounded() {
 
     let resp = send_raw_http(
         server.addr(),
-        "GET /v1/frontend/workers HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /v1/quotas HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, br#"{"ok": true}"#);
@@ -415,7 +415,7 @@ fn proxy_chunked_response_decoded_and_bounded() {
 
     let big_resp = send_raw_http(
         big_server.addr(),
-        "GET /v1/frontend/workers HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /v1/quotas HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert_eq!(big_resp.status, 502);
     assert_eq!(big_resp.body, br#"{"error":"upstream_too_large"}"#);
@@ -431,7 +431,7 @@ fn proxy_rejects_redirect_oversized_content_length_timeout_and_refused() {
     let redir_server = DashboardServer::start(DashboardConfig::new(redir_upstream.url())).unwrap();
     let redir_resp = send_raw_http(
         redir_server.addr(),
-        "GET /v1/frontend/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /v1/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert_eq!(redir_resp.status, 502);
     assert_eq!(redir_resp.body, br#"{"error":"upstream_redirect"}"#);
@@ -446,7 +446,7 @@ fn proxy_rejects_redirect_oversized_content_length_timeout_and_refused() {
     let cl_server = DashboardServer::start(cl_cfg).unwrap();
     let cl_resp = send_raw_http(
         cl_server.addr(),
-        "GET /v1/frontend/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /v1/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert_eq!(cl_resp.status, 502);
     assert_eq!(cl_resp.body, br#"{"error":"upstream_too_large"}"#);
@@ -460,7 +460,7 @@ fn proxy_rejects_redirect_oversized_content_length_timeout_and_refused() {
     let stall_server = DashboardServer::start(stall_cfg).unwrap();
     let stall_resp = send_raw_http(
         stall_server.addr(),
-        "GET /v1/frontend/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /v1/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert_eq!(stall_resp.status, 504);
     assert_eq!(stall_resp.body, br#"{"error":"upstream_timeout"}"#);
@@ -473,7 +473,7 @@ fn proxy_rejects_redirect_oversized_content_length_timeout_and_refused() {
         DashboardServer::start(DashboardConfig::new(format!("http://{closed_addr}"))).unwrap();
     let refused_resp = send_raw_http(
         refused_server.addr(),
-        "GET /v1/frontend/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /v1/sandboxes HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     assert_eq!(refused_resp.status, 502);
     assert_eq!(

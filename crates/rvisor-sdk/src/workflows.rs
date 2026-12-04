@@ -336,6 +336,7 @@ impl FromStr for WorkflowStepStatus {
 /// Stored workflow definition returned by `/v1/workflows` endpoints.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkflowDefinition {
+    pub id: String,
     pub tenant_id: u64,
     pub name: String,
     pub generation: u64,
@@ -359,6 +360,7 @@ impl WorkflowDefinition {
 
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
+        obj.insert("id".into(), JsonValue::from(self.id.as_str()));
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
         obj.insert("name".into(), JsonValue::from(self.name.as_str()));
         obj.insert("generation".into(), JsonValue::from(self.generation));
@@ -406,6 +408,7 @@ impl WorkflowDefinition {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for WorkflowDefinition".into()))?;
+        let id = req_str(obj, "id", "WorkflowDefinition")?;
         let tenant_id = req_u64(obj, "tenant_id", "WorkflowDefinition")?;
         let name = req_str(obj, "name", "WorkflowDefinition")?;
         let generation = req_u64(obj, "generation", "WorkflowDefinition")?;
@@ -449,6 +452,7 @@ impl WorkflowDefinition {
         let created_at_unix_ms = req_u64(obj, "created_at_unix_ms", "WorkflowDefinition")?;
         let updated_at_unix_ms = req_u64(obj, "updated_at_unix_ms", "WorkflowDefinition")?;
         Ok(Self {
+            id,
             tenant_id,
             name,
             generation,
@@ -466,7 +470,7 @@ impl WorkflowDefinition {
     }
 }
 
-/// Response payload for `GET /v1/workflows` and `GET /v1/internal/workflows`.
+/// Response payload for `GET /v1/workflows` and `GET /internal/v1/workflows`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkflowListResponse {
     pub workflows: Vec<WorkflowDefinition>,
@@ -814,9 +818,7 @@ impl PatchWorkflowRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeleteWorkflowResponse {
     pub deleted: bool,
-    pub tenant_id: u64,
-    pub name: String,
-    pub cancelled_runs: u64,
+    pub id: String,
 }
 
 impl DeleteWorkflowResponse {
@@ -828,12 +830,7 @@ impl DeleteWorkflowResponse {
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("deleted".into(), JsonValue::Bool(self.deleted));
-        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
-        obj.insert("name".into(), JsonValue::from(self.name.as_str()));
-        obj.insert(
-            "cancelled_runs".into(),
-            JsonValue::from(self.cancelled_runs),
-        );
+        obj.insert("id".into(), JsonValue::from(self.id.as_str()));
         JsonValue::Object(obj)
     }
 
@@ -851,15 +848,8 @@ impl DeleteWorkflowResponse {
             .get("deleted")
             .and_then(JsonValue::as_bool)
             .ok_or_else(|| Error::Protocol("missing `deleted` in DeleteWorkflowResponse".into()))?;
-        let tenant_id = req_u64(obj, "tenant_id", "DeleteWorkflowResponse")?;
-        let name = req_str(obj, "name", "DeleteWorkflowResponse")?;
-        let cancelled_runs = req_u64(obj, "cancelled_runs", "DeleteWorkflowResponse")?;
-        Ok(Self {
-            deleted,
-            tenant_id,
-            name,
-            cancelled_runs,
-        })
+        let id = req_str(obj, "id", "DeleteWorkflowResponse")?;
+        Ok(Self { deleted, id })
     }
 }
 
@@ -913,7 +903,7 @@ impl WorkflowStepRecord {
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for WorkflowStepRecord".into()))?;
         let step_key = req_str(obj, "step_key", "WorkflowStepRecord")?;
-        let attempt = req_u32(obj, "attempt", "WorkflowStepRecord")?;
+        let attempt = opt_u32_or_zero(obj, "attempt", "WorkflowStepRecord")?;
         let status_str = req_str(obj, "status", "WorkflowStepRecord")?;
         let status = WorkflowStepStatus::from_str(&status_str)
             .map_err(|e| Error::Protocol(format!("invalid WorkflowStepRecord.status: {e}")))?;
@@ -1151,7 +1141,7 @@ impl StartWorkflowRunRequest {
     }
 }
 
-/// Request payload for `POST /v1/workflows/<name>/runs/<run_id>/runner`.
+/// Request payload for `POST /internal/v1/workflows/<name>/runs/<run_id>/runner`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClaimWorkflowRunnerRequest {
     pub job_id: JobId,
@@ -1193,7 +1183,7 @@ impl ClaimWorkflowRunnerRequest {
     }
 }
 
-/// Request payload for `POST /v1/workflows/<name>/runs/<run_id>/steps/<step_key>`.
+/// Request payload for `POST /internal/v1/workflows/<name>/runs/<run_id>/steps/<step_key>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordWorkflowStepRequest {
     pub tenant_id: Option<u64>,
@@ -1299,7 +1289,7 @@ impl RecordWorkflowStepRequest {
     }
 }
 
-/// Response payload for `POST /v1/workflows/<name>/runs/<run_id>/steps/<step_key>`.
+/// Response payload for `POST /internal/v1/workflows/<name>/runs/<run_id>/steps/<step_key>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkflowStepCheckpointResponse {
     pub run_id: String,

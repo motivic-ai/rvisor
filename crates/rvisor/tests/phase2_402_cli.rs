@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 //! Live CLI integration tests for Issue #402 snapshot lifecycle surfaces:
-//! 1. `rvisor get <ID>` (human + `--json`) displays `last_snapshot`.
-//! 2. `rvisor resume <ID>` without `--manifest-digest` omits `manifest_digest` so the API defaults to `last_snapshot`.
-//! 3. `rvisor snapshot delete <64-HEX> [--tenant-id N] [--json]` (`DELETE /v1/snapshots/<hex64>`),
-//!    including uppercase normalization, plain-text response fallback, `404 snapshot_not_found` -> exit 3,
-//!    and strict client-side digest validation without hitting the network (exit 2).
+//! 1. `rvisor sandbox get <ID>` (human + `--json`) displays `last_snapshot_id`.
+//! 2. `rvisor sandbox resume <ID>` without `--snapshot-id` hits `POST /v1/sandboxes/<ID>/resume`
+//!    and omits `snapshot_id` so the API defaults to `last_snapshot_id`.
+//! 3. `rvisor snapshot rm <SNAP_ID> [--tenant-id N] [--json]` (`DELETE /v1/snapshots/<snap_id>`),
+//!    including `404 snapshot_not_found` -> exit 3, and client-side empty ID validation (exit 2).
 
 use rvisor::json::{JsonValue, parse_json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -128,44 +128,40 @@ fn handle_conn(mut stream: TcpStream, recorded: &Arc<Mutex<Vec<RecordedReq>>>) {
         body: body_str,
     });
 
-    let digest_a = "aa".repeat(32);
-    let digest_b = "bb".repeat(32);
-    let digest_c = "cc".repeat(32);
-    let digest_missing = "dd".repeat(32);
+    let snap_a = "snap-0000000000000001";
+    let snap_b = "snap-0000000000000002";
+    let snap_missing = "snap-0000000000000099";
 
     let (status, ctype, resp_body) = match (method.as_str(), path.as_str()) {
         ("GET", "/v1/sandboxes/job-0000000000000001") => (
             "200 OK",
             "application/json",
             format!(
-                r#"{{"job_id":"job-0000000000000001","state":"stopped","last_snapshot":"{digest_a}"}}"#
+                r#"{{"job_id":"job-0000000000000001","state":"stopped","last_snapshot_id":"{snap_a}"}}"#
             ),
         ),
-        ("POST", "/v1/sandboxes") => (
-            "201 Created",
+        ("POST", "/v1/sandboxes/job-0000000000000001/resume") => (
+            "200 OK",
             "application/json",
             format!(
-                r#"{{"job_id":"job-0000000000000001","state":"running","attempt":2,"last_snapshot":"{digest_a}"}}"#
+                r#"{{"job_id":"job-0000000000000001","state":"running","attempt":2,"last_snapshot_id":"{snap_a}"}}"#
             ),
         ),
-        ("DELETE", p) if p == format!("/v1/snapshots/{digest_a}") => (
+        ("DELETE", p) if p == format!("/v1/snapshots/{snap_a}") => (
             "200 OK",
             "application/json",
-            format!(r#"{{"deleted":true,"manifest_digest":"{digest_a}"}}"#),
+            format!(r#"{{"deleted":true,"id":"{snap_a}"}}"#),
         ),
-        ("DELETE", p) if p == format!("/v1/snapshots/{digest_b}?tenant_id=42") => (
+        ("DELETE", p) if p == format!("/v1/snapshots/{snap_b}?tenant_id=42") => (
             "200 OK",
             "application/json",
-            format!(r#"{{"deleted":true,"manifest_digest":"{digest_b}"}}"#),
+            format!(r#"{{"deleted":true,"id":"{snap_b}"}}"#),
         ),
-        ("DELETE", p) if p == format!("/v1/snapshots/{digest_c}") => {
-            ("200 OK", "text/plain", format!("deleted {digest_c}\n"))
-        }
-        ("DELETE", p) if p == format!("/v1/snapshots/{digest_missing}") => (
+        ("DELETE", p) if p == format!("/v1/snapshots/{snap_missing}") => (
             "404 Not Found",
             "application/json",
             format!(
-                r#"{{"error":"snapshot_not_found","message":"snapshot `{digest_missing}` not found"}}"#
+                r#"{{"error":"snapshot_not_found","message":"snapshot `{snap_missing}` not found"}}"#
             ),
         ),
         _ => (
@@ -187,9 +183,9 @@ fn handle_conn(mut stream: TcpStream, recorded: &Arc<Mutex<Vec<RecordedReq>>>) {
 fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
     let srv = MockApiServer::start();
     let url = srv.url();
-    let digest_a = "aa".repeat(32);
+    let snap_a = "snap-0000000000000001";
 
-    // Human `rvisor get` prints `last_snapshot: <hex64>`.
+    // Human `rvisor sandbox get` prints `last_snapshot_id: snap-...`.
     let out_human = Command::new(rvisor_bin())
         .args(["--url", &url, "sandbox", "get", "job-0000000000000001"])
         .output()
@@ -201,11 +197,11 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
     );
     let human_stdout = String::from_utf8_lossy(&out_human.stdout);
     assert!(
-        human_stdout.contains(&format!("last_snapshot: {digest_a}")),
+        human_stdout.contains(&format!("last_snapshot_id: {snap_a}")),
         "stdout={human_stdout}"
     );
 
-    // JSON `rvisor get --json` includes `"last_snapshot"`.
+    // JSON `rvisor sandbox get --json` includes `"last_snapshot_id"`.
     let out_json = Command::new(rvisor_bin())
         .args([
             "--url",
@@ -222,12 +218,12 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
     assert_eq!(
         val.as_object()
             .unwrap()
-            .get("last_snapshot")
+            .get("last_snapshot_id")
             .and_then(JsonValue::as_str),
-        Some(digest_a.as_str())
+        Some(snap_a)
     );
 
-    // `rvisor resume 0:1` omits `manifest_digest` so the API defaults to `last_snapshot`.
+    // `rvisor sandbox resume job-...` hits `POST /v1/sandboxes/<id>/resume` and omits `snapshot_id`.
     let out_resume = Command::new(rvisor_bin())
         .args([
             "--url",
@@ -247,20 +243,12 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
     let reqs = srv.take_requests();
     assert_eq!(reqs.len(), 3);
     assert_eq!(reqs[2].method, "POST");
-    assert_eq!(reqs[2].path, "/v1/sandboxes");
+    assert_eq!(reqs[2].path, "/v1/sandboxes/job-0000000000000001/resume");
     let resume_body = parse_json(&reqs[2].body).expect("resume request json");
     let resume_obj = resume_body.as_object().unwrap();
-    assert_eq!(
-        resume_obj.get("mode").and_then(JsonValue::as_str),
-        Some("resume")
-    );
-    assert_eq!(
-        resume_obj.get("job_id").and_then(JsonValue::as_str),
-        Some("job-0000000000000001")
-    );
     assert!(
-        resume_obj.get("manifest_digest").is_none(),
-        "resume without --manifest-digest must omit manifest_digest: {:?}",
+        resume_obj.get("snapshot_id").is_none(),
+        "resume without --snapshot-id must omit snapshot_id: {:?}",
         reqs[2].body
     );
 }
@@ -269,21 +257,13 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
     let srv = MockApiServer::start();
     let url = srv.url();
-    let digest_a = "aa".repeat(32);
-    let digest_b = "bb".repeat(32);
-    let digest_c = "cc".repeat(32);
-    let digest_missing = "dd".repeat(32);
+    let snap_a = "snap-0000000000000001";
+    let snap_b = "snap-0000000000000002";
+    let snap_missing = "snap-0000000000000099";
 
-    // Uppercase digest normalized to lowercase, JSON output.
+    // JSON output.
     let out_a = Command::new(rvisor_bin())
-        .args([
-            "--url",
-            &url,
-            "snapshot",
-            "rm",
-            &digest_a.to_uppercase(),
-            "--json",
-        ])
+        .args(["--url", &url, "snapshot", "rm", snap_a, "--json"])
         .output()
         .expect("run snapshot delete --json");
     assert!(
@@ -297,24 +277,13 @@ fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
         obj_a.get("deleted").and_then(JsonValue::as_bool),
         Some(true)
     );
-    assert_eq!(
-        obj_a.get("manifest_digest").and_then(JsonValue::as_str),
-        Some(digest_a.as_str())
-    );
+    assert_eq!(obj_a.get("id").and_then(JsonValue::as_str), Some(snap_a));
 
-    // Plural alias + `--tenant-id 42` + human output.
+    // `--tenant-id 42` + human output.
     let out_b = Command::new(rvisor_bin())
-        .args([
-            "--url",
-            &url,
-            "snapshot",
-            "rm",
-            &digest_b,
-            "--tenant-id",
-            "42",
-        ])
+        .args(["--url", &url, "snapshot", "rm", snap_b, "--tenant-id", "42"])
         .output()
-        .expect("run snapshots rm --tenant-id");
+        .expect("run snapshot rm --tenant-id");
     assert!(
         out_b.status.success(),
         "stderr={}",
@@ -323,52 +292,32 @@ fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
     let b_stdout = String::from_utf8_lossy(&out_b.stdout);
     assert!(b_stdout.contains("deleted: true"), "stdout={b_stdout}");
     assert!(
-        b_stdout.contains(&format!("manifest_digest: {digest_b}")),
+        b_stdout.contains(&format!("id: {snap_b}")),
         "stdout={b_stdout}"
-    );
-
-    // Plain-text fallback `deleted <hex64>\n`.
-    let out_c = Command::new(rvisor_bin())
-        .args(["--url", &url, "snapshot", "rm", &digest_c, "--json"])
-        .output()
-        .expect("run snapshot delete plain-text");
-    assert!(out_c.status.success());
-    let val_c = parse_json(std::str::from_utf8(&out_c.stdout).unwrap().trim()).expect("json");
-    assert_eq!(
-        val_c
-            .as_object()
-            .unwrap()
-            .get("manifest_digest")
-            .and_then(JsonValue::as_str),
-        Some(digest_c.as_str())
     );
 
     // 404 snapshot_not_found -> exit code 3 (EXIT_NOT_FOUND).
     let out_404 = Command::new(rvisor_bin())
-        .args(["--url", &url, "snapshot", "rm", &digest_missing])
+        .args(["--url", &url, "snapshot", "rm", snap_missing])
         .output()
         .expect("run snapshot delete 404");
     assert_eq!(out_404.status.code(), Some(3));
 
     let reqs = srv.take_requests();
-    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs.len(), 3);
     assert_eq!(reqs[0].method, "DELETE");
-    assert_eq!(reqs[0].path, format!("/v1/snapshots/{digest_a}"));
-    assert_eq!(
-        reqs[1].path,
-        format!("/v1/snapshots/{digest_b}?tenant_id=42")
-    );
-    assert_eq!(reqs[2].path, format!("/v1/snapshots/{digest_c}"));
-    assert_eq!(reqs[3].path, format!("/v1/snapshots/{digest_missing}"));
+    assert_eq!(reqs[0].path, format!("/v1/snapshots/{snap_a}"));
+    assert_eq!(reqs[1].path, format!("/v1/snapshots/{snap_b}?tenant_id=42"));
+    assert_eq!(reqs[2].path, format!("/v1/snapshots/{snap_missing}"));
 
-    // Invalid digest fails client-side with exit code 2 (EXIT_USAGE) without hitting the network.
+    // Empty snapshot ID fails client-side with exit code 2 (EXIT_USAGE) without hitting the network.
     let out_bad = Command::new(rvisor_bin())
-        .args(["--url", &url, "snapshot", "rm", "not-hex"])
+        .args(["--url", &url, "snapshot", "rm", ""])
         .output()
-        .expect("run snapshot delete bad digest");
+        .expect("run snapshot delete empty id");
     assert_eq!(out_bad.status.code(), Some(2));
     assert!(
         srv.take_requests().is_empty(),
-        "invalid digest must not hit the network"
+        "empty snapshot id must not hit the network"
     );
 }

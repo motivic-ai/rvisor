@@ -7,32 +7,29 @@ use rvisor_protocol::constraints::{
 };
 use rvisor_protocol::{
     Attempt, Digest, ExitReason, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
-    RequestId, ShapeClassId, WorkerId, format_worker_id,
+    RequestId, WorkerId, format_worker_id,
 };
 
 use crate::error::{Error, Result};
 use crate::json::{JsonNumber, JsonObject, JsonValue};
 use crate::types::ids::{
-    CreateMode, create_mode_str, encode_hex, exit_reason_str, job_runtime_str, job_tier_str,
-    parse_digest, parse_exit_reason, parse_job_id, parse_job_runtime, parse_job_tier,
-    parse_preemption_outcome, preemption_outcome_str, worker_id_from_json,
+    encode_hex, exit_reason_str, job_runtime_str, job_tier_str, parse_digest, parse_exit_reason,
+    parse_job_id, parse_job_runtime, parse_job_tier, parse_preemption_outcome,
+    preemption_outcome_str, validate_snapshot_id, worker_id_from_json,
 };
 
-/// Request payload for `POST /v1/sandboxes` and `RVRP` `CreateSandbox` / `RestoreSandbox`.
+/// Request payload for `POST /v1/sandboxes` (cold create) and `POST /v1/snapshots/<snap_id>/clone`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CreateSandboxRequest {
+    /// Optional 16-byte idempotency key sent in the `Idempotency-Key` HTTP header (never in JSON body).
     pub request_id: Option<RequestId>,
-    pub mode: CreateMode,
-    /// Isolation runtime (`rvisor`, `bare`, or `vivid`). `vivid` runs a VM with no network in this
-    /// slice and is refused by APIs that do not enable Vivid yet.
+    /// Isolation runtime (`rvisor`, `bare`, or `vivid`).
     pub runtime: Option<JobRuntime>,
-    pub job_id: Option<JobId>,
-    pub manifest_digest: Option<Digest>,
+    /// Cold-boot spec digest (admin `bare` runtime only).
     pub spec_digest: Option<Digest>,
-    pub image_digest: Option<Digest>,
     pub image: Option<String>,
-    /// Inline-spec command argv (requires `image`; server composes `ColdBootSpec`, PR #409).
-    pub argv: Option<Vec<String>>,
+    /// Inline-spec command array (requires `image`).
+    pub command: Option<Vec<String>>,
     /// Inline-spec environment variables (`KEY` -> `VALUE`, serialized as JSON object).
     pub env: Option<BTreeMap<String, String>>,
     /// Inline-spec guest terminal flag (`true` allocates a guest pty in the warden).
@@ -40,13 +37,11 @@ pub struct CreateSandboxRequest {
     pub tier: JobTier,
     pub within_ms: Option<u64>,
     pub preemption_outcome: Option<PreemptionOutcome>,
-    pub cpu_millis: Option<u32>,
-    pub memory_mib: Option<u32>,
-    pub shape_class: Option<ShapeClassId>,
+    pub egress_kbps: Option<u32>,
     pub deadline_unix_ms: Option<u64>,
-    pub wait_ready: Option<bool>,
-    pub name: Option<String>,
-    /// Canonical `#794` scheduling constraints and resource bounds.
+    pub wait: Option<bool>,
+    pub wait_timeout_ms: Option<u64>,
+    /// Canonical `#794` scheduling constraints and resource bounds (`vcpus`, `ram_mib`, etc.).
     pub constraints: Option<JobSchedulingConstraints>,
 }
 
@@ -55,57 +50,14 @@ impl CreateSandboxRequest {
         Self::default()
     }
 
-    pub fn clone_from(manifest_digest: Digest) -> Self {
-        Self {
-            mode: CreateMode::Clone,
-            manifest_digest: Some(manifest_digest),
-            ..Self::default()
-        }
-    }
-
-    pub fn resume(job_id: JobId) -> Self {
-        Self {
-            mode: CreateMode::Resume,
-            job_id: Some(job_id),
-            ..Self::default()
-        }
-    }
-
-    pub fn resume_from(job_id: JobId, manifest_digest: Digest) -> Self {
-        Self {
-            mode: CreateMode::Resume,
-            job_id: Some(job_id),
-            manifest_digest: Some(manifest_digest),
-            ..Self::default()
-        }
-    }
-
     pub fn with_request_id(mut self, request_id: RequestId) -> Self {
         self.request_id = Some(request_id);
         self
     }
 
-    pub fn with_mode(mut self, mode: CreateMode) -> Self {
-        self.mode = mode;
-        self
-    }
-
     /// Set the isolation runtime (`rvisor`, `bare`, or `vivid`).
-    ///
-    /// `JobRuntime::Vivid` runs a VM with no network in this slice and is refused by APIs that do
-    /// not enable Vivid yet.
     pub fn with_runtime(mut self, runtime: JobRuntime) -> Self {
         self.runtime = Some(runtime);
-        self
-    }
-
-    pub fn with_job_id(mut self, job_id: JobId) -> Self {
-        self.job_id = Some(job_id);
-        self
-    }
-
-    pub fn with_manifest_digest(mut self, digest: Digest) -> Self {
-        self.manifest_digest = Some(digest);
         self
     }
 
@@ -114,22 +66,17 @@ impl CreateSandboxRequest {
         self
     }
 
-    pub fn with_image_digest(mut self, digest: Digest) -> Self {
-        self.image_digest = Some(digest);
-        self
-    }
-
     pub fn with_image(mut self, image: impl Into<String>) -> Self {
         self.image = Some(image.into());
         self
     }
 
-    pub fn with_argv<I, S>(mut self, argv: I) -> Self
+    pub fn with_command<I, S>(mut self, command: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.argv = Some(argv.into_iter().map(Into::into).collect());
+        self.command = Some(command.into_iter().map(Into::into).collect());
         self
     }
 
@@ -165,18 +112,8 @@ impl CreateSandboxRequest {
         self
     }
 
-    pub fn with_cpu_millis(mut self, cpu_millis: u32) -> Self {
-        self.cpu_millis = Some(cpu_millis);
-        self
-    }
-
-    pub fn with_memory_mib(mut self, memory_mib: u32) -> Self {
-        self.memory_mib = Some(memory_mib);
-        self
-    }
-
-    pub fn with_shape_class(mut self, shape_class: ShapeClassId) -> Self {
-        self.shape_class = Some(shape_class);
+    pub fn with_egress_kbps(mut self, egress_kbps: u32) -> Self {
+        self.egress_kbps = Some(egress_kbps);
         self
     }
 
@@ -185,13 +122,13 @@ impl CreateSandboxRequest {
         self
     }
 
-    pub fn with_wait_ready(mut self, wait_ready: bool) -> Self {
-        self.wait_ready = Some(wait_ready);
+    pub fn with_wait(mut self, wait: bool) -> Self {
+        self.wait = Some(wait);
         self
     }
 
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
+    pub fn with_wait_timeout_ms(mut self, wait_timeout_ms: u64) -> Self {
+        self.wait_timeout_ms = Some(wait_timeout_ms);
         self
     }
 
@@ -311,44 +248,25 @@ impl CreateSandboxRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if matches!(self.mode, CreateMode::Clone) && self.manifest_digest.is_none() {
-            return Err(Error::InvalidInput(
-                "manifest_digest is required when mode is `clone`".into(),
-            ));
-        }
-        if matches!(self.mode, CreateMode::Resume) && self.job_id.is_none() {
-            return Err(Error::InvalidInput(
-                "job_id is required when mode is `resume`".into(),
-            ));
-        }
         if self.within_ms.is_some() && self.tier != JobTier::Batch {
             return Err(Error::InvalidInput(
                 "`within_ms` is only valid when tier is `batch`".into(),
             ));
         }
-        let inline = self.argv.is_some() || self.env.is_some() || self.tty.is_some();
+        let inline = self.command.is_some() || self.env.is_some() || self.tty.is_some();
         if inline {
             if self.image.as_deref().is_none_or(|s| s.trim().is_empty()) {
                 return Err(Error::InvalidInput(
-                    "`image` is required when `argv`, `env`, or `tty` is set".into(),
+                    "`image` is required when `command`, `env`, or `tty` is set".into(),
                 ));
             }
-            if self.spec_digest.is_some()
-                || self.manifest_digest.is_some()
-                || matches!(self.mode, CreateMode::Resume)
-            {
+            if self.spec_digest.is_some() {
                 return Err(Error::InvalidInput(
-                    "`argv`/`env`/`tty` cannot be combined with `spec_digest`, `manifest_digest`, or `mode=resume`".into(),
+                    "`command`/`env`/`tty` cannot be combined with `spec_digest`".into(),
                 ));
             }
         }
         if let Some(ref c) = self.constraints {
-            if self.cpu_millis.is_some() || self.memory_mib.is_some() {
-                return Err(Error::InvalidInput(
-                    "cannot specify legacy `cpu_millis` or `memory_mib` together with `constraints`"
-                        .into(),
-                ));
-            }
             c.validate()
                 .map_err(|e| Error::InvalidInput(e.to_string()))?;
         }
@@ -356,41 +274,32 @@ impl CreateSandboxRequest {
     }
 
     /// Validate and serialize this request to a JSON string.
-    pub fn to_json_string(&self, request_id: RequestId) -> Result<String> {
-        Ok(self.to_json_value(request_id)?.to_json_string())
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
     }
 
-    pub(crate) fn to_json_value(&self, request_id: RequestId) -> Result<JsonValue> {
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         self.validate()?;
 
         let mut obj = JsonObject::new();
-        obj.insert(
-            "request_id".into(),
-            JsonValue::from(encode_hex(&request_id)),
-        );
-        obj.insert("mode".into(), JsonValue::from(create_mode_str(self.mode)));
         if let Some(rt) = self.runtime {
             obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
-        }
-        if let Some(id) = self.job_id {
-            obj.insert("job_id".into(), JsonValue::from(id.to_string()));
-        }
-        if let Some(d) = self.manifest_digest {
-            obj.insert("manifest_digest".into(), JsonValue::from(encode_hex(&d)));
         }
         if let Some(d) = self.spec_digest {
             obj.insert("spec_digest".into(), JsonValue::from(encode_hex(&d)));
         }
-        if let Some(d) = self.image_digest {
-            obj.insert("image_digest".into(), JsonValue::from(encode_hex(&d)));
-        }
         if let Some(ref img) = self.image {
             obj.insert("image".into(), JsonValue::from(img.as_str()));
         }
-        if let Some(ref argv) = self.argv {
+        if let Some(ref command) = self.command {
             obj.insert(
-                "argv".into(),
-                JsonValue::Array(argv.iter().map(|s| JsonValue::from(s.as_str())).collect()),
+                "command".into(),
+                JsonValue::Array(
+                    command
+                        .iter()
+                        .map(|s| JsonValue::from(s.as_str()))
+                        .collect(),
+                ),
             );
         }
         if let Some(ref env) = self.env {
@@ -413,23 +322,17 @@ impl CreateSandboxRequest {
                 JsonValue::from(preemption_outcome_str(p)),
             );
         }
-        if let Some(v) = self.cpu_millis {
-            obj.insert("cpu_millis".into(), JsonValue::from(v));
-        }
-        if let Some(v) = self.memory_mib {
-            obj.insert("memory_mib".into(), JsonValue::from(v));
-        }
-        if let Some(v) = self.shape_class {
-            obj.insert("shape_class".into(), JsonValue::from(v));
+        if let Some(v) = self.egress_kbps {
+            obj.insert("egress_kbps".into(), JsonValue::from(v));
         }
         if let Some(v) = self.deadline_unix_ms {
             obj.insert("deadline_unix_ms".into(), JsonValue::from(v));
         }
-        if let Some(v) = self.wait_ready {
-            obj.insert("wait_ready".into(), JsonValue::from(v));
+        if let Some(v) = self.wait {
+            obj.insert("wait".into(), JsonValue::from(v));
         }
-        if let Some(ref name) = self.name {
-            obj.insert("name".into(), JsonValue::from(name.as_str()));
+        if let Some(v) = self.wait_timeout_ms {
+            obj.insert("wait_timeout_ms".into(), JsonValue::from(v));
         }
         if let Some(ref c) = self.constraints {
             if let Some(arch) = c.arch {
@@ -514,6 +417,259 @@ impl CreateSandboxRequest {
     }
 }
 
+/// Request payload for `POST /v1/sandboxes/<id>/resume`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResumeSandboxRequest {
+    /// Optional 16-byte idempotency key sent in the `Idempotency-Key` HTTP header.
+    pub request_id: Option<RequestId>,
+    /// Optional opaque `snap-*` snapshot ID; when omitted, resumes from `last_snapshot_id`.
+    pub snapshot_id: Option<String>,
+    pub wait: Option<bool>,
+    pub wait_timeout_ms: Option<u64>,
+}
+
+impl ResumeSandboxRequest {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_request_id(mut self, request_id: RequestId) -> Self {
+        self.request_id = Some(request_id);
+        self
+    }
+
+    pub fn with_snapshot_id(mut self, snapshot_id: impl Into<String>) -> Self {
+        self.snapshot_id = Some(snapshot_id.into());
+        self
+    }
+
+    pub fn with_wait(mut self, wait: bool) -> Self {
+        self.wait = Some(wait);
+        self
+    }
+
+    pub fn with_wait_timeout_ms(mut self, wait_timeout_ms: u64) -> Self {
+        self.wait_timeout_ms = Some(wait_timeout_ms);
+        self
+    }
+
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
+        let mut obj = JsonObject::new();
+        if let Some(ref snap) = self.snapshot_id {
+            let valid = validate_snapshot_id(snap)?;
+            obj.insert("snapshot_id".into(), JsonValue::from(valid));
+        }
+        if let Some(w) = self.wait {
+            obj.insert("wait".into(), JsonValue::from(w));
+        }
+        if let Some(ms) = self.wait_timeout_ms {
+            obj.insert("wait_timeout_ms".into(), JsonValue::from(ms));
+        }
+        Ok(JsonValue::Object(obj))
+    }
+}
+
+/// Summary counters returned by unpaginated `GET /v1/sandboxes`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SandboxesSummary {
+    pub total: u64,
+    pub pending: u64,
+    pub placed: u64,
+    pub running: u64,
+    pub stopped: u64,
+    pub exited: u64,
+}
+
+impl SandboxesSummary {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("total".into(), JsonValue::from(self.total));
+        obj.insert("pending".into(), JsonValue::from(self.pending));
+        obj.insert("placed".into(), JsonValue::from(self.placed));
+        obj.insert("running".into(), JsonValue::from(self.running));
+        obj.insert("stopped".into(), JsonValue::from(self.stopped));
+        obj.insert("exited".into(), JsonValue::from(self.exited));
+        JsonValue::Object(obj)
+    }
+
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for sandboxes summary".into()))?;
+        Ok(Self {
+            total: obj.get("total").and_then(JsonValue::as_u64).unwrap_or(0),
+            pending: obj.get("pending").and_then(JsonValue::as_u64).unwrap_or(0),
+            placed: obj.get("placed").and_then(JsonValue::as_u64).unwrap_or(0),
+            running: obj.get("running").and_then(JsonValue::as_u64).unwrap_or(0),
+            stopped: obj.get("stopped").and_then(JsonValue::as_u64).unwrap_or(0),
+            exited: obj.get("exited").and_then(JsonValue::as_u64).unwrap_or(0),
+        })
+    }
+}
+
+/// Query parameters for `GET /v1/sandboxes`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ListSandboxesQuery {
+    pub state: Option<String>,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub after: Option<String>,
+}
+
+impl ListSandboxesQuery {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_state(mut self, state: impl Into<String>) -> Self {
+        self.state = Some(state.into());
+        self
+    }
+
+    pub fn with_limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    pub fn with_cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+
+    pub fn with_after(mut self, after: impl Into<String>) -> Self {
+        self.after = Some(after.into());
+        self
+    }
+
+    pub(crate) fn to_path(&self) -> Result<String> {
+        if self.cursor.is_some() && self.after.is_some() {
+            return Err(Error::InvalidInput(
+                "cannot specify both `cursor` and `after`".into(),
+            ));
+        }
+        let mut params: Vec<String> = Vec::new();
+        if let Some(ref state) = self.state {
+            params.push(format!("state={state}"));
+        }
+        if let Some(limit) = self.limit {
+            params.push(format!("limit={limit}"));
+        }
+        if let Some(ref cursor) = self.cursor {
+            params.push(format!("cursor={cursor}"));
+        }
+        if let Some(ref after) = self.after {
+            params.push(format!("after={after}"));
+        }
+        if params.is_empty() {
+            Ok("/v1/sandboxes".to_owned())
+        } else {
+            Ok(format!("/v1/sandboxes?{}", params.join("&")))
+        }
+    }
+}
+
+/// Response from `GET /v1/sandboxes` (both unpaginated with `summary` and cursor-paginated).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SandboxListResponse {
+    pub sandboxes: Vec<SandboxInfo>,
+    pub summary: Option<SandboxesSummary>,
+    pub limit: Option<u32>,
+    pub next_cursor: Option<String>,
+    pub watermark: Option<String>,
+}
+
+impl SandboxListResponse {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert(
+            "sandboxes".into(),
+            JsonValue::Array(
+                self.sandboxes
+                    .iter()
+                    .map(SandboxInfo::to_json_value)
+                    .collect(),
+            ),
+        );
+        if let Some(ref summary) = self.summary {
+            obj.insert("summary".into(), summary.to_json_value());
+        }
+        if let Some(limit) = self.limit {
+            obj.insert("limit".into(), JsonValue::from(limit));
+        }
+        if let Some(ref next_cursor) = self.next_cursor {
+            obj.insert("next_cursor".into(), JsonValue::from(next_cursor.as_str()));
+        }
+        if let Some(ref watermark) = self.watermark {
+            obj.insert("watermark".into(), JsonValue::from(watermark.as_str()));
+        }
+        JsonValue::Object(obj)
+    }
+
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for /v1/sandboxes".into()))?;
+        let sandboxes = obj
+            .get("sandboxes")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| Error::Protocol("missing `sandboxes` array in list response".into()))?
+            .iter()
+            .map(SandboxInfo::from_json_value)
+            .collect::<Result<Vec<_>>>()?;
+        let summary = obj
+            .get("summary")
+            .filter(|v| !v.is_null())
+            .map(SandboxesSummary::from_json_value)
+            .transpose()?;
+        let limit = obj
+            .get("limit")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let next_cursor = obj
+            .get("next_cursor")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        let watermark = obj
+            .get("watermark")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        Ok(Self {
+            sandboxes,
+            summary,
+            limit,
+            next_cursor,
+            watermark,
+        })
+    }
+}
+
 /// Terminal exit information for a sandbox.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxExit {
@@ -580,7 +736,7 @@ impl SandboxExit {
     }
 }
 
-/// Sandbox representation returned by create, get, list, and fork endpoints.
+/// Sandbox representation returned by create, resume, clone, get, list, and fork endpoints.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxInfo {
     pub job_id: JobId,
@@ -597,8 +753,8 @@ pub struct SandboxInfo {
     pub image: Option<String>,
     pub region: Option<String>,
     pub spec_digest: Option<Digest>,
-    /// Latest stop-snapshot 64-hex manifest digest recorded for this sandbox, if any.
-    pub last_snapshot: Option<String>,
+    /// Latest opaque `snap-*` snapshot ID recorded for this sandbox, if any.
+    pub last_snapshot_id: Option<String>,
     pub exit: Option<SandboxExit>,
 }
 
@@ -688,8 +844,8 @@ impl SandboxInfo {
         if let Some(d) = self.spec_digest {
             obj.insert("spec_digest".into(), JsonValue::from(encode_hex(&d)));
         }
-        if let Some(ref snap) = self.last_snapshot {
-            obj.insert("last_snapshot".into(), JsonValue::from(snap.as_str()));
+        if let Some(ref snap) = self.last_snapshot_id {
+            obj.insert("last_snapshot_id".into(), JsonValue::from(snap.as_str()));
         }
         if let Some(ref exit) = self.exit {
             obj.insert("exit".into(), exit.to_json_value());
@@ -773,16 +929,13 @@ impl SandboxInfo {
             }
             _ => None,
         };
-        let last_snapshot = match obj.get("last_snapshot") {
+        let last_snapshot_id = match obj.get("last_snapshot_id") {
             None | Some(JsonValue::Null) => None,
             Some(JsonValue::String(s)) if s.trim().is_empty() => None,
-            Some(JsonValue::String(s)) => {
-                let d = parse_digest(s).map_err(|e| Error::Protocol(e.to_string()))?;
-                Some(encode_hex(&d))
-            }
+            Some(JsonValue::String(s)) => Some(s.clone()),
             Some(_) => {
                 return Err(Error::Protocol(
-                    "invalid `last_snapshot` in sandbox response: expected 64-hex string".into(),
+                    "invalid `last_snapshot_id` in sandbox response: expected string".into(),
                 ));
             }
         };
@@ -804,9 +957,53 @@ impl SandboxInfo {
             image,
             region,
             spec_digest,
-            last_snapshot,
+            last_snapshot_id,
             exit,
         })
+    }
+}
+
+/// Uniform response returned by `DELETE` endpoints (`{"deleted": true, "id": "..."}`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeleteResponse {
+    pub deleted: bool,
+    pub id: String,
+}
+
+impl DeleteResponse {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("deleted".into(), JsonValue::from(self.deleted));
+        obj.insert("id".into(), JsonValue::from(self.id.as_str()));
+        JsonValue::Object(obj)
+    }
+
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for delete response".into()))?;
+        let deleted = obj
+            .get("deleted")
+            .and_then(JsonValue::as_bool)
+            .ok_or_else(|| Error::Protocol("missing `deleted` in delete response".into()))?;
+        let id = obj
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Protocol("missing `id` in delete response".into()))?
+            .to_owned();
+        Ok(Self { deleted, id })
     }
 }
 
@@ -881,7 +1078,7 @@ impl TerminateResponse {
 /// Request payload for `POST /v1/sandboxes/<id>/exec`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ExecRequest {
-    pub cmd: Vec<String>,
+    pub command: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub workdir: Option<String>,
     pub timeout_ms: Option<u64>,
@@ -889,9 +1086,9 @@ pub struct ExecRequest {
 }
 
 impl ExecRequest {
-    pub fn new(cmd: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn new(command: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
-            cmd: cmd.into_iter().map(Into::into).collect(),
+            command: command.into_iter().map(Into::into).collect(),
             ..Self::default()
         }
     }
@@ -922,8 +1119,10 @@ impl ExecRequest {
     }
 
     pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
-        if self.cmd.is_empty() {
-            return Err(Error::InvalidInput("exec `cmd` must not be empty".into()));
+        if self.command.is_empty() {
+            return Err(Error::InvalidInput(
+                "exec `command` must not be empty".into(),
+            ));
         }
         if let Some(ms) = self.timeout_ms
             && !(1..=rvisor_protocol::MAX_EXEC_TIMEOUT_MS).contains(&ms)
@@ -935,29 +1134,31 @@ impl ExecRequest {
         }
         let mut obj = JsonObject::new();
         obj.insert(
-            "cmd".into(),
-            JsonValue::Array(self.cmd.iter().cloned().map(JsonValue::String).collect()),
+            "command".into(),
+            JsonValue::Array(
+                self.command
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
         );
-        let mut env_obj = JsonObject::new();
-        for (k, v) in &self.env {
-            env_obj.insert(k.clone(), JsonValue::String(v.clone()));
+        if !self.env.is_empty() {
+            let mut env_obj = JsonObject::new();
+            for (k, v) in &self.env {
+                env_obj.insert(k.clone(), JsonValue::String(v.clone()));
+            }
+            obj.insert("env".into(), JsonValue::Object(env_obj));
         }
-        obj.insert("env".into(), JsonValue::Object(env_obj));
-        obj.insert(
-            "workdir".into(),
-            match &self.workdir {
-                Some(w) => JsonValue::String(w.clone()),
-                None => JsonValue::Null,
-            },
-        );
-        obj.insert(
-            "timeout_ms".into(),
-            match self.timeout_ms {
-                Some(ms) => JsonValue::from(ms),
-                None => JsonValue::Null,
-            },
-        );
-        obj.insert("snapshot".into(), JsonValue::Bool(self.snapshot));
+        if let Some(ref w) = self.workdir {
+            obj.insert("workdir".into(), JsonValue::String(w.clone()));
+        }
+        if let Some(ms) = self.timeout_ms {
+            obj.insert("timeout_ms".into(), JsonValue::from(ms));
+        }
+        if self.snapshot {
+            obj.insert("snapshot".into(), JsonValue::Bool(true));
+        }
         Ok(JsonValue::Object(obj))
     }
 }
@@ -1103,8 +1304,6 @@ pub struct Snapshot {
     pub job_id: Option<JobId>,
     pub mode: Option<SnapshotMode>,
     pub snapshot_id: String,
-    pub manifest_digest: String,
-    pub captured_parts: Option<u8>,
 }
 
 /// Compatibility alias for [`Snapshot`].
@@ -1128,13 +1327,6 @@ impl Snapshot {
             "snapshot_id".into(),
             JsonValue::from(self.snapshot_id.as_str()),
         );
-        obj.insert(
-            "manifest_digest".into(),
-            JsonValue::from(self.manifest_digest.as_str()),
-        );
-        if let Some(parts) = self.captured_parts {
-            obj.insert("captured_parts".into(), JsonValue::from(u64::from(parts)));
-        }
         JsonValue::Object(obj)
     }
 
@@ -1156,116 +1348,33 @@ impl Snapshot {
             Some(s) => Some(SnapshotMode::parse(s).map_err(|e| Error::Protocol(e.to_string()))?),
             None => None,
         };
-        let manifest_digest = obj
-            .get("manifest_digest")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| {
-                Error::Protocol("missing `manifest_digest` in snapshot response".into())
-            })?
-            .to_owned();
         let snapshot_id = obj
             .get("snapshot_id")
             .and_then(JsonValue::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| manifest_digest.clone());
-        let captured_parts = match obj.get("captured_parts") {
-            Some(v) if !v.is_null() => Some(
-                v.as_u64()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .ok_or_else(|| {
-                        Error::Protocol("invalid `captured_parts` in snapshot response".into())
-                    })?,
-            ),
-            _ => None,
-        };
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Protocol("missing `snapshot_id` in snapshot response".into()))?
+            .to_owned();
         Ok(Self {
             job_id,
             mode,
             snapshot_id,
-            manifest_digest,
-            captured_parts,
-        })
-    }
-}
-
-/// Response from control-plane `DELETE /v1/snapshots/<manifest_hex64>`.
-///
-/// Distinct from [`crate::registry::DeleteSnapshotResponse`], which models the registry's
-/// `DELETE /v1/snapshots/<id>` payload (`{"deleted":true,"snapshot_id":"..."}`).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ApiDeletedSnapshot {
-    pub deleted: bool,
-    pub manifest_digest: String,
-}
-
-impl ApiDeletedSnapshot {
-    /// Serialize this value to a JSON string.
-    pub fn to_json_string(&self) -> String {
-        self.to_json_value().to_json_string()
-    }
-
-    pub(crate) fn to_json_value(&self) -> JsonValue {
-        let mut obj = JsonObject::new();
-        obj.insert("deleted".into(), JsonValue::from(self.deleted));
-        obj.insert(
-            "manifest_digest".into(),
-            JsonValue::from(self.manifest_digest.as_str()),
-        );
-        JsonValue::Object(obj)
-    }
-
-    /// Parse this value from a JSON string.
-    pub fn from_json_str(s: &str) -> Result<Self> {
-        let val = crate::json::parse_json(s.trim())?;
-        Self::from_json_value(&val)
-    }
-
-    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
-        let obj = val.as_object().ok_or_else(|| {
-            Error::Protocol("expected JSON object for delete snapshot response".into())
-        })?;
-        let deleted = obj
-            .get("deleted")
-            .and_then(JsonValue::as_bool)
-            .ok_or_else(|| {
-                Error::Protocol("missing `deleted` in delete snapshot response".into())
-            })?;
-        let raw_digest = obj
-            .get("manifest_digest")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| {
-                Error::Protocol("missing `manifest_digest` in delete snapshot response".into())
-            })?;
-        let digest = parse_digest(raw_digest).map_err(|e| Error::Protocol(e.to_string()))?;
-        Ok(Self {
-            deleted,
-            manifest_digest: encode_hex(&digest),
-        })
-    }
-
-    /// Parse plain-text `deleted <manifest_hex64>\n` response returned when `Accept` is not JSON.
-    pub fn from_text(text: &str) -> Result<Self> {
-        let trimmed = text.trim();
-        let rest = trimmed.strip_prefix("deleted ").ok_or_else(|| {
-            Error::Protocol(format!(
-                "unexpected plain-text delete snapshot response: `{trimmed}`"
-            ))
-        })?;
-        let digest = parse_digest(rest.trim()).map_err(|e| Error::Protocol(e.to_string()))?;
-        Ok(Self {
-            deleted: true,
-            manifest_digest: encode_hex(&digest),
         })
     }
 }
 
 /// Request payload for `POST /v1/sandboxes/<id>/fork`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ForkRequest {
+    /// Optional 16-byte idempotency key sent in the `Idempotency-Key` HTTP header (never in JSON body).
     pub request_id: Option<RequestId>,
     pub tier: Option<JobTier>,
     pub preemption_outcome: Option<PreemptionOutcome>,
-    pub wait_ready: Option<bool>,
+    pub wait: Option<bool>,
+    pub wait_timeout_ms: Option<u64>,
+    pub vcpus: Option<f32>,
+    pub vcpus_limit: Option<f32>,
+    pub ram_mib: Option<u32>,
+    pub ram_mib_limit: Option<u32>,
 }
 
 impl ForkRequest {
@@ -1288,22 +1397,43 @@ impl ForkRequest {
         self
     }
 
-    pub fn with_wait_ready(mut self, wait_ready: bool) -> Self {
-        self.wait_ready = Some(wait_ready);
+    pub fn with_wait(mut self, wait: bool) -> Self {
+        self.wait = Some(wait);
+        self
+    }
+
+    pub fn with_wait_timeout_ms(mut self, wait_timeout_ms: u64) -> Self {
+        self.wait_timeout_ms = Some(wait_timeout_ms);
+        self
+    }
+
+    pub fn with_vcpus(mut self, vcpus: f32) -> Self {
+        self.vcpus = Some(vcpus);
+        self
+    }
+
+    pub fn with_vcpus_limit(mut self, vcpus_limit: f32) -> Self {
+        self.vcpus_limit = Some(vcpus_limit);
+        self
+    }
+
+    pub fn with_ram_mib(mut self, ram_mib: u32) -> Self {
+        self.ram_mib = Some(ram_mib);
+        self
+    }
+
+    pub fn with_ram_mib_limit(mut self, ram_mib_limit: u32) -> Self {
+        self.ram_mib_limit = Some(ram_mib_limit);
         self
     }
 
     /// Serialize this fork request to a JSON string.
-    pub fn to_json_string(&self, request_id: RequestId) -> String {
-        self.to_json_value(request_id).to_json_string()
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
     }
 
-    pub(crate) fn to_json_value(&self, request_id: RequestId) -> JsonValue {
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
-        obj.insert(
-            "request_id".into(),
-            JsonValue::from(encode_hex(&request_id)),
-        );
         if let Some(t) = self.tier {
             obj.insert("tier".into(), JsonValue::from(job_tier_str(t)));
         }
@@ -1313,8 +1443,29 @@ impl ForkRequest {
                 JsonValue::from(preemption_outcome_str(p)),
             );
         }
-        if let Some(w) = self.wait_ready {
-            obj.insert("wait_ready".into(), JsonValue::from(w));
+        if let Some(w) = self.wait {
+            obj.insert("wait".into(), JsonValue::from(w));
+        }
+        if let Some(ms) = self.wait_timeout_ms {
+            obj.insert("wait_timeout_ms".into(), JsonValue::from(ms));
+        }
+        if let Some(v) = self.vcpus {
+            obj.insert(
+                "vcpus".into(),
+                JsonValue::Number(JsonNumber::Float(f64::from(v))),
+            );
+        }
+        if let Some(v) = self.vcpus_limit {
+            obj.insert(
+                "vcpus_limit".into(),
+                JsonValue::Number(JsonNumber::Float(f64::from(v))),
+            );
+        }
+        if let Some(v) = self.ram_mib {
+            obj.insert("ram_mib".into(), JsonValue::from(v));
+        }
+        if let Some(v) = self.ram_mib_limit {
+            obj.insert("ram_mib_limit".into(), JsonValue::from(v));
         }
         JsonValue::Object(obj)
     }

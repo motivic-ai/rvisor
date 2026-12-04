@@ -289,7 +289,7 @@ fn dispatch(
                 );
             }
             st.seq += 1;
-            let tid = format!("{:032x}", st.seq);
+            let tid = format!("tunnel-{:016x}", st.seq);
             let hostname = format!("{}.tunnels.rvisor.test", &tid[..12]);
             let token = if req_auth == "public" {
                 None
@@ -322,21 +322,24 @@ fn dispatch(
             let req_tid = query
                 .split('&')
                 .find_map(|pair| pair.strip_prefix("tunnel_id="));
-            let removed = match st.tunnels.get(&key) {
-                None => false,
+            let deleted_id = match st.tunnels.get(&key) {
+                None => None,
                 Some(existing) => {
                     if let Some(tid) = req_tid
                         && existing.tunnel_id != tid
                     {
-                        false
+                        None
                     } else {
-                        st.tunnels.remove(&key);
-                        true
+                        st.tunnels.remove(&key).map(|r| r.tunnel_id)
                     }
                 }
             };
+            let Some(id) = deleted_id else {
+                return (404, "Not Found", err_obj("not_found", "tunnel not found"));
+            };
             let mut obj = JsonObject::new();
-            obj.insert("removed".into(), JsonValue::from(removed));
+            obj.insert("deleted".into(), JsonValue::from(true));
+            obj.insert("id".into(), JsonValue::from(id.as_str()));
             return (200, "OK", JsonValue::Object(obj));
         }
     }
@@ -346,18 +349,9 @@ fn dispatch(
             return (400, "Bad Request", err_obj("invalid_port", "bad port"));
         };
         let key = (jid, port);
-        let parsed = parse_json(std::str::from_utf8(body).unwrap_or("{}")).unwrap();
-        let req_tid = parsed.get("tunnel_id").and_then(JsonValue::as_str).unwrap();
-        let from_gen = parsed
-            .get("from_generation")
-            .and_then(JsonValue::as_u64)
-            .unwrap();
         let Some(existing) = st.tunnels.get_mut(&key) else {
             return (404, "Not Found", err_obj("not_found", "tunnel not found"));
         };
-        if existing.tunnel_id != req_tid {
-            return (404, "Not Found", err_obj("not_found", "tunnel not found"));
-        }
         if existing.auth != "token" {
             return (
                 409,
@@ -365,38 +359,13 @@ fn dispatch(
                 err_obj("tunnel_not_token_auth", "cannot rotate a public tunnel"),
             );
         }
-        if existing.generation == from_gen {
-            existing.generation = from_gen + 1;
-            existing.token = Some(format!(
-                "rvt_cli_secret_{}_g{}",
-                &existing.tunnel_id[..12],
-                existing.generation
-            ));
-            return (200, "OK", existing.to_json());
-        }
-        if existing.generation == from_gen + 1 {
-            return (200, "OK", existing.to_json());
-        }
-        let mut cur = JsonObject::new();
-        cur.insert(
-            "tunnel_id".into(),
-            JsonValue::from(existing.tunnel_id.as_str()),
-        );
-        cur.insert("generation".into(), JsonValue::from(existing.generation));
-        let mut err = JsonObject::new();
-        err.insert(
-            "error".into(),
-            JsonValue::from("tunnel_generation_conflict"),
-        );
-        err.insert(
-            "message".into(),
-            JsonValue::from(format!(
-                "tunnel generation is {}, expected {from_gen}",
-                existing.generation
-            )),
-        );
-        err.insert("current".into(), JsonValue::Object(cur));
-        return (409, "Conflict", JsonValue::Object(err));
+        existing.generation += 1;
+        existing.token = Some(format!(
+            "rvt_cli_secret_{}_g{}",
+            &existing.tunnel_id[..12],
+            existing.generation
+        ));
+        return (200, "OK", existing.to_json());
     }
 
     (404, "Not Found", err_obj("not_found", "unknown route"))
@@ -538,17 +507,29 @@ fn cli_tunnel_tunnels_rotate_untunnel_outputs_and_exit_codes() {
         "stderr={stderr}"
     );
 
-    // 9. `untunnel` removes the port (`removed: true`), second call is quiet (`removed: false`).
+    // 9. `untunnel` removes the port (`deleted: true (tunnel-...)`), second call returns 404 (exit 3).
     let (code, stdout, stderr) = run_cli(&url, &["tunnel", "rm", TEST_JOB_ID, "8080"]);
     assert_eq!(code, 0, "stderr={stderr}");
-    assert_eq!(stdout.trim(), "removed: true");
+    assert!(
+        stdout.trim().starts_with("deleted: true (tunnel-"),
+        "stdout={stdout}"
+    );
 
-    let (code, stdout, stderr) = run_cli(&url, &["--json", "tunnel", "rm", TEST_JOB_ID, "8080"]);
+    let (code, _stdout, stderr) = run_cli(&url, &["--json", "tunnel", "rm", TEST_JOB_ID, "8080"]);
+    assert_eq!(code, 3, "stderr={stderr}");
+
+    let (code, stdout, stderr) = run_cli(&url, &["--json", "tunnel", "rm", TEST_JOB_ID, "9090"]);
     assert_eq!(code, 0, "stderr={stderr}");
     let del_json = parse_json(stdout.trim()).unwrap();
     assert_eq!(
-        del_json.get("removed").and_then(JsonValue::as_bool),
-        Some(false)
+        del_json.get("deleted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        del_json
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| s.starts_with("tunnel-"))
     );
 
     // 10. `tunnel-rotate` on empty port -> 404 -> EXIT_NOT_FOUND (3).

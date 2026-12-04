@@ -11,8 +11,10 @@ use rvisor_protocol::{
 use crate::error::{Error, Result};
 use crate::json::JsonValue;
 
-/// Canonical API URL environment variable.
+/// Canonical public API URL environment variable.
 pub const ENV_API_URL: &str = "RVISOR_API_URL";
+/// Canonical internal admin API URL environment variable (`--internal-listen`).
+pub const ENV_INTERNAL_URL: &str = "RVISOR_INTERNAL_URL";
 /// Optional API key environment variable sent as `Authorization: Bearer <key>`.
 pub const ENV_API_KEY: &str = "RVISOR_API_KEY";
 /// File holding the API key, read when `RVISOR_API_KEY` is unset.
@@ -72,34 +74,12 @@ pub fn parse_digest(input: &str) -> Result<Digest> {
     decode_hex::<32>(input, "digest")
 }
 
-/// Validate a non-zero 64-hex-character snapshot manifest digest for path interpolation
-/// (`DELETE /v1/snapshots/<manifest_hex64>`).
-///
-/// Rejects empty strings, path separators/traversal (`/` or `..`), whitespace, non-hex characters,
-/// wrong lengths, and the all-zero digest before any HTTP request is issued.
-pub fn validate_snapshot_manifest_digest(input: &str) -> Result<String> {
-    if input.is_empty() {
-        return Err(Error::InvalidInput(
-            "manifest_digest must not be empty".into(),
-        ));
-    }
-    if input.contains('/') || input.contains('\\') || input.contains("..") {
-        return Err(Error::InvalidInput(format!(
-            "invalid manifest_digest `{input}`: path separators and traversal are not allowed"
-        )));
-    }
-    if input.len() != 64 || !input.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::InvalidInput(format!(
-            "invalid manifest_digest `{input}`: expected 64 hex chars"
-        )));
-    }
-    let digest = decode_hex::<32>(input, "manifest_digest")?;
-    if digest == [0u8; 32] {
-        return Err(Error::InvalidInput(
-            "manifest_digest must be non-zero".into(),
-        ));
-    }
-    Ok(encode_hex(&digest))
+/// Validate an opaque snapshot identifier (`snap-<20 Crockford base32>`) for path interpolation
+/// (`POST /v1/snapshots/<snap_id>/clone`, `DELETE /v1/snapshots/<snap_id>`).
+pub fn validate_snapshot_id(input: &str) -> Result<String> {
+    rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_SNAP, input)
+        .map_err(|err| Error::InvalidInput(format!("invalid snapshot_id `{input}`: {err}")))?;
+    Ok(input.to_owned())
 }
 
 /// Generate a fresh 16-byte [`RequestId`] for idempotent create/fork calls.
@@ -149,45 +129,6 @@ fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
-}
-
-/// Create, clone, or resume mode for `POST /v1/sandboxes` and `RVRP` `CreateSandbox`/`RestoreSandbox`.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
-pub enum CreateMode {
-    #[default]
-    Create,
-    Clone,
-    Resume,
-}
-
-impl From<rvisor_protocol::CreateMode> for CreateMode {
-    fn from(mode: rvisor_protocol::CreateMode) -> Self {
-        match mode {
-            rvisor_protocol::CreateMode::Create => Self::Create,
-            rvisor_protocol::CreateMode::Resume => Self::Resume,
-        }
-    }
-}
-
-/// Convert [`CreateMode`] to its wire string.
-pub const fn create_mode_str(mode: CreateMode) -> &'static str {
-    match mode {
-        CreateMode::Create => "create",
-        CreateMode::Clone => "clone",
-        CreateMode::Resume => "resume",
-    }
-}
-
-/// Parse [`CreateMode`] from its wire string.
-pub fn parse_create_mode(s: &str) -> Result<CreateMode> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "create" => Ok(CreateMode::Create),
-        "clone" => Ok(CreateMode::Clone),
-        "resume" => Ok(CreateMode::Resume),
-        other => Err(Error::InvalidInput(format!(
-            "invalid mode `{other}`: expected `create`, `clone`, or `resume`"
-        ))),
-    }
 }
 
 /// Convert [`JobRuntime`] to its wire string.

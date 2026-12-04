@@ -22,7 +22,7 @@ pub(crate) fn cmd_admin(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             Ok(EXIT_OK)
         }
         "workers" | "worker" => cmd_workers(global, rest),
-        "quotas" | "quota" => cmd_frontend_quotas(global, rest),
+        "quotas" | "quota" => cmd_quotas(global, rest),
         "alias" | "aliases" => cmd_alias(global, rest),
         "tenant" | "tenants" => cmd_tenant(global, rest),
         "ingress" => cmd_ingress(global, rest),
@@ -78,8 +78,8 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
         i += 1;
     }
 
-    let client = global.build_client()?;
-    let workers = client.admin().list_workers().map_err(CliExit::from_sdk)?;
+    let admin = global.build_admin_client()?;
+    let workers = admin.list_workers().map_err(CliExit::from_sdk)?;
     if global.json {
         let mut obj = JsonObject::new();
         obj.insert(
@@ -126,7 +126,7 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
     Ok(EXIT_OK)
 }
 
-fn cmd_frontend_quotas(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+fn cmd_quotas(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut tenant_id: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
@@ -150,32 +150,40 @@ fn cmd_frontend_quotas(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
         i += 1;
     }
 
-    let client = global.build_client()?;
-    let resp = client
-        .admin()
-        .frontend_quotas(tenant_id)
-        .map_err(CliExit::from_sdk)?;
-    if global.json {
-        println!("{}", resp.to_json_string());
-    } else if resp.quotas.is_empty() {
-        println!("(no tenant quotas)");
-    } else {
-        println!(
-            "{:<10} {:<14} {:<12} {:<18} {:<18}",
-            "TENANT_ID", "NAME", "MODE", "ON_DEMAND(JOBS)", "SPOT(JOBS)"
-        );
-        for q in &resp.quotas {
-            let od = format!(
-                "{}/{}",
-                q.on_demand.active_jobs, q.on_demand.configured.max_concurrent_jobs
-            );
-            let sp = format!(
-                "{}/{}",
-                q.spot.active_jobs, q.spot.configured.max_concurrent_jobs
-            );
+    if let Some(tid) = tenant_id {
+        let admin = global.build_admin_client()?;
+        let q = admin.get_tenant_quotas(tid).map_err(CliExit::from_sdk)?;
+        if global.json {
+            println!("{}", q.to_json_string());
+        } else {
             println!(
-                "{:<10} {:<14} {:<12} {:<18} {:<18}",
-                q.tenant_id, q.name, q.quota_mode, od, sp
+                "tenant_id={} name={} mode={} on_demand={}/{} spot={}/{}",
+                q.tenant_id,
+                q.name,
+                q.quota_mode,
+                q.on_demand.active_jobs,
+                q.on_demand.configured.max_concurrent_jobs,
+                q.spot.active_jobs,
+                q.spot.configured.max_concurrent_jobs
+            );
+        }
+    } else {
+        let client = global.build_client()?;
+        let q = client.quotas().map_err(CliExit::from_sdk)?;
+        if global.json {
+            println!("{}", q.to_json_string());
+        } else {
+            println!(
+                "workspace_id={} name={} enabled={} on_demand={}/{} spot={}/{} batch={}/{}",
+                q.workspace_id,
+                q.name,
+                q.enabled,
+                q.on_demand.active_jobs,
+                q.on_demand.configured.max_concurrent_jobs,
+                q.spot.active_jobs,
+                q.spot.configured.max_concurrent_jobs,
+                q.batch.active_jobs,
+                q.batch.configured.max_concurrent_jobs,
             );
         }
     }
@@ -338,7 +346,7 @@ fn cmd_alias(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
             if global.json {
                 println!("{}", resp.to_json_string());
             } else {
-                println!("deleted alias {} (job_id={})", resp.alias, resp.job_id);
+                println!("deleted alias {}", resp.id);
             }
             Ok(EXIT_OK)
         }
@@ -374,8 +382,8 @@ fn cmd_tenant(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
                 }
                 i += 1;
             }
-            let client = global.build_client()?;
-            let tenants = client.admin().list_tenants().map_err(CliExit::from_sdk)?;
+            let admin = global.build_admin_client()?;
+            let tenants = admin.list_tenants().map_err(CliExit::from_sdk)?;
             if global.json {
                 let mut obj = JsonObject::new();
                 obj.insert(
@@ -445,11 +453,8 @@ fn cmd_tenant(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             req.quota_mode = quota_mode;
             req.issue_key = issue_key;
             req.api_key = custom_key;
-            let client = global.build_client()?;
-            let rec = client
-                .admin()
-                .create_tenant(&req)
-                .map_err(CliExit::from_sdk)?;
+            let admin = global.build_admin_client()?;
+            let rec = admin.create_tenant(&req).map_err(CliExit::from_sdk)?;
             if global.json {
                 println!("{}", rec.to_json_string());
             } else {
@@ -470,8 +475,8 @@ fn cmd_tenant(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             let Some(tid) = tid else {
                 return Ok(EXIT_OK);
             };
-            let client = global.build_client()?;
-            let rec = client.admin().get_tenant(tid).map_err(CliExit::from_sdk)?;
+            let admin = global.build_admin_client()?;
+            let rec = admin.get_tenant(tid).map_err(CliExit::from_sdk)?;
             if global.json {
                 println!("{}", rec.to_json_string());
             } else {
@@ -488,11 +493,8 @@ fn cmd_tenant(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             let Some(tid) = tid else {
                 return Ok(EXIT_OK);
             };
-            let client = global.build_client()?;
-            let keys = client
-                .admin()
-                .list_tenant_keys(tid)
-                .map_err(CliExit::from_sdk)?;
+            let admin = global.build_admin_client()?;
+            let keys = admin.list_tenant_keys(tid).map_err(CliExit::from_sdk)?;
             if global.json {
                 let mut obj = JsonObject::new();
                 obj.insert("tenant_id".into(), JsonValue::from(tid));
@@ -545,9 +547,8 @@ fn cmd_tenant(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             }
             let tid =
                 tid.ok_or_else(|| CliExit::usage("`tenant issue-key` requires <TENANT_ID>"))?;
-            let client = global.build_client()?;
-            let issued = client
-                .admin()
+            let admin = global.build_admin_client()?;
+            let issued = admin
                 .issue_tenant_key(tid, label.as_deref(), custom_key.as_deref())
                 .map_err(CliExit::from_sdk)?;
             if global.json {
@@ -565,11 +566,8 @@ fn cmd_tenant(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
             let Some(tid) = tid else {
                 return Ok(EXIT_OK);
             };
-            let client = global.build_client()?;
-            let q = client
-                .admin()
-                .get_tenant_quotas(tid)
-                .map_err(CliExit::from_sdk)?;
+            let admin = global.build_admin_client()?;
+            let q = admin.get_tenant_quotas(tid).map_err(CliExit::from_sdk)?;
             if global.json {
                 println!("{}", q.to_json_string());
             } else {
@@ -610,8 +608,8 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             let mut network_id: Option<u64> = None;
             let mut exposure_mode = "shared_proxy".to_owned();
             let mut tls_mode = "terminate".to_owned();
-            let mut cert_id: Option<u64> = None;
-            let mut auth_mode: Option<ServiceAuthMode> = None;
+            let mut cert_id: Option<String> = None;
+            let mut auth: Option<ServiceAuthMode> = None;
             let mut i = 0;
             while i < rest.len() {
                 if matches!(rest[i].as_str(), "-h" | "--help") {
@@ -639,12 +637,11 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                     "--exposure" => exposure_mode = next_value(rest, &mut i, "--exposure")?,
                     "--tls-mode" => tls_mode = next_value(rest, &mut i, "--tls-mode")?,
                     "--cert-id" => {
-                        let raw = next_value(rest, &mut i, "--cert-id")?;
-                        cert_id = Some(parse_u64(&raw, "--cert-id")?);
+                        cert_id = Some(next_value(rest, &mut i, "--cert-id")?);
                     }
-                    "--auth-mode" => {
-                        let raw = next_value(rest, &mut i, "--auth-mode")?;
-                        auth_mode = Some(ServiceAuthMode::parse(&raw).map_err(CliExit::from_sdk)?);
+                    "--auth" => {
+                        let raw = next_value(rest, &mut i, "--auth")?;
+                        auth = Some(ServiceAuthMode::parse(&raw).map_err(CliExit::from_sdk)?);
                     }
                     arg if !arg.starts_with('-') && hostname.is_none() => {
                         hostname = Some(arg.to_owned());
@@ -668,23 +665,21 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             req.exposure_mode = exposure_mode;
             req.tls_mode = tls_mode;
             req.cert_id = cert_id;
-            req.auth_mode = auth_mode;
+            req.auth = auth;
             let client = global.build_client()?;
             let rec = client
-                .admin()
                 .upsert_ingress_route(&req)
                 .map_err(CliExit::from_sdk)?;
             if global.json {
                 println!("{}", rec.to_json_string());
             } else {
                 println!(
-                    "route {} -> {} (port={}, exposure={}, version={})",
+                    "route {} -> {} (port={}, exposure={})",
                     rec.hostname,
                     rec.job_id
                         .map_or_else(|| "-".to_owned(), |id| id.to_string()),
                     rec.port.map_or_else(|| "-".to_owned(), |p| p.to_string()),
                     rec.exposure_mode,
-                    rec.directory_version
                 );
             }
             Ok(EXIT_OK)
@@ -696,16 +691,12 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             };
             let client = global.build_client()?;
             let resp = client
-                .admin()
                 .delete_ingress_route(&host)
                 .map_err(CliExit::from_sdk)?;
             if global.json {
                 println!("{}", resp.to_json_string());
             } else {
-                println!(
-                    "deleted route {} (version={})",
-                    resp.hostname, resp.directory_version
-                );
+                println!("deleted route {}", resp.id);
             }
             Ok(EXIT_OK)
         }
@@ -714,11 +705,8 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             else {
                 return Ok(EXIT_OK);
             };
-            let client = global.build_client()?;
-            let resp = client
-                .admin()
-                .lookup_ingress(&host)
-                .map_err(CliExit::from_sdk)?;
+            let admin = global.build_admin_client()?;
+            let resp = admin.lookup_ingress(&host).map_err(CliExit::from_sdk)?;
             if global.json {
                 println!("{}", resp.to_json_string());
             } else {
@@ -744,7 +732,6 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             };
             let client = global.build_client()?;
             let rec = client
-                .admin()
                 .register_ingress_domain(&host)
                 .map_err(CliExit::from_sdk)?;
             if global.json {
@@ -765,7 +752,6 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             };
             let client = global.build_client()?;
             let rec = client
-                .admin()
                 .get_ingress_domain(&host)
                 .map_err(CliExit::from_sdk)?;
             if global.json {
@@ -810,9 +796,8 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             let tok = txt_token.ok_or_else(|| {
                 CliExit::usage("`ingress domain-verify` requires --txt-token <TOKEN>")
             })?;
-            let client = global.build_client()?;
-            let rec = client
-                .admin()
+            let admin = global.build_admin_client()?;
+            let rec = admin
                 .verify_ingress_domain(&host, &tok)
                 .map_err(CliExit::from_sdk)?;
             if global.json {
@@ -831,7 +816,6 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             };
             let client = global.build_client()?;
             let rec = client
-                .admin()
                 .revoke_ingress_domain(&host)
                 .map_err(CliExit::from_sdk)?;
             if global.json {
@@ -874,7 +858,6 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             }
             let client = global.build_client()?;
             let rec = client
-                .admin()
                 .set_acme_http01(&positionals[0], &positionals[1], &positionals[2])
                 .map_err(CliExit::from_sdk)?;
             if global.json {
@@ -883,7 +866,6 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 println!("hostname: {}", rec.hostname);
                 println!("token: {}", rec.token);
                 println!("key_authorization: {}", rec.key_authorization);
-                println!("directory_version: {}", rec.directory_version);
             }
             Ok(EXIT_OK)
         }
@@ -917,9 +899,8 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                     "`ingress acme-get` requires <HOSTNAME> <TOKEN>",
                 ));
             }
-            let client = global.build_client()?;
-            let rec = client
-                .admin()
+            let admin = global.build_admin_client()?;
+            let rec = admin
                 .lookup_acme_http01(&positionals[0], &positionals[1])
                 .map_err(CliExit::from_sdk)?;
             if global.json {
@@ -928,12 +909,10 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 println!("hostname: {}", rec.hostname);
                 println!("token: {}", rec.token);
                 println!("key_authorization: {}", rec.key_authorization);
-                println!("directory_version: {}", rec.directory_version);
             }
             Ok(EXIT_OK)
         }
         "cert-store" => {
-            let mut cert_id: Option<u64> = None;
             let mut cert_file: Option<String> = None;
             let mut cert_pem: Option<String> = None;
             let mut key_file: Option<String> = None;
@@ -967,9 +946,6 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                         let raw = next_value(rest, &mut i, "--expires-at-unix-ms")?;
                         expires_at_unix_ms = Some(parse_u64(&raw, "--expires-at-unix-ms")?);
                     }
-                    arg if !arg.starts_with('-') && cert_id.is_none() => {
-                        cert_id = Some(parse_u64(arg, "<CERT_ID>")?);
-                    }
                     other => {
                         return Err(CliExit::usage(format!(
                             "unexpected argument for `ingress cert-store`: `{other}`"
@@ -978,11 +954,6 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 }
                 i += 1;
             }
-            let cert_id = cert_id.ok_or_else(|| {
-                CliExit::usage(
-                    "`ingress cert-store` requires <CERT_ID> --cert-file <PATH> --key-file <PATH>",
-                )
-            })?;
             let cert_chain = match (cert_file, cert_pem) {
                 (Some(_), Some(_)) => {
                     return Err(CliExit::usage("pass only one of --cert-file or --cert-pem"));
@@ -1011,12 +982,9 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                     ));
                 }
             };
-            let mut req = StoreCertificateRequest::new(cert_id, cert_chain, private_key);
+            let mut req = StoreCertificateRequest::new(cert_chain, private_key);
             if let Some(host) = hostname {
                 req = req.hostname(host);
-            }
-            if wildcard {
-                req = req.wildcard(true);
             }
             if let Some(tid) = tenant_id {
                 req = req.tenant_id(tid);
@@ -1024,11 +992,17 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             if let Some(exp) = expires_at_unix_ms {
                 req = req.expires_at_unix_ms(exp);
             }
-            let client = global.build_client()?;
-            let meta = client
-                .admin()
-                .store_ingress_cert(&req)
-                .map_err(CliExit::from_sdk)?;
+            let meta = if wildcard {
+                global
+                    .build_admin_client()?
+                    .store_wildcard_cert(&req)
+                    .map_err(CliExit::from_sdk)?
+            } else {
+                global
+                    .build_client()?
+                    .store_ingress_cert(&req)
+                    .map_err(CliExit::from_sdk)?
+            };
             if global.json {
                 println!("{}", meta.to_json_string());
             } else {
@@ -1047,6 +1021,7 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
         }
         "cert-list" => {
             let mut tenant_id: Option<u64> = None;
+            let mut wildcard = false;
             let mut i = 0;
             while i < rest.len() {
                 if matches!(rest[i].as_str(), "-h" | "--help") {
@@ -1058,6 +1033,7 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                     continue;
                 }
                 match rest[i].as_str() {
+                    "--wildcard" => wildcard = true,
                     "--tenant" | "--tenant-id" => {
                         let raw = next_value(rest, &mut i, "--tenant")?;
                         tenant_id = Some(parse_u64(&raw, "--tenant")?);
@@ -1070,11 +1046,17 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 }
                 i += 1;
             }
-            let client = global.build_client()?;
-            let list = client
-                .admin()
-                .list_ingress_certs(tenant_id)
-                .map_err(CliExit::from_sdk)?;
+            let list = if wildcard {
+                global
+                    .build_admin_client()?
+                    .list_wildcard_certs()
+                    .map_err(CliExit::from_sdk)?
+            } else {
+                global
+                    .build_client()?
+                    .list_ingress_certs(tenant_id)
+                    .map_err(CliExit::from_sdk)?
+            };
             if global.json {
                 println!("{}", list.to_json_string());
             } else if list.certificates.is_empty() {
@@ -1096,8 +1078,9 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             Ok(EXIT_OK)
         }
         "cert-get" => {
-            let mut cert_id: Option<u64> = None;
+            let mut cert_id: Option<String> = None;
             let mut tenant_id: Option<u64> = None;
+            let mut wildcard = false;
             let mut i = 0;
             while i < rest.len() {
                 if matches!(rest[i].as_str(), "-h" | "--help") {
@@ -1109,12 +1092,13 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                     continue;
                 }
                 match rest[i].as_str() {
+                    "--wildcard" => wildcard = true,
                     "--tenant" | "--tenant-id" => {
                         let raw = next_value(rest, &mut i, "--tenant")?;
                         tenant_id = Some(parse_u64(&raw, "--tenant")?);
                     }
                     arg if !arg.starts_with('-') && cert_id.is_none() => {
-                        cert_id = Some(parse_u64(arg, "<CERT_ID>")?);
+                        cert_id = Some(arg.to_owned());
                     }
                     other => {
                         return Err(CliExit::usage(format!(
@@ -1126,11 +1110,17 @@ fn cmd_ingress(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
             }
             let cert_id =
                 cert_id.ok_or_else(|| CliExit::usage("`ingress cert-get` requires <CERT_ID>"))?;
-            let client = global.build_client()?;
-            let meta = client
-                .admin()
-                .get_ingress_cert(cert_id, tenant_id)
-                .map_err(CliExit::from_sdk)?;
+            let meta = if wildcard {
+                global
+                    .build_admin_client()?
+                    .get_wildcard_cert(&cert_id)
+                    .map_err(CliExit::from_sdk)?
+            } else {
+                global
+                    .build_client()?
+                    .get_ingress_cert(&cert_id, tenant_id)
+                    .map_err(CliExit::from_sdk)?
+            };
             if global.json {
                 println!("{}", meta.to_json_string());
             } else {
@@ -1197,11 +1187,9 @@ pub(crate) fn cmd_token(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             let client = global.build_client()?;
             let issued = match service.as_deref() {
                 Some(sid) => client
-                    .admin()
                     .issue_service_token(sid, label.as_deref(), tenant_id)
                     .map_err(CliExit::from_sdk)?,
                 None => client
-                    .admin()
                     .issue_workspace_service_token(label.as_deref(), tenant_id)
                     .map_err(CliExit::from_sdk)?,
             };
@@ -1251,11 +1239,9 @@ pub(crate) fn cmd_token(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             let client = global.build_client()?;
             let list = match service.as_deref() {
                 Some(sid) => client
-                    .admin()
                     .list_service_tokens(sid, tenant_id)
                     .map_err(CliExit::from_sdk)?,
                 None => client
-                    .admin()
                     .list_workspace_service_tokens(tenant_id)
                     .map_err(CliExit::from_sdk)?,
             };
@@ -1321,18 +1307,16 @@ pub(crate) fn cmd_token(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             let client = global.build_client()?;
             let resp = match service.as_deref() {
                 Some(sid) => client
-                    .admin()
                     .revoke_service_token(sid, &tid, tenant_id)
                     .map_err(CliExit::from_sdk)?,
                 None => client
-                    .admin()
                     .revoke_workspace_service_token(&tid, tenant_id)
                     .map_err(CliExit::from_sdk)?,
             };
             if global.json {
                 println!("{}", resp.to_json_string());
             } else {
-                println!("revoked token {}", resp.token_id);
+                println!("revoked token {}", resp.id);
             }
             Ok(EXIT_OK)
         }

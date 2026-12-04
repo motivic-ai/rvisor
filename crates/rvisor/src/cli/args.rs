@@ -1,7 +1,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_sdk::{Client, ClientConfig, Error};
+use rvisor_sdk::{AdminClient, Client, ClientConfig, Error};
 
 use crate::local;
 
@@ -59,6 +59,7 @@ pub(crate) fn retry_unavailable<T>(
 pub(crate) struct GlobalOpts {
     pub(crate) json: bool,
     pub(crate) url: Option<String>,
+    pub(crate) internal_url: Option<String>,
     pub(crate) api_key: Option<String>,
     pub(crate) request_timeout: Option<Duration>,
 }
@@ -72,6 +73,17 @@ impl GlobalOpts {
             cfg = cfg.with_request_timeout(dur);
         }
         Client::new(cfg).map_err(CliExit::from_sdk)
+    }
+
+    pub(crate) fn build_admin_client(&self) -> Result<AdminClient, CliExit> {
+        let url_override = self.internal_url.as_deref().or(self.url.as_deref());
+        let mut cfg =
+            ClientConfig::from_env_internal_with_overrides(url_override, self.api_key.as_deref())
+                .map_err(CliExit::from_sdk)?;
+        if let Some(dur) = self.request_timeout {
+            cfg = cfg.with_request_timeout(dur);
+        }
+        AdminClient::new(cfg).map_err(CliExit::from_sdk)
     }
 
     /// A client for the way out of `rvisor shell`: it must not hold the terminal for long
@@ -173,6 +185,10 @@ pub(crate) fn try_consume_global(
         }
         "--url" => {
             global.url = Some(next_value(args, i, "--url")?);
+            Ok(true)
+        }
+        "--internal-url" => {
+            global.internal_url = Some(next_value(args, i, "--internal-url")?);
             Ok(true)
         }
         "--api-key" => {

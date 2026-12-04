@@ -60,6 +60,10 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
                 global.url = Some(next_value(args, &mut i, "--url")?);
                 i += 1;
             }
+            "--internal-url" => {
+                global.internal_url = Some(next_value(args, &mut i, "--internal-url")?);
+                i += 1;
+            }
             "--api-key" => {
                 global.api_key = Some(next_value(args, &mut i, "--api-key")?);
                 i += 1;

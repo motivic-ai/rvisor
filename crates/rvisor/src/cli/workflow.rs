@@ -185,14 +185,14 @@ pub(crate) fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i
                 }
                 i += 1;
             }
-            let client = global.build_client()?;
             let resp = if internal {
-                client
-                    .admin()
+                global
+                    .build_admin_client()?
                     .list_internal_workflows(tenant_id)
                     .map_err(CliExit::from_sdk)?
             } else {
-                client
+                global
+                    .build_client()?
                     .list_workflows(tenant_id)
                     .map_err(CliExit::from_sdk)?
             };
@@ -397,10 +397,7 @@ pub(crate) fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i
             if global.json {
                 println!("{}", resp.to_json_string());
             } else {
-                println!(
-                    "deleted workflow {} (tenant={}, cancelled_runs={})",
-                    resp.name, resp.tenant_id, resp.cancelled_runs
-                );
+                println!("deleted workflow {}", resp.id);
             }
             Ok(EXIT_OK)
         }
@@ -685,8 +682,8 @@ pub(crate) fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i
             req.error = error_msg;
             req.attempt = attempt;
             req.complete_run = complete_run;
-            let client = global.build_client()?;
-            let resp = client
+            let admin = global.build_admin_client()?;
+            let resp = admin
                 .record_workflow_step(&name, &run_id, &step_key, &req)
                 .map_err(CliExit::from_sdk)?;
             if global.json {
@@ -724,8 +721,9 @@ fn print_workflow_def(def: &WorkflowDefinition, json: bool) {
         println!("{}", def.to_json_string());
     } else {
         println!(
-            "workflow {} (tenant={}, gen={}, enabled={}, tier={}, runtime={}, retries={}, timeout_ms={})",
+            "workflow {} (id={}, tenant={}, gen={}, enabled={}, tier={}, runtime={}, retries={}, timeout_ms={})",
             def.name,
+            def.id,
             def.tenant_id,
             def.generation,
             def.enabled,
