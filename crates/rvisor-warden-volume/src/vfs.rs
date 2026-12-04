@@ -40,6 +40,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::HostError;
@@ -70,6 +71,18 @@ pub const VOLUME_FILE_KIND: FsFileKind = FsFileKind(FsFileKind::CUSTOM_BASE + 20
 
 /// Default filesystem type label reported for mounted [`VolumeFs`] instances.
 pub const DEFAULT_VOLUME_FS_TYPE: &str = "rvisor-volume";
+
+/// Default maximum time [`VolumeFs`] waits and retries on `LeasePendingRecall` or
+/// `DirLeasePendingRecall` before surfacing `Errno::EAGAIN` (`2x` the service's default
+/// 5 s `recall_silence_ms`).
+pub const DEFAULT_RECALL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Initial sleep backoff when waiting for a conflicting lease recall to complete.
+const RECALL_WAIT_INITIAL_BACKOFF: Duration = Duration::from_millis(2);
+
+/// Maximum sleep backoff when waiting for a conflicting lease recall to complete
+/// (matches the warden's 25 ms recall poll cadence).
+const RECALL_WAIT_MAX_BACKOFF: Duration = Duration::from_millis(25);
 
 /// Separate kernel-allocated VFS inode numbers from volume-assigned inode numbers.
 const LOCAL_INO_BASE: u64 = 1u64 << 62;
@@ -140,6 +153,19 @@ pub fn volume_err_to_errno(err: VolumeClientError) -> Errno {
             _ => Errno::EIO,
         },
     }
+}
+
+fn is_pending_recall(err: &VolumeClientError) -> bool {
+    matches!(
+        err,
+        VolumeClientError::LeasePendingRecall { .. }
+            | VolumeClientError::DirLeasePendingRecall { .. }
+            | VolumeClientError::Remote {
+                code: crate::error::wire_code::LEASE_PENDING_RECALL
+                    | crate::error::wire_code::DIR_LEASE_PENDING_RECALL,
+                ..
+            }
+    )
 }
 
 fn host_err_to_errno(err: HostError) -> Errno {
@@ -511,6 +537,12 @@ pub struct VolumeFsConfig {
     pub revalidate_dentries: bool,
     /// When `true`, uses compact [`FilesystemConfig::compact`] table sizes.
     pub compact_tables: bool,
+    /// Maximum time to wait and retry when the volume service reports
+    /// `LeasePendingRecall` or `DirLeasePendingRecall` before returning `Errno::EAGAIN`.
+    ///
+    /// Set to [`Duration::ZERO`] to fail immediately with `Errno::EAGAIN` on recall
+    /// contention.
+    pub recall_wait_timeout: Duration,
 }
 
 impl Default for VolumeFsConfig {
@@ -519,6 +551,7 @@ impl Default for VolumeFsConfig {
             fs_type: DEFAULT_VOLUME_FS_TYPE,
             revalidate_dentries: true,
             compact_tables: false,
+            recall_wait_timeout: DEFAULT_RECALL_WAIT_TIMEOUT,
         }
     }
 }
@@ -538,6 +571,11 @@ impl VolumeFsConfig {
 
     pub const fn with_fs_type(mut self, fs_type: &'static str) -> Self {
         self.fs_type = fs_type;
+        self
+    }
+
+    pub const fn with_recall_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.recall_wait_timeout = timeout;
         self
     }
 }
@@ -793,6 +831,46 @@ impl VolumeFsState {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
     }
 
+    /// Execute `op`, waiting and retrying with bounded exponential backoff (`2 ms`..=`25 ms`)
+    /// up to `self.config.recall_wait_timeout` when `op` returns `LeasePendingRecall` or
+    /// `DirLeasePendingRecall`.
+    ///
+    /// Callers MUST NOT hold any `VolumeFs` or `VolumeFsRegistry` lock (`table`, `mounts`,
+    /// `opens`, `inode_io_locks`, or a per-inode `io_lock`) across `retry_on_pending_recall`
+    /// so sleeping never blocks concurrent VFS operations or recall handlers.
+    fn retry_on_pending_recall<R>(
+        &self,
+        mut op: impl FnMut() -> Result<R, VolumeClientError>,
+    ) -> Result<R, VolumeClientError> {
+        let timeout = self.config.recall_wait_timeout;
+        let mut last_err = match op() {
+            Ok(v) => return Ok(v),
+            Err(err) if !is_pending_recall(&err) || timeout.is_zero() => return Err(err),
+            Err(err) => err,
+        };
+        let deadline = Instant::now().checked_add(timeout);
+        let mut backoff = RECALL_WAIT_INITIAL_BACKOFF;
+        loop {
+            let sleep_for = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(last_err);
+                    }
+                    backoff.min(dl.saturating_duration_since(now))
+                }
+                None => backoff,
+            };
+            std::thread::sleep(sleep_for);
+            match op() {
+                Ok(v) => return Ok(v),
+                Err(err) if !is_pending_recall(&err) => return Err(err),
+                Err(err) => last_err = err,
+            }
+            backoff = backoff.saturating_mul(2).min(RECALL_WAIT_MAX_BACKOFF);
+        }
+    }
+
     fn update_cached_attr_for_vol_ino(&self, vol_ino: InodeId, attr: &InodeAttr) {
         let mut guard = self.table.write().unwrap_or_else(|e| e.into_inner());
         let Some(vfs_inos) = guard.vol_to_vfs.get(&vol_ino).cloned() else {
@@ -927,7 +1005,10 @@ impl VolumeFsRegistry {
     }
 
     fn sync_vfs_inode_after_write(&self, ctx: &FileOpContext<'_>, open: &OpenVolumeFile) {
-        if let Ok(attr) = open.state.mount.getattr(open.vol_ino) {
+        if let Ok(attr) = open
+            .state
+            .retry_on_pending_recall(|| open.state.mount.getattr(open.vol_ino))
+        {
             open.state
                 .update_cached_attr_for_vol_ino(open.vol_ino, &attr);
             if let Some(fs) = ctx.fs {
@@ -966,14 +1047,13 @@ impl FileOps for VolumeFsRegistry {
             append: flags.contains(FsOpenFlags::APPEND),
             requested_lease: None,
         };
-        let handle = {
-            let io_lock = state.inode_io_lock(vol_ino);
-            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .mount
-                .open(vol_ino, vol_flags)
-                .map_err(volume_err_to_errno)?
-        };
+        let io_lock = state.inode_io_lock(vol_ino);
+        let handle = state
+            .retry_on_pending_recall(|| {
+                let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.mount.open(vol_ino, vol_flags)
+            })
+            .map_err(volume_err_to_errno)?;
 
         let open_token = self.next_open_token.fetch_add(1, Ordering::Relaxed);
         let open_file = Arc::new(OpenVolumeFile {
@@ -1009,8 +1089,7 @@ impl FileOps for VolumeFsRegistry {
         let off = ctx.offset.load(Ordering::Acquire);
         let bytes = open
             .state
-            .mount
-            .read(open.handle, off, buf.len())
+            .retry_on_pending_recall(|| open.state.mount.read(open.handle, off, buf.len()))
             .map_err(volume_err_to_errno)?;
         let n = bytes.len().min(buf.len());
         buf[..n].copy_from_slice(&bytes[..n]);
@@ -1026,8 +1105,7 @@ impl FileOps for VolumeFsRegistry {
         let open = self.get_open(ctx.backend_id)?;
         let bytes = open
             .state
-            .mount
-            .read(open.handle, offset, buf.len())
+            .retry_on_pending_recall(|| open.state.mount.read(open.handle, offset, buf.len()))
             .map_err(volume_err_to_errno)?;
         let n = bytes.len().min(buf.len());
         buf[..n].copy_from_slice(&bytes[..n]);
@@ -1041,11 +1119,14 @@ impl FileOps for VolumeFsRegistry {
         let open = self.get_open(ctx.backend_id)?;
         let (written, new_end) = if ctx.flags.contains(FsOpenFlags::APPEND) {
             let io_lock = open.state.inode_io_lock(open.vol_ino);
-            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
             let (written, new_end) = open
                 .state
-                .mount
-                .write_append(open.handle, open.vol_ino, data)
+                .retry_on_pending_recall(|| {
+                    let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    open.state
+                        .mount
+                        .write_append(open.handle, open.vol_ino, data)
+                })
                 .map_err(volume_err_to_errno)?;
             ctx.offset.store(new_end, Ordering::Release);
             (written, new_end)
@@ -1053,8 +1134,7 @@ impl FileOps for VolumeFsRegistry {
             let off = ctx.offset.load(Ordering::Acquire);
             let written = open
                 .state
-                .mount
-                .write(open.handle, off, data)
+                .retry_on_pending_recall(|| open.state.mount.write(open.handle, off, data))
                 .map_err(volume_err_to_errno)?;
             let new_end = off.saturating_add(written as u64);
             ctx.offset.store(new_end, Ordering::Release);
@@ -1072,8 +1152,7 @@ impl FileOps for VolumeFsRegistry {
         let open = self.get_open(ctx.backend_id)?;
         let written = open
             .state
-            .mount
-            .write(open.handle, offset, data)
+            .retry_on_pending_recall(|| open.state.mount.write(open.handle, offset, data))
             .map_err(volume_err_to_errno)?;
         self.sync_vfs_inode_after_write(ctx, &open);
         Ok(written)
@@ -1091,8 +1170,7 @@ impl FileOps for VolumeFsRegistry {
                 let open = self.get_open(ctx.backend_id)?;
                 let len = open
                     .state
-                    .mount
-                    .getattr(open.vol_ino)
+                    .retry_on_pending_recall(|| open.state.mount.getattr(open.vol_ino))
                     .map_err(volume_err_to_errno)?
                     .size;
                 len.checked_add_signed(delta).ok_or(Errno::EINVAL)?
@@ -1125,15 +1203,17 @@ impl FileOps for VolumeFsRegistry {
         // with stale extent base versions, and publish errors propagate to `close(2)`.
         {
             let io_lock = open.state.inode_io_lock(open.vol_ino);
-            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !open.state.mount.is_unpublished_dir_file(open.vol_ino)
-                && open.state.mount.needs_publish(open.vol_ino)
-            {
-                open.state
-                    .mount
-                    .publish_dirty(open.vol_ino)
-                    .map_err(volume_err_to_errno)?;
-            }
+            open.state
+                .retry_on_pending_recall(|| {
+                    let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !open.state.mount.is_unpublished_dir_file(open.vol_ino)
+                        && open.state.mount.needs_publish(open.vol_ino)
+                    {
+                        open.state.mount.publish_dirty(open.vol_ino)?;
+                    }
+                    Ok(())
+                })
+                .map_err(volume_err_to_errno)?;
         }
         self.sync_vfs_inode_after_write(ctx, &open);
         Ok(())
@@ -1146,10 +1226,11 @@ impl FileOps for VolumeFsRegistry {
         let open = self.get_open(ctx.backend_id)?;
         {
             let io_lock = open.state.inode_io_lock(open.vol_ino);
-            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
             open.state
-                .mount
-                .fsync_file(open.vol_ino)
+                .retry_on_pending_recall(|| {
+                    let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    open.state.mount.fsync_file(open.vol_ino)
+                })
                 .map_err(volume_err_to_errno)?;
         }
         if let Some(attr) = open.state.mount.cached_attr(open.vol_ino) {
@@ -1192,12 +1273,13 @@ impl FileOps for VolumeFsRegistry {
             let vol_ino = state
                 .resolve_backend_id(ctx.backend_id)
                 .ok_or(Errno::ENOENT)?;
-            state.mount.getattr(vol_ino).map_err(volume_err_to_errno)?
+            state
+                .retry_on_pending_recall(|| state.mount.getattr(vol_ino))
+                .map_err(volume_err_to_errno)?
         } else {
             let open = self.get_open(ctx.backend_id)?;
             open.state
-                .mount
-                .getattr(open.vol_ino)
+                .retry_on_pending_recall(|| open.state.mount.getattr(open.vol_ino))
                 .map_err(volume_err_to_errno)?
         };
         let mut st = attr_to_stat(dev, &attr);
@@ -1262,7 +1344,9 @@ impl FsBacking for VolumeFsBacking {
         let Some(cached) = cached else {
             return Revalidated::Stale;
         };
-        let Ok(raw_fresh) = self.state.mount.lookup(cached.parent_vol_ino, &cached.name) else {
+        let Ok(raw_fresh) = self.state.retry_on_pending_recall(|| {
+            self.state.mount.lookup(cached.parent_vol_ino, &cached.name)
+        }) else {
             return Revalidated::Stale;
         };
         let fresh = self.state.mount.effective_attr(raw_fresh);
@@ -1325,7 +1409,10 @@ impl FsBacking for VolumeFsBacking {
         let Some(parent_vol_ino) = self.state.resolve_vol_ino(parent_ino) else {
             return Ok(None);
         };
-        let attr = match self.state.mount.lookup(parent_vol_ino, name_str) {
+        let attr = match self
+            .state
+            .retry_on_pending_recall(|| self.state.mount.lookup(parent_vol_ino, name_str))
+        {
             Ok(a) => self.state.mount.effective_attr(a),
             Err(VolumeClientError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(volume_err_to_errno(e)),
@@ -1448,8 +1535,7 @@ impl FsBacking for VolumeFsBacking {
         };
         let entries = self
             .state
-            .mount
-            .readdir(dir_vol_ino)
+            .retry_on_pending_recall(|| self.state.mount.readdir(dir_vol_ino))
             .map_err(volume_err_to_errno)?;
         let out: Vec<Dirent> = entries
             .into_iter()
@@ -1504,7 +1590,10 @@ impl FsBacking for VolumeFsBacking {
         let Some(parent_vol_ino) = self.state.resolve_vol_ino(parent_ino) else {
             return Ok(false);
         };
-        match self.state.mount.lookup(parent_vol_ino, name_str) {
+        match self
+            .state
+            .retry_on_pending_recall(|| self.state.mount.lookup(parent_vol_ino, name_str))
+        {
             Ok(_) => Ok(true),
             Err(VolumeClientError::NotFound(_)) => Ok(false),
             Err(e) => Err(volume_err_to_errno(e)),
@@ -1517,8 +1606,7 @@ impl FsBacking for VolumeFsBacking {
         };
         let entries = self
             .state
-            .mount
-            .readdir(dir_vol_ino)
+            .retry_on_pending_recall(|| self.state.mount.readdir(dir_vol_ino))
             .map_err(volume_err_to_errno)?;
         let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
         guard.dir_non_empty.insert(dir_ino, !entries.is_empty());
@@ -1550,12 +1638,18 @@ impl FsBacking for VolumeFsBacking {
 
         let mount = &self.state.mount;
         let attr = if is_reg(spec.mode) {
-            mount.create(parent_vol_ino, name_str, perms, spec.uid, spec.gid)
+            self.state.retry_on_pending_recall(|| {
+                mount.create(parent_vol_ino, name_str, perms, spec.uid, spec.gid)
+            })
         } else if is_dir(spec.mode) {
-            mount.mkdir(parent_vol_ino, name_str, perms, spec.uid, spec.gid)
+            self.state.retry_on_pending_recall(|| {
+                mount.mkdir(parent_vol_ino, name_str, perms, spec.uid, spec.gid)
+            })
         } else if is_symlink(spec.mode) {
             let target = spec.symlink_target.as_deref().ok_or(Errno::EINVAL)?;
-            mount.symlink(parent_vol_ino, name_str, target, perms, spec.uid, spec.gid)
+            self.state.retry_on_pending_recall(|| {
+                mount.symlink(parent_vol_ino, name_str, target, perms, spec.uid, spec.gid)
+            })
         } else {
             return Err(Errno::EOPNOTSUPP);
         }
@@ -1608,8 +1702,7 @@ impl FsBacking for VolumeFsBacking {
             .resolve_vol_ino(parent_ino)
             .ok_or(Errno::ENOENT)?;
         self.state
-            .mount
-            .unlink(parent_vol_ino, name_str, is_dir)
+            .retry_on_pending_recall(|| self.state.mount.unlink(parent_vol_ino, name_str, is_dir))
             .map_err(volume_err_to_errno)
     }
 
@@ -1640,8 +1733,11 @@ impl FsBacking for VolumeFsBacking {
             .ok_or(Errno::ENOENT)?;
         let attr = self
             .state
-            .mount
-            .rename(old_parent_vol, old_name_str, new_parent_vol, new_name_str)
+            .retry_on_pending_recall(|| {
+                self.state
+                    .mount
+                    .rename(old_parent_vol, old_name_str, new_parent_vol, new_name_str)
+            })
             .map_err(volume_err_to_errno)?;
         let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
         guard.pending_rename_attrs.insert(
@@ -1681,21 +1777,21 @@ impl FsBacking for VolumeFsBacking {
             && mtime_unix_ms.is_none()
         {
             self.state
-                .mount
-                .truncate(vol_ino, new_size)
+                .retry_on_pending_recall(|| self.state.mount.truncate(vol_ino, new_size))
                 .map_err(volume_err_to_errno)?
         } else {
             self.state
-                .mount
-                .setattr(
-                    vol_ino,
-                    attr.mode.map(|m| m & 0o7777),
-                    attr.uid,
-                    attr.gid,
-                    attr.size,
-                    mtime_unix_ms,
-                    atime_unix_ms,
-                )
+                .retry_on_pending_recall(|| {
+                    self.state.mount.setattr(
+                        vol_ino,
+                        attr.mode.map(|m| m & 0o7777),
+                        attr.uid,
+                        attr.gid,
+                        attr.size,
+                        mtime_unix_ms,
+                        atime_unix_ms,
+                    )
+                })
                 .map_err(volume_err_to_errno)?
         };
         self.state.update_cached_attr_for_vol_ino(vol_ino, &updated);
@@ -2236,6 +2332,12 @@ impl VolumeFs {
     #[inline]
     pub fn config(&self) -> &VolumeFsConfig {
         &self.state.config
+    }
+
+    /// Return the configured recall-wait timeout for this mount.
+    #[inline]
+    pub fn recall_wait_timeout(&self) -> Duration {
+        self.state.config.recall_wait_timeout
     }
 
     /// Synchronize a specific volume inode (`fsync_file`).
