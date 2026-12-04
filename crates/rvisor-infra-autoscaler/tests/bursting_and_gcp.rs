@@ -35,54 +35,54 @@ use rvisor_protocol::HostArch;
 // ============================================================================
 
 fn gcp_catalog() -> Vec<MachineCatalogEntry> {
-    vec![MachineCatalogEntry {
-        machine_type: "n2-standard-8".to_owned(),
-        arch: HostArch::X86_64,
-        cpu_millis: 8_000,
-        ram_mib: 32_768,
-        disk_mib: 102_400,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 110,
-        numa_nodes: 1,
-        supports_spot: true,
-        supports_on_demand: true,
-        hourly_cost_micros: 380_000,
-    }]
+    vec![MachineCatalogEntry::new(
+        "n2-standard-8".to_owned(),
+        HostArch::X86_64,
+        8_000,
+        32_768,
+        102_400,
+        None,
+        0,
+        110,
+        1,
+        true,
+        true,
+        380_000,
+    )]
 }
 
 fn aws_catalog() -> Vec<MachineCatalogEntry> {
-    vec![MachineCatalogEntry {
-        machine_type: "c7g.2xlarge".to_owned(),
-        arch: HostArch::Arm64,
-        cpu_millis: 8_000,
-        ram_mib: 16_384,
-        disk_mib: 102_400,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 120,
-        numa_nodes: 1,
-        supports_spot: true,
-        supports_on_demand: true,
-        hourly_cost_micros: 290_000,
-    }]
+    vec![MachineCatalogEntry::new(
+        "c7g.2xlarge".to_owned(),
+        HostArch::Arm64,
+        8_000,
+        16_384,
+        102_400,
+        None,
+        0,
+        120,
+        1,
+        true,
+        true,
+        290_000,
+    )]
 }
 
 fn bm_catalog() -> Vec<MachineCatalogEntry> {
-    vec![MachineCatalogEntry {
-        machine_type: "bm.arm64.8c".to_owned(),
-        arch: HostArch::Arm64,
-        cpu_millis: 8_000,
-        ram_mib: 32_768,
-        disk_mib: 204_800,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 130,
-        numa_nodes: 1,
-        supports_spot: false,
-        supports_on_demand: true,
-        hourly_cost_micros: 150_000,
-    }]
+    vec![MachineCatalogEntry::new(
+        "bm.arm64.8c".to_owned(),
+        HostArch::Arm64,
+        8_000,
+        32_768,
+        204_800,
+        None,
+        0,
+        130,
+        1,
+        false,
+        true,
+        150_000,
+    )]
 }
 
 fn generous_quota() -> CloudQuota {

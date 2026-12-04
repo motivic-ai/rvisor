@@ -401,10 +401,10 @@ impl ResourceTotals {
     }
 
     fn add_catalog_entry(&mut self, e: &MachineCatalogEntry) {
-        self.cpu_millis = self.cpu_millis.saturating_add(u64::from(e.cpu_millis));
-        self.ram_mib = self.ram_mib.saturating_add(u64::from(e.ram_mib));
-        self.disk_mib = self.disk_mib.saturating_add(u64::from(e.disk_mib));
-        self.gpus = self.gpus.saturating_add(u64::from(e.gpu_count));
+        self.cpu_millis = self.cpu_millis.saturating_add(u64::from(e.cpu_millis()));
+        self.ram_mib = self.ram_mib.saturating_add(e.memory_mib());
+        self.disk_mib = self.disk_mib.saturating_add(e.disk_mib());
+        self.gpus = self.gpus.saturating_add(u64::from(e.gpu_count()));
     }
 
     fn with_headroom_bps(self, headroom_bps: u32) -> Self {
@@ -453,17 +453,17 @@ impl ResourceTotals {
 
     fn instances_needed_for(self, entry: &MachineCatalogEntry) -> u32 {
         let mut needed: u64 = 0;
-        if self.cpu_millis > 0 && entry.cpu_millis > 0 {
-            needed = needed.max(self.cpu_millis.div_ceil(u64::from(entry.cpu_millis)));
+        if self.cpu_millis > 0 && entry.cpu_millis() > 0 {
+            needed = needed.max(self.cpu_millis.div_ceil(u64::from(entry.cpu_millis())));
         }
-        if self.ram_mib > 0 && entry.ram_mib > 0 {
-            needed = needed.max(self.ram_mib.div_ceil(u64::from(entry.ram_mib)));
+        if self.ram_mib > 0 && entry.memory_mib() > 0 {
+            needed = needed.max(self.ram_mib.div_ceil(entry.memory_mib()));
         }
-        if self.disk_mib > 0 && entry.disk_mib > 0 {
-            needed = needed.max(self.disk_mib.div_ceil(u64::from(entry.disk_mib)));
+        if self.disk_mib > 0 && entry.disk_mib() > 0 {
+            needed = needed.max(self.disk_mib.div_ceil(entry.disk_mib()));
         }
-        if self.gpus > 0 && entry.gpu_count > 0 {
-            needed = needed.max(self.gpus.div_ceil(u64::from(entry.gpu_count)));
+        if self.gpus > 0 && entry.gpu_count() > 0 {
+            needed = needed.max(self.gpus.div_ceil(u64::from(entry.gpu_count())));
         }
         u32::try_from(needed).unwrap_or(u32::MAX)
     }
@@ -854,7 +854,7 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
             .catalog()
             .iter()
             .cloned()
-            .map(|e| (e.machine_type.clone(), e))
+            .map(|e| (e.machine_type().to_owned(), e))
             .collect();
 
         let mut passive_od: BTreeMap<ResourceGroupKey, ResourceTotals> = BTreeMap::new();
@@ -910,8 +910,8 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
             }
             if let Some(entry) = catalog_by_type.get(&worker.machine_type) {
                 let key = ResourceGroupKey {
-                    arch: entry.arch,
-                    gpu_kind: entry.gpu_kind.clone(),
+                    arch: entry.arch(),
+                    gpu_kind: entry.gpu_kind().map(str::to_owned),
                 };
                 if worker.capacity_type.is_reclaimable() {
                     cap_reclaimable
@@ -1073,12 +1073,12 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
             .catalog()
             .iter()
             .filter(|e| {
-                e.arch == key.arch
-                    && e.gpu_kind == key.gpu_kind
-                    && (shortfall.cpu_millis == 0 || e.cpu_millis > 0)
-                    && (shortfall.ram_mib == 0 || e.ram_mib > 0)
-                    && (shortfall.disk_mib == 0 || e.disk_mib > 0)
-                    && (shortfall.gpus == 0 || e.gpu_count > 0)
+                e.arch() == key.arch
+                    && e.gpu_kind() == key.gpu_kind.as_deref()
+                    && (shortfall.cpu_millis == 0 || e.cpu_millis() > 0)
+                    && (shortfall.ram_mib == 0 || e.memory_mib() > 0)
+                    && (shortfall.disk_mib == 0 || e.disk_mib() > 0)
+                    && (shortfall.gpus == 0 || e.gpu_count() > 0)
             })
             .collect();
 
@@ -1086,8 +1086,8 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
         matching.sort_by(|a, b| {
             a.hourly_cost_micros
                 .cmp(&b.hourly_cost_micros)
-                .then_with(|| b.cpu_perf_score.cmp(&a.cpu_perf_score))
-                .then_with(|| a.machine_type.cmp(&b.machine_type))
+                .then_with(|| b.cpu_perf_score().cmp(&a.cpu_perf_score()))
+                .then_with(|| a.machine_type().cmp(b.machine_type()))
         });
 
         if matching.is_empty() {
@@ -1144,7 +1144,7 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
 
             let candidate_machine_types: Vec<String> = quota_eligible
                 .iter()
-                .map(|(e, _)| e.machine_type.clone())
+                .map(|(e, _)| e.machine_type().to_owned())
                 .collect();
             let req = FleetLaunchRequest {
                 target_count,
@@ -1166,10 +1166,10 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
                 if let Some(entry) = catalog_by_type.get(&inst.machine_type) {
                     remaining_quota.consume(entry, inst.capacity_type, 1);
                     let added = ResourceTotals {
-                        cpu_millis: u64::from(entry.cpu_millis),
-                        ram_mib: u64::from(entry.ram_mib),
-                        disk_mib: u64::from(entry.disk_mib),
-                        gpus: u64::from(entry.gpu_count),
+                        cpu_millis: u64::from(entry.cpu_millis()),
+                        ram_mib: entry.memory_mib(),
+                        disk_mib: entry.disk_mib(),
+                        gpus: u64::from(entry.gpu_count()),
                     };
                     remaining_shortfall = remaining_shortfall.saturating_sub(added);
                     launched_entries.push((inst.capacity_type, entry.clone()));
@@ -1267,14 +1267,14 @@ impl<D: CloudDriver, C: Clock> AutoscalerCore<D, C> {
                 continue;
             };
             let key = ResourceGroupKey {
-                arch: entry.arch,
-                gpu_kind: entry.gpu_kind.clone(),
+                arch: entry.arch(),
+                gpu_kind: entry.gpu_kind().map(str::to_owned),
             };
             let entry_totals = ResourceTotals {
-                cpu_millis: u64::from(entry.cpu_millis),
-                ram_mib: u64::from(entry.ram_mib),
-                disk_mib: u64::from(entry.disk_mib),
-                gpus: u64::from(entry.gpu_count),
+                cpu_millis: u64::from(entry.cpu_millis()),
+                ram_mib: entry.memory_mib(),
+                disk_mib: entry.disk_mib(),
+                gpus: u64::from(entry.gpu_count()),
             };
 
             let req_od = passive_od

@@ -162,7 +162,7 @@ fn parse_args_all_drivers_and_full_flags() {
     for (name, expected) in [
         ("static", DriverKind::Static),
         ("sim", DriverKind::Sim),
-        ("aws", DriverKind::Aws),
+        ("simulated", DriverKind::Sim),
         ("aws-fleet", DriverKind::AwsFleet),
         ("gcp", DriverKind::Gcp),
         ("azure", DriverKind::Azure),
@@ -175,16 +175,34 @@ fn parse_args_all_drivers_and_full_flags() {
         }
     }
 
+    // Legacy `--driver aws` MUST fail loudly directing operators to `aws-fleet` or `sim`.
+    let aws_err = parse_args_from(["--driver", "aws"]).expect_err("--driver aws must fail");
+    let aws_msg = aws_err.to_string();
+    assert!(
+        aws_msg.contains("aws-fleet") && aws_msg.contains("sim"),
+        "expected actionable error for --driver aws, got: {aws_msg}"
+    );
+
     let action = parse_args_from([
         "--driver=sim",
         "--region",
         "us-west-2",
-        "--status-listen",
+        "--listen",
         "127.0.0.1:0",
         "--addr-file",
         "/tmp/status.addr",
         "--spot-notice-listen=127.0.0.1:0",
         "--spot-notice-addr-file=/tmp/spot.addr",
+        "--control-token-file=/tmp/ctrl.token",
+        "--notice-token-file=/tmp/notice.token",
+        "--tls-cert=/tmp/as.crt",
+        "--tls-key=/tmp/as.key",
+        "--tls-ca=/tmp/ca.crt",
+        "--tls-trust-domain=cluster.local",
+        "--tls-region=us-west-2",
+        "--tls-reload-interval-secs=10",
+        "--spillover-region=us-east-1,eu-west-1",
+        "--rollout-max-unavailable=3",
         "--shadow",
         "--tick-interval-ms",
         "50",
@@ -219,6 +237,20 @@ fn parse_args_all_drivers_and_full_flags() {
         cfg.spot_notice_addr_file,
         Some(PathBuf::from("/tmp/spot.addr"))
     );
+    assert_eq!(
+        cfg.control_token_file,
+        Some(PathBuf::from("/tmp/ctrl.token"))
+    );
+    assert_eq!(
+        cfg.notice_token_file,
+        Some(PathBuf::from("/tmp/notice.token"))
+    );
+    let tls = cfg.tls.as_ref().expect("tls config parsed");
+    assert_eq!(tls.trust_domain, "cluster.local");
+    assert_eq!(tls.region, "us-west-2");
+    assert_eq!(tls.reload_interval_secs, 10);
+    assert_eq!(cfg.spillover_regions, vec!["us-east-1", "eu-west-1"]);
+    assert_eq!(cfg.rollout_max_unavailable, Some(3));
     assert!(cfg.shadow);
     assert_eq!(cfg.tick_interval_ms, 50);
     assert_eq!(cfg.reconcile_interval_ms, 250);
@@ -240,6 +272,11 @@ fn parse_args_all_drivers_and_full_flags() {
 fn parse_args_rejects_invalid_inputs() {
     let invalid_cases: &[&[&str]] = &[
         &["--driver", "invalid-cloud"],
+        &["--driver", "aws"],
+        &["--tls-cert", "/tmp/only-cert.pem"],
+        &["--tls-reload-interval-secs", "5"],
+        &["--listen", "0.0.0.0:9090", "--allow-insecure-local-http"],
+        &["--rollout-max-unavailable", "0"],
         &["--region", "   "],
         &["--tick-interval-ms", "0"],
         &["--tick-interval-ms", "not-a-num"],
@@ -296,6 +333,7 @@ fn black_box_sim_shadow_status_spot_notices_and_shutdown() {
             "127.0.0.1:0",
             "--spot-notice-addr-file",
             spot_addr_file.to_str().unwrap(),
+            "--allow-insecure-local-http",
             "--tick-interval-ms",
             "25",
             "--reconcile-interval-ms",
@@ -480,6 +518,34 @@ fn black_box_max_ticks_and_once_exit_cleanly() {
         once_output.status.success(),
         "expected exit 0 for --once, stderr={}",
         String::from_utf8_lossy(&once_output.stderr)
+    );
+}
+
+#[test]
+fn black_box_aws_driver_fails_loudly_and_version_emits_tag() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-autoscaler"))
+        .args(["--driver", "aws", "--once"])
+        .output()
+        .expect("run autoscaler --driver aws");
+    assert!(!output.status.success(), "--driver aws must exit non-zero");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("aws-fleet") && stderr.contains("sim"),
+        "expected actionable stderr for --driver aws, got: {stderr}"
+    );
+
+    let ver = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-autoscaler"))
+        .arg("--version")
+        .output()
+        .expect("run autoscaler --version");
+    assert!(ver.status.success());
+    let stdout = String::from_utf8_lossy(&ver.stdout);
+    assert_eq!(
+        stdout.trim(),
+        format!(
+            "rvisor-infra-autoscaler {}",
+            rvisor_protocol::BINARY_VERSION_TAG
+        )
     );
 }
 
@@ -747,6 +813,7 @@ fn daemon_function_loop_reports_status_honours_shadow_key_file_and_max_ticks() {
     let api = StubFunctionApi::start(queue_id, "secret-admin-token");
     let cfg = AutoscalerCliConfig {
         status_listen: Some("127.0.0.1:0".parse().unwrap()),
+        allow_insecure_local_http: true,
         tick_interval_ms: 25,
         reconcile_interval_ms: 100,
         api_addr: Some(api.addr),

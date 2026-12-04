@@ -121,7 +121,7 @@ impl fmt::Debug for AwsCredentials {
 }
 
 /// Configuration for [`AwsEc2FleetDriver`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ec2FleetConfig {
     /// AWS region (e.g. `"us-west-2"`).
     pub region: String,
@@ -884,7 +884,7 @@ pub fn build_create_fleet_params(
     };
 
     for mt in &req.candidate_machine_types {
-        let Some(entry) = cfg.catalog.iter().find(|e| e.machine_type == *mt) else {
+        let Some(entry) = cfg.catalog.iter().find(|e| e.machine_type() == *mt) else {
             return Err(CloudError::UnknownMachineType(mt.clone()));
         };
         if !entry.supports_capacity(req.capacity_type) {
@@ -1715,7 +1715,7 @@ impl<T> AwsEc2FleetDriver<T> {
         self.config
             .catalog
             .iter()
-            .find(|e| e.machine_type == machine_type)
+            .find(|e| e.machine_type() == machine_type)
     }
 }
 

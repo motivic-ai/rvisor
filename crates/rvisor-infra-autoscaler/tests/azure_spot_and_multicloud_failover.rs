@@ -36,69 +36,69 @@ use rvisor_protocol::HostArch;
 
 fn azure_catalog() -> Vec<MachineCatalogEntry> {
     vec![
-        MachineCatalogEntry {
-            machine_type: "Standard_D8s_v5".to_owned(),
-            arch: HostArch::X86_64,
-            cpu_millis: 8_000,
-            ram_mib: 32_768,
-            disk_mib: 102_400,
-            gpu_kind: None,
-            gpu_count: 0,
-            cpu_perf_score: 112,
-            numa_nodes: 1,
-            supports_spot: true,
-            supports_on_demand: true,
-            hourly_cost_micros: 360_000,
-        },
-        MachineCatalogEntry {
-            machine_type: "Standard_E8s_v5".to_owned(),
-            arch: HostArch::X86_64,
-            cpu_millis: 8_000,
-            ram_mib: 65_536,
-            disk_mib: 102_400,
-            gpu_kind: None,
-            gpu_count: 0,
-            cpu_perf_score: 112,
-            numa_nodes: 1,
-            supports_spot: true,
-            supports_on_demand: true,
-            hourly_cost_micros: 450_000,
-        },
+        MachineCatalogEntry::new(
+            "Standard_D8s_v5".to_owned(),
+            HostArch::X86_64,
+            8_000,
+            32_768,
+            102_400,
+            None,
+            0,
+            112,
+            1,
+            true,
+            true,
+            360_000,
+        ),
+        MachineCatalogEntry::new(
+            "Standard_E8s_v5".to_owned(),
+            HostArch::X86_64,
+            8_000,
+            65_536,
+            102_400,
+            None,
+            0,
+            112,
+            1,
+            true,
+            true,
+            450_000,
+        ),
     ]
 }
 
 fn gcp_catalog() -> Vec<MachineCatalogEntry> {
-    vec![MachineCatalogEntry {
-        machine_type: "n2-standard-8".to_owned(),
-        arch: HostArch::X86_64,
-        cpu_millis: 8_000,
-        ram_mib: 32_768,
-        disk_mib: 102_400,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 110,
-        numa_nodes: 1,
-        supports_spot: true,
-        supports_on_demand: true,
-        hourly_cost_micros: 340_000,
-    }]
+    vec![MachineCatalogEntry::new(
+        "n2-standard-8".to_owned(),
+        HostArch::X86_64,
+        8_000,
+        32_768,
+        102_400,
+        None,
+        0,
+        110,
+        1,
+        true,
+        true,
+        340_000,
+    )]
 }
 
 fn aws_catalog() -> Vec<MachineCatalogEntry> {
-    vec![MachineCatalogEntry {
-        machine_type: "c7g.2xlarge".to_owned(),
-        arch: HostArch::Arm64,
-        cpu_millis: 8_000,
-        ram_mib: 16_384,
-        disk_mib: 102_400,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 120,
-        numa_nodes: 1,
-        supports_spot: true,
-        supports_on_demand: true,
-        hourly_cost_micros: 290_000,
-    }]
+    vec![MachineCatalogEntry::new(
+        "c7g.2xlarge".to_owned(),
+        HostArch::Arm64,
+        8_000,
+        16_384,
+        102_400,
+        None,
+        0,
+        120,
+        1,
+        true,
+        true,
+        290_000,
+    )]
 }
 
 fn generous_quota() -> CloudQuota {

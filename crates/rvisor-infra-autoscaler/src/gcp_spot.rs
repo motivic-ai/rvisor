@@ -120,7 +120,7 @@ impl GcpTerminationAction {
 }
 
 /// Configuration for [`GcpSpotDriver`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GcpSpotConfig {
     /// GCP project ID (e.g. `"rvisor-prod"`).
     pub project_id: String,
@@ -1252,7 +1252,7 @@ impl<T: GcpHttpTransport> GcpSpotDriver<T> {
         self.config
             .catalog
             .iter()
-            .find(|e| e.machine_type == machine_type)
+            .find(|e| e.machine_type() == machine_type)
     }
 }
 

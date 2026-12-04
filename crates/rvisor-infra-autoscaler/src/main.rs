@@ -19,7 +19,10 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(CliAction::Version) => {
-            println!("rvisor-infra-autoscaler {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "rvisor-infra-autoscaler {}",
+                rvisor_protocol::BINARY_VERSION_TAG
+            );
             return ExitCode::SUCCESS;
         }
         Ok(CliAction::Run(cfg)) => *cfg,

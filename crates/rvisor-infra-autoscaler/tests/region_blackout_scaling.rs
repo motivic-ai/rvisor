@@ -32,20 +32,20 @@ fn region_event(
 }
 
 fn sample_catalog() -> Vec<MachineCatalogEntry> {
-    vec![MachineCatalogEntry {
-        machine_type: "c7g.4xlarge".to_owned(),
-        arch: HostArch::Arm64,
-        cpu_millis: 16_000,
-        ram_mib: 32_768,
-        disk_mib: 100_000,
-        gpu_kind: None,
-        gpu_count: 0,
-        cpu_perf_score: 100,
-        numa_nodes: 1,
-        supports_spot: true,
-        supports_on_demand: true,
-        hourly_cost_micros: 500_000,
-    }]
+    vec![MachineCatalogEntry::new(
+        "c7g.4xlarge".to_owned(),
+        HostArch::Arm64,
+        16_000,
+        32_768,
+        100_000,
+        None,
+        0,
+        100,
+        1,
+        true,
+        true,
+        500_000,
+    )]
 }
 
 fn sample_quotas() -> CloudQuota {
