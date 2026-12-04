@@ -1178,7 +1178,7 @@ fn mid_restore_cleanup_rollback_on_missing_extent_blob_leaks_zero_resources() {
         .create_file_content_with_size(&reg2, 2 * PAGE_SIZE_U64)
         .unwrap();
     let mut r_opts = RestoreOptions::resume(1);
-    r_opts.preload_profile = Some(BlobProfile::from_ranges(
+    r_opts.preload_profile = Some(BlobProfile::new(
         "rollback-warm",
         vec![LogicalPageRange::new(
             address_space_object_id(1),
