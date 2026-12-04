@@ -51,8 +51,8 @@ impl DebitDedupLog {
         if self.max_entries == 0 {
             return;
         }
-        if self.map.contains_key(&key) {
-            self.map.insert(key, outcome);
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = outcome;
             return;
         }
         while self.order.len() >= self.max_entries {
