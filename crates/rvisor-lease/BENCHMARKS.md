@@ -1,6 +1,6 @@
 # `rvisor-lease` Benchmarks
 
-Reproducible throughput, latency, WAL codec/snapshot, and internal indexing-design benchmarks for [`LeaseEngine`](src/engine.rs).
+Reproducible throughput, latency, WAL codec/snapshot, and internal indexing-design benchmarks for [`LeaseEngine`](src/engine/mod.rs).
 
 ## Command
 

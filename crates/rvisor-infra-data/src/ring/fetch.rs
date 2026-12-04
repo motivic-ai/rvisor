@@ -1,0 +1,374 @@
+//! Blocking fetch, structured fetch, and cursor seek operations on [`RingObject`].
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use super::{DEFAULT_RING_FETCH_MAX_BYTES, MAX_LONG_POLL_WAIT_MS, RingObject};
+use crate::catalog::{BlobSpiller, StoredValue};
+use crate::error::DataError;
+use crate::proto::{
+    BinReader, BinWriter, MAX_DATA_FRAME_LEN, RingFetchItem, RingFetchResp, RingSeekResp,
+};
+use crate::service::MutationCheck;
+
+impl RingObject {
+    /// Fetch entries starting at `from_seq` (or stored `reader_id` cursor when `u64::MAX`),
+    /// optionally long-polling up to `wait_ms`, and encode the wire response directly into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_into_writer(
+        &self,
+        reader_id: &str,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
+        wait_ms: u32,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        self.fetch_into_writer_with_cursor_checked(
+            MutationCheck::default(),
+            reader_id,
+            from_seq,
+            max_items,
+            max_bytes,
+            wait_ms,
+            spiller,
+            shutdown,
+            cancel,
+            out,
+        )
+        .map(drop)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fetch_into_writer_checked(
+        &self,
+        check: MutationCheck<'_>,
+        reader_id: &str,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
+        wait_ms: u32,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        self.fetch_into_writer_with_cursor_checked(
+            check, reader_id, from_seq, max_items, max_bytes, wait_ms, spiller, shutdown, cancel,
+            out,
+        )
+        .map(drop)
+    }
+
+    /// Returns whether this fetch stored a local reader cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fetch_into_writer_with_cursor_checked(
+        &self,
+        check: MutationCheck<'_>,
+        reader_id: &str,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
+        wait_ms: u32,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+    ) -> Result<bool, DataError> {
+        let item_limit = if max_items == 0 {
+            usize::MAX
+        } else {
+            max_items as usize
+        };
+        let frame_budget = MAX_DATA_FRAME_LEN as usize;
+        let byte_budget = if max_bytes == 0 {
+            DEFAULT_RING_FETCH_MAX_BYTES.min(frame_budget)
+        } else {
+            (max_bytes as usize).min(frame_budget)
+        };
+        let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
+        let deadline = if clamped_wait == 0 {
+            None
+        } else {
+            Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
+        };
+
+        // Fast path writes inline/shared slices straight into `out` under the lock with zero
+        // intermediate allocations; spilled blobs are resolved outside the lock BEFORE advancing
+        // the reader cursor so a blob read error never loses messages.
+        struct DeferredSpilled {
+            start_seq: u64,
+            next_seq: u64,
+            tail_seq: u64,
+            items: Vec<(u64, StoredValue)>,
+        }
+        let deferred_spilled: Option<DeferredSpilled>;
+
+        {
+            let (mut g, start_seq) = check.locked(|| {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let start_seq = if from_seq == u64::MAX {
+                    if let Some(&cur) = g.cursors.get(reader_id) {
+                        cur
+                    } else {
+                        g.earliest_seq
+                    }
+                } else {
+                    from_seq
+                };
+
+                loop {
+                    if start_seq < g.earliest_seq {
+                        return Err(DataError::RingLagged {
+                            requested_seq: start_seq,
+                            earliest_seq: g.earliest_seq,
+                            tail_seq: g.tail_seq,
+                            msg: format!(
+                                "reader '{reader_id}' requested seq {start_seq} < earliest {}",
+                                g.earliest_seq
+                            ),
+                        });
+                    }
+
+                    if start_seq < g.tail_seq {
+                        break;
+                    }
+
+                    if g.closed || shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(DataError::Cancelled("ring fetch cancelled".into()));
+                    }
+
+                    let Some(dl) = deadline else {
+                        break;
+                    };
+                    let now = Instant::now();
+                    if now >= dl {
+                        break;
+                    }
+
+                    g.waiters += 1;
+                    crate::longpoll_probe::mark_fetch_parked();
+                    let (next_g, wait_res) = self
+                        .cv
+                        .wait_timeout(g, dl.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    crate::longpoll_probe::mark_fetch_woke();
+                    g = next_g;
+                    g.waiters -= 1;
+
+                    if wait_res.timed_out() {
+                        // Check one more time for lag or arrived data after timeout.
+                        if start_seq < g.earliest_seq {
+                            return Err(DataError::RingLagged {
+                                requested_seq: start_seq,
+                                earliest_seq: g.earliest_seq,
+                                tail_seq: g.tail_seq,
+                                msg: format!(
+                                    "reader '{reader_id}' requested seq {start_seq} < earliest {}",
+                                    g.earliest_seq
+                                ),
+                            });
+                        }
+                        break;
+                    }
+                }
+                Ok::<_, DataError>((g, start_seq))
+            })??;
+
+            if start_seq >= g.tail_seq || g.entries.is_empty() {
+                let store_cursor = !reader_id.is_empty() && !g.cursors.contains_key(reader_id);
+                if store_cursor {
+                    g.cursors.insert(reader_id.to_owned(), start_seq);
+                }
+                out.write_u64(start_seq);
+                out.write_u64(g.tail_seq);
+                out.write_u32(0);
+                return Ok(store_cursor);
+            }
+
+            let start_idx = (start_seq - g.earliest_seq) as usize;
+            let mut take_count = 0usize;
+            let mut wire_bytes = 20usize; // next_seq (8) + tail_seq (8) + count (4)
+            let mut payload_bytes = 0usize;
+            let mut any_spilled = false;
+
+            while take_count < item_limit && start_idx + take_count < g.entries.len() {
+                let entry = &g.entries[start_idx + take_count];
+                let plen = entry.payload.byte_len();
+                let item_wire = 12 + plen; // seq (8) + len (4) + payload
+                if take_count > 0
+                    && (payload_bytes + plen > byte_budget || wire_bytes + item_wire > frame_budget)
+                {
+                    break;
+                }
+                if wire_bytes + item_wire > frame_budget {
+                    return Err(DataError::InvalidFrame(format!(
+                        "ring entry {} ({plen} bytes) exceeds max frame size",
+                        entry.seq
+                    )));
+                }
+                if entry.payload.is_spilled() {
+                    any_spilled = true;
+                }
+                payload_bytes += plen;
+                wire_bytes += item_wire;
+                take_count += 1;
+            }
+
+            let next_seq = if take_count > 0 {
+                g.entries[start_idx + take_count - 1].seq + 1
+            } else {
+                start_seq
+            };
+            let tail_seq = g.tail_seq;
+
+            if !any_spilled {
+                if !reader_id.is_empty() {
+                    g.cursors.insert(reader_id.to_owned(), next_seq);
+                }
+                out.reserve(wire_bytes);
+                out.write_u64(next_seq);
+                out.write_u64(tail_seq);
+                out.write_u32(take_count as u32);
+                for i in 0..take_count {
+                    let entry = &g.entries[start_idx + i];
+                    out.write_u64(entry.seq);
+                    if let Some(slice) = entry.payload.as_inline_slice() {
+                        out.write_bytes(slice);
+                    }
+                }
+                return Ok(!reader_id.is_empty());
+            }
+
+            // Do NOT advance `g.cursors` yet! Resolve all spilled blobs first so a blob read
+            // failure leaves the reader cursor untouched.
+            let mut items = Vec::with_capacity(take_count);
+            for i in 0..take_count {
+                let entry = &g.entries[start_idx + i];
+                items.push((entry.seq, entry.payload.clone()));
+            }
+            deferred_spilled = Some(DeferredSpilled {
+                start_seq,
+                next_seq,
+                tail_seq,
+                items,
+            });
+        }
+
+        let mut stored_cursor = false;
+        if let Some(d) = deferred_spilled {
+            let mut resolved = Vec::with_capacity(d.items.len());
+            let mut actual_wire = 20usize;
+            for (seq, val) in d.items {
+                let bytes = spiller.resolve_to_vec(&val)?;
+                actual_wire = actual_wire.saturating_add(12).saturating_add(bytes.len());
+                if actual_wire > frame_budget {
+                    return Err(DataError::InvalidFrame(format!(
+                        "ring fetch resolved response exceeds max frame size {MAX_DATA_FRAME_LEN}"
+                    )));
+                }
+                resolved.push((seq, bytes));
+            }
+            if let Some(mut g) = check.locked(|| {
+                (!reader_id.is_empty())
+                    .then(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))
+            })? {
+                let cur = g.cursors.get(reader_id).copied();
+                if from_seq != u64::MAX || cur.is_none() || cur == Some(d.start_seq) {
+                    g.cursors.insert(reader_id.to_owned(), d.next_seq);
+                    stored_cursor = true;
+                }
+            }
+            out.reserve(actual_wire);
+            out.write_u64(d.next_seq);
+            out.write_u64(d.tail_seq);
+            out.write_u32(resolved.len() as u32);
+            for (seq, bytes) in resolved {
+                out.write_u64(seq);
+                out.write_bytes(&bytes);
+            }
+        }
+        Ok(stored_cursor)
+    }
+
+    /// Fetch entries into a structured [`RingFetchResp`] (convenient for direct Rust API / tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch(
+        &self,
+        reader_id: &str,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
+        wait_ms: u32,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+    ) -> Result<RingFetchResp, DataError> {
+        let mut w = BinWriter::new();
+        self.fetch_into_writer(
+            reader_id, from_seq, max_items, max_bytes, wait_ms, spiller, shutdown, None, &mut w,
+        )?;
+        let mut r = BinReader::new(w.as_slice());
+        let next_seq = r.read_u64()?;
+        let tail_seq = r.read_u64()?;
+        let count = r.read_checked_count(12)?;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let seq = r.read_u64()?;
+            let payload = r.read_bytes_vec()?;
+            items.push(RingFetchItem { seq, payload });
+        }
+        r.finish()?;
+        Ok(RingFetchResp {
+            next_seq,
+            tail_seq,
+            items,
+        })
+    }
+
+    /// Move `reader_id`'s cursor to `target_seq` (`u64::MAX` = tail, `u64::MAX - 1` = earliest).
+    pub fn seek(&self, reader_id: &str, target_seq: u64) -> Result<RingSeekResp, DataError> {
+        self.seek_checked(MutationCheck::default(), reader_id, target_seq)
+    }
+
+    pub(crate) fn seek_checked(
+        &self,
+        check: MutationCheck<'_>,
+        reader_id: &str,
+        target_seq: u64,
+    ) -> Result<RingSeekResp, DataError> {
+        let mut g = check.locked(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let resolved = match target_seq {
+            u64::MAX => g.tail_seq,
+            x if x == u64::MAX - 1 => g.earliest_seq,
+            explicit => {
+                if explicit < g.earliest_seq {
+                    return Err(DataError::RingLagged {
+                        requested_seq: explicit,
+                        earliest_seq: g.earliest_seq,
+                        tail_seq: g.tail_seq,
+                        msg: format!(
+                            "cannot seek reader '{reader_id}' to evicted seq {explicit} < earliest {}",
+                            g.earliest_seq
+                        ),
+                    });
+                }
+                explicit
+            }
+        };
+        if !reader_id.is_empty() {
+            g.cursors.insert(reader_id.to_owned(), resolved);
+        }
+        Ok(RingSeekResp {
+            new_cursor: resolved,
+            earliest_seq: g.earliest_seq,
+            tail_seq: g.tail_seq,
+        })
+    }
+}
