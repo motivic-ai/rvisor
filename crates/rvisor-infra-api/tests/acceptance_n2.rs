@@ -62,15 +62,25 @@ fn wait_for_addr_file(path: &Path, timeout: Duration) -> SocketAddr {
     );
 }
 
-fn http_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to rvisor-infra-api");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    for &(k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    );
+    ));
     stream.write_all(req.as_bytes()).expect("send HTTP request");
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("read HTTP response");
@@ -112,31 +122,65 @@ fn n2_create_idempotent_retry_and_terminate_routing() {
 
     let api_addr = wait_for_addr_file(&addr_file, Duration::from_secs(3));
 
-    let (health_status, _) = http_request(api_addr, "GET", "/healthz", "");
+    let (health_status, _) = http_request(api_addr, "GET", "/healthz", &[], "");
     assert_eq!(health_status, 200);
 
-    let create_body = "request_id=0102030405060708090a0b0c0d0e0f10\nspec_digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nimage_digest=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
-    let (status1, body1) = http_request(api_addr, "POST", "/v1/sandboxes", create_body);
-    assert!(
-        status1 == 200 || status1 == 201,
-        "create failed: {status1} {body1}"
+    // Public /v1/sandboxes is JSON-only; legacy key=value bodies are rejected.
+    let legacy_body = "request_id=0102030405060708090a0b0c0d0e0f10\n";
+    let (legacy_status, legacy_resp) = http_request(
+        api_addr,
+        "POST",
+        "/v1/sandboxes",
+        &[("Content-Type", "text/plain")],
+        legacy_body,
     );
+    assert_eq!(legacy_status, 400, "expected 400, got: {legacy_resp}");
+
+    let create_headers = [
+        ("Content-Type", "application/json"),
+        ("Idempotency-Key", "n2-create-idempotent-key"),
+    ];
+    let create_body = r#"{"ram_mib":256}"#;
+    let (status1, body1) = http_request(
+        api_addr,
+        "POST",
+        "/v1/sandboxes",
+        &create_headers,
+        create_body,
+    );
+    assert_eq!(status1, 201, "create failed: {status1} {body1}");
     assert!(
-        body1.contains("job_id="),
+        body1.contains(r#""job_id":"job-"#),
         "expected log-assigned job_id in response, got: {body1}"
     );
 
-    // Idempotent retry with identical request_id must return the exact same job_id.
-    let (status2, body2) = http_request(api_addr, "POST", "/v1/sandboxes", create_body);
-    assert!(status2 == 200 || status2 == 201);
+    // Idempotent retry with identical Idempotency-Key must return 200 with the exact same job_id.
+    let (status2, body2) = http_request(
+        api_addr,
+        "POST",
+        "/v1/sandboxes",
+        &create_headers,
+        create_body,
+    );
+    assert_eq!(status2, 200, "retry failed: {status2} {body2}");
     assert_eq!(body1.trim(), body2.trim());
 
-    // Terminating a nonexistent sandbox must return 404.
+    // Terminating / deleting a nonexistent sandbox must return 404.
     let (missing_status, _) = http_request(
         api_addr,
         "POST",
         "/v1/sandboxes/job-000000000000yghz/terminate",
+        &[],
         "",
     );
     assert_eq!(missing_status, 404);
+
+    let (missing_del_status, _) = http_request(
+        api_addr,
+        "DELETE",
+        "/v1/sandboxes/job-000000000000yghz",
+        &[],
+        "",
+    );
+    assert_eq!(missing_del_status, 404);
 }

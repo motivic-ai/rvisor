@@ -15,9 +15,12 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore, hash_index};
+use rvisor_infra_api::format_blob_id_hex;
 use rvisor_warden_control::{ControlCommand, WardenControlServer};
 
-const UNKNOWN_SPEC: &str = "abababababababababababababababababababababababababababababababab";
+const APP_IMAGE_ALIAS: &str = "app";
+const APP_COMMAND_JSON: &str = r#""image":"app","command":["/bin/true"]"#;
 
 fn new_temp_dir(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -151,6 +154,7 @@ struct Stack {
     _api: ChildGuard,
     _scheduler: ChildGuard,
     api: SocketAddr,
+    app_spec_hex: String,
     tmp: tempfile::TempDir,
 }
 
@@ -164,9 +168,29 @@ fn start_stack_with(label: &str, warden_mode: &str, scheduler_args: &[&str]) -> 
     let bins = profile_dir();
     let tmp = new_temp_dir(label);
     let path = |p: &str| tmp.path().join(p);
-    for d in ["sched", "api", "blobs", "journal"] {
+    for d in ["sched", "api", "api-blobs", "blobs", "journal"] {
         fs::create_dir_all(path(d)).unwrap();
     }
+    // Seed a separate API blob dir with a dummy image alias so `POST /v1/sandboxes` composes
+    // a deterministic `ColdBootSpec` whose digest is absent from (or corrupted in) the worker's
+    // own `--blob-dir`.
+    let api_store = LocalDirStore::open(path("api-blobs")).expect("open api blob store");
+    let image = hash_index(b"placed-job-terminal-dummy-image");
+    api_store
+        .put(&image, b"placed-job-terminal-dummy-image")
+        .expect("put dummy image blob");
+    let spec_bytes = ColdBootSpec {
+        image,
+        argv: vec!["/bin/true".to_owned()],
+        env: Vec::new(),
+        tty: false,
+        options: ColdBootOptions::default(),
+    }
+    .encode()
+    .expect("encode ColdBootSpec");
+    let app_spec_hex = hex(&hash_index(&spec_bytes).digest);
+    let image_alias_arg = format!("{APP_IMAGE_ALIAS}={}", format_blob_id_hex(&image));
+
     let scheduler = spawn(
         Command::new(bins.join("rvisor-infra-scheduler"))
             .args(["--listen", "127.0.0.1:0"])
@@ -185,7 +209,11 @@ fn start_stack_with(label: &str, warden_mode: &str, scheduler_args: &[&str]) -> 
             .arg("--state-dir")
             .arg(path("api"))
             .arg("--addr-file")
-            .arg(path("api.addr")),
+            .arg(path("api.addr"))
+            .arg("--blob-dir")
+            .arg(path("api-blobs"))
+            .arg("--image-alias")
+            .arg(&image_alias_arg),
     );
     let api_addr = wait_for_addr(&path("api.addr"));
     let worker = spawn(
@@ -205,6 +233,7 @@ fn start_stack_with(label: &str, warden_mode: &str, scheduler_args: &[&str]) -> 
         _api: api,
         _scheduler: scheduler,
         api: api_addr,
+        app_spec_hex,
         tmp,
     }
 }
@@ -246,8 +275,9 @@ fn create(stack: &Stack, body: &str) -> (u16, String) {
 
 fn job_id(body: &str) -> String {
     let rest = body
-        .split_once(r#""job_id":""#)
-        .unwrap_or_else(|| panic!("no job_id in {body}"))
+        .split_once(r#""id":""#)
+        .or_else(|| body.split_once(r#""job_id":""#))
+        .unwrap_or_else(|| panic!("no id/job_id in {body}"))
         .1;
     rest[..rest.find('"').unwrap()].to_owned()
 }
@@ -283,16 +313,21 @@ fn assert_failed_exit_once(body: &str) {
     assert!(body.contains(r#""exit_count":1"#), "{body}");
 }
 
-fn assert_spawn_failed_ends_in_exit(spec: Option<&str>, message_needle: &str) {
+fn assert_spawn_failed_ends_in_exit(with_app_spec: bool, message_needle: Option<&str>) {
     let stack = start_stack("wait");
-    let spec_field = spec.map_or(String::new(), |s| format!(r#","spec_digest":"{s}""#));
+    let spec_field = if with_app_spec {
+        format!(",{APP_COMMAND_JSON}")
+    } else {
+        String::new()
+    };
     let (status, body) = create(
         &stack,
-        &format!(r#"{{"wait_ready":true,"wait_timeout_ms":30000{spec_field}}}"#),
+        &format!(r#"{{"wait":true,"wait_timeout_ms":30000{spec_field}}}"#),
     );
     assert_eq!(status, 502, "{body}");
     assert!(body.contains(r#""error":"spawn_failed""#), "{body}");
-    assert!(body.contains(message_needle), "{body}");
+    let needle = message_needle.unwrap_or(stack.app_spec_hex.as_str());
+    assert!(body.contains(needle), "{body}");
     let id = job_id(&body);
     assert_failed_exit_once(&wait_exited(&stack, &id));
     let (status, body) = terminate(&stack, &id);
@@ -303,20 +338,19 @@ fn assert_spawn_failed_ends_in_exit(spec: Option<&str>, message_needle: &str) {
 
 #[test]
 fn create_without_spec_digest_fails_the_spawn_and_ends_in_an_exit_record() {
-    assert_spawn_failed_ends_in_exit(None, "spec_digest");
+    assert_spawn_failed_ends_in_exit(false, Some("spec_digest"));
 }
 
 #[test]
 fn create_with_unknown_spec_digest_fails_the_spawn_and_ends_in_an_exit_record() {
-    assert_spawn_failed_ends_in_exit(Some(UNKNOWN_SPEC), UNKNOWN_SPEC);
+    assert_spawn_failed_ends_in_exit(true, None);
 }
 
 #[test]
 fn terminate_right_after_a_failing_create_ends_in_one_exit_record() {
     let stack = start_stack("nowait");
-    for spec in [None, Some(UNKNOWN_SPEC)] {
-        let spec_field = spec.map_or(String::new(), |s| format!(r#""spec_digest":"{s}""#));
-        let (status, body) = create(&stack, &format!("{{{spec_field}}}"));
+    for req_body in ["{}".to_owned(), format!("{{{APP_COMMAND_JSON}}}")] {
+        let (status, body) = create(&stack, &req_body);
         assert!(status == 200 || status == 201, "{body}");
         let id = job_id(&body);
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -347,13 +381,12 @@ fn terminate_right_after_a_failing_create_ends_in_one_exit_record() {
 #[test]
 fn a_spawn_refused_for_an_unusable_spec_ends_in_an_exit_record() {
     let stack = start_stack("refused");
-    let junk_spec = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
     let blobs = stack.tmp.path().join("blobs").join("i");
     fs::create_dir_all(&blobs).unwrap();
-    fs::write(blobs.join(junk_spec), b"junk").unwrap();
+    fs::write(blobs.join(&stack.app_spec_hex), b"junk").unwrap();
     let (status, body) = create(
         &stack,
-        &format!(r#"{{"wait_ready":true,"wait_timeout_ms":30000,"spec_digest":"{junk_spec}"}}"#),
+        &format!(r#"{{"wait":true,"wait_timeout_ms":30000,{APP_COMMAND_JSON}}}"#),
     );
     assert_eq!(status, 502, "{body}");
     assert!(body.contains("refused the spawn: InvalidSpec"), "{body}");
@@ -367,7 +400,7 @@ fn a_spawn_on_a_worker_that_departs_ends_in_an_exit_record() {
         "silent",
         &["--lease-duration-ms", "3000", "--fence-margin-ms", "1000"],
     );
-    let (status, body) = create(&stack, &format!(r#"{{"spec_digest":"{UNKNOWN_SPEC}"}}"#));
+    let (status, body) = create(&stack, &format!("{{{APP_COMMAND_JSON}}}"));
     assert!(status == 200 || status == 201, "{body}");
     let id = job_id(&body);
     assert!(

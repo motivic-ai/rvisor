@@ -55,7 +55,7 @@ impl Fixture {
     }
 
     fn directory(&self, key: Option<&str>) -> ApiLocationDirectory {
-        let mut client = ApiClientConfig::new(self.api.addr);
+        let mut client = ApiClientConfig::new(self.api.internal_addr);
         if let Some(key) = key {
             client = client.with_bearer_token(key);
         }
@@ -63,7 +63,7 @@ impl Fixture {
     }
 
     fn signer_directory(&self, token: &str) -> ApiLocationDirectory {
-        let client = ApiClientConfig::new(self.api.addr).with_ingress_signer_token(token);
+        let client = ApiClientConfig::new(self.api.internal_addr).with_ingress_signer_token(token);
         self.directory_with_client(client)
     }
 
@@ -154,9 +154,9 @@ impl Fixture {
     }
 
     fn location_response(&self, key: Option<&str>) -> (u16, String) {
-        self.api.request(
+        self.api.internal_request(
             "GET",
-            &format!("/v1/internal/locations/{}", self.job),
+            &format!("/internal/v1/locations/{}", self.job),
             key,
             "",
         )
@@ -387,8 +387,8 @@ fn scoped_router_refuses_unlisted_other_service_and_foreign_tenant_jobs_identica
     assert_eq!(refused.0, 403, "{}", refused.1);
     let dir = f.directory(Some(&token));
     for job in [unlisted, other_service, foreign_tenant] {
-        let path = format!("/v1/internal/locations/{job}");
-        let response = f.api.request("GET", &path, Some(&token), "");
+        let path = format!("/internal/v1/locations/{job}");
+        let response = f.api.internal_request("GET", &path, Some(&token), "");
         assert_eq!(response, refused, "GET {path}");
         f.expect_job_lookup(job, &dir, LookupResult::NotFound);
     }
@@ -414,7 +414,7 @@ fn scoped_bearer_token_is_sent_when_a_signer_token_is_also_configured() {
     f.api.write_pool("svc-a", &[]);
     let token = f.api.router_token("svc-a");
     let both = || {
-        let client = ApiClientConfig::new(f.api.addr)
+        let client = ApiClientConfig::new(f.api.internal_addr)
             .with_bearer_token(token.as_str())
             .with_ingress_signer_token(SIGNER);
         f.directory_with_client(client)

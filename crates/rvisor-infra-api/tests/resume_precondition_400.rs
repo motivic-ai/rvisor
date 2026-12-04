@@ -157,11 +157,15 @@ impl Stack {
     }
 
     fn post(&self, path: &str, body: &str) -> (u16, String) {
-        http(self.api_addr, "POST", path, body)
+        http(self.api_addr, "POST", path, None, body)
+    }
+
+    fn post_idem(&self, path: &str, idem_key: &str, body: &str) -> (u16, String) {
+        http(self.api_addr, "POST", path, Some(idem_key), body)
     }
 
     fn get(&self, path: &str) -> (u16, String) {
-        http(self.api_addr, "GET", path, "")
+        http(self.api_addr, "GET", path, None, "")
     }
 
     fn place_and_stop(&self, job_id: JobId, epoch: u64, manifest: Digest) {
@@ -226,21 +230,22 @@ impl Drop for Stack {
     }
 }
 
-fn hex(digest: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
-}
-
-fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    idem_key: Option<&str>,
+    body: &str,
+) -> (u16, String) {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let idem = match idem_key {
+        Some(k) => format!("Idempotency-Key: {k}\r\n"),
+        None => String::new(),
+    };
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         {idem}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).unwrap();
@@ -302,10 +307,9 @@ fn digest_free_resume_racing_a_stop_conflicts_then_uses_the_stop_manifest() {
                 .unwrap();
         });
 
-    let resume = format!(
-        r#"{{"mode":"resume","job_id":"{job_id}","request_id":"00000000000000000000000000000432"}}"#
-    );
-    let (status, body) = stack.post("/v1/sandboxes", &resume);
+    let resume_path = format!("/v1/sandboxes/{job_id}/resume");
+    let resume_key = "00000000000000000000000000000432";
+    let (status, body) = stack.post_idem(&resume_path, resume_key, "{}");
     assert_eq!(status, 409, "{body}");
     assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
     let stopped = stack.shared.query_job(job_id);
@@ -321,7 +325,7 @@ fn digest_free_resume_racing_a_stop_conflicts_then_uses_the_stop_manifest() {
         "only the stop was appended"
     );
 
-    let (status, body) = stack.post("/v1/sandboxes", &resume);
+    let (status, body) = stack.post_idem(&resume_path, resume_key, "{}");
     assert_eq!(status, 201, "{body}");
     let resumed = stack.shared.query_job(job_id);
     assert_eq!(resumed.incarnation, 2);
@@ -333,10 +337,7 @@ fn digest_free_resume_racing_a_stop_conflicts_then_uses_the_stop_manifest() {
 #[test]
 fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive() {
     let stack = Stack::start();
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        r#"{"request_id":"00000000000000000000000000000401"}"#,
-    );
+    let (status, body) = stack.post_idem("/v1/sandboxes", "00000000000000000000000000000401", "{}");
     assert_eq!(status, 201, "{body}");
     let job_id = job_id_of(&body);
 
@@ -370,12 +371,11 @@ fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive()
                 .unwrap();
         });
 
-    let resume_body = format!(
-        r#"{{"mode":"resume","job_id":"{}","manifest_digest":"{}","request_id":"00000000000000000000000000000402"}}"#,
-        job_id,
-        hex(&m1),
+    let (status, body) = stack.post_idem(
+        &format!("/v1/sandboxes/{job_id}/resume"),
+        "00000000000000000000000000000402",
+        "{}",
     );
-    let (status, body) = stack.post("/v1/sandboxes", &resume_body);
     assert_eq!(status, 409, "{body}");
     assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
 
@@ -390,10 +390,7 @@ fn delayed_resume_after_cancel_returns_409_resume_conflict_and_does_not_revive()
 #[test]
 fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_back_to_m1() {
     let stack = Stack::start();
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        r#"{"request_id":"00000000000000000000000000000411"}"#,
-    );
+    let (status, body) = stack.post_idem("/v1/sandboxes", "00000000000000000000000000000411", "{}");
     assert_eq!(status, 201, "{body}");
     let job_id = job_id_of(&body);
 
@@ -463,12 +460,11 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
                 .unwrap();
         });
 
-    let stale_resume_body = format!(
-        r#"{{"mode":"resume","job_id":"{}","manifest_digest":"{}","request_id":"00000000000000000000000000000412"}}"#,
-        job_id,
-        hex(&m1),
+    let (status, body) = stack.post_idem(
+        &format!("/v1/sandboxes/{job_id}/resume"),
+        "00000000000000000000000000000412",
+        "{}",
     );
-    let (status, body) = stack.post("/v1/sandboxes", &stale_resume_body);
     assert_eq!(status, 409, "{body}");
     assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
 
@@ -485,10 +481,7 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
 #[test]
 fn a_terminal_exit_that_lands_while_a_resume_is_on_its_way_wins() {
     let stack = Stack::start();
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        r#"{"request_id":"00000000000000000000000000000421"}"#,
-    );
+    let (status, body) = stack.post_idem("/v1/sandboxes", "00000000000000000000000000000421", "{}");
     assert_eq!(status, 201, "{body}");
     let job_id = job_id_of(&body);
     stack.place(job_id, 1);
@@ -518,11 +511,10 @@ fn a_terminal_exit_that_lands_while_a_resume_is_on_its_way_wins() {
                 .unwrap();
         });
 
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        &format!(
-            r#"{{"mode":"resume","job_id":"{job_id}","request_id":"00000000000000000000000000000422"}}"#
-        ),
+    let (status, body) = stack.post_idem(
+        &format!("/v1/sandboxes/{job_id}/resume"),
+        "00000000000000000000000000000422",
+        "{}",
     );
     assert_eq!(status, 409, "{body}");
     assert!(body.contains(r#""error":"resume_conflict""#), "{body}");

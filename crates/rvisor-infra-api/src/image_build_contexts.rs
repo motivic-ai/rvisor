@@ -32,11 +32,11 @@ use crate::http::{
     BodyFraming, HttpRequest, HttpResponse, StreamBodyError, StreamDisposition, StreamFinishError,
     StreamingBody,
 };
-use crate::image_builds::{ImageBuildStoreError, blob_store_unavailable};
+use crate::image_builds::{ImageBuildStoreError, blob_store_unavailable, format_build_context_id};
 use crate::json::{JsonObject, JsonValue};
-use crate::routes::{ApiState, DEFAULT_TENANT_ID, authenticate_request};
-use crate::spec::format_blob_id_hex;
-use crate::tenancy::AuthIdentity;
+use crate::routes::{
+    ApiState, authenticate_request, parse_idempotency_key_header, resolve_tenant_context,
+};
 
 /// Default uncompressed byte budget for a single context upload (512 MiB).
 pub const DEFAULT_MAX_CONTEXT_BYTES: u64 = 512 * 1024 * 1024;
@@ -117,6 +117,10 @@ pub(crate) fn handle_upload_context(
         Err(resp) => return Some((resp, StreamDisposition::Close)),
     };
 
+    if let Err(resp) = parse_idempotency_key_header(req) {
+        return Some((resp, StreamDisposition::Close));
+    }
+
     let Some(specs) = state.spec_store.as_ref() else {
         return Some((
             HttpResponse::error(
@@ -124,54 +128,15 @@ pub(crate) fn handle_upload_context(
                 501,
                 "Not Implemented",
                 "blob_store_unavailable",
-                "this API has no blob store configured for image build contexts (start with --blob-dir)",
+                "image builds are not enabled on this server",
             ),
             StreamDisposition::Close,
         ));
     };
 
-    let query_tenant_id = match req.query_param("tenant_id") {
-        Some(raw) => match raw.trim().parse::<u64>() {
-            Ok(tid) => Some(tid),
-            Err(_) => {
-                return Some((
-                    HttpResponse::error(
-                        true,
-                        400,
-                        "Bad Request",
-                        "invalid_request",
-                        &format!("invalid `tenant_id` query parameter `{raw}`"),
-                    ),
-                    StreamDisposition::Close,
-                ));
-            }
-        },
-        None => None,
-    };
-
-    let effective_tenant_id = match auth {
-        AuthIdentity::Tenant(auth_tid) => {
-            if let Some(req_tid) = query_tenant_id
-                && req_tid != auth_tid
-            {
-                return Some((
-                    HttpResponse::error(
-                        true,
-                        403,
-                        "Forbidden",
-                        "tenant_mismatch",
-                        &format!(
-                            "API key belongs to tenant {auth_tid}, cannot upload context for tenant {req_tid}"
-                        ),
-                    ),
-                    StreamDisposition::Close,
-                ));
-            }
-            auth_tid
-        }
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => {
-            query_tenant_id.unwrap_or(DEFAULT_TENANT_ID)
-        }
+    let effective_tenant_id = match resolve_tenant_context(auth, req, None) {
+        Ok(tid) => tid,
+        Err(resp) => return Some((resp, StreamDisposition::Close)),
     };
 
     let limits = state.context_upload_limits;
@@ -318,8 +283,8 @@ pub(crate) fn handle_upload_context(
     let entries = ingest.stats.inode_count.saturating_sub(1);
     let mut obj = JsonObject::new();
     obj.insert(
-        "context".into(),
-        JsonValue::from(format_blob_id_hex(&ingest.image_id)),
+        "context_id".into(),
+        JsonValue::from(format_build_context_id(&ingest.image_id)),
     );
     obj.insert("bytes".into(), JsonValue::from(ingest.stats.logical_bytes));
     obj.insert("entries".into(), JsonValue::from(entries));

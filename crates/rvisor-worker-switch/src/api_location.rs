@@ -1,4 +1,4 @@
-//! HTTP/1.1 [`LocationFetch`] client for `GET /v1/internal/locations/<job_id>`.
+//! HTTP/1.1 [`LocationFetch`] client for `GET /internal/v1/locations/<job_id>`.
 //!
 //! Pure-std, `#![forbid(unsafe_code)]`, zero external crate dependencies.
 //!
@@ -104,7 +104,7 @@ impl fmt::Debug for ApiLocationClientConfig {
     }
 }
 
-/// Blocking HTTP/1.1 [`LocationFetch`] client for `GET /v1/internal/locations/<job_id>`.
+/// Blocking HTTP/1.1 [`LocationFetch`] client for `GET /internal/v1/locations/<job_id>`.
 pub struct ApiLocationFetch {
     config: ApiLocationClientConfig,
     streams: ActiveStreams,
@@ -156,7 +156,7 @@ impl Drop for ApiLocationFetch {
 
 impl LocationFetch for ApiLocationFetch {
     fn fetch(&self, job_id: JobId) -> Result<Option<LocationEntry>, LocationFetchError> {
-        let target = format!("/v1/internal/locations/{job_id}");
+        let target = format!("/internal/v1/locations/{job_id}");
         let resp = self
             .streams
             .get(

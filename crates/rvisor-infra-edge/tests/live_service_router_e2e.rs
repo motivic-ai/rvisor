@@ -14,8 +14,8 @@
 //!    wake any replica.
 //! 3. **Scale-from-zero + generated URL over remote-signed TLS 1.3:** A TLS 1.3 request with a
 //!    valid `rvst_...` token while 0 replicas are running is held in `ScaleFromZeroCoordinator`,
-//!    posts non-blocking `POST /v1/internal/ingress/wakeup` (`"wait": false`), watches
-//!    `GET /v1/internal/ingress/version` until the newly registered replica raises the directory
+//!    posts non-blocking `POST /internal/v1/ingress/wakeup` (`"wait": false`), watches
+//!    `GET /internal/v1/ingress/version` until the newly registered replica raises the directory
 //!    version, reconciles it into `ServicePool`, forwards the request, and returns `200 OK` with
 //!    the replica's response body.
 //! 4. **Verified custom domain over remote-signed TLS 1.3 (multi-cert SNI):** A TLS 1.3 request
@@ -300,13 +300,22 @@ fn api_binary() -> PathBuf {
         .join(format!("rvisor-infra-api{}", std::env::consts::EXE_SUFFIX))
 }
 
-fn start_api(tmp: &TempDir) -> (ChildGuard, SocketAddr) {
+fn start_api(tmp: &TempDir) -> (ChildGuard, SocketAddr, SocketAddr) {
     let addr_file = tmp.0.join("api.addr");
+    let internal_addr_file = tmp.0.join("api.internal.addr");
     let child = Command::new(api_binary())
-        .args(["--listen", "127.0.0.1:0", "--state-dir"])
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--internal-listen",
+            "127.0.0.1:0",
+            "--state-dir",
+        ])
         .arg(tmp.0.join("api-state"))
         .arg("--addr-file")
         .arg(&addr_file)
+        .arg("--internal-addr-file")
+        .arg(&internal_addr_file)
         .args(["--api-key", ADMIN_KEY, "--apps-domain", APPS_DOMAIN])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -318,8 +327,10 @@ fn start_api(tmp: &TempDir) -> (ChildGuard, SocketAddr) {
     loop {
         if let Ok(s) = fs::read_to_string(&addr_file)
             && let Ok(a) = s.trim().parse()
+            && let Ok(si) = fs::read_to_string(&internal_addr_file)
+            && let Ok(ai) = si.trim().parse()
         {
-            return (guard, a);
+            return (guard, a, ai);
         }
         if let Some(status) = guard.0.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
             panic!("rvisor-infra-api exited early: {status}");
@@ -576,15 +587,15 @@ fn wait_until(limit: Duration, what: &str, mut pred: impl FnMut() -> bool) {
 #[test]
 fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() {
     let tmp = TempDir::new();
-    let (_api_guard, api_addr) = start_api(&tmp);
+    let (_api_guard, api_addr, internal_api_addr) = start_api(&tmp);
     let admin_auth = format!("Bearer {ADMIN_KEY}");
     let admin_h = [("Authorization", admin_auth.as_str())];
 
     // 1. Create tenant and obtain tenant API key.
     let t_resp = api_http(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &admin_h,
         &format!(r#"{{"tenant_id":{TENANT_ID},"name":"demo-tenant","issue_key":true}}"#),
     );
@@ -609,19 +620,25 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
     fs::write(&wild_pem_path, &wild_pem).expect("write wildcard.pem");
     fs::write(&custom_pem_path, &custom_pem).expect("write custom.pem");
 
-    // Store platform wildcard cert (cert_id=1) in rvisor-infra-api.
+    // Store platform wildcard cert in rvisor-infra-api.
     let wc_resp = api_http(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/ingress/certs",
+        "/internal/v1/ingress/wildcard-certs",
         &admin_h,
         &format!(
-            r#"{{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"{}","private_key":"{}"}}"#,
+            r#"{{"cert_chain_pem":"{}","private_key":"{}"}}"#,
             json_escape_pem(&wild_pem),
             base64_encode(&wild_pkcs8_der),
         ),
     );
     assert_eq!(wc_resp.status, 201, "store wildcard cert: {}", wc_resp.body);
+    let wild_cert_id_str = json_str(&wc_resp.body, "cert_id").expect("wildcard cert_id");
+    let wild_cert_id = rvisor_common::id::parse_opaque_id_u64(
+        rvisor_common::id::ID_PREFIX_CERT,
+        &wild_cert_id_str,
+    )
+    .expect("parse wildcard cert_id");
 
     // Register & verify custom domain via DNS TXT ownership flow.
     let dom_resp = api_http(
@@ -638,9 +655,9 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
     );
     let txt_token = json_str(&dom_resp.body, "txt_token").expect("txt_token");
     let ver_resp = api_http(
-        api_addr,
+        internal_api_addr,
         "POST",
-        &format!("/v1/ingress/domains/{CUSTOM_HOST}/verify"),
+        &format!("/internal/v1/ingress/domains/{CUSTOM_HOST}/verify"),
         &admin_h,
         &format!(r#"{{"txt_token":"{txt_token}"}}"#),
     );
@@ -664,19 +681,25 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
         unv_resp.body
     );
 
-    // Store custom domain cert (cert_id=101) in rvisor-infra-api.
+    // Store custom domain cert in rvisor-infra-api (server assigns opaque `cert-*` ID).
     let cc_resp = api_http(
         api_addr,
         "POST",
         "/v1/ingress/certs",
         &tenant_h,
         &format!(
-            r#"{{"cert_id":101,"hostname":"{CUSTOM_HOST}","cert_chain_pem":"{}","private_key":"{}"}}"#,
+            r#"{{"hostname":"{CUSTOM_HOST}","cert_chain_pem":"{}","private_key":"{}"}}"#,
             json_escape_pem(&custom_pem),
             base64_encode(&custom_pkcs8_der),
         ),
     );
     assert_eq!(cc_resp.status, 201, "store custom cert: {}", cc_resp.body);
+    let custom_cert_id_str = json_str(&cc_resp.body, "cert_id").expect("custom cert_id");
+    let custom_cert_id = rvisor_common::id::parse_opaque_id_u64(
+        rvisor_common::id::ID_PREFIX_CERT,
+        &custom_cert_id_str,
+    )
+    .expect("parse custom cert_id");
 
     // 3. Register both routes (generated URL + verified custom domain) with 0 initial replicas
     //    and `scale_from_zero: true`.
@@ -709,7 +732,7 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
         r#"{{
             "hostname": "{CUSTOM_HOST}",
             "exposure_mode": "dedicated_url",
-            "cert_id": 101,
+            "cert_id": "{custom_cert_id_str}",
             "target": {{
                 "kind": "replica_pool",
                 "service_id": "{SERVICE_ID}",
@@ -734,9 +757,9 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
     // 4. Issue a scoped router token (`rvrt_...`) for `(TENANT_ID, SERVICE_ID)` and a service
     //    bearer token (`rvst_...`).
     let rt_resp = api_http(
-        api_addr,
+        internal_api_addr,
         "POST",
-        &format!("/v1/internal/services/{SERVICE_ID}/router-tokens"),
+        &format!("/internal/v1/services/{SERVICE_ID}/router-tokens"),
         &admin_h,
         r#"{"label":"step6-e2e-router"}"#,
     );
@@ -772,7 +795,7 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
         "--tenant-id".to_owned(),
         TENANT_ID.to_string(),
         "--api".to_owned(),
-        api_addr.to_string(),
+        internal_api_addr.to_string(),
         "--router-token-file".to_owned(),
         router_token_path.display().to_string(),
         "--api-host-check".to_owned(),
@@ -789,9 +812,15 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
         "--service-domain".to_owned(),
         APPS_DOMAIN.to_owned(),
         "--tls-cert".to_owned(),
-        format!("{GENERATED_HOST}=1:{}", wild_pem_path.display()),
+        format!(
+            "{GENERATED_HOST}={wild_cert_id}:{}",
+            wild_pem_path.display()
+        ),
         "--tls-custom-cert".to_owned(),
-        format!("{CUSTOM_HOST}=101:{}", custom_pem_path.display()),
+        format!(
+            "{CUSTOM_HOST}={custom_cert_id}:{}",
+            custom_pem_path.display()
+        ),
     ];
     let (_router_guard, router_addr) = spawn_service_router(&router_args);
 
@@ -833,7 +862,7 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
     let scaler_admin_auth = admin_auth.clone();
     let scaler_thread = thread::spawn(move || {
         // Give the router's request time to enter ScaleFromZeroCoordinator and invoke
-        // `POST /v1/internal/ingress/wakeup` on `rvisor-infra-api`.
+        // `POST /internal/v1/ingress/wakeup` on `rvisor-infra-api`.
         thread::sleep(Duration::from_millis(120));
         let warm_gen = format!(
             r#"{{
@@ -870,7 +899,7 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
                 "tenant_id": {TENANT_ID},
                 "hostname": "{CUSTOM_HOST}",
                 "exposure_mode": "dedicated_url",
-                "cert_id": 101,
+                "cert_id": "{custom_cert_id_str}",
                 "target": {{
                     "kind": "replica_pool",
                     "service_id": "{SERVICE_ID}",
@@ -1019,7 +1048,7 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
 #[test]
 fn live_cross_process_service_router_periodic_load_report_against_real_api() {
     let tmp = TempDir::new();
-    let (_api_guard, api_addr) = start_api(&tmp);
+    let (_api_guard, api_addr, internal_api_addr) = start_api(&tmp);
     let admin_auth = format!("Bearer {ADMIN_KEY}");
     let admin_h = [("Authorization", admin_auth.as_str())];
 
@@ -1028,9 +1057,9 @@ fn live_cross_process_service_router_periodic_load_report_against_real_api() {
     let host = "load-live.apps.rvisor.local";
 
     let t_resp = api_http(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &admin_h,
         &format!(r#"{{"tenant_id":{tenant_id},"name":"load-live-tenant","issue_key":true}}"#),
     );
@@ -1065,9 +1094,9 @@ fn live_cross_process_service_router_periodic_load_report_against_real_api() {
     assert_eq!(r.status, 201, "seed cold route: {}", r.body);
 
     let rt_resp = api_http(
-        api_addr,
+        internal_api_addr,
         "POST",
-        &format!("/v1/internal/services/{service_id}/router-tokens"),
+        &format!("/internal/v1/services/{service_id}/router-tokens"),
         &admin_h,
         r#"{"label":"load-live-router"}"#,
     );
@@ -1099,7 +1128,7 @@ fn live_cross_process_service_router_periodic_load_report_against_real_api() {
         "--tenant-id".to_owned(),
         tenant_id.to_string(),
         "--api".to_owned(),
-        api_addr.to_string(),
+        internal_api_addr.to_string(),
         "--router-token-file".to_owned(),
         router_token_path.display().to_string(),
         "--api-host-check".to_owned(),

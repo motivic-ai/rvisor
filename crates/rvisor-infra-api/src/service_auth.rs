@@ -9,14 +9,17 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use ring::digest;
+use rvisor_common::id::{ID_PREFIX_TOK, format_opaque_id_from_bytes};
 use rvisor_protocol::TenantId;
 
 use crate::directory::IngressDirectory;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
-use crate::routes::{ApiState, get_non_null, now_unix_ms};
-use crate::routes::{parse_json_body_object, require_authenticated};
+use crate::routes::{
+    ApiState, deleted_response, get_non_null, now_unix_ms, parse_json_body_object,
+    resolve_tenant_context,
+};
 use crate::tenancy::{AuthIdentity, constant_time_eq, encode_hex, fill_random_bytes};
 
 /// Whether a server without an explicit `auth_mode` requires a bearer token. Flip here only.
@@ -55,12 +58,29 @@ impl ServiceAuthMode {
         }
     }
 
+    pub const fn as_public_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::BearerToken => "token",
+        }
+    }
+
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim() {
             "public" => Ok(Self::Public),
             "bearer_token" => Ok(Self::BearerToken),
             other => Err(format!(
                 "invalid auth_mode `{other}`: expected `public` or `bearer_token`"
+            )),
+        }
+    }
+
+    pub fn parse_public(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "public" => Ok(Self::Public),
+            "token" => Ok(Self::BearerToken),
+            other => Err(format!(
+                "invalid auth `{other}`: expected `token` or `public`"
             )),
         }
     }
@@ -272,12 +292,14 @@ impl ServiceTokenStore {
                 "label must be at most {MAX_SERVICE_TOKEN_LABEL_LEN} bytes without control characters"
             )));
         }
-        let mut rand = [0u8; 12 + 32 + 16];
+        let mut rand = [0u8; 16 + 32 + 16];
         fill_random_bytes(&mut rand).map_err(ServiceAuthError::RngFailed)?;
-        let token_id = encode_hex(&rand[..12]);
-        let token = format_service_token(&token_id, &encode_hex(&rand[12..44]));
+        let mut id_bytes = [0u8; 16];
+        id_bytes.copy_from_slice(&rand[..16]);
+        let token_id = format_opaque_id_from_bytes(ID_PREFIX_TOK, &id_bytes);
+        let token = format_service_token(&token_id, &encode_hex(&rand[16..48]));
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(&rand[44..]);
+        salt.copy_from_slice(&rand[48..]);
         let metadata = ServiceTokenMetadata {
             token_id: token_id.clone(),
             tenant_id,
@@ -585,9 +607,6 @@ pub(crate) fn dispatch_services(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    if let Err(resp) = require_authenticated(auth, true) {
-        return resp;
-    }
     let TokenTarget {
         tenant_id,
         scope,
@@ -619,10 +638,7 @@ pub(crate) fn dispatch_services(
             if !state.service_tokens.revoke(tenant_id, &scope, id) {
                 return not_found("service token not found");
             }
-            let mut obj = JsonObject::new();
-            obj.insert("revoked".into(), JsonValue::from(true));
-            obj.insert("token_id".into(), JsonValue::from(id));
-            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+            deleted_response(id)
         }
         _ => {
             let allow = if token_id.is_some() {
@@ -684,12 +700,11 @@ fn resolve_token_target<'a>(
         let owner = details.map(|(tid, _, _, _)| tid);
         let is_job_owned = details.is_some_and(|(_, _, _, job_owned)| job_owned);
         let tenant_id = match auth {
-            AuthIdentity::Tenant(caller) => caller,
-            AuthIdentity::Admin => match owner {
+            AuthIdentity::Tenant(_) => resolve_tenant_context(auth, req, None)?,
+            AuthIdentity::Admin | AuthIdentity::Unauthenticated => match owner {
                 Some(tid) => tid,
-                None => admin_tenant(req).map_err(|_| not_found("service not found"))?,
+                None => resolve_tenant_context(auth, req, None)?,
             },
-            AuthIdentity::Unauthenticated => return Err(bad_route()),
         };
         let caller_owns = owner == Some(tenant_id);
         return Ok(TokenTarget {
@@ -709,11 +724,7 @@ fn resolve_token_target<'a>(
         "" => None,
         t => token_id_of(Some(t.strip_prefix('/').ok_or_else(bad_route)?))?,
     };
-    let tenant_id = match auth {
-        AuthIdentity::Tenant(tid) => tid,
-        AuthIdentity::Admin => admin_tenant(req)?,
-        AuthIdentity::Unauthenticated => return Err(bad_route()),
-    };
+    let tenant_id = resolve_tenant_context(auth, req, None)?;
     Ok(TokenTarget {
         tenant_id,
         scope: ServiceTokenScope::Workspace,
@@ -721,13 +732,6 @@ fn resolve_token_target<'a>(
         may_issue: true,
         owned_by_sandbox: false,
     })
-}
-
-fn admin_tenant(req: &HttpRequest) -> Result<TenantId, HttpResponse> {
-    req.query_param("tenant_id")
-        .and_then(|s| s.trim().parse::<TenantId>().ok())
-        .filter(|tid| *tid != 0)
-        .ok_or_else(|| bad_request("admin must pass `tenant_id`"))
 }
 
 fn handle_issue(
@@ -763,9 +767,13 @@ fn handle_issue(
         Err(err @ ServiceAuthError::TooManyTokens(_)) => {
             HttpResponse::error(true, 409, "Conflict", "too_many_tokens", &err.to_string())
         }
-        Err(ServiceAuthError::RngFailed(msg)) => {
-            HttpResponse::error(true, 500, "Internal Server Error", "rng_failed", &msg)
-        }
+        Err(ServiceAuthError::RngFailed(_)) => HttpResponse::error(
+            true,
+            500,
+            "Internal Server Error",
+            "rng_failed",
+            "failed to generate random token",
+        ),
     }
 }
 

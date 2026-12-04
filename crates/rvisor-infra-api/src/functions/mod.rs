@@ -22,4 +22,4 @@ pub use model::{
 pub(crate) use model::{DEFAULT_MAX_REPLICAS, DEFAULT_TARGET_CONCURRENCY};
 pub(crate) use model::{FunctionPoolEntry, StoredRevision, TrackedReplica};
 pub(crate) use scale::handle_internal_scale_function;
-pub use store::FunctionPoolStore;
+pub use store::{FunctionPoolStore, function_id, function_queue_name};

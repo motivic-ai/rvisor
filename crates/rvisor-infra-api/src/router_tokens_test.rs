@@ -6,7 +6,16 @@ fn issue_authenticate_and_revoke_roundtrip() {
     let issued = store
         .issue(10, "web", "router-1", 1_700_000_000_000)
         .expect("issue");
-    assert!(issued.token.starts_with(ROUTER_TOKEN_PREFIX));
+    assert!(
+        rvisor_common::id::validate_opaque_id(
+            rvisor_common::id::ID_PREFIX_ROUTER_TOK,
+            &issued.metadata.token_id
+        )
+        .is_ok(),
+        "expected canonical router-tok-* id, got {}",
+        issued.metadata.token_id
+    );
+    assert!(issued.token.starts_with("rvrt_router-tok-"));
     assert!(format!("{issued:?}").contains("<redacted>"));
     assert!(!format!("{issued:?}").contains(&issued.token));
 

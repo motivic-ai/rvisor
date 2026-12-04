@@ -665,7 +665,7 @@ impl StubFunctionApi {
                         "Unauthorized",
                         r#"{"error":"unauthorized"}"#.to_owned(),
                     )
-                } else if method == "GET" && target == "/v1/internal/functions" {
+                } else if method == "GET" && target == "/internal/v1/functions" {
                     (
                         200,
                         "OK",
@@ -673,7 +673,9 @@ impl StubFunctionApi {
                             r#"{{"functions":[{{"name":"infer","tenant_id":1,"revision":1,"current":true,"spec_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","queue_object_id":{queue_id},"shape_class":1,"cpu_millis":1000,"memory_mib":512,"tier":"spot","runtime":"rvisor","target_concurrency":1,"max_concurrency":2,"min_replicas":0,"max_replicas":8,"buffer_replicas":0,"scaleup_window_ms":0,"scaledown_window_ms":0,"stale_after_ms":30000,"created_at_unix_ms":1700000000000,"updated_at_unix_ms":1700000000000}}]}}"#
                         ),
                     )
-                } else if method == "GET" && target == "/v1/functions/infer/status?tenant_id=1" {
+                } else if method == "GET"
+                    && target == "/internal/v1/functions/infer/status?tenant_id=1"
+                {
                     let cur = desired_c.load(Ordering::Acquire);
                     (
                         200,
@@ -682,7 +684,7 @@ impl StubFunctionApi {
                             r#"{{"name":"infer","revisions":[{{"revision":1,"current":true,"desired":{cur},"starting":{cur},"ready":0,"stopping":0,"queued":null,"in_flight":null,"oldest_queued_age_ms":null,"sampled_at_unix_ms":null}}]}}"#
                         ),
                     )
-                } else if method == "POST" && target == "/v1/internal/functions/scale" {
+                } else if method == "POST" && target == "/internal/v1/functions/scale" {
                     posts_c.lock().unwrap().push(body.clone());
                     let desired = parse_json(&body)
                         .ok()

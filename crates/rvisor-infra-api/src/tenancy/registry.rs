@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+use rvisor_common::id::{ID_PREFIX_KEY, format_opaque_id_from_bytes, format_opaque_id_u64};
 use rvisor_infra_log::JobQueryStatus;
 use rvisor_infra_log::rpc::JobSummary;
 use rvisor_protocol::{JobId, JobTier, RequestId, ShardId, TenantId};
@@ -199,10 +200,10 @@ impl TenantRegistry {
         tenant_id: TenantId,
         label: impl Into<String>,
     ) -> Result<IssuedApiKey, TenancyError> {
-        let seq = self.next_key_seq.fetch_add(1, Ordering::Relaxed);
-        let mut id_rand = [0u8; 4];
+        let _seq = self.next_key_seq.fetch_add(1, Ordering::Relaxed);
+        let mut id_rand = [0u8; 16];
         fill_random_bytes(&mut id_rand).map_err(TenancyError::RngFailed)?;
-        let key_id = format!("k{seq}_{}", encode_hex(&id_rand));
+        let key_id = format_opaque_id_from_bytes(ID_PREFIX_KEY, &id_rand);
         let mut secret_bytes = [0u8; 24];
         fill_random_bytes(&mut secret_bytes).map_err(TenancyError::RngFailed)?;
         let plaintext_key = format!("rvk_{key_id}.{}", encode_hex(&secret_bytes));
@@ -221,7 +222,7 @@ impl TenantRegistry {
         let key = plaintext_key.into();
         let trimmed = Self::validate_api_key_format(&key)?;
         let seq = self.next_key_seq.fetch_add(1, Ordering::Relaxed);
-        let key_id = format!("k{seq}");
+        let key_id = format_opaque_id_u64(ID_PREFIX_KEY, seq);
         // Always place caller-supplied keys in `custom_keys` so structured-prefix lookups
         // can never shadow a custom key starting with `rvk_`.
         self.store_api_key_internal(tenant_id, key_id, label.into(), trimmed.to_owned(), false)

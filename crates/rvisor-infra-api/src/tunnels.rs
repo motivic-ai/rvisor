@@ -9,7 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use ring::hmac;
+use ring::{digest, hmac};
+use rvisor_common::id::{ID_PREFIX_TOK, ID_PREFIX_TUNNEL, format_opaque_id_from_bytes};
 use rvisor_infra_log::{JobQueryStatus, JobState};
 use rvisor_protocol::{ExitReason, JobId, JobRuntime, ShardId};
 
@@ -18,9 +19,9 @@ use crate::directory::{
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
-use crate::routes::parse_json_body_object;
 use crate::routes::{
-    ApiState, DEFAULT_TENANT_ID, VIVID_NO_PORTS, backend_unavailable_response, parse_job_id,
+    ApiState, DEFAULT_TENANT_ID, VIVID_NO_PORTS, backend_unavailable_response, deleted_response,
+    parse_job_id, parse_json_body_object,
 };
 use crate::service_auth::{ServiceAuthError, ServiceAuthMode, format_service_token};
 use crate::tenancy::{AuthIdentity, encode_hex};
@@ -38,9 +39,15 @@ pub const TUNNEL_TOKEN_DOMAIN: &[u8] = b"rvisor-tunnel-token-v1\0";
 /// Minimum byte length of the key supplied via `--tunnel-token-key-file` or `ApiConfig`.
 pub const MIN_TUNNEL_TOKEN_KEY_LEN: usize = 32;
 
+/// Format a 16-byte tunnel ID as canonical opaque `tunnel-<20 Crockford base32>`.
+pub(crate) fn format_tunnel_id(tunnel_id: &[u8; 16]) -> String {
+    format_opaque_id_from_bytes(ID_PREFIX_TUNNEL, tunnel_id)
+}
+
 /// Derive the `(token_id, token)` pair for `(tunnel_id, generation)` from `key`.
 ///
-/// Pure function: `HMAC-SHA256(key, TUNNEL_TOKEN_DOMAIN || tunnel_id[..16] || generation.to_le_bytes())`
+/// Pure function: `token_id` is deterministic `tok-<20 Crockford base32>`, and secret is
+/// `HMAC-SHA256(key, TUNNEL_TOKEN_DOMAIN || tunnel_id[..16] || generation.to_le_bytes())`
 /// rendered in the `rvst_<token_id>.<secret_hex>` service-token wire format.
 pub(crate) fn derive_tunnel_token(
     key: &hmac::Key,
@@ -52,7 +59,15 @@ pub(crate) fn derive_tunnel_token(
     input.extend_from_slice(tunnel_id);
     input.extend_from_slice(&generation.to_le_bytes());
     let tag = hmac::sign(key, &input);
-    let token_id = format!("tn_{}_{generation}", encode_hex(tunnel_id));
+
+    let mut id_ctx = digest::Context::new(&digest::SHA256);
+    id_ctx.update(b"rvisor.tunnel-tok-id.v1\0");
+    id_ctx.update(tunnel_id);
+    id_ctx.update(&generation.to_le_bytes());
+    let id_digest = id_ctx.finish();
+    let mut id_bytes = [0u8; 16];
+    id_bytes.copy_from_slice(&id_digest.as_ref()[..16]);
+    let token_id = format_opaque_id_from_bytes(ID_PREFIX_TOK, &id_bytes);
     let token = format_service_token(&token_id, &encode_hex(tag.as_ref()));
     (token_id, token)
 }
@@ -302,24 +317,33 @@ fn parse_put_tunnel_body(req: &HttpRequest) -> Result<ServiceAuthMode, String> {
     }
 }
 
-fn parse_rotate_tunnel_body(req: &HttpRequest) -> Result<(String, u64), String> {
+fn parse_rotate_tunnel_body(req: &HttpRequest) -> Result<(Option<String>, Option<u64>), String> {
+    if req.body.iter().all(u8::is_ascii_whitespace) {
+        return Ok((None, None));
+    }
     let obj = parse_json_body_object(req)?;
     for key in obj.keys() {
         if key != "tunnel_id" && key != "from_generation" {
             return Err(format!("unknown field `{key}`"));
         }
     }
-    let tunnel_id = obj
-        .get("tunnel_id")
-        .and_then(JsonValue::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing or invalid required field `tunnel_id`".to_owned())?
-        .to_owned();
-    let from_generation = obj
-        .get("from_generation")
-        .and_then(JsonValue::as_u64)
-        .filter(|&g| g >= 1)
-        .ok_or_else(|| "`from_generation` must be a positive integer".to_owned())?;
+    let tunnel_id = match obj.get("tunnel_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "invalid `tunnel_id`".to_owned())?
+                .to_owned(),
+        ),
+    };
+    let from_generation = match obj.get("from_generation") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|&g| g >= 1)
+                .ok_or_else(|| "`from_generation` must be a positive integer".to_owned())?,
+        ),
+    };
     Ok((tunnel_id, from_generation))
 }
 
@@ -337,7 +361,7 @@ fn tunnel_to_json(rec: &JobTunnelRecord, key: &hmac::Key) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert(
         "tunnel_id".to_owned(),
-        JsonValue::String(encode_hex(&rec.tunnel_id)),
+        JsonValue::String(format_tunnel_id(&rec.tunnel_id)),
     );
     obj.insert("port".to_owned(), JsonValue::from(u64::from(rec.port)));
     obj.insert(
@@ -394,12 +418,12 @@ fn map_service_auth_error(err: &ServiceAuthError, wants_json: bool) -> HttpRespo
             "too_many_tokens",
             &err.to_string(),
         ),
-        ServiceAuthError::RngFailed(msg) => HttpResponse::error(
+        ServiceAuthError::RngFailed(_) => HttpResponse::error(
             wants_json,
             500,
             "Internal Server Error",
             "internal_error",
-            msg,
+            "failed to generate random identifier",
         ),
     }
 }
@@ -475,30 +499,18 @@ fn handle_put_tunnel(
             tunnel_json_response(200, "OK", &rec, &state.tunnel_token_key)
         }
         Err(JobTunnelError::AuthModeConflict {
-            tunnel_id,
             auth_mode: existing_mode,
-        }) => {
-            let mut current = JsonObject::new();
-            current.insert(
-                "tunnel_id".to_owned(),
-                JsonValue::String(encode_hex(&tunnel_id)),
-            );
-            current.insert(
-                "auth".to_owned(),
-                JsonValue::String(tunnel_auth_str(existing_mode).to_owned()),
-            );
-            let mut body = JsonObject::new();
-            body.insert("error".to_owned(), JsonValue::from("tunnel_conflict"));
-            body.insert(
-                "message".to_owned(),
-                JsonValue::from(format!(
-                    "tunnel on port {port} already exists with auth `{}`",
-                    tunnel_auth_str(existing_mode)
-                )),
-            );
-            body.insert("current".to_owned(), JsonValue::Object(current));
-            HttpResponse::json(409, "Conflict", &JsonValue::Object(body))
-        }
+            ..
+        }) => HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "tunnel_conflict",
+            &format!(
+                "tunnel on port {port} already exists with auth `{}`",
+                tunnel_auth_str(existing_mode)
+            ),
+        ),
         Err(JobTunnelError::TooManyTunnelsPerJob) => HttpResponse::error(
             wants_json,
             409,
@@ -516,12 +528,12 @@ fn handle_put_tunnel(
             "too_many_tunnels",
             &format!("server-wide tunnel limit of {limit} reached"),
         ),
-        Err(JobTunnelError::RngFailed(msg)) => HttpResponse::error(
+        Err(JobTunnelError::RngFailed(_)) => HttpResponse::error(
             wants_json,
             500,
             "Internal Server Error",
             "internal_error",
-            &msg,
+            "failed to generate random identifier",
         ),
         Err(JobTunnelError::ServiceAuth(err)) => map_service_auth_error(&err, wants_json),
     }
@@ -623,16 +635,22 @@ fn handle_delete_tunnel(
         other => other,
     };
 
-    let removed = state.ingress.delete_job_tunnel(
+    match state.ingress.delete_job_tunnel(
         job_id,
         port,
         expected_tunnel_id,
         &state.service_tokens,
         &state.router_tokens,
-    );
-    let mut body = JsonObject::new();
-    body.insert("removed".to_owned(), JsonValue::from(removed));
-    HttpResponse::json(200, "OK", &JsonValue::Object(body))
+    ) {
+        Some(tid) => deleted_response(&format_tunnel_id(&tid)),
+        None => HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("tunnel on port {port} not found"),
+        ),
+    }
 }
 
 fn handle_rotate_tunnel(
@@ -663,10 +681,11 @@ fn handle_rotate_tunnel(
     };
 
     if is_terminal_exit(&status) {
-        let live_matches = state
-            .ingress
-            .get_job_tunnel(job_id, port)
-            .is_some_and(|r| encode_hex(&r.tunnel_id) == tunnel_id);
+        let live_matches = state.ingress.get_job_tunnel(job_id, port).is_some_and(|r| {
+            tunnel_id
+                .as_deref()
+                .is_none_or(|want| format_tunnel_id(&r.tunnel_id) == want)
+        });
         if !live_matches {
             return HttpResponse::error(
                 wants_json,
@@ -688,7 +707,7 @@ fn handle_rotate_tunnel(
     match state.ingress.rotate_job_tunnel(
         job_id,
         port,
-        &tunnel_id,
+        tunnel_id.as_deref(),
         from_generation,
         &state.tunnel_token_key,
         &state.service_tokens,
@@ -709,29 +728,17 @@ fn handle_rotate_tunnel(
             "cannot rotate a public tunnel",
         ),
         Err(JobTunnelRotateError::GenerationConflict {
-            tunnel_id: cur_tid,
-            current_generation,
-        }) => {
-            let mut current = JsonObject::new();
-            current.insert(
-                "tunnel_id".to_owned(),
-                JsonValue::String(encode_hex(&cur_tid)),
-            );
-            current.insert("generation".to_owned(), JsonValue::from(current_generation));
-            let mut body = JsonObject::new();
-            body.insert(
-                "error".to_owned(),
-                JsonValue::from("tunnel_generation_conflict"),
-            );
-            body.insert(
-                "message".to_owned(),
-                JsonValue::from(format!(
-                    "tunnel generation is {current_generation}, expected {from_generation}"
-                )),
-            );
-            body.insert("current".to_owned(), JsonValue::Object(current));
-            HttpResponse::json(409, "Conflict", &JsonValue::Object(body))
-        }
+            current_generation, ..
+        }) => HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "tunnel_generation_conflict",
+            &format!(
+                "tunnel generation is {current_generation}, expected {}",
+                from_generation.unwrap_or(current_generation)
+            ),
+        ),
         Err(JobTunnelRotateError::ServiceAuth(err)) => map_service_auth_error(&err, wants_json),
     }
 }

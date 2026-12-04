@@ -169,14 +169,11 @@ const DEFAULT_TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct ApiConfig {
     /// Local TCP address to bind (supports ephemeral port `127.0.0.1:0`).
     pub listen_addr: SocketAddr,
-    /// Optional dedicated TCP address to bind the internal HTTP/1.1 listener serving
-    /// `/internal/v1/*` routes (supports ephemeral port `127.0.0.1:0`).
-    pub internal_listen_addr: Option<SocketAddr>,
+    /// Dedicated TCP address to bind the internal HTTP/1.1 listener serving
+    /// `/internal/v1/*` routes (defaults to ephemeral loopback `127.0.0.1:0`).
+    pub internal_listen_addr: SocketAddr,
     /// Optional SPIFFE X.509-SVID mTLS 1.3 configuration for the internal listener.
     pub internal_mtls_config: Option<mtls::ApiMtlsConfig>,
-    /// When `true`, `/v1/internal/*` routes are refused (`404`) on the public `--listen`
-    /// port. Automatically enabled when [`Self::with_internal_listen`] is called.
-    pub disable_internal_on_public_listener: bool,
     /// Optional local TCP address to bind the `rvisor-rpc` (`RVRP`) binary SDK edge server
     /// (supports ephemeral port `127.0.0.1:0`).
     pub rpc_listen_addr: Option<SocketAddr>,
@@ -299,10 +296,6 @@ impl fmt::Debug for ApiConfig {
                 "internal_mtls_config",
                 &self.internal_mtls_config.as_ref().map(|_| "<configured>"),
             )
-            .field(
-                "disable_internal_on_public_listener",
-                &self.disable_internal_on_public_listener,
-            )
             .field("rpc_listen_addr", &self.rpc_listen_addr)
             .field(
                 "rpc_tls_pem",
@@ -379,9 +372,8 @@ impl ApiConfig {
     pub fn new(listen_addr: SocketAddr, backend: ApiBackend) -> Self {
         Self {
             listen_addr,
-            internal_listen_addr: None,
+            internal_listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             internal_mtls_config: None,
-            disable_internal_on_public_listener: false,
             rpc_listen_addr: None,
             rpc_tls_pem: None,
             backend,
@@ -489,23 +481,16 @@ impl ApiConfig {
         self
     }
 
-    /// Enable the dedicated internal HTTP/1.1 listener on `addr` (supports `127.0.0.1:0`),
-    /// serving `/internal/v1/*` routes and disabling `/v1/internal/*` on the public listener.
+    /// Configure the dedicated internal HTTP/1.1 listener address (supports `127.0.0.1:0`),
+    /// serving `/internal/v1/*` routes.
     pub fn with_internal_listen(mut self, addr: SocketAddr) -> Self {
-        self.internal_listen_addr = Some(addr);
-        self.disable_internal_on_public_listener = true;
+        self.internal_listen_addr = addr;
         self
     }
 
     /// Enable SPIFFE X.509-SVID mTLS 1.3 on the dedicated internal HTTP/1.1 listener.
     pub fn with_internal_mtls(mut self, config: mtls::ApiMtlsConfig) -> Self {
         self.internal_mtls_config = Some(config);
-        self
-    }
-
-    /// Control whether `/v1/internal/*` routes are refused (`404`) on the public listener.
-    pub fn with_disable_internal_on_public_listener(mut self, disable: bool) -> Self {
-        self.disable_internal_on_public_listener = disable;
         self
     }
 
@@ -752,7 +737,7 @@ impl Drop for ClientSlotGuard {
 /// bounded worker threads, and clean shutdown.
 pub struct ApiServer {
     addr: SocketAddr,
-    internal_addr: Option<SocketAddr>,
+    internal_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     state: Arc<ApiState>,
     accept_thread: Option<JoinHandle<()>>,
@@ -901,7 +886,7 @@ impl ApiServer {
             admission_valid_ms: config.admission_valid_ms,
             admission_sample_stale: config.admission_sample_stale,
             clock: config.clock,
-            disable_internal_on_public_listener: config.disable_internal_on_public_listener,
+            snapshots: routes::SnapshotIdMap::new(),
         });
 
         if start_function_poll {
@@ -950,52 +935,50 @@ impl ApiServer {
             Mtls(Arc<mtls::ApiMtlsListener>),
         }
 
-        let (internal_addr, internal_listener) = match config.internal_listen_addr {
-            Some(iaddr) => match config.internal_mtls_config {
-                Some(mtls_cfg) => match mtls::ApiMtlsListener::bind(iaddr, mtls_cfg) {
-                    Ok(ml) => {
-                        let bound = match ml.local_addr() {
-                            Ok(a) => a,
-                            Err(err) => {
-                                drop(rpc_server);
-                                state.functions.shutdown();
-                                state.backend.shutdown();
-                                return Err(err);
-                            }
-                        };
-                        (Some(bound), Some(InternalListenerKind::Mtls(Arc::new(ml))))
-                    }
-                    Err(err) => {
-                        drop(rpc_server);
-                        state.functions.shutdown();
-                        state.backend.shutdown();
-                        return Err(io::Error::other(format!(
-                            "failed to bind internal mTLS listener on {iaddr}: {err}"
-                        )));
-                    }
-                },
-                None => match TcpListener::bind(iaddr) {
-                    Ok(l) => {
-                        let bound = match l.local_addr() {
-                            Ok(a) => a,
-                            Err(err) => {
-                                drop(rpc_server);
-                                state.functions.shutdown();
-                                state.backend.shutdown();
-                                return Err(err);
-                            }
-                        };
-                        (Some(bound), Some(InternalListenerKind::Plain(l)))
-                    }
-                    Err(err) => {
-                        drop(rpc_server);
-                        state.functions.shutdown();
-                        state.backend.shutdown();
-                        return Err(err);
-                    }
-                },
+        let iaddr = config.internal_listen_addr;
+        let (internal_addr, internal_listener) = match config.internal_mtls_config {
+            Some(mtls_cfg) => match mtls::ApiMtlsListener::bind(iaddr, mtls_cfg) {
+                Ok(ml) => {
+                    let bound = match ml.local_addr() {
+                        Ok(a) => a,
+                        Err(err) => {
+                            drop(rpc_server);
+                            state.functions.shutdown();
+                            state.backend.shutdown();
+                            return Err(err);
+                        }
+                    };
+                    (bound, InternalListenerKind::Mtls(Arc::new(ml)))
+                }
+                Err(err) => {
+                    drop(rpc_server);
+                    state.functions.shutdown();
+                    state.backend.shutdown();
+                    return Err(io::Error::other(format!(
+                        "failed to bind internal mTLS listener on {iaddr}: {err}"
+                    )));
+                }
             },
-            None => (None, None),
+            None => match TcpListener::bind(iaddr) {
+                Ok(l) => {
+                    let bound = match l.local_addr() {
+                        Ok(a) => a,
+                        Err(err) => {
+                            drop(rpc_server);
+                            state.functions.shutdown();
+                            state.backend.shutdown();
+                            return Err(err);
+                        }
+                    };
+                    (bound, InternalListenerKind::Plain(l))
+                }
+                Err(err) => {
+                    drop(rpc_server);
+                    state.functions.shutdown();
+                    state.backend.shutdown();
+                    return Err(err);
+                }
+            },
         };
 
         let tunnel_watch_wake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1015,7 +998,8 @@ impl ApiServer {
             }
         };
 
-        let internal_accept_thread = if let Some(ilistener) = internal_listener {
+        let internal_accept_thread = {
+            let ilistener = internal_listener;
             let i_stop = Arc::clone(&stop);
             let i_clients = Arc::clone(&active_clients);
             let i_state = Arc::clone(&state);
@@ -1134,8 +1118,6 @@ impl ApiServer {
                     return Err(err);
                 }
             }
-        } else {
-            None
         };
 
         let accept_stop = Arc::clone(&stop);
@@ -1209,8 +1191,7 @@ impl ApiServer {
             Err(err) => {
                 stop.store(true, Ordering::Release);
                 if let Some(handle) = internal_accept_thread
-                    && let Some(iaddr) = internal_addr
-                    && wake_accept(iaddr)
+                    && wake_accept(internal_addr)
                 {
                     let _ = handle.join();
                 }
@@ -1247,8 +1228,8 @@ impl ApiServer {
         self.addr
     }
 
-    /// Return the actual bound internal HTTP/1.1 socket address, if `--internal-listen` is enabled.
-    pub fn internal_addr(&self) -> Option<SocketAddr> {
+    /// Return the actual bound internal HTTP/1.1 socket address.
+    pub fn internal_addr(&self) -> SocketAddr {
         self.internal_addr
     }
 
@@ -1367,8 +1348,7 @@ impl ApiServer {
             let _ = handle.join();
         }
         if let Some(handle) = self.internal_accept_thread.take()
-            && let Some(iaddr) = self.internal_addr
-            && wake_accept(iaddr)
+            && wake_accept(self.internal_addr)
         {
             let _ = handle.join();
         }

@@ -105,6 +105,7 @@ fn json_string_decodes_what_cargo_escapes_in_a_path() {
 
 pub struct LiveApi {
     pub addr: SocketAddr,
+    pub internal_addr: SocketAddr,
     _child: ChildGuard,
     _dir: TempDir,
 }
@@ -113,26 +114,39 @@ impl LiveApi {
     pub fn start(log: SocketAddr, signer: Option<&str>) -> Self {
         let dir = TempDir::new();
         let addr_file = dir.0.join("api.addr");
+        let internal_addr_file = dir.0.join("api.internal.addr");
         let mut command = Command::new(build_rvisor_infra_api());
         command.args([
             "--log",
             &log.to_string(),
             "--listen",
             "127.0.0.1:0",
+            "--internal-listen",
+            "127.0.0.1:0",
             "--api-key",
             ADMIN,
             "--addr-file",
         ]);
         command.arg(&addr_file);
+        command.arg("--internal-addr-file");
+        command.arg(&internal_addr_file);
         command.env_remove("RVISOR_INGRESS_SIGNER_TOKEN");
         if let Some(token) = signer {
             command.args(["--ingress-signer-token", token]);
         }
         let mut child = ChildGuard(command.spawn().expect("spawn rvisor-infra-api"));
         let deadline = Instant::now() + Duration::from_secs(20);
-        let addr = loop {
-            if let Ok(contents) = fs::read_to_string(&addr_file) {
-                break contents.trim().parse().expect("API listen address");
+        let (addr, internal_addr) = loop {
+            if let Ok(contents) = fs::read_to_string(&addr_file)
+                && let Ok(int_contents) = fs::read_to_string(&internal_addr_file)
+            {
+                break (
+                    contents.trim().parse().expect("API listen address"),
+                    int_contents
+                        .trim()
+                        .parse()
+                        .expect("API internal listen address"),
+                );
             }
             if let Some(status) = child.0.try_wait().unwrap() {
                 panic!("API exited before writing its address: {status}");
@@ -142,6 +156,7 @@ impl LiveApi {
         };
         Self {
             addr,
+            internal_addr,
             _child: child,
             _dir: dir,
         }
@@ -154,8 +169,29 @@ impl LiveApi {
         key: Option<&str>,
         body: &str,
     ) -> (u16, String) {
+        self.request_to(self.addr, method, path, key, body)
+    }
+
+    pub fn internal_request(
+        &self,
+        method: &str,
+        path: &str,
+        key: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
+        self.request_to(self.internal_addr, method, path, key, body)
+    }
+
+    fn request_to(
+        &self,
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        key: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
         let timeout = Duration::from_secs(5);
-        let mut stream = TcpStream::connect_timeout(&self.addr, timeout).unwrap();
+        let mut stream = TcpStream::connect_timeout(&addr, timeout).unwrap();
         stream.set_read_timeout(Some(timeout)).unwrap();
         stream.set_write_timeout(Some(timeout)).unwrap();
         let authorization = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
@@ -163,7 +199,7 @@ impl LiveApi {
             stream,
             "{method} {path} HTTP/1.1\r\nHost: {}\r\n{authorization}\
              Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            self.addr,
+            addr,
             body.len()
         )
         .unwrap();
@@ -175,9 +211,9 @@ impl LiveApi {
     }
 
     pub fn router_token(&self, service: &str) -> String {
-        let (status, body) = self.request(
+        let (status, body) = self.internal_request(
             "POST",
-            &format!("/v1/internal/services/{service}/router-tokens"),
+            &format!("/internal/v1/services/{service}/router-tokens"),
             Some(ADMIN),
             r#"{"tenant_id":100}"#,
         );
@@ -202,9 +238,9 @@ impl LiveApi {
     }
 
     pub fn tenant_key(&self) -> String {
-        let (status, body) = self.request(
+        let (status, body) = self.internal_request(
             "POST",
-            "/v1/tenants",
+            "/internal/v1/tenants",
             Some(ADMIN),
             r#"{"tenant_id":100,"name":"location-test","issue_key":true}"#,
         );

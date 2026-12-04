@@ -35,20 +35,20 @@ use rvisor_infra_log::{JobState, stage_trace};
 use rvisor_protocol::constraints::JobSchedulingConstraints;
 use rvisor_protocol::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, JobCreateRequest, JobId, JobKind,
-    JobRuntime, JobTier, PreemptionOutcome, RECORD_VERSION, RequestId,
+    JobRuntime, JobTier, PreemptionOutcome, RECORD_VERSION,
 };
 
 use crate::constraints::{apply_constraints_selective, parse_scheduling_constraints_json};
-use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
+use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
-    DEFAULT_TENANT_ID, backend_unavailable_response, batch_start_deadline, create_deadline,
-    ensure_batch_tier_enabled, exit_reason_str, generate_request_id, get_non_null, now_unix_ms,
-    parse_job_id, parse_job_tier, parse_json_u32, parse_request_id, quota_denial_response,
-    request_id_conflict, submit_routed_create,
+    backend_unavailable_response, batch_start_deadline, create_deadline,
+    derive_request_id_from_idempotency_key, ensure_batch_tier_enabled, exit_reason_str,
+    generate_request_id, get_non_null, now_unix_ms, parse_idempotency_key_header, parse_job_tier,
+    quota_denial_response, request_id_conflict, resolve_tenant_context, submit_routed_create,
 };
-use crate::spec::{format_blob_id_hex, looks_like_id, parse_blob_id_hex};
+use crate::spec::{looks_like_id, parse_blob_id_hex};
 use crate::tenancy::AuthIdentity;
 
 /// Default grace period before an unreferenced uploaded context expires (1 hour).
@@ -69,7 +69,7 @@ pub const DEFAULT_BUILD_CPU_MILLIS: u32 = DEFAULT_CPU_MILLIS;
 /// Default memory allocation (MiB) for an image build job when omitted.
 pub const DEFAULT_BUILD_MEMORY_MIB: u32 = DEFAULT_MEMORY_MIB;
 /// Default job tier for an image build job when omitted.
-pub const DEFAULT_BUILD_TIER: JobTier = JobTier::OnDemand;
+pub const DEFAULT_BUILD_TIER: JobTier = JobTier::Spot;
 /// Default scheduling deadline offset (ms) for an image build job when omitted.
 pub const DEFAULT_BUILD_DEADLINE_OFFSET_MS: u64 = DEFAULT_DEADLINE_OFFSET_MS;
 
@@ -78,7 +78,7 @@ const MAX_BUILD_ARGS: usize = 4096;
 const MAX_PLATFORM_VARIANT_LEN: usize = 64;
 
 const ALLOWED_SUBMIT_KEYS: &[&str] = &[
-    "context",
+    "context_id",
     "dockerfile_path",
     "build_args",
     "target_stage",
@@ -86,10 +86,7 @@ const ALLOWED_SUBMIT_KEYS: &[&str] = &[
     "platform",
     "base",
     "name",
-    "request_id",
     "tenant_id",
-    "cpu_millis",
-    "memory_mib",
     "vcpus",
     "vcpus_limit",
     "ram_mib",
@@ -99,9 +96,45 @@ const ALLOWED_SUBMIT_KEYS: &[&str] = &[
     "tier",
     "within_ms",
     "deadline_unix_ms",
-    "shape_class",
-    "policy_id",
 ];
+
+/// Bijectively encode a build `JobId` as `build-<20 Crockford base32>`.
+pub fn format_build_id(job_id: JobId) -> String {
+    let bits = (u128::from(job_id.shard) << 64) | u128::from(job_id.sequence);
+    rvisor_common::id::format_opaque_id(rvisor_common::id::ID_PREFIX_BUILD, bits)
+}
+
+/// Bijectively decode a `build-<20 Crockford base32>` ID back into its `JobId`.
+pub fn parse_build_id(raw: &str) -> Result<JobId, String> {
+    let bits = rvisor_common::id::parse_opaque_id(rvisor_common::id::ID_PREFIX_BUILD, raw)
+        .map_err(|err| format!("invalid build id: {err}"))?;
+    let shard =
+        u16::try_from(bits >> 64).map_err(|_| "invalid build id: shard out of range".to_owned())?;
+    let sequence = bits as u64;
+    Ok(JobId::new(shard, sequence))
+}
+
+/// Deterministically derive the opaque public `build-ctx-<20 Crockford base32>` ID for a context `BlobId`.
+pub fn format_build_context_id(blob_id: &BlobId) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.build-ctx-id.v1\0");
+    ctx.update(&blob_id.to_bytes());
+    let digest = ctx.finish();
+    let mut hash16 = [0u8; 16];
+    hash16.copy_from_slice(&digest.as_ref()[..16]);
+    rvisor_common::id::format_opaque_id_from_bytes(rvisor_common::id::ID_PREFIX_BUILD_CTX, &hash16)
+}
+
+/// Deterministically derive the opaque public `image-<20 Crockford base32>` ID for an output image `BlobId`.
+pub fn format_image_id(blob_id: &BlobId) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.image-id.v1\0");
+    ctx.update(&blob_id.to_bytes());
+    let digest = ctx.finish();
+    let mut hash16 = [0u8; 16];
+    hash16.copy_from_slice(&digest.as_ref()[..16]);
+    rvisor_common::id::format_opaque_id_from_bytes(rvisor_common::id::ID_PREFIX_IMAGE, &hash16)
+}
 
 const ALLOWED_PLATFORM_KEYS: &[&str] = &["os", "architecture", "variant"];
 
@@ -122,10 +155,12 @@ struct NamedCacheEntry {
 #[derive(Debug, Default)]
 struct ImageBuildState {
     contexts: HashMap<u64, HashMap<BlobId, ContextRecord>>,
+    context_ids: HashMap<(u64, String), BlobId>,
     named_cache: HashMap<u64, HashMap<String, NamedCacheEntry>>,
     job_names: HashMap<JobId, (u64, Option<String>)>,
     tenant_job_order: HashMap<u64, VecDeque<JobId>>,
     built_images: HashMap<u64, HashSet<BlobId>>,
+    image_ids: HashMap<(u64, String), BlobId>,
     tenant_image_order: HashMap<u64, VecDeque<BlobId>>,
 }
 
@@ -270,14 +305,28 @@ impl ImageBuildStore {
         let grace = self.inner.context_grace_ms;
         let cap = self.inner.max_contexts_per_tenant;
         let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        let tenant_map = guard.contexts.entry(tenant_id).or_default();
+        let state = &mut *guard;
+        let opaque_id = format_build_context_id(&context_id);
+        let tenant_map = state.contexts.entry(tenant_id).or_default();
         if let Some(rec) = tenant_map.get_mut(&context_id) {
             rec.uploaded_at_ms = now;
+            state.context_ids.insert((tenant_id, opaque_id), context_id);
             return Ok(());
         }
         if tenant_map.len() >= cap {
-            tenant_map
-                .retain(|_, rec| rec.referenced || now.saturating_sub(rec.uploaded_at_ms) < grace);
+            let mut expired = Vec::new();
+            tenant_map.retain(|blob_id, rec| {
+                let keep = rec.referenced || now.saturating_sub(rec.uploaded_at_ms) < grace;
+                if !keep {
+                    expired.push(*blob_id);
+                }
+                keep
+            });
+            for blob_id in expired {
+                state
+                    .context_ids
+                    .remove(&(tenant_id, format_build_context_id(&blob_id)));
+            }
         }
         if tenant_map.len() >= cap {
             return Err(ImageBuildStoreError::TooManyContexts { limit: cap });
@@ -289,9 +338,34 @@ impl ImageBuildStore {
                 referenced: false,
             },
         );
+        state.context_ids.insert((tenant_id, opaque_id), context_id);
         Ok(())
     }
 
+    pub(crate) fn resolve_context_id(
+        &self,
+        tenant_id: u64,
+        opaque_context_id: &str,
+    ) -> Result<BlobId, ContextCheckError> {
+        let now = (self.inner.clock)();
+        let grace = self.inner.context_grace_ms;
+        let guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(&blob_id) = guard
+            .context_ids
+            .get(&(tenant_id, opaque_context_id.to_owned()))
+        else {
+            return Err(ContextCheckError::NotFound);
+        };
+        let Some(rec) = guard.contexts.get(&tenant_id).and_then(|m| m.get(&blob_id)) else {
+            return Err(ContextCheckError::NotFound);
+        };
+        if !rec.referenced && now.saturating_sub(rec.uploaded_at_ms) >= grace {
+            return Err(ContextCheckError::Expired);
+        }
+        Ok(blob_id)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn check_context(
         &self,
         tenant_id: u64,
@@ -398,6 +472,10 @@ impl ImageBuildStore {
             .entry(owner_tenant_id)
             .or_default()
             .insert(receipt.image);
+        state.image_ids.insert(
+            (owner_tenant_id, format_image_id(&receipt.image)),
+            receipt.image,
+        );
         if newly_owned {
             let order = state.tenant_image_order.entry(owner_tenant_id).or_default();
             order.push_back(receipt.image);
@@ -406,6 +484,9 @@ impl ImageBuildStore {
                     && let Some(set) = state.built_images.get_mut(&owner_tenant_id)
                 {
                     set.remove(&evicted);
+                    state
+                        .image_ids
+                        .remove(&(owner_tenant_id, format_image_id(&evicted)));
                 }
             }
         }
@@ -447,6 +528,22 @@ impl ImageBuildStore {
             .built_images
             .get(&tenant_id)
             .is_some_and(|set| set.contains(&image))
+    }
+
+    pub(crate) fn resolve_built_image(&self, tenant_id: u64, opaque_id: &str) -> Option<BlobId> {
+        let guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .image_ids
+            .get(&(tenant_id, opaque_id.to_owned()))
+            .copied()
+    }
+
+    pub(crate) fn resolve_built_image_any(&self, opaque_id: &str) -> Option<BlobId> {
+        let guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .image_ids
+            .iter()
+            .find_map(|((_, id), blob)| (id == opaque_id).then_some(*blob))
     }
 }
 
@@ -511,7 +608,7 @@ enum ParsedBase {
 }
 
 struct ParsedSubmitRequest {
-    context: BlobId,
+    context_id: String,
     dockerfile_path: String,
     build_args: BTreeMap<String, String>,
     target_stage: Option<String>,
@@ -519,7 +616,7 @@ struct ParsedSubmitRequest {
     platform: TargetPlatform,
     base: Option<ParsedBase>,
     name: Option<String>,
-    request_id: Option<RequestId>,
+    idempotency_key: Option<String>,
     tenant_id: Option<u64>,
     tier: JobTier,
     within_ms: Option<u64>,
@@ -528,8 +625,6 @@ struct ParsedSubmitRequest {
     explicit_vcpus: bool,
     explicit_ram_mib: bool,
     scheduling_constraints: Option<JobSchedulingConstraints>,
-    shape_class: u32,
-    policy_id: u32,
     deadline_unix_ms: Option<u64>,
 }
 
@@ -545,7 +640,7 @@ fn handle_submit_image_build(
             501,
             "Not Implemented",
             "blob_store_unavailable",
-            "this API has no blob store configured for image builds (start with --blob-dir)",
+            "image builds are not enabled on this server",
         );
     };
 
@@ -558,26 +653,9 @@ fn handle_submit_image_build(
         return resp;
     }
 
-    let effective_tenant_id = match auth {
-        AuthIdentity::Tenant(auth_tid) => {
-            if let Some(req_tid) = parsed.tenant_id
-                && req_tid != auth_tid
-            {
-                return HttpResponse::error(
-                    true,
-                    403,
-                    "Forbidden",
-                    "tenant_mismatch",
-                    &format!(
-                        "API key belongs to tenant {auth_tid}, cannot submit build for tenant {req_tid}"
-                    ),
-                );
-            }
-            auth_tid
-        }
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => {
-            parsed.tenant_id.unwrap_or(DEFAULT_TENANT_ID)
-        }
+    let effective_tenant_id = match resolve_tenant_context(auth, req, parsed.tenant_id) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
     };
 
     let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
@@ -586,21 +664,18 @@ fn handle_submit_image_build(
         Err(resp) => return resp,
     };
 
-    match state
+    let context_blob = match state
         .image_builds
-        .check_context(effective_tenant_id, parsed.context)
+        .resolve_context_id(effective_tenant_id, &parsed.context_id)
     {
-        Ok(()) => {}
+        Ok(blob_id) => blob_id,
         Err(ContextCheckError::NotFound) => {
             return HttpResponse::error(
                 true,
                 404,
                 "Not Found",
                 "context_not_found",
-                &format!(
-                    "build context `{}` not found",
-                    format_blob_id_hex(&parsed.context)
-                ),
+                &format!("build context `{}` not found", parsed.context_id),
             );
         }
         Err(ContextCheckError::Expired) => {
@@ -611,13 +686,13 @@ fn handle_submit_image_build(
                 "context_expired",
                 &format!(
                     "build context `{}` expired before a build referenced it; upload it again",
-                    format_blob_id_hex(&parsed.context)
+                    parsed.context_id
                 ),
             );
         }
-    }
+    };
 
-    match specs.blob_store().head(&parsed.context) {
+    match specs.blob_store().head(&context_blob) {
         Ok(Some(_)) => {}
         Ok(None) => {
             return HttpResponse::error(
@@ -625,17 +700,14 @@ fn handle_submit_image_build(
                 404,
                 "Not Found",
                 "context_not_found",
-                &format!(
-                    "build context `{}` not found in blob store",
-                    format_blob_id_hex(&parsed.context)
-                ),
+                &format!("build context `{}` not found", parsed.context_id),
             );
         }
         Err(err) => return blob_store_unavailable(&err),
     }
 
     let caller_spec = ImageBuildSpec {
-        context_blob: parsed.context,
+        context_blob,
         base_image,
         dockerfile_path: parsed.dockerfile_path,
         build_args: parsed.build_args,
@@ -666,13 +738,20 @@ fn handle_submit_image_build(
         }
     };
 
-    let request_id = parsed.request_id.unwrap_or_else(generate_request_id);
+    let request_id = match parsed.idempotency_key {
+        Some(ref key) => derive_request_id_from_idempotency_key(
+            effective_tenant_id,
+            "POST /v1/image-builds",
+            key,
+        ),
+        None => generate_request_id(),
+    };
     let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: hash_index(&[]).tag,
         kind: JobKind::ImageBuild,
         runtime: JobRuntime::Rvisor,
-        shape_class: parsed.shape_class,
+        shape_class: 0,
         tenant_id: effective_tenant_id,
         request_id,
         manifest_digest: [0u8; 32],
@@ -686,7 +765,7 @@ fn handle_submit_image_build(
             PreemptionOutcome::Terminate,
             false,
         ),
-        policy_id: parsed.policy_id,
+        policy_id: 0,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms,
@@ -832,7 +911,7 @@ fn handle_submit_image_build(
 
     state
         .image_builds
-        .mark_context_referenced(effective_tenant_id, parsed.context);
+        .mark_context_referenced(effective_tenant_id, context_blob);
     state
         .image_builds
         .record_job_name(outcome.job_id, effective_tenant_id, parsed.name);
@@ -847,16 +926,19 @@ fn handle_submit_image_build(
     };
 
     let mut obj = JsonObject::new();
-    obj.insert("job_id".into(), JsonValue::from(outcome.job_id.to_string()));
+    obj.insert(
+        "id".into(),
+        JsonValue::from(format_build_id(outcome.job_id)),
+    );
     obj.insert("state".into(), JsonValue::from(state_str));
     HttpResponse::json(202, "Accepted", &JsonValue::Object(obj))
 }
 
 fn handle_get_image_build(id_str: &str, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
-    let job_id = match parse_job_id(id_str) {
+    let job_id = match parse_build_id(id_str) {
         Ok(id) => id,
         Err(msg) => {
-            return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg);
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_build_id", &msg);
         }
     };
 
@@ -865,13 +947,14 @@ fn handle_get_image_build(id_str: &str, auth: AuthIdentity, state: &ApiState) ->
         Err(err) => return backend_unavailable_response(&err, true),
     };
 
+    let build_id = format_build_id(job_id);
     let not_found = || {
         HttpResponse::error(
             true,
             404,
             "Not Found",
             "not_found",
-            &format!("image build {} not found", job_id),
+            &format!("image build {} not found", build_id),
         )
     };
 
@@ -892,7 +975,7 @@ fn handle_get_image_build(id_str: &str, auth: AuthIdentity, state: &ApiState) ->
     }
 
     let mut obj = JsonObject::new();
-    obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
+    obj.insert("id".into(), JsonValue::from(build_id.as_str()));
     obj.insert("state".into(), JsonValue::from(status.state.as_str()));
 
     if let Some(exit) = status.exit {
@@ -939,10 +1022,7 @@ fn handle_get_image_build(id_str: &str, auth: AuthIdentity, state: &ApiState) ->
                         500,
                         "Internal Server Error",
                         "build_receipt_missing",
-                        &format!(
-                            "build receipt `{}` not found in blob store",
-                            format_blob_id_hex(&receipt_id)
-                        ),
+                        "build receipt not found",
                     );
                 }
                 Err(ImageError::Blob(
@@ -952,16 +1032,13 @@ fn handle_get_image_build(id_str: &str, auth: AuthIdentity, state: &ApiState) ->
                     | BlobError::Unauthorized(_)
                     | BlobError::InvalidConfig(_)),
                 )) => return blob_store_unavailable(&err),
-                Err(err) => {
+                Err(_) => {
                     return HttpResponse::error(
                         true,
                         500,
                         "Internal Server Error",
                         "invalid_build_receipt",
-                        &format!(
-                            "build result `{}` is not a valid build receipt: {err}",
-                            format_blob_id_hex(&receipt_id)
-                        ),
+                        "build result is not a valid build receipt",
                     );
                 }
             };
@@ -971,12 +1048,8 @@ fn handle_get_image_build(id_str: &str, auth: AuthIdentity, state: &ApiState) ->
                 .record_build_success(job_id, create_req.tenant_id, &receipt);
 
             obj.insert(
-                "image".into(),
-                JsonValue::from(format_blob_id_hex(&receipt.image)),
-            );
-            obj.insert(
-                "result".into(),
-                JsonValue::from(format_blob_id_hex(&receipt_id)),
+                "image_id".into(),
+                JsonValue::from(format_image_id(&receipt.image)),
             );
             obj.insert(
                 "cache_hits".into(),
@@ -1016,12 +1089,13 @@ fn parse_submit_request(req: &HttpRequest) -> Result<ParsedSubmitRequest, HttpRe
         }
     }
 
-    let context_str = get_non_null(obj, "context")
-        .ok_or_else(|| invalid("missing required field `context`"))?
+    let context_str = get_non_null(obj, "context_id")
+        .ok_or_else(|| invalid("missing required field `context_id`"))?
         .as_str()
-        .ok_or_else(|| invalid("`context` must be a 66-hex blob id string"))?;
-    let context = parse_blob_id_hex(context_str)
-        .ok_or_else(|| invalid("`context` must be a 66-hex blob id string"))?;
+        .ok_or_else(|| invalid("`context_id` must be a `build-ctx-*` string"))?;
+    rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_BUILD_CTX, context_str)
+        .map_err(|err| invalid(&format!("invalid `context_id`: {err}")))?;
+    let context_id = context_str.to_owned();
 
     let dockerfile_path = match get_non_null(obj, "dockerfile_path") {
         Some(v) => {
@@ -1095,31 +1169,7 @@ fn parse_submit_request(req: &HttpRequest) -> Result<ParsedSubmitRequest, HttpRe
         None => None,
     };
 
-    let mut request_id = match get_non_null(obj, "request_id") {
-        Some(v) => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| invalid("`request_id` must be a string"))?;
-            Some(parse_request_id(s).map_err(|m| invalid(&m))?)
-        }
-        None => None,
-    };
-    for hdr_key in req.headers_named("idempotency-key") {
-        let trimmed = trim_ascii_ows(hdr_key);
-        if !trimmed.is_empty() {
-            let parsed_hdr = parse_request_id(trimmed)
-                .map_err(|e| invalid(&format!("invalid Idempotency-Key: {e}")))?;
-            if let Some(existing) = request_id {
-                if existing != parsed_hdr {
-                    return Err(invalid(
-                        "conflicting `request_id` body field or duplicate `Idempotency-Key` headers",
-                    ));
-                }
-            } else {
-                request_id = Some(parsed_hdr);
-            }
-        }
-    }
+    let idempotency_key = parse_idempotency_key_header(req)?;
 
     let tenant_id = match get_non_null(obj, "tenant_id") {
         Some(v) => Some(
@@ -1147,41 +1197,15 @@ fn parse_submit_request(req: &HttpRequest) -> Result<ParsedSubmitRequest, HttpRe
         None => None,
     };
 
-    let explicit_vcpus = get_non_null(obj, "vcpus").is_some();
-    let cpu_millis = match get_non_null(obj, "cpu_millis") {
-        Some(v) => {
-            let n = parse_json_u32(v, "cpu_millis").map_err(|m| invalid(&m))?;
-            if n == 0 {
-                return Err(invalid("`cpu_millis` must be greater than zero"));
-            }
-            n
-        }
-        None => DEFAULT_BUILD_CPU_MILLIS,
-    };
+    let explicit_vcpus =
+        get_non_null(obj, "vcpus").is_some() || get_non_null(obj, "vcpus_limit").is_some();
+    let cpu_millis = DEFAULT_BUILD_CPU_MILLIS;
 
-    let explicit_ram_mib = get_non_null(obj, "ram_mib").is_some();
-    let memory_mib = match get_non_null(obj, "memory_mib") {
-        Some(v) => {
-            let n = parse_json_u32(v, "memory_mib").map_err(|m| invalid(&m))?;
-            if n == 0 {
-                return Err(invalid("`memory_mib` must be greater than zero"));
-            }
-            n
-        }
-        None => DEFAULT_BUILD_MEMORY_MIB,
-    };
+    let explicit_ram_mib =
+        get_non_null(obj, "ram_mib").is_some() || get_non_null(obj, "ram_mib_limit").is_some();
+    let memory_mib = DEFAULT_BUILD_MEMORY_MIB;
 
     let scheduling_constraints = parse_scheduling_constraints_json(obj).map_err(|m| invalid(&m))?;
-
-    let shape_class = match get_non_null(obj, "shape_class") {
-        Some(v) => parse_json_u32(v, "shape_class").map_err(|m| invalid(&m))?,
-        None => 0,
-    };
-
-    let policy_id = match get_non_null(obj, "policy_id") {
-        Some(v) => parse_json_u32(v, "policy_id").map_err(|m| invalid(&m))?,
-        None => 0,
-    };
 
     let deadline_unix_ms = match get_non_null(obj, "deadline_unix_ms") {
         Some(v) => Some(
@@ -1192,7 +1216,7 @@ fn parse_submit_request(req: &HttpRequest) -> Result<ParsedSubmitRequest, HttpRe
     };
 
     Ok(ParsedSubmitRequest {
-        context,
+        context_id,
         dockerfile_path,
         build_args,
         target_stage,
@@ -1200,7 +1224,7 @@ fn parse_submit_request(req: &HttpRequest) -> Result<ParsedSubmitRequest, HttpRe
         platform,
         base,
         name,
-        request_id,
+        idempotency_key,
         tenant_id,
         tier,
         within_ms,
@@ -1209,8 +1233,6 @@ fn parse_submit_request(req: &HttpRequest) -> Result<ParsedSubmitRequest, HttpRe
         explicit_vcpus,
         explicit_ram_mib,
         scheduling_constraints,
-        shape_class,
-        policy_id,
         deadline_unix_ms,
     })
 }
@@ -1505,12 +1527,16 @@ fn put_blob_idempotent(
     }
 }
 
-pub(crate) fn blob_store_unavailable(err: &BlobError) -> HttpResponse {
+pub(crate) fn blob_store_unavailable(_err: &BlobError) -> HttpResponse {
     HttpResponse::error(
         true,
         503,
         "Service Unavailable",
         "blob_store_unavailable",
-        &err.to_string(),
+        "blob store temporarily unavailable",
     )
 }
+
+#[cfg(test)]
+#[path = "image_builds_test.rs"]
+mod tests;

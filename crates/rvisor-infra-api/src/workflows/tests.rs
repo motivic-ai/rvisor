@@ -17,7 +17,7 @@ fn sample_input(name: &str) -> CreateWorkflowInput {
         max_retries: 3,
         timeout_ms: 60_000,
         enabled: true,
-        tier: JobTier::OnDemand,
+        tier: JobTier::Spot,
         runtime: JobRuntime::Rvisor,
     }
 }
@@ -337,9 +337,15 @@ fn runs_and_steps_carry_the_jobs_that_drove_them() {
         store.claim_runner(10, "etl", run_id, b, 0, 1_003),
         Err(WorkflowError::InvalidInput(_))
     ));
+    let missing_run =
+        rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_WF_RUN, 999_999);
+    assert!(matches!(
+        store.claim_runner(10, "etl", &missing_run, b, 1, 1_003),
+        Err(WorkflowError::NotFound(_))
+    ));
     assert!(matches!(
         store.claim_runner(10, "etl", "run-missing", b, 1, 1_003),
-        Err(WorkflowError::NotFound(_))
+        Err(WorkflowError::InvalidInput(_))
     ));
 
     // A takeover, after which the first runner's claim is stale.
@@ -518,4 +524,60 @@ fn store_generations_isolate_idempotency_quota_and_bound_history() {
     }
     let retained = store.list_runs(1, "recreated").expect("retained history");
     assert_eq!(retained.len(), MAX_HISTORICAL_RUNS_PER_WORKFLOW);
+}
+
+#[test]
+fn opaque_ids_and_public_json_strip_internal_step_fields() {
+    let store = WorkflowStore::new();
+    let def = store
+        .create_workflow(1, sample_input("opaque-wf"), 100)
+        .expect("create");
+    assert!(
+        rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_WF, &def.id).is_ok(),
+        "expected wf-* id, got {}",
+        def.id
+    );
+    let (run, _) = store.start_run(1, "opaque-wf", None, 101).expect("start");
+    assert!(
+        rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_WF_RUN, &run.run_id)
+            .is_ok(),
+        "expected wf-run-* id, got {}",
+        run.run_id
+    );
+    let (run, _) = store
+        .record_step(
+            1,
+            "opaque-wf",
+            &run.run_id,
+            "step-1",
+            StepCheckpointInput {
+                status: WorkflowStepStatus::Succeeded,
+                output_digest: Some("ab".repeat(32)),
+                error: None,
+                attempt: Some(2),
+                complete_run: None,
+                job_id: None,
+            },
+            102,
+        )
+        .expect("record step");
+    let def_json = super::json_codec::workflow_def_to_json(&def);
+    assert_eq!(
+        def_json
+            .as_object()
+            .unwrap()
+            .get("id")
+            .and_then(crate::json::JsonValue::as_str),
+        Some(def.id.as_str())
+    );
+    let run_json = super::json_codec::workflow_run_to_json(&run);
+    let steps = run_json
+        .as_object()
+        .unwrap()
+        .get("steps")
+        .and_then(crate::json::JsonValue::as_array)
+        .unwrap();
+    let step_obj = steps[0].as_object().unwrap();
+    assert!(!step_obj.contains_key("attempt"));
+    assert!(!step_obj.contains_key("output_digest"));
 }

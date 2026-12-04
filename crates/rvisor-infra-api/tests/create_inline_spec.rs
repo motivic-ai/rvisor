@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! `POST /v1/sandboxes` with `image`, `argv`, `env` and `tty` instead of `spec_digest`: the API
-//! composes the `ColdBootSpec`, writes it to its blob store and creates the job with its digest.
+//! `POST /v1/sandboxes` with `image`, `command`, `env` and `tty`: the API composes the
+//! `ColdBootSpec`, writes it to its blob store and creates the job with its digest.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -58,10 +58,14 @@ impl Resp {
 }
 
 fn post(addr: SocketAddr, body: &str) -> Resp {
-    post_as(addr, "", body)
+    post_idem(addr, "", "", body)
 }
 
 fn post_as(addr: SocketAddr, key: &str, body: &str) -> Resp {
+    post_idem(addr, key, "", body)
+}
+
+fn post_idem(addr: SocketAddr, key: &str, idem_key: &str, body: &str) -> Resp {
     let mut stream = TcpStream::connect(addr).expect("connect to API");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -71,8 +75,13 @@ fn post_as(addr: SocketAddr, key: &str, body: &str) -> Resp {
     } else {
         format!("Authorization: Bearer {key}\r\n")
     };
+    let idem = if idem_key.is_empty() {
+        String::new()
+    } else {
+        format!("Idempotency-Key: {idem_key}\r\n")
+    };
     let req = format!(
-        "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\n{auth}Accept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\n{auth}{idem}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).expect("write request");
@@ -155,9 +164,13 @@ fn unhex32(s: &str) -> [u8; 32] {
 }
 
 fn spec_id(digest_hex: &str) -> BlobId {
+    spec_id_bytes(unhex32(digest_hex))
+}
+
+fn spec_id_bytes(digest: [u8; 32]) -> BlobId {
     BlobId {
         tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-        digest: unhex32(digest_hex),
+        digest,
     }
 }
 
@@ -225,6 +238,10 @@ impl Stack {
         self.api.local_addr()
     }
 
+    fn internal_addr(&self) -> SocketAddr {
+        self.api.internal_addr()
+    }
+
     fn image_hex(&self) -> String {
         hex(&self.image.to_bytes())
     }
@@ -240,19 +257,22 @@ fn inline_create_by_alias_writes_the_spec_and_creates_with_its_digest() {
     let stack = Stack::start(true);
     let r = post(
         stack.addr(),
-        r#"{"image":"ubuntu","argv":["/bin/bash","-l"],"env":{"TERM":"xterm","LANG":"C.UTF-8"},"tty":true}"#,
+        r#"{"image":"ubuntu","command":["/bin/bash","-l"],"env":{"TERM":"xterm","LANG":"C.UTF-8"},"tty":true}"#,
     );
     assert_eq!(r.status, 201, "{}", r.body);
     let job = r.field("job_id").unwrap().to_owned();
-    let digest = r
-        .field("spec_digest")
-        .expect("spec_digest in view")
-        .to_owned();
-    assert_eq!(stack.recorded_spec(&job), unhex32(&digest));
+    assert_eq!(
+        r.field("spec_digest"),
+        None,
+        "public view omits spec_digest: {}",
+        r.body
+    );
+    let digest = stack.recorded_spec(&job);
+    assert_ne!(digest, [0u8; 32], "log record holds composed spec digest");
 
     let spec = stack
         .store
-        .get_cold_boot_spec(&spec_id(&digest))
+        .get_cold_boot_spec(&spec_id_bytes(digest))
         .expect("spec in the blob dir");
     assert_eq!(
         spec,
@@ -267,14 +287,21 @@ fn inline_create_by_alias_writes_the_spec_and_creates_with_its_digest() {
 
     let g = get(stack.addr(), &format!("/v1/sandboxes/{job}"));
     assert_eq!(g.status, 200, "{}", g.body);
-    assert_eq!(g.field("spec_digest"), Some(digest.as_str()));
+    assert_eq!(g.field("job_id"), Some(job.as_str()));
+    assert_eq!(
+        g.field("spec_digest"),
+        None,
+        "public GET view omits spec_digest: {}",
+        g.body
+    );
 }
 
 #[test]
 fn a_function_revision_takes_what_its_replicas_run_as_a_sandbox_create_does() {
     let stack = Stack::start_with_key(true, Some(ADMIN_KEY));
     let addr = stack.addr();
-    // Every `spec_digest` in a response: the pool's and each retained revision's.
+    let internal = stack.internal_addr();
+    // Every `spec_digest` in an internal functions listing: current and draining revisions.
     let digests = |r: &Resp| -> Vec<String> {
         r.body
             .split("\"spec_digest\":\"")
@@ -293,120 +320,155 @@ fn a_function_revision_takes_what_its_replicas_run_as_a_sandbox_create_does() {
         addr,
         "POST",
         "/v1/functions",
-        r#"{"name":"add","queue_object_id":7,"image":"ubuntu","argv":["python3","-m","rvisor.replica"],"env":{"B":"2","A":"1"}}"#,
+        r#"{"name":"add","image":"ubuntu","command":["python3","-m","rvisor.replica"],"env":{"B":"2","A":"1"}}"#,
     );
     assert_eq!(created.status, 201, "{}", created.body);
-    let first = digests(&created)[0].clone();
+    assert_eq!(created.field("image"), Some("ubuntu"));
+    assert_eq!(
+        created.field("spec_digest"),
+        None,
+        "public function view omits spec_digest: {}",
+        created.body
+    );
+    let listed1 = send(internal, "GET", "/internal/v1/functions", "");
+    assert_eq!(listed1.status, 200, "{}", listed1.body);
+    let first = digests(&listed1)[0].clone();
     assert_eq!(
         spec_at(&first),
         ColdBootSpec {
             image: stack.image,
             argv: vec!["python3".into(), "-m".into(), "rvisor.replica".into()],
-            env: vec!["A=1".into(), "B=2".into()],
+            env: vec![
+                "A=1".into(),
+                "B=2".into(),
+                "RVISOR_FUNCTION_QUEUE=fn/add/rev/1".into(),
+            ],
             tty: false,
             options: Default::default(),
         }
     );
-    assert_eq!(created.field("image"), Some("ubuntu"));
 
     let patched = send(
         addr,
         "PATCH",
         "/v1/functions/add",
-        r#"{"queue_object_id":8,"image":"ubuntu","argv":["python3","-m","rvisor.replica"],"env":{"A":"3"}}"#,
+        r#"{"image":"ubuntu","command":["python3","-m","rvisor.replica"],"env":{"A":"3"}}"#,
     );
     assert_eq!(patched.status, 200, "{}", patched.body);
-    let second = digests(&patched)
+    assert_eq!(patched.field("spec_digest"), None, "{}", patched.body);
+    let listed2 = send(internal, "GET", "/internal/v1/functions", "");
+    assert_eq!(listed2.status, 200, "{}", listed2.body);
+    let second = digests(&listed2)
         .into_iter()
         .find(|d| *d != first)
         .expect("the new revision has a spec of its own");
-    assert_eq!(spec_at(&second).env, vec!["A=3".to_owned()]);
+    assert_eq!(
+        spec_at(&second).env,
+        vec![
+            "A=3".to_owned(),
+            "RVISOR_FUNCTION_QUEUE=fn/add/rev/2".to_owned(),
+        ]
+    );
 
     let blobs = index_blobs(&stack.store);
     for (method, path, body, status, error) in [
         (
             "POST",
             "/v1/functions",
-            r#"{"name":"both","queue_object_id":9,"image":"ubuntu","argv":["x"],"spec_digest":"00"}"#,
+            r#"{"name":"both","image":"ubuntu","command":["x"],"spec_digest":"00"}"#,
             400,
             "invalid_request",
         ),
         (
             "POST",
             "/v1/functions",
-            r#"{"name":"no-argv","queue_object_id":9,"image":"ubuntu","env":{"A":"1"}}"#,
+            r#"{"name":"legacy-argv","image":"ubuntu","argv":["x"]}"#,
             400,
             "invalid_request",
         ),
         (
             "POST",
             "/v1/functions",
-            r#"{"name":"no-image","queue_object_id":9,"argv":["x"]}"#,
+            r#"{"name":"caller-queue","queue_object_id":9,"image":"ubuntu","command":["x"]}"#,
             400,
             "invalid_request",
         ),
         (
             "POST",
             "/v1/functions",
-            r#"{"name":"unknown","queue_object_id":9,"image":"nope","argv":["x"]}"#,
+            r#"{"name":"no-command","image":"ubuntu","env":{"A":"1"}}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"no-image","command":["x"]}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"unknown","image":"nope","command":["x"]}"#,
             400,
             "unknown_image",
         ),
         (
             "PATCH",
             "/v1/functions/add",
-            r#"{"queue_object_id":10,"argv":["x"]}"#,
+            r#"{"command":["x"]}"#,
             400,
             "invalid_request",
         ),
         (
             "PATCH",
             "/v1/functions/add",
-            r#"{"queue_object_id":10,"spec_digest":null,"image":"ubuntu","argv":["unique-null-patch"]}"#,
+            r#"{"spec_digest":null,"image":"ubuntu","command":["unique-null-patch"]}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "PATCH",
+            "/v1/functions/add",
+            r#"{"queue_object_id":14,"image":"ubuntu","command":["unique-patch-queue"]}"#,
             400,
             "invalid_request",
         ),
         (
             "POST",
             "/v1/functions",
-            r#"{"name":"bad-tier","queue_object_id":11,"image":"ubuntu","argv":["unique-bad-tier"],"tier":"general"}"#,
+            r#"{"name":"bad-tier","image":"ubuntu","command":["unique-bad-tier"],"tier":"general"}"#,
             400,
             "invalid_request",
         ),
         (
             "POST",
             "/v1/functions",
-            r#"{"name":"bad-bounds","queue_object_id":11,"image":"ubuntu","argv":["unique-bad-bounds"],"min_replicas":2,"max_replicas":1}"#,
+            r#"{"name":"bad-bounds","image":"ubuntu","command":["unique-bad-bounds"],"min_replicas":2,"max_replicas":1}"#,
             400,
             "invalid_request",
         ),
         (
             "POST",
             "/v1/functions",
-            r#"{"name":"","queue_object_id":12,"image":"ubuntu","argv":["unique-bad-name"]}"#,
+            r#"{"name":"","image":"ubuntu","command":["unique-bad-name"]}"#,
             400,
             "invalid_request",
         ),
         (
             "POST",
             "/v1/functions",
-            r#"{"name":"add","queue_object_id":13,"image":"ubuntu","argv":["unique-dup-pool"]}"#,
+            r#"{"name":"add","image":"ubuntu","command":["unique-dup-pool"]}"#,
             409,
             "already_exists",
         ),
         (
             "PATCH",
             "/v1/functions/does-not-exist",
-            r#"{"queue_object_id":14,"image":"ubuntu","argv":["unique-missing-pool"]}"#,
+            r#"{"image":"ubuntu","command":["unique-missing-pool"]}"#,
             404,
             "not_found",
-        ),
-        (
-            "PATCH",
-            "/v1/functions/add",
-            r#"{"image":"ubuntu","argv":["unique-no-new-queue"]}"#,
-            400,
-            "invalid_request",
         ),
     ] {
         let r = send(addr, method, path, body);
@@ -422,7 +484,10 @@ fn a_function_revision_takes_what_its_replicas_run_as_a_sandbox_create_does() {
         blobs,
         "a refused request stored a spec"
     );
-    let after = send(addr, "GET", "/v1/functions/add", "");
+    let after_pub = send(addr, "GET", "/v1/functions/add", "");
+    assert_eq!(after_pub.status, 200, "{}", after_pub.body);
+    assert_eq!(after_pub.field("spec_digest"), None, "{}", after_pub.body);
+    let after = send(internal, "GET", "/internal/v1/functions", "");
     assert!(digests(&after).contains(&second), "{}", after.body);
 
     // Tenant key cannot pass a raw 66-hex blob id as `image` on POST /v1/functions.
@@ -434,9 +499,7 @@ fn a_function_revision_takes_what_its_replicas_run_as_a_sandbox_create_does() {
         &tenant_key,
         "POST",
         "/v1/functions",
-        &format!(
-            r#"{{"name":"raw-id","queue_object_id":15,"image":"{raw_id}","argv":["unique-tenant-raw"]}}"#
-        ),
+        &format!(r#"{{"name":"raw-id","image":"{raw_id}","command":["unique-tenant-raw"]}}"#),
     );
     assert_eq!(
         (tenant_raw.status, tenant_raw.error()),
@@ -456,7 +519,7 @@ fn a_function_revision_takes_what_its_replicas_run_as_a_sandbox_create_does() {
         bare.addr(),
         "POST",
         "/v1/functions",
-        r#"{"name":"add","queue_object_id":7,"image":"ubuntu","argv":["x"]}"#,
+        r#"{"name":"add","image":"ubuntu","command":["x"]}"#,
     );
     assert_eq!(
         (r.status, r.error()),
@@ -467,38 +530,42 @@ fn a_function_revision_takes_what_its_replicas_run_as_a_sandbox_create_does() {
 }
 
 #[test]
-fn inline_create_by_raw_id_and_empty_argv_means_the_entrypoint() {
+fn inline_create_by_raw_id_and_empty_command_means_the_entrypoint() {
     let stack = Stack::start(true);
     let r = post(
         stack.addr(),
-        &format!(r#"{{"image":"{}","argv":[]}}"#, stack.image_hex()),
+        &format!(r#"{{"image":"{}","command":[]}}"#, stack.image_hex()),
     );
     assert_eq!(r.status, 201, "{}", r.body);
-    let digest = r.field("spec_digest").unwrap();
-    let spec = stack.store.get_cold_boot_spec(&spec_id(digest)).unwrap();
+    assert_eq!(r.field("spec_digest"), None, "{}", r.body);
+    let digest = stack.recorded_spec(r.field("job_id").unwrap());
+    let spec = stack
+        .store
+        .get_cold_boot_spec(&spec_id_bytes(digest))
+        .unwrap();
     assert_eq!(spec.image, stack.image);
     assert!(spec.argv.is_empty() && spec.env.is_empty() && !spec.tty);
 
     let by_alias = post(stack.addr(), r#"{"image":"ubuntu","tty":false}"#);
     assert_eq!(by_alias.status, 201, "{}", by_alias.body);
-    assert_eq!(by_alias.field("spec_digest"), Some(digest));
+    assert_eq!(by_alias.field("spec_digest"), None, "{}", by_alias.body);
+    assert_eq!(
+        stack.recorded_spec(by_alias.field("job_id").unwrap()),
+        digest
+    );
 }
 
 #[test]
-fn form_body_takes_the_same_fields() {
+fn form_body_is_rejected_on_json_only_public_api() {
     let stack = Stack::start(true);
     let r = post(
         stack.addr(),
-        "image=ubuntu\nargv=[\"/bin/sh\",\"-c\",\"true\"]\nenv={\"A\":\"1\"}\ntty=true\n",
+        "image=ubuntu\ncommand=[\"/bin/sh\",\"-c\",\"true\"]\nenv={\"A\":\"1\"}\ntty=true\n",
     );
-    assert_eq!(r.status, 201, "{}", r.body);
-    let spec = stack
-        .store
-        .get_cold_boot_spec(&spec_id(r.field("spec_digest").unwrap()))
-        .unwrap();
-    assert_eq!(spec.argv, ["/bin/sh", "-c", "true"]);
-    assert_eq!(spec.env, ["A=1"]);
-    assert!(spec.tty);
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(r.error(), Some("invalid_request"));
+    assert!(stack.log.list_jobs().is_empty());
+    assert!(stack.store.list(Some(BlobClass::Index)).unwrap().is_empty());
 }
 
 #[test]
@@ -506,59 +573,58 @@ fn image_alone_is_a_label_and_resolves_nothing() {
     for with_store in [false, true] {
         let stack = Stack::start(with_store);
         let digest = "ab".repeat(32);
-        let r = post(
+        let rejected = post(
             stack.addr(),
             &format!(r#"{{"image":"no-such-alias","spec_digest":"{digest}"}}"#),
         );
-        assert_eq!(r.status, 201, "{}", r.body);
-        assert_eq!(r.field("spec_digest"), Some(digest.as_str()));
+        assert_eq!(rejected.status, 400, "{}", rejected.body);
+        assert_eq!(rejected.error(), Some("invalid_request"));
         let bare = post(stack.addr(), r#"{"image":"alpine:3.20"}"#);
         assert_eq!(bare.status, 201, "{}", bare.body);
         assert_eq!(bare.field("spec_digest"), None);
+        assert_eq!(
+            stack.recorded_spec(bare.field("job_id").unwrap()),
+            [0u8; 32]
+        );
     }
 }
 
 #[test]
 fn retry_of_the_same_inline_request_is_the_same_job_and_a_different_one_conflicts() {
     let stack = Stack::start(true);
-    let rid = "00112233445566778899aabbccddeeff";
-    let body =
-        format!(r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/bash"],"tty":true}}"#);
-    let first = post(stack.addr(), &body);
+    let key1 = "inline-idem-key-1";
+    let body = r#"{"image":"ubuntu","command":["/bin/bash"],"tty":true}"#;
+    let first = post_idem(stack.addr(), "", key1, body);
     assert_eq!(first.status, 201, "{}", first.body);
-    let again = post(stack.addr(), &body);
-    assert_eq!(again.status, 200, "{}", again.body);
-    assert_eq!(again.field("job_id"), first.field("job_id"));
-    assert_eq!(again.field("spec_digest"), first.field("spec_digest"));
+    let job1 = first.field("job_id").unwrap().to_owned();
+    let spec1 = stack.recorded_spec(&job1);
 
-    let other =
-        format!(r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/sh"],"tty":true}}"#);
-    let conflict = post(stack.addr(), &other);
+    let again = post_idem(stack.addr(), "", key1, body);
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.field("job_id"), Some(job1.as_str()));
+    assert_eq!(stack.recorded_spec(&job1), spec1);
+
+    let other = r#"{"image":"ubuntu","command":["/bin/sh"],"tty":true}"#;
+    let conflict = post_idem(stack.addr(), "", key1, other);
     assert_eq!(conflict.status, 409, "{}", conflict.body);
     assert_eq!(conflict.error(), Some("request_id_conflict"));
 
-    let as_digest = format!(
-        r#"{{"request_id":"{rid}","spec_digest":"{}"}}"#,
-        first.field("spec_digest").unwrap()
+    // Legacy `request_id` in body is rejected.
+    let legacy = post(
+        stack.addr(),
+        r#"{"request_id":"00112233445566778899aabbccddeeff","image":"ubuntu","command":["/bin/bash"]}"#,
     );
-    let same_by_digest = post(stack.addr(), &as_digest);
-    assert_eq!(same_by_digest.status, 200, "{}", same_by_digest.body);
-    assert_eq!(same_by_digest.field("job_id"), first.field("job_id"));
+    assert_eq!(legacy.status, 400, "{}", legacy.body);
+    assert_eq!(legacy.error(), Some("invalid_request"));
 
-    let rid2 = "ffeeddccbbaa99887766554433221100";
-    let d1 = format!(
-        r#"{{"request_id":"{rid2}","spec_digest":"{}"}}"#,
-        "11".repeat(32)
-    );
-    let d2 = format!(
-        r#"{{"request_id":"{rid2}","spec_digest":"{}"}}"#,
-        "22".repeat(32)
-    );
-    assert_eq!(post(stack.addr(), &d1).status, 201);
-    assert_eq!(post(stack.addr(), &d1).status, 200);
-    let digest_conflict = post(stack.addr(), &d2);
-    assert_eq!(digest_conflict.status, 409, "{}", digest_conflict.body);
-    assert_eq!(digest_conflict.error(), Some("request_id_conflict"));
+    let key2 = "inline-idem-key-2";
+    let c1 = r#"{"image":"ubuntu","command":["/bin/sh"]}"#;
+    let c2 = r#"{"image":"ubuntu","command":["/bin/ls"]}"#;
+    assert_eq!(post_idem(stack.addr(), "", key2, c1).status, 201);
+    assert_eq!(post_idem(stack.addr(), "", key2, c1).status, 200);
+    let cmd_conflict = post_idem(stack.addr(), "", key2, c2);
+    assert_eq!(cmd_conflict.status, 409, "{}", cmd_conflict.body);
+    assert_eq!(cmd_conflict.error(), Some("request_id_conflict"));
     assert_eq!(stack.log.list_jobs().len(), 2);
 }
 
@@ -571,7 +637,16 @@ fn refusals() {
     let big = "x".repeat(MAX_INLINE_SPEC_BYTES);
     let cases: Vec<(String, &str)> = vec![
         (
-            format!(r#"{{"image":"ubuntu","argv":[],"spec_digest":"{digest}"}}"#),
+            r#"{"image":"ubuntu","argv":["/bin/sh"]}"#.into(),
+            "invalid_request",
+        ),
+        (
+            r#"{"request_id":"00112233445566778899aabbccddeeff","image":"ubuntu","command":[]}"#
+                .into(),
+            "invalid_request",
+        ),
+        (
+            format!(r#"{{"image":"ubuntu","command":[],"spec_digest":"{digest}"}}"#),
             "invalid_request",
         ),
         (
@@ -582,30 +657,30 @@ fn refusals() {
             r#"{"image":"ubuntu","env":{},"mode":"resume","job_id":"job-0000000000000001"}"#.into(),
             "invalid_request",
         ),
-        (r#"{"argv":["/bin/sh"]}"#.into(), "invalid_request"),
+        (r#"{"command":["/bin/sh"]}"#.into(), "invalid_request"),
         (
-            format!(r#"{{"image":"{digest}","argv":[]}}"#),
+            format!(r#"{{"image":"{digest}","command":[]}}"#),
             "invalid_request",
         ),
         (
-            format!(r#"{{"image":"ff{digest}","argv":[]}}"#),
+            format!(r#"{{"image":"ff{digest}","command":[]}}"#),
             "invalid_request",
         ),
         (
-            format!(r#"{{"image":"{}","argv":[]}}"#, &id[..65]),
+            format!(r#"{{"image":"{}","command":[]}}"#, &id[..65]),
             "unknown_image",
         ),
-        (r#"{"image":"debian","argv":[]}"#.into(), "unknown_image"),
+        (r#"{"image":"debian","command":[]}"#.into(), "unknown_image"),
         (
-            r#"{"image":"ubuntu","argv":"/bin/sh"}"#.into(),
+            r#"{"image":"ubuntu","command":"/bin/sh"}"#.into(),
             "invalid_request",
         ),
         (
-            r#"{"image":"ubuntu","argv":[""]}"#.into(),
+            r#"{"image":"ubuntu","command":[""]}"#.into(),
             "invalid_request",
         ),
         (
-            r#"{"image":"ubuntu","argv":["/bin/sh\u0000"]}"#.into(),
+            r#"{"image":"ubuntu","command":["/bin/sh\u0000"]}"#.into(),
             "invalid_request",
         ),
         (
@@ -625,11 +700,11 @@ fn refusals() {
             "invalid_request",
         ),
         (
-            format!(r#"{{"image":"ubuntu","argv":[{}]}}"#, too_many.join(",")),
+            format!(r#"{{"image":"ubuntu","command":[{}]}}"#, too_many.join(",")),
             "invalid_request",
         ),
         (
-            format!(r#"{{"image":"ubuntu","argv":["{big}","y"]}}"#),
+            format!(r#"{{"image":"ubuntu","command":["{big}","y"]}}"#),
             "invalid_request",
         ),
     ];
@@ -652,9 +727,9 @@ fn an_alias_tells_nothing_a_raw_id_does_not() {
         .put_data(b"never stored here")
         .unwrap();
     let bodies = [
-        r#"{"image":"debian","argv":[]}"#.to_owned(),
-        r#"{"image":"gone","argv":[]}"#.to_owned(),
-        format!(r#"{{"image":"{}","argv":[]}}"#, hex(&missing.to_bytes())),
+        r#"{"image":"debian","command":[]}"#.to_owned(),
+        r#"{"image":"gone","command":[]}"#.to_owned(),
+        format!(r#"{{"image":"{}","command":[]}}"#, hex(&missing.to_bytes())),
     ];
     let answers: Vec<(u16, String)> = bodies
         .iter()
@@ -672,7 +747,7 @@ fn without_a_blob_store_inline_fields_are_refused() {
     let stack = Stack::start(false);
     let r = post(
         stack.addr(),
-        r#"{"image":"ubuntu","argv":["/bin/bash"],"tty":true}"#,
+        r#"{"image":"ubuntu","command":["/bin/bash"],"tty":true}"#,
     );
     assert_eq!(r.status, 501, "{}", r.body);
     assert_eq!(r.error(), Some("inline_spec_unavailable"));
@@ -681,7 +756,7 @@ fn without_a_blob_store_inline_fields_are_refused() {
 
 #[test]
 fn inline_fields_never_make_a_bare_job() {
-    let body = r#"{"runtime":"bare","image":"ubuntu","argv":["/bin/sh"]}"#;
+    let body = r#"{"runtime":"bare","image":"ubuntu","command":["/bin/sh"]}"#;
     let open = Stack::start(true);
     let r = post(open.addr(), body);
     assert_eq!(r.status, 403, "{}", r.body);
@@ -716,19 +791,21 @@ fn index_blobs(store: &LocalDirStore) -> usize {
 fn a_known_request_id_cannot_write_specs_past_the_rate_limit() {
     let (tenants, key) = tenant_registry(TierQuota::new(100, 1, 1 << 20).with_burst(1));
     let stack = Stack::build(true, Some("admin-key"), Some(tenants), None);
-    let rid = "0123456789abcdef0123456789abcdef";
-    let first = post_as(
+    let idem = "rate-limit-idem-1";
+    let first = post_idem(
         stack.addr(),
         &key,
-        &format!(r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/sh"]}}"#),
+        idem,
+        r#"{"image":"ubuntu","command":["/bin/sh"]}"#,
     );
     assert_eq!(first.status, 201, "{}", first.body);
     assert_eq!(index_blobs(&stack.store), 1);
 
-    let fresh = post_as(
+    let fresh = post_idem(
         stack.addr(),
         &key,
-        r#"{"request_id":"ffffffffffffffffffffffffffffffff","image":"ubuntu","argv":["/bin/ls"]}"#,
+        "rate-limit-idem-fresh",
+        r#"{"image":"ubuntu","command":["/bin/ls"]}"#,
     );
     assert_eq!(fresh.status, 429, "{}", fresh.body);
     assert_eq!(
@@ -739,20 +816,20 @@ fn a_known_request_id_cannot_write_specs_past_the_rate_limit() {
 
     let filler = "x".repeat(60 * 1024);
     for i in 0..40 {
-        let r = post_as(
+        let r = post_idem(
             stack.addr(),
             &key,
-            &format!(
-                r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/sh","{i}{filler}"]}}"#
-            ),
+            idem,
+            &format!(r#"{{"image":"ubuntu","command":["/bin/sh","{i}{filler}"]}}"#),
         );
         assert_eq!(r.status, 409, "{}", r.body);
         assert_eq!(r.error(), Some("request_id_conflict"));
     }
-    let same = post_as(
+    let same = post_idem(
         stack.addr(),
         &key,
-        &format!(r#"{{"request_id":"{rid}","image":"ubuntu","argv":["/bin/sh"]}}"#),
+        idem,
+        r#"{"image":"ubuntu","command":["/bin/sh"]}"#,
     );
     assert_eq!(same.status, 200, "{}", same.body);
     assert_eq!(index_blobs(&stack.store), 1, "a 409 wrote a spec");
@@ -764,7 +841,7 @@ fn a_known_request_id_cannot_write_specs_past_the_rate_limit() {
 fn a_tenant_names_images_by_alias_and_the_admin_by_raw_id() {
     let (tenants, key) = tenant_registry(TierQuota::unlimited());
     let stack = Stack::build(true, Some("admin-key"), Some(tenants), None);
-    let raw = format!(r#"{{"image":"{}","argv":[]}}"#, stack.image_hex());
+    let raw = format!(r#"{{"image":"{}","command":[]}}"#, stack.image_hex());
 
     let tenant_raw = post_as(stack.addr(), &key, &raw);
     assert_eq!(tenant_raw.status, 400, "{}", tenant_raw.body);
@@ -775,22 +852,22 @@ fn a_tenant_names_images_by_alias_and_the_admin_by_raw_id() {
     let tenant_missing_raw = post_as(
         stack.addr(),
         &key,
-        &format!(r#"{{"image":"{}","argv":[]}}"#, hex(&missing.to_bytes())),
+        &format!(r#"{{"image":"{}","command":[]}}"#, hex(&missing.to_bytes())),
     );
     assert_eq!(
         (tenant_missing_raw.status, &tenant_missing_raw.body),
         (tenant_raw.status, &tenant_raw.body),
         "a tenant learns nothing about a raw id"
     );
-    let tenant_alias = post_as(stack.addr(), &key, r#"{"image":"ubuntu","argv":[]}"#);
+    let tenant_alias = post_as(stack.addr(), &key, r#"{"image":"ubuntu","command":[]}"#);
     assert_eq!(tenant_alias.status, 201, "{}", tenant_alias.body);
 
     let admin_raw = post_as(stack.addr(), "admin-key", &raw);
     assert_eq!(admin_raw.status, 201, "{}", admin_raw.body);
     let answers: Vec<(u16, String)> = [
-        r#"{"image":"debian","argv":[]}"#.to_owned(),
-        r#"{"image":"gone","argv":[]}"#.to_owned(),
-        format!(r#"{{"image":"{}","argv":[]}}"#, hex(&missing.to_bytes())),
+        r#"{"image":"debian","command":[]}"#.to_owned(),
+        r#"{"image":"gone","command":[]}"#.to_owned(),
+        format!(r#"{{"image":"{}","command":[]}}"#, hex(&missing.to_bytes())),
     ]
     .iter()
     .map(|b| {
@@ -800,7 +877,7 @@ fn a_tenant_names_images_by_alias_and_the_admin_by_raw_id() {
     .collect();
     assert_eq!(answers[0].0, 400);
     assert!(answers.iter().all(|a| a == &answers[0]), "{answers:?}");
-    let tenant_unknown = post_as(stack.addr(), &key, r#"{"image":"debian","argv":[]}"#);
+    let tenant_unknown = post_as(stack.addr(), &key, r#"{"image":"debian","command":[]}"#);
     assert_eq!((tenant_unknown.status, tenant_unknown.body), answers[0]);
     assert_eq!(stack.log.list_jobs().len(), 2);
 }
@@ -845,17 +922,13 @@ fn a_store_failure_is_a_503_and_releases_the_quota() {
     let r = post_as(
         stack.addr(),
         &key,
-        r#"{"image":"ubuntu","argv":["/bin/sh"]}"#,
+        r#"{"image":"ubuntu","command":["/bin/sh"]}"#,
     );
     assert_eq!(r.status, 503, "{}", r.body);
     assert_eq!(r.error(), Some("spec_store_unavailable"));
     assert!(stack.log.list_jobs().is_empty());
 
-    let next = post_as(
-        stack.addr(),
-        &key,
-        &format!(r#"{{"spec_digest":"{}"}}"#, "ab".repeat(32)),
-    );
+    let next = post_as(stack.addr(), &key, r#"{"image":"alpine:3.20"}"#);
     assert_eq!(
         next.status, 201,
         "the 503 kept its quota slot: {}",
@@ -866,10 +939,10 @@ fn a_store_failure_is_a_503_and_releases_the_quota() {
 #[test]
 fn a_torn_spec_file_is_rewritten() {
     let stack = Stack::start(true);
-    let body = r#"{"image":"ubuntu","argv":["/bin/bash"],"tty":true}"#;
+    let body = r#"{"image":"ubuntu","command":["/bin/bash"],"tty":true}"#;
     let first = post(stack.addr(), body);
     assert_eq!(first.status, 201, "{}", first.body);
-    let id = spec_id(first.field("spec_digest").unwrap());
+    let id = spec_id_bytes(stack.recorded_spec(first.field("job_id").unwrap()));
     let good = stack.store.get(&id).unwrap();
     stack.store.put(&id, &good[..good.len() / 2]).unwrap();
 
@@ -929,12 +1002,13 @@ fn cli_blob_dir_and_image_alias() {
 
     let r = post(
         addr,
-        r#"{"image":"ubuntu","argv":["/bin/bash"],"tty":true}"#,
+        r#"{"image":"ubuntu","command":["/bin/bash"],"tty":true}"#,
     );
     assert_eq!(r.status, 201, "{}", r.body);
-    let spec = store
-        .get_cold_boot_spec(&spec_id(r.field("spec_digest").unwrap()))
-        .unwrap();
+    assert_eq!(r.field("spec_digest"), None, "{}", r.body);
+    let specs = store.list(Some(BlobClass::Index)).unwrap();
+    assert_eq!(specs.len(), 1, "expected one composed spec blob");
+    let spec = store.get_cold_boot_spec(&specs[0].0).unwrap();
     assert_eq!(spec.image, image);
     assert!(spec.tty);
 

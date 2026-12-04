@@ -48,13 +48,25 @@ pub fn parse_scheduling_constraints_str(
     parse_scheduling_constraints_json(obj)
 }
 
-/// Parse and validate [`JobSchedulingConstraints`] from a parsed `POST /v1/sandboxes` JSON object.
+/// Parse and validate [`JobSchedulingConstraints`] from a parsed JSON request object.
 ///
-/// Returns `Ok(None)` when none of the canonical `#794` scheduling constraint fields are present,
-/// preserving 100% backward compatibility with legacy `cpu_millis` / `memory_mib` requests.
+/// Returns `Ok(None)` when none of the canonical `#794` scheduling constraint fields are present.
+/// Legacy `cpu_millis` / `memory_mib` request fields are unconditionally rejected.
 pub(crate) fn parse_scheduling_constraints_json(
     obj: &JsonObject,
 ) -> Result<Option<JobSchedulingConstraints>, String> {
+    if get_non_null(obj, "cpu_millis").is_some() {
+        return Err(format!(
+            "`cpu_millis` is not supported; use `{}`",
+            fields::VCPUS
+        ));
+    }
+    if get_non_null(obj, "memory_mib").is_some() {
+        return Err(format!(
+            "`memory_mib` is not supported; use `{}`",
+            fields::RAM_MIB
+        ));
+    }
     if !has_scheduling_constraints(obj) {
         return Ok(None);
     }
@@ -151,26 +163,10 @@ pub(crate) fn parse_scheduling_constraints_json(
 
     let vcpus_val = get_non_null(obj, fields::VCPUS);
     let vcpus_limit_val = get_non_null(obj, fields::VCPUS_LIMIT);
-    if (vcpus_val.is_some() || vcpus_limit_val.is_some())
-        && get_non_null(obj, "cpu_millis").is_some()
-    {
-        return Err(format!(
-            "cannot specify both `{}`/`{}` and legacy `cpu_millis`",
-            fields::VCPUS,
-            fields::VCPUS_LIMIT
-        ));
-    }
     constraints.vcpus_millis = parse_vcpus_range(vcpus_val, vcpus_limit_val)?;
 
     let ram_val = get_non_null(obj, fields::RAM_MIB);
     let ram_limit_val = get_non_null(obj, fields::RAM_MIB_LIMIT);
-    if (ram_val.is_some() || ram_limit_val.is_some()) && get_non_null(obj, "memory_mib").is_some() {
-        return Err(format!(
-            "cannot specify both `{}`/`{}` and legacy `memory_mib`",
-            fields::RAM_MIB,
-            fields::RAM_MIB_LIMIT
-        ));
-    }
     constraints.ram_mib = parse_ram_range(ram_val, ram_limit_val)?;
 
     if let Some(v) = get_non_null(obj, fields::DISK_MIB) {
@@ -256,7 +252,7 @@ fn parse_json_f32(val: &JsonValue, field: &str) -> Result<f32, String> {
     Ok(f as f32)
 }
 
-fn parse_vcpu_millis(val: &JsonValue, field: &str) -> Result<u32, String> {
+pub(crate) fn parse_vcpu_millis(val: &JsonValue, field: &str) -> Result<u32, String> {
     let f = parse_json_f32(val, field)?;
     vcpus_f32_to_millis(f).map_err(|e| format!("invalid `{field}`: {e}"))
 }

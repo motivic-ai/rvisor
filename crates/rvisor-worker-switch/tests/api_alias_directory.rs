@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Integration tests for [`ApiAliasFetch`] (`GET /v1/internal/aliases?network_id=<u64>&alias=<name>`)
+//! Integration tests for [`ApiAliasFetch`] (`GET /internal/v1/aliases?network_id=<u64>&alias=<name>`)
 //! and [`ResolvingAliasDirectory`]: HTTP/1.1 framing, RFC 8259 JSON validation, error backoff,
 //! authoritative 404 negative caching, staleness/refresh, cross-tenant isolation, per-requester
 //! pending caps, eviction order, timeouts, prompt cancellation, and end-to-end `Switch` DNS
@@ -236,7 +236,7 @@ fn valid_200_framing_modes_auth_header_and_extra_fields() {
     let reqs1 = server1.join().unwrap();
 
     assert!(reqs1[0].starts_with(&format!(
-        "GET /v1/internal/aliases?network_id={net}&alias=db-primary HTTP/1.1\r\n"
+        "GET /internal/v1/aliases?network_id={net}&alias=db-primary HTTP/1.1\r\n"
     )));
     assert!(reqs1[0].contains(&format!("Host: {addr1}\r\n")));
     assert!(reqs1[0].contains("Accept: application/json\r\n"));
@@ -883,8 +883,8 @@ fn end_to_end_switch_dns_resolves_short_and_mesh_qualified_aliases_via_http() {
             return;
         }
         let first_line = req.lines().next().unwrap_or("");
-        let home_path = format!("GET /v1/internal/aliases?network_id={home_net}&alias=web ");
-        let mesh_path = format!("GET /v1/internal/aliases?network_id={mesh_id}&alias=db ");
+        let home_path = format!("GET /internal/v1/aliases?network_id={home_net}&alias=web ");
+        let mesh_path = format!("GET /internal/v1/aliases?network_id={mesh_id}&alias=db ");
         let resp = if first_line.starts_with(&home_path) {
             let body = alias_json(home_net, "web", tenant_id, home_target);
             format!(
@@ -1038,13 +1038,13 @@ fn end_to_end_switch_dns_resolves_short_and_mesh_qualified_aliases_via_http() {
     let reqs = server.requests();
     assert!(
         reqs.iter().any(|r| r.contains(&format!(
-            "GET /v1/internal/aliases?network_id={mesh_id}&alias=db "
+            "GET /internal/v1/aliases?network_id={mesh_id}&alias=db "
         ))),
         "expected mesh alias HTTP request in {reqs:?}"
     );
     assert!(
         reqs.iter().any(|r| r.contains(&format!(
-            "GET /v1/internal/aliases?network_id={home_net}&alias=web "
+            "GET /internal/v1/aliases?network_id={home_net}&alias=web "
         ))),
         "expected home alias HTTP request in {reqs:?}"
     );

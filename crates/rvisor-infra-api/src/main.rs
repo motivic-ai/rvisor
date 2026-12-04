@@ -67,7 +67,6 @@ struct CliArgs {
     listen: String,
     internal_listen: Option<String>,
     internal_addr_file: Option<PathBuf>,
-    public_only_no_internal: bool,
     rpc_listen: Option<String>,
     rpc_tls_cert: Option<PathBuf>,
     rpc_tls_key: Option<PathBuf>,
@@ -96,7 +95,7 @@ struct CliArgs {
 fn usage() -> &'static str {
     "Usage: rvisor-infra-api --listen <host:port> [OPTIONS]\n\n\
      Public HTTP/1.1 API v1 + RVRP binary SDK edge front: multi-shard create/resume ingest,\n\
-     tenancy/quotas, alias/ingress directories, read-only /v1/frontend/* surface, and direct terminate routing.\n\n\
+     tenancy/quotas, alias/ingress directories, and direct terminate routing.\n\n\
      Required options:\n\
        --listen <host:port>               Local TCP address to bind (supports 127.0.0.1:0)\n\n\
      Backend options (provide at least one):\n\
@@ -106,9 +105,8 @@ fn usage() -> &'static str {
        --scheduler <host:port>            Control-plane scheduler/log address (probes RVSC; falls back to --state-dir if non-RVSC)\n\
        --state-dir <dir>                  Durable shard-log directory for local/embedded mode\n\n\
      Optional options:\n\
-       --internal-listen <host:port>      Dedicated internal HTTP/1.1 listener serving /internal/v1/* (uses mTLS when --tls-* is set)\n\
-       --internal-addr-file <path>        Atomically write bound internal <host:port> address to file (requires --internal-listen)\n\
-       --public-only-no-internal          Refuse /v1/internal/* on the public --listen port (implied by --internal-listen)\n\
+       --internal-listen <host:port>      Dedicated internal HTTP/1.1 listener serving /internal/v1/* (default: 127.0.0.1:0; uses mTLS when --tls-* is set)\n\
+       --internal-addr-file <path>        Atomically write bound internal <host:port> address to file\n\
        --rpc-listen <host:port>           Enable rvisor-rpc (RVRP) binary SDK edge TCP listener (supports 127.0.0.1:0)\n\
        --rpc-tls-cert <path>              PEM certificate chain for RVRP TLS 1.3 (requires --rpc-listen and --rpc-tls-key)\n\
        --rpc-tls-key <path>               PEM private key for RVRP TLS 1.3 (requires --rpc-listen and --rpc-tls-cert)\n\
@@ -140,7 +138,6 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut listen: Option<String> = None;
     let mut internal_listen: Option<String> = None;
     let mut internal_addr_file: Option<PathBuf> = None;
-    let mut public_only_no_internal = false;
     let mut rpc_listen: Option<String> = None;
     let mut rpc_tls_cert: Option<PathBuf> = None;
     let mut rpc_tls_key: Option<PathBuf> = None;
@@ -199,7 +196,6 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             "--listen" => listen = Some(next_val()?),
             "--internal-listen" => internal_listen = Some(next_val()?),
             "--internal-addr-file" => internal_addr_file = Some(PathBuf::from(next_val()?)),
-            "--public-only-no-internal" => public_only_no_internal = true,
             "--rpc-listen" => rpc_listen = Some(next_val()?),
             "--rpc-tls-cert" => rpc_tls_cert = Some(PathBuf::from(next_val()?)),
             "--rpc-tls-key" => rpc_tls_key = Some(PathBuf::from(next_val()?)),
@@ -289,9 +285,6 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             usage().trim_end()
         )
     })?;
-    if internal_addr_file.is_some() && internal_listen.is_none() {
-        return Err("`--internal-addr-file` requires `--internal-listen`".to_owned());
-    }
     if rpc_tls_cert.is_some() != rpc_tls_key.is_some() {
         return Err("must specify both `--rpc-tls-cert` and `--rpc-tls-key` together".to_owned());
     }
@@ -375,7 +368,6 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         listen,
         internal_listen,
         internal_addr_file,
-        public_only_no_internal,
         rpc_listen,
         rpc_tls_cert,
         rpc_tls_key,
@@ -918,12 +910,12 @@ fn main() {
         .as_deref()
         .map(|raw| resolve_socket_addrs(raw, "--internal-listen"))
     {
-        Some(Ok(addrs)) => Some(addrs[0]),
+        Some(Ok(addrs)) => addrs[0],
         Some(Err(msg)) => {
             eprintln!("rvisor-infra-api: {msg}");
             std::process::exit(2);
         }
-        None => None,
+        None => std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
     };
     let rpc_addr = match cli
         .rpc_listen
@@ -937,7 +929,7 @@ fn main() {
         }
         None => None,
     };
-    let plaintext_internal_addr = internal_addr.filter(|_| internal_mtls_config.is_none());
+    let plaintext_internal_addr = internal_mtls_config.is_none().then_some(internal_addr);
     if api_key.is_none()
         && !cli.allow_unauthenticated
         && let Some(exposed) = std::iter::once(listen_addr)
@@ -971,13 +963,9 @@ fn main() {
             }
         }
     }
-    if let Some(internal_addr) = internal_addr {
-        config = config.with_internal_listen(internal_addr);
-        if let Some(mtls_cfg) = internal_mtls_config {
-            config = config.with_internal_mtls(mtls_cfg);
-        }
-    } else if cli.public_only_no_internal {
-        config = config.with_disable_internal_on_public_listener(true);
+    config = config.with_internal_listen(internal_addr);
+    if let Some(mtls_cfg) = internal_mtls_config {
+        config = config.with_internal_mtls(mtls_cfg);
     }
     if let Some(rpc_addr) = rpc_addr {
         config = config.with_rpc_listen(rpc_addr);
@@ -1074,8 +1062,8 @@ fn main() {
         );
         std::process::exit(1);
     }
+    let internal_bound = server.internal_addr();
     if let Some(ref internal_addr_file) = cli.internal_addr_file
-        && let Some(internal_bound) = server.internal_addr()
         && let Err(err) = write_addr_file_atomic(internal_addr_file, internal_bound)
     {
         eprintln!(
@@ -1086,9 +1074,7 @@ fn main() {
     }
 
     println!("listening={bound_addr}");
-    if let Some(internal_bound) = server.internal_addr() {
-        println!("internal_listen={internal_bound}");
-    }
+    println!("internal_listen={internal_bound}");
     if let Some(rpc_bound) = server.rpc_addr() {
         println!("rpc_listen={rpc_bound}");
     }

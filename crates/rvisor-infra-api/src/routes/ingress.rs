@@ -1,3 +1,4 @@
+use rvisor_common::id::{ID_PREFIX_CERT, format_opaque_id_u64, parse_opaque_id_u64};
 use rvisor_infra_log::JobQueryStatus;
 use rvisor_protocol::{JobId, JobRuntime, TenantId};
 
@@ -12,16 +13,13 @@ use crate::json::{JsonObject, JsonValue};
 use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::tenancy::AuthIdentity;
 
-use super::auth::{
-    is_admin_identity, require_admin, require_authenticated, resolve_caller_tenant_id,
-    resolve_caller_tenant_id_allow_platform,
-};
+use super::auth::{is_admin_identity, require_admin, resolve_tenant_context};
 use super::create_parse::get_non_null;
 use super::parse_helpers::{
-    ParsedIngressTarget, parse_ingress_target_json, parse_json_body_object,
+    ParsedIngressTarget, deleted_response, parse_ingress_target_json, parse_json_body_object,
 };
 use super::view::backend_unavailable_response;
-use super::{ApiState, DEFAULT_TENANT_ID, VIVID_NO_PORTS};
+use super::{ApiState, VIVID_NO_PORTS};
 
 pub(crate) fn dispatch_scoped_ingress_lookup(
     req: &HttpRequest,
@@ -34,12 +32,41 @@ pub(crate) fn dispatch_scoped_ingress_lookup(
     handle_ingress_lookup_inner(req, state, Some(scope))
 }
 
+/// Public `/v1/ingress/*` dispatcher.
+///
+/// Rejects internal-only routes (`/v1/ingress/lookup`, `GET /v1/ingress/acme/*`,
+/// `POST /v1/ingress/domains/<h>/verify`, platform wildcard cert admin) with `404 not_found`,
+/// strips `network_id` and `directory_version`, and uses opaque `cert-*` IDs.
 pub(crate) fn dispatch_ingress(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
+    dispatch_ingress_inner(req, auth, state, false)
+}
+
+/// Internal `/internal/v1/ingress/*` dispatcher (rewritten to `/v1/ingress/*`).
+///
+/// Serves `lookup`, `GET acme/*`, `POST domains/<h>/verify`, `wildcard-certs*`, and retains
+/// internal fields (`directory_version`, `network_id`) where appropriate.
+pub(crate) fn dispatch_ingress_internal(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    dispatch_ingress_inner(req, auth, state, true)
+}
+
+fn dispatch_ingress_inner(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    is_internal: bool,
+) -> HttpResponse {
     if req.path == "/v1/ingress/lookup" {
+        if !is_internal {
+            return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+        }
         if let Err(resp) = require_admin(auth, true, "only admin/edge can query ingress lookup") {
             return resp;
         }
@@ -49,13 +76,25 @@ pub(crate) fn dispatch_ingress(
         return handle_ingress_lookup(req, state);
     }
 
-    if let Err(resp) = require_authenticated(auth, true) {
-        return resp;
+    if req.path == "/v1/ingress/wildcard-certs"
+        || req.path.starts_with("/v1/ingress/wildcard-certs/")
+    {
+        if !is_internal {
+            return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+        }
+        if let Err(resp) = require_admin(
+            auth,
+            true,
+            "only admin can manage platform wildcard certificates",
+        ) {
+            return resp;
+        }
+        return handle_internal_wildcard_certs(req, state);
     }
 
     if req.path == "/v1/ingress/routes" {
         return match req.method.as_str() {
-            "POST" | "PUT" => handle_ingress_upsert_route(req, auth, state),
+            "POST" | "PUT" => handle_ingress_upsert_route(req, auth, state, is_internal),
             "DELETE" => handle_ingress_delete_route(req, auth, state),
             _ => HttpResponse::method_not_allowed(
                 true,
@@ -67,7 +106,7 @@ pub(crate) fn dispatch_ingress(
 
     if req.path == "/v1/ingress/domains" {
         return match req.method.as_str() {
-            "POST" => handle_ingress_register_domain(req, auth, state),
+            "POST" => handle_ingress_register_domain(req, auth, state, is_internal),
             _ => HttpResponse::method_not_allowed(true, "POST", "use POST"),
         };
     }
@@ -79,6 +118,15 @@ pub(crate) fn dispatch_ingress(
             }
             return match action {
                 "verify" => {
+                    if !is_internal {
+                        return HttpResponse::error(
+                            true,
+                            404,
+                            "Not Found",
+                            "not_found",
+                            "unknown route",
+                        );
+                    }
                     if req.method != "POST" {
                         return HttpResponse::method_not_allowed(true, "POST", "use POST");
                     }
@@ -88,7 +136,7 @@ pub(crate) fn dispatch_ingress(
                     if req.method != "POST" {
                         return HttpResponse::method_not_allowed(true, "POST", "use POST");
                     }
-                    handle_ingress_revoke_domain(host, auth, state)
+                    handle_ingress_revoke_domain(host, req, auth, state, is_internal)
                 }
                 _ => HttpResponse::error(true, 404, "Not Found", "not_found", "unknown action"),
             };
@@ -96,7 +144,7 @@ pub(crate) fn dispatch_ingress(
         if req.method != "GET" && req.method != "HEAD" {
             return HttpResponse::method_not_allowed(true, "GET, HEAD", "use GET");
         }
-        return handle_ingress_get_domain(rest, auth, state);
+        return handle_ingress_get_domain(rest, auth, state, is_internal);
     }
 
     if let Some(rest) = req.path.strip_prefix("/v1/ingress/acme/")
@@ -105,8 +153,17 @@ pub(crate) fn dispatch_ingress(
         && !token.contains('/')
     {
         return match req.method.as_str() {
-            "PUT" => handle_ingress_set_acme(host, token, req, auth, state),
+            "PUT" => handle_ingress_set_acme(host, token, req, auth, state, is_internal),
             "GET" | "HEAD" => {
+                if !is_internal {
+                    return HttpResponse::error(
+                        true,
+                        404,
+                        "Not Found",
+                        "not_found",
+                        "unknown route",
+                    );
+                }
                 if let Err(resp) = require_admin(
                     auth,
                     true,
@@ -118,8 +175,12 @@ pub(crate) fn dispatch_ingress(
             }
             _ => HttpResponse::method_not_allowed(
                 true,
-                "GET, HEAD, PUT",
-                "supported methods: GET, PUT",
+                if is_internal { "GET, HEAD, PUT" } else { "PUT" },
+                if is_internal {
+                    "supported methods: GET, PUT"
+                } else {
+                    "use PUT"
+                },
             ),
         };
     }
@@ -128,7 +189,7 @@ pub(crate) fn dispatch_ingress(
         return match req.method.as_str() {
             "POST" | "PUT" => handle_ingress_store_cert(req, auth, state),
             "GET" | "HEAD" => {
-                let tid = match resolve_caller_tenant_id_allow_platform(auth, req) {
+                let tid = match resolve_tenant_context(auth, req, None) {
                     Ok(t) => t,
                     Err(resp) => return resp,
                 };
@@ -155,16 +216,19 @@ pub(crate) fn dispatch_ingress(
         if req.method != "GET" && req.method != "HEAD" {
             return HttpResponse::method_not_allowed(true, "GET, HEAD", "use GET");
         }
-        let Ok(cert_id) = cert_id_str.trim().parse::<u64>() else {
-            return HttpResponse::error(
-                true,
-                400,
-                "Bad Request",
-                "invalid_request",
-                "cert_id must be a u64",
-            );
+        let cert_id = match parse_opaque_id_u64(ID_PREFIX_CERT, cert_id_str) {
+            Ok(id) => id,
+            Err(err) => {
+                return HttpResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_cert_id",
+                    &format!("invalid cert_id: {err}"),
+                );
+            }
         };
-        let tid = match resolve_caller_tenant_id_allow_platform(auth, req) {
+        let tid = match resolve_tenant_context(auth, req, None) {
             Ok(t) => t,
             Err(resp) => return resp,
         };
@@ -183,10 +247,121 @@ pub(crate) fn dispatch_ingress(
     HttpResponse::error(true, 404, "Not Found", "not_found", "unknown ingress route")
 }
 
+fn handle_internal_wildcard_certs(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    if req.path == "/v1/ingress/wildcard-certs" {
+        return match req.method.as_str() {
+            "GET" | "HEAD" => {
+                let items: Vec<JsonValue> = state
+                    .certs
+                    .list_metadata_for_tenant(PLATFORM_WILDCARD_TENANT_ID)
+                    .iter()
+                    .map(cert_metadata_to_json)
+                    .collect();
+                let mut obj = JsonObject::new();
+                obj.insert("certificates".into(), JsonValue::Array(items));
+                HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+            }
+            "POST" | "PUT" => {
+                let obj = match parse_json_body_object(req) {
+                    Ok(o) => o,
+                    Err(msg) => {
+                        return HttpResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            &msg,
+                        );
+                    }
+                };
+                let Some(cert_chain_pem) = get_non_null(&obj, "cert_chain_pem")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned)
+                else {
+                    return HttpResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`cert_chain_pem` is required",
+                    );
+                };
+                let Some(private_key_str) =
+                    get_non_null(&obj, "private_key").and_then(JsonValue::as_str)
+                else {
+                    return HttpResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "`private_key` is required",
+                    );
+                };
+                let expires_at =
+                    get_non_null(&obj, "expires_at_unix_ms").and_then(JsonValue::as_u64);
+                let cert_id = state.certs.allocate_cert_id();
+                let apps_domain = state.ingress.apps_domain();
+                match state.certs.store_wildcard_certificate(
+                    cert_id,
+                    &apps_domain,
+                    cert_chain_pem,
+                    PrivateKeyBytes::new(private_key_str.as_bytes()),
+                    expires_at,
+                ) {
+                    Ok(meta) => {
+                        let _ = state.ingress.set_active_wildcard_cert_id(cert_id);
+                        HttpResponse::json(201, "Created", &cert_metadata_to_json(&meta))
+                    }
+                    Err(err) => map_directory_error(&err),
+                }
+            }
+            _ => HttpResponse::method_not_allowed(
+                true,
+                "GET, HEAD, POST, PUT",
+                "supported methods: GET, POST, PUT",
+            ),
+        };
+    }
+
+    if let Some(cert_id_str) = req.path.strip_prefix("/v1/ingress/wildcard-certs/") {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::method_not_allowed(true, "GET, HEAD", "use GET");
+        }
+        let cert_id = match parse_opaque_id_u64(ID_PREFIX_CERT, cert_id_str) {
+            Ok(id) => id,
+            Err(err) => {
+                return HttpResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_cert_id",
+                    &format!("invalid cert_id: {err}"),
+                );
+            }
+        };
+        let Some(meta) = state
+            .certs
+            .get_metadata(PLATFORM_WILDCARD_TENANT_ID, cert_id)
+        else {
+            return HttpResponse::error(
+                true,
+                404,
+                "Not Found",
+                "not_found",
+                "certificate not found",
+            );
+        };
+        return HttpResponse::json(200, "OK", &cert_metadata_to_json(&meta));
+    }
+
+    HttpResponse::error(true, 404, "Not Found", "not_found", "unknown ingress route")
+}
+
 fn handle_ingress_register_domain(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
+    is_internal: bool,
 ) -> HttpResponse {
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
@@ -205,29 +380,23 @@ fn handle_ingress_register_domain(
         );
     };
     let body_tid = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64);
-    if let (AuthIdentity::Tenant(auth_tid), Some(req_tid)) = (auth, body_tid)
-        && req_tid != auth_tid
-    {
-        return HttpResponse::error(
-            true,
-            403,
-            "Forbidden",
-            "forbidden",
-            "cannot register custom domain for another tenant",
-        );
-    }
-    let tenant_id = match resolve_caller_tenant_id(auth, req, body_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
 
     match state.ingress.register_custom_domain(tenant_id, host) {
-        Ok(rec) => HttpResponse::json(201, "Created", &custom_domain_to_json(&rec)),
+        Ok(rec) => HttpResponse::json(201, "Created", &custom_domain_to_json(&rec, is_internal)),
         Err(err) => map_directory_error(&err),
     }
 }
 
-fn handle_ingress_get_domain(host: &str, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+fn handle_ingress_get_domain(
+    host: &str,
+    auth: AuthIdentity,
+    state: &ApiState,
+    is_internal: bool,
+) -> HttpResponse {
     let Some(rec) = state.ingress.get_custom_domain(host) else {
         return HttpResponse::error(
             true,
@@ -248,7 +417,7 @@ fn handle_ingress_get_domain(host: &str, auth: AuthIdentity, state: &ApiState) -
             &format!("domain `{host}` not found"),
         );
     }
-    HttpResponse::json(200, "OK", &custom_domain_to_json(&rec))
+    HttpResponse::json(200, "OK", &custom_domain_to_json(&rec, is_internal))
 }
 
 fn handle_ingress_verify_domain(
@@ -280,7 +449,7 @@ fn handle_ingress_verify_domain(
         );
     };
     let is_admin = is_admin_identity(auth);
-    let tenant_id = match resolve_caller_tenant_id(auth, req, None) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -288,22 +457,28 @@ fn handle_ingress_verify_domain(
         .ingress
         .verify_custom_domain(tenant_id, is_admin, host, txt_token)
     {
-        Ok(rec) => HttpResponse::json(200, "OK", &custom_domain_to_json(&rec)),
+        Ok(rec) => HttpResponse::json(200, "OK", &custom_domain_to_json(&rec, true)),
         Err(err) => map_directory_error(&err),
     }
 }
 
-fn handle_ingress_revoke_domain(host: &str, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+fn handle_ingress_revoke_domain(
+    host: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    is_internal: bool,
+) -> HttpResponse {
     let is_admin = is_admin_identity(auth);
-    let tenant_id = match auth {
-        AuthIdentity::Tenant(tid) => tid,
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => DEFAULT_TENANT_ID,
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
     };
     match state
         .ingress
         .revoke_custom_domain(tenant_id, is_admin, host)
     {
-        Ok(rec) => HttpResponse::json(200, "OK", &custom_domain_to_json(&rec)),
+        Ok(rec) => HttpResponse::json(200, "OK", &custom_domain_to_json(&rec, is_internal)),
         Err(err) => map_directory_error(&err),
     }
 }
@@ -314,6 +489,7 @@ fn handle_ingress_set_acme(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
+    is_internal: bool,
 ) -> HttpResponse {
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
@@ -329,7 +505,7 @@ fn handle_ingress_set_acme(
         );
     };
     let is_admin = is_admin_identity(auth);
-    let tenant_id = match resolve_caller_tenant_id(auth, req, None) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -345,7 +521,9 @@ fn handle_ingress_set_acme(
                 "key_authorization".into(),
                 JsonValue::from(ch.key_authorization),
             );
-            out.insert("directory_version".into(), JsonValue::from(ch.version));
+            if is_internal {
+                out.insert("directory_version".into(), JsonValue::from(ch.version));
+            }
             HttpResponse::json(200, "OK", &JsonValue::Object(out))
         }
         Err(err) => map_directory_error(&err),
@@ -395,6 +573,7 @@ pub(super) fn handle_ingress_upsert_route(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
+    is_internal: bool,
 ) -> HttpResponse {
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
@@ -414,18 +593,7 @@ pub(super) fn handle_ingress_upsert_route(
     };
 
     let body_tid = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64);
-    if let (AuthIdentity::Tenant(auth_tid), Some(req_tid)) = (auth, body_tid)
-        && req_tid != auth_tid
-    {
-        return HttpResponse::error(
-            true,
-            403,
-            "Forbidden",
-            "forbidden",
-            "cannot register ingress route for another tenant",
-        );
-    }
-    let tenant_id = match resolve_caller_tenant_id(auth, req, body_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -440,7 +608,32 @@ pub(super) fn handle_ingress_upsert_route(
         },
         None => ExposureMode::SharedProxy,
     };
-    let cert_id = get_non_null(&obj, "cert_id").and_then(JsonValue::as_u64);
+    let cert_id = match get_non_null(&obj, "cert_id") {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some(s) => match parse_opaque_id_u64(ID_PREFIX_CERT, s) {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    return HttpResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_cert_id",
+                        &format!("invalid cert_id: {err}"),
+                    );
+                }
+            },
+            None => {
+                return HttpResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_cert_id",
+                    "`cert_id` must be an opaque `cert-*` identifier",
+                );
+            }
+        },
+    };
     let parsed_target = match parse_ingress_target_json(&obj, tenant_id) {
         Ok(t) => t,
         Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
@@ -477,7 +670,7 @@ pub(super) fn handle_ingress_upsert_route(
                     if let Some(old) = replaced {
                         drop_tokens_if_service_gone(state, &old);
                     }
-                    HttpResponse::json(201, "Created", &ingress_route_to_json(&rec))
+                    HttpResponse::json(201, "Created", &ingress_route_to_json(&rec, is_internal))
                 }
                 Err(err) => map_directory_error(&err),
             }
@@ -566,7 +759,7 @@ pub(super) fn handle_ingress_upsert_route(
                             return HttpResponse::json(
                                 201,
                                 "Created",
-                                &ingress_route_to_json(&rec),
+                                &ingress_route_to_json(&rec, is_internal),
                             );
                         }
                         Ok(PatchUpsertOutcome::StalePoolVersion) => {
@@ -607,7 +800,11 @@ pub(super) fn handle_ingress_upsert_route(
                         if let Some(old) = replaced {
                             drop_tokens_if_service_gone(state, &old);
                         }
-                        HttpResponse::json(201, "Created", &ingress_route_to_json(&rec))
+                        HttpResponse::json(
+                            201,
+                            "Created",
+                            &ingress_route_to_json(&rec, is_internal),
+                        )
                     }
                     Ok(PatchUpsertOutcome::StalePoolVersion) => unreachable!(),
                     Err(err) => map_directory_error(&err),
@@ -749,21 +946,14 @@ fn handle_ingress_delete_route(
         );
     };
     let is_admin = is_admin_identity(auth);
-    let tenant_id = match resolve_caller_tenant_id(auth, req, None) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
     match state.ingress.delete_route(tenant_id, is_admin, host) {
         Ok(Some(rec)) => {
             drop_tokens_if_service_gone(state, &rec);
-            let mut obj = JsonObject::new();
-            obj.insert("deleted".into(), JsonValue::from(true));
-            obj.insert("hostname".into(), JsonValue::from(rec.hostname));
-            obj.insert(
-                "directory_version".into(),
-                JsonValue::from(state.ingress.directory_version()),
-            );
-            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+            deleted_response(&rec.hostname)
         }
         Ok(None) => HttpResponse::error(
             true,
@@ -914,15 +1104,27 @@ fn handle_ingress_store_cert(
         Ok(o) => o,
         Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
     };
-    let Some(cert_id) = get_non_null(&obj, "cert_id").and_then(JsonValue::as_u64) else {
+    if get_non_null(&obj, "cert_id").is_some() {
         return HttpResponse::error(
             true,
             400,
             "Bad Request",
             "invalid_request",
-            "`cert_id` must be a non-zero u64",
+            "`cert_id` is server-assigned and must not be provided by the caller",
         );
-    };
+    }
+    if get_non_null(&obj, "is_wildcard")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+    {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            "platform wildcard certificates are managed on the internal listener",
+        );
+    }
     let Some(cert_chain_pem) = get_non_null(&obj, "cert_chain_pem")
         .and_then(JsonValue::as_str)
         .map(ToOwned::to_owned)
@@ -946,51 +1148,14 @@ fn handle_ingress_store_cert(
         );
     };
     let expires_at = get_non_null(&obj, "expires_at_unix_ms").and_then(JsonValue::as_u64);
-    let is_wildcard = get_non_null(&obj, "is_wildcard")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
     let hostname = get_non_null(&obj, "hostname").and_then(JsonValue::as_str);
 
-    if is_wildcard {
-        if let Err(resp) = require_admin(
-            auth,
-            true,
-            "only admin can configure platform wildcard certificates",
-        ) {
-            return resp;
-        }
-        let apps_domain = state.ingress.apps_domain();
-        return match state.certs.store_wildcard_certificate(
-            cert_id,
-            &apps_domain,
-            cert_chain_pem,
-            PrivateKeyBytes::new(private_key_str.as_bytes()),
-            expires_at,
-        ) {
-            Ok(meta) => {
-                let _ = state.ingress.set_active_wildcard_cert_id(cert_id);
-                HttpResponse::json(201, "Created", &cert_metadata_to_json(&meta))
-            }
-            Err(err) => map_directory_error(&err),
-        };
-    }
-
     let body_tid = get_non_null(&obj, "tenant_id").and_then(JsonValue::as_u64);
-    if let (AuthIdentity::Tenant(auth_tid), Some(req_tid)) = (auth, body_tid)
-        && req_tid != auth_tid
-    {
-        return HttpResponse::error(
-            true,
-            403,
-            "Forbidden",
-            "forbidden",
-            "cannot store certificate for another tenant",
-        );
-    }
-    let tenant_id = match resolve_caller_tenant_id(auth, req, body_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
+    let cert_id = state.certs.allocate_cert_id();
     let res = if let Some(host) = hostname {
         state.certs.store_verified_custom_cert(
             &state.ingress,
@@ -1023,7 +1188,7 @@ fn handle_ingress_store_cert(
 // Parsing & JSON Serialization Helpers
 // ============================================================================
 
-fn custom_domain_to_json(rec: &CustomDomainRecord) -> JsonValue {
+fn custom_domain_to_json(rec: &CustomDomainRecord, include_internal_fields: bool) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("hostname".into(), JsonValue::from(rec.hostname.as_str()));
     obj.insert("tenant_id".into(), JsonValue::from(rec.tenant_id));
@@ -1046,7 +1211,9 @@ fn custom_domain_to_json(rec: &CustomDomainRecord) -> JsonValue {
         }
         DomainOwnership::Revoked => {}
     }
-    obj.insert("directory_version".into(), JsonValue::from(rec.version));
+    if include_internal_fields {
+        obj.insert("directory_version".into(), JsonValue::from(rec.version));
+    }
     obj.insert(
         "updated_at_unix_ms".into(),
         JsonValue::from(rec.updated_at_unix_ms),
@@ -1054,7 +1221,7 @@ fn custom_domain_to_json(rec: &CustomDomainRecord) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
+fn ingress_target_to_json(target: &IngressTarget, include_internal_fields: bool) -> JsonValue {
     let mut obj = JsonObject::new();
     match target {
         IngressTarget::SingleJob {
@@ -1065,9 +1232,13 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
             auth_mode,
         } => {
             obj.insert("kind".into(), JsonValue::from("single_job"));
-            obj.insert("auth_mode".into(), JsonValue::from(auth_mode.as_str()));
+            if include_internal_fields {
+                obj.insert("auth_mode".into(), JsonValue::from(auth_mode.as_str()));
+                obj.insert("network_id".into(), JsonValue::from(*network_id));
+            } else {
+                obj.insert("auth".into(), JsonValue::from(auth_mode.as_public_str()));
+            }
             obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
-            obj.insert("network_id".into(), JsonValue::from(*network_id));
             obj.insert("port".into(), JsonValue::from(u64::from(*port)));
             obj.insert("tls_mode".into(), JsonValue::from(tls_mode.as_str()));
         }
@@ -1083,7 +1254,11 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
             auth_mode,
         } => {
             obj.insert("kind".into(), JsonValue::from("replica_pool"));
-            obj.insert("auth_mode".into(), JsonValue::from(auth_mode.as_str()));
+            if include_internal_fields {
+                obj.insert("auth_mode".into(), JsonValue::from(auth_mode.as_str()));
+            } else {
+                obj.insert("auth".into(), JsonValue::from(auth_mode.as_public_str()));
+            }
             obj.insert("service_id".into(), JsonValue::from(service_id.as_str()));
             obj.insert("tenant_id".into(), JsonValue::from(*tenant_id));
             let mut bp = JsonObject::new();
@@ -1131,7 +1306,7 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-fn ingress_route_to_json(rec: &IngressRouteRecord) -> JsonValue {
+fn ingress_route_to_json(rec: &IngressRouteRecord, include_internal_fields: bool) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("hostname".into(), JsonValue::from(rec.hostname.as_str()));
     obj.insert("tenant_id".into(), JsonValue::from(rec.tenant_id));
@@ -1143,11 +1318,19 @@ fn ingress_route_to_json(rec: &IngressRouteRecord) -> JsonValue {
         "exposure_mode".into(),
         JsonValue::from(rec.exposure_mode.as_str()),
     );
-    obj.insert("target".into(), ingress_target_to_json(&rec.target));
+    obj.insert(
+        "target".into(),
+        ingress_target_to_json(&rec.target, include_internal_fields),
+    );
     if let Some(cid) = rec.cert_id {
-        obj.insert("cert_id".into(), JsonValue::from(cid));
+        obj.insert(
+            "cert_id".into(),
+            JsonValue::from(format_opaque_id_u64(ID_PREFIX_CERT, cid)),
+        );
     }
-    obj.insert("directory_version".into(), JsonValue::from(rec.version));
+    if include_internal_fields {
+        obj.insert("directory_version".into(), JsonValue::from(rec.version));
+    }
     obj.insert(
         "updated_at_unix_ms".into(),
         JsonValue::from(rec.updated_at_unix_ms),
@@ -1173,7 +1356,7 @@ fn ingress_lookup_to_json(rec: &IngressLookupRecord, directory_epoch: &str) -> J
         "exposure_mode".into(),
         JsonValue::from(rec.exposure_mode.as_str()),
     );
-    let mut target = ingress_target_to_json(&rec.target);
+    let mut target = ingress_target_to_json(&rec.target, true);
     // A single job's mode is declared but not enforced until the warden check lands;
     // the hostname lookup answer carries no `network_id` for either target kind (#2329).
     if let JsonValue::Object(t) = &mut target {
@@ -1199,7 +1382,10 @@ fn ingress_lookup_to_json(rec: &IngressLookupRecord, directory_epoch: &str) -> J
 fn cert_metadata_to_json(meta: &CertificateMetadata) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("tenant_id".into(), JsonValue::from(meta.tenant_id));
-    obj.insert("cert_id".into(), JsonValue::from(meta.cert_id));
+    obj.insert(
+        "cert_id".into(),
+        JsonValue::from(format_opaque_id_u64(ID_PREFIX_CERT, meta.cert_id)),
+    );
     if let Some(ref h) = meta.hostname {
         obj.insert("hostname".into(), JsonValue::from(h.as_str()));
     }

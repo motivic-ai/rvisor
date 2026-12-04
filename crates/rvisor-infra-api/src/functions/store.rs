@@ -222,6 +222,51 @@ pub(super) fn sync_cache_from_backing(
     }
 }
 
+/// Deterministically compute the opaque public function ID (`func-<20 Crockford base32>`)
+/// from `(tenant_id, name, slot_seed)`.
+pub fn function_id(tenant_id: TenantId, name: &str, slot_seed: &[u8; 16]) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.func-id.v1\0");
+    ctx.update(&tenant_id.to_le_bytes());
+    ctx.update(name.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(slot_seed);
+    let digest = ctx.finish();
+    let mut hash16 = [0u8; 16];
+    hash16.copy_from_slice(&digest.as_ref()[..16]);
+    rvisor_common::id::format_opaque_id_from_bytes(rvisor_common::id::ID_PREFIX_FUNC, &hash16)
+}
+
+/// Deterministically derive a non-zero `u64` queue object ID for a function revision.
+pub(super) fn derive_queue_object_id(
+    tenant_id: TenantId,
+    name: &str,
+    slot_seed: &[u8; 16],
+    revision: u64,
+    attempt: u32,
+) -> u64 {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.func-queue.v1\0");
+    ctx.update(&tenant_id.to_le_bytes());
+    ctx.update(name.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(slot_seed);
+    ctx.update(&revision.to_le_bytes());
+    ctx.update(&attempt.to_le_bytes());
+    let digest = ctx.finish();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest.as_ref()[..8]);
+    u64::from_le_bytes(bytes) | 1
+}
+
+/// Canonical `rvisor-infra-data` queue name for one revision of a function pool.
+///
+/// Created in the tenant's data namespace (`tenant-<tenant_id>`) and injected into
+/// replica `env` as `RVISOR_FUNCTION_QUEUE`.
+pub fn function_queue_name(name: &str, revision: u64) -> String {
+    format!("fn/{name}/rev/{revision}")
+}
+
 pub(super) fn compute_replica_request_id(
     slot_seed: RequestId,
     pool_gen: u64,
@@ -248,6 +293,7 @@ pub(super) fn compute_replica_request_id(
 pub(super) fn apply_update_to_entry(
     entry: &FunctionPoolEntry,
     patch: &FunctionPoolUpdate,
+    provisioned_queue_id: Option<u64>,
 ) -> Result<FunctionPoolEntry, FunctionPoolError> {
     let existing = &entry.current;
     let mut candidate = existing.clone();
@@ -258,9 +304,6 @@ pub(super) fn apply_update_to_entry(
     if let Some(ref spec_digest) = patch.spec_digest {
         candidate.spec_digest = spec_digest.clone();
         normalize_optional_string(&mut candidate.spec_digest);
-    }
-    if let Some(v) = patch.queue_object_id {
-        candidate.queue_object_id = v;
     }
     if let Some(v) = patch.shape_class {
         candidate.shape_class = v;
@@ -310,43 +353,57 @@ pub(super) fn apply_update_to_entry(
 
     candidate.validate()?;
 
-    let creates_revision = candidate.image != existing.image
-        || candidate.spec_digest != existing.spec_digest
-        || candidate.queue_object_id != existing.queue_object_id;
+    if let Some(expected) = patch.expected_revision
+        && entry.current.revision != expected
+    {
+        return Err(FunctionPoolError::RevisionConflict {
+            expected,
+            actual: Some(entry.current.revision),
+        });
+    }
+
+    let creates_revision =
+        candidate.image != existing.image || candidate.spec_digest != existing.spec_digest;
 
     let next_revision = entry
         .highest_revision
         .checked_add(1)
         .ok_or_else(|| FunctionPoolError::InvalidInput("revision counter overflow".to_owned()))?;
 
-    if let Some(expected) = patch.expected_revision
-        && (!creates_revision || next_revision != expected)
-    {
-        return Err(FunctionPoolError::RevisionConflict {
-            expected,
-            actual: creates_revision.then_some(next_revision),
-        });
-    }
-
     let mut updated = entry.clone();
     if creates_revision {
-        if let Some(conflict) = updated
-            .revisions
-            .values()
-            .find(|rev| rev.meta.queue_object_id == candidate.queue_object_id)
-        {
-            return Err(FunctionPoolError::InvalidInput(format!(
-                "a new revision needs its own queue: `queue_object_id` {} is already used by revision {}",
-                candidate.queue_object_id, conflict.meta.revision
-            )));
-        }
         if updated.revisions.len() >= MAX_FUNCTION_REVISIONS {
             return Err(FunctionPoolError::InvalidInput(format!(
                 "function pool already has {MAX_FUNCTION_REVISIONS} retained revisions; retire a revision first"
             )));
         }
+        let queue_object_id = if let Some(qid) = provisioned_queue_id.filter(|&id| id != 0) {
+            qid
+        } else {
+            let mut attempt = 0u32;
+            loop {
+                let qid = derive_queue_object_id(
+                    existing.tenant_id,
+                    &existing.name,
+                    &entry.slot_seed,
+                    next_revision,
+                    attempt,
+                );
+                if !updated
+                    .revisions
+                    .values()
+                    .any(|rev| rev.meta.queue_object_id == qid)
+                {
+                    break qid;
+                }
+                attempt = attempt.checked_add(1).ok_or_else(|| {
+                    FunctionPoolError::Internal("exhausted queue object id attempts".to_owned())
+                })?;
+            }
+        };
         let now = now_unix_ms().max(existing.updated_at_unix_ms);
         candidate.revision = next_revision;
+        candidate.queue_object_id = queue_object_id;
         candidate.updated_at_unix_ms = now;
         updated.highest_revision = next_revision;
         updated.revisions.insert(

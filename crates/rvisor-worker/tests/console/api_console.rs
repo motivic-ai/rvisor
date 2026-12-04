@@ -164,12 +164,12 @@ fn api_attach(
 fn api_create(stack: &ApiStack, w: &mut Worker, key: &str) -> JobId {
     let c = http(stack.api.local_addr(), "POST", "/v1/sandboxes", key);
     assert_eq!(c.status, 201, "{}", String::from_utf8_lossy(&c.body));
-    let job: JobId = String::from_utf8_lossy(&c.body)
-        .lines()
-        .find_map(|l| l.strip_prefix("job_id=").map(str::to_owned))
-        .unwrap()
-        .parse()
-        .unwrap();
+    let body = String::from_utf8_lossy(&c.body);
+    let rest = body
+        .split_once(r#""job_id":""#)
+        .unwrap_or_else(|| panic!("no job_id in {body}"))
+        .1;
+    let job: JobId = rest[..rest.find('"').unwrap()].parse().unwrap();
     w.spawn(job);
     stack
         .log
@@ -197,12 +197,7 @@ fn api_attach_and_output_through_the_real_worker() {
     assert_eq!(seen.starts, [0]);
     assert_eq!(seen.output, b"hello$ early\n");
 
-    let out = http(
-        api,
-        "GET",
-        &format!("{}?offset=6", path("output")),
-        &stack.k1,
-    );
+    let out = http(api, "GET", &format!("{}?offset=6", path("logs")), &stack.k1);
     assert_eq!(out.status, 200);
     assert_eq!(out.header("content-type"), Some("application/octet-stream"));
     assert_eq!(out.header("x-rvisor-output-offset"), Some("6"));
@@ -211,13 +206,13 @@ fn api_attach_and_output_through_the_real_worker() {
 
     let foreign = http(api, "GET", &format!("/v1/sandboxes/{}", job), &stack.k2);
     assert_eq!(foreign.status, 404);
-    let r = http(api, "GET", &path("output"), &stack.k2);
+    let r = http(api, "GET", &path("logs"), &stack.k2);
     assert_eq!((r.status, &r.body), (404, &foreign.body));
     assert_eq!(api_attach(api, job, "", &stack.k2, &[]).err(), Some(404));
     let unknown = http(
         api,
         "GET",
-        "/v1/sandboxes/job-00000000000000z7/output",
+        "/v1/sandboxes/job-00000000000000z7/logs",
         &stack.k1,
     );
     assert_eq!(unknown.status, 404);
@@ -229,7 +224,7 @@ fn api_attach_and_output_through_the_real_worker() {
     assert_eq!(rest.after_exit, 0);
     w.wait_exit(job);
 
-    let all = http(api, "GET", &path("output"), &stack.k1);
+    let all = http(api, "GET", &path("logs"), &stack.k1);
     assert_eq!(all.status, 200);
     assert_eq!(all.body, b"hello$ early\nbye\n");
     assert_eq!(all.header("x-rvisor-output-offset"), Some("0"));
@@ -264,7 +259,7 @@ fn api_kill_on_close_terminates_through_the_real_worker() {
     let r = http(
         api,
         "GET",
-        &format!("/v1/sandboxes/{}/output", kept),
+        &format!("/v1/sandboxes/{}/logs", kept),
         &stack.k1,
     );
     assert_eq!((r.status, r.body.as_slice()), (200, &b"ready\n"[..]));
@@ -401,7 +396,7 @@ fn api_with_the_peer_key_reaches_a_keyed_worker_and_a_wrong_key_does_not() {
     let out = http(
         api,
         "GET",
-        &format!("/v1/sandboxes/{}/output", job),
+        &format!("/v1/sandboxes/{}/logs", job),
         &stack.k1,
     );
     assert_eq!((out.status, out.body.as_slice()), (200, &b"hello$ "[..]));
@@ -411,7 +406,7 @@ fn api_with_the_peer_key_reaches_a_keyed_worker_and_a_wrong_key_does_not() {
         let r = http(
             other.api.local_addr(),
             "GET",
-            &format!("/v1/sandboxes/{}/output", job),
+            &format!("/v1/sandboxes/{}/logs", job),
             &other.k1,
         );
         assert_eq!(
@@ -474,7 +469,7 @@ fn a_busy_worker_is_not_reported_as_too_old() {
     let stack = api_stack(&w);
     let api = stack.api.local_addr();
     let job = api_create(&stack, &mut w, &stack.k1);
-    let path = format!("/v1/sandboxes/{}/output", job);
+    let path = format!("/v1/sandboxes/{}/logs", job);
     assert_eq!(http(api, "GET", &path, &stack.k1).status, 200);
 
     let idle: Vec<TcpStream> = (0..32)

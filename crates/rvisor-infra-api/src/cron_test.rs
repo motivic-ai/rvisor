@@ -570,3 +570,53 @@ fn concurrent_planners_never_double_fire() {
     }
     assert_eq!(seen.len(), 3 * minutes as usize);
 }
+
+#[test]
+fn record_json_uses_opaque_cron_id_and_unix_ms_timestamps() {
+    let store = CronTriggerStore::new();
+    let base_sec = ymdhm(2025, 1, 1, 0, 0);
+    let rec = store
+        .create_at(1, spec("nightly", "*/5 * * * *", true), base_sec * 1000)
+        .unwrap();
+    let json = record_to_json(&rec, false);
+    let obj = json.as_object().unwrap();
+    assert!(!obj.contains_key("spec_digest"));
+    let internal_json = record_to_json(&rec, true);
+    assert!(
+        internal_json
+            .as_object()
+            .unwrap()
+            .contains_key("spec_digest")
+    );
+    let id = obj.get("id").and_then(JsonValue::as_str).unwrap();
+    let sid = obj.get("schedule_id").and_then(JsonValue::as_str).unwrap();
+    assert_eq!(id, sid);
+    assert_eq!(
+        rvisor_common::id::parse_opaque_id_u64(rvisor_common::id::ID_PREFIX_CRON, id).unwrap(),
+        rec.schedule_id
+    );
+    assert_eq!(
+        obj.get("next_firing_unix_ms").and_then(JsonValue::as_u64),
+        rec.next_firing_unix_sec.map(|s| s * 1000)
+    );
+    assert!(obj.get("last_fired_unix_ms").unwrap().is_null());
+    assert!(!obj.contains_key("next_firing_unix_sec"));
+    assert!(!obj.contains_key("last_fired_unix_sec"));
+
+    // Lookup, update, and delete by schedule_id work.
+    assert_eq!(store.get_by_id(1, rec.schedule_id), Some(rec.clone()));
+    assert!(store.get_by_id(2, rec.schedule_id).is_none());
+    let updated = store
+        .update_by_id(
+            1,
+            rec.schedule_id,
+            CronTriggerPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!updated.enabled);
+    assert!(store.delete_by_id(1, rec.schedule_id));
+    assert!(!store.delete_by_id(1, rec.schedule_id));
+}

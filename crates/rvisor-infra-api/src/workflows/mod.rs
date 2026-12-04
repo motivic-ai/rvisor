@@ -10,7 +10,10 @@ mod validate;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use handlers::{dispatch_internal_workflows, dispatch_workflows};
+#[allow(unused_imports)]
+pub(crate) use handlers::{
+    dispatch_internal_workflows, dispatch_workflow_runner_internal, dispatch_workflows,
+};
 pub use model::{
     CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
     MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_HISTORICAL_RUNS_PER_WORKFLOW,

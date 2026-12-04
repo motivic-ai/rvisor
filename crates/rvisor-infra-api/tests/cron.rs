@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 //! HTTP integration tests for Roadmap Step 4 `/v1/triggers/cron` and
-//! `/v1/internal/triggers/cron` (Part of #216 / #210).
+//! `/internal/v1/triggers/cron` (Part of #216 / #210).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+use rvisor_common::id::{ID_PREFIX_CRON, parse_opaque_id_u64};
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
@@ -139,6 +140,7 @@ fn start_server_with_tenants() -> (ApiServer, String, String) {
 fn cron_http_crud_lifecycle_and_validation() {
     let (srv, auth_a, _) = start_server_with_tenants();
     let addr = srv.local_addr();
+    let iaddr = srv.internal_addr();
 
     // 1. Create -> 201 Created
     let r = http(
@@ -149,7 +151,18 @@ fn cron_http_crud_lifecycle_and_validation() {
         r#"{"name":"nightly-backup","expr":"0 2 * * *","target_function":"backup-fn"}"#,
     );
     assert_eq!(r.status, 201, "body: {}", r.body);
-    let sid = json_u64(&r.body, "schedule_id").expect("schedule_id");
+    assert!(
+        !r.body.contains(r#""spec_digest""#),
+        "public cron response must omit internal spec_digest: {}",
+        r.body
+    );
+    let cron_id = json_str(&r.body, "id").expect("id");
+    assert!(cron_id.starts_with(ID_PREFIX_CRON), "id: {cron_id}");
+    assert_eq!(
+        json_str(&r.body, "schedule_id").as_deref(),
+        Some(cron_id.as_str())
+    );
+    let sid = parse_opaque_id_u64(ID_PREFIX_CRON, &cron_id).expect("parse cron id");
     assert!(sid >= 1);
     assert_eq!(json_u64(&r.body, "tenant_id"), Some(10));
     assert_eq!(json_str(&r.body, "name").as_deref(), Some("nightly-backup"));
@@ -161,7 +174,10 @@ fn cron_http_crud_lifecycle_and_validation() {
     assert_eq!(json_bool(&r.body, "at_least_once"), Some(true));
     assert_eq!(json_bool(&r.body, "cancel_existing_run"), Some(false));
     assert_eq!(json_bool(&r.body, "enabled"), Some(true));
-    assert!(json_u64(&r.body, "next_firing_unix_sec").is_some());
+    assert!(json_u64(&r.body, "next_firing_unix_ms").is_some());
+    assert!(r.body.contains(r#""last_fired_unix_ms":null"#));
+    assert!(!r.body.contains("next_firing_unix_sec"));
+    assert!(!r.body.contains("last_fired_unix_sec"));
 
     // 2. Duplicate (tenant_id, name) -> 409 Conflict
     let dup = http(
@@ -172,8 +188,12 @@ fn cron_http_crud_lifecycle_and_validation() {
         r#"{"name":"nightly-backup","expr":"*/5 * * * *","target_function":"backup-fn"}"#,
     );
     assert_eq!(dup.status, 409, "body: {}", dup.body);
+    assert_eq!(
+        json_str(&dup.body, "error").as_deref(),
+        Some("already_exists")
+    );
 
-    // 3. Invalid cron expression / missing target / invalid name -> 400 Bad Request
+    // 3. Invalid cron expression / missing target / invalid name / removed `argv` -> 400 Bad Request
     for bad_body in [
         r#"{"name":"bad-step","expr":"*/0 * * * *","target_function":"fn"}"#,
         r#"{"name":"bad-fields","expr":"* * * *","target_function":"fn"}"#,
@@ -184,10 +204,15 @@ fn cron_http_crud_lifecycle_and_validation() {
         r#"{"name":"bad-type","expr":5,"target_function":"fn"}"#,
         r#"{"name":"bad-flag","expr":"* * * * *","target_function":"fn","enabled":"yes"}"#,
         r#"{"name":"tenant-zero","tenant_id":0,"expr":"* * * * *","target_function":"fn"}"#,
+        r#"{"name":"with-argv","expr":"* * * * *","target_function":"fn","argv":["/bin/true"]}"#,
         r#"not json"#,
     ] {
         let resp = http(addr, "POST", "/v1/triggers/cron", Some(&auth_a), bad_body);
         assert_eq!(resp.status, 400, "body `{bad_body}` -> {}", resp.body);
+        assert_eq!(
+            json_str(&resp.body, "error").as_deref(),
+            Some("invalid_request")
+        );
     }
     let long_expr = format!(
         r#"{{"name":"long-expr","expr":"0 0 * * *{}","target_function":"fn"}}"#,
@@ -195,6 +220,24 @@ fn cron_http_crud_lifecycle_and_validation() {
     );
     let resp = http(addr, "POST", "/v1/triggers/cron", Some(&auth_a), &long_expr);
     assert_eq!(resp.status, 400, "{}", resp.body);
+
+    // Removed public `/v1/internal/triggers/cron` route -> 404 Not Found.
+    let removed_internal = http(
+        addr,
+        "GET",
+        "/v1/internal/triggers/cron",
+        Some(ADMIN_AUTH),
+        "",
+    );
+    assert_eq!(
+        removed_internal.status, 404,
+        "body: {}",
+        removed_internal.body
+    );
+    assert_eq!(
+        json_str(&removed_internal.body, "error").as_deref(),
+        Some("not_found")
+    );
 
     // Unsupported methods -> 405
     assert_eq!(
@@ -205,7 +248,7 @@ fn cron_http_crud_lifecycle_and_validation() {
         http(
             addr,
             "POST",
-            "/v1/triggers/cron/nightly-backup",
+            &format!("/v1/triggers/cron/{cron_id}"),
             Some(&auth_a),
             "{}"
         )
@@ -214,9 +257,9 @@ fn cron_http_crud_lifecycle_and_validation() {
     );
     assert_eq!(
         http(
-            addr,
+            iaddr,
             "POST",
-            "/v1/internal/triggers/cron",
+            "/internal/v1/triggers/cron",
             Some(ADMIN_AUTH),
             "{}"
         )
@@ -224,26 +267,52 @@ fn cron_http_crud_lifecycle_and_validation() {
         405
     );
 
-    // 4. GET single & list -> 200 OK
-    let got = http(
+    // 4. GET single & list -> 200 OK (addressed by opaque `cron-*` id, not name)
+    let by_name = http(
         addr,
         "GET",
         "/v1/triggers/cron/nightly-backup",
         Some(&auth_a),
         "",
     );
+    assert_eq!(
+        by_name.status, 400,
+        "name lookup must fail: {}",
+        by_name.body
+    );
+
+    let got = http(
+        addr,
+        "GET",
+        &format!("/v1/triggers/cron/{cron_id}"),
+        Some(&auth_a),
+        "",
+    );
     assert_eq!(got.status, 200, "body: {}", got.body);
-    assert_eq!(json_u64(&got.body, "schedule_id"), Some(sid));
+    assert_eq!(json_str(&got.body, "id").as_deref(), Some(cron_id.as_str()));
+    assert_eq!(
+        json_str(&got.body, "schedule_id").as_deref(),
+        Some(cron_id.as_str())
+    );
 
     let list = http(addr, "GET", "/v1/triggers/cron", Some(&auth_a), "");
     assert_eq!(list.status, 200, "body: {}", list.body);
     assert!(list.body.contains(r#""name":"nightly-backup""#));
 
-    // 5. PATCH atomically updates expr, flags, target & recomputes next_firing_unix_sec
+    // 5. PATCH atomically updates expr, flags, target & recomputes next_firing_unix_ms
+    let patch_argv = http(
+        addr,
+        "PATCH",
+        &format!("/v1/triggers/cron/{cron_id}"),
+        Some(&auth_a),
+        r#"{"argv":["/bin/true"]}"#,
+    );
+    assert_eq!(patch_argv.status, 400, "body: {}", patch_argv.body);
+
     let patched = http(
         addr,
         "PATCH",
-        "/v1/triggers/cron/nightly-backup",
+        &format!("/v1/triggers/cron/{cron_id}"),
         Some(&auth_a),
         r#"{"expr":"*/15 * * * *","at_least_once":false,"cancel_existing_run":true,"target_function":null,"target_image":"ghcr.io/rvisor/backup:v2"}"#,
     );
@@ -258,50 +327,48 @@ fn cron_http_crud_lifecycle_and_validation() {
         json_str(&patched.body, "target_image").as_deref(),
         Some("ghcr.io/rvisor/backup:v2")
     );
-    let next_ts = json_u64(&patched.body, "next_firing_unix_sec").expect("recomputed next firing");
-    assert_eq!(next_ts % (15 * 60), 0);
+    let next_ts_ms =
+        json_u64(&patched.body, "next_firing_unix_ms").expect("recomputed next firing");
+    assert_eq!(next_ts_ms % (15 * 60 * 1000), 0);
 
     // PATCH clearing the only remaining target -> 400 Bad Request
     let bad_patch = http(
         addr,
         "PATCH",
-        "/v1/triggers/cron/nightly-backup",
+        &format!("/v1/triggers/cron/{cron_id}"),
         Some(&auth_a),
         r#"{"target_image":null}"#,
     );
     assert_eq!(bad_patch.status, 400, "body: {}", bad_patch.body);
 
-    // PATCH disabling sets next_firing_unix_sec to null
+    // PATCH disabling sets next_firing_unix_ms to null
     let disabled = http(
         addr,
         "PATCH",
-        "/v1/triggers/cron/nightly-backup",
+        &format!("/v1/triggers/cron/{cron_id}"),
         Some(&auth_a),
         r#"{"enabled":false}"#,
     );
     assert_eq!(disabled.status, 200, "body: {}", disabled.body);
     assert_eq!(json_bool(&disabled.body, "enabled"), Some(false));
-    assert!(disabled.body.contains(r#""next_firing_unix_sec":null"#));
+    assert!(disabled.body.contains(r#""next_firing_unix_ms":null"#));
 
-    // 6. DELETE -> 200 OK {"deleted":true,"name":"nightly-backup"}, then 404
+    // 6. DELETE -> 200 OK {"deleted":true,"id":"cron-*"}, then 404
     let del = http(
         addr,
         "DELETE",
-        "/v1/triggers/cron/nightly-backup",
+        &format!("/v1/triggers/cron/{cron_id}"),
         Some(&auth_a),
         "",
     );
     assert_eq!(del.status, 200, "body: {}", del.body);
     assert_eq!(json_bool(&del.body, "deleted"), Some(true));
-    assert_eq!(
-        json_str(&del.body, "name").as_deref(),
-        Some("nightly-backup")
-    );
+    assert_eq!(json_str(&del.body, "id").as_deref(), Some(cron_id.as_str()));
 
     let after_del = http(
         addr,
         "GET",
-        "/v1/triggers/cron/nightly-backup",
+        &format!("/v1/triggers/cron/{cron_id}"),
         Some(&auth_a),
         "",
     );
@@ -309,7 +376,7 @@ fn cron_http_crud_lifecycle_and_validation() {
     let del_again = http(
         addr,
         "DELETE",
-        "/v1/triggers/cron/nightly-backup",
+        &format!("/v1/triggers/cron/{cron_id}"),
         Some(&auth_a),
         "",
     );
@@ -320,15 +387,16 @@ fn cron_http_crud_lifecycle_and_validation() {
 fn cron_tenant_isolation_and_auth_fail_closed() {
     let (srv, auth_a, auth_b) = start_server_with_tenants();
     let addr = srv.local_addr();
+    let iaddr = srv.internal_addr();
 
     // Unauthenticated requests -> 401
-    for (method, path) in [
-        ("GET", "/v1/triggers/cron"),
-        ("POST", "/v1/triggers/cron"),
-        ("GET", "/v1/triggers/cron/foo"),
-        ("GET", "/v1/internal/triggers/cron"),
+    for (target_addr, method, path) in [
+        (addr, "GET", "/v1/triggers/cron"),
+        (addr, "POST", "/v1/triggers/cron"),
+        (addr, "GET", "/v1/triggers/cron/cron-0000000000000001"),
+        (iaddr, "GET", "/internal/v1/triggers/cron"),
     ] {
-        let r = http(addr, method, path, None, "{}");
+        let r = http(target_addr, method, path, None, "{}");
         assert_eq!(r.status, 401, "{method} {path} -> {}", r.body);
     }
 
@@ -341,13 +409,14 @@ fn cron_tenant_isolation_and_auth_fail_closed() {
         r#"{"name":"shared-name","expr":"0 * * * *","target_function":"fn-a"}"#,
     );
     assert_eq!(r_a.status, 201, "body: {}", r_a.body);
+    let cron_id_a = json_str(&r_a.body, "id").expect("cron id A");
 
     // Tenant B gets 404 (zero cross-tenant existence oracle) on GET / PATCH / DELETE.
     assert_eq!(
         http(
             addr,
             "GET",
-            "/v1/triggers/cron/shared-name",
+            &format!("/v1/triggers/cron/{cron_id_a}"),
             Some(&auth_b),
             ""
         )
@@ -358,7 +427,7 @@ fn cron_tenant_isolation_and_auth_fail_closed() {
         http(
             addr,
             "PATCH",
-            "/v1/triggers/cron/shared-name",
+            &format!("/v1/triggers/cron/{cron_id_a}"),
             Some(&auth_b),
             r#"{"enabled":false}"#
         )
@@ -369,7 +438,7 @@ fn cron_tenant_isolation_and_auth_fail_closed() {
         http(
             addr,
             "DELETE",
-            "/v1/triggers/cron/shared-name",
+            &format!("/v1/triggers/cron/{cron_id_a}"),
             Some(&auth_b),
             ""
         )
@@ -405,9 +474,16 @@ fn cron_tenant_isolation_and_auth_fail_closed() {
         403
     );
 
-    // Tenant keys cannot access `/v1/internal/triggers/cron` -> 403 Forbidden.
+    // Tenant keys cannot access `/internal/v1/triggers/cron` -> 403 Forbidden.
     assert_eq!(
-        http(addr, "GET", "/v1/internal/triggers/cron", Some(&auth_a), "").status,
+        http(
+            iaddr,
+            "GET",
+            "/internal/v1/triggers/cron",
+            Some(&auth_a),
+            ""
+        )
+        .status,
         403
     );
 
@@ -420,14 +496,15 @@ fn cron_tenant_isolation_and_auth_fail_closed() {
         r#"{"name":"shared-name","expr":"*/10 * * * *","spec_digest":"sha256:abc"}"#,
     );
     assert_eq!(r_b.status, 201, "body: {}", r_b.body);
-    assert_ne!(
-        json_u64(&r_a.body, "schedule_id"),
-        json_u64(&r_b.body, "schedule_id")
-    );
+    let cron_id_b = json_str(&r_b.body, "id").expect("cron id B");
+    assert_ne!(cron_id_a, cron_id_b);
 
     // Admin sees both triggers sorted deterministically by (tenant_id, name) on both public & internal routes.
-    for path in ["/v1/triggers/cron", "/v1/internal/triggers/cron"] {
-        let all = http(addr, "GET", path, Some(ADMIN_AUTH), "");
+    for (target_addr, path) in [
+        (addr, "/v1/triggers/cron"),
+        (iaddr, "/internal/v1/triggers/cron"),
+    ] {
+        let all = http(target_addr, "GET", path, Some(ADMIN_AUTH), "");
         assert_eq!(all.status, 200, "{path} -> {}", all.body);
         let pos_10 = all.body.find(r#""tenant_id":10"#).expect("tenant 10");
         let pos_20 = all.body.find(r#""tenant_id":20"#).expect("tenant 20");
@@ -459,10 +536,11 @@ fn cron_fail_closed_when_no_auth_configured() {
     ))
     .expect("start unauth server");
     let addr = srv.local_addr();
+    let iaddr = srv.internal_addr();
 
     assert_eq!(http(addr, "GET", "/v1/triggers/cron", None, "").status, 401);
     assert_eq!(
-        http(addr, "GET", "/v1/internal/triggers/cron", None, "").status,
+        http(iaddr, "GET", "/internal/v1/triggers/cron", None, "").status,
         401
     );
 }
@@ -494,14 +572,15 @@ fn cron_all_four_flag_combinations_roundtrip_and_plan_deterministic_ids() {
             json_bool(&created.body, "cancel_existing_run"),
             Some(cancel_existing_run)
         );
-        let sid = json_u64(&created.body, "schedule_id").expect("schedule_id");
+        let cron_id = json_str(&created.body, "id").expect("id");
+        let sid = parse_opaque_id_u64(ID_PREFIX_CRON, &cron_id).expect("schedule_id");
         schedule_ids.push((name.to_owned(), sid, at_least_once, cancel_existing_run));
 
         // GET round-trip preserves exact orthogonal flags.
         let fetched = http(
             addr,
             "GET",
-            &format!("/v1/triggers/cron/{name}"),
+            &format!("/v1/triggers/cron/{cron_id}"),
             Some(&auth_a),
             "",
         );

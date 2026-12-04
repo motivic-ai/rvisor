@@ -1,10 +1,10 @@
 use rvisor_protocol::{JobRuntime, JobTier};
 
 use super::model::{
-    MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN,
-    MAX_SMALL_TOKEN_LEN, MAX_STEP_ERROR_LEN, MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN,
-    MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES, MAX_WORKFLOW_TIMEOUT_MS, OUTPUT_DIGEST_HEX_LEN,
-    WorkflowError, WorkflowRunStatus,
+    MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN, MAX_SMALL_TOKEN_LEN,
+    MAX_STEP_ERROR_LEN, MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN,
+    MAX_WORKFLOW_RETRIES, MAX_WORKFLOW_TIMEOUT_MS, OUTPUT_DIGEST_HEX_LEN, WorkflowError,
+    WorkflowRunStatus,
 };
 
 pub(super) fn validate_workflow_name(raw: &str) -> Result<(), WorkflowError> {
@@ -49,21 +49,8 @@ pub(super) fn validate_step_key(raw: &str) -> Result<(), WorkflowError> {
 }
 
 pub(super) fn validate_run_id(raw: &str) -> Result<(), WorkflowError> {
-    if raw.is_empty() || raw.len() > MAX_RUN_ID_LEN {
-        return Err(WorkflowError::InvalidInput(format!(
-            "`run_id` must be 1..={MAX_RUN_ID_LEN} bytes, got {}",
-            raw.len()
-        )));
-    }
-    if !raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-    {
-        return Err(WorkflowError::InvalidInput(
-            "`run_id` contains invalid characters".to_owned(),
-        ));
-    }
-    Ok(())
+    rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_WF_RUN, raw)
+        .map_err(|err| WorkflowError::InvalidInput(format!("invalid `run_id`: {err}")))
 }
 
 pub(super) fn validate_idempotency_key(raw: &str) -> Result<(), WorkflowError> {

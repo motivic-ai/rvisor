@@ -67,7 +67,7 @@ fn initial_sync_discovers_multi_tenant_functions_verifies_auth_and_queue_binding
     // Verify request line, Bearer token, and Connection: close header.
     let reqs = server.captured_requests();
     assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].request_line, "GET /v1/internal/functions HTTP/1.1");
+    assert_eq!(reqs[0].request_line, "GET /internal/v1/functions HTTP/1.1");
     assert_eq!(
         reqs[0].headers.get("authorization").map(String::as_str),
         Some("Bearer super-secret-admin-key")

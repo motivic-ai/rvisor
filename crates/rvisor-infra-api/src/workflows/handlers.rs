@@ -1,16 +1,16 @@
 use rvisor_protocol::{JobRuntime, JobTier, TenantId};
 
-use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
+use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::routes::{
-    ApiState, DEFAULT_TENANT_ID, get_non_null, now_unix_ms, parse_job_id, parse_json_u32,
+    ApiState, deleted_response, get_non_null, now_unix_ms, parse_idempotency_key_header,
+    parse_job_id, parse_json_body_object, parse_json_u32, resolve_tenant_context,
 };
-use crate::routes::{parse_json_body_object, require_authenticated};
 use crate::tenancy::AuthIdentity;
 
 use super::json_codec::{
-    bad_request, cross_tenant_forbidden, workflow_def_to_json, workflow_error_response,
-    workflow_not_found, workflow_run_to_json, workflow_step_to_json,
+    bad_request, workflow_def_to_json, workflow_error_response, workflow_not_found,
+    workflow_run_to_internal_json, workflow_run_to_json, workflow_step_to_internal_json,
 };
 use super::model::{
     CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
@@ -28,10 +28,9 @@ pub(crate) fn dispatch_workflows(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    if let Err(resp) = require_authenticated(auth, true) {
+    if let Err(resp) = crate::routes::require_authenticated(auth, true) {
         return resp;
     }
-
     if req.path == "/v1/workflows" {
         return match req.method.as_str() {
             "POST" => handle_create_workflow(req, auth, state),
@@ -107,6 +106,32 @@ pub(crate) fn dispatch_workflows(
             )
             .with_header("Allow", "POST"),
         },
+        _ => HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route"),
+    }
+}
+
+/// Dispatch internal-only workflow runner checkpoint endpoints on `--internal-listen`:
+/// - `POST /internal/v1/workflows/<name>/runs/<id>/runner`
+/// - `POST /internal/v1/workflows/<name>/runs/<id>/steps/<key>`
+pub(crate) fn dispatch_workflow_runner_internal(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    if let Err(resp) = crate::routes::require_authenticated(auth, true) {
+        return resp;
+    }
+    let Some(rest) = req.path.strip_prefix("/internal/v1/workflows/") else {
+        return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+    };
+    if rest.is_empty() {
+        return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+    }
+    match segments.as_slice() {
         [name, "runs", run_id, "runner"] => match req.method.as_str() {
             "POST" => handle_claim_runner(req, name, run_id, auth, state),
             _ => HttpResponse::error(
@@ -133,7 +158,7 @@ pub(crate) fn dispatch_workflows(
     }
 }
 
-/// Dispatch admin-only `GET /v1/internal/workflows` discovery endpoint.
+/// Dispatch admin-only `GET /internal/v1/workflows` discovery endpoint.
 ///
 /// Caller (`dispatch_internal_admin`) has already enforced `AuthIdentity::Admin`.
 pub(crate) fn dispatch_internal_workflows(req: &HttpRequest, state: &ApiState) -> HttpResponse {
@@ -162,16 +187,25 @@ pub(crate) fn dispatch_internal_workflows(req: &HttpRequest, state: &ApiState) -
 }
 
 fn handle_create_workflow(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    if let Err(resp) = parse_idempotency_key_header(req) {
+        return resp;
+    }
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
         Err(msg) => return bad_request(&msg),
     };
+    if obj.contains_key("cpu_millis") {
+        return bad_request("`cpu_millis` is not supported; use `vcpus`");
+    }
+    if obj.contains_key("memory_mib") {
+        return bad_request("`memory_mib` is not supported; use `ram_mib`");
+    }
 
     let body_tid = match parse_body_tenant_id(&obj) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let tenant_id = match resolve_tenant(auth, req, body_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -248,7 +282,7 @@ fn handle_create_workflow(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
                 Err(msg) => return bad_request(&msg),
             }
         }
-        None => JobTier::OnDemand,
+        None => JobTier::Spot,
     };
 
     let runtime = match get_non_null(&obj, "runtime") {
@@ -296,30 +330,12 @@ fn handle_create_workflow(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
 }
 
 fn handle_list_workflows(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
-    let query_tid = match parse_query_tenant_id(req) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
-
-    let filter = match auth {
-        AuthIdentity::Tenant(tid) => {
-            if let Some(req_tid) = query_tid
-                && req_tid != tid
-            {
-                return cross_tenant_forbidden();
-            }
-            Some(tid)
-        }
-        AuthIdentity::Admin => query_tid,
-        AuthIdentity::Unauthenticated => {
-            return HttpResponse::error(
-                true,
-                401,
-                "Unauthorized",
-                "unauthorized",
-                "missing or invalid Authorization: Bearer <key>",
-            )
-            .with_header("WWW-Authenticate", "Bearer");
+    let filter = if matches!(auth, AuthIdentity::Admin) && req.query_param("tenant_id").is_none() {
+        None
+    } else {
+        match resolve_tenant_context(auth, req, None) {
+            Ok(tid) => Some(tid),
+            Err(resp) => return resp,
         }
     };
 
@@ -337,7 +353,7 @@ fn handle_get_workflow(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    let tenant_id = match resolve_tenant(auth, req, None) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -364,7 +380,7 @@ fn handle_patch_workflow(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let tenant_id = match resolve_tenant(auth, req, body_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -374,6 +390,12 @@ fn handle_patch_workflow(
 
     if obj.contains_key("name") {
         return bad_request("workflow `name` is immutable");
+    }
+    if obj.contains_key("cpu_millis") {
+        return bad_request("`cpu_millis` is not supported; use `vcpus`");
+    }
+    if obj.contains_key("memory_mib") {
+        return bad_request("`memory_mib` is not supported; use `ram_mib`");
     }
 
     let mut patch = PatchWorkflowInput::default();
@@ -479,7 +501,7 @@ fn handle_delete_workflow(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    let tenant_id = match resolve_tenant(auth, req, None) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -489,19 +511,9 @@ fn handle_delete_workflow(
 
     match state
         .workflows
-        .delete_workflow(tenant_id, name, now_unix_ms())
+        .delete_workflow_returning_id(tenant_id, name, now_unix_ms())
     {
-        Ok(cancelled_runs) => {
-            let mut obj = JsonObject::new();
-            obj.insert("deleted".into(), JsonValue::Bool(true));
-            obj.insert("tenant_id".into(), JsonValue::from(tenant_id));
-            obj.insert("name".into(), JsonValue::from(name));
-            obj.insert(
-                "cancelled_runs".into(),
-                JsonValue::from(cancelled_runs as u64),
-            );
-            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
-        }
+        Ok((wf_id, _cancelled_runs)) => deleted_response(&wf_id),
         Err(err) => workflow_error_response(err),
     }
 }
@@ -512,6 +524,10 @@ fn handle_start_run(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
+    let hdr_idem = match parse_idempotency_key_header(req) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     let obj = match parse_optional_json_body_object(req) {
         Ok(o) => o,
         Err(msg) => return bad_request(&msg),
@@ -520,7 +536,7 @@ fn handle_start_run(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let tenant_id = match resolve_tenant(auth, req, body_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -540,24 +556,6 @@ fn handle_start_run(
         }
         None => None,
     };
-
-    let mut hdr_idem: Option<String> = None;
-    for raw in req.headers_named("idempotency-key") {
-        let trimmed = trim_ascii_ows(raw);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Err(err) = validate_idempotency_key(trimmed) {
-            return workflow_error_response(err);
-        }
-        if let Some(ref existing) = hdr_idem {
-            if existing != trimmed {
-                return bad_request("conflicting `Idempotency-Key` headers");
-            }
-        } else {
-            hdr_idem = Some(trimmed.to_owned());
-        }
-    }
 
     let idempotency_key = match (body_idem, hdr_idem) {
         (Some(b), Some(h)) if b != h => {
@@ -590,7 +588,7 @@ fn handle_list_runs(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    let tenant_id = match resolve_tenant(auth, req, None) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -617,7 +615,7 @@ fn handle_get_run(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    let tenant_id = match resolve_tenant(auth, req, None) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -634,6 +632,9 @@ fn handle_cancel_run(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
+    if let Err(resp) = parse_idempotency_key_header(req) {
+        return resp;
+    }
     let obj = match parse_optional_json_body_object(req) {
         Ok(o) => o,
         Err(msg) => return bad_request(&msg),
@@ -642,7 +643,7 @@ fn handle_cancel_run(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let tenant_id = match resolve_tenant(auth, req, body_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -656,6 +657,7 @@ fn handle_cancel_run(
     }
 }
 
+#[allow(dead_code)]
 fn handle_claim_runner(
     req: &HttpRequest,
     name: &str,
@@ -671,7 +673,7 @@ fn handle_claim_runner(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let tenant_id = match resolve_tenant(auth, req, body_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -693,11 +695,12 @@ fn handle_claim_runner(
         .workflows
         .claim_runner(tenant_id, name, run_id, job_id, attempt, now_unix_ms())
     {
-        Ok(run) => HttpResponse::json(200, "OK", &workflow_run_to_json(&run)),
+        Ok(run) => HttpResponse::json(200, "OK", &workflow_run_to_internal_json(&run)),
         Err(err) => workflow_error_response(err),
     }
 }
 
+#[allow(dead_code)]
 fn handle_record_step(
     req: &HttpRequest,
     name: &str,
@@ -714,7 +717,7 @@ fn handle_record_step(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let tenant_id = match resolve_tenant(auth, req, body_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -806,7 +809,7 @@ fn handle_record_step(
             if let Some(ts) = run.completed_at_unix_ms {
                 resp.insert("completed_at_unix_ms".into(), JsonValue::from(ts));
             }
-            resp.insert("step".into(), workflow_step_to_json(&step));
+            resp.insert("step".into(), workflow_step_to_internal_json(&step));
             HttpResponse::json(200, "OK", &JsonValue::Object(resp))
         }
         Err(err) => workflow_error_response(err),
@@ -845,41 +848,6 @@ fn parse_body_tenant_id(obj: &JsonObject) -> Result<Option<TenantId>, HttpRespon
         return Err(bad_request("`tenant_id` must be non-zero"));
     }
     Ok(Some(tid))
-}
-
-fn resolve_tenant(
-    auth: AuthIdentity,
-    req: &HttpRequest,
-    body_tid: Option<TenantId>,
-) -> Result<TenantId, HttpResponse> {
-    let query_tid = parse_query_tenant_id(req)?;
-    if let (Some(b), Some(q)) = (body_tid, query_tid)
-        && b != q
-    {
-        return Err(bad_request(
-            "conflicting `tenant_id` in query string and request body",
-        ));
-    }
-    let requested = body_tid.or(query_tid);
-    match auth {
-        AuthIdentity::Tenant(tid) => {
-            if let Some(req_tid) = requested
-                && req_tid != tid
-            {
-                return Err(cross_tenant_forbidden());
-            }
-            Ok(tid)
-        }
-        AuthIdentity::Admin => Ok(requested.unwrap_or(DEFAULT_TENANT_ID)),
-        AuthIdentity::Unauthenticated => Err(HttpResponse::error(
-            true,
-            401,
-            "Unauthorized",
-            "unauthorized",
-            "missing or invalid Authorization: Bearer <key>",
-        )
-        .with_header("WWW-Authenticate", "Bearer")),
-    }
 }
 
 fn parse_optional_json_body_object(req: &HttpRequest) -> Result<JsonObject, String> {

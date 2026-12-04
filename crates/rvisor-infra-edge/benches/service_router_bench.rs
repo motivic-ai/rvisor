@@ -1661,7 +1661,8 @@ impl Drop for RemoteSignerTempDir {
 }
 
 struct LocalApiProcess {
-    addr: SocketAddr,
+    public_addr: SocketAddr,
+    internal_addr: SocketAddr,
     child: Option<Child>,
     _temp_dir: RemoteSignerTempDir,
 }
@@ -1673,12 +1674,21 @@ impl LocalApiProcess {
             RemoteSignerTempDir::new().map_err(|e| format!("create bench temp dir: {e}"))?;
         let state_dir = temp_dir.0.join("state");
         let addr_file = temp_dir.0.join("api.addr");
+        let internal_addr_file = temp_dir.0.join("api.internal.addr");
 
         let child = Command::new(&bin)
-            .args(["--listen", "127.0.0.1:0", "--state-dir"])
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--internal-listen",
+                "127.0.0.1:0",
+                "--state-dir",
+            ])
             .arg(&state_dir)
             .arg("--addr-file")
             .arg(&addr_file)
+            .arg("--internal-addr-file")
+            .arg(&internal_addr_file)
             .args([
                 "--api-key",
                 REMOTE_SIGNER_ADMIN_TOKEN,
@@ -1694,17 +1704,21 @@ impl LocalApiProcess {
             .map_err(|e| format!("spawn `{}`: {e}", bin.display()))?;
 
         let mut proc = Self {
-            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            public_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            internal_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             child: Some(child),
             _temp_dir: temp_dir,
         };
 
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            if let Ok(raw) = fs::read_to_string(&addr_file)
-                && let Ok(parsed) = raw.trim().parse::<SocketAddr>()
+            if let Ok(raw_pub) = fs::read_to_string(&addr_file)
+                && let Ok(parsed_pub) = raw_pub.trim().parse::<SocketAddr>()
+                && let Ok(raw_int) = fs::read_to_string(&internal_addr_file)
+                && let Ok(parsed_int) = raw_int.trim().parse::<SocketAddr>()
             {
-                proc.addr = parsed;
+                proc.public_addr = parsed_pub;
+                proc.internal_addr = parsed_int;
                 return Ok(proc);
             }
             if let Some(ref mut ch) = proc.child
@@ -2177,25 +2191,26 @@ async fn bench_fixed_conns_tls13_h2(
 }
 
 fn setup_local_api_certs_and_routes(
-    api_addr: SocketAddr,
+    public_addr: SocketAddr,
+    internal_addr: SocketAddr,
     tls: &BenchTlsMaterial,
     conns_per_trial: usize,
 ) -> Result<(Vec<String>, Vec<Vec<u8>>), String> {
-    // Register platform wildcard cert (cert_id=1, tenant_id=0) covering `*.apps.rvisor.test`.
+    // Register platform wildcard cert (server-assigned cert_id=1, tenant_id=0) covering `*.apps.rvisor.test`.
     let cert_chain_pem = format!(
         "{}{}",
         encode_cert_pem(&tls.leaf_cert_der),
         encode_cert_pem(&tls.ca_cert_der)
     );
     let cert_body = format!(
-        r#"{{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"{}","private_key":"{}"}}"#,
+        r#"{{"cert_chain_pem":"{}","private_key":"{}"}}"#,
         escape_json_str(&cert_chain_pem),
         base64_encode(&tls.key_pkcs8_der)
     );
     let (status, body) = raw_api_http(
-        api_addr,
+        internal_addr,
         "POST",
-        "/v1/ingress/certs",
+        "/internal/v1/ingress/wildcard-certs",
         REMOTE_SIGNER_ADMIN_TOKEN,
         &cert_body,
     )?;
@@ -2212,9 +2227,9 @@ fn setup_local_api_certs_and_routes(
         let tenant_body =
             format!(r#"{{"tenant_id":{tid},"name":"bench-signer-{tid}","issue_key":true}}"#);
         let (st, resp) = raw_api_http(
-            api_addr,
+            internal_addr,
             "POST",
-            "/v1/tenants",
+            "/internal/v1/tenants",
             REMOTE_SIGNER_ADMIN_TOKEN,
             &tenant_body,
         )?;
@@ -2226,10 +2241,10 @@ fn setup_local_api_certs_and_routes(
 
         let host = format!("t{tid}.{REMOTE_SIGNER_APPS_DOMAIN}");
         let route_body = format!(
-            r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"bench-svc-{tid}","network_id":{tid},"auth_mode":"public"}}}}"#
+            r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"bench-svc-{tid}","auth":"public"}}}}"#
         );
         let (rst, rresp) = raw_api_http(
-            api_addr,
+            public_addr,
             "POST",
             "/v1/ingress/routes",
             &tenant_key,
@@ -2241,10 +2256,10 @@ fn setup_local_api_certs_and_routes(
         hostnames.push(host);
     }
 
-    // Exercise `POST /v1/internal/ingress/certs/fetch` via `HttpCertFetchClient` to retrieve
+    // Exercise `POST /internal/v1/ingress/certs/fetch` via `HttpCertFetchClient` to retrieve
     // the cert chain from the live `rvisor-infra-api` process.
     let fetch_client = HttpCertFetchClient::new(
-        ApiClientConfig::new(api_addr).with_ingress_signer_token(REMOTE_SIGNER_TOKEN),
+        ApiClientConfig::new(internal_addr).with_ingress_signer_token(REMOTE_SIGNER_TOKEN),
     );
     let fetched = fetch_client
         .fetch_cert(&hostnames[0], 0, 1)
@@ -2344,11 +2359,15 @@ fn run_remote_signer_bench() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         peer_mode_label = "local-cross-process";
         let api_proc = LocalApiProcess::spawn().map_err(io::Error::other)?;
-        api_addr = api_proc.addr;
+        api_addr = api_proc.internal_addr;
         api_token = REMOTE_SIGNER_TOKEN.to_owned();
-        let (local_hosts, fetched_chain_der) =
-            setup_local_api_certs_and_routes(api_addr, &local_generated_tls, cfg.conns_per_trial)
-                .map_err(io::Error::other)?;
+        let (local_hosts, fetched_chain_der) = setup_local_api_certs_and_routes(
+            api_proc.public_addr,
+            api_proc.internal_addr,
+            &local_generated_tls,
+            cfg.conns_per_trial,
+        )
+        .map_err(io::Error::other)?;
         _local_api_guard = Some(api_proc);
         hostnames = local_hosts;
         remote_cert_chain_der = fetched_chain_der;

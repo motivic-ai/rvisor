@@ -489,7 +489,6 @@ fn parses_version_tunnel_key_and_internal_listen_flags() {
         "127.0.0.1:0",
         "--internal-addr-file",
         "/tmp/internal.addr",
-        "--public-only-no-internal",
     ]))
     .unwrap()
     .unwrap();
@@ -502,17 +501,32 @@ fn parses_version_tunnel_key_and_internal_listen_flags() {
         parsed.internal_addr_file,
         Some(PathBuf::from("/tmp/internal.addr"))
     );
-    assert!(parsed.public_only_no_internal);
 
-    // --internal-addr-file requires --internal-listen.
+    // --internal-addr-file works without explicit --internal-listen (defaults to 127.0.0.1:0).
+    let parsed_default_internal = parse_args(&to_vec(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--state-dir",
+        "state",
+        "--internal-addr-file",
+        "/tmp/internal.addr",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(parsed_default_internal.internal_listen, None);
+    assert_eq!(
+        parsed_default_internal.internal_addr_file,
+        Some(PathBuf::from("/tmp/internal.addr"))
+    );
+
+    // Removed --public-only-no-internal flag is rejected.
     assert!(
         parse_args(&to_vec(&[
             "--listen",
             "127.0.0.1:0",
             "--state-dir",
             "state",
-            "--internal-addr-file",
-            "/tmp/internal.addr",
+            "--public-only-no-internal",
         ]))
         .is_err()
     );

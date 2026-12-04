@@ -1,12 +1,13 @@
 use rvisor_infra_log::JobState;
-use rvisor_protocol::{JobRuntime, TenantId};
+use rvisor_protocol::JobRuntime;
 
 use crate::function_store::MAX_FUNCTION_CAS_RETRIES;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::routes::{
-    ApiState, OPERATOR_TENANT_ID, backend_unavailable_response, get_non_null,
-    parse_json_body_object, parse_json_u32, require_authenticated, spec_store_unavailable,
+    ApiState, backend_unavailable_response, deleted_response, get_non_null,
+    parse_idempotency_key_header, parse_json_body_object, parse_json_u32, resolve_tenant_context,
+    spec_store_unavailable,
 };
 use crate::tenancy::AuthIdentity;
 
@@ -24,7 +25,10 @@ use super::model::{
     CachedEntryLookup, FunctionPoolError, FunctionPoolRecord, FunctionPoolUpdate, TrackedReplica,
     normalize_optional_string, parse_job_runtime, parse_job_tier,
 };
-use super::store::{apply_retire_to_entry, apply_rollback_to_entry, apply_update_to_entry};
+use super::store::{
+    apply_retire_to_entry, apply_rollback_to_entry, apply_update_to_entry, function_id,
+    function_queue_name,
+};
 
 /// Dispatch `/v1/functions` and `/v1/functions/<name>`.
 pub(crate) fn dispatch_functions(
@@ -32,10 +36,9 @@ pub(crate) fn dispatch_functions(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    if let Err(resp) = require_authenticated(auth, true) {
+    if let Err(resp) = crate::routes::require_authenticated(auth, true) {
         return resp;
     }
-
     if req.path == "/v1/functions" {
         return match req.method.as_str() {
             "POST" => handle_create_function(req, auth, state),
@@ -124,7 +127,7 @@ pub(crate) fn dispatch_functions(
     }
 }
 
-/// Admin-only `GET /v1/internal/functions` discovery handler for `rvisor-infra-autoscaler`.
+/// Admin-only `GET /internal/v1/functions` discovery handler for `rvisor-infra-autoscaler`.
 ///
 /// Caller has already been verified as `AuthIdentity::Admin` by
 /// `internal_ingress::dispatch_internal_admin`.
@@ -153,10 +156,29 @@ pub(crate) fn handle_internal_list_functions(req: &HttpRequest, state: &ApiState
 }
 
 fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    if let Err(resp) = parse_idempotency_key_header(req) {
+        return resp;
+    }
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
         Err(msg) => return bad_request(&msg),
     };
+
+    if obj.contains_key("queue_object_id") {
+        return bad_request("`queue_object_id` is server-assigned and cannot be specified");
+    }
+    if obj.contains_key("shape_class") {
+        return bad_request("`shape_class` is not a supported field");
+    }
+    if obj.contains_key("cpu_millis") {
+        return bad_request("`cpu_millis` is not supported; use `vcpus`");
+    }
+    if obj.contains_key("memory_mib") {
+        return bad_request("`memory_mib` is not supported; use `ram_mib`");
+    }
+    if obj.contains_key("argv") {
+        return bad_request("use `command` instead of `argv`");
+    }
 
     let runtime = match get_non_null(&obj, "runtime") {
         None => JobRuntime::Rvisor,
@@ -190,31 +212,27 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         },
     };
 
-    let tenant_id = match auth {
-        AuthIdentity::Tenant(caller_tid) => {
-            if let Some(requested) = body_tenant_id
-                && requested != caller_tid
-            {
-                return HttpResponse::error(
-                    true,
-                    403,
-                    "Forbidden",
-                    "tenant_mismatch",
-                    "request tenant_id does not match authenticated API key tenant",
-                );
-            }
-            caller_tid
+    let tenant_id = if runtime == JobRuntime::Bare {
+        if let Some(tid) = body_tenant_id
+            && tid != crate::routes::OPERATOR_TENANT_ID
+        {
+            return bad_request("a `bare` function belongs to the operator (`tenant_id` 0)");
         }
-        AuthIdentity::Admin => body_tenant_id.unwrap_or(OPERATOR_TENANT_ID),
-        AuthIdentity::Unauthenticated => {
-            return HttpResponse::error(
-                true,
-                401,
-                "Unauthorized",
-                "unauthorized",
-                "missing or invalid Authorization: Bearer <key>",
-            )
-            .with_header("WWW-Authenticate", "Bearer");
+        if let Some(raw) = req.query_param("tenant_id") {
+            match raw.trim().parse::<u64>() {
+                Ok(tid) if tid == crate::routes::OPERATOR_TENANT_ID => {}
+                _ => {
+                    return bad_request(
+                        "a `bare` function belongs to the operator (`tenant_id` 0)",
+                    );
+                }
+            }
+        }
+        crate::routes::OPERATOR_TENANT_ID
+    } else {
+        match resolve_tenant_context(auth, req, body_tenant_id) {
+            Ok(tid) => tid,
+            Err(resp) => return resp,
         }
     };
 
@@ -222,12 +240,7 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         return bad_request("`name` is required and must be a string");
     };
 
-    let Some(queue_object_id) = get_non_null(&obj, "queue_object_id").and_then(JsonValue::as_u64)
-    else {
-        return bad_request("`queue_object_id` is required and must be a positive integer");
-    };
-
-    let mut rec = FunctionPoolRecord::new(tenant_id, name, queue_object_id);
+    let mut rec = FunctionPoolRecord::new(tenant_id, name, 1);
     rec.runtime = runtime;
 
     if let Some(v) = get_non_null(&obj, "image") {
@@ -242,7 +255,8 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         };
         rec.spec_digest = Some(s.to_owned());
     }
-    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, state) {
+    let create_queue_name = function_queue_name(name, 1);
+    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, &create_queue_name, state) {
         Ok(Some((spec, digest))) => {
             rec.spec_digest = Some(digest);
             Some(spec)
@@ -250,20 +264,14 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         Ok(None) => None,
         Err(resp) => return resp,
     };
-    if let Some(v) = get_non_null(&obj, "shape_class") {
-        match parse_json_u32(v, "shape_class") {
-            Ok(n) => rec.shape_class = n,
-            Err(msg) => return bad_request(&msg),
-        }
-    }
-    if let Some(v) = get_non_null(&obj, "cpu_millis") {
-        match parse_json_u32(v, "cpu_millis") {
+    if let Some(v) = get_non_null(&obj, "vcpus") {
+        match crate::constraints::parse_vcpu_millis(v, "vcpus") {
             Ok(n) => rec.cpu_millis = n,
             Err(msg) => return bad_request(&msg),
         }
     }
-    if let Some(v) = get_non_null(&obj, "memory_mib") {
-        match parse_json_u32(v, "memory_mib") {
+    if let Some(v) = get_non_null(&obj, "ram_mib") {
+        match parse_json_u32(v, "ram_mib") {
             Ok(n) => rec.memory_mib = n,
             Err(msg) => return bad_request(&msg),
         }
@@ -371,32 +379,74 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
 }
 
 fn handle_list_functions(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
-    let (entries, cache_age_ms) = match auth {
-        AuthIdentity::Tenant(tid) => state.functions.list_entries_for_tenant_cached(tid),
-        AuthIdentity::Admin => match parse_optional_query_tenant_id(req) {
-            Ok(Some(tid)) => state.functions.list_entries_for_tenant_cached(tid),
-            Ok(None) => state.functions.list_all_entries_cached(),
+    let entries = if matches!(auth, AuthIdentity::Admin) && req.query_param("tenant_id").is_none() {
+        state.functions.list_all_entries_cached().0
+    } else {
+        let tenant_id = match resolve_function_tenant(auth, req, None) {
+            Ok(tid) => tid,
             Err(resp) => return resp,
-        },
-        AuthIdentity::Unauthenticated => {
-            return HttpResponse::error(
-                true,
-                401,
-                "Unauthorized",
-                "unauthorized",
-                "missing or invalid Authorization: Bearer <key>",
-            )
-            .with_header("WWW-Authenticate", "Bearer");
-        }
+        };
+        state.functions.list_entries_for_tenant_cached(tenant_id).0
     };
 
     let items: Vec<JsonValue> = entries.iter().map(entry_to_json).collect();
     let mut obj = JsonObject::new();
     obj.insert("functions".into(), JsonValue::Array(items));
-    attach_cache_age(
-        HttpResponse::json(200, "OK", &JsonValue::Object(obj)),
-        cache_age_ms,
-    )
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+pub(super) fn resolve_function_tenant(
+    auth: AuthIdentity,
+    req: &HttpRequest,
+    body_tenant_id: Option<u64>,
+) -> Result<u64, HttpResponse> {
+    if matches!(auth, AuthIdentity::Admin) {
+        if let Some(raw) = req.query_param("tenant_id")
+            && raw.trim() == "0"
+            && body_tenant_id.is_none_or(|b| b == crate::routes::OPERATOR_TENANT_ID)
+        {
+            return Ok(crate::routes::OPERATOR_TENANT_ID);
+        }
+        if body_tenant_id == Some(crate::routes::OPERATOR_TENANT_ID)
+            && req.query_param("tenant_id").is_none()
+        {
+            return Ok(crate::routes::OPERATOR_TENANT_ID);
+        }
+    }
+    resolve_tenant_context(auth, req, body_tenant_id)
+}
+
+/// Resolve the owning tenant for an existing function `name`.
+///
+/// Permits `tenant_id=0` (`OPERATOR_TENANT_ID`) for `Admin` callers, and when an `Admin`
+/// omits `?tenant_id=` and no pool exists under the default tenant (`1`), falls back to
+/// `OPERATOR_TENANT_ID` (`0`) so `bare` functions can be inspected, patched, admitted,
+/// rolled back, retired, and deleted seamlessly.
+pub(super) fn resolve_existing_function_tenant(
+    auth: AuthIdentity,
+    req: &HttpRequest,
+    state: &ApiState,
+    name: &str,
+) -> Result<u64, HttpResponse> {
+    let explicit_query = req.query_param("tenant_id").is_some();
+    let tenant_id = resolve_function_tenant(auth, req, None)?;
+    if matches!(auth, AuthIdentity::Admin)
+        && !explicit_query
+        && matches!(
+            state.functions.get_entry_cached(tenant_id, name).0,
+            CachedEntryLookup::Missing
+        )
+        && !matches!(
+            state
+                .functions
+                .get_entry_cached(crate::routes::OPERATOR_TENANT_ID, name)
+                .0,
+            CachedEntryLookup::Missing
+        )
+    {
+        return Ok(crate::routes::OPERATOR_TENANT_ID);
+    }
+    Ok(tenant_id)
 }
 
 fn handle_get_function(
@@ -405,17 +455,16 @@ fn handle_get_function(
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_target_tenant(req, auth) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let (lookup, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
-    let resp = match lookup {
+    let (lookup, _cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
+    match lookup {
         CachedEntryLookup::Found(entry) => HttpResponse::json(200, "OK", &entry_to_json(&entry)),
         CachedEntryLookup::Missing => not_found("function pool not found"),
-        CachedEntryLookup::Undecodable(cause) => return internal_error_response(&cause),
-    };
-    attach_cache_age(resp, cache_age_ms)
+        CachedEntryLookup::Undecodable => internal_error_response("internal server error"),
+    }
 }
 
 fn handle_get_function_status(
@@ -424,7 +473,7 @@ fn handle_get_function_status(
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_target_tenant(req, auth) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -432,9 +481,11 @@ fn handle_get_function_status(
     let mut entry = match lookup {
         CachedEntryLookup::Found(entry) => *entry,
         CachedEntryLookup::Missing => {
-            return attach_cache_age(not_found("function pool not found"), cache_age_ms);
+            return not_found("function pool not found");
         }
-        CachedEntryLookup::Undecodable(cause) => return internal_error_response(&cause),
+        CachedEntryLookup::Undecodable => {
+            return internal_error_response("internal server error");
+        }
     };
 
     if cache_age_ms.is_none() && entry.has_unresolved_intents() {
@@ -516,10 +567,7 @@ fn handle_get_function_status(
     let mut obj = JsonObject::new();
     obj.insert("name".into(), JsonValue::from(entry.current.name.as_str()));
     obj.insert("revisions".into(), JsonValue::Array(rev_items));
-    attach_cache_age(
-        HttpResponse::json(200, "OK", &JsonValue::Object(obj)),
-        cache_age_ms,
-    )
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
 fn handle_patch_function(
@@ -528,7 +576,7 @@ fn handle_patch_function(
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_target_tenant(req, auth) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -546,6 +594,21 @@ fn handle_patch_function(
     }
     if obj.contains_key("tenant_id") {
         return bad_request("`tenant_id` is immutable and cannot be patched");
+    }
+    if obj.contains_key("queue_object_id") {
+        return bad_request("`queue_object_id` is server-assigned and cannot be patched");
+    }
+    if obj.contains_key("shape_class") {
+        return bad_request("`shape_class` is not a supported field");
+    }
+    if obj.contains_key("cpu_millis") {
+        return bad_request("`cpu_millis` is not supported; use `vcpus`");
+    }
+    if obj.contains_key("memory_mib") {
+        return bad_request("`memory_mib` is not supported; use `ram_mib`");
+    }
+    if obj.contains_key("argv") {
+        return bad_request("use `command` instead of `argv`");
     }
 
     let mut patch = FunctionPoolUpdate::default();
@@ -568,40 +631,20 @@ fn handle_patch_function(
             return bad_request("`spec_digest` must be a string or null");
         }
     }
-    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, state) {
-        Ok(Some((spec, digest))) => {
-            patch.spec_digest = Some(Some(digest));
-            Some(spec)
-        }
-        Ok(None) => None,
-        Err(resp) => return resp,
-    };
-    if let Some(v) = get_non_null(&obj, "queue_object_id") {
-        let Some(n) = v.as_u64() else {
-            return bad_request("`queue_object_id` must be a positive integer");
-        };
-        patch.queue_object_id = Some(n);
-    }
     if let Some(v) = get_non_null(&obj, "expected_revision") {
         let Some(n) = v.as_u64() else {
             return bad_request("`expected_revision` must be a non-negative integer");
         };
         patch.expected_revision = Some(n);
     }
-    if let Some(v) = get_non_null(&obj, "shape_class") {
-        match parse_json_u32(v, "shape_class") {
-            Ok(n) => patch.shape_class = Some(n),
-            Err(msg) => return bad_request(&msg),
-        }
-    }
-    if let Some(v) = get_non_null(&obj, "cpu_millis") {
-        match parse_json_u32(v, "cpu_millis") {
+    if let Some(v) = get_non_null(&obj, "vcpus") {
+        match crate::constraints::parse_vcpu_millis(v, "vcpus") {
             Ok(n) => patch.cpu_millis = Some(n),
             Err(msg) => return bad_request(&msg),
         }
     }
-    if let Some(v) = get_non_null(&obj, "memory_mib") {
-        match parse_json_u32(v, "memory_mib") {
+    if let Some(v) = get_non_null(&obj, "ram_mib") {
+        match parse_json_u32(v, "ram_mib") {
             Ok(n) => patch.memory_mib = Some(n),
             Err(msg) => return bad_request(&msg),
         }
@@ -685,27 +728,75 @@ fn handle_patch_function(
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let existing = match resolve_intents(state, tenant_id, name) {
-        Ok(Some(entry)) => entry,
-        Ok(None) => return not_found("function pool not found"),
-        Err(resp) => return resp,
-    };
-
-    if let Some(spec) = &inline_spec {
-        if let Err(err) = apply_update_to_entry(&existing.entry, &patch) {
-            return map_store_error(err);
+    let has_inline_fields = obj.contains_key("command") || obj.contains_key("env");
+    if !has_inline_fields {
+        if let Err(resp) = resolve_intents(state, tenant_id, name) {
+            return resp;
         }
-        if let Some(specs) = &state.spec_store
-            && let Err(err) = specs.put(spec)
-        {
-            return spec_store_unavailable(&err, true);
-        }
+        return match state.functions.update_entry(tenant_id, name, patch) {
+            Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
+            Err(err) => map_store_error(err),
+        };
     }
 
-    match state.functions.update_entry(tenant_id, name, patch) {
-        Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
-        Err(err) => map_store_error(err),
-    }
+    // Inline spec composition embeds `RVISOR_FUNCTION_QUEUE=fn/<name>/rev/<next_rev>`.
+    // Compose and put inside the CAS loop so a concurrent revision bump on another API
+    // replica recomposes against the exact winning revision instead of baking a stale queue name.
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        "exhausted compare-and-set retries updating function pool",
+        |loaded| {
+            let next_revision = loaded.entry.highest_revision.saturating_add(1);
+            let patch_queue_name = function_queue_name(name, next_revision);
+            let mut attempt_patch = patch.clone();
+            let inline_spec =
+                match compose_inline_spec(&obj, auth, tenant_id, &patch_queue_name, state)? {
+                    Some((spec, digest)) => {
+                        attempt_patch.spec_digest = Some(Some(digest));
+                        Some(spec)
+                    }
+                    None => None,
+                };
+            let mut candidate = apply_update_to_entry(&loaded.entry, &attempt_patch, None)
+                .map_err(map_store_error)?;
+            if let Some(spec) = &inline_spec
+                && let Some(specs) = &state.spec_store
+                && let Err(err) = specs.put(spec)
+            {
+                return Err(spec_store_unavailable(&err, true));
+            }
+            if candidate.current.revision != loaded.entry.current.revision {
+                match state.functions.provision_revision_queue(
+                    tenant_id,
+                    name,
+                    candidate.current.revision,
+                ) {
+                    Ok(Some(qid)) => {
+                        candidate.current.queue_object_id = qid;
+                        if let Some(rev) = candidate.revisions.get_mut(&candidate.current.revision)
+                        {
+                            rev.meta.queue_object_id = qid;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => return Err(map_store_error(err)),
+                }
+            }
+            if matches!(
+                try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                StepCas::Mismatch(_)
+            ) {
+                return Ok(HandlerStep::RetryCas);
+            }
+            Ok(HandlerStep::Done(HttpResponse::json(
+                200,
+                "OK",
+                &entry_to_json(&candidate),
+            )))
+        },
+    )
 }
 
 fn handle_rollback_function(
@@ -714,7 +805,10 @@ fn handle_rollback_function(
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_target_tenant(req, auth) {
+    if let Err(resp) = parse_idempotency_key_header(req) {
+        return resp;
+    }
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -831,7 +925,7 @@ fn handle_retire_revision(
     name: &str,
     rev_str: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_target_tenant(req, auth) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -968,9 +1062,11 @@ pub(super) fn map_store_error(err: FunctionPoolError) -> HttpResponse {
         err @ FunctionPoolError::RevisionConflict { .. } => {
             HttpResponse::error(true, 409, "Conflict", "revision_conflict", &err.to_string())
         }
-        FunctionPoolError::Unavailable(msg) => store_unavailable_response(&msg),
-        FunctionPoolError::Conflict(msg) => store_conflict_response(&msg),
-        FunctionPoolError::Internal(msg) => internal_error_response(&msg),
+        FunctionPoolError::Unavailable(_) => {
+            store_unavailable_response("function store temporarily unavailable")
+        }
+        FunctionPoolError::Conflict(_) => store_conflict_response("concurrent modification; retry"),
+        FunctionPoolError::Internal(_) => internal_error_response("internal server error"),
     }
 }
 
@@ -980,7 +1076,7 @@ fn handle_delete_function(
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_target_tenant(req, auth) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -1039,6 +1135,7 @@ fn handle_delete_function(
             };
 
             // Step (c): delete the entry against an entry with no pending slots or unhandled replicas.
+            let func_id = function_id(tenant_id, name, &entry.slot_seed);
             if matches!(
                 try_cas_step(state, tenant_id, name, &expected_raw, None)?,
                 StepCas::Mismatch(_)
@@ -1046,44 +1143,7 @@ fn handle_delete_function(
                 return Ok(HandlerStep::RetryCas);
             }
             state.functions.remove_all_last_samples(tenant_id, name);
-            let mut obj = JsonObject::new();
-            obj.insert("deleted".into(), JsonValue::from(true));
-            obj.insert("name".into(), JsonValue::from(name));
-            Ok(HandlerStep::Done(HttpResponse::json(
-                200,
-                "OK",
-                &JsonValue::Object(obj),
-            )))
+            Ok(HandlerStep::Done(deleted_response(&func_id)))
         },
     )
-}
-
-pub(super) fn resolve_target_tenant(
-    req: &HttpRequest,
-    auth: AuthIdentity,
-) -> Result<TenantId, HttpResponse> {
-    match auth {
-        AuthIdentity::Tenant(tid) => Ok(tid),
-        AuthIdentity::Admin => {
-            Ok(parse_optional_query_tenant_id(req)?.unwrap_or(OPERATOR_TENANT_ID))
-        }
-        AuthIdentity::Unauthenticated => Err(HttpResponse::error(
-            true,
-            401,
-            "Unauthorized",
-            "unauthorized",
-            "missing or invalid Authorization: Bearer <key>",
-        )
-        .with_header("WWW-Authenticate", "Bearer")),
-    }
-}
-
-fn parse_optional_query_tenant_id(req: &HttpRequest) -> Result<Option<TenantId>, HttpResponse> {
-    let Some(raw) = req.query_param("tenant_id") else {
-        return Ok(None);
-    };
-    raw.trim()
-        .parse::<TenantId>()
-        .map(Some)
-        .map_err(|_| bad_request(&format!("invalid `tenant_id` query parameter `{raw}`")))
 }

@@ -1,4 +1,4 @@
-//! Opaque cursor/watermark tokens and in-memory pagination for `GET /v1/frontend/sandboxes`.
+//! Opaque cursor/watermark tokens and in-memory pagination for `GET /v1/sandboxes`.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -69,8 +69,7 @@ const REQUEST_LINE_HEADROOM_BYTES: usize = 512;
 const _: () =
     assert!(MAX_ENCODED_TOKEN_BYTES + REQUEST_LINE_HEADROOM_BYTES < MAX_REQUEST_LINE_BYTES);
 
-const TOO_MANY_SHARDS_ERR: &str =
-    "visible jobs span more than 512 shards; cursor pagination is unavailable";
+const TOO_MANY_SHARDS_ERR: &str = "cursor pagination is unavailable for this query";
 
 /// Caller visibility scope bound into a pagination token.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

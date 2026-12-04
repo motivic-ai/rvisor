@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Black-box HTTP integration tests for `/v1/image-builds/contexts`,
-//! `POST /v1/image-builds`, and `GET /v1/image-builds/<job_id>`.
+//! `POST /v1/image-builds`, and `GET /v1/image-builds/<build_id>`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,10 +19,13 @@ use rvisor_blob::{BlobId, BlobStore, LocalDirStore, hash_data, hash_index};
 use rvisor_image::receipt::ImageBuildReceipt;
 use rvisor_image::registry::TargetPlatform;
 use rvisor_image::spec::{ImageBuildBase, ImageBuildSpec};
+use rvisor_infra_api::image_builds::{
+    format_build_context_id, format_build_id, format_image_id, parse_build_id,
+};
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, DEFAULT_BUILD_CPU_MILLIS, DEFAULT_BUILD_MEMORY_MIB,
     ImageBuildStore, SpecStore, TenantQuotaMode, TenantRecord, TenantRegistry, TierQuota,
-    format_blob_id_hex, parse_blob_id_hex,
+    format_blob_id_hex,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{
@@ -225,8 +228,8 @@ fn assert_socket_closed(reader: &mut BufReader<TcpStream>) {
     }
 }
 
-fn parse_job_id_str(s: &str) -> JobId {
-    s.parse().expect("valid job id")
+fn parse_build_id_str(s: &str) -> JobId {
+    parse_build_id(s).expect("valid build id")
 }
 
 // ---------------------------------------------------------------------------
@@ -452,26 +455,38 @@ fn upload_submit_and_decode_image_build_spec() {
         &tar,
     );
     assert_eq!(up.status, 201, "upload failed: {}", up.body);
-    let context_hex = up.field("context").expect("context field").to_owned();
-    let context_id = parse_blob_id_hex(&context_hex).expect("66-hex context id");
+    let context_id = up.field("context_id").expect("context_id field").to_owned();
+    assert!(
+        context_id.starts_with("build-ctx-"),
+        "expected build-ctx-* id: {context_id}"
+    );
+    assert!(up.field("context").is_none());
     assert_eq!(up.u64_field("entries"), Some(2));
     assert!(up.u64_field("bytes").unwrap_or(0) > 0);
 
     let submit_body = format!(
-        r#"{{"context":"{context_hex}","dockerfile_path":"docker/Dockerfile.prod","build_args":{{"FOO":"bar","NUM":"42"}},"target_stage":"final","no_cache":true,"platform":{{"os":"linux","architecture":"aarch64","variant":"v8"}},"base":"alpine","cpu_millis":2000,"memory_mib":1024,"tier":"spot","request_id":"11111111111111111111111111111111"}}"#
+        r#"{{"context_id":"{context_id}","dockerfile_path":"docker/Dockerfile.prod","build_args":{{"FOO":"bar","NUM":"42"}},"target_stage":"final","no_cache":true,"platform":{{"os":"linux","architecture":"aarch64","variant":"v8"}},"base":"alpine","vcpus":2,"ram_mib":1024,"tier":"on-demand"}}"#
     );
     let sub = send_request(
         stack.addr(),
         "POST",
         "/v1/image-builds",
         None,
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "build-idem-key-1"),
+        ],
         submit_body.as_bytes(),
     );
     assert_eq!(sub.status, 202, "submit failed: {}", sub.body);
-    let job_id_str = sub.field("job_id").expect("job_id").to_owned();
+    let build_id_str = sub.field("id").expect("id").to_owned();
+    assert!(
+        build_id_str.starts_with("build-"),
+        "expected build-* id: {build_id_str}"
+    );
+    assert!(sub.field("job_id").is_none());
     assert_eq!(sub.field("state"), Some("pending"));
-    let job_id = parse_job_id_str(&job_id_str);
+    let job_id = parse_build_id_str(&build_id_str);
 
     let queried = stack.log.query_job(job_id);
     assert!(queried.found);
@@ -482,7 +497,7 @@ fn upload_submit_and_decode_image_build_spec() {
         req.flags.preemption_outcome(),
         Ok(PreemptionOutcome::Terminate)
     );
-    assert_eq!(req.flags.tier(), Ok(JobTier::Spot));
+    assert_eq!(req.flags.tier(), Ok(JobTier::OnDemand));
     assert_eq!(req.cpu_millis, 2000);
     assert_eq!(req.memory_mib, 1024);
     assert_eq!(req.manifest_digest, [0u8; 32]);
@@ -491,7 +506,7 @@ fn upload_submit_and_decode_image_build_spec() {
     let spec_blob_id = BlobId::new(req.blob_tag, req.spec_digest);
     let decoded =
         ImageBuildSpec::load(stack.store.as_ref(), &spec_blob_id).expect("decode ImageBuildSpec");
-    assert_eq!(decoded.context_blob, context_id);
+    assert_eq!(format_build_context_id(&decoded.context_blob), context_id);
     assert_eq!(decoded.dockerfile_path, "docker/Dockerfile.prod");
     assert_eq!(
         decoded.build_args,
@@ -512,34 +527,39 @@ fn upload_submit_and_decode_image_build_spec() {
     );
     assert_eq!(decoded.cache_index_blob, None);
 
-    // Idempotent retry with same request_id returns same job_id; different spec conflicts (409).
+    // Idempotent retry with same Idempotency-Key returns same build id; different spec conflicts (409).
     let retry = send_request(
         stack.addr(),
         "POST",
         "/v1/image-builds",
         None,
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "build-idem-key-1"),
+        ],
         submit_body.as_bytes(),
     );
     assert_eq!(retry.status, 202, "idempotent retry: {}", retry.body);
-    assert_eq!(retry.field("job_id"), Some(job_id_str.as_str()));
+    assert_eq!(retry.field("id"), Some(build_id_str.as_str()));
 
-    let conflict_body = format!(
-        r#"{{"context":"{context_hex}","dockerfile_path":"Dockerfile","request_id":"11111111111111111111111111111111"}}"#
-    );
+    let conflict_body =
+        format!(r#"{{"context_id":"{context_id}","dockerfile_path":"Dockerfile"}}"#);
     let conflict = send_request(
         stack.addr(),
         "POST",
         "/v1/image-builds",
         None,
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "build-idem-key-1"),
+        ],
         conflict_body.as_bytes(),
     );
     assert_eq!(conflict.status, 409, "conflict: {}", conflict.body);
     assert_eq!(conflict.error(), Some("request_id_conflict"));
 
-    // Defaults when optional fields are omitted.
-    let minimal = format!(r#"{{"context":"{context_hex}"}}"#);
+    // Defaults when optional fields are omitted (default tier is `spot`).
+    let minimal = format!(r#"{{"context_id":"{context_id}"}}"#);
     let sub2 = send_request(
         stack.addr(),
         "POST",
@@ -549,11 +569,11 @@ fn upload_submit_and_decode_image_build_spec() {
         minimal.as_bytes(),
     );
     assert_eq!(sub2.status, 202, "minimal submit: {}", sub2.body);
-    let job2 = parse_job_id_str(sub2.field("job_id").unwrap());
+    let job2 = parse_build_id_str(sub2.field("id").unwrap());
     let req2 = stack.log.query_job(job2).create_request.unwrap();
     assert_eq!(req2.cpu_millis, DEFAULT_BUILD_CPU_MILLIS);
     assert_eq!(req2.memory_mib, DEFAULT_BUILD_MEMORY_MIB);
-    assert_eq!(req2.flags.tier(), Ok(JobTier::OnDemand));
+    assert_eq!(req2.flags.tier(), Ok(JobTier::Spot));
     let spec2 = ImageBuildSpec::load(
         stack.store.as_ref(),
         &BlobId::new(req2.blob_tag, req2.spec_digest),
@@ -587,7 +607,7 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
         &tar,
     );
     assert_eq!(up.status, 201, "{}", up.body);
-    let ctx = up.field("context").unwrap().to_owned();
+    let ctx = up.field("context_id").unwrap().to_owned();
 
     // Job 1: pending -> placed -> Exited(0) with valid receipt.
     let sub1 = send_request(
@@ -596,37 +616,50 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
         "/v1/image-builds",
         Some(&t10_key),
         &[],
-        format!(r#"{{"context":"{ctx}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx}"}}"#).as_bytes(),
     );
     assert_eq!(sub1.status, 202, "{}", sub1.body);
-    let job1_str = sub1.field("job_id").unwrap().to_owned();
-    let job1 = parse_job_id_str(&job1_str);
+    let build1_str = sub1.field("id").unwrap().to_owned();
+    let job1 = parse_build_id_str(&build1_str);
+
+    // Raw job-* id is rejected on GET /v1/image-builds/<id> with 400 invalid_build_id.
+    let raw_job_poll = send_request(
+        stack.addr(),
+        "GET",
+        &format!("/v1/image-builds/{job1}"),
+        Some(&t10_key),
+        &[],
+        b"",
+    );
+    assert_eq!(raw_job_poll.status, 400, "{}", raw_job_poll.body);
+    assert_eq!(raw_job_poll.error(), Some("invalid_build_id"));
 
     let p_pending = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{job1_str}"),
+        &format!("/v1/image-builds/{build1_str}"),
         Some(&t10_key),
         &[],
         b"",
     );
     assert_eq!(p_pending.status, 200, "{}", p_pending.body);
+    assert_eq!(p_pending.field("id"), Some(build1_str.as_str()));
     assert_eq!(p_pending.field("state"), Some("pending"));
-    assert!(p_pending.field("image").is_none());
+    assert!(p_pending.field("image_id").is_none());
     assert!(!p_pending.body.contains("\"exit\""));
 
     record_placement(&stack.log, job1);
     let p_placed = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{job1_str}"),
+        &format!("/v1/image-builds/{build1_str}"),
         Some(&t10_key),
         &[],
         b"",
     );
     assert_eq!(p_placed.status, 200, "{}", p_placed.body);
     assert_eq!(p_placed.field("state"), Some("placed"));
-    assert!(p_placed.field("image").is_none());
+    assert!(p_placed.field("image_id").is_none());
 
     let (receipt1_id, receipt1) = store_receipt(&stack.store, b"job1", 4, 2, 1);
     record_exit(&stack.log, job1, ExitReason::Exited, 0, Some(receipt1_id));
@@ -634,33 +667,64 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
     let p_done = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{job1_str}"),
+        &format!("/v1/image-builds/{build1_str}"),
         Some(&t10_key),
         &[],
         b"",
     );
     assert_eq!(p_done.status, 200, "{}", p_done.body);
+    assert_eq!(p_done.field("id"), Some(build1_str.as_str()));
     assert_eq!(p_done.field("state"), Some("exited"));
     assert_eq!(p_done.field("reason"), Some("exited"));
     assert_eq!(p_done.u64_field("exit_code"), Some(0));
-    let built_image_hex = format_blob_id_hex(&receipt1.image);
-    assert_eq!(p_done.field("image"), Some(built_image_hex.as_str()));
-    assert_eq!(
-        p_done.field("result"),
-        Some(format_blob_id_hex(&receipt1_id).as_str())
-    );
+    let expected_image_id = format_image_id(&receipt1.image);
+    assert_eq!(p_done.field("image_id"), Some(expected_image_id.as_str()));
+    assert!(p_done.field("image").is_none());
+    assert!(p_done.field("result").is_none());
     assert_eq!(p_done.u64_field("cache_hits"), Some(4));
     assert_eq!(p_done.u64_field("cache_misses"), Some(2));
     assert_eq!(p_done.u64_field("step_snapshots_written"), Some(1));
 
-    // Owning tenant can create a sandbox directly from the built image id.
+    // Owning tenant can create a sandbox directly from the opaque `image-*` id returned by GET.
+    let sb_own_opaque = send_request(
+        stack.addr(),
+        "POST",
+        "/v1/sandboxes",
+        Some(&t10_key),
+        &[("Content-Type", "application/json")],
+        format!(r#"{{"image":"{expected_image_id}","command":["/bin/true"]}}"#).as_bytes(),
+    );
+    assert_eq!(
+        sb_own_opaque.status, 201,
+        "owner sandbox create via opaque image-* id: {}",
+        sb_own_opaque.body
+    );
+
+    // Another tenant cannot use tenant 10's opaque `image-*` id.
+    let sb_other_opaque = send_request(
+        stack.addr(),
+        "POST",
+        "/v1/sandboxes",
+        Some(&t20_key),
+        &[("Content-Type", "application/json")],
+        format!(r#"{{"image":"{expected_image_id}","command":["/bin/true"]}}"#).as_bytes(),
+    );
+    assert_eq!(
+        sb_other_opaque.status, 400,
+        "foreign sandbox create via opaque image-* id: {}",
+        sb_other_opaque.body
+    );
+    assert_eq!(sb_other_opaque.error(), Some("unknown_image"));
+
+    // Owning tenant can also create a sandbox directly from the 66-hex built image id.
+    let built_image_hex = format_blob_id_hex(&receipt1.image);
     let sb_own = send_request(
         stack.addr(),
         "POST",
         "/v1/sandboxes",
         Some(&t10_key),
         &[("Content-Type", "application/json")],
-        format!(r#"{{"image":"{built_image_hex}","argv":["/bin/true"]}}"#).as_bytes(),
+        format!(r#"{{"image":"{built_image_hex}","command":["/bin/true"]}}"#).as_bytes(),
     );
     assert_eq!(sb_own.status, 201, "owner sandbox create: {}", sb_own.body);
 
@@ -671,7 +735,7 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
         "/v1/sandboxes",
         Some(&t20_key),
         &[("Content-Type", "application/json")],
-        format!(r#"{{"image":"{built_image_hex}","argv":["/bin/true"]}}"#).as_bytes(),
+        format!(r#"{{"image":"{built_image_hex}","command":["/bin/true"]}}"#).as_bytes(),
     );
     assert_eq!(
         sb_other.status, 400,
@@ -680,24 +744,24 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
     );
     assert_eq!(sb_other.error(), Some("invalid_request"));
 
-    // Job 2: Exit Failed -> 200 with exit object and NO image/result.
+    // Job 2: Exit Failed -> 200 with exit object and NO image_id/result.
     let sub2 = send_request(
         stack.addr(),
         "POST",
         "/v1/image-builds",
         Some(&t10_key),
         &[],
-        format!(r#"{{"context":"{ctx}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx}"}}"#).as_bytes(),
     );
-    let job2_str = sub2.field("job_id").unwrap().to_owned();
-    let job2 = parse_job_id_str(&job2_str);
+    let build2_str = sub2.field("id").unwrap().to_owned();
+    let job2 = parse_build_id_str(&build2_str);
     record_placement(&stack.log, job2);
     record_exit(&stack.log, job2, ExitReason::Failed, 1, None);
 
     let p_fail = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{job2_str}"),
+        &format!("/v1/image-builds/{build2_str}"),
         Some(&t10_key),
         &[],
         b"",
@@ -705,7 +769,7 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
     assert_eq!(p_fail.status, 200, "{}", p_fail.body);
     assert_eq!(p_fail.field("state"), Some("exited"));
     assert_eq!(p_fail.field("reason"), Some("failed"));
-    assert!(p_fail.field("image").is_none());
+    assert!(p_fail.field("image_id").is_none());
     assert!(p_fail.field("result").is_none());
 
     // Job 3: Exited(0) with missing receipt blob -> 500 build_receipt_missing.
@@ -715,10 +779,10 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
         "/v1/image-builds",
         Some(&t10_key),
         &[],
-        format!(r#"{{"context":"{ctx}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx}"}}"#).as_bytes(),
     );
-    let job3_str = sub3.field("job_id").unwrap().to_owned();
-    let job3 = parse_job_id_str(&job3_str);
+    let build3_str = sub3.field("id").unwrap().to_owned();
+    let job3 = parse_build_id_str(&build3_str);
     record_placement(&stack.log, job3);
     let missing_receipt = hash_index(b"not in store");
     record_exit(
@@ -732,7 +796,7 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
     let p_missing = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{job3_str}"),
+        &format!("/v1/image-builds/{build3_str}"),
         Some(&t10_key),
         &[],
         b"",
@@ -747,10 +811,10 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
         "/v1/image-builds",
         Some(&t10_key),
         &[],
-        format!(r#"{{"context":"{ctx}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx}"}}"#).as_bytes(),
     );
-    let job4_str = sub4.field("job_id").unwrap().to_owned();
-    let job4 = parse_job_id_str(&job4_str);
+    let build4_str = sub4.field("id").unwrap().to_owned();
+    let job4 = parse_build_id_str(&build4_str);
     record_placement(&stack.log, job4);
     let garbage_blob = hash_index(b"not a receipt envelope");
     stack
@@ -762,7 +826,7 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
     let p_bad = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{job4_str}"),
+        &format!("/v1/image-builds/{build4_str}"),
         Some(&t10_key),
         &[],
         b"",
@@ -803,8 +867,8 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
     );
     assert_eq!(up1.status, 201, "{}", up1.body);
     assert_eq!(up2.status, 201, "{}", up2.body);
-    let ctx = up1.field("context").unwrap().to_owned();
-    assert_eq!(up2.field("context"), Some(ctx.as_str()));
+    let ctx = up1.field("context_id").unwrap().to_owned();
+    assert_eq!(up2.field("context_id"), Some(ctx.as_str()));
 
     let submit_named = |key: &str| {
         let resp = send_request(
@@ -813,10 +877,10 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
             "/v1/image-builds",
             Some(key),
             &[],
-            format!(r#"{{"context":"{ctx}","name":"app-img"}}"#).as_bytes(),
+            format!(r#"{{"context_id":"{ctx}","name":"app-img"}}"#).as_bytes(),
         );
         assert_eq!(resp.status, 202, "{}", resp.body);
-        parse_job_id_str(resp.field("job_id").unwrap())
+        parse_build_id_str(resp.field("id").unwrap())
     };
     let spec_of = |job_id: JobId| {
         let req = stack.log.query_job(job_id).create_request.unwrap();
@@ -836,7 +900,7 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
     let p1 = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{j1}"),
+        &format!("/v1/image-builds/{}", format_build_id(j1)),
         Some(&k1),
         &[],
         b"",
@@ -857,7 +921,7 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
     let p3 = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{j3}"),
+        &format!("/v1/image-builds/{}", format_build_id(j3)),
         Some(&k1),
         &[],
         b"",
@@ -870,7 +934,7 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
     let p2 = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{j2}"),
+        &format!("/v1/image-builds/{}", format_build_id(j2)),
         Some(&k1),
         &[],
         b"",
@@ -910,12 +974,12 @@ fn named_submit_retry_is_idempotent_after_cache_advances() {
             &tar,
         );
         assert_eq!(up.status, 201, "upload case {idx}: {}", up.body);
-        let ctx = up.field("context").unwrap().to_owned();
+        let ctx = up.field("context_id").unwrap().to_owned();
 
-        let req_id = format!("{:032x}", 0xA000 + idx);
+        let idem_key = format!("retry-idem-case-{idx}");
         let jobs_before = stack.log.list_jobs().len();
         let submit_body = format!(
-            r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"request_id":"{req_id}"}}"#
+            r#"{{"context_id":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","vcpus":1.5}}"#
         );
 
         let sub1 = send_request(
@@ -923,12 +987,15 @@ fn named_submit_retry_is_idempotent_after_cache_advances() {
             "POST",
             "/v1/image-builds",
             key,
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Idempotency-Key", &idem_key),
+            ],
             submit_body.as_bytes(),
         );
         assert_eq!(sub1.status, 202, "submit case {idx}: {}", sub1.body);
-        let job1_str = sub1.field("job_id").unwrap().to_owned();
-        let job1 = parse_job_id_str(&job1_str);
+        let build1_str = sub1.field("id").unwrap().to_owned();
+        let job1 = parse_build_id_str(&build1_str);
         assert_eq!(stack.log.list_jobs().len(), jobs_before + 1);
 
         // Complete and poll the build so the named cache advances.
@@ -938,46 +1005,47 @@ fn named_submit_retry_is_idempotent_after_cache_advances() {
         let poll = send_request(
             stack.addr(),
             "GET",
-            &format!("/v1/image-builds/{job1_str}"),
+            &format!("/v1/image-builds/{build1_str}"),
             key,
             &[],
             b"",
         );
         assert_eq!(poll.status, 200, "poll case {idx}: {}", poll.body);
 
-        // Retry identical submit after cache advance: 202, same job_id, no second log record.
+        // Retry identical submit after cache advance: 202, same build id, no second log record.
         let retry = send_request(
             stack.addr(),
             "POST",
             "/v1/image-builds",
             key,
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Idempotency-Key", &idem_key),
+            ],
             submit_body.as_bytes(),
         );
         assert_eq!(retry.status, 202, "retry case {idx}: {}", retry.body);
-        assert_eq!(retry.field("job_id"), Some(job1_str.as_str()));
+        assert_eq!(retry.field("id"), Some(build1_str.as_str()));
         assert_eq!(
             stack.log.list_jobs().len(),
             jobs_before + 1,
             "idempotent retry must not append a second create record on the log"
         );
 
-        // Any change in caller-sent fields with the same request_id still returns 409.
+        // Any change in caller-sent fields with the same Idempotency-Key still returns 409.
         let conflict_bodies = [
             format!(
-                r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile.alt","cpu_millis":1500,"request_id":"{req_id}"}}"#
+                r#"{{"context_id":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile.alt","vcpus":1.5}}"#
             ),
             format!(
-                r#"{{"context":"{ctx}","name":"other-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"request_id":"{req_id}"}}"#
+                r#"{{"context_id":"{ctx}","name":"other-img","dockerfile_path":"Dockerfile","vcpus":1.5}}"#
+            ),
+            format!(r#"{{"context_id":"{ctx}","dockerfile_path":"Dockerfile","vcpus":1.5}}"#),
+            format!(
+                r#"{{"context_id":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","vcpus":2}}"#
             ),
             format!(
-                r#"{{"context":"{ctx}","dockerfile_path":"Dockerfile","cpu_millis":1500,"request_id":"{req_id}"}}"#
-            ),
-            format!(
-                r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":2000,"request_id":"{req_id}"}}"#
-            ),
-            format!(
-                r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"sensitive":true,"request_id":"{req_id}"}}"#
+                r#"{{"context_id":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","vcpus":1.5,"sensitive":true}}"#
             ),
         ];
         for bad in conflict_bodies {
@@ -986,7 +1054,10 @@ fn named_submit_retry_is_idempotent_after_cache_advances() {
                 "POST",
                 "/v1/image-builds",
                 key,
-                &[("Content-Type", "application/json")],
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Idempotency-Key", &idem_key),
+                ],
                 bad.as_bytes(),
             );
             assert_eq!(
@@ -998,8 +1069,9 @@ fn named_submit_retry_is_idempotent_after_cache_advances() {
         }
         assert_eq!(stack.log.list_jobs().len(), jobs_before + 1);
 
-        // The admin key naming another tenant with the same request id and an identical body
-        // does not get this tenant's job.
+        // Idempotency keys are tenant-scoped: the admin key naming another tenant with the same
+        // Idempotency-Key creates a distinct build for tenant 2 instead of returning tenant 1's build.
+        let mut expected_jobs = jobs_before + 1;
         if key == Some(admin_key) {
             let up2 = send_request(
                 stack.addr(),
@@ -1010,38 +1082,45 @@ fn named_submit_retry_is_idempotent_after_cache_advances() {
                 &tar,
             );
             assert_eq!(up2.status, 201, "{}", up2.body);
-            assert_eq!(up2.field("context"), Some(ctx.as_str()));
+            assert_eq!(up2.field("context_id"), Some(ctx.as_str()));
             let other = send_request(
                 stack.addr(),
                 "POST",
                 "/v1/image-builds",
                 key,
-                &[("Content-Type", "application/json")],
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Idempotency-Key", &idem_key),
+                ],
                 format!(
-                    r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"tenant_id":2,"request_id":"{req_id}"}}"#
+                    r#"{{"context_id":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","vcpus":1.5,"tenant_id":2}}"#
                 )
                 .as_bytes(),
             );
-            assert_eq!(other.status, 409, "{}", other.body);
-            assert_eq!(other.error(), Some("request_id_conflict"));
-            assert_eq!(stack.log.list_jobs().len(), jobs_before + 1);
+            assert_eq!(other.status, 202, "{}", other.body);
+            assert_ne!(other.field("id"), Some(build1_str.as_str()));
+            expected_jobs += 1;
+            assert_eq!(stack.log.list_jobs().len(), expected_jobs);
         }
 
-        // Confirm the cache really did advance for a subsequent new request_id.
-        let fresh_req_id = format!("{:032x}", 0xB000 + idx);
+        // Confirm the cache really did advance for a subsequent new Idempotency-Key.
+        let fresh_idem_key = format!("fresh-idem-case-{idx}");
         let sub2 = send_request(
             stack.addr(),
             "POST",
             "/v1/image-builds",
             key,
-            &[("Content-Type", "application/json")],
+            &[
+                ("Content-Type", "application/json"),
+                ("Idempotency-Key", &fresh_idem_key),
+            ],
             format!(
-                r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"request_id":"{fresh_req_id}"}}"#
+                r#"{{"context_id":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","vcpus":1.5}}"#
             )
             .as_bytes(),
         );
         assert_eq!(sub2.status, 202, "fresh submit case {idx}: {}", sub2.body);
-        let job2 = parse_job_id_str(sub2.field("job_id").unwrap());
+        let job2 = parse_build_id_str(sub2.field("id").unwrap());
         assert_ne!(job2, job1);
         let req2 = stack.log.query_job(job2).create_request.unwrap();
         let spec2 = ImageBuildSpec::load(
@@ -1050,7 +1129,7 @@ fn named_submit_retry_is_idempotent_after_cache_advances() {
         )
         .unwrap();
         assert_eq!(spec2.cache_index_blob, Some(r1.build_index));
-        assert_eq!(stack.log.list_jobs().len(), jobs_before + 2);
+        assert_eq!(stack.log.list_jobs().len(), expected_jobs + 1);
     }
 }
 
@@ -1094,7 +1173,7 @@ fn authorization_isolates_tenants_allows_admin_and_hides_sandboxes() {
         &tar,
     );
     assert_eq!(up.status, 201, "{}", up.body);
-    let ctx = up.field("context").unwrap().to_owned();
+    let ctx = up.field("context_id").unwrap().to_owned();
 
     // Tenant 2 naming Tenant 1's context gets 404 context_not_found (same as unknown).
     let foreign_sub = send_request(
@@ -1103,19 +1182,19 @@ fn authorization_isolates_tenants_allows_admin_and_hides_sandboxes() {
         "/v1/image-builds",
         Some(&k2),
         &[],
-        format!(r#"{{"context":"{ctx}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx}"}}"#).as_bytes(),
     );
     assert_eq!(foreign_sub.status, 404, "{}", foreign_sub.body);
     assert_eq!(foreign_sub.error(), Some("context_not_found"));
 
-    let unknown_ctx = format_blob_id_hex(&hash_data(b"never uploaded"));
+    let unknown_ctx = format_build_context_id(&hash_data(b"never uploaded"));
     let unknown_sub = send_request(
         stack.addr(),
         "POST",
         "/v1/image-builds",
         Some(&k2),
         &[],
-        format!(r#"{{"context":"{unknown_ctx}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{unknown_ctx}"}}"#).as_bytes(),
     );
     assert_eq!(unknown_sub.status, 404);
     assert_eq!(unknown_sub.error(), Some("context_not_found"));
@@ -1127,16 +1206,16 @@ fn authorization_isolates_tenants_allows_admin_and_hides_sandboxes() {
         "/v1/image-builds",
         Some(&k1),
         &[],
-        format!(r#"{{"context":"{ctx}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx}"}}"#).as_bytes(),
     );
     assert_eq!(sub1.status, 202, "{}", sub1.body);
-    let job_str = sub1.field("job_id").unwrap().to_owned();
+    let build_str = sub1.field("id").unwrap().to_owned();
 
     // Tenant 2 cannot poll Tenant 1's build -> 404.
     let foreign_poll = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{job_str}"),
+        &format!("/v1/image-builds/{build_str}"),
         Some(&k2),
         &[],
         b"",
@@ -1148,13 +1227,13 @@ fn authorization_isolates_tenants_allows_admin_and_hides_sandboxes() {
     let admin_poll = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{job_str}"),
+        &format!("/v1/image-builds/{build_str}"),
         Some(admin_key),
         &[],
         b"",
     );
     assert_eq!(admin_poll.status, 200, "{}", admin_poll.body);
-    assert_eq!(admin_poll.field("job_id"), Some(job_str.as_str()));
+    assert_eq!(admin_poll.field("id"), Some(build_str.as_str()));
 
     // Admin key can name a raw blob id in `base`, while a tenant key is refused.
     let raw_base = format_blob_id_hex(&stack.base_image);
@@ -1164,7 +1243,7 @@ fn authorization_isolates_tenants_allows_admin_and_hides_sandboxes() {
         "/v1/image-builds",
         Some(&k1),
         &[],
-        format!(r#"{{"context":"{ctx}","base":"{raw_base}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx}","base":"{raw_base}"}}"#).as_bytes(),
     );
     assert_eq!(tenant_raw.status, 400, "{}", tenant_raw.body);
     assert_eq!(tenant_raw.error(), Some("invalid_request"));
@@ -1175,25 +1254,38 @@ fn authorization_isolates_tenants_allows_admin_and_hides_sandboxes() {
         "/v1/image-builds",
         Some(admin_key),
         &[],
-        format!(r#"{{"context":"{ctx}","tenant_id":1,"base":"{raw_base}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx}","tenant_id":1,"base":"{raw_base}"}}"#).as_bytes(),
     );
     assert_eq!(admin_sub.status, 202, "{}", admin_sub.body);
 
-    // Tenant 1 creates a normal sandbox; polling its id on /v1/image-builds/<id> returns 404.
+    // Tenant 1 creates a normal sandbox; polling its job_id on /v1/image-builds/<id> returns 400
+    // (wrong prefix) and polling its re-encoded build-* id returns 404 (not an image build).
     let sb = send_request(
         stack.addr(),
         "POST",
         "/v1/sandboxes",
         Some(&k1),
         &[("Content-Type", "application/json")],
-        br#"{"image":"alpine","argv":["/bin/true"]}"#,
+        br#"{"image":"alpine","command":["/bin/true"]}"#,
     );
     assert_eq!(sb.status, 201, "{}", sb.body);
     let sb_id = sb.field("job_id").unwrap().to_owned();
-    let poll_sb = send_request(
+    let poll_sb_raw = send_request(
         stack.addr(),
         "GET",
         &format!("/v1/image-builds/{sb_id}"),
+        Some(&k1),
+        &[],
+        b"",
+    );
+    assert_eq!(poll_sb_raw.status, 400, "{}", poll_sb_raw.body);
+    assert_eq!(poll_sb_raw.error(), Some("invalid_build_id"));
+
+    let sb_job_id: JobId = sb_id.parse().expect("parse sandbox job_id");
+    let poll_sb = send_request(
+        stack.addr(),
+        "GET",
+        &format!("/v1/image-builds/{}", format_build_id(sb_job_id)),
         Some(&k1),
         &[],
         b"",
@@ -1208,10 +1300,10 @@ fn authorization_isolates_tenants_allows_admin_and_hides_sandboxes() {
         "/v1/image-builds",
         Some(&k1),
         &[],
-        format!(r#"{{"context":"{ctx}","tenant_id":2}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx}","tenant_id":2}}"#).as_bytes(),
     );
     assert_eq!(mismatch_sub.status, 403);
-    assert_eq!(mismatch_sub.error(), Some("tenant_mismatch"));
+    assert_eq!(mismatch_sub.error(), Some("forbidden"));
 
     let mismatch_up = send_request(
         stack.addr(),
@@ -1222,7 +1314,7 @@ fn authorization_isolates_tenants_allows_admin_and_hides_sandboxes() {
         &tar,
     );
     assert_eq!(mismatch_up.status, 403);
-    assert_eq!(mismatch_up.error(), Some("tenant_mismatch"));
+    assert_eq!(mismatch_up.error(), Some("forbidden"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1245,7 +1337,7 @@ fn context_upload_encodings_and_truncated_bodies() {
         &plain_tar,
     );
     assert_eq!(r_plain_cl.status, 201, "{}", r_plain_cl.body);
-    let expected_ctx = r_plain_cl.field("context").unwrap().to_owned();
+    let expected_ctx = r_plain_cl.field("context_id").unwrap().to_owned();
 
     let mid = plain_tar.len() / 2;
     let r_plain_chunked = send_chunked_post(
@@ -1257,7 +1349,7 @@ fn context_upload_encodings_and_truncated_bodies() {
     );
     assert_eq!(r_plain_chunked.status, 201, "{}", r_plain_chunked.body);
     assert_eq!(
-        r_plain_chunked.field("context"),
+        r_plain_chunked.field("context_id"),
         Some(expected_ctx.as_str())
     );
 
@@ -1270,7 +1362,7 @@ fn context_upload_encodings_and_truncated_bodies() {
         &gz_tar,
     );
     assert_eq!(r_gz_cl.status, 201, "{}", r_gz_cl.body);
-    assert_eq!(r_gz_cl.field("context"), Some(expected_ctx.as_str()));
+    assert_eq!(r_gz_cl.field("context_id"), Some(expected_ctx.as_str()));
 
     let gmid = gz_tar.len() / 2;
     let r_gz_chunked = send_chunked_post(
@@ -1281,7 +1373,10 @@ fn context_upload_encodings_and_truncated_bodies() {
         true,
     );
     assert_eq!(r_gz_chunked.status, 201, "{}", r_gz_chunked.body);
-    assert_eq!(r_gz_chunked.field("context"), Some(expected_ctx.as_str()));
+    assert_eq!(
+        r_gz_chunked.field("context_id"),
+        Some(expected_ctx.as_str())
+    );
 
     // Truncated Content-Length body (client closes early).
     {
@@ -1908,8 +2003,8 @@ fn unreferenced_context_expires_after_grace_while_referenced_persists() {
     );
     assert_eq!(up_a.status, 201);
     assert_eq!(up_b.status, 201);
-    let ctx_a = up_a.field("context").unwrap().to_owned();
-    let ctx_b = up_b.field("context").unwrap().to_owned();
+    let ctx_a = up_a.field("context_id").unwrap().to_owned();
+    let ctx_b = up_b.field("context_id").unwrap().to_owned();
 
     // Reference context A before expiry.
     let sub_a1 = send_request(
@@ -1918,7 +2013,7 @@ fn unreferenced_context_expires_after_grace_while_referenced_persists() {
         "/v1/image-builds",
         None,
         &[],
-        format!(r#"{{"context":"{ctx_a}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx_a}"}}"#).as_bytes(),
     );
     assert_eq!(sub_a1.status, 202, "{}", sub_a1.body);
 
@@ -1932,7 +2027,7 @@ fn unreferenced_context_expires_after_grace_while_referenced_persists() {
         "/v1/image-builds",
         None,
         &[],
-        format!(r#"{{"context":"{ctx_b}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx_b}"}}"#).as_bytes(),
     );
     assert_eq!(sub_b_exp.status, 409, "{}", sub_b_exp.body);
     assert_eq!(sub_b_exp.error(), Some("context_expired"));
@@ -1944,7 +2039,7 @@ fn unreferenced_context_expires_after_grace_while_referenced_persists() {
         "/v1/image-builds",
         None,
         &[],
-        format!(r#"{{"context":"{ctx_a}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx_a}"}}"#).as_bytes(),
     );
     assert_eq!(sub_a2.status, 202, "{}", sub_a2.body);
 
@@ -1964,7 +2059,7 @@ fn unreferenced_context_expires_after_grace_while_referenced_persists() {
         "/v1/image-builds",
         None,
         &[],
-        format!(r#"{{"context":"{ctx_b}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx_b}"}}"#).as_bytes(),
     );
     assert_eq!(sub_b_ok.status, 202, "{}", sub_b_ok.body);
 }
@@ -1993,14 +2088,14 @@ fn refuses_when_no_blob_store_configured() {
     assert_eq!(up.status, 501, "{}", up.body);
     assert_eq!(up.error(), Some("blob_store_unavailable"));
 
-    let fake_ctx = format_blob_id_hex(&hash_data(b"ctx"));
+    let fake_ctx = format_build_context_id(&hash_data(b"ctx"));
     let sub = send_request(
         server.local_addr(),
         "POST",
         "/v1/image-builds",
         None,
         &[],
-        format!(r#"{{"context":"{fake_ctx}"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{fake_ctx}"}}"#).as_bytes(),
     );
     assert_eq!(sub.status, 501, "{}", sub.body);
     assert_eq!(sub.error(), Some("blob_store_unavailable"));
@@ -2010,6 +2105,7 @@ fn refuses_when_no_blob_store_configured() {
 fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
     let tenants = TenantRegistry::new();
     let mut rec = TenantRecord::new(1, "quota-tenant", TenantQuotaMode::HomeShard);
+    rec.spot = TierQuota::new(1, 100, 2048).with_burst(100);
     rec.on_demand = TierQuota::new(1, 100, 2048).with_burst(100);
     tenants.create_tenant(rec).unwrap();
     let k1 = tenants.issue_api_key(1, "k1").unwrap().plaintext_key;
@@ -2031,7 +2127,7 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
         &tar1,
     );
     assert_eq!(up1.status, 201, "{}", up1.body);
-    let ctx1 = up1.field("context").unwrap().to_owned();
+    let ctx1 = up1.field("context_id").unwrap().to_owned();
 
     let up2 = send_request(
         stack.addr(),
@@ -2055,18 +2151,42 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
     assert_eq!(up3.status, 429, "{}", up3.body);
     assert_eq!(up3.error(), Some("too_many_contexts"));
 
-    // Unknown top-level and platform fields.
-    let unknown_top = send_request(
-        stack.addr(),
-        "POST",
-        "/v1/image-builds",
-        Some(&k1),
-        &[],
-        format!(r#"{{"context":"{ctx1}","mystery":true}}"#).as_bytes(),
-    );
-    assert_eq!(unknown_top.status, 400, "{}", unknown_top.body);
-    assert_eq!(unknown_top.error(), Some("invalid_request"));
-    assert!(unknown_top.message().unwrap_or("").contains("mystery"));
+    // Unknown and removed top-level and platform fields.
+    for (body, expected_field) in [
+        (
+            format!(r#"{{"context_id":"{ctx1}","mystery":true}}"#),
+            "mystery",
+        ),
+        (format!(r#"{{"context":"{ctx1}"}}"#), "context"),
+        (
+            format!(r#"{{"context_id":"{ctx1}","request_id":"11111111111111111111111111111111"}}"#),
+            "request_id",
+        ),
+        (
+            format!(r#"{{"context_id":"{ctx1}","shape_class":1}}"#),
+            "shape_class",
+        ),
+        (
+            format!(r#"{{"context_id":"{ctx1}","policy_id":1}}"#),
+            "policy_id",
+        ),
+    ] {
+        let unknown_top = send_request(
+            stack.addr(),
+            "POST",
+            "/v1/image-builds",
+            Some(&k1),
+            &[],
+            body.as_bytes(),
+        );
+        assert_eq!(unknown_top.status, 400, "body={body}: {}", unknown_top.body);
+        assert_eq!(unknown_top.error(), Some("invalid_request"));
+        assert!(
+            unknown_top.message().unwrap_or("").contains(expected_field),
+            "expected `{expected_field}` in {:?}",
+            unknown_top.message()
+        );
+    }
 
     let unknown_plat = send_request(
         stack.addr(),
@@ -2074,7 +2194,7 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
         "/v1/image-builds",
         Some(&k1),
         &[],
-        format!(r#"{{"context":"{ctx1}","platform":{{"bogus":"x"}}}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx1}","platform":{{"bogus":"x"}}}}"#).as_bytes(),
     );
     assert_eq!(unknown_plat.status, 400, "{}", unknown_plat.body);
     assert_eq!(unknown_plat.error(), Some("invalid_request"));
@@ -2093,7 +2213,7 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
             "/v1/image-builds",
             Some(&k1),
             &[],
-            format!(r#"{{"context":"{ctx1}","base":"{alias}"}}"#).as_bytes(),
+            format!(r#"{{"context_id":"{ctx1}","base":"{alias}"}}"#).as_bytes(),
         );
         assert_eq!(resp.status, 400, "alias={alias}: {}", resp.body);
         assert_eq!(resp.error(), Some("unknown_alias"));
@@ -2112,7 +2232,7 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
             "/v1/image-builds",
             Some(&k1),
             &[],
-            format!(r#"{{"context":"{ctx1}","base":{base_json}}}"#).as_bytes(),
+            format!(r#"{{"context_id":"{ctx1}","base":{base_json}}}"#).as_bytes(),
         );
         assert_eq!(resp.status, 501, "base={base_json}: {}", resp.body);
         assert_eq!(resp.error(), Some("oci_ref_unsupported"));
@@ -2120,42 +2240,42 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
 
     // Invalid fields (each must name the offending field).
     let invalid_cases = [
-        (r#"{}"#.to_owned(), "context"),
-        (r#"{"context":"not-hex"}"#.to_owned(), "context"),
+        (r#"{}"#.to_owned(), "context_id"),
+        (r#"{"context_id":"not-opaque"}"#.to_owned(), "context_id"),
         (
-            format!(r#"{{"context":"{ctx1}","dockerfile_path":"../escape"}}"#),
+            format!(r#"{{"context_id":"{ctx1}","dockerfile_path":"../escape"}}"#),
             "dockerfile_path",
         ),
         (
-            format!(r#"{{"context":"{ctx1}","build_args":{{"A":123}}}}"#),
+            format!(r#"{{"context_id":"{ctx1}","build_args":{{"A":123}}}}"#),
             "build_args",
         ),
         (
-            format!(r#"{{"context":"{ctx1}","target_stage":""}}"#),
+            format!(r#"{{"context_id":"{ctx1}","target_stage":""}}"#),
             "target_stage",
         ),
         (
-            format!(r#"{{"context":"{ctx1}","no_cache":"yes"}}"#),
+            format!(r#"{{"context_id":"{ctx1}","no_cache":"yes"}}"#),
             "no_cache",
         ),
         (
-            format!(r#"{{"context":"{ctx1}","platform":{{"os":"darwin"}}}}"#),
+            format!(r#"{{"context_id":"{ctx1}","platform":{{"os":"darwin"}}}}"#),
             "platform.os",
         ),
         (
-            format!(r#"{{"context":"{ctx1}","platform":{{"architecture":"mips"}}}}"#),
+            format!(r#"{{"context_id":"{ctx1}","platform":{{"architecture":"mips"}}}}"#),
             "platform.architecture",
         ),
         (
-            format!(r#"{{"context":"{ctx1}","name":"bad/name"}}"#),
+            format!(r#"{{"context_id":"{ctx1}","name":"bad/name"}}"#),
             "name",
         ),
         (
-            format!(r#"{{"context":"{ctx1}","cpu_millis":0}}"#),
+            format!(r#"{{"context_id":"{ctx1}","cpu_millis":0}}"#),
             "cpu_millis",
         ),
         (
-            format!(r#"{{"context":"{ctx1}","memory_mib":0}}"#),
+            format!(r#"{{"context_id":"{ctx1}","memory_mib":0}}"#),
             "memory_mib",
         ),
     ];
@@ -2206,19 +2326,19 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
         "/v1/image-builds",
         Some(&k1),
         &[],
-        format!(r#"{{"context":"{ctx1}","name":"n1"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx1}","name":"n1"}}"#).as_bytes(),
     );
     assert_eq!(ok1.status, 202, "{}", ok1.body);
-    let j1 = parse_job_id_str(ok1.field("job_id").unwrap());
+    let j1 = parse_build_id_str(ok1.field("id").unwrap());
 
-    // Second concurrent on-demand build exceeds quota -> 403 quota_exceeded.
+    // Second concurrent spot build exceeds quota -> 403 quota_exceeded.
     let q_denied = send_request(
         stack.addr(),
         "POST",
         "/v1/image-builds",
         Some(&k1),
         &[],
-        format!(r#"{{"context":"{ctx1}","name":"n1"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx1}","name":"n1"}}"#).as_bytes(),
     );
     assert_eq!(q_denied.status, 403, "{}", q_denied.body);
     assert_eq!(q_denied.error(), Some("quota_exceeded"));
@@ -2230,7 +2350,7 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
     let p1 = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{j1}"),
+        &format!("/v1/image-builds/{}", format_build_id(j1)),
         Some(&k1),
         &[],
         b"",
@@ -2244,7 +2364,7 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
         "/v1/image-builds",
         Some(&k1),
         &[],
-        format!(r#"{{"context":"{ctx1}","name":"n2"}}"#).as_bytes(),
+        format!(r#"{{"context_id":"{ctx1}","name":"n2"}}"#).as_bytes(),
     );
     assert_eq!(name_cap.status, 429, "{}", name_cap.body);
     assert_eq!(name_cap.error(), Some("too_many_build_names"));
@@ -2259,8 +2379,6 @@ mod real_e2e {
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::sync::OnceLock;
-
-    use rvisor_image::ImageReader;
 
     use super::*;
 
@@ -2421,9 +2539,9 @@ mod real_e2e {
         let join_deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let w = send_request(
-                api.local_addr(),
+                api.internal_addr(),
                 "GET",
-                "/v1/workers",
+                "/internal/v1/workers",
                 Some(admin_key),
                 &[],
                 b"",
@@ -2433,7 +2551,7 @@ mod real_e2e {
             }
             assert!(
                 Instant::now() < join_deadline,
-                "worker did not join scheduler within 20s; last /v1/workers: {}",
+                "worker did not join scheduler within 20s; last /internal/v1/workers: {}",
                 w.body
             );
             thread::sleep(Duration::from_millis(50));
@@ -2456,10 +2574,10 @@ mod real_e2e {
             &ctx_tar,
         );
         assert_eq!(up.status, 201, "upload context: {}", up.body);
-        let ctx_hex = up.field("context").expect("context id").to_owned();
+        let ctx_id = up.field("context_id").expect("context_id").to_owned();
 
         // First named build: executes on the real worker and produces the built image + cache.
-        let submit_body = format!(r#"{{"context":"{ctx_hex}","name":"e2e-app"}}"#);
+        let submit_body = format!(r#"{{"context_id":"{ctx_id}","name":"e2e-app"}}"#);
         let sub1 = send_request(
             api.local_addr(),
             "POST",
@@ -2469,34 +2587,22 @@ mod real_e2e {
             submit_body.as_bytes(),
         );
         assert_eq!(sub1.status, 202, "submit 1: {}", sub1.body);
-        let job1 = sub1.field("job_id").expect("job_id 1").to_owned();
+        let build1 = sub1.field("id").expect("build id 1").to_owned();
 
-        let done1 = poll_until_exited(api.local_addr(), &tenant_key, &job1);
+        let done1 = poll_until_exited(api.local_addr(), &tenant_key, &build1);
         assert_eq!(done1.field("reason"), Some("exited"), "{}", done1.body);
         assert_eq!(done1.u64_field("exit_code"), Some(0), "{}", done1.body);
-        let image1_hex = done1.field("image").expect("built image id").to_owned();
-        let receipt1_hex = done1.field("result").expect("receipt id").to_owned();
+        let image1_id = done1.field("image_id").expect("built image_id").to_owned();
+        assert!(
+            image1_id.starts_with("image-"),
+            "expected image-* id: {image1_id}"
+        );
+        assert!(done1.field("image").is_none());
+        assert!(done1.field("result").is_none());
         assert!(
             done1.u64_field("cache_misses").unwrap_or(0) > 0,
             "cold build should have cache misses: {}",
             done1.body
-        );
-
-        let image1_id = parse_blob_id_hex(&image1_hex).expect("parse image id");
-        let receipt1_id = parse_blob_id_hex(&receipt1_hex).expect("parse receipt id");
-        let receipt1 =
-            ImageBuildReceipt::load(store.as_ref(), &receipt1_id).expect("load receipt 1");
-        assert_eq!(receipt1.image, image1_id);
-        let reader = ImageReader::load(store.as_ref(), &image1_id).expect("load built image");
-        let ino = reader
-            .resolve_path("/app/hello.txt")
-            .expect("resolve /app/hello.txt")
-            .expect("/app/hello.txt exists in built image");
-        assert_eq!(
-            reader
-                .read_file(store.as_ref(), ino)
-                .expect("read /app/hello.txt"),
-            b"hello-from-api-e2e"
         );
 
         // Second unchanged submit with the same name: must hit cache on every step.
@@ -2509,15 +2615,15 @@ mod real_e2e {
             submit_body.as_bytes(),
         );
         assert_eq!(sub2.status, 202, "submit 2: {}", sub2.body);
-        let job2 = sub2.field("job_id").expect("job_id 2").to_owned();
+        let build2 = sub2.field("id").expect("build id 2").to_owned();
 
-        let done2 = poll_until_exited(api.local_addr(), &tenant_key, &job2);
+        let done2 = poll_until_exited(api.local_addr(), &tenant_key, &build2);
         assert_eq!(done2.field("reason"), Some("exited"), "{}", done2.body);
         assert_eq!(done2.u64_field("exit_code"), Some(0), "{}", done2.body);
         assert_eq!(
-            done2.field("image"),
-            Some(image1_hex.as_str()),
-            "cached build should produce the same image id: {}",
+            done2.field("image_id"),
+            Some(image1_id.as_str()),
+            "cached build should produce the same image_id: {}",
             done2.body
         );
         assert!(

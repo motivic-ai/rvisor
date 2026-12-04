@@ -96,8 +96,8 @@ impl Drop for RaftClusterGuard {
 }
 
 /// Minimal local mTLS 1.3 HTTP/1.1 mock `rvisor-infra-api` supporting:
-/// - `GET /v1/ingress/lookup?host=...`
-/// - `POST /v1/internal/ingress/sign`
+/// - `GET /internal/v1/ingress/lookup?host=...`
+/// - `POST /internal/v1/ingress/sign`
 struct MockMtlsApiServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -203,17 +203,17 @@ impl MockMtlsApiServer {
                         }
                     }
 
-                    let body = if first_line.starts_with("GET /v1/ingress/lookup") {
+                    let body = if first_line.starts_with("GET /internal/v1/ingress/lookup") {
                         r#"{"routable":true,"hostname":"app.rvisor.dev","directory_epoch":"0123456789abcdef","directory_version":42,"tenant_id":7,"domain_kind":"platform_wildcard","exposure_mode":"shared_proxy","cert_id":99,"cert_tenant_id":7,"ownership_state":"platform_wildcard","target":{"kind":"replica_pool","service_id":"svc-mtls","tenant_id":7,"balancing_policy":"least_in_flight","scale_from_zero":false,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-000g000000000035","endpoint":"127.0.0.1:45001","state":"healthy"}]}}"#.to_owned()
-                    } else if first_line.starts_with("POST /v1/internal/ingress/sign") {
+                    } else if first_line.starts_with("POST /internal/v1/ingress/sign") {
                         let sig = base64_encode(&[0x5au8; 64]);
                         format!(r#"{{"signature_b64":"{sig}"}}"#)
                     } else {
                         r#"{"error":"not_found"}"#.to_owned()
                     };
 
-                    let status = if first_line.starts_with("GET /v1/ingress/lookup")
-                        || first_line.starts_with("POST /v1/internal/ingress/sign")
+                    let status = if first_line.starts_with("GET /internal/v1/ingress/lookup")
+                        || first_line.starts_with("POST /internal/v1/ingress/sign")
                     {
                         "200 OK"
                     } else {

@@ -1184,7 +1184,10 @@ mod linux_e2e {
                 let job_id_str = JOB.to_string();
 
                 let mock_api = MockApiServer::start(Arc::new(move |req| {
-                    if req.method != "GET" || !req.path_and_query.starts_with("/v1/ingress/lookup")
+                    if req.method != "GET"
+                        || !req
+                            .path_and_query
+                            .starts_with("/internal/v1/ingress/lookup")
                     {
                         return MockHttpResponse::json(
                             404,
@@ -1508,10 +1511,10 @@ mod linux_e2e {
                         return MockHttpResponse::json(403, "Forbidden", "");
                     }
                     let body = match req.path.as_str() {
-                        "/v1/internal/ingress/service-auth" => format!(
+                        "/internal/v1/ingress/service-auth" => format!(
                             r#"{{"auth_mode":"public","auth_required":false,"directory_epoch":"0123456789abcdef","directory_version":1,"max_age_ms":60000,"service_id":"{SERVICE_ID}","tenant_id":{TENANT},"token_hash":"rvisor-service-token-v1","token_version":1,"tokens":[]}}"#
                         ),
-                        "/v1/ingress/lookup"
+                        "/internal/v1/ingress/lookup"
                             if req.query_param("host").as_deref() == Some(SERVICE_HOST) =>
                         {
                             let port = port.get().expect("sandbox is listening");
@@ -1520,9 +1523,9 @@ mod linux_e2e {
                             replica_pool_lookup_json(SERVICE_HOST, SERVICE_ID, TENANT, 1, &member)
                         }
                         path => {
-                            let addr = if path == format!("/v1/internal/locations/{JOB}") {
+                            let addr = if path == format!("/internal/v1/locations/{JOB}") {
                                 worker
-                            } else if path == format!("/v1/internal/locations/{probe_job}") {
+                            } else if path == format!("/internal/v1/locations/{probe_job}") {
                                 probe_addr
                             } else {
                                 return MockHttpResponse::json(404, "Not Found", "");

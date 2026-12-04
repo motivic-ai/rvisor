@@ -1832,7 +1832,7 @@ impl InternalApiStats {
 }
 
 /// Minimal pure-std HTTP/1.1 stand-in for `rvisor-infra-api`'s internal location and alias
-/// lookup endpoints (`/v1/internal/locations/<job_id>` and `/v1/internal/aliases`).
+/// lookup endpoints (`/internal/v1/locations/<job_id>` and `/internal/v1/aliases`).
 struct InternalApiServer {
     addr: SocketAddr,
     state: Arc<Mutex<InternalApiState>>,
@@ -2043,7 +2043,7 @@ fn handle_internal_api_conn(
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
-    if let Some(raw_job_id) = path.strip_prefix("/v1/internal/locations/") {
+    if let Some(raw_job_id) = path.strip_prefix("/internal/v1/locations/") {
         stats.location_fetches.fetch_add(1, Ordering::AcqRel);
         let Ok(job_id) = JobId::from_str(raw_job_id) else {
             write_json_response(&mut stream, 400, "Bad Request", r#"{"error":"bad_job_id"}"#);
@@ -2081,7 +2081,7 @@ fn handle_internal_api_conn(
         return;
     }
 
-    if path == "/v1/internal/aliases" {
+    if path == "/internal/v1/aliases" {
         stats.alias_fetches.fetch_add(1, Ordering::AcqRel);
         let mut network_id: Option<u64> = None;
         let mut alias: Option<String> = None;

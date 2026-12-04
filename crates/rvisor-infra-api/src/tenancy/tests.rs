@@ -46,7 +46,16 @@ fn salted_api_keys_verify_redact_and_revoke() {
         .unwrap();
 
     let issued = reg.issue_api_key(10, "prod-key").unwrap();
-    assert!(issued.plaintext_key.starts_with("rvk_"));
+    assert!(
+        rvisor_common::id::validate_opaque_id(
+            rvisor_common::id::ID_PREFIX_KEY,
+            &issued.metadata.key_id
+        )
+        .is_ok(),
+        "expected canonical key-* id, got {}",
+        issued.metadata.key_id
+    );
+    assert!(issued.plaintext_key.starts_with("rvk_key-"));
     assert!(!format!("{issued:?}").contains(&issued.plaintext_key));
 
     assert_eq!(reg.authenticate_token(&issued.plaintext_key), Some(10));

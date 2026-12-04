@@ -2,8 +2,8 @@
 
 //! Live cross-process integration tests for job-owned tunnels (#1478 / #1616):
 //! a real `LogServer` + real `rvisor-infra-api` binary serves `PUT`/`POST rotate`
-//! `/v1/sandboxes/<id>/tunnels/<port>`, `GET /v1/ingress/lookup`, and
-//! `GET /v1/internal/ingress/service-auth`, while `ApiIngressDirectory`,
+//! `/v1/sandboxes/<id>/tunnels/<port>`, `GET /internal/v1/ingress/lookup`, and
+//! `GET /internal/v1/ingress/service-auth`, while `ApiIngressDirectory`,
 //! `ServiceAuthFeed`, and `ServiceRouter` enforce lookup derivation, bearer-token
 //! vs public auth, token rotation, and terminal-exit cleanup.
 //!
@@ -409,7 +409,7 @@ fn live_api_job_tunnel_lookup_auth_rotation_and_exit_cleanup() {
 
     // 2. Verify ApiIngressDirectory resolves both hostnames to one-member ReplicaPool targets
     //    with service_id = "tunnel-<label>" and derived [sandbox_ipv6]:port endpoints.
-    let admin_client = ApiClientConfig::new(api.addr).with_bearer_token(ADMIN);
+    let admin_client = ApiClientConfig::new(api.internal_addr).with_bearer_token(ADMIN);
     let api_dir = Arc::new(ApiIngressDirectory::new(
         ApiIngressDirectoryConfig::new(admin_client.clone()).with_ttls(LOOKUP_TTL, LOOKUP_TTL),
     ));
@@ -1356,7 +1356,7 @@ mod linux_e2e {
 
                 // 4. Resolve both hostnames via ApiIngressDirectory so each ServiceRouter uses the
                 //    derived `[sandbox_ipv6]:port` pool routed through `tun0`.
-                let admin_client = ApiClientConfig::new(api.addr).with_bearer_token(ADMIN);
+                let admin_client = ApiClientConfig::new(api.internal_addr).with_bearer_token(ADMIN);
                 let api_dir = Arc::new(ApiIngressDirectory::new(
                     ApiIngressDirectoryConfig::new(admin_client.clone())
                         .with_ttls(LOOKUP_TTL, LOOKUP_TTL),

@@ -1,4 +1,4 @@
-//! `GET /v1/internal/locations/<job_id>`, against an API over an embedded shard log.
+//! `GET /internal/v1/locations/<job_id>` on the internal listener, against an API over an embedded shard log.
 
 #![forbid(unsafe_code)]
 
@@ -75,11 +75,11 @@ impl Fixture {
     }
 
     fn request(&self, method: &str, path: &str, key: Option<&str>) -> (u16, String) {
-        http(self.api.local_addr(), method, path, key)
+        http(self.api.internal_addr(), method, path, key)
     }
 
     fn location(&self, job: JobId) -> (u16, String) {
-        self.request("GET", &format!("/v1/internal/locations/{job}"), Some(ADMIN))
+        self.request("GET", &format!("/internal/v1/locations/{job}"), Some(ADMIN))
     }
 }
 
@@ -184,9 +184,9 @@ fn admin_api(backend: ApiBackend) -> ApiServer {
 
 fn locate(api: &ApiServer, job: JobId) -> (u16, String) {
     http(
-        api.local_addr(),
+        api.internal_addr(),
         "GET",
-        &format!("/v1/internal/locations/{job}"),
+        &format!("/internal/v1/locations/{job}"),
         Some(ADMIN),
     )
 }
@@ -314,7 +314,7 @@ fn the_admin_key_and_the_ingress_signer_token_read_a_location() {
     let job = f.job(0, [0; 4]);
     f.worker(77, "10.0.0.7:7000");
     f.place(job, 77, 1, home(job));
-    let path = format!("/v1/internal/locations/{job}");
+    let path = format!("/internal/v1/locations/{job}");
 
     assert_eq!(f.request("GET", &path, None).0, 401);
     assert_eq!(f.request("GET", &path, Some(&f.tenant_key)).0, 403);
@@ -325,10 +325,22 @@ fn the_admin_key_and_the_ingress_signer_token_read_a_location() {
     assert_eq!(f.request("POST", &path, Some(ADMIN)).0, 405);
     assert_eq!(f.request("POST", &path, Some(SIGNER)).0, 405);
     assert_eq!(
-        f.request("GET", "/v1/internal/locations/not-a-job", Some(ADMIN))
+        f.request("GET", "/internal/v1/locations/not-a-job", Some(ADMIN))
             .0,
         400
     );
+    // Removed public-listener internal routes must return 404.
+    assert_eq!(
+        http(
+            f.api.local_addr(),
+            "GET",
+            &format!("/v1/internal/locations/{job}"),
+            Some(ADMIN),
+        )
+        .0,
+        404
+    );
+    assert_eq!(http(f.api.local_addr(), "GET", &path, Some(ADMIN)).0, 404);
 }
 
 #[test]
@@ -346,11 +358,11 @@ fn a_signer_token_alone_reads_a_location() {
     let job = create(&log, 1, 0, [0; 4]);
     register(&log, 77, "", "10.0.0.7:7000");
     place(&log, job, 77, 1, home(job));
-    let path = format!("/v1/internal/locations/{job}");
+    let path = format!("/internal/v1/locations/{job}");
 
-    assert_eq!(http(api.local_addr(), "GET", &path, Some(SIGNER)).0, 200);
-    assert_eq!(http(api.local_addr(), "GET", &path, Some(ADMIN)).0, 401);
-    assert_eq!(http(api.local_addr(), "GET", &path, None).0, 401);
+    assert_eq!(http(api.internal_addr(), "GET", &path, Some(SIGNER)).0, 200);
+    assert_eq!(http(api.internal_addr(), "GET", &path, Some(ADMIN)).0, 401);
+    assert_eq!(http(api.internal_addr(), "GET", &path, None).0, 401);
 }
 
 fn pool(service_id: &str, jobs: &[JobId]) -> IngressTarget {
@@ -417,7 +429,7 @@ fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
     let get = |job: String| {
         f.request(
             "GET",
-            &format!("/v1/internal/locations/{job}"),
+            &format!("/internal/v1/locations/{job}"),
             Some(&issued.token),
         )
     };
@@ -425,7 +437,7 @@ fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
     let by_admin = f.location(member);
     assert_eq!(by_admin.0, 200, "{}", by_admin.1);
     assert_eq!(get(member.to_string()), by_admin);
-    let member_path = format!("/v1/internal/locations/{member}");
+    let member_path = format!("/internal/v1/locations/{member}");
     assert_eq!(
         f.request("HEAD", &member_path, Some(&issued.token)),
         (200, String::new())
@@ -433,8 +445,8 @@ fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
     assert_eq!(f.location(foreign).0, 200);
     // A path beside the route is not the route, for either credential.
     for path in [
-        format!("/v1/internal/locations-extra/{member}"),
-        format!("/v1/internal/locations{member}"),
+        format!("/internal/v1/locations-extra/{member}"),
+        format!("/internal/v1/locations{member}"),
     ] {
         for token in [SIGNER, issued.token.as_str()] {
             assert_ne!(f.request("GET", &path, Some(token)).0, 200, "{path}");
@@ -453,7 +465,7 @@ fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
         assert_eq!(get(job.clone()), refused, "{job}");
     }
     for job in [member, foreign, listed_absent, other_service] {
-        let path = format!("/v1/internal/locations/{job}");
+        let path = format!("/internal/v1/locations/{job}");
         assert_eq!(
             f.request("POST", &path, Some(&issued.token)),
             refused,
@@ -485,7 +497,7 @@ fn a_scoped_router_token_reads_only_its_own_tenants_jobs_in_its_own_pool() {
             .issue(100, service_id, "router", 1)
             .unwrap()
             .token;
-        let path = format!("/v1/internal/locations/{unlisted}");
+        let path = format!("/internal/v1/locations/{unlisted}");
         assert_eq!(
             f.request("GET", &path, Some(&token)),
             refused,
@@ -530,7 +542,7 @@ fn a_scoped_router_token_is_refused_a_foreign_job_before_its_shards_workers_are_
     let get = |job: JobId| {
         f.request(
             "GET",
-            &format!("/v1/internal/locations/{job}"),
+            &format!("/internal/v1/locations/{job}"),
             Some(&issued.token),
         )
     };
@@ -579,7 +591,7 @@ fn a_scoped_router_token_is_refused_while_the_job_cannot_be_read() {
     let get = |job: JobId| {
         f.request(
             "GET",
-            &format!("/v1/internal/locations/{job}"),
+            &format!("/internal/v1/locations/{job}"),
             Some(&issued.token),
         )
     };
@@ -631,7 +643,7 @@ fn a_job_of_a_shard_this_api_does_not_serve_is_unavailable_not_absent() {
     let elsewhere = JobId::new(pack_shard_id(REGION, 1).unwrap(), 1);
     let (status, body) = locate(&api, elsewhere);
     assert_eq!(status, 503, "{body}");
-    assert!(body.contains(r#""error":"log_unavailable""#), "{body}");
+    assert!(body.contains(r#""error":"service_unavailable""#), "{body}");
 }
 
 #[test]
@@ -658,7 +670,7 @@ fn a_shard_with_several_log_endpoints_is_unavailable_since_either_may_lag() {
     ] {
         let (status, body) = locate(&admin_api(backend(addrs)), job);
         assert_eq!(status, 503, "{body}");
-        assert!(body.contains(r#""error":"log_unavailable""#), "{body}");
+        assert!(body.contains(r#""error":"service_unavailable""#), "{body}");
     }
 
     let (status, body) = locate(&admin_api(backend(vec![ahead.local_addr()])), job);
@@ -691,7 +703,7 @@ fn one_log_does_not_answer_for_another_shards_job() {
         for foreign in foreign {
             let (status, body) = locate(&api, foreign);
             assert_eq!(status, 503, "{foreign}: {body}");
-            assert!(body.contains(r#""error":"log_unavailable""#), "{body}");
+            assert!(body.contains(r#""error":"service_unavailable""#), "{body}");
         }
     }
 }
@@ -770,7 +782,7 @@ fn locations_route_sends_one_query_job_location_rpc_without_listing_workers() {
     // Scoped router token lookup also sends exactly one QueryJobLocation frame.
     let (status, body) = f.request(
         "GET",
-        &format!("/v1/internal/locations/{job}"),
+        &format!("/internal/v1/locations/{job}"),
         Some(&issued.token),
     );
     assert_eq!(status, 200, "{body}");

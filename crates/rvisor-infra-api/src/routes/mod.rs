@@ -5,7 +5,6 @@ mod attach_query;
 mod auth;
 mod create_fork;
 mod create_parse;
-mod frontend;
 mod ingress;
 mod parse_helpers;
 mod snapshot;
@@ -23,10 +22,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use rvisor_infra_svid::AttachTicketIssuer;
-use rvisor_protocol::{
-    BINARY_VERSION, BINARY_VERSION_TAG, JobRuntime, PROTOCOL_VERSION, PreemptionOutcome,
-    RECORD_VERSION,
-};
+use rvisor_protocol::{JobRuntime, PreemptionOutcome};
 
 use crate::backend::LogBackend;
 use crate::console;
@@ -43,9 +39,7 @@ use crate::membership_bridge::MembershipApiBridge;
 use crate::router_tokens::RouterTokenStore;
 use crate::service_auth::{self, ServiceTokenStore};
 use crate::spec::SpecStore;
-use crate::tenancy::{
-    AuthIdentity, TenantRegistry, constant_time_eq, fill_random_bytes, salted_key_hash,
-};
+use crate::tenancy::{TenantRegistry, constant_time_eq, fill_random_bytes, salted_key_hash};
 use crate::tunnels;
 
 pub(crate) use aliases::dispatch_aliases;
@@ -58,32 +52,34 @@ use attach_query::{
 };
 pub(crate) use auth::{
     authenticate_request, extract_bearer_token, require_admin, require_authenticated,
+    resolve_tenant_context,
 };
 pub(crate) use create_fork::{
     RESUME_MISSING_SNAPSHOT_MSG, RoutedCreateError, compose_error_response,
     ensure_batch_tier_enabled, is_resume_missing_manifest_error, request_id_conflict,
     served_job_policy, spec_store_unavailable, submit_routed_create,
 };
-use create_fork::{handle_create_sandbox, handle_fork};
+use create_fork::{handle_clone_snapshot, handle_create_sandbox, handle_fork, handle_resume};
 pub(crate) use create_parse::{
     batch_start_deadline, create_deadline, get_non_null, parse_json_u32, validate_sandbox_create,
 };
-pub(crate) use frontend::dispatch_frontend;
-pub(crate) use ingress::{dispatch_ingress, dispatch_scoped_ingress_lookup};
+pub(crate) use ingress::{dispatch_ingress, dispatch_ingress_internal};
 pub(crate) use parse_helpers::{
-    exit_reason_str, generate_request_id, job_tier_str, now_unix_ms, parse_digest, parse_job_id,
-    parse_job_tier, parse_json_body_object, parse_request_id,
+    deleted_response, derive_request_id_from_idempotency_key, exit_reason_str, generate_request_id,
+    job_tier_str, now_unix_ms, parse_digest, parse_idempotency_key_header, parse_job_id,
+    parse_job_tier, parse_json_body_object,
 };
 pub(crate) use snapshot::{
-    SnapshotOpError, execute_snapshot, quota_denial_response, snapshot_error_response,
+    SnapshotIdMap, SnapshotOpError, execute_snapshot, format_snapshot_id, quota_denial_response,
+    snapshot_error_response,
 };
 use snapshot::{handle_delete_snapshot, handle_snapshot};
-pub(crate) use tenants::dispatch_tenants;
-use terminate::handle_terminate;
+use tenants::handle_public_quotas;
 pub(crate) use terminate::{
     TerminateOpError, TerminateWait, execute_terminate, execute_terminate_at_epoch,
     terminate_error_response,
 };
+use terminate::{handle_delete_sandbox, handle_terminate};
 pub(crate) use view::{backend_unavailable_response, extract_placement_ids};
 
 pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
@@ -91,8 +87,6 @@ pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
 pub(crate) const OPERATOR_TENANT_ID: u64 = 0;
 pub(crate) const DEFAULT_CPU_MILLIS: u32 = 1000;
 pub(crate) const DEFAULT_MEMORY_MIB: u32 = 512;
-pub(super) const DEFAULT_MAX_PIDS: u32 = 256;
-pub(super) const DEFAULT_MAX_OPEN_FDS: u32 = 1024;
 pub(super) const DEFAULT_EGRESS_KBPS: u32 = 0;
 pub(crate) const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
@@ -190,7 +184,8 @@ pub(crate) struct ApiState {
     pub(crate) admission_sample_stale: Duration,
     /// Optional wall-clock override (Unix ms) for deterministic admission hold/staleness tests.
     pub(crate) clock: Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>,
-    pub(crate) disable_internal_on_public_listener: bool,
+    /// Deterministic opaque `snap-*` <-> `(TenantId, Digest)` mapping for public snapshot routes.
+    pub(crate) snapshots: SnapshotIdMap,
 }
 
 impl ApiState {
@@ -202,105 +197,40 @@ impl ApiState {
     }
 }
 
-/// Dispatch one parsed HTTP request to its v1 route handler.
+/// Dispatch one parsed HTTP request to its public JSON-only `/v1/*` route handler.
+///
+/// Internal routes (`/v1/internal/*`, `/v1/workers`, `/v1/tenants*`, `/v1/version`,
+/// `/v1/ingress/lookup`, `GET /v1/ingress/acme/*`, `POST /v1/ingress/domains/<h>/verify`,
+/// platform wildcard certs) and removed `/v1/frontend/*` routes are unconditionally rejected
+/// with `404 not_found`.
 pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpResponse {
-    let is_frontend = req.path == "/v1/frontend" || req.path.starts_with("/v1/frontend/");
-    let is_internal = req.path == "/v1/internal" || req.path.starts_with("/v1/internal/");
-    if is_internal && state.disable_internal_on_public_listener {
-        return HttpResponse::error(
-            req.wants_json(),
-            404,
-            "Not Found",
-            "not_found",
-            "unknown route",
-        );
-    }
-    let wants_json = is_frontend || is_internal || req.wants_json();
-
     if req.path == "/healthz" {
         if req.method != "GET" && req.method != "HEAD" {
-            return HttpResponse::method_not_allowed(wants_json, "GET, HEAD", "use GET /healthz");
+            return HttpResponse::method_not_allowed(true, "GET, HEAD", "use GET /healthz");
         }
-        return if wants_json {
+        return if req.wants_json() {
             let mut obj = JsonObject::new();
             obj.insert("status".into(), JsonValue::from("ok"));
-            obj.insert("binary_version".into(), JsonValue::from(BINARY_VERSION));
-            obj.insert(
-                "binary_version_tag".into(),
-                JsonValue::from(BINARY_VERSION_TAG),
-            );
             HttpResponse::json(200, "OK", &JsonValue::Object(obj))
         } else {
             HttpResponse::text(200, "OK", "ok\n".to_owned())
         };
     }
 
-    if req.path == "/v1/version" {
-        if req.method != "GET" && req.method != "HEAD" {
-            return HttpResponse::method_not_allowed(
-                wants_json,
-                "GET, HEAD",
-                "use GET /v1/version",
-            );
-        }
-        return if wants_json {
-            let mut obj = JsonObject::new();
-            obj.insert("binary_version".into(), JsonValue::from(BINARY_VERSION));
-            obj.insert(
-                "binary_version_tag".into(),
-                JsonValue::from(BINARY_VERSION_TAG),
-            );
-            obj.insert(
-                "protocol_version".into(),
-                JsonValue::from(u64::from(PROTOCOL_VERSION)),
-            );
-            obj.insert(
-                "record_version".into(),
-                JsonValue::from(u64::from(RECORD_VERSION)),
-            );
-            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
-        } else {
-            HttpResponse::text(200, "OK", format!("{BINARY_VERSION_TAG}\n"))
-        };
-    }
-
-    if internal::is_internal_signer_path(&req.path) {
-        return internal::dispatch_internal_signer(req, state);
-    }
-
-    if req.path == "/v1/ingress/lookup"
-        && let Some(token) = extract_bearer_token(req)
-        && let Some(scope) = state.router_tokens.authenticate(token)
-    {
-        return dispatch_scoped_ingress_lookup(req, &scope, state);
-    }
-
-    if req.path == "/v1/internal/ingress/wakeup"
-        && let Some(token) = extract_bearer_token(req)
-        && let Some(scope) = state.router_tokens.authenticate(token)
-    {
-        return internal::dispatch_scoped_ingress_wakeup(req, &scope, state);
-    }
-
-    let auth = match authenticate_request(req, state, wants_json) {
+    let auth = match authenticate_request(req, state, true) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
 
-    if is_internal {
-        return internal::dispatch_internal_admin(req, auth, state);
-    }
-
-    if is_frontend {
-        return dispatch_frontend(req, auth, state);
-    }
-
-    if req.path == "/v1/tenants" || req.path.starts_with("/v1/tenants/") {
-        return dispatch_tenants(req, auth, state, wants_json);
+    if req.path == "/v1/quotas" {
+        return match req.method.as_str() {
+            "GET" | "HEAD" => handle_public_quotas(req, auth, state),
+            _ => HttpResponse::method_not_allowed(true, "GET, HEAD", "use GET"),
+        };
     }
 
     if req.path == "/v1/aliases" || req.path.starts_with("/v1/aliases/") {
-        return dispatch_aliases(req, auth, state, wants_json);
+        return dispatch_aliases(req, auth, state, false);
     }
 
     if req.path == "/v1/triggers/cron" || req.path.starts_with("/v1/triggers/cron/") {
@@ -330,55 +260,46 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
 
     if req.path == "/v1/sandboxes" {
         return match req.method.as_str() {
-            "POST" => handle_create_sandbox(req, auth, state, wants_json),
-            "GET" | "HEAD" => handle_list_sandboxes(req, auth, state, wants_json),
+            "POST" => handle_create_sandbox(req, auth, state),
+            "GET" | "HEAD" => handle_list_sandboxes(req, auth, state),
             _ => HttpResponse::method_not_allowed(
-                wants_json,
+                true,
                 "GET, HEAD, POST",
                 "supported methods: GET, POST",
             ),
         };
     }
 
-    if req.path == "/v1/workers" {
-        if matches!(auth, AuthIdentity::Tenant(_)) {
-            return HttpResponse::error(
-                wants_json,
-                403,
-                "Forbidden",
-                "forbidden",
-                "tenant API keys cannot list cluster workers",
-            );
-        }
-        return match req.method.as_str() {
-            "GET" | "HEAD" => handle_list_workers(state, wants_json),
-            _ => HttpResponse::method_not_allowed(wants_json, "GET, HEAD", "supported method: GET"),
-        };
-    }
-
     if let Some(rest) = req.path.strip_prefix("/v1/snapshots/") {
-        if rest.is_empty() || rest.contains('/') {
-            return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+        if rest.is_empty() {
+            return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+        }
+        if let Some((snap_id, action)) = rest.split_once('/') {
+            if action == "clone" {
+                if req.method != "POST" {
+                    return HttpResponse::method_not_allowed(true, "POST", "use POST");
+                }
+                return handle_clone_snapshot(snap_id, req, auth, state);
+            }
+            return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
         }
         if req.method != "DELETE" {
-            return HttpResponse::method_not_allowed(wants_json, "DELETE", "use DELETE");
+            return HttpResponse::method_not_allowed(true, "DELETE", "use DELETE");
         }
-        return handle_delete_snapshot(rest, req, auth, state, wants_json);
+        return handle_delete_snapshot(rest, req, auth, state);
     }
 
     if let Some(rest) = req.path.strip_prefix("/v1/sandboxes/") {
         if rest.is_empty() {
-            return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+            return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
         }
         if let Some((id_str, action)) = rest.split_once('/') {
             if action == "tunnels" || action.starts_with("tunnels/") {
-                return tunnels::dispatch_sandbox_tunnels(
-                    id_str, action, req, auth, state, wants_json,
-                );
+                return tunnels::dispatch_sandbox_tunnels(id_str, action, req, auth, state, true);
             }
             if action.contains('/') {
                 return HttpResponse::error(
-                    wants_json,
+                    true,
                     404,
                     "Not Found",
                     "not_found",
@@ -388,43 +309,54 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
             return match action {
                 "terminate" => {
                     if req.method != "POST" {
-                        return HttpResponse::method_not_allowed(wants_json, "POST", "use POST");
+                        return HttpResponse::method_not_allowed(true, "POST", "use POST");
                     }
-                    handle_terminate(id_str, req, auth, state, wants_json)
+                    handle_terminate(id_str, req, auth, state)
                 }
-                "attach" | "output" => {
+                "attach" => {
                     if req.method != "GET" {
-                        return HttpResponse::method_not_allowed(wants_json, "GET", "use GET");
+                        return HttpResponse::method_not_allowed(true, "GET", "use GET");
                     }
-                    if action == "attach" {
-                        console::handle_attach(id_str, req, auth, state, wants_json)
-                    } else {
-                        console::handle_output(id_str, req, auth, state, wants_json)
+                    console::handle_attach(id_str, req, auth, state, true)
+                }
+                "logs" => {
+                    if req.method != "GET" {
+                        return HttpResponse::method_not_allowed(true, "GET", "use GET");
                     }
+                    console::handle_output(id_str, req, auth, state, true)
                 }
                 "attach-ticket" => {
                     if req.method != "POST" {
-                        return HttpResponse::method_not_allowed(wants_json, "POST", "use POST");
+                        return HttpResponse::method_not_allowed(true, "POST", "use POST");
                     }
-                    handle_attach_ticket(id_str, req, auth, state, wants_json)
+                    handle_attach_ticket(id_str, req, auth, state)
                 }
                 "snapshot" => {
                     if req.method != "POST" {
-                        return HttpResponse::method_not_allowed(wants_json, "POST", "use POST");
+                        return HttpResponse::method_not_allowed(true, "POST", "use POST");
                     }
-                    handle_snapshot(id_str, req, auth, state, wants_json)
+                    handle_snapshot(id_str, req, auth, state)
                 }
-                "exec" | "fork" => {
+                "resume" => {
                     if req.method != "POST" {
-                        return HttpResponse::method_not_allowed(wants_json, "POST", "use POST");
+                        return HttpResponse::method_not_allowed(true, "POST", "use POST");
                     }
-                    if action == "exec" {
-                        return crate::exec::handle(id_str, req, auth, state, wants_json);
+                    handle_resume(id_str, req, auth, state)
+                }
+                "exec" => {
+                    if req.method != "POST" {
+                        return HttpResponse::method_not_allowed(true, "POST", "use POST");
                     }
-                    handle_fork(id_str, req, auth, state, wants_json)
+                    crate::exec::handle(id_str, req, auth, state, true)
+                }
+                "fork" => {
+                    if req.method != "POST" {
+                        return HttpResponse::method_not_allowed(true, "POST", "use POST");
+                    }
+                    handle_fork(id_str, req, auth, state)
                 }
                 _ => HttpResponse::error(
-                    wants_json,
+                    true,
                     404,
                     "Not Found",
                     "not_found",
@@ -434,17 +366,17 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         }
 
         return match req.method.as_str() {
-            "GET" | "HEAD" => handle_get_sandbox(rest, auth, state, wants_json),
-            "DELETE" => handle_terminate(rest, req, auth, state, wants_json),
+            "GET" | "HEAD" => handle_get_sandbox(rest, auth, state),
+            "DELETE" => handle_delete_sandbox(rest, req, auth, state),
             _ => HttpResponse::method_not_allowed(
-                wants_json,
+                true,
                 "GET, HEAD, DELETE",
                 "supported methods: GET, DELETE",
             ),
         };
     }
 
-    HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route")
+    HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route")
 }
 
 /// Dispatch requests arriving on the dedicated `--internal-listen` listener.
@@ -569,38 +501,54 @@ fn dispatch_internal_listener_inner(
     //    workers, tenants, aliases/*, ingress/* (lookup, acme, domains, certs, routes),
     //    functions/<name>/status.
     if rest == "workers" {
-        if let Err(resp) = require_admin(
-            auth,
-            true,
-            "admin API key required for internal worker listing",
-        ) {
-            return resp;
+        if matches!(auth, crate::tenancy::AuthIdentity::Tenant(_)) {
+            return HttpResponse::error(
+                true,
+                403,
+                "Forbidden",
+                "forbidden",
+                "admin API key required for internal worker listing",
+            );
         }
         return match req.method.as_str() {
-            "GET" | "HEAD" => handle_list_workers(state, wants_json),
-            _ => HttpResponse::method_not_allowed(wants_json, "GET, HEAD", "use GET"),
+            "GET" | "HEAD" => handle_list_workers(state),
+            _ => HttpResponse::method_not_allowed(true, "GET, HEAD", "use GET"),
         };
     }
 
     if rest == "tenants" || rest.starts_with("tenants/") {
         rewritten.path = format!("/v1/{rest}");
-        return tenants::dispatch_tenants(&rewritten, auth, state, wants_json);
+        return tenants::dispatch_tenants(&rewritten, auth, state);
     }
 
     if rest.starts_with("aliases/") {
         rewritten.path = format!("/v1/{rest}");
-        return aliases::dispatch_aliases(&rewritten, auth, state, wants_json);
+        return aliases::dispatch_aliases(&rewritten, auth, state, true);
     }
 
     if rest == "ingress" || rest.starts_with("ingress/") {
         rewritten.path = format!("/v1/{rest}");
-        return ingress::dispatch_ingress(&rewritten, auth, state);
+        return dispatch_ingress_internal(&rewritten, auth, state);
     }
 
-    if rest.starts_with("functions/") && rest.ends_with("/status") {
+    if let Some(sandbox_rest) = rest.strip_prefix("sandboxes/")
+        && let Some((id_str, "resume")) = sandbox_rest.split_once('/')
+    {
+        if req.method != "POST" {
+            return HttpResponse::method_not_allowed(true, "POST", "use POST");
+        }
+        return handle_resume(id_str, req, auth, state);
+    }
+
+    if rest.starts_with("functions/") && (rest.ends_with("/status") || rest.contains("/revisions/"))
+    {
         rewritten.path = format!("/v1/{rest}");
         return functions::dispatch_functions(&rewritten, auth, state);
     }
 
-    HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route")
+    if rest.starts_with("workflows/") && rest.contains("/runs/") {
+        return crate::workflows::dispatch_workflow_runner_internal(req, auth, state);
+    }
+
+    HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route")
 }

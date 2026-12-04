@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
 //! Phase 2 `rvisor-infra-api` endpoint tests:
-//! 1. `X-Rvisor-Binary-Version` response header, `/healthz` version fields, and `GET /v1/version`.
+//! 1. `X-Rvisor-Binary-Version` response header and `GET /internal/v1/version` on the internal listener.
 //! 2. `POST /v1/sandboxes/<id>/attach-ticket` Ed25519 direct-attach ticket issuance (`#794`, `#799`).
-//! 3. `#402` API completion: `last_snapshot` on `GET /v1/sandboxes/<id>`, idempotent stop retry,
-//!    resume defaulting to `last_snapshot`, and `DELETE /v1/snapshots/<manifest_hex64>`.
+//! 3. `#402` API completion: `last_snapshot_id` on `GET /v1/sandboxes/<id>`, idempotent stop retry,
+//!    resume defaulting to `last_snapshot_id`, and `DELETE /v1/snapshots/<snap_id>`.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -297,19 +297,14 @@ fn binary_version_header_healthz_and_version_endpoint() {
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
-    // Plain-text /healthz remains "ok\n" and carries X-Rvisor-Binary-Version.
+    // Public /healthz returns "ok\n" (text) or {"status":"ok"} (JSON) without leaking binary version.
     let resp = send_http(addr, "GET", "/healthz", &[], "");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, "ok\n");
-    assert_eq!(
-        resp.headers
-            .get("x-rvisor-binary-version")
-            .map(String::as_str),
-        Some(BINARY_VERSION_TAG)
-    );
+    assert_eq!(resp.headers.get("x-rvisor-binary-version"), None);
 
-    // JSON /healthz includes binary_version and binary_version_tag.
     let resp = send_http(
         addr,
         "GET",
@@ -318,27 +313,25 @@ fn binary_version_header_healthz_and_version_endpoint() {
         "",
     );
     assert_eq!(resp.status, 200);
-    assert_eq!(
-        resp.headers
-            .get("x-rvisor-binary-version")
-            .map(String::as_str),
-        Some(BINARY_VERSION_TAG)
-    );
+    assert_eq!(resp.headers.get("x-rvisor-binary-version"), None);
     assert_eq!(json_str_field(&resp.body, "status"), Some("ok"));
-    assert_eq!(
-        json_u64_field(&resp.body, "binary_version"),
-        Some(BINARY_VERSION)
-    );
-    assert_eq!(
-        json_str_field(&resp.body, "binary_version_tag"),
-        Some(BINARY_VERSION_TAG)
-    );
+    assert_eq!(json_u64_field(&resp.body, "binary_version"), None);
 
-    // Unauthenticated GET /v1/version (JSON).
-    let resp = send_http(
+    // Public /v1/version is removed (404); version lives on the internal listener.
+    let pub_ver = send_http(
         addr,
         "GET",
         "/v1/version",
+        &[("Authorization", &format!("Bearer {ADMIN_KEY}"))],
+        "",
+    );
+    assert_eq!(pub_ver.status, 404, "body={}", pub_ver.body);
+
+    // Unauthenticated GET /internal/v1/version (JSON) on the internal listener.
+    let resp = send_http(
+        int_addr,
+        "GET",
+        "/internal/v1/version",
         &[("Accept", "application/json")],
         "",
     );
@@ -366,12 +359,12 @@ fn binary_version_header_healthz_and_version_endpoint() {
         Some(u64::from(RECORD_VERSION))
     );
 
-    // Unauthenticated GET /v1/version (plain text) and HEAD /v1/version.
-    let resp = send_http(addr, "GET", "/v1/version", &[], "");
+    // Unauthenticated GET /internal/v1/version (plain text) and HEAD /internal/v1/version.
+    let resp = send_http(int_addr, "GET", "/internal/v1/version", &[], "");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, format!("{BINARY_VERSION_TAG}\n"));
 
-    let resp = send_http(addr, "HEAD", "/v1/version", &[], "");
+    let resp = send_http(int_addr, "HEAD", "/internal/v1/version", &[], "");
     assert_eq!(resp.status, 200);
     assert!(resp.body.is_empty());
     assert_eq!(
@@ -381,8 +374,8 @@ fn binary_version_header_healthz_and_version_endpoint() {
         Some(BINARY_VERSION_TAG)
     );
 
-    // POST /v1/version -> 405 Method Not Allowed.
-    let resp = send_http(addr, "POST", "/v1/version", &[], "");
+    // POST /internal/v1/version -> 405 Method Not Allowed (still carries version header).
+    let resp = send_http(int_addr, "POST", "/internal/v1/version", &[], "");
     assert_eq!(resp.status, 405);
     assert_eq!(
         resp.headers
@@ -391,7 +384,7 @@ fn binary_version_header_healthz_and_version_endpoint() {
         Some(BINARY_VERSION_TAG)
     );
 
-    // Authenticated /v1/sandboxes also carries X-Rvisor-Binary-Version.
+    // Authenticated public /v1/sandboxes succeeds without emitting X-Rvisor-Binary-Version.
     let auth_hdr = format!("Bearer {ADMIN_KEY}");
     let resp = send_http(
         addr,
@@ -401,12 +394,7 @@ fn binary_version_header_healthz_and_version_endpoint() {
         "",
     );
     assert_eq!(resp.status, 200);
-    assert_eq!(
-        resp.headers
-            .get("x-rvisor-binary-version")
-            .map(String::as_str),
-        Some(BINARY_VERSION_TAG)
-    );
+    assert_eq!(resp.headers.get("x-rvisor-binary-version"), None);
 }
 
 #[test]
@@ -487,8 +475,9 @@ fn attach_ticket_endpoint_validation_isolation_and_verification() {
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
+            ("Idempotency-Key", "00000000000000000000000000000001"),
         ],
-        r#"{"request_id":"00000000000000000000000000000001"}"#,
+        "{}",
     );
     assert_eq!(create_resp.status, 201, "{}", create_resp.body);
     let job_id = job_id_of(&create_resp.body);
@@ -639,7 +628,6 @@ fn attach_ticket_endpoint_validation_isolation_and_verification() {
 #[test]
 fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapshot() {
     let manifest_a = [0xaa; 32];
-    let manifest_a_hex = hex(&manifest_a);
     let (log, log_server, worker) = make_log_and_worker(manifest_a);
     let api = ApiServer::start(
         ApiConfig::new(
@@ -663,15 +651,16 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
+            ("Idempotency-Key", "00000000000000000000000000000010"),
         ],
-        r#"{"request_id":"00000000000000000000000000000010"}"#,
+        "{}",
     );
     assert_eq!(create.status, 201, "{}", create.body);
     let job_id = job_id_of(&create.body);
     let job_path = format!("/v1/sandboxes/{}", job_id);
     place_job(&log, job_id, 1);
 
-    // Before stop, GET /v1/sandboxes/<id> omits last_snapshot.
+    // Before stop, GET /v1/sandboxes/<id> omits last_snapshot_id.
     let get_before = send_http(
         addr,
         "GET",
@@ -680,9 +669,9 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
         "",
     );
     assert_eq!(get_before.status, 200, "{}", get_before.body);
-    assert_eq!(json_str_field(&get_before.body, "last_snapshot"), None);
+    assert_eq!(json_str_field(&get_before.body, "last_snapshot_id"), None);
 
-    // 2. Stop the sandbox -> records manifest_a and sets last_snapshot.
+    // 2. Stop the sandbox -> records manifest_a and returns opaque snapshot_id.
     let stop_resp = send_http(
         addr,
         "POST",
@@ -695,13 +684,14 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
         r#"{"mode":"stop"}"#,
     );
     assert_eq!(stop_resp.status, 200, "{}", stop_resp.body);
-    assert_eq!(
-        json_str_field(&stop_resp.body, "manifest_digest"),
-        Some(manifest_a_hex.as_str())
-    );
+    let snap_a = json_str_field(&stop_resp.body, "snapshot_id")
+        .expect("snapshot_id in stop response")
+        .to_owned();
+    assert!(snap_a.starts_with("snap-"), "snap_a={snap_a}");
+    assert_eq!(json_str_field(&stop_resp.body, "manifest_digest"), None);
     assert_eq!(worker.snapshots.lock().unwrap().len(), 1);
 
-    // 3. GET /v1/sandboxes/<id> now surfaces last_snapshot.
+    // 3. GET /v1/sandboxes/<id> now surfaces last_snapshot_id.
     let get_stopped = send_http(
         addr,
         "GET",
@@ -712,11 +702,11 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
     assert_eq!(get_stopped.status, 200, "{}", get_stopped.body);
     assert_eq!(json_str_field(&get_stopped.body, "state"), Some("stopped"));
     assert_eq!(
-        json_str_field(&get_stopped.body, "last_snapshot"),
-        Some(manifest_a_hex.as_str())
+        json_str_field(&get_stopped.body, "last_snapshot_id"),
+        Some(snap_a.as_str())
     );
 
-    // 4. Idempotent retry of stop returns 200 with same manifest_digest and does NOT hit worker.
+    // 4. Idempotent retry of stop returns 200 with same snapshot_id and does NOT hit worker.
     let stop_retry = send_http(
         addr,
         "POST",
@@ -730,25 +720,23 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
     );
     assert_eq!(stop_retry.status, 200, "{}", stop_retry.body);
     assert_eq!(
-        json_str_field(&stop_retry.body, "manifest_digest"),
-        Some(manifest_a_hex.as_str())
+        json_str_field(&stop_retry.body, "snapshot_id"),
+        Some(snap_a.as_str())
     );
     assert_eq!(worker.snapshots.lock().unwrap().len(), 1);
 
-    // 5. Resume omitting manifest_digest defaults to last_snapshot.
+    // 5. Resume omitting snapshot_id defaults to last_snapshot_id.
     let resume_resp = send_http(
         addr,
         "POST",
-        "/v1/sandboxes",
+        &format!("{job_path}/resume"),
         &[
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
+            ("Idempotency-Key", "00000000000000000000000000000011"),
         ],
-        &format!(
-            r#"{{"mode":"resume","job_id":"{}","request_id":"00000000000000000000000000000011"}}"#,
-            job_id
-        ),
+        "{}",
     );
     assert_eq!(resume_resp.status, 201, "{}", resume_resp.body);
     let q = log.query_job(job_id);
@@ -756,7 +744,6 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
 
     // Stop the resumed sandbox again with a new manifest so we can test DELETE /v1/snapshots.
     let manifest_b = [0xbb; 32];
-    let manifest_b_hex = hex(&manifest_b);
     *worker.manifest.lock().unwrap() = manifest_b;
     place_job(&log, job_id, 2);
     let stop_resp2 = send_http(
@@ -771,17 +758,18 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
         r#"{"mode":"stop"}"#,
     );
     assert_eq!(stop_resp2.status, 200, "{}", stop_resp2.body);
-    assert_eq!(
-        json_str_field(&stop_resp2.body, "manifest_digest"),
-        Some(manifest_b_hex.as_str())
-    );
+    let snap_b = json_str_field(&stop_resp2.body, "snapshot_id")
+        .expect("snapshot_id in stop2 response")
+        .to_owned();
+    assert!(snap_b.starts_with("snap-"), "snap_b={snap_b}");
+    assert_ne!(snap_b, snap_a);
     assert!(log.manifest_owned(TENANT_A, &manifest_b));
 
-    // 6. DELETE /v1/snapshots/<hex64>: method, validation, tenant isolation, and removal.
+    // 6. DELETE /v1/snapshots/<snap_id>: method, validation, tenant isolation, and removal.
     let bad_method = send_http(
         addr,
         "GET",
-        &format!("/v1/snapshots/{manifest_b_hex}"),
+        &format!("/v1/snapshots/{snap_b}"),
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
@@ -797,23 +785,23 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
     assert_eq!(bad_digest.status, 400, "{}", bad_digest.body);
     assert_eq!(
         json_str_field(&bad_digest.body, "error"),
-        Some("invalid_manifest_digest")
+        Some("invalid_snapshot_id")
     );
 
-    let zero_digest = send_http(
+    let raw_hex_digest = send_http(
         addr,
         "DELETE",
         &format!("/v1/snapshots/{}", hex(&[0u8; 32])),
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
-    assert_eq!(zero_digest.status, 400, "{}", zero_digest.body);
+    assert_eq!(raw_hex_digest.status, 400, "{}", raw_hex_digest.body);
 
     // Other tenant gets 404.
     let foreign_del = send_http(
         addr,
         "DELETE",
-        &format!("/v1/snapshots/{manifest_b_hex}"),
+        &format!("/v1/snapshots/{snap_b}"),
         &[("Authorization", &auth_b), ("Accept", "application/json")],
         "",
     );
@@ -824,20 +812,17 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
     );
     assert!(log.manifest_owned(TENANT_A, &manifest_b));
 
-    // Owner deletes snapshot -> 200.
+    // Owner deletes snapshot -> 200 {"deleted":true,"id":"<snap_b>"}.
     let del_ok = send_http(
         addr,
         "DELETE",
-        &format!("/v1/snapshots/{manifest_b_hex}"),
+        &format!("/v1/snapshots/{snap_b}"),
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
     assert_eq!(del_ok.status, 200, "{}", del_ok.body);
     assert!(del_ok.body.contains(r#""deleted":true"#), "{}", del_ok.body);
-    assert_eq!(
-        json_str_field(&del_ok.body, "manifest_digest"),
-        Some(manifest_b_hex.as_str())
-    );
+    assert_eq!(json_str_field(&del_ok.body, "id"), Some(snap_b.as_str()));
     assert!(!log.manifest_owned(TENANT_A, &manifest_b));
     assert!(
         !log.live_job_roots()
@@ -849,7 +834,7 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
     let del_again = send_http(
         addr,
         "DELETE",
-        &format!("/v1/snapshots/{manifest_b_hex}"),
+        &format!("/v1/snapshots/{snap_b}"),
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
@@ -859,7 +844,7 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
         Some("snapshot_not_found")
     );
 
-    // GET /v1/sandboxes/<id> no longer shows last_snapshot.
+    // GET /v1/sandboxes/<id> no longer shows last_snapshot_id.
     let get_after_del = send_http(
         addr,
         "GET",
@@ -868,9 +853,12 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
         "",
     );
     assert_eq!(get_after_del.status, 200, "{}", get_after_del.body);
-    assert_eq!(json_str_field(&get_after_del.body, "last_snapshot"), None);
+    assert_eq!(
+        json_str_field(&get_after_del.body, "last_snapshot_id"),
+        None
+    );
 
-    // Retrying stop when last_snapshot is None -> 409 not_running.
+    // Retrying stop when last_snapshot_id is None -> 409 not_running.
     let stop_after_del = send_http(
         addr,
         "POST",
@@ -884,20 +872,18 @@ fn issue_402_stop_last_snapshot_idempotent_stop_default_resume_and_delete_snapsh
     );
     assert_eq!(stop_after_del.status, 409, "{}", stop_after_del.body);
 
-    // Resuming without manifest_digest when last_snapshot is None -> 400.
+    // Resuming without snapshot_id when last_snapshot_id is None -> 400.
     let resume_no_snap = send_http(
         addr,
         "POST",
-        "/v1/sandboxes",
+        &format!("{job_path}/resume"),
         &[
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
+            ("Idempotency-Key", "00000000000000000000000000000012"),
         ],
-        &format!(
-            r#"{{"mode":"resume","job_id":"{}","request_id":"00000000000000000000000000000012"}}"#,
-            job_id
-        ),
+        "{}",
     );
     assert_eq!(resume_no_snap.status, 400, "{}", resume_no_snap.body);
 }

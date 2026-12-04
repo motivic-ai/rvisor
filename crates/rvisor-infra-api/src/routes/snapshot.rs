@@ -1,10 +1,13 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use rvisor_common::id::{ID_PREFIX_SNAP, format_opaque_id_from_bytes, validate_opaque_id};
 use rvisor_infra_log::{ExitOutcome, JobQueryStatus, JobState, SHARD_SM_VERSION_V2};
 use rvisor_protocol::{
-    BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, HashAlgorithm, JobCreateRequest, JobId,
-    JobRuntime, PlacementRecord, RECORD_VERSION, SnapshotMode, SnapshotParts, SnapshotRequest,
-    SnapshotStatus,
+    BlobClass, BlobId, BlobTag, Digest, ExitReason, ExitRecord, HashAlgorithm, JobCreateRequest,
+    JobId, JobRuntime, PlacementRecord, RECORD_VERSION, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotStatus, TenantId,
 };
 
 use crate::backend::BackendError;
@@ -13,88 +16,105 @@ use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::tenancy::{AuthIdentity, QuotaDenial};
 use crate::worker_rpc::send_snapshot_request;
 
-use super::attach_query::{
-    WorkerLookupError, manifest_not_found, not_resumable_response, resolve_worker,
-};
+use super::attach_query::{WorkerLookupError, not_resumable_response, resolve_worker};
+use super::auth::resolve_tenant_context;
 use super::create_parse::get_non_null;
-use super::parse_helpers::{job_tier_str, now_unix_ms, parse_digest, parse_job_id, parse_kv_lines};
+use super::parse_helpers::{deleted_response, job_tier_str, now_unix_ms, parse_job_id};
 use super::view::backend_unavailable_response;
 use super::{
     ApiState, DEFAULT_TENANT_ID, DEFAULT_WAIT_TIMEOUT_MS, GPU_RESUME_WAIT_TIMEOUT_MS,
     VIVID_NO_CHECKPOINT,
 };
 
+/// Deterministically derive the canonical opaque snapshot ID (`snap-<20 Crockford base32>`)
+/// from a 32-byte manifest digest.
+pub(crate) fn format_snapshot_id(digest: &Digest) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.snapshot-id.v1\0");
+    ctx.update(digest);
+    let hash = ctx.finish();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_ref()[..16]);
+    format_opaque_id_from_bytes(ID_PREFIX_SNAP, &bytes)
+}
+
+/// Thread-safe mapping between opaque `snap-*` IDs and `(TenantId, Digest)`.
+#[derive(Clone, Default)]
+pub(crate) struct SnapshotIdMap {
+    inner: Arc<RwLock<HashMap<(TenantId, String), Digest>>>,
+}
+
+impl SnapshotIdMap {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn register(&self, tenant_id: TenantId, digest: Digest) -> String {
+        let id = format_snapshot_id(&digest);
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert((tenant_id, id.clone()), digest);
+        id
+    }
+
+    pub(crate) fn resolve(&self, tenant_id: TenantId, snap_id: &str) -> Option<Digest> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(&(tenant_id, snap_id.to_owned())).copied()
+    }
+
+    pub(crate) fn remove(&self, tenant_id: TenantId, snap_id: &str) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&(tenant_id, snap_id.to_owned()));
+    }
+}
+
 pub(super) fn handle_delete_snapshot(
-    manifest_hex: &str,
+    snap_id: &str,
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
 ) -> HttpResponse {
-    let digest = match parse_digest(manifest_hex, "manifest_digest") {
-        Ok(d) if d != [0u8; 32] => d,
-        Ok(_) => {
-            return HttpResponse::error(
-                wants_json,
-                400,
-                "Bad Request",
-                "invalid_manifest_digest",
-                "manifest_digest must be non-zero",
-            );
-        }
-        Err(msg) => {
-            return HttpResponse::error(
-                wants_json,
-                400,
-                "Bad Request",
-                "invalid_manifest_digest",
-                &msg,
-            );
-        }
+    if let Err(err) = validate_opaque_id(ID_PREFIX_SNAP, snap_id) {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_snapshot_id",
+            &format!("invalid snapshot_id: {err}"),
+        );
+    }
+
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
     };
 
-    let tenant_id = match auth {
-        AuthIdentity::Tenant(tid) => tid,
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => match req.query_param("tenant_id") {
-            Some(raw) => match raw.trim().parse::<u64>() {
-                Ok(tid) => tid,
-                Err(_) => {
-                    return HttpResponse::error(
-                        wants_json,
-                        400,
-                        "Bad Request",
-                        "invalid_request",
-                        "query parameter `tenant_id` must be an unsigned integer",
-                    );
-                }
-            },
-            None => DEFAULT_TENANT_ID,
-        },
+    let Some(digest) = state.snapshots.resolve(tenant_id, snap_id) else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "snapshot_not_found",
+            &format!("snapshot {snap_id} not found"),
+        );
     };
 
     match state.backend.remove_manifest_owner(tenant_id, digest) {
         Ok(Ok(true)) => {
-            let hex = hex_string(&digest);
-            if wants_json {
-                let mut obj = JsonObject::new();
-                obj.insert("deleted".into(), JsonValue::from(true));
-                obj.insert("manifest_digest".into(), JsonValue::from(hex));
-                HttpResponse::json(200, "OK", &JsonValue::Object(obj))
-            } else {
-                HttpResponse::text(200, "OK", format!("deleted {hex}\n"))
-            }
+            state.snapshots.remove(tenant_id, snap_id);
+            deleted_response(snap_id)
         }
-        Ok(Ok(false)) => HttpResponse::error(
-            wants_json,
-            404,
-            "Not Found",
-            "snapshot_not_found",
-            &manifest_not_found(&digest),
-        ),
-        Ok(Err(msg)) => {
-            HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg)
+        Ok(Ok(false)) => {
+            state.snapshots.remove(tenant_id, snap_id);
+            HttpResponse::error(
+                true,
+                404,
+                "Not Found",
+                "snapshot_not_found",
+                &format!("snapshot {snap_id} not found"),
+            )
         }
-        Err(err) => backend_unavailable_response(&err, wants_json),
+        Ok(Err(msg)) => HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+        Err(err) => backend_unavailable_response(&err, true),
     }
 }
 
@@ -103,22 +123,21 @@ pub(super) fn handle_snapshot(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
 ) -> HttpResponse {
     let job_id = match parse_job_id(id_str) {
         Ok(id) => id,
         Err(msg) => {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_id", &msg);
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg);
         }
     };
     let mode = match parse_snapshot_mode(req) {
         Ok(Some(m)) => m,
         Ok(None) => {
             if let Err(err) = snapshot_target(job_id, auth, state) {
-                return snapshot_error_response(job_id, err, wants_json);
+                return snapshot_error_response(job_id, err, true);
             }
             return HttpResponse::error(
-                wants_json,
+                true,
                 501,
                 "Not Implemented",
                 "not_implemented",
@@ -126,37 +145,19 @@ pub(super) fn handle_snapshot(
             );
         }
         Err(msg) => {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
         }
     };
     let ok = match execute_snapshot(job_id, mode, auth, state) {
         Ok(ok) => ok,
-        Err(err) => return snapshot_error_response(job_id, err, wants_json),
+        Err(err) => return snapshot_error_response(job_id, err, true),
     };
-    let digest = hex_string(&ok.manifest.digest);
-    if wants_json {
-        let mut obj = JsonObject::new();
-        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
-        obj.insert("mode".into(), JsonValue::from(snapshot_mode_str(mode)));
-        obj.insert("snapshot_id".into(), JsonValue::from(digest.as_str()));
-        obj.insert("manifest_digest".into(), JsonValue::from(digest));
-        obj.insert(
-            "captured_parts".into(),
-            JsonValue::from(u64::from(ok.captured_parts.0)),
-        );
-        HttpResponse::json(200, "OK", &JsonValue::Object(obj))
-    } else {
-        HttpResponse::text(
-            200,
-            "OK",
-            format!(
-                "job_id={}\nmode={}\nsnapshot_id={digest}\nmanifest_digest={digest}\ncaptured_parts={}\n",
-                job_id,
-                snapshot_mode_str(mode),
-                ok.captured_parts.0
-            ),
-        )
-    }
+    let snapshot_id = format_snapshot_id(&ok.manifest.digest);
+    let mut obj = JsonObject::new();
+    obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
+    obj.insert("mode".into(), JsonValue::from(snapshot_mode_str(mode)));
+    obj.insert("snapshot_id".into(), JsonValue::from(snapshot_id));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
 /// `fork` (keep running, the default) or `stop`; `None` for the SDK's `template` and `pass`.
@@ -166,11 +167,16 @@ fn parse_snapshot_mode(req: &HttpRequest) -> Result<Option<SnapshotMode>, String
         .trim();
     let raw = if body.is_empty() {
         None
-    } else if body.starts_with('{') {
+    } else {
         let val = parse_json(body).map_err(|e| format!("invalid JSON: {e}"))?;
         let obj = val
             .as_object()
             .ok_or_else(|| "snapshot body must be a JSON object".to_owned())?;
+        for key in obj.keys() {
+            if key != "mode" {
+                return Err(format!("unknown snapshot field `{key}`"));
+            }
+        }
         match get_non_null(obj, "mode") {
             Some(v) => Some(
                 v.as_str()
@@ -179,8 +185,6 @@ fn parse_snapshot_mode(req: &HttpRequest) -> Result<Option<SnapshotMode>, String
             ),
             None => None,
         }
-    } else {
-        parse_kv_lines(body)?.get("mode").cloned()
     };
     match raw
         .as_deref()
@@ -331,6 +335,7 @@ fn stopped_manifest(
             .manifest_owned(tenant_id, digest)
             .map_err(SnapshotOpError::BackendUnavailable)?;
         if manifest_ok {
+            state.snapshots.register(tenant_id, digest);
             return Ok(SnapshotOk {
                 manifest: BlobId::new(
                     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -451,7 +456,7 @@ pub(super) fn snapshot_job(
         state.peer_key.as_ref(),
         state.worker_mtls.as_deref(),
     )
-    .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
+    .map_err(|_| SnapshotOpError::WorkerUnreachable("hosting worker is unreachable".to_owned()))?;
     if resp.status != SnapshotStatus::Committed {
         if mode == SnapshotMode::Stop
             && resp.status == SnapshotStatus::AlreadyExited
@@ -475,11 +480,14 @@ pub(super) fn snapshot_job(
                 && let Some(digest) = after.last_snapshot
                 && after.last_snapshot_incarnation == after.incarnation
             {
+                let tenant_id = after
+                    .create_request
+                    .map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
+                let snap_id = state.snapshots.register(tenant_id, digest);
                 // A plain snapshot of this incarnation followed by the sandbox's own exit also matches; the next call after the exit is recorded answers 409 not_running.
                 return Err(SnapshotOpError::StopUnconfirmed(format!(
-                    "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
-                    job_id,
-                    hex_string(&digest)
+                    "sandbox {} stopped at snapshot {} but the stop has not been confirmed yet",
+                    job_id, snap_id
                 )));
             }
         }
@@ -488,20 +496,20 @@ pub(super) fn snapshot_job(
     if resp.manifest.tag != BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index) {
         return Err(SnapshotOpError::Refused(
             SnapshotStatus::Failed,
-            format!(
-                "manifest {:?} is not a sha256 index blob",
-                resp.manifest.tag
-            ),
+            "hosting worker returned an invalid snapshot manifest".to_owned(),
         ));
     }
+    let owner_tid = q.create_request.map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
     if record_owner {
         state
             .backend
             .record_manifest_owner(job_id, resp.manifest.digest, q.incarnation)
             .and_then(|recorded| recorded.map_err(BackendError::new))
             .map_err(SnapshotOpError::BackendUnavailable)?;
+        state.snapshots.register(owner_tid, resp.manifest.digest);
     }
     if mode == SnapshotMode::Stop {
+        let snap_id = state.snapshots.register(owner_tid, resp.manifest.digest);
         // Confirm the stop in the log before answering; on an unconfirmed outcome read the
         // job back in case the append or the worker's exit report already landed.
         let stop = state.backend.append_exit_with_result(
@@ -524,20 +532,16 @@ pub(super) fn snapshot_job(
             Ok(Ok(ExitOutcome::Deduplicated { record, .. })) => {
                 if !is_stop_exit_for_placement(record, placement) {
                     return Err(SnapshotOpError::StopNotRecorded(format!(
-                        "sandbox {} exited ({:?}) before its stop at manifest {} was recorded",
-                        job_id,
-                        record.reason,
-                        hex_string(&resp.manifest.digest)
+                        "sandbox {} exited ({:?}) before its stop at snapshot {} was recorded",
+                        job_id, record.reason, snap_id
                     )));
                 }
                 true
             }
             Ok(Ok(ExitOutcome::NonTerminalMoved { .. })) => {
                 return Err(SnapshotOpError::StopNotRecorded(format!(
-                    "sandbox {} stopped at manifest {} but the log did not record the stop \
-                     (a move is open, or the log predates stops)",
-                    job_id,
-                    hex_string(&resp.manifest.digest)
+                    "sandbox {} stopped at snapshot {} but the stop was not recorded",
+                    job_id, snap_id
                 )));
             }
             Ok(Err(_)) | Err(_) => false,
@@ -554,9 +558,8 @@ pub(super) fn snapshot_job(
             });
             if !confirmed_on_read {
                 return Err(SnapshotOpError::StopUnconfirmed(format!(
-                    "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
-                    job_id,
-                    hex_string(&resp.manifest.digest)
+                    "sandbox {} stopped at snapshot {} but the stop has not been confirmed yet",
+                    job_id, snap_id
                 )));
             }
         }
@@ -598,132 +601,104 @@ pub(crate) fn quota_denial_response(denial: &QuotaDenial, wants_json: bool) -> H
             let msg = format!(
                 "create rate limit exceeded for tenant {tenant_id} tier `{tier_s}`; retry after {retry_after_secs}s"
             );
-            let resp = if wants_json {
-                let mut obj = JsonObject::new();
-                obj.insert("error".into(), JsonValue::from("rate_limit_exceeded"));
-                obj.insert("message".into(), JsonValue::from(msg));
-                obj.insert("tier".into(), JsonValue::from(tier_s));
-                obj.insert(
-                    "retry_after_secs".into(),
-                    JsonValue::from(*retry_after_secs),
-                );
-                obj.insert("retry_after_ms".into(), JsonValue::from(*retry_after_ms));
-                HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(obj))
-            } else {
-                HttpResponse::text(
-                    429,
-                    "Too Many Requests",
-                    format!(
-                        "error=rate_limit_exceeded\nmessage={msg}\ntier={tier_s}\nretry_after_secs={retry_after_secs}\n"
-                    ),
-                )
-            };
-            resp.with_header("Retry-After", retry_after_secs.to_string())
+            let mut obj = JsonObject::new();
+            obj.insert("error".into(), JsonValue::from("rate_limit_exceeded"));
+            obj.insert("message".into(), JsonValue::from(msg));
+            obj.insert("tier".into(), JsonValue::from(tier_s));
+            obj.insert(
+                "retry_after_secs".into(),
+                JsonValue::from(*retry_after_secs),
+            );
+            obj.insert("retry_after_ms".into(), JsonValue::from(*retry_after_ms));
+            HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(obj))
+                .with_header("Retry-After", retry_after_secs.to_string())
         }
         QuotaDenial::ConcurrentJobsExceeded {
-            tenant_id,
-            shard_id,
             tier,
             current,
             limit,
+            ..
         } => {
             let tier_s = job_tier_str(*tier);
-            let msg = format!(
-                "concurrent jobs quota exceeded for tenant {tenant_id} tier `{tier_s}` on shard {shard_id}: {current}/{limit}"
-            );
-            if wants_json {
-                let mut obj = JsonObject::new();
-                obj.insert("error".into(), JsonValue::from("quota_exceeded"));
-                obj.insert("quota".into(), JsonValue::from("concurrent_jobs"));
-                obj.insert("message".into(), JsonValue::from(msg));
-                obj.insert("tier".into(), JsonValue::from(tier_s));
-                obj.insert("shard_id".into(), JsonValue::from(u64::from(*shard_id)));
-                obj.insert("current".into(), JsonValue::from(*current));
-                obj.insert("limit".into(), JsonValue::from(*limit));
-                HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
-            } else {
-                HttpResponse::text(
-                    403,
-                    "Forbidden",
-                    format!(
-                        "error=quota_exceeded\nquota=concurrent_jobs\ntier={tier_s}\ncurrent={current}\nlimit={limit}\nmessage={msg}\n"
-                    ),
-                )
-            }
+            let msg =
+                format!("concurrent jobs quota exceeded for tier `{tier_s}`: {current}/{limit}");
+            let mut obj = JsonObject::new();
+            obj.insert("error".into(), JsonValue::from("quota_exceeded"));
+            obj.insert("quota".into(), JsonValue::from("concurrent_jobs"));
+            obj.insert("message".into(), JsonValue::from(msg));
+            obj.insert("tier".into(), JsonValue::from(tier_s));
+            obj.insert("current".into(), JsonValue::from(*current));
+            obj.insert("limit".into(), JsonValue::from(*limit));
+            HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
         }
         QuotaDenial::MemoryQuotaExceeded {
-            tenant_id,
-            shard_id,
             tier,
             current_mib,
             requested_mib,
             limit_mib,
+            ..
         } => {
             let tier_s = job_tier_str(*tier);
             let msg = format!(
-                "memory quota exceeded for tenant {tenant_id} tier `{tier_s}` on shard {shard_id}: {current_mib} + {requested_mib} > {limit_mib} MiB"
+                "memory quota exceeded for tier `{tier_s}`: {current_mib} + {requested_mib} > {limit_mib} MiB"
             );
-            if wants_json {
-                let mut obj = JsonObject::new();
-                obj.insert("error".into(), JsonValue::from("quota_exceeded"));
-                obj.insert("quota".into(), JsonValue::from("memory_mib"));
-                obj.insert("message".into(), JsonValue::from(msg));
-                obj.insert("tier".into(), JsonValue::from(tier_s));
-                obj.insert("shard_id".into(), JsonValue::from(u64::from(*shard_id)));
-                obj.insert("current_mib".into(), JsonValue::from(*current_mib));
-                obj.insert("requested_mib".into(), JsonValue::from(*requested_mib));
-                obj.insert("limit_mib".into(), JsonValue::from(*limit_mib));
-                HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
-            } else {
-                HttpResponse::text(
-                    403,
-                    "Forbidden",
-                    format!(
-                        "error=quota_exceeded\nquota=memory_mib\ntier={tier_s}\ncurrent_mib={current_mib}\nrequested_mib={requested_mib}\nlimit_mib={limit_mib}\nmessage={msg}\n"
-                    ),
-                )
-            }
+            let mut obj = JsonObject::new();
+            obj.insert("error".into(), JsonValue::from("quota_exceeded"));
+            obj.insert("quota".into(), JsonValue::from("memory_mib"));
+            obj.insert("message".into(), JsonValue::from(msg));
+            obj.insert("tier".into(), JsonValue::from(tier_s));
+            obj.insert("current_mib".into(), JsonValue::from(*current_mib));
+            obj.insert("requested_mib".into(), JsonValue::from(*requested_mib));
+            obj.insert("limit_mib".into(), JsonValue::from(*limit_mib));
+            HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
         }
     }
 }
 
-pub(super) fn map_log_create_error(msg: &str, wants_json: bool) -> HttpResponse {
+pub(super) fn map_log_create_error(msg: &str, _wants_json: bool) -> HttpResponse {
     // Match server-side storage/internal/consensus errors FIRST so OS error text
     // (for example, `io error: No such file or directory (not found)`) is never
-    // misclassified as a client 4xx status.
+    // misclassified as a client 4xx status, and never leak internal leader/shard
+    // addresses to public clients.
     if msg.starts_with("io error:") {
-        HttpResponse::error(wants_json, 503, "Service Unavailable", "log_io_error", msg)
+        HttpResponse::error(
+            true,
+            503,
+            "Service Unavailable",
+            "service_unavailable",
+            "control plane storage is temporarily unavailable",
+        )
     } else if msg.starts_with("log corruption:") || msg.starts_with("counter overflow:") {
         HttpResponse::error(
-            wants_json,
+            true,
             500,
             "Internal Server Error",
-            "log_internal_error",
-            msg,
+            "internal_error",
+            "internal control plane error",
         )
     } else if crate::router::is_transient_leader_error(msg) {
         HttpResponse::error(
-            wants_json,
+            true,
             503,
             "Service Unavailable",
-            "leader_unavailable",
-            msg,
+            "service_unavailable",
+            "control plane backend is temporarily unavailable; retry",
         )
     } else if msg.starts_with("job ") && msg.ends_with(" not found") {
-        HttpResponse::error(wants_json, 404, "Not Found", "not_found", msg)
+        HttpResponse::error(true, 404, "Not Found", "not_found", msg)
     } else if msg.starts_with("resume precondition failed") {
-        HttpResponse::error(wants_json, 409, "Conflict", "resume_conflict", msg)
+        HttpResponse::error(true, 409, "Conflict", "resume_conflict", msg)
     } else if (msg.starts_with("job ") && msg.ends_with(" is already live"))
         || msg.starts_with("request_id conflict:")
     {
-        HttpResponse::error(wants_json, 409, "Conflict", "conflict", msg)
+        HttpResponse::error(true, 409, "Conflict", "conflict", msg)
     } else {
-        HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg)
+        HttpResponse::error(true, 400, "Bad Request", "invalid_request", msg)
     }
 }
 
 pub(super) fn spawn_failed_response(
-    wants_json: bool,
+    _wants_json: bool,
     job_id: JobId,
     code: i32,
     message: &str,
@@ -733,21 +708,10 @@ pub(super) fn spawn_failed_response(
     } else {
         message
     };
-    if wants_json {
-        let mut obj = JsonObject::new();
-        obj.insert("error".into(), JsonValue::from("spawn_failed"));
-        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
-        obj.insert("code".into(), JsonValue::from(code));
-        obj.insert("message".into(), JsonValue::from(msg));
-        HttpResponse::json(502, "Bad Gateway", &JsonValue::Object(obj))
-    } else {
-        HttpResponse::text(
-            502,
-            "Bad Gateway",
-            format!(
-                "error=spawn_failed\njob_id={}\ncode={code}\nmessage={msg}\n",
-                job_id
-            ),
-        )
-    }
+    let mut obj = JsonObject::new();
+    obj.insert("error".into(), JsonValue::from("spawn_failed"));
+    obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
+    obj.insert("code".into(), JsonValue::from(code));
+    obj.insert("message".into(), JsonValue::from(msg));
+    HttpResponse::json(502, "Bad Gateway", &JsonValue::Object(obj))
 }

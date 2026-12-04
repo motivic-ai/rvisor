@@ -759,22 +759,29 @@ pub(super) fn resolve_revision_spec_digest(rev: &FunctionRevision) -> Result<Dig
     Ok(digest)
 }
 
-/// `argv` and `env` beside `image` say what a replica runs. Composes and validates the cold-boot
+/// Environment variable automatically injected into function replicas naming their revision queue.
+const ENV_FUNCTION_QUEUE: &str = "RVISOR_FUNCTION_QUEUE";
+
+/// `command` and `env` beside `image` say what a replica runs. Composes and validates the cold-boot
 /// spec as a sandbox create does it without writing to the blob store yet; the caller writes the
 /// returned [`ComposedSpec`] only after all request and store validation passes.
 pub(super) fn compose_inline_spec(
     obj: &JsonObject,
     auth: AuthIdentity,
     tenant_id: u64,
+    queue_name: &str,
     state: &ApiState,
 ) -> Result<Option<(ComposedSpec, String)>, HttpResponse> {
-    let (argv, env) = (get_non_null(obj, "argv"), get_non_null(obj, "env"));
-    if argv.is_none() && env.is_none() {
+    if obj.contains_key("argv") {
+        return Err(bad_request("use `command` instead of `argv`"));
+    }
+    let (command, env) = (get_non_null(obj, "command"), get_non_null(obj, "env"));
+    if command.is_none() && env.is_none() {
         return Ok(None);
     }
     if obj.contains_key("spec_digest") {
         return Err(bad_request(
-            "`argv` and `env` compose the spec; give them or `spec_digest`, not both",
+            "`command` and `env` compose the spec; give them or `spec_digest`, not both",
         ));
     }
     let Some(specs) = &state.spec_store else {
@@ -783,33 +790,52 @@ pub(super) fn compose_inline_spec(
             501,
             "Not Implemented",
             "inline_spec_unavailable",
-            "this API has no blob store (`--blob-dir`): give `spec_digest`",
+            "image composition is not configured on this server",
         ));
     };
-    let argv = argv
+    let argv = command
         .map(parse_argv)
         .transpose()
         .map_err(|m| bad_request(&m))?;
     let Some(argv) = argv.filter(|argv| !argv.is_empty()) else {
-        return Err(bad_request("`argv` must name the command a replica runs"));
+        return Err(bad_request(
+            "`command` must name the command a replica runs",
+        ));
     };
+    let mut parsed_env = env
+        .map(parse_env)
+        .transpose()
+        .map_err(|m| bad_request(&m))?
+        .unwrap_or_default();
+    let queue_prefix = format!("{ENV_FUNCTION_QUEUE}=");
+    parsed_env.retain(|entry| !entry.starts_with(&queue_prefix));
+    parsed_env.push(format!("{ENV_FUNCTION_QUEUE}={queue_name}"));
     let inline = InlineSpec {
         image: get_non_null(obj, "image")
             .and_then(JsonValue::as_str)
             .map(str::to_owned),
         argv,
-        env: env
-            .map(parse_env)
-            .transpose()
-            .map_err(|m| bad_request(&m))?
-            .unwrap_or_default(),
+        env: parsed_env,
         tty: false,
         net_policy: None,
     };
+    let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
     let spec = specs
-        .compose(inline, !matches!(auth, AuthIdentity::Tenant(_)), |id| {
-            state.image_builds.tenant_owns_built_image(tenant_id, id)
-        })
+        .compose(
+            inline,
+            raw_id_allowed,
+            |id| state.image_builds.tenant_owns_built_image(tenant_id, id),
+            |opaque| {
+                state
+                    .image_builds
+                    .resolve_built_image(tenant_id, opaque)
+                    .or_else(|| {
+                        raw_id_allowed
+                            .then(|| state.image_builds.resolve_built_image_any(opaque))
+                            .flatten()
+                    })
+            },
+        )
         .map_err(|err| compose_error_response(err, true))?;
     let digest = encode_hex(&spec.id.digest);
     Ok(Some((spec, digest)))

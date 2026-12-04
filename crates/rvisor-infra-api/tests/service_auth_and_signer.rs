@@ -195,22 +195,22 @@ fn pool(service_id: &str, tid: TenantId, auth_mode: ServiceAuthMode) -> IngressT
     }
 }
 
-fn verify(addr: SocketAddr, service_id: &str, token: Option<&str>) -> Resp {
+fn verify(int_addr: SocketAddr, service_id: &str, token: Option<&str>) -> Resp {
     let body = match token {
         Some(t) => format!(r#"{{"service_id":"{service_id}","token":"{t}"}}"#),
         None => format!(r#"{{"service_id":"{service_id}"}}"#),
     };
     http(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/service-auth/verify",
+        "/internal/v1/ingress/service-auth/verify",
         Some(SIGNER),
         &body,
     )
 }
 
-fn allowed(addr: SocketAddr, service_id: &str, token: Option<&str>) -> bool {
-    let r = verify(addr, service_id, token);
+fn allowed(int_addr: SocketAddr, service_id: &str, token: Option<&str>) -> bool {
+    let r = verify(int_addr, service_id, token);
     assert_eq!(r.status, 200, "body={}", r.body);
     json_bool(&r.body, "allowed").expect("allowed field")
 }
@@ -236,7 +236,7 @@ fn two_tenants() -> (TenantRegistry, String, String) {
 #[test]
 fn ring_signer_signs_every_scheme_and_signatures_verify() {
     let api = embedded_api(TenantRegistry::new());
-    let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let rng = SystemRandom::new();
 
     let p256 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
@@ -326,9 +326,9 @@ fn ring_signer_signs_every_scheme_and_signatures_verify() {
         for hash_len in [32usize, 48] {
             let payload = build_tls13_server_cert_verify_payload(&vec![0x5a; hash_len]).unwrap();
             let r = http(
-                addr,
+                int_addr,
                 "POST",
-                "/v1/internal/ingress/sign",
+                "/internal/v1/ingress/sign",
                 Some(SIGNER),
                 &format!(
                     r#"{{"hostname":"{host}","tenant_id":10,"cert_id":{cid},"scheme":"{scheme}","payload_b64":"{}"}}"#,
@@ -353,9 +353,9 @@ fn ring_signer_signs_every_scheme_and_signatures_verify() {
     // A key that does not match the requested scheme is refused, not signed with.
     let payload = build_tls13_server_cert_verify_payload(&[1; 32]).unwrap();
     let r = http(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         Some(SIGNER),
         &format!(
             r#"{{"hostname":"p256.example.com","tenant_id":10,"cert_id":31,"scheme":"ed25519","payload_b64":"{}"}}"#,
@@ -373,11 +373,14 @@ fn ring_signer_signs_every_scheme_and_signatures_verify() {
 fn standalone_binary_signs_out_of_the_box() {
     let dir = temp_dir("rvisor-api-svc-sign");
     let addr_file = dir.path().join("addr");
+    let internal_addr_file = dir.path().join("internal-addr");
     let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
         .args(["--listen", "127.0.0.1:0", "--state-dir"])
         .arg(dir.path())
         .arg("--addr-file")
         .arg(&addr_file)
+        .arg("--internal-addr-file")
+        .arg(&internal_addr_file)
         .args([
             "--api-key",
             "svc-admin",
@@ -391,6 +394,7 @@ fn standalone_binary_signs_out_of_the_box() {
         .expect("spawn rvisor-infra-api");
     let _guard = ChildGuard(child);
     let addr = wait_for_addr(&addr_file);
+    let int_addr = wait_for_addr(&internal_addr_file);
 
     let rng = SystemRandom::new();
     let ed = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -401,12 +405,12 @@ fn standalone_binary_signs_out_of_the_box() {
         .to_vec();
     let key_json = pem(ed.as_ref()).replace('\n', "\\n");
     let r = http(
-        addr,
+        int_addr,
         "POST",
-        "/v1/ingress/certs",
+        "/internal/v1/ingress/wildcard-certs",
         Some(ADMIN),
         &format!(
-            r#"{{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nW\n-----END CERTIFICATE-----\n","private_key":"{key_json}"}}"#
+            r#"{{"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nW\n-----END CERTIFICATE-----\n","private_key":"{key_json}"}}"#
         ),
     );
     assert_eq!(r.status, 201, "body={}", r.body);
@@ -421,9 +425,9 @@ fn standalone_binary_signs_out_of_the_box() {
 
     let payload = build_tls13_server_cert_verify_payload(&[7; 32]).unwrap();
     let r = http(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         Some(SIGNER),
         &format!(
             r#"{{"hostname":"bin.apps.rvisor.local","tenant_id":0,"cert_id":1,"scheme":"ed25519","payload_b64":"{}"}}"#,
@@ -455,8 +459,9 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     let (tenants, ka, kb) = two_tenants();
     let api = embedded_api(tenants);
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
-    // A server declared without `auth_mode` requires a token by default.
+    // A server declared without `auth` requires a token by default.
     let r = http(
         addr,
         "POST",
@@ -466,8 +471,8 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     );
     assert_eq!(r.status, 201, "body={}", r.body);
     assert_eq!(
-        json_str(&r.body, "auth_mode").as_deref(),
-        Some(ServiceAuthMode::default().as_str())
+        json_str(&r.body, "auth").as_deref(),
+        Some(ServiceAuthMode::default().as_public_str())
     );
     const { assert!(DEFAULT_SERVICE_AUTH_REQUIRED) };
     for (tid, host, sid, mode) in [
@@ -508,6 +513,7 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     let web_tok = json_str(&r.body, "token").unwrap();
     let web_id = json_str(&r.body, "token_id").unwrap();
     assert!(web_tok.starts_with("rvst_"));
+    assert!(web_id.starts_with("tok-"), "web_id={web_id}");
     let shop_tok = json_str(&issue(&kb, "/v1/services/shop/tokens").body, "token").unwrap();
     let r = issue(&ka, "/v1/service-tokens");
     assert_eq!(r.status, 201, "body={}", r.body);
@@ -534,25 +540,25 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     assert!(list.body.contains(&web_id));
     assert!(!list.body.contains(&web_tok));
 
-    assert!(allowed(addr, "web", Some(&web_tok)));
-    assert!(!allowed(addr, "api", Some(&web_tok)), "service-scoped");
-    assert!(allowed(addr, "api", Some(&ws_tok)), "workspace-scoped");
-    assert!(!allowed(addr, "web", None));
-    assert!(!allowed(addr, "web", Some("rvst_nope.nope")));
+    assert!(allowed(int_addr, "web", Some(&web_tok)));
+    assert!(!allowed(int_addr, "api", Some(&web_tok)), "service-scoped");
+    assert!(allowed(int_addr, "api", Some(&ws_tok)), "workspace-scoped");
+    assert!(!allowed(int_addr, "web", None));
+    assert!(!allowed(int_addr, "web", Some("rvst_nope.nope")));
     // Cross-tenant: neither a service nor a workspace token crosses the tenant line.
-    assert!(!allowed(addr, "web", Some(&shop_tok)));
-    assert!(!allowed(addr, "shop", Some(&web_tok)));
-    assert!(!allowed(addr, "shop", Some(&ws_tok)));
-    assert!(allowed(addr, "shop", Some(&shop_tok)));
+    assert!(!allowed(int_addr, "web", Some(&shop_tok)));
+    assert!(!allowed(int_addr, "shop", Some(&web_tok)));
+    assert!(!allowed(int_addr, "shop", Some(&ws_tok)));
+    assert!(allowed(int_addr, "shop", Some(&shop_tok)));
     // A public server skips the check.
-    assert!(allowed(addr, "open", None));
-    assert_eq!(verify(addr, "ghost", Some(&web_tok)).status, 404);
+    assert!(allowed(int_addr, "open", None));
+    assert_eq!(verify(int_addr, "ghost", Some(&web_tok)).status, 404);
 
     // Tokens are never taken from a URL.
     let r = http(
-        addr,
+        int_addr,
         "POST",
-        &format!("/v1/internal/ingress/service-auth/verify?token={web_tok}"),
+        &format!("/internal/v1/ingress/service-auth/verify?token={web_tok}"),
         Some(SIGNER),
         r#"{"service_id":"web"}"#,
     );
@@ -565,9 +571,9 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     // Internal endpoints: tenant keys 403, nothing 401.
     assert_eq!(
         http(
-            addr,
+            int_addr,
             "POST",
-            "/v1/internal/ingress/service-auth/verify",
+            "/internal/v1/ingress/service-auth/verify",
             Some(&ka),
             r#"{"service_id":"web"}"#
         )
@@ -576,9 +582,9 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     );
     assert_eq!(
         http(
-            addr,
+            int_addr,
             "GET",
-            "/v1/internal/ingress/service-auth?service_id=web",
+            "/internal/v1/ingress/service-auth?service_id=web",
             None,
             ""
         )
@@ -588,9 +594,9 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
 
     // The snapshot carries salted hashes only, and checks out locally.
     let snap = http(
-        addr,
+        int_addr,
         "GET",
-        "/v1/internal/ingress/service-auth?service_id=web",
+        "/internal/v1/ingress/service-auth?service_id=web",
         Some(SIGNER),
         "",
     );
@@ -613,9 +619,9 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     let before = token_version(&snap.body);
     assert_eq!(issue(&kb, "/v1/service-tokens").status, 201);
     let again = http(
-        addr,
+        int_addr,
         "GET",
-        "/v1/internal/ingress/service-auth?service_id=web",
+        "/internal/v1/ingress/service-auth?service_id=web",
         Some(SIGNER),
         "",
     );
@@ -638,15 +644,15 @@ fn service_tokens_issue_revoke_verify_and_isolate_tenants() {
     // Revoke: denied after, a repeat is 404, and B cannot revoke A's token.
     let del = format!("/v1/services/web/tokens/{web_id}");
     assert_eq!(http(addr, "DELETE", &del, Some(&kb), "").status, 404);
-    assert!(allowed(addr, "web", Some(&web_tok)));
+    assert!(allowed(int_addr, "web", Some(&web_tok)));
     assert_eq!(http(addr, "DELETE", &del, Some(&ka), "").status, 200);
-    assert!(!allowed(addr, "web", Some(&web_tok)));
+    assert!(!allowed(int_addr, "web", Some(&web_tok)));
     assert_eq!(http(addr, "DELETE", &del, Some(&ka), "").status, 404);
-    assert!(!allowed(addr, "web", Some(&web_tok)));
+    assert!(!allowed(int_addr, "web", Some(&web_tok)));
     let snap2 = http(
-        addr,
+        int_addr,
         "GET",
-        "/v1/internal/ingress/service-auth?service_id=web",
+        "/internal/v1/ingress/service-auth?service_id=web",
         Some(ADMIN),
         "",
     );
@@ -665,6 +671,7 @@ fn deleted_service_drops_its_tokens_and_tombstones_its_custom_domain() {
     let (tenants, ka, kb) = two_tenants();
     let api = embedded_api(tenants);
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     verified_domain(&api, 10, "shop.a-corp.example");
     for host in ["shop.a-corp.example", "web.apps.rvisor.local"] {
         api.ingress()
@@ -683,7 +690,7 @@ fn deleted_service_drops_its_tokens_and_tombstones_its_custom_domain() {
         "token",
     )
     .unwrap();
-    assert!(allowed(addr, "web", Some(&tok)));
+    assert!(allowed(int_addr, "web", Some(&tok)));
 
     // Detaching the custom domain alone keeps the service and its tokens.
     let r = http(
@@ -694,13 +701,13 @@ fn deleted_service_drops_its_tokens_and_tombstones_its_custom_domain() {
         "",
     );
     assert_eq!(r.status, 200, "body={}", r.body);
-    assert!(allowed(addr, "web", Some(&tok)));
+    assert!(allowed(int_addr, "web", Some(&tok)));
 
     // The domain is a tombstone: lookups fail closed with 403 and a retried upsert cannot rebind.
     let look = http(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=shop.a-corp.example",
+        "/internal/v1/ingress/lookup?host=shop.a-corp.example",
         Some(ADMIN),
         "",
     );
@@ -732,9 +739,9 @@ fn deleted_service_drops_its_tokens_and_tombstones_its_custom_domain() {
     );
     assert_eq!(
         http(
-            addr,
+            int_addr,
             "GET",
-            "/v1/ingress/lookup?host=shop.a-corp.example",
+            "/internal/v1/ingress/lookup?host=shop.a-corp.example",
             Some(ADMIN),
             ""
         )
@@ -752,7 +759,7 @@ fn deleted_service_drops_its_tokens_and_tombstones_its_custom_domain() {
         "",
     );
     assert_eq!(r.status, 200, "body={}", r.body);
-    assert_eq!(verify(addr, "web", Some(&tok)).status, 404);
+    assert_eq!(verify(int_addr, "web", Some(&tok)).status, 404);
     api.ingress()
         .upsert_route(
             20,
@@ -763,7 +770,7 @@ fn deleted_service_drops_its_tokens_and_tombstones_its_custom_domain() {
             None,
         )
         .unwrap();
-    assert!(!allowed(addr, "web", Some(&tok)));
+    assert!(!allowed(int_addr, "web", Some(&tok)));
     api.ingress()
         .delete_route(20, false, "web-b.apps.rvisor.local")
         .unwrap();
@@ -777,13 +784,13 @@ fn deleted_service_drops_its_tokens_and_tombstones_its_custom_domain() {
             None,
         )
         .unwrap();
-    assert!(!allowed(addr, "web", Some(&tok)));
+    assert!(!allowed(int_addr, "web", Some(&tok)));
 }
 
 #[test]
 fn mixed_route_auth_modes_fail_closed() {
     let api = embedded_api(TenantRegistry::new());
-    let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     for (host, mode) in [
         ("m1.apps.rvisor.local", ServiceAuthMode::Public),
         ("m2.apps.rvisor.local", ServiceAuthMode::BearerToken),
@@ -799,12 +806,12 @@ fn mixed_route_auth_modes_fail_closed() {
             )
             .unwrap();
     }
-    assert!(!allowed(addr, "mixed", None));
+    assert!(!allowed(int_addr, "mixed", None));
     // Lookup reports the service's effective mode even on the host whose route says public.
     let look = http(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=m1.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=m1.apps.rvisor.local",
         Some(ADMIN),
         "",
     );
@@ -823,11 +830,11 @@ fn mixed_route_auth_modes_fail_closed() {
             None,
         )
         .unwrap();
-    assert!(allowed(addr, "mixed", None));
+    assert!(allowed(int_addr, "mixed", None));
     let look = http(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=m1.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=m1.apps.rvisor.local",
         Some(ADMIN),
         "",
     );
@@ -851,9 +858,9 @@ fn mixed_route_auth_modes_fail_closed() {
         )
         .unwrap();
     let look = http(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=one.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=one.apps.rvisor.local",
         Some(ADMIN),
         "",
     );
@@ -866,6 +873,7 @@ fn freed_platform_label_is_held_for_its_last_owner() {
     let (tenants, ka, kb) = two_tenants();
     let api = embedded_api(tenants);
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     for (host, sid) in [
         ("shop.apps.rvisor.local", "shop"),
         ("api-a.apps.rvisor.local", "api"),
@@ -886,7 +894,7 @@ fn freed_platform_label_is_held_for_its_last_owner() {
         "token",
     )
     .unwrap();
-    assert!(allowed(addr, "shop", Some(&ws)));
+    assert!(allowed(int_addr, "shop", Some(&ws)));
     let r = http(
         addr,
         "DELETE",
@@ -900,7 +908,7 @@ fn freed_platform_label_is_held_for_its_last_owner() {
     let steal = r#"{"hostname":"shop.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"b-shop","network_id":20}}"#;
     let r = http(addr, "POST", "/v1/ingress/routes", Some(&kb), steal);
     assert_eq!(r.status, 409, "body={}", r.body);
-    assert!(allowed(addr, "api", Some(&ws)));
+    assert!(allowed(int_addr, "api", Some(&ws)));
 
     // A can take it back at any time; the hold ends with that.
     let back = r#"{"hostname":"shop.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"shop","network_id":10}}"#;
@@ -929,6 +937,7 @@ fn retargeted_service_drops_tokens_and_owner_can_still_manage_them() {
     let (tenants, ka, _kb) = two_tenants();
     let api = embedded_api(tenants);
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let route = |sid: &str| {
         format!(
             r#"{{"hostname":"web.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"{sid}","network_id":10}}}}"#
@@ -944,7 +953,7 @@ fn retargeted_service_drops_tokens_and_owner_can_still_manage_them() {
     )
     .unwrap();
     // A padded id gives the same answer from verify as from the snapshot.
-    assert!(allowed(addr, " web ", Some(&tok)));
+    assert!(allowed(int_addr, " web ", Some(&tok)));
 
     // Repointing the only route at another service drops `web`'s tokens.
     assert_eq!(
@@ -963,7 +972,7 @@ fn retargeted_service_drops_tokens_and_owner_can_still_manage_them() {
         http(addr, "POST", "/v1/ingress/routes", Some(&ka), &route("web")).status,
         201
     );
-    assert!(!allowed(addr, "web", Some(&tok)));
+    assert!(!allowed(int_addr, "web", Some(&tok)));
 
     // Tokens of a service that no longer exists can still be listed and revoked by their owner.
     let orphan = api
@@ -990,8 +999,9 @@ fn retarget_one_sibling_preserves_tokens_and_auth_mode_change_syncs_all_hosts() 
     let (tenants, ka, _kb) = two_tenants();
     let api = embedded_api(tenants);
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
-    // Two hostnames for service `s1` under tenant 10, starting with bearer_token auth.
+    // Two hostnames for service `s1` under tenant 10, starting with token auth.
     for host in ["s1a.apps.rvisor.local", "s1b.apps.rvisor.local"] {
         let r = http(
             addr,
@@ -999,7 +1009,7 @@ fn retarget_one_sibling_preserves_tokens_and_auth_mode_change_syncs_all_hosts() 
             "/v1/ingress/routes",
             Some(&ka),
             &format!(
-                r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"s1","network_id":10,"auth_mode":"bearer_token"}}}}"#
+                r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"s1","network_id":10,"auth":"token"}}}}"#
             ),
         );
         assert_eq!(r.status, 201, "host={host} body={}", r.body);
@@ -1011,9 +1021,9 @@ fn retarget_one_sibling_preserves_tokens_and_auth_mode_change_syncs_all_hosts() 
     )
     .unwrap();
     let router_tok_resp = http(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/services/s1/router-tokens",
+        "/internal/v1/services/s1/router-tokens",
         Some(ADMIN),
         r#"{"label":"s1-router"}"#,
     );
@@ -1023,25 +1033,25 @@ fn retarget_one_sibling_preserves_tokens_and_auth_mode_change_syncs_all_hosts() 
         json_str(&router_tok_resp.body, "token").unwrap()
     );
 
-    assert!(allowed(addr, "s1", Some(&svc_tok)));
-    assert!(!allowed(addr, "s1", None));
+    assert!(allowed(int_addr, "s1", Some(&svc_tok)));
+    assert!(!allowed(int_addr, "s1", None));
 
-    // Changing auth_mode to public through hostname B updates hostname A and service-auth
+    // Changing auth to public through hostname B updates hostname A and service-auth
     // in one version bump without revoking the router token.
     let flip = http(
         addr,
         "PUT",
         "/v1/ingress/routes",
         Some(&ka),
-        r#"{"hostname":"s1b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s1","auth_mode":"public"}}"#,
+        r#"{"hostname":"s1b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s1","auth":"public"}}"#,
     );
     assert_eq!(flip.status, 201, "body={}", flip.body);
-    assert!(allowed(addr, "s1", None));
+    assert!(allowed(int_addr, "s1", None));
     for host in ["s1a.apps.rvisor.local", "s1b.apps.rvisor.local"] {
         let look = http(
-            addr,
+            int_addr,
             "GET",
-            &format!("/v1/ingress/lookup?host={host}"),
+            &format!("/internal/v1/ingress/lookup?host={host}"),
             Some(&router_tok),
             "",
         );
@@ -1049,17 +1059,17 @@ fn retarget_one_sibling_preserves_tokens_and_auth_mode_change_syncs_all_hosts() 
         assert_eq!(json_str(&look.body, "auth_mode").as_deref(), Some("public"));
     }
 
-    // Flipping back to bearer_token through hostname B restores token requirement on both hosts.
+    // Flipping back to token through hostname B restores token requirement on both hosts.
     let flip_back = http(
         addr,
         "PUT",
         "/v1/ingress/routes",
         Some(&ka),
-        r#"{"hostname":"s1b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s1","auth_mode":"bearer_token"}}"#,
+        r#"{"hostname":"s1b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s1","auth":"token"}}"#,
     );
     assert_eq!(flip_back.status, 201, "body={}", flip_back.body);
-    assert!(!allowed(addr, "s1", None));
-    assert!(allowed(addr, "s1", Some(&svc_tok)));
+    assert!(!allowed(int_addr, "s1", None));
+    assert!(allowed(int_addr, "s1", Some(&svc_tok)));
 
     // Moving hostname A from s1 to s2 while hostname B still routes to s1 MUST NOT revoke
     // s1's service tokens or router tokens.
@@ -1071,12 +1081,12 @@ fn retarget_one_sibling_preserves_tokens_and_auth_mode_change_syncs_all_hosts() 
         r#"{"hostname":"s1a.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s2","network_id":10}}"#,
     );
     assert_eq!(move_a.status, 201, "body={}", move_a.body);
-    assert!(allowed(addr, "s1", Some(&svc_tok)));
+    assert!(allowed(int_addr, "s1", Some(&svc_tok)));
     assert_eq!(
         http(
-            addr,
+            int_addr,
             "GET",
-            "/v1/ingress/lookup?host=s1b.apps.rvisor.local",
+            "/internal/v1/ingress/lookup?host=s1b.apps.rvisor.local",
             Some(&router_tok),
             ""
         )
@@ -1085,9 +1095,9 @@ fn retarget_one_sibling_preserves_tokens_and_auth_mode_change_syncs_all_hosts() 
     );
     assert_eq!(
         http(
-            addr,
+            int_addr,
             "GET",
-            "/v1/ingress/lookup?host=s1a.apps.rvisor.local",
+            "/internal/v1/ingress/lookup?host=s1a.apps.rvisor.local",
             Some(&router_tok),
             ""
         )
@@ -1104,13 +1114,13 @@ fn retarget_one_sibling_preserves_tokens_and_auth_mode_change_syncs_all_hosts() 
         r#"{"hostname":"s1b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"s2","network_id":10}}"#,
     );
     assert_eq!(move_b.status, 201, "body={}", move_b.body);
-    assert_eq!(verify(addr, "s1", Some(&svc_tok)).status, 404);
+    assert_eq!(verify(int_addr, "s1", Some(&svc_tok)).status, 404);
     assert_eq!(api.service_tokens().hashes_for(10, "s1").len(), 0);
     assert_eq!(
         http(
-            addr,
+            int_addr,
             "GET",
-            "/v1/internal/ingress/service-auth?service_id=s1",
+            "/internal/v1/ingress/service-auth?service_id=s1",
             Some(&router_tok),
             ""
         )

@@ -169,7 +169,7 @@ impl LiveApiFixture {
     fn worker_net_config(&self, default_tenant: TenantId) -> NetConfig {
         NetConfig {
             tenant_id: default_tenant,
-            api_addr: Some(self.api.local_addr()),
+            api_addr: Some(self.api.internal_addr()),
             api_key_file: Some(self.key_file.clone()),
             ..NetConfig::default()
         }

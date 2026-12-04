@@ -309,7 +309,7 @@ impl MockAutoResumeApi {
                                 .map(|c| c.to_bytes())
                                 .unwrap_or_default();
 
-                            if method == "GET" && path == "/v1/ingress/lookup" {
+                            if method == "GET" && path == "/internal/v1/ingress/lookup" {
                                 let ver = st.current_version();
                                 let replicas = if st.running.load(Ordering::Acquire) {
                                     format!(
@@ -330,7 +330,7 @@ impl MockAutoResumeApi {
                                 return Ok::<_, Infallible>(json_response(StatusCode::OK, json));
                             }
 
-                            if method == "GET" && path == "/v1/internal/ingress/service-auth" {
+                            if method == "GET" && path == "/internal/v1/ingress/service-auth" {
                                 let json = format!(
                                     r#"{{"service_id":"{}","tenant_id":{},"token_hash":"{SERVICE_TOKEN_HASH_SCHEME}","auth_required":true,"max_age_ms":30000,"tokens":[{{"token_id":"{}","salt_hex":"{}","hash_hex":"{}"}}]}}"#,
                                     st.service_id,
@@ -342,7 +342,7 @@ impl MockAutoResumeApi {
                                 return Ok::<_, Infallible>(json_response(StatusCode::OK, json));
                             }
 
-                            if method == "GET" && path == "/v1/internal/ingress/version" {
+                            if method == "GET" && path == "/internal/v1/ingress/version" {
                                 let after = parse_query_u64(&query, "after").unwrap_or(0);
                                 let timeout_ms = parse_query_u64(&query, "timeout_ms")
                                     .unwrap_or(1_000)
@@ -376,7 +376,7 @@ impl MockAutoResumeApi {
                             }
 
                             if method == "POST"
-                                && path == format!("/v1/sandboxes/{}/resume", st.job_id)
+                                && path == format!("/internal/v1/sandboxes/{}/resume", st.job_id)
                             {
                                 let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
                                 st.resume_calls
@@ -408,7 +408,7 @@ impl MockAutoResumeApi {
                                 return Ok::<_, Infallible>(json_response(status, json));
                             }
 
-                            if method == "POST" && path == "/v1/internal/ingress/wakeup" {
+                            if method == "POST" && path == "/internal/v1/ingress/wakeup" {
                                 st.wakeup_calls.fetch_add(1, Ordering::AcqRel);
                                 let ver = st.current_version();
                                 let json = format!(

@@ -1063,7 +1063,7 @@ fn extract_json_str(json_text: &str, key: &str) -> Option<String> {
     Some(json_text[start..end].to_owned())
 }
 
-/// Bridges `rvisor-infra-edge::api_client::ApiIngressDirectory` (`GET /v1/internal/aliases`)
+/// Bridges `rvisor-infra-edge::api_client::ApiIngressDirectory` (`GET /internal/v1/aliases`)
 /// straight into `rvisor-worker-switch::AliasDirectory` for live Switch DNS proxy resolution!
 struct LiveApiSwitchAliasDirectory {
     api_dir: Arc<ApiIngressDirectory>,
@@ -1164,7 +1164,7 @@ impl Drop for LiveMockProxyV2Backend {
 }
 
 /// Real cryptographic HTTP remote-signer sidecar speaking `rvisor-infra-api`'s exact
-/// `POST /v1/internal/ingress/sign` wire contract, fetching private keys live from the
+/// `POST /internal/v1/ingress/sign` wire contract, fetching private keys live from the
 /// running `rvisor-infra-api` process via `HttpCertFetchClient` and signing with `ring`.
 const MAX_SIDECAR_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_SIDECAR_HTTP_BODY_BYTES: usize = 1024 * 1024;
@@ -1385,7 +1385,7 @@ fn handle_crypto_sign_conn(
         );
         return;
     }
-    if method != "POST" || path != "/v1/internal/ingress/sign" {
+    if method != "POST" || path != "/internal/v1/ingress/sign" {
         write_json(&mut stream, 404, "Not Found", r#"{"error":"not_found"}"#);
         return;
     }
@@ -1541,15 +1541,20 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     let tmp = TempDir::new();
     let state_dir = tmp.0.join("state");
     let addr_file = tmp.0.join("api.addr");
+    let internal_addr_file = tmp.0.join("api.internal.addr");
 
     let mut cmd = Command::new(&api_bin);
     cmd.args([
         "--listen",
         "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
         "--state-dir",
         state_dir.to_str().unwrap(),
         "--addr-file",
         addr_file.to_str().unwrap(),
+        "--internal-addr-file",
+        internal_addr_file.to_str().unwrap(),
         "--api-key",
         ADMIN_TOKEN,
         "--ingress-signer-token",
@@ -1559,6 +1564,8 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     ]);
     let mut api_child = ChildGuard::spawn(&mut cmd);
     let api_addr = wait_for_addr_file(&mut api_child, &addr_file, Duration::from_secs(20));
+    let internal_api_addr =
+        wait_for_addr_file(&mut api_child, &internal_addr_file, Duration::from_secs(20));
 
     let admin_auth = format!("Bearer {ADMIN_TOKEN}");
     let signer_auth = format!("Bearer {SIGNER_TOKEN}");
@@ -1570,9 +1577,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
 
     // Seed Tenant 10 with a real issued tenant API key (to prove tenant RBAC rejections too).
     let t_resp = raw_http_request(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &admin_hdrs,
         r#"{"tenant_id":10,"name":"tenant-live-e2e","issue_key":true}"#,
     );
@@ -1600,7 +1607,6 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         "tenant_id": 10,
         "hostname": "live.custom.example",
         "exposure_mode": "dedicated_url",
-        "cert_id": 101,
         "target": {
             "kind": "replica_pool",
             "service_id": "svc-live-custom",
@@ -1624,8 +1630,8 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     );
     assert_eq!(r1_resp.status, 201, "upsert route v1 body={}", r1_resp.body);
 
-    // Construct real `ApiIngressDirectory` pointing at the live `rvisor-infra-api` process!
-    let api_client_cfg = ApiClientConfig::new(api_addr)
+    // Construct real `ApiIngressDirectory` pointing at the live `rvisor-infra-api` internal listener!
+    let api_client_cfg = ApiClientConfig::new(internal_api_addr)
         .with_bearer_token(ADMIN_TOKEN)
         .with_ingress_signer_token(SIGNER_TOKEN);
     let api_dir = Arc::new(ApiIngressDirectory::new(
@@ -1634,7 +1640,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     ));
 
     // =========================================================================
-    // Endpoint 1: `GET /v1/ingress/lookup` + Live `ServicePool` Reconciliation
+    // Endpoint 1: `GET /internal/v1/ingress/lookup` + Live `ServicePool` Reconciliation
     // =========================================================================
 
     // Unverified custom domain MUST fail closed with CustomDomainUnverified!
@@ -1647,9 +1653,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         api_dir.resolve_hostname("api.apps.rvisor.local").err(),
         Some(IngressResolveError::ReservedPlatformDomain)
     );
-    // Dedicated ingress_signer_token MUST be rejected (403) on /v1/ingress/lookup!
+    // Dedicated ingress_signer_token MUST be rejected (403) on /internal/v1/ingress/lookup!
     let signer_only_dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
-        ApiClientConfig::new(api_addr).with_bearer_token(SIGNER_TOKEN),
+        ApiClientConfig::new(internal_api_addr).with_bearer_token(SIGNER_TOKEN),
     ));
     assert!(matches!(
         signer_only_dir.lookup_raw("live.custom.example"),
@@ -1658,9 +1664,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
 
     // Now verify `live.custom.example` via Admin DNS TXT attestation!
     let ver_resp = raw_http_request(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/ingress/domains/live.custom.example/verify",
+        "/internal/v1/ingress/domains/live.custom.example/verify",
         &admin_hdrs,
         &format!(r#"{{"txt_token":"{txt_token}"}}"#),
     );
@@ -1701,7 +1707,6 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
             "tenant_id": 10,
             "hostname": "live.custom.example",
             "exposure_mode": "dedicated_url",
-            "cert_id": 101,
             "target": {{
                 "kind": "replica_pool",
                 "service_id": "svc-live-custom",
@@ -1749,7 +1754,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     drop(active_lease);
 
     // =========================================================================
-    // Endpoint 2: `GET /v1/ingress/acme/{host}/{token}` via live AcmeHttp01Server
+    // Endpoint 2: `GET /internal/v1/ingress/acme/{host}/{token}` via live AcmeHttp01Server
     // =========================================================================
 
     let acme_set = raw_http_request(
@@ -1798,7 +1803,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     acme_srv.shutdown();
 
     // =========================================================================
-    // Endpoint 3: `GET /v1/internal/aliases` wired into real Switch DNS Proxy!
+    // Endpoint 3: `GET /internal/v1/aliases` wired into real Switch DNS Proxy!
     // =========================================================================
 
     let create = || {
@@ -1928,9 +1933,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     // A name one sandbox uses for another lives on a mesh both hold.
     let mesh_id = MESH_ID_BIT | 7;
     let mesh_put = raw_http_request(
-        api_addr,
+        internal_api_addr,
         "PUT",
-        "/v1/aliases/db-mesh",
+        "/internal/v1/aliases/db-mesh",
         &admin_hdrs,
         &format!(r#"{{"job_id":"{target_alias_job}","network_id":{mesh_id}}}"#),
     );
@@ -1960,7 +1965,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     );
 
     // =========================================================================
-    // Endpoint 4: `POST /v1/internal/ingress/wakeup` + ScaleFromZeroCoordinator
+    // Endpoint 4: `POST /internal/v1/ingress/wakeup` + ScaleFromZeroCoordinator
     // =========================================================================
 
     let cold_backend = LiveMockProxyV2Backend::start("LIVE_API_WAKEUP_OK");
@@ -2020,8 +2025,8 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     let proxy_addr = proxy.local_addr();
 
     // Background scaler thread waits 80ms (while clients are held after the non-blocking
-    // `/v1/internal/ingress/wakeup` post and the watcher is long-polling
-    // `/v1/internal/ingress/version`), then registers a ready replica via `POST /v1/ingress/routes`
+    // `/internal/v1/ingress/wakeup` post and the watcher is long-polling
+    // `/internal/v1/ingress/version`), then registers a ready replica via `POST /v1/ingress/routes`
     // on the live `rvisor-infra-api`.
     let scaler_auth = admin_auth.clone();
     let scaler_thread = thread::spawn(move || {
@@ -2080,8 +2085,8 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     let _ = proxy.begin_node_drain(Duration::from_secs(2));
 
     // =========================================================================
-    // Endpoint 5: `POST /v1/internal/ingress/certs/fetch` +
-    //             `POST /v1/internal/ingress/sign` + Real `ring` TLS 1.3 Verify
+    // Endpoint 5: `POST /internal/v1/ingress/certs/fetch` +
+    //             `POST /internal/v1/ingress/sign` + Real `ring` TLS 1.3 Verify
     // =========================================================================
 
     let rng = SystemRandom::new();
@@ -2100,7 +2105,8 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     let ed25519_pub_bytes = ed25519_kp.public_key().as_ref().to_vec();
     let ed25519_key_b64 = base64_encode(ed25519_pkcs8.as_ref());
 
-    // Upload both certificates to the LIVE `rvisor-infra-api` process via `POST /v1/ingress/certs`.
+    // Upload custom cert via `POST /v1/ingress/certs` and platform wildcard cert via
+    // `POST /internal/v1/ingress/wildcard-certs` (server assigns opaque `cert-*` IDs).
     let store_p256 = raw_http_request(
         api_addr,
         "POST",
@@ -2109,7 +2115,6 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         &format!(
             r#"{{
                 "tenant_id": 10,
-                "cert_id": 101,
                 "hostname": "live.custom.example",
                 "cert_chain_pem": "-----BEGIN CERTIFICATE-----\nP256CUSTOM\n-----END CERTIFICATE-----\n",
                 "private_key": "{p256_key_b64}"
@@ -2121,16 +2126,21 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         "store p256 cert: {}",
         store_p256.body
     );
+    let p256_cert_id_str =
+        extract_json_str(&store_p256.body, "cert_id").expect("p256 opaque cert_id");
+    let p256_cert_id = rvisor_common::id::parse_opaque_id_u64(
+        rvisor_common::id::ID_PREFIX_CERT,
+        &p256_cert_id_str,
+    )
+    .expect("parse p256 cert_id");
 
     let store_ed25519 = raw_http_request(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/ingress/certs",
+        "/internal/v1/ingress/wildcard-certs",
         &admin_hdrs,
         &format!(
             r#"{{
-                "cert_id": 1,
-                "is_wildcard": true,
                 "cert_chain_pem": "-----BEGIN CERTIFICATE-----\nED25519WILDCARD\n-----END CERTIFICATE-----\n",
                 "private_key": "{ed25519_key_b64}"
             }}"#
@@ -2141,37 +2151,42 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         "store wildcard cert: {}",
         store_ed25519.body
     );
+    let ed_cert_id_str =
+        extract_json_str(&store_ed25519.body, "cert_id").expect("wildcard opaque cert_id");
+    let ed_cert_id =
+        rvisor_common::id::parse_opaque_id_u64(rvisor_common::id::ID_PREFIX_CERT, &ed_cert_id_str)
+            .expect("parse wildcard cert_id");
 
     // 5a. Live `HttpCertFetchClient` against spawned `rvisor-infra-api`:
     // Wrong token -> 401; Tenant API key -> 403!
     let bad_tok_fetcher = HttpCertFetchClient::new(
-        ApiClientConfig::new(api_addr).with_ingress_signer_token("wrong-signer-tok"),
+        ApiClientConfig::new(internal_api_addr).with_ingress_signer_token("wrong-signer-tok"),
     );
     assert!(matches!(
-        bad_tok_fetcher.fetch_cert("live.custom.example", 10, 101),
+        bad_tok_fetcher.fetch_cert("live.custom.example", 10, p256_cert_id),
         Err(ApiClientError::ApiError { status: 401, .. })
     ));
 
     let tenant_tok_fetcher = HttpCertFetchClient::new(
-        ApiClientConfig::new(api_addr).with_ingress_signer_token(&tenant_key),
+        ApiClientConfig::new(internal_api_addr).with_ingress_signer_token(&tenant_key),
     );
     assert!(matches!(
-        tenant_tok_fetcher.fetch_cert("live.custom.example", 10, 101),
+        tenant_tok_fetcher.fetch_cert("live.custom.example", 10, p256_cert_id),
         Err(ApiClientError::ApiError { status: 403, .. })
     ));
 
     // Authorized fetch using ONLY `--ingress-signer-token` (no admin token!):
     let live_cert_fetcher = Arc::new(HttpCertFetchClient::new(
-        ApiClientConfig::new(api_addr).with_ingress_signer_token(SIGNER_TOKEN),
+        ApiClientConfig::new(internal_api_addr).with_ingress_signer_token(SIGNER_TOKEN),
     ));
 
-    // Passing `cert_id: 0` verifies `HttpCertFetchClient` honors the server-returned `cert_id` (101)!
+    // Passing `cert_id: 0` verifies `HttpCertFetchClient` honors the server-returned `cert_id`!
     let fetched_p256 = live_cert_fetcher
         .fetch_cert("LIVE.CUSTOM.EXAMPLE.", 10, 0)
         .expect("fetch P-256 cert from live rvisor-infra-api");
     assert_eq!(fetched_p256.hostname, "live.custom.example");
     assert_eq!(fetched_p256.tenant_id, 10);
-    assert_eq!(fetched_p256.cert_id, 101);
+    assert_eq!(fetched_p256.cert_id, p256_cert_id);
     assert!(fetched_p256.cert_chain_pem.contains("P256CUSTOM"));
     assert_eq!(fetched_p256.private_key_bytes(), p256_key_b64.as_bytes());
     let dbg_p256 = format!("{fetched_p256:?}");
@@ -2180,24 +2195,24 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
 
     // Wildcard cert fetch honors server-returned `tenant_id == 0` (`PLATFORM_WILDCARD_TENANT_ID`)!
     let fetched_ed = live_cert_fetcher
-        .fetch_cert("cold-e2e.apps.rvisor.local", 10, 1)
+        .fetch_cert("cold-e2e.apps.rvisor.local", 10, ed_cert_id)
         .expect("fetch Ed25519 wildcard cert from live rvisor-infra-api");
     assert_eq!(fetched_ed.tenant_id, 0);
-    assert_eq!(fetched_ed.cert_id, 1);
+    assert_eq!(fetched_ed.cert_id, ed_cert_id);
     assert_eq!(fetched_ed.private_key_bytes(), ed25519_key_b64.as_bytes());
 
-    // 5b. Live `rvisor-infra-api` `POST /v1/internal/ingress/sign` auth & RFC 8446 prefix enforcement:
+    // 5b. Live `rvisor-infra-api` `POST /internal/v1/ingress/sign` auth & RFC 8446 prefix enforcement:
     let valid_sha256_payload = build_tls13_server_cert_verify_payload(&[0x5A; 32]).unwrap();
     let valid_sha256_b64 = base64_encode(&valid_sha256_payload);
     let valid_sign_body = format!(
-        r#"{{"hostname":"live.custom.example","tenant_id":10,"cert_id":101,"scheme":"ecdsa_p256_sha256","payload_b64":"{valid_sha256_b64}"}}"#
+        r#"{{"hostname":"live.custom.example","tenant_id":10,"cert_id":{p256_cert_id},"scheme":"ecdsa_p256_sha256","payload_b64":"{valid_sha256_b64}"}}"#
     );
 
     // Wrong token -> 401 Unauthorized on live rvisor-infra-api.
     let live_sign_401 = raw_http_request(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[("Authorization", "Bearer bad-token")],
         &valid_sign_body,
     );
@@ -2205,9 +2220,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
 
     // Tenant API key -> 403 Forbidden on live rvisor-infra-api.
     let live_sign_403 = raw_http_request(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[("Authorization", tenant_auth.as_str())],
         &valid_sign_body,
     );
@@ -2220,12 +2235,12 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     forged_client_ctx.extend_from_slice(&[0x99; 32]);
     let forged_b64 = base64_encode(&forged_client_ctx);
     let live_sign_400 = raw_http_request(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[("Authorization", signer_auth.as_str())],
         &format!(
-            r#"{{"hostname":"live.custom.example","tenant_id":10,"cert_id":101,"scheme":"ecdsa_p256_sha256","payload_b64":"{forged_b64}"}}"#
+            r#"{{"hostname":"live.custom.example","tenant_id":10,"cert_id":{p256_cert_id},"scheme":"ecdsa_p256_sha256","payload_b64":"{forged_b64}"}}"#
         ),
     );
     assert_eq!(live_sign_400.status, 400, "body={}", live_sign_400.body);
@@ -2236,9 +2251,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
 
     // Valid token + valid RFC 8446 prefix: the standalone binary signs in-process with `ring`.
     let live_sign_200 = raw_http_request(
-        api_addr,
+        internal_api_addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[("Authorization", signer_auth.as_str())],
         &valid_sign_body,
     );
@@ -2273,7 +2288,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         signer_pool.submit(SignRequest {
             hostname: "live.custom.example".into(),
             tenant_id: 10,
-            cert_id: 101,
+            cert_id: p256_cert_id,
             scheme: RemoteSignScheme::EcdsaP256Sha256,
             payload: forged_client_ctx.clone(),
         }),
@@ -2286,7 +2301,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         .submit(SignRequest {
             hostname: "live.custom.example".into(),
             tenant_id: 10,
-            cert_id: 101,
+            cert_id: p256_cert_id,
             scheme: RemoteSignScheme::EcdsaP256Sha256,
             payload: p256_payload.clone(),
         })
@@ -2304,7 +2319,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         .submit(SignRequest {
             hostname: "cold-e2e.apps.rvisor.local".into(),
             tenant_id: 10,
-            cert_id: 1,
+            cert_id: ed_cert_id,
             scheme: RemoteSignScheme::Ed25519,
             payload: ed_payload.clone(),
         })
@@ -2324,7 +2339,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         .sign(&SignRequest {
             hostname: "live.custom.example".into(),
             tenant_id: 10,
-            cert_id: 101,
+            cert_id: p256_cert_id,
             scheme: RemoteSignScheme::EcdsaP256Sha256,
             payload: p256_payload,
         })
@@ -2338,10 +2353,10 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     let sidecar_400 = raw_http_request(
         sign_sidecar.addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[("Authorization", signer_auth.as_str())],
         &format!(
-            r#"{{"hostname":"live.custom.example","tenant_id":10,"cert_id":101,"scheme":"ecdsa_p256_sha256","payload_b64":"{forged_b64}"}}"#
+            r#"{{"hostname":"live.custom.example","tenant_id":10,"cert_id":{p256_cert_id},"scheme":"ecdsa_p256_sha256","payload_b64":"{forged_b64}"}}"#
         ),
     );
     assert_eq!(sidecar_400.status, 400, "body={}", sidecar_400.body);
@@ -2368,7 +2383,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
         None
     );
     assert!(matches!(
-        live_cert_fetcher.fetch_cert("live.custom.example", 10, 101),
+        live_cert_fetcher.fetch_cert("live.custom.example", 10, p256_cert_id),
         Err(ApiClientError::ApiError { status: 403, ref code, .. }) if code == "domain_revoked"
     ));
 

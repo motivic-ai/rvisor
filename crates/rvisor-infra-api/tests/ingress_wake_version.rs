@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Black-box HTTP integration tests for Issue #1375:
-//! 1. Non-blocking `POST /v1/internal/ingress/wakeup` (`"wait": false`) and idempotent demand.
+//! 1. Non-blocking `POST /internal/v1/ingress/wakeup` (`"wait": false`) and idempotent demand.
 //! 2. Per-service `hold_timeout_ms` and `max_held` settings in `IngressTarget::ReplicaPool`.
-//! 3. Directory version long-poll `GET /v1/internal/ingress/version`.
+//! 3. Directory version long-poll `GET /internal/v1/ingress/version`.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -203,6 +203,7 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
     //    records the exact same demand as the blocking path.
     let (api, _tenant_key) = start_api(None);
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // Create a function pool for `svc-cold` with target_concurrency=2 and max_replicas=4.
     let fn_resp = http_req(
@@ -210,7 +211,7 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         Some(ADMIN_KEY),
         "POST",
         "/v1/functions",
-        r#"{"name":"svc-cold","tenant_id":10,"image":"app:v1","queue_object_id":1,"target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+        r#"{"name":"svc-cold","tenant_id":10,"image":"app:v1","target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
     );
     assert_eq!(fn_resp.status, 201, "body={}", fn_resp.body);
 
@@ -223,7 +224,6 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         r#"{"hostname":"cold.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-cold","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
     );
     assert_eq!(route_resp.status, 201, "body={}", route_resp.body);
-    let ver = json_u64(&route_resp.body, "directory_version").unwrap();
 
     // Also register a second cold service to compare blocking vs non-blocking demand recording.
     let route_block = http_req(
@@ -234,16 +234,14 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
     );
     assert_eq!(route_block.status, 201, "body={}", route_block.body);
-    let ver = json_u64(&route_block.body, "directory_version")
-        .unwrap()
-        .max(ver);
+    let ver = api.ingress().directory_version();
 
     // Blocking path (no `wait` field) records demand and times out with 504 as before.
     let blk = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-blk","queued":3,"timeout_ms":40}"#,
     );
     assert_eq!(blk.status, 504, "body={}", blk.body);
@@ -251,10 +249,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
     // Non-blocking wake (`"wait": false`) returns 202 immediately (well under timeout_ms=10000).
     let t0 = Instant::now();
     let nb1 = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-cold","queued":3,"timeout_ms":10000,"wait":false}"#,
     );
     let elapsed = t0.elapsed();
@@ -281,15 +279,15 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         Some(ADMIN_KEY),
         "POST",
         "/v1/functions",
-        r#"{"name":"svc-blk","tenant_id":10,"image":"app:v1","queue_object_id":2,"target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+        r#"{"name":"svc-blk","tenant_id":10,"image":"app:v1","target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
     );
     assert_eq!(fn_blk.status, 201, "body={}", fn_blk.body);
 
     let blk_stream = connect_and_send_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-blk","queued":3,"timeout_ms":2000,"wait":true}"#,
         Duration::from_secs(5),
     );
@@ -329,10 +327,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         r#"{"service_id":"svc-cold","in_flight":-1,"wait":false}"#,
     ] {
         let bad = http_req(
-            addr,
+            int_addr,
             Some(ADMIN_KEY),
             "POST",
-            "/v1/internal/ingress/wakeup",
+            "/internal/v1/ingress/wakeup",
             bad_body,
         );
         assert_eq!(bad.status, 400, "req={bad_body} resp={}", bad.body);
@@ -345,13 +343,14 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
     let recorder = Arc::new(RecordingScaleHandler::default());
     let (api2, _) = start_api(Some(Arc::clone(&recorder) as Arc<dyn IngressWakeupHandler>));
     let addr2 = api2.local_addr();
+    let int_addr2 = api2.internal_addr();
 
     let fn2 = http_req(
         addr2,
         Some(ADMIN_KEY),
         "POST",
         "/v1/functions",
-        r#"{"name":"svc-scale","tenant_id":10,"image":"app:v1","queue_object_id":3,"target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+        r#"{"name":"svc-scale","tenant_id":10,"image":"app:v1","target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
     );
     assert_eq!(fn2.status, 201, "body={}", fn2.body);
     let r2 = http_req(
@@ -365,10 +364,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
 
     // timeout_ms=0 (demand timeout already passed) -> 202, changes nothing.
     let expired = http_req(
-        addr2,
+        int_addr2,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-scale","queued":4,"timeout_ms":0,"wait":false}"#,
     );
     assert_eq!(expired.status, 202, "body={}", expired.body);
@@ -377,10 +376,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
 
     // queued=3, target=2 -> ceil(3/2)=2, delta=2.
     let p1 = http_req(
-        addr2,
+        int_addr2,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-scale","queued":3,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(p1.status, 202, "body={}", p1.body);
@@ -391,10 +390,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
 
     // Repeat with same queued=3 -> starts nothing more.
     let p2 = http_req(
-        addr2,
+        int_addr2,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-scale","queued":3,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(p2.status, 202, "body={}", p2.body);
@@ -402,10 +401,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
 
     // Repeat with smaller queued=1 -> starts nothing more.
     let p3 = http_req(
-        addr2,
+        int_addr2,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-scale","queued":1,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(p3.status, 202, "body={}", p3.body);
@@ -413,10 +412,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
 
     // Larger queued=5 -> ceil(5/2)=3, starting=2 already counted -> delta=1!
     let p4 = http_req(
-        addr2,
+        int_addr2,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-scale","queued":5,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(p4.status, 202, "body={}", p4.body);
@@ -427,10 +426,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
 
     // Huge queued=100 -> clamped to max_replicas=4, delta=1 (4 - 3).
     let p5 = http_req(
-        addr2,
+        int_addr2,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-scale","queued":100,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(p5.status, 202, "body={}", p5.body);
@@ -441,10 +440,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
 
     // Even larger queued=500 -> already at max_replicas=4, starts nothing more.
     let p6 = http_req(
-        addr2,
+        int_addr2,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-scale","queued":500,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(p6.status, 202, "body={}", p6.body);
@@ -460,13 +459,13 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         r#"{"hostname":"warm.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-warm","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-000g000000000001","endpoint":"127.0.0.1:18081","state":"ready"},{"job_id":"job-000g000000000002","endpoint":"127.0.0.1:18082","state":"ready"}]}}"#,
     );
     assert_eq!(r_warm.status, 201, "body={}", r_warm.body);
-    let warm_ver = json_u64(&r_warm.body, "directory_version").unwrap();
+    let warm_ver = api2.ingress().directory_version();
 
     let p_warm = http_req(
-        addr2,
+        int_addr2,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-warm","queued":2,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(p_warm.status, 202, "body={}", p_warm.body);
@@ -488,10 +487,10 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
     );
     assert_eq!(r_nosfz.status, 201, "body={}", r_nosfz.body);
     let p_nosfz = http_req(
-        addr2,
+        int_addr2,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-nosfz","queued":2,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(p_nosfz.status, 503, "body={}", p_nosfz.body);
@@ -503,6 +502,7 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
 fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_zero() {
     let (api, _) = start_api(None);
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // 1. Route created without hold_timeout_ms / max_held omits both fields in lookup JSON.
     let r_unset = http_req(
@@ -517,10 +517,10 @@ fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_ze
     assert!(!r_unset.body.contains("max_held"));
 
     let l_unset = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=unset.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=unset.apps.rvisor.local",
         "",
     );
     assert_eq!(l_unset.status, 200, "body={}", l_unset.body);
@@ -540,10 +540,10 @@ fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_ze
     assert_eq!(json_u64(&r_set.body, "max_held"), Some(32));
 
     let l_set = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=held.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=held.apps.rvisor.local",
         "",
     );
     assert_eq!(l_set.status, 200, "body={}", l_set.body);
@@ -560,10 +560,10 @@ fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_ze
     );
     assert_eq!(r_inherit.status, 201, "body={}", r_inherit.body);
     let l_inherit = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=held.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=held.apps.rvisor.local",
         "",
     );
     assert_eq!(l_inherit.status, 200, "body={}", l_inherit.body);
@@ -579,10 +579,10 @@ fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_ze
     );
     assert_eq!(r_one.status, 201, "body={}", r_one.body);
     let l_one = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=held.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=held.apps.rvisor.local",
         "",
     );
     assert_eq!(l_one.status, 200, "body={}", l_one.body);
@@ -614,10 +614,10 @@ fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_ze
 
     // Stored record remains intact after rejected updates.
     let l_after = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=held.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=held.apps.rvisor.local",
         "",
     );
     assert_eq!(l_after.status, 200, "body={}", l_after.body);
@@ -626,7 +626,7 @@ fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_ze
 }
 
 // ============================================================================
-// 3. Directory version long-poll (`GET /v1/internal/ingress/version`)
+// 3. Directory version long-poll (`GET /internal/v1/ingress/version`)
 // ============================================================================
 
 #[test]
@@ -653,6 +653,7 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap());
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // Seed one route so directory_version >= 1 and issue a scoped router token.
     let seed = http_req(
@@ -663,14 +664,14 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
     );
     assert_eq!(seed.status, 201, "body={}", seed.body);
-    let v1 = json_u64(&seed.body, "directory_version").expect("seed directory_version");
+    let v1 = api.ingress().directory_version();
     assert!(v1 >= 1);
 
     let rt_resp = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/services/svc-lp/router-tokens",
+        "/internal/v1/services/svc-lp/router-tokens",
         r#"{"label":"edge-lp"}"#,
     );
     assert_eq!(rt_resp.status, 201, "body={}", rt_resp.body);
@@ -685,10 +686,10 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
     // 1. Auth checks: unauthenticated -> 401 + WWW-Authenticate; bad token -> 401;
     //    tenant key -> 403; admin, signer token, and scoped router token -> 200.
     let no_auth = http_req(
-        addr,
+        int_addr,
         None,
         "GET",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     assert_eq!(no_auth.status, 401, "body={}", no_auth.body);
@@ -702,19 +703,19 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
     );
 
     let bad_auth = http_req(
-        addr,
+        int_addr,
         Some("wrong-token"),
         "GET",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     assert_eq!(bad_auth.status, 401, "body={}", bad_auth.body);
 
     let tenant_auth = http_req(
-        addr,
+        int_addr,
         Some(&tenant_key),
         "GET",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     assert_eq!(tenant_auth.status, 403, "body={}", tenant_auth.body);
@@ -722,10 +723,10 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
     for tok in [ADMIN_KEY, signer_token, router_token.as_str()] {
         let t0 = Instant::now();
         let ok = http_req(
-            addr,
+            int_addr,
             Some(tok),
             "GET",
-            "/v1/internal/ingress/version?after=0&timeout_ms=5000",
+            "/internal/v1/ingress/version?after=0&timeout_ms=5000",
             "",
         );
         assert_eq!(ok.status, 200, "body={}", ok.body);
@@ -739,23 +740,23 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
 
     // 2. Validation: missing or malformed `after`/`timeout_ms` -> 400; POST -> 405.
     for bad_path in [
-        "/v1/internal/ingress/version",
-        "/v1/internal/ingress/version?after=0",
-        "/v1/internal/ingress/version?timeout_ms=100",
-        "/v1/internal/ingress/version?after=-1&timeout_ms=100",
-        "/v1/internal/ingress/version?after=abc&timeout_ms=100",
-        "/v1/internal/ingress/version?after=0&timeout_ms=abc",
-        "/v1/internal/ingress/version?after=0&timeout_ms=-5",
-        "/v1/internal/ingress/version?after=&timeout_ms=100",
+        "/internal/v1/ingress/version",
+        "/internal/v1/ingress/version?after=0",
+        "/internal/v1/ingress/version?timeout_ms=100",
+        "/internal/v1/ingress/version?after=-1&timeout_ms=100",
+        "/internal/v1/ingress/version?after=abc&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=abc",
+        "/internal/v1/ingress/version?after=0&timeout_ms=-5",
+        "/internal/v1/ingress/version?after=&timeout_ms=100",
     ] {
-        let r = http_req(addr, Some(ADMIN_KEY), "GET", bad_path, "");
+        let r = http_req(int_addr, Some(ADMIN_KEY), "GET", bad_path, "");
         assert_eq!(r.status, 400, "path={bad_path} body={}", r.body);
     }
     let wrong_method = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     assert_eq!(wrong_method.status, 405, "body={}", wrong_method.body);
@@ -763,10 +764,10 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
     // 3. Timeout with no version change returns unchanged version (<= after).
     let t_to = Instant::now();
     let timed_out = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v1}&timeout_ms=150"),
+        &format!("/internal/v1/ingress/version?after={v1}&timeout_ms=150"),
         "",
     );
     let to_elapsed = t_to.elapsed();
@@ -779,10 +780,10 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
 
     // 4. Blocks and returns well before timeout when a directory change bumps the version.
     let waiter_stream = connect_and_send_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v1}&timeout_ms=5000"),
+        &format!("/internal/v1/ingress/version?after={v1}&timeout_ms=5000"),
         "",
         Duration::from_secs(10),
     );
@@ -800,7 +801,7 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19101","state":"ready"}]}}"#,
     );
     assert_eq!(bump.status, 201, "body={}", bump.body);
-    let v2 = json_u64(&bump.body, "directory_version").expect("v2");
+    let v2 = api.ingress().directory_version();
     assert!(v2 > v1);
 
     let (w_resp, w_elapsed) = waiter.join().expect("waiter thread");
@@ -816,10 +817,10 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
     let streams: Vec<_> = (0..FANOUT)
         .map(|_| {
             connect_and_send_req(
-                addr,
+                int_addr,
                 Some(signer_token),
                 "GET",
-                &format!("/v1/internal/ingress/version?after={v2}&timeout_ms=5000"),
+                &format!("/internal/v1/ingress/version?after={v2}&timeout_ms=5000"),
                 "",
                 Duration::from_secs(10),
             )
@@ -844,7 +845,7 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19101","state":"ready"},{"job_id":"job-0000000000000002","endpoint":"127.0.0.1:19102","state":"ready"}]}}"#,
     );
     assert_eq!(bump2.status, 201, "body={}", bump2.body);
-    let v3 = json_u64(&bump2.body, "directory_version").expect("v3");
+    let v3 = api.ingress().directory_version();
     assert!(v3 > v2);
 
     for (idx, h) in handles.into_iter().enumerate() {
@@ -881,23 +882,24 @@ fn ingress_version_long_poll_waiter_bound_and_prompt_shutdown() {
         .with_max_version_waiters(2);
     let mut api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let v0 = api.ingress().directory_version();
 
     // Connect and park 2 waiters (filling the configured cap of 2) before probing.
     let s1 = connect_and_send_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+        &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=5000"),
         "",
         Duration::from_secs(10),
     );
     let s2 = connect_and_send_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+        &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=5000"),
         "",
         Duration::from_secs(10),
     );
@@ -911,10 +913,10 @@ fn ingress_version_long_poll_waiter_bound_and_prompt_shutdown() {
     );
 
     let rejected = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+        &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=5000"),
         "",
     );
     assert_eq!(
@@ -945,7 +947,7 @@ fn ingress_version_long_poll_waiter_bound_and_prompt_shutdown() {
         r#"{"hostname":"bound.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-bound","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
     );
     assert_eq!(seed.status, 201, "body={}", seed.body);
-    let v1 = json_u64(&seed.body, "directory_version").expect("v1");
+    let v1 = api.ingress().directory_version();
     assert!(v1 > v0);
 
     let r1 = w1.join().expect("w1");
@@ -958,10 +960,10 @@ fn ingress_version_long_poll_waiter_bound_and_prompt_shutdown() {
     // Connect and park one waiter with a long timeout (30 s, also testing clamping with 999999),
     // wait until it is observed parked, then shut down and verify shutdown does not hang.
     let mut parked_stream = connect_and_send_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v1}&timeout_ms=999999"),
+        &format!("/internal/v1/ingress/version?after={v1}&timeout_ms=999999"),
         "",
         Duration::from_secs(5),
     );
@@ -1050,13 +1052,14 @@ fn failed_scale_service_rolls_back_demand_so_retry_scales_again() {
     let handler = Arc::new(FailOnceScaleHandler::new(1));
     let (api, _) = start_api(Some(Arc::clone(&handler) as Arc<dyn IngressWakeupHandler>));
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let fn_resp = http_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/functions",
-        r#"{"name":"svc-retry","tenant_id":10,"image":"app:v1","queue_object_id":10,"target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+        r#"{"name":"svc-retry","tenant_id":10,"image":"app:v1","target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
     );
     assert_eq!(fn_resp.status, 201, "body={}", fn_resp.body);
 
@@ -1068,14 +1071,14 @@ fn failed_scale_service_rolls_back_demand_so_retry_scales_again() {
         r#"{"hostname":"retry.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-retry","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
     );
     assert_eq!(route_resp.status, 201, "body={}", route_resp.body);
-    let ver = json_u64(&route_resp.body, "directory_version").unwrap();
+    let ver = api.ingress().directory_version();
 
     // First post fails in scale_service -> 503 and demand is rolled back.
     let first = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-retry","queued":3,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(first.status, 503, "body={}", first.body);
@@ -1086,10 +1089,10 @@ fn failed_scale_service_rolls_back_demand_so_retry_scales_again() {
 
     // Retry with identical body calls scale_service again with desired=2, delta=2 and gets 202.
     let second = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-retry","queued":3,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(second.status, 202, "body={}", second.body);
@@ -1116,15 +1119,15 @@ fn version_long_poll_returns_503_immediately_when_max_connections_is_one() {
         .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
         .with_max_connections(1);
     let api = ApiServer::start(cfg).expect("start api");
-    let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let v0 = api.ingress().directory_version();
 
     let t0 = Instant::now();
     let resp = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+        &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=5000"),
         "",
     );
     assert_eq!(resp.status, 503, "body={}", resp.body);
@@ -1141,6 +1144,7 @@ fn scoped_router_token_non_blocking_wakeup_allows_own_service_and_refuses_other(
     let recorder = Arc::new(RecordingScaleHandler::default());
     let (api, _) = start_api(Some(Arc::clone(&recorder) as Arc<dyn IngressWakeupHandler>));
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     for (svc, host) in [
         ("svc-alpha", "alpha.apps.rvisor.local"),
@@ -1159,10 +1163,10 @@ fn scoped_router_token_non_blocking_wakeup_allows_own_service_and_refuses_other(
     }
 
     let rt_resp = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/services/svc-alpha/router-tokens",
+        "/internal/v1/services/svc-alpha/router-tokens",
         r#"{"label":"edge-alpha"}"#,
     );
     assert_eq!(rt_resp.status, 201, "body={}", rt_resp.body);
@@ -1176,10 +1180,10 @@ fn scoped_router_token_non_blocking_wakeup_allows_own_service_and_refuses_other(
 
     // Posting wait=false for the token's own service succeeds with 202 and triggers scaling.
     let own = http_req(
-        addr,
+        int_addr,
         Some(&alpha_token),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-alpha","queued":2,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(own.status, 202, "body={}", own.body);
@@ -1190,10 +1194,10 @@ fn scoped_router_token_non_blocking_wakeup_allows_own_service_and_refuses_other(
 
     // Posting wait=false for another service is refused with 403 and starts nothing.
     let other = http_req(
-        addr,
+        int_addr,
         Some(&alpha_token),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-beta","queued":2,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(other.status, 403, "body={}", other.body);
@@ -1230,6 +1234,7 @@ fn assert_is_16_lower_hex(val: &str) {
 fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
     let (api, _tenant_key) = start_api(None);
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // Public route creation stays unchanged (no directory_epoch).
     let route_resp = http_req(
@@ -1248,10 +1253,10 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
 
     // 1. Lookup answer (200).
     let lookup_ok = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=epoch.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=epoch.apps.rvisor.local",
         "",
     );
     assert_eq!(lookup_ok.status, 200, "body={}", lookup_ok.body);
@@ -1261,10 +1266,10 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
 
     // 2. Lookup error envelopes (404 not_found and 400 invalid_hostname).
     let lookup_404 = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=missing.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=missing.apps.rvisor.local",
         "",
     );
     assert_eq!(lookup_404.status, 404, "body={}", lookup_404.body);
@@ -1274,10 +1279,10 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
     );
 
     let lookup_400 = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=invalid..host",
+        "/internal/v1/ingress/lookup?host=invalid..host",
         "",
     );
     assert_eq!(lookup_400.status, 400, "body={}", lookup_400.body);
@@ -1288,10 +1293,10 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
 
     // The edge's ACME lookup (404; the 200 answer is asserted in `m5_api_integration.rs`).
     let acme_404 = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/acme/missing.apps.rvisor.local/no-such-token",
+        "/internal/v1/ingress/acme/missing.apps.rvisor.local/no-such-token",
         "",
     );
     assert_eq!(acme_404.status, 404, "body={}", acme_404.body);
@@ -1302,10 +1307,10 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
 
     // 3. Non-blocking wake 202.
     let wake_202 = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-epoch","queued":1,"timeout_ms":5000,"wait":false}"#,
     );
     assert_eq!(wake_202.status, 202, "body={}", wake_202.body);
@@ -1316,10 +1321,10 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
 
     // 4. Version answer (200).
     let ver_1 = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     assert_eq!(ver_1.status, 200, "body={}", ver_1.body);
@@ -1331,10 +1336,10 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
 
     // Service-auth snapshot (200) and error (404) also carry the same epoch.
     let sa_ok = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/internal/ingress/service-auth?service_id=svc-epoch",
+        "/internal/v1/ingress/service-auth?service_id=svc-epoch",
         "",
     );
     assert_eq!(sa_ok.status, 200, "body={}", sa_ok.body);
@@ -1343,10 +1348,10 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
         Some(epoch.as_str())
     );
     let sa_404 = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/internal/ingress/service-auth?service_id=no-such-svc",
+        "/internal/v1/ingress/service-auth?service_id=no-such-svc",
         "",
     );
     assert_eq!(sa_404.status, 404, "body={}", sa_404.body);
@@ -1366,10 +1371,10 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
     assert_eq!(bump.status, 201, "body={}", bump.body);
 
     let ver_2 = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     assert_eq!(ver_2.status, 200, "body={}", ver_2.body);
@@ -1387,17 +1392,17 @@ fn two_servers_have_distinct_epochs_random_and_fixed() {
     let (srv_b, _) = start_api(None);
 
     let resp_a = http_req(
-        srv_a.local_addr(),
+        srv_a.internal_addr(),
         Some(ADMIN_KEY),
         "GET",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     let resp_b = http_req(
-        srv_b.local_addr(),
+        srv_b.internal_addr(),
         Some(ADMIN_KEY),
         "GET",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     assert_eq!(resp_a.status, 200, "body={}", resp_a.body);
@@ -1420,17 +1425,17 @@ fn two_servers_have_distinct_epochs_random_and_fixed() {
     let fixed_2 = start_fixed(0xdead_beef_cafe_babe);
 
     let r1 = http_req(
-        fixed_1.local_addr(),
+        fixed_1.internal_addr(),
         Some(ADMIN_KEY),
         "GET",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     let r2 = http_req(
-        fixed_2.local_addr(),
+        fixed_2.internal_addr(),
         Some(ADMIN_KEY),
         "GET",
-        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "/internal/v1/ingress/version?after=0&timeout_ms=100",
         "",
     );
     assert_eq!(r1.status, 200, "body={}", r1.body);
@@ -1456,16 +1461,16 @@ fn version_long_poll_epoch_matching_parks_mismatched_returns_immediately_and_mal
         .with_api_key(Some(ADMIN_KEY.into()))
         .with_ingress(IngressDirectory::with_epoch("apps.rvisor.local", fixed_epoch).unwrap());
     let api = ApiServer::start(cfg).expect("start api");
-    let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let v0 = api.ingress().directory_version();
 
     // 1. Matching epoch with after == current version parks until timeout.
     let t_match = Instant::now();
     let matched = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=150&epoch={fixed_hex}"),
+        &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=150&epoch={fixed_hex}"),
         "",
     );
     let match_elapsed = t_match.elapsed();
@@ -1485,11 +1490,11 @@ fn version_long_poll_epoch_matching_parks_mismatched_returns_immediately_and_mal
     for after in [v0, v0 + 1000] {
         let t_diff = Instant::now();
         let diff = http_req(
-            addr,
+            int_addr,
             Some(ADMIN_KEY),
             "GET",
             &format!(
-                "/v1/internal/ingress/version?after={after}&timeout_ms=5000&epoch={other_hex}"
+                "/internal/v1/ingress/version?after={after}&timeout_ms=5000&epoch={other_hex}"
             ),
             "",
         );
@@ -1519,10 +1524,10 @@ fn version_long_poll_epoch_matching_parks_mismatched_returns_immediately_and_mal
         "-123456789abcdef",
     ] {
         let resp = http_req(
-            addr,
+            int_addr,
             Some(ADMIN_KEY),
             "GET",
-            &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=100&epoch={bad_epoch}"),
+            &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=100&epoch={bad_epoch}"),
             "",
         );
         assert_eq!(
@@ -1568,22 +1573,23 @@ fn version_long_poll_mismatched_epoch_succeeds_when_waiter_limit_exhausted() {
         .with_max_version_waiters(2);
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let v0 = api.ingress().directory_version();
 
     // Exhaust the 2 waiter slots with matching-epoch parked long-polls.
     let s1 = connect_and_send_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000&epoch={fixed_hex}"),
+        &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=5000&epoch={fixed_hex}"),
         "",
         Duration::from_secs(10),
     );
     let s2 = connect_and_send_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000&epoch={fixed_hex}"),
+        &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=5000&epoch={fixed_hex}"),
         "",
         Duration::from_secs(10),
     );
@@ -1593,10 +1599,10 @@ fn version_long_poll_mismatched_epoch_succeeds_when_waiter_limit_exhausted() {
 
     // Confirm a matching-epoch waiter is rejected with 503 too_many_waiters (carrying epoch).
     let rejected = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000&epoch={fixed_hex}"),
+        &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=5000&epoch={fixed_hex}"),
         "",
     );
     assert_eq!(rejected.status, 503, "body={}", rejected.body);
@@ -1612,10 +1618,10 @@ fn version_long_poll_mismatched_epoch_succeeds_when_waiter_limit_exhausted() {
     // Mismatched-epoch request answers 200 immediately without consuming a waiter slot.
     let t0 = Instant::now();
     let mismatch = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000&epoch={other_hex}"),
+        &format!("/internal/v1/ingress/version?after={v0}&timeout_ms=5000&epoch={other_hex}"),
         "",
     );
     assert_eq!(mismatch.status, 200, "body={}", mismatch.body);
@@ -1670,6 +1676,7 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
     .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap());
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // Create real sandboxes owned by tenant 10 so B3 tenant validation genuinely passes.
     let job1_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
@@ -1686,7 +1693,7 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
         "POST",
         "/v1/ingress/routes",
         &format!(
-            r#"{{"hostname":"a.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-shared","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{{"job_id":"{job1}","port":19301,"state":"ready","reported_load_score":3}}]}}}}"#
+            r#"{{"hostname":"a.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-shared","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth":"public","replicas":[{{"job_id":"{job1}","port":19301,"state":"ready","reported_load_score":3}}]}}}}"#
         ),
     );
     assert_eq!(create_a.status, 201, "body={}", create_a.body);
@@ -1700,14 +1707,14 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
         r#"{"hostname":"b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-shared"}}"#,
     );
     assert_eq!(create_b.status, 201, "body={}", create_b.body);
-    let v_b = json_u64(&create_b.body, "directory_version").unwrap();
+    let v_b = api.ingress().directory_version();
 
     let lookup = |host: &str| {
         http_req(
-            addr,
+            int_addr,
             Some(ADMIN_KEY),
             "GET",
-            &format!("/v1/ingress/lookup?host={host}"),
+            &format!("/internal/v1/ingress/lookup?host={host}"),
             "",
         )
     };
@@ -1738,7 +1745,7 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
         ),
     );
     assert_eq!(up_b.status, 201, "body={}", up_b.body);
-    let v_up = json_u64(&up_b.body, "directory_version").unwrap();
+    let v_up = api.ingress().directory_version();
     assert_eq!(v_up, v_b + 1);
     let la2 = lookup("a.apps.rvisor.local");
     let lb2 = lookup("b.apps.rvisor.local");
@@ -1791,7 +1798,7 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
         json_u64(&lookup("b.apps.rvisor.local").body, "max_held"),
         Some(12)
     );
-    patch_via("b.apps.rvisor.local", r#""auth_mode":"bearer_token""#);
+    patch_via("b.apps.rvisor.local", r#""auth":"token""#);
     assert_eq!(
         json_str(&lookup("a.apps.rvisor.local").body, "auth_mode").as_deref(),
         Some("bearer_token")
@@ -1897,6 +1904,7 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
 fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
     let (api, _) = start_api(None);
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // Register cold service on A, then attach B omitting pool fields.
     let r_a = http_req(
@@ -1918,10 +1926,10 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
 
     // Park a blocking wakeup naming hostname A, then write a ready replica through hostname B.
     let wake_stream = connect_and_send_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-multi-wake","hostname":"wake-a.apps.rvisor.local","timeout_ms":2000,"wait":true}"#,
         Duration::from_secs(5),
     );
@@ -1948,10 +1956,10 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
     // Immediate wake via either hostname sees the same member.
     for host in ["wake-a.apps.rvisor.local", "wake-b.apps.rvisor.local"] {
         let w = http_req(
-            addr,
+            int_addr,
             Some(ADMIN_KEY),
             "POST",
-            "/v1/internal/ingress/wakeup",
+            "/internal/v1/ingress/wakeup",
             &format!(
                 r#"{{"service_id":"svc-multi-wake","hostname":"{host}","timeout_ms":500,"wait":true}}"#
             ),
@@ -1984,10 +1992,10 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
     assert_eq!(write_a.status, 201, "body={}", write_a.body);
 
     let wake_b = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-multi-wake","hostname":"wake-b.apps.rvisor.local","timeout_ms":500,"wait":true}"#,
     );
     assert_eq!(wake_b.status, 200, "wake via B failed: {}", wake_b.body);
@@ -2022,6 +2030,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // Create a sandbox for each tenant.
     let job_a_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
@@ -2034,10 +2043,10 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
 
     let lookup = |host: &str| {
         http_req(
-            addr,
+            int_addr,
             Some(ADMIN_KEY),
             "GET",
-            &format!("/v1/ingress/lookup?host={host}"),
+            &format!("/internal/v1/ingress/lookup?host={host}"),
             "",
         )
     };
@@ -2185,13 +2194,14 @@ fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let seed = http_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"typed.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-types","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":8000,"max_held":16,"auth_mode":"public","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19601","state":"ready","reported_load_score":2}]}}"#,
+        r#"{"hostname":"typed.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-types","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":8000,"max_held":16,"auth":"public","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19601","state":"ready","reported_load_score":2}]}}"#,
     );
     assert_eq!(seed.status, 201, "body={}", seed.body);
     let v0 = dir.directory_version();
@@ -2283,14 +2293,8 @@ fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
             "max_held negative",
             r#""service_id":"svc-types","max_held":-1"#,
         ),
-        (
-            "auth_mode number",
-            r#""service_id":"svc-types","auth_mode":123"#,
-        ),
-        (
-            "auth_mode bool",
-            r#""service_id":"svc-types","auth_mode":true"#,
-        ),
+        ("auth number", r#""service_id":"svc-types","auth":123"#),
+        ("auth bool", r#""service_id":"svc-types","auth":true"#),
         (
             "replicas string",
             r#""service_id":"svc-types","replicas":"[]""#,
@@ -2353,10 +2357,10 @@ fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
     }
 
     let lookup_bad = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=typed-bad.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=typed-bad.apps.rvisor.local",
         "",
     );
     assert_eq!(lookup_bad.status, 404);
@@ -2375,13 +2379,14 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let create_a = http_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"move.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-reown","network_id":1001,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{"job_id":"job-000000000000002d","endpoint":"127.0.0.1:19777","state":"ready","reported_load_score":5}]}}"#,
+        r#"{"hostname":"move.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-reown","network_id":1001,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth":"public","replicas":[{"job_id":"job-000000000000002d","endpoint":"127.0.0.1:19777","state":"ready","reported_load_score":5}]}}"#,
     );
     assert_eq!(create_a.status, 201, "body={}", create_a.body);
 
@@ -2397,10 +2402,10 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
     assert_eq!(move_to_b.status, 201, "body={}", move_to_b.body);
 
     let lookup = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/ingress/lookup?host=move.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=move.apps.rvisor.local",
         "",
     );
     assert_eq!(lookup.status, 200, "body={}", lookup.body);
@@ -2459,6 +2464,7 @@ fn cross_tenant_service_id_patch_returns_ownership_refusal_without_leaking_owner
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // Tenant 1001 creates a real sandbox and registers `svc-owned-by-a`.
     let job_a_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
@@ -2508,10 +2514,10 @@ fn cross_tenant_service_id_patch_returns_ownership_refusal_without_leaking_owner
             resp.body
         );
         let lookup = http_req(
-            addr,
+            int_addr,
             Some(ADMIN_KEY),
             "GET",
-            &format!("/v1/ingress/lookup?host={host}"),
+            &format!("/internal/v1/ingress/lookup?host={host}"),
             "",
         );
         assert_eq!(lookup.status, 404, "host={host} must not have been written");

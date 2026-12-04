@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Integration tests for `/v1/functions*` pool CRUD and `GET /v1/internal/functions`
+//! Integration tests for `/v1/functions*` pool CRUD and `GET /internal/v1/functions`
 //! admin discovery (Roadmap Step 4; Part of #216 / #210 / #538).
 
 use std::collections::VecDeque;
@@ -122,15 +122,18 @@ fn full_crud_lifecycle_and_defaults() {
         "POST",
         "/v1/functions",
         Some(&key_a),
-        Some(r#"{"name":"infer","image":"registry.local/infer:v1","queue_object_id":77}"#),
+        Some(r#"{"name":"infer","image":"registry.local/infer:v1"}"#),
     );
     assert_eq!(st, 201, "body={body}");
+    assert!(body.contains(r#""id":"func-"#), "body={body}");
     assert!(body.contains(r#""name":"infer""#), "body={body}");
     assert!(body.contains(r#""tenant_id":1"#), "body={body}");
-    assert!(body.contains(r#""queue_object_id":77"#), "body={body}");
-    assert!(body.contains(r#""shape_class":0"#), "body={body}");
-    assert!(body.contains(r#""cpu_millis":1000"#), "body={body}");
-    assert!(body.contains(r#""memory_mib":512"#), "body={body}");
+    assert!(!body.contains("queue_object_id"), "body={body}");
+    assert!(!body.contains("shape_class"), "body={body}");
+    assert!(!body.contains("spec_digest"), "body={body}");
+    assert!(!body.contains("next_revision"), "body={body}");
+    assert!(body.contains(r#""vcpus":1"#), "body={body}");
+    assert!(body.contains(r#""ram_mib":512"#), "body={body}");
     assert!(body.contains(r#""tier":"spot""#), "body={body}");
     assert!(body.contains(r#""runtime":"rvisor""#), "body={body}");
     assert!(body.contains(r#""target_concurrency":1"#), "body={body}");
@@ -147,10 +150,22 @@ fn full_crud_lifecycle_and_defaults() {
     assert!(body.contains(r#""created_at_unix_ms":"#), "body={body}");
     assert!(body.contains(r#""updated_at_unix_ms":"#), "body={body}");
 
+    // Extract opaque func-* ID for verifying DELETE response.
+    let func_id = body
+        .split_once(r#""id":""#)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(id, _)| id.to_owned())
+        .expect("func-* id in create response");
+    assert!(func_id.starts_with("func-"), "func_id={func_id}");
+
     // GET /v1/functions/infer
     let (st, body) = send(addr, "GET", "/v1/functions/infer", Some(&key_a), None);
     assert_eq!(st, 200, "body={body}");
     assert!(body.contains(r#""name":"infer""#), "body={body}");
+    assert!(
+        body.contains(&format!(r#""id":"{func_id}""#)),
+        "body={body}"
+    );
 
     // GET /v1/functions
     let (st, body) = send(addr, "GET", "/v1/functions", Some(&key_a), None);
@@ -167,10 +182,8 @@ fn full_crud_lifecycle_and_defaults() {
         Some(
             r#"{
                 "image":"registry.local/infer:v2",
-                "queue_object_id":88,
-                "shape_class":3,
-                "cpu_millis":2000,
-                "memory_mib":2048,
+                "vcpus":2,
+                "ram_mib":2048,
                 "tier":"on-demand",
                 "target_concurrency":4,
                 "min_replicas":2,
@@ -188,10 +201,12 @@ fn full_crud_lifecycle_and_defaults() {
         body.contains(r#""image":"registry.local/infer:v2""#),
         "body={body}"
     );
-    assert!(body.contains(r#""queue_object_id":88"#), "body={body}");
-    assert!(body.contains(r#""shape_class":3"#), "body={body}");
-    assert!(body.contains(r#""cpu_millis":2000"#), "body={body}");
-    assert!(body.contains(r#""memory_mib":2048"#), "body={body}");
+    assert!(body.contains(r#""revision":2"#), "body={body}");
+    assert!(!body.contains("queue_object_id"), "body={body}");
+    assert!(!body.contains("shape_class"), "body={body}");
+    assert!(!body.contains("next_revision"), "body={body}");
+    assert!(body.contains(r#""vcpus":2"#), "body={body}");
+    assert!(body.contains(r#""ram_mib":2048"#), "body={body}");
     assert!(body.contains(r#""tier":"on-demand""#), "body={body}");
     assert!(body.contains(r#""target_concurrency":4"#), "body={body}");
     assert!(body.contains(r#""max_concurrency":4"#), "body={body}");
@@ -217,11 +232,14 @@ fn full_crud_lifecycle_and_defaults() {
     assert_eq!(st, 200, "body={body}");
     assert!(!body.contains("queue_age_target_ms"), "body={body}");
 
-    // DELETE /v1/functions/infer
+    // DELETE /v1/functions/infer returns {"deleted":true,"id":"func-*"}.
     let (st, body) = send(addr, "DELETE", "/v1/functions/infer", Some(&key_a), None);
     assert_eq!(st, 200, "body={body}");
     assert!(body.contains(r#""deleted":true"#), "body={body}");
-    assert!(body.contains(r#""name":"infer""#), "body={body}");
+    assert!(
+        body.contains(&format!(r#""id":"{func_id}""#)),
+        "body={body}"
+    );
 
     // Subsequent GET / PATCH / DELETE return 404
     let (st, _) = send(addr, "GET", "/v1/functions/infer", Some(&key_a), None);
@@ -249,7 +267,7 @@ fn strict_tenant_isolation_and_zero_oracle() {
         "POST",
         "/v1/functions",
         Some(&key_a),
-        Some(r#"{"name":"infer","image":"img-a","queue_object_id":101}"#),
+        Some(r#"{"name":"infer","image":"img-a"}"#),
     );
     assert_eq!(st, 201, "body={body}");
     let (st, body) = send(
@@ -257,7 +275,7 @@ fn strict_tenant_isolation_and_zero_oracle() {
         "POST",
         "/v1/functions",
         Some(&key_b),
-        Some(r#"{"name":"infer","image":"img-b","queue_object_id":202}"#),
+        Some(r#"{"name":"infer","image":"img-b"}"#),
     );
     assert_eq!(st, 201, "body={body}");
 
@@ -267,7 +285,7 @@ fn strict_tenant_isolation_and_zero_oracle() {
         "POST",
         "/v1/functions",
         Some(&key_a),
-        Some(r#"{"name":"only-a","image":"img-only-a","queue_object_id":103}"#),
+        Some(r#"{"name":"only-a","image":"img-only-a"}"#),
     );
     assert_eq!(st, 201, "body={body}");
 
@@ -291,43 +309,37 @@ fn strict_tenant_isolation_and_zero_oracle() {
         "POST",
         "/v1/functions",
         Some(&key_b),
-        Some(r#"{"name":"spoof","tenant_id":1,"image":"img","queue_object_id":104}"#),
+        Some(r#"{"name":"spoof","tenant_id":1,"image":"img"}"#),
     );
     assert_eq!(st, 403, "body={body}");
 
     // GET /v1/functions returns only caller's own pools.
     let (st, body_a) = send(addr, "GET", "/v1/functions", Some(&key_a), None);
     assert_eq!(st, 200, "body={body_a}");
-    assert!(body_a.contains(r#""queue_object_id":101"#), "body={body_a}");
+    assert!(body_a.contains(r#""image":"img-a""#), "body={body_a}");
     assert!(body_a.contains(r#""name":"only-a""#), "body={body_a}");
-    assert!(
-        !body_a.contains(r#""queue_object_id":202"#),
-        "body={body_a}"
-    );
+    assert!(!body_a.contains(r#""image":"img-b""#), "body={body_a}");
 
     let (st, body_b) = send(addr, "GET", "/v1/functions", Some(&key_b), None);
     assert_eq!(st, 200, "body={body_b}");
-    assert!(body_b.contains(r#""queue_object_id":202"#), "body={body_b}");
+    assert!(body_b.contains(r#""image":"img-b""#), "body={body_b}");
     assert!(!body_b.contains(r#""name":"only-a""#), "body={body_b}");
-    assert!(
-        !body_b.contains(r#""queue_object_id":101"#),
-        "body={body_b}"
-    );
+    assert!(!body_b.contains(r#""image":"img-a""#), "body={body_b}");
 
     // Admin sees all pools sorted by (tenant_id, name), and can filter/inspect by ?tenant_id=.
     let (st, admin_all) = send(addr, "GET", "/v1/functions", Some(ADMIN_KEY), None);
     assert_eq!(st, 200, "body={admin_all}");
-    let pos_101 = admin_all
-        .find(r#""queue_object_id":101"#)
+    let pos_a_infer = admin_all
+        .find(r#""image":"img-a""#)
         .expect("tenant 1 infer");
-    let pos_103 = admin_all
-        .find(r#""queue_object_id":103"#)
+    let pos_a_only = admin_all
+        .find(r#""name":"only-a""#)
         .expect("tenant 1 only-a");
-    let pos_202 = admin_all
-        .find(r#""queue_object_id":202"#)
+    let pos_b_infer = admin_all
+        .find(r#""image":"img-b""#)
         .expect("tenant 2 infer");
     assert!(
-        pos_101 < pos_103 && pos_103 < pos_202,
+        pos_a_infer < pos_a_only && pos_a_only < pos_b_infer,
         "expected sorted by (tenant_id, name): {admin_all}"
     );
 
@@ -340,8 +352,7 @@ fn strict_tenant_isolation_and_zero_oracle() {
     );
     assert_eq!(st, 200, "body={admin_t2}");
     assert!(
-        admin_t2.contains(r#""queue_object_id":202"#)
-            && !admin_t2.contains(r#""queue_object_id":101"#),
+        admin_t2.contains(r#""image":"img-b""#) && !admin_t2.contains(r#""image":"img-a""#),
         "body={admin_t2}"
     );
 
@@ -360,6 +371,7 @@ fn strict_tenant_isolation_and_zero_oracle() {
 fn auth_checks_bare_runtime_and_internal_discovery() {
     let (api, key_a, key_b) = start_api();
     let addr = api.local_addr();
+    let internal_addr = api.internal_addr();
 
     // Unauthenticated gets 401 on public & internal routes.
     let (st, _) = send(addr, "GET", "/v1/functions", None, None);
@@ -369,19 +381,23 @@ fn auth_checks_bare_runtime_and_internal_discovery() {
         "POST",
         "/v1/functions",
         None,
-        Some(r#"{"name":"unauth","image":"img","queue_object_id":1}"#),
+        Some(r#"{"name":"unauth","image":"img"}"#),
     );
     assert_eq!(st, 401);
-    let (st, _) = send(addr, "GET", "/v1/internal/functions", None, None);
+    let (st, _) = send(internal_addr, "GET", "/internal/v1/functions", None, None);
     assert_eq!(st, 401);
 
-    // Scoped ingress signer token gets 403 on both /v1/functions and /v1/internal/functions.
+    // Removed public /v1/internal/functions route returns 404 on the public listener.
+    let (st, _) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
+    assert_eq!(st, 404);
+
+    // Scoped ingress signer token gets 403 on both /v1/functions and /internal/v1/functions.
     let (st, _) = send(addr, "GET", "/v1/functions", Some(SIGNER_TOKEN), None);
     assert_eq!(st, 403);
     let (st, _) = send(
-        addr,
+        internal_addr,
         "GET",
-        "/v1/internal/functions",
+        "/internal/v1/functions",
         Some(SIGNER_TOKEN),
         None,
     );
@@ -393,7 +409,7 @@ fn auth_checks_bare_runtime_and_internal_discovery() {
         "POST",
         "/v1/functions",
         Some(&key_a),
-        Some(r#"{"name":"bare-fn","runtime":"bare","image":"img","queue_object_id":10}"#),
+        Some(r#"{"name":"bare-fn","runtime":"bare","image":"img"}"#),
     );
     assert_eq!(st, 403, "body={body}");
     assert!(body.contains("forbidden_runtime"), "body={body}");
@@ -404,11 +420,41 @@ fn auth_checks_bare_runtime_and_internal_discovery() {
         "POST",
         "/v1/functions",
         Some(ADMIN_KEY),
-        Some(r#"{"name":"bare-fn","runtime":"bare","image":"img","queue_object_id":10}"#),
+        Some(r#"{"name":"bare-fn","runtime":"bare","image":"img"}"#),
     );
     assert_eq!(st, 201, "body={body}");
     assert!(body.contains(r#""tenant_id":0"#), "body={body}");
     assert!(body.contains(r#""runtime":"bare""#), "body={body}");
+
+    // Admin can manage the bare function (tenant_id=0) across GET, status, list, and PATCH.
+    let (st, body) = send(addr, "GET", "/v1/functions/bare-fn", Some(ADMIN_KEY), None);
+    assert_eq!(st, 200, "get bare-fn: {body}");
+    let (st, body) = send(
+        addr,
+        "GET",
+        "/v1/functions/bare-fn/status",
+        Some(ADMIN_KEY),
+        None,
+    );
+    assert_eq!(st, 200, "status bare-fn: {body}");
+    let (st, body) = send(
+        addr,
+        "GET",
+        "/v1/functions?tenant_id=0",
+        Some(ADMIN_KEY),
+        None,
+    );
+    assert_eq!(st, 200, "list tenant 0: {body}");
+    assert!(body.contains(r#""name":"bare-fn""#), "body={body}");
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/bare-fn",
+        Some(ADMIN_KEY),
+        Some(r#"{"max_replicas":3}"#),
+    );
+    assert_eq!(st, 200, "patch bare-fn: {body}");
+    assert!(body.contains(r#""max_replicas":3"#), "body={body}");
 
     // Create pools for tenant A and tenant B.
     let (st, _) = send(
@@ -416,7 +462,7 @@ fn auth_checks_bare_runtime_and_internal_discovery() {
         "POST",
         "/v1/functions",
         Some(&key_a),
-        Some(r#"{"name":"fn-a","image":"img-a","queue_object_id":20}"#),
+        Some(r#"{"name":"fn-a","image":"img-a"}"#),
     );
     assert_eq!(st, 201);
     let (st, _) = send(
@@ -424,22 +470,39 @@ fn auth_checks_bare_runtime_and_internal_discovery() {
         "POST",
         "/v1/functions",
         Some(&key_b),
-        Some(r#"{"name":"fn-b","spec_digest":"sha256:abcd","queue_object_id":30}"#),
+        Some(r#"{"name":"fn-b","spec_digest":"sha256:abcd"}"#),
     );
     assert_eq!(st, 201);
 
-    // GET /v1/internal/functions: 403 for tenant key, 200 with all tenants' pools for admin.
-    let (st, _) = send(addr, "GET", "/v1/internal/functions", Some(&key_a), None);
+    // GET /internal/v1/functions: 403 for tenant key, 200 with all tenants' pools for admin.
+    let (st, _) = send(
+        internal_addr,
+        "GET",
+        "/internal/v1/functions",
+        Some(&key_a),
+        None,
+    );
     assert_eq!(st, 403);
 
-    let (st, body) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
+    let (st, body) = send(
+        internal_addr,
+        "GET",
+        "/internal/v1/functions",
+        Some(ADMIN_KEY),
+        None,
+    );
     assert_eq!(st, 200, "body={body}");
     assert!(body.contains(r#""name":"bare-fn""#), "body={body}");
     assert!(body.contains(r#""name":"fn-a""#), "body={body}");
     assert!(body.contains(r#""name":"fn-b""#), "body={body}");
-    assert!(body.contains(r#""queue_object_id":10"#), "body={body}");
-    assert!(body.contains(r#""queue_object_id":20"#), "body={body}");
-    assert!(body.contains(r#""queue_object_id":30"#), "body={body}");
+    let items = internal_function_items(&body);
+    assert_eq!(items.len(), 3, "body={body}");
+    for item in items {
+        assert!(
+            extract_u64_field(item, "queue_object_id") > 0,
+            "internal discovery must expose server-assigned queue_object_id: {item}"
+        );
+    }
 
     // Open-mode server (no admin key, no tenants) still fails closed with 401.
     let open_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
@@ -451,9 +514,9 @@ fn auth_checks_bare_runtime_and_internal_discovery() {
     let (st, _) = send(open_api.local_addr(), "GET", "/v1/functions", None, None);
     assert_eq!(st, 401);
     let (st, _) = send(
-        open_api.local_addr(),
+        open_api.internal_addr(),
         "GET",
-        "/v1/internal/functions",
+        "/internal/v1/functions",
         None,
         None,
     );
@@ -468,38 +531,38 @@ fn validation_and_conflict_checks() {
     let long_name = "a".repeat(64);
     let bad_payloads = [
         // Invalid names
-        r#"{"name":"","image":"img","queue_object_id":1}"#.to_owned(),
-        r#"{"name":"-bad","image":"img","queue_object_id":1}"#.to_owned(),
-        r#"{"name":"bad-","image":"img","queue_object_id":1}"#.to_owned(),
-        r#"{"name":"BadUpper","image":"img","queue_object_id":1}"#.to_owned(),
-        r#"{"name":"bad_under","image":"img","queue_object_id":1}"#.to_owned(),
-        format!(r#"{{"name":"{long_name}","image":"img","queue_object_id":1}}"#),
-        // queue_object_id == 0
-        r#"{"name":"ok","image":"img","queue_object_id":0}"#.to_owned(),
+        r#"{"name":"","image":"img"}"#.to_owned(),
+        r#"{"name":"-bad","image":"img"}"#.to_owned(),
+        r#"{"name":"bad-","image":"img"}"#.to_owned(),
+        r#"{"name":"BadUpper","image":"img"}"#.to_owned(),
+        r#"{"name":"bad_under","image":"img"}"#.to_owned(),
+        format!(r#"{{"name":"{long_name}","image":"img"}}"#),
+        // Caller-supplied removed / server-assigned fields rejected
+        r#"{"name":"ok","image":"img","queue_object_id":1}"#.to_owned(),
+        r#"{"name":"ok","image":"img","shape_class":1}"#.to_owned(),
+        r#"{"name":"ok","image":"img","argv":["/bin/true"]}"#.to_owned(),
         // min_replicas > max_replicas
-        r#"{"name":"ok","image":"img","queue_object_id":1,"min_replicas":5,"max_replicas":4}"#
-            .to_owned(),
+        r#"{"name":"ok","image":"img","min_replicas":5,"max_replicas":4}"#.to_owned(),
         // target_concurrency == 0
-        r#"{"name":"ok","image":"img","queue_object_id":1,"target_concurrency":0}"#.to_owned(),
+        r#"{"name":"ok","image":"img","target_concurrency":0}"#.to_owned(),
         // stale_after_ms == 0
-        r#"{"name":"ok","image":"img","queue_object_id":1,"stale_after_ms":0}"#.to_owned(),
+        r#"{"name":"ok","image":"img","stale_after_ms":0}"#.to_owned(),
         // scaleup_window_ms > 3_600_000
-        r#"{"name":"ok","image":"img","queue_object_id":1,"scaleup_window_ms":3600001}"#.to_owned(),
+        r#"{"name":"ok","image":"img","scaleup_window_ms":3600001}"#.to_owned(),
         // scaledown_window_ms > 3_600_000
-        r#"{"name":"ok","image":"img","queue_object_id":1,"scaledown_window_ms":3600001}"#
-            .to_owned(),
+        r#"{"name":"ok","image":"img","scaledown_window_ms":3600001}"#.to_owned(),
         // queue_age_target_ms == 0
-        r#"{"name":"ok","image":"img","queue_object_id":1,"queue_age_target_ms":0}"#.to_owned(),
+        r#"{"name":"ok","image":"img","queue_age_target_ms":0}"#.to_owned(),
         // Neither image nor spec_digest
-        r#"{"name":"ok","queue_object_id":1}"#.to_owned(),
+        r#"{"name":"ok"}"#.to_owned(),
         // Empty image without spec_digest
-        r#"{"name":"ok","image":"   ","queue_object_id":1}"#.to_owned(),
+        r#"{"name":"ok","image":"   "}"#.to_owned(),
         // cpu_millis == 0 / memory_mib == 0
-        r#"{"name":"ok","image":"img","queue_object_id":1,"cpu_millis":0}"#.to_owned(),
-        r#"{"name":"ok","image":"img","queue_object_id":1,"memory_mib":0}"#.to_owned(),
+        r#"{"name":"ok","image":"img","cpu_millis":0}"#.to_owned(),
+        r#"{"name":"ok","image":"img","memory_mib":0}"#.to_owned(),
         // Invalid tier / runtime
-        r#"{"name":"ok","image":"img","queue_object_id":1,"tier":"gold"}"#.to_owned(),
-        r#"{"name":"ok","image":"img","queue_object_id":1,"runtime":"vm"}"#.to_owned(),
+        r#"{"name":"ok","image":"img","tier":"gold"}"#.to_owned(),
+        r#"{"name":"ok","image":"img","runtime":"vm"}"#.to_owned(),
     ];
 
     for payload in &bad_payloads {
@@ -508,7 +571,7 @@ fn validation_and_conflict_checks() {
     }
 
     // Create valid pool, then duplicate returns 409.
-    let valid = r#"{"name":"dup-fn","image":"img","queue_object_id":9}"#;
+    let valid = r#"{"name":"dup-fn","image":"img"}"#;
     let (st, body) = send(addr, "POST", "/v1/functions", Some(&key_a), Some(valid));
     assert_eq!(st, 201, "body={body}");
     let (st, body) = send(addr, "POST", "/v1/functions", Some(&key_a), Some(valid));
@@ -520,6 +583,9 @@ fn validation_and_conflict_checks() {
         r#"{"image":null}"#,
         r#"{"name":"renamed"}"#,
         r#"{"runtime":"bare"}"#,
+        r#"{"queue_object_id":99}"#,
+        r#"{"shape_class":1}"#,
+        r#"{"argv":["/bin/true"]}"#,
         r#"{"queue_age_target_ms":0}"#,
     ] {
         let (st, body) = send(
@@ -551,8 +617,7 @@ fn exhaustive_tier_and_runtime_round_trips() {
     {
         let name = format!("rt-{idx}");
         let payload = format!(
-            r#"{{"name":"{name}","spec_digest":"sha256:000{idx}","queue_object_id":{},"tier":"{tier}","runtime":"{runtime}"}}"#,
-            idx + 1
+            r#"{{"name":"{name}","spec_digest":"sha256:000{idx}","tier":"{tier}","runtime":"{runtime}"}}"#
         );
         let (st, body) = send(
             addr,
@@ -591,8 +656,9 @@ fn exhaustive_tier_and_runtime_round_trips() {
 fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     let (api, key_a, key_b) = start_api();
     let addr = api.local_addr();
+    let internal_addr = api.internal_addr();
 
-    // 1. Create -> revision 1, next_revision 2, revisions has one current entry.
+    // 1. Create -> revision 1, revisions has one current entry; public JSON omits internal fields.
     let (st, body) = send(
         addr,
         "POST",
@@ -603,7 +669,6 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
                 "name":"rev-fn",
                 "image":"registry.local/rev:v1",
                 "spec_digest":"{SPEC_HEX_A}",
-                "queue_object_id":1001,
                 "min_replicas":2,
                 "max_replicas":10,
                 "buffer_replicas":1
@@ -611,28 +676,28 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
         )),
     );
     assert_eq!(st, 201, "body={body}");
+    assert!(body.contains(r#""id":"func-"#), "body={body}");
     assert!(body.contains(r#""revision":1"#), "body={body}");
-    assert!(body.contains(r#""next_revision":2"#), "body={body}");
+    assert!(!body.contains("next_revision"), "body={body}");
+    assert!(!body.contains("queue_object_id"), "body={body}");
+    assert!(!body.contains("spec_digest"), "body={body}");
     assert!(
         body.contains(r#""revisions":[{"created_at_unix_ms":"#),
         "body={body}"
     );
     assert!(body.contains(r#""current":true"#), "body={body}");
 
-    // GET /v1/functions/rev-fn and GET /v1/functions include revision, next_revision, revisions.
+    // GET /v1/functions/rev-fn and GET /v1/functions include revision & revisions, omit next_revision.
     let (st, get_body) = send(addr, "GET", "/v1/functions/rev-fn", Some(&key_a), None);
     assert_eq!(st, 200, "body={get_body}");
     assert!(get_body.contains(r#""revision":1"#), "body={get_body}");
-    assert!(get_body.contains(r#""next_revision":2"#), "body={get_body}");
+    assert!(!get_body.contains("next_revision"), "body={get_body}");
     assert!(get_body.contains(r#""current":true"#), "body={get_body}");
 
     let (st, list_body) = send(addr, "GET", "/v1/functions", Some(&key_a), None);
     assert_eq!(st, 200, "body={list_body}");
     assert!(list_body.contains(r#""revision":1"#), "body={list_body}");
-    assert!(
-        list_body.contains(r#""next_revision":2"#),
-        "body={list_body}"
-    );
+    assert!(!list_body.contains("next_revision"), "body={list_body}");
     assert!(list_body.contains(r#""revisions":[{"#), "body={list_body}");
 
     // 2. Scaling-only patch keeps revision 1.
@@ -645,21 +710,19 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     );
     assert_eq!(st, 200, "body={body}");
     assert!(body.contains(r#""revision":1"#), "body={body}");
-    assert!(body.contains(r#""next_revision":2"#), "body={body}");
     assert!(body.contains(r#""min_replicas":3"#), "body={body}");
     assert!(body.contains(r#""buffer_replicas":2"#), "body={body}");
 
-    // 3. Patch with a new image but the same queue -> 400, nothing changed.
+    // 3. Patch with caller-supplied queue_object_id -> 400, nothing changed.
     let (st, body) = send(
         addr,
         "PATCH",
         "/v1/functions/rev-fn",
         Some(&key_a),
-        Some(r#"{"image":"registry.local/rev:v2"}"#),
+        Some(r#"{"image":"registry.local/rev:v2","queue_object_id":1002}"#),
     );
     assert_eq!(st, 400, "body={body}");
     assert!(body.contains("queue_object_id"), "body={body}");
-    assert!(body.contains("revision 1"), "body={body}");
     let (st, check) = send(addr, "GET", "/v1/functions/rev-fn", Some(&key_a), None);
     assert_eq!(st, 200);
     assert!(check.contains(r#""revision":1"#), "body={check}");
@@ -668,13 +731,13 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
         "body={check}"
     );
 
-    // 4. expected_revision: stale or scaling-only -> 409 revision_conflict, nothing changed.
+    // 4. expected_revision matches current revision (1): stale values -> 409 revision_conflict.
     let (st, body) = send(
         addr,
         "PATCH",
         "/v1/functions/rev-fn",
         Some(&key_a),
-        Some(r#"{"image":"registry.local/rev:v2","queue_object_id":1002,"expected_revision":3}"#),
+        Some(r#"{"image":"registry.local/rev:v2","expected_revision":2}"#),
     );
     assert_eq!(st, 409, "body={body}");
     assert!(body.contains("revision_conflict"), "body={body}");
@@ -692,44 +755,40 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     assert!(check.contains(r#""min_replicas":3"#), "body={check}");
     assert!(check.contains(r#""revision":1"#), "body={check}");
 
-    // 5. Patch with new image, new queue, matching expected_revision (2) -> revision 2; rev 1 remembered.
+    // 5. Patch with new image and matching expected_revision (1) -> revision 2; rev 1 remembered.
     let (st, body) = send(
         addr,
         "PATCH",
         "/v1/functions/rev-fn",
         Some(&key_a),
-        Some(r#"{"image":"registry.local/rev:v2","queue_object_id":1002,"expected_revision":2}"#),
+        Some(r#"{"image":"registry.local/rev:v2","expected_revision":1}"#),
     );
     assert_eq!(st, 200, "body={body}");
     assert!(body.contains(r#""revision":2"#), "body={body}");
-    assert!(body.contains(r#""next_revision":3"#), "body={body}");
-    assert!(body.contains(r#""queue_object_id":1002"#), "body={body}");
+    assert!(!body.contains("next_revision"), "body={body}");
+    assert!(!body.contains("queue_object_id"), "body={body}");
     // Both revisions appear sorted ascending in `revisions`.
-    let pos_q1 = body
-        .find(r#""queue_object_id":1001"#)
+    let rev_arr = body
+        .split_once(r#""revisions":["#)
+        .expect("revisions array")
+        .1;
+    let pos_v1 = rev_arr
+        .find(r#""image":"registry.local/rev:v1""#)
         .expect("rev 1 remembered");
-    let pos_rev2_entry = body[pos_q1..]
-        .find(r#""queue_object_id":1002"#)
+    let pos_v2 = rev_arr[pos_v1..]
+        .find(r#""image":"registry.local/rev:v2""#)
         .expect("rev 2 entry after rev 1");
-    assert!(pos_rev2_entry > 0, "body={body}");
+    assert!(pos_v2 > 0, "body={body}");
 
-    // Reusing queue of remembered revision 1 -> 400, nothing changed.
-    let (st, body) = send(
-        addr,
-        "PATCH",
-        "/v1/functions/rev-fn",
-        Some(&key_a),
-        Some(r#"{"image":"registry.local/rev:v3","queue_object_id":1001}"#),
+    // 6. Internal discovery lists both revisions with distinct server-assigned queues;
+    //    remembered one has min_replicas 0, buffer_replicas 0, current false.
+    let (st, internal) = send(
+        internal_addr,
+        "GET",
+        "/internal/v1/functions",
+        Some(ADMIN_KEY),
+        None,
     );
-    assert_eq!(st, 400, "body={body}");
-    assert!(body.contains("revision 1"), "body={body}");
-    let (st, check) = send(addr, "GET", "/v1/functions/rev-fn", Some(&key_a), None);
-    assert_eq!(st, 200);
-    assert!(check.contains(r#""revision":2"#), "body={check}");
-
-    // 6. Internal discovery lists both revisions with the right queues; remembered one has
-    //    min_replicas 0, buffer_replicas 0, current false.
-    let (st, internal) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
     assert_eq!(st, 200, "body={internal}");
     let parts = internal_function_items(&internal);
     assert_eq!(parts.len(), 2, "expected 2 revision items, body={internal}");
@@ -738,10 +797,8 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
         .find(|p| p.contains(r#""revision":2"#))
         .expect("rev 2 item");
     assert!(current_item.contains(r#""current":true"#), "{current_item}");
-    assert!(
-        current_item.contains(r#""queue_object_id":1002"#),
-        "{current_item}"
-    );
+    let q2 = extract_u64_field(current_item, "queue_object_id");
+    assert!(q2 > 0, "{current_item}");
     assert!(
         current_item.contains(r#""image":"registry.local/rev:v2""#),
         "{current_item}"
@@ -763,9 +820,10 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
         draining_item.contains(r#""current":false"#),
         "{draining_item}"
     );
+    let q1 = extract_u64_field(draining_item, "queue_object_id");
     assert!(
-        draining_item.contains(r#""queue_object_id":1001"#),
-        "{draining_item}"
+        q1 > 0 && q1 != q2,
+        "distinct queues expected: q1={q1}, q2={q2}"
     );
     assert!(
         draining_item.contains(r#""image":"registry.local/rev:v1""#),
@@ -798,8 +856,7 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     );
     assert_eq!(st, 404);
 
-    // 8. Rollback 2 -> 1: record shows revision 1 and queue 1001; rev 2 remembered;
-    //    scaling settings preserved; next_revision is 3.
+    // 8. Rollback 2 -> 1: record shows revision 1; rev 2 remembered; scaling settings preserved.
     let (st, rb_body) = send(
         addr,
         "POST",
@@ -809,11 +866,8 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     );
     assert_eq!(st, 200, "body={rb_body}");
     assert!(rb_body.contains(r#""revision":1"#), "body={rb_body}");
-    assert!(rb_body.contains(r#""next_revision":3"#), "body={rb_body}");
-    assert!(
-        rb_body.contains(r#""queue_object_id":1001"#),
-        "body={rb_body}"
-    );
+    assert!(!rb_body.contains("next_revision"), "body={rb_body}");
+    assert!(!rb_body.contains("queue_object_id"), "body={rb_body}");
     assert!(
         rb_body.contains(r#""image":"registry.local/rev:v1""#),
         "body={rb_body}"
@@ -821,12 +875,19 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     assert!(rb_body.contains(r#""min_replicas":3"#), "body={rb_body}");
     assert!(rb_body.contains(r#""buffer_replicas":2"#), "body={rb_body}");
     assert!(
-        rb_body.contains(r#""queue_object_id":1002"#),
+        rb_body.contains(r#""revision":2"#),
         "rev 2 should remain remembered: {rb_body}"
     );
 
-    // Internal discovery after rollback flips current/min_replicas/buffer_replicas between rev 1 and 2.
-    let (st, internal_rb) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
+    // Internal discovery after rollback flips current/min_replicas/buffer_replicas between rev 1 and 2
+    // and preserves their auto-provisioned queue_object_ids.
+    let (st, internal_rb) = send(
+        internal_addr,
+        "GET",
+        "/internal/v1/functions",
+        Some(ADMIN_KEY),
+        None,
+    );
     assert_eq!(st, 200, "body={internal_rb}");
     let rb_parts = internal_function_items(&internal_rb);
     assert_eq!(rb_parts.len(), 2, "body={internal_rb}");
@@ -835,6 +896,7 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
         .find(|p| p.contains(r#""revision":1"#))
         .expect("rev 1 after rollback");
     assert!(rb_rev1.contains(r#""current":true"#), "{rb_rev1}");
+    assert_eq!(extract_u64_field(rb_rev1, "queue_object_id"), q1);
     assert!(rb_rev1.contains(r#""min_replicas":3"#), "{rb_rev1}");
     assert!(rb_rev1.contains(r#""buffer_replicas":2"#), "{rb_rev1}");
     let rb_rev2 = rb_parts
@@ -842,6 +904,7 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
         .find(|p| p.contains(r#""revision":2"#))
         .expect("rev 2 after rollback");
     assert!(rb_rev2.contains(r#""current":false"#), "{rb_rev2}");
+    assert_eq!(extract_u64_field(rb_rev2, "queue_object_id"), q2);
     assert!(rb_rev2.contains(r#""min_replicas":0"#), "{rb_rev2}");
     assert!(rb_rev2.contains(r#""buffer_replicas":0"#), "{rb_rev2}");
 
@@ -863,17 +926,17 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     );
     assert_eq!(st, 404);
 
-    // Later new revision after rollback is 3, not 2 (and matches next_revision).
+    // Later new revision after rollback is 3, not 2; expected_revision matches current revision (1).
     let (st, v3_body) = send(
         addr,
         "PATCH",
         "/v1/functions/rev-fn",
         Some(&key_a),
-        Some(r#"{"image":"registry.local/rev:v3","queue_object_id":1003,"expected_revision":3}"#),
+        Some(r#"{"image":"registry.local/rev:v3","expected_revision":1}"#),
     );
     assert_eq!(st, 200, "body={v3_body}");
     assert!(v3_body.contains(r#""revision":3"#), "body={v3_body}");
-    assert!(v3_body.contains(r#""next_revision":4"#), "body={v3_body}");
+    assert!(!v3_body.contains("next_revision"), "body={v3_body}");
 
     // 9. Retire: refuses current (400), removes remembered (200), 404 for unknown.
     let (st, err_cur) = send(
@@ -903,47 +966,32 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     );
     assert_eq!(st, 404);
 
-    // Changing only spec_digest triggers a new revision (refused without a new queue, succeeds with one).
-    let (st, _) = send(
+    // Changing only spec_digest triggers a new revision with auto-provisioned queue.
+    let (st, v4_body) = send(
         addr,
         "PATCH",
         "/v1/functions/rev-fn",
         Some(&key_a),
         Some(r#"{"spec_digest":"sha256:rev4"}"#),
     );
-    assert_eq!(st, 400);
-    let (st, v4_body) = send(
-        addr,
-        "PATCH",
-        "/v1/functions/rev-fn",
-        Some(&key_a),
-        Some(r#"{"spec_digest":"sha256:rev4","queue_object_id":1004}"#),
-    );
     assert_eq!(st, 200, "body={v4_body}");
     assert!(v4_body.contains(r#""revision":4"#), "body={v4_body}");
-    assert!(
-        v4_body.contains(r#""spec_digest":"sha256:rev4""#),
-        "body={v4_body}"
-    );
+    assert!(!v4_body.contains("spec_digest"), "body={v4_body}");
     assert!(
         v4_body.contains(r#""image":"registry.local/rev:v3""#),
         "body={v4_body}"
     );
-
-    // Changing only queue_object_id creates a new revision, and a retired revision's queue (1002)
-    // may be reused.
-    let (st, v5_body) = send(
-        addr,
-        "PATCH",
-        "/v1/functions/rev-fn",
-        Some(&key_a),
-        Some(r#"{"queue_object_id":1002}"#),
+    let (st, internal_v4) = send(
+        internal_addr,
+        "GET",
+        "/internal/v1/functions",
+        Some(ADMIN_KEY),
+        None,
     );
-    assert_eq!(st, 200, "body={v5_body}");
-    assert!(v5_body.contains(r#""revision":5"#), "body={v5_body}");
+    assert_eq!(st, 200, "body={internal_v4}");
     assert!(
-        v5_body.contains(r#""queue_object_id":1002"#),
-        "body={v5_body}"
+        internal_v4.contains(r#""spec_digest":"sha256:rev4""#),
+        "body={internal_v4}"
     );
 
     // Unknown subpaths still return 404.
@@ -958,10 +1006,9 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     }
 
     // 10. Cap: 17th retained revision is refused with 400.
-    // Currently rev-fn has 4 retained revisions (1, 3, 4, 5); create 12 more -> 16 total.
-    for i in 0..12u64 {
-        let q = 2000 + i;
-        let payload = format!(r#"{{"image":"registry.local/rev:c{i}","queue_object_id":{q}}}"#);
+    // Currently rev-fn has 3 retained revisions (1, 3, 4); create 13 more -> 16 total.
+    for i in 0..13u64 {
+        let payload = format!(r#"{{"image":"registry.local/rev:c{i}"}}"#);
         let (st, body) = send(
             addr,
             "PATCH",
@@ -976,7 +1023,7 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
         "PATCH",
         "/v1/functions/rev-fn",
         Some(&key_a),
-        Some(r#"{"image":"registry.local/rev:too-many","queue_object_id":9999}"#),
+        Some(r#"{"image":"registry.local/rev:too-many"}"#),
     );
     assert_eq!(st, 400, "expected 400 on 17th revision, body={cap_body}");
     assert!(cap_body.contains("retire"), "body={cap_body}");
@@ -992,7 +1039,7 @@ fn revision_subroutes_methods_validation_auth_and_admin_tenant() {
         "POST",
         "/v1/functions",
         Some(&key_a),
-        Some(r#"{"name":"rev-fn","image":"registry.local/rev:v1","queue_object_id":1001}"#),
+        Some(r#"{"name":"rev-fn","image":"registry.local/rev:v1"}"#),
     );
     assert_eq!(st, 201);
     let (st, _) = send(
@@ -1000,7 +1047,7 @@ fn revision_subroutes_methods_validation_auth_and_admin_tenant() {
         "PATCH",
         "/v1/functions/rev-fn",
         Some(&key_a),
-        Some(r#"{"image":"registry.local/rev:v2","queue_object_id":1002}"#),
+        Some(r#"{"image":"registry.local/rev:v2"}"#),
     );
     assert_eq!(st, 200);
 
@@ -1316,9 +1363,9 @@ impl ReplicaHarness {
             r#"{{"tenant_id":{tenant_id},"name":"{name}","revision":{revision},"desired_replicas":{desired},"sample":{{"queued":5,"in_flight":2,"oldest_queued_age_ms":120,"sampled_at_unix_ms":1700000000123}}}}"#
         );
         send(
-            self.api.local_addr(),
+            self.api.internal_addr(),
             "POST",
-            "/v1/internal/functions/scale",
+            "/internal/v1/functions/scale",
             Some(ADMIN_KEY),
             Some(&body),
         )
@@ -1339,10 +1386,8 @@ fn scale_creates_function_jobs_reports_status_and_is_idempotent() {
             r#"{{
                 "name":"infer",
                 "spec_digest":"{SPEC_HEX_A}",
-                "queue_object_id":500,
-                "shape_class":3,
-                "cpu_millis":1500,
-                "memory_mib":1024,
+                "vcpus":1.5,
+                "ram_mib":1024,
                 "tier":"on-demand",
                 "runtime":"rvisor",
                 "target_concurrency":2,
@@ -1420,7 +1465,7 @@ fn scale_creates_function_jobs_reports_status_and_is_idempotent() {
         assert_eq!(req.tenant_id, 1);
         assert_eq!(req.flags.tier(), Ok(JobTier::OnDemand));
         assert_eq!(req.runtime, JobRuntime::Rvisor);
-        assert_eq!(req.shape_class, 3);
+        assert_eq!(req.shape_class, 0);
         assert_eq!(req.cpu_millis, 1500);
         assert_eq!(req.memory_mib, 1024);
         assert_eq!(req.spec_digest, [0xAA; 32]);
@@ -1497,7 +1542,7 @@ fn scale_down_stops_newest_and_replaces_exited_replicas() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"pool","spec_digest":"{SPEC_HEX_A}","queue_object_id":501,"min_replicas":0,"max_replicas":8}}"#
+            r#"{{"name":"pool","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":8}}"#
         )),
     );
     assert_eq!(st, 201);
@@ -1561,7 +1606,7 @@ fn clamping_independent_revisions_and_rollback_min_replicas() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"multi","spec_digest":"{SPEC_HEX_A}","queue_object_id":601,"min_replicas":2,"max_replicas":3}}"#
+            r#"{{"name":"multi","spec_digest":"{SPEC_HEX_A}","min_replicas":2,"max_replicas":3}}"#
         )),
     );
     assert_eq!(st, 201);
@@ -1591,9 +1636,7 @@ fn clamping_independent_revisions_and_rollback_min_replicas() {
         "PATCH",
         "/v1/functions/multi",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":602}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200);
 
@@ -1670,7 +1713,7 @@ fn retire_and_delete_stop_replicas_and_preserve_state_on_stop_failure() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"clean","spec_digest":"{SPEC_HEX_A}","queue_object_id":701}}"#
+            r#"{{"name":"clean","spec_digest":"{SPEC_HEX_A}"}}"#
         )),
     );
     assert_eq!(st, 201);
@@ -1679,9 +1722,7 @@ fn retire_and_delete_stop_replicas_and_preserve_state_on_stop_failure() {
         "PATCH",
         "/v1/functions/clean",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":702}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200);
 
@@ -1704,7 +1745,7 @@ fn retire_and_delete_stop_replicas_and_preserve_state_on_stop_failure() {
     let (st, check) = send(addr, "GET", "/v1/functions/clean", Some(&h.key_a), None);
     assert_eq!(st, 200);
     assert!(
-        check.contains(r#""queue_object_id":701"#),
+        check.contains(r#""revision":1"#),
         "rev 1 must remain: {check}"
     );
 
@@ -1747,6 +1788,7 @@ fn retire_and_delete_stop_replicas_and_preserve_state_on_stop_failure() {
 fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
     let h = ReplicaHarness::start();
     let addr = h.api.local_addr();
+    let internal_addr = h.api.internal_addr();
 
     // Pool without spec_digest (image only): scale up returns 409 missing_spec_digest.
     let (st, _) = send(
@@ -1754,7 +1796,7 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
         "POST",
         "/v1/functions",
         Some(&h.key_a),
-        Some(r#"{"name":"no-spec","image":"registry.local/img:v1","queue_object_id":801}"#),
+        Some(r#"{"name":"no-spec","image":"registry.local/img:v1"}"#),
     );
     assert_eq!(st, 201);
     let (st, body) = h.scale(1, "no-spec", 1, 1);
@@ -1809,22 +1851,35 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
         r#"{"tenant_id":1,"name":"no-spec","revision":1,"desired_replicas":0}"#,
     ] {
         let (st, body) = send(
-            addr,
+            internal_addr,
             "POST",
-            "/v1/internal/functions/scale",
+            "/internal/v1/functions/scale",
             Some(ADMIN_KEY),
             Some(bad_scale),
         );
         assert_eq!(st, 400, "bad_scale={bad_scale}, body={body}");
     }
 
-    // Non-internal callers cannot post scale (401 unauth, 403 tenant key, 403 signer token).
+    // Removed public /v1/internal/functions/scale returns 404 on the public listener.
     let scale_payload = r#"{"tenant_id":1,"name":"no-spec","revision":1,"desired_replicas":0,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":1}}"#;
     assert_eq!(
         send(
             addr,
             "POST",
             "/v1/internal/functions/scale",
+            Some(ADMIN_KEY),
+            Some(scale_payload),
+        )
+        .0,
+        404
+    );
+
+    // Non-internal callers cannot post scale (401 unauth, 403 tenant key, 403 signer token).
+    assert_eq!(
+        send(
+            internal_addr,
+            "POST",
+            "/internal/v1/functions/scale",
             None,
             Some(scale_payload)
         )
@@ -1833,9 +1888,9 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
     );
     assert_eq!(
         send(
-            addr,
+            internal_addr,
             "POST",
-            "/v1/internal/functions/scale",
+            "/internal/v1/functions/scale",
             Some(&h.key_a),
             Some(scale_payload),
         )
@@ -1844,9 +1899,9 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
     );
     assert_eq!(
         send(
-            addr,
+            internal_addr,
             "POST",
-            "/v1/internal/functions/scale",
+            "/internal/v1/functions/scale",
             Some(SIGNER_TOKEN),
             Some(scale_payload),
         )
@@ -1854,7 +1909,7 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
         403
     );
 
-    // Method & route guards on /status and /internal/functions/scale.
+    // Method & route guards on /status and /internal/v1/functions/scale.
     let (st, hdrs, _) = send_raw(
         addr,
         "POST",
@@ -1866,9 +1921,9 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
     assert_eq!(header_value(&hdrs, "allow"), Some("GET, HEAD"));
 
     let (st, hdrs, _) = send_raw(
-        addr,
+        internal_addr,
         "GET",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         None,
     );
@@ -1894,7 +1949,7 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"bad-mc","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"target_concurrency":4,"max_concurrency":3}}"#
+            r#"{{"name":"bad-mc","spec_digest":"{SPEC_HEX_A}","target_concurrency":4,"max_concurrency":3}}"#
         )),
     );
     assert_eq!(st, 400, "body={body}");
@@ -1905,7 +1960,7 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"omitted-mc","spec_digest":"{SPEC_HEX_A}","queue_object_id":803,"target_concurrency":5}}"#
+            r#"{{"name":"omitted-mc","spec_digest":"{SPEC_HEX_A}","target_concurrency":5}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1943,7 +1998,13 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
     assert!(body.contains(r#""max_concurrency":12"#), "body={body}");
 
     // Internal discovery includes max_concurrency.
-    let (st, internal) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
+    let (st, internal) = send(
+        internal_addr,
+        "GET",
+        "/internal/v1/functions",
+        Some(ADMIN_KEY),
+        None,
+    );
     assert_eq!(st, 200, "body={internal}");
     assert!(
         internal.contains(r#""max_concurrency":12"#),
@@ -1957,7 +2018,7 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
         "/v1/functions",
         Some(ADMIN_KEY),
         Some(&format!(
-            r#"{{"name":"bare-scale","runtime":"bare","spec_digest":"{SPEC_HEX_A}","queue_object_id":804}}"#
+            r#"{{"name":"bare-scale","runtime":"bare","spec_digest":"{SPEC_HEX_A}"}}"#
         )),
     );
     assert_eq!(st, 201);
@@ -1980,12 +2041,11 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
         "POST",
         "/v1/sandboxes",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"kind":"function","spec_digest":"{SPEC_HEX_A}"}}"#
-        )),
+        Some(r#"{"kind":"function"}"#),
     );
     assert_eq!(st, 501, "body={body}");
-    assert!(body.contains("JobKind::Function"), "body={body}");
+    assert!(body.contains("unsupported_job_kind"), "body={body}");
+    assert!(body.contains("function"), "body={body}");
 }
 
 fn send_notify_written(
@@ -2063,7 +2123,7 @@ fn rollback_racing_retire_waits_for_retire_and_sees_404() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"race-retire","spec_digest":"{SPEC_HEX_A}","queue_object_id":911,"min_replicas":1,"max_replicas":4}}"#
+            r#"{{"name":"race-retire","spec_digest":"{SPEC_HEX_A}","min_replicas":1,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -2078,9 +2138,7 @@ fn rollback_racing_retire_waits_for_retire_and_sees_404() {
         "PATCH",
         "/v1/functions/race-retire",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":912}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "body={body}");
 
@@ -2151,7 +2209,7 @@ fn rollback_racing_retire_waits_for_retire_and_sees_404() {
     assert_eq!(st, 200, "body={fn_body}");
     assert!(fn_body.contains(r#""revision":2"#), "body={fn_body}");
     assert!(
-        !fn_body.contains(r#""queue_object_id":911"#),
+        !fn_body.contains(r#""revision":1"#),
         "rev 1 must be retired: {fn_body}"
     );
 }
@@ -2160,6 +2218,7 @@ fn rollback_racing_retire_waits_for_retire_and_sees_404() {
 fn scale_to_zero_racing_rollback_never_leaves_current_below_min_replicas() {
     let h = ReplicaHarness::start();
     let addr = h.api.local_addr();
+    let internal_addr = h.api.internal_addr();
 
     let (st, body) = send(
         addr,
@@ -2167,7 +2226,7 @@ fn scale_to_zero_racing_rollback_never_leaves_current_below_min_replicas() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"race-scale","spec_digest":"{SPEC_HEX_A}","queue_object_id":921,"min_replicas":2,"max_replicas":4}}"#
+            r#"{{"name":"race-scale","spec_digest":"{SPEC_HEX_A}","min_replicas":2,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -2182,9 +2241,7 @@ fn scale_to_zero_racing_rollback_never_leaves_current_below_min_replicas() {
         "PATCH",
         "/v1/functions/race-scale",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":922}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "body={body}");
 
@@ -2194,9 +2251,9 @@ fn scale_to_zero_racing_rollback_never_leaves_current_below_min_replicas() {
     let scale_handle = thread::spawn(move || {
         let body = r#"{"tenant_id":1,"name":"race-scale","revision":1,"desired_replicas":0,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":1700000000500}}"#;
         send(
-            addr,
+            internal_addr,
             "POST",
-            "/v1/internal/functions/scale",
+            "/internal/v1/functions/scale",
             Some(ADMIN_KEY),
             Some(body),
         )
@@ -2277,7 +2334,7 @@ fn patch_target_concurrency_preserves_higher_max_concurrency() {
         "/v1/functions",
         Some(&key_a),
         Some(&format!(
-            r#"{{"name":"conc","spec_digest":"{SPEC_HEX_A}","queue_object_id":931,"target_concurrency":2,"max_concurrency":10}}"#
+            r#"{{"name":"conc","spec_digest":"{SPEC_HEX_A}","target_concurrency":2,"max_concurrency":10}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -2493,6 +2550,7 @@ fn retried_scale_after_dropped_log_reply_deduplicates_and_tracks_job() {
     .with_tenants(tenants);
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let internal_addr = api.internal_addr();
 
     let (st, body) = send(
         addr,
@@ -2500,7 +2558,7 @@ fn retried_scale_after_dropped_log_reply_deduplicates_and_tracks_job() {
         "/v1/functions",
         Some(&key_a),
         Some(&format!(
-            r#"{{"name":"retry-slot","spec_digest":"{SPEC_HEX_A}","queue_object_id":941,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"retry-slot","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -2510,9 +2568,9 @@ fn retried_scale_after_dropped_log_reply_deduplicates_and_tracks_job() {
     // Intercept AppendCreate: the log commits the job, then the proxy drops the reply.
     proxy.drop_create_reply.store(true, Ordering::Release);
     let (st, err_body) = send(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(scale_one),
     );
@@ -2536,9 +2594,9 @@ fn retried_scale_after_dropped_log_reply_deduplicates_and_tracks_job() {
     // Repeat succeeds with the same slot request id, deduplicating to the existing job.
     proxy.drop_create_reply.store(false, Ordering::Release);
     let (st, ok_body) = send(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(scale_one),
     );
@@ -2588,9 +2646,9 @@ fn retried_scale_after_dropped_log_reply_deduplicates_and_tracks_job() {
     // Scaling to 2 advances to the next slot and creates one new job.
     let scale_two = r#"{"tenant_id":1,"name":"retry-slot","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000002000}}"#;
     let (st, two_body) = send(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(scale_two),
     );
@@ -2618,6 +2676,7 @@ fn rollback_does_not_switch_on_quota_full_log_failure_or_missing_spec() {
     .with_tenants(tenants);
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let internal_addr = api.internal_addr();
 
     // 1. Quota full: rev 2 holds 1 live job out of max_concurrent_jobs=2; rolling back to rev 1
     //    with min_replicas=2 creates 1 replica then hits 403 quota_exceeded and leaves rev 2 current.
@@ -2627,7 +2686,7 @@ fn rollback_does_not_switch_on_quota_full_log_failure_or_missing_spec() {
         "/v1/functions",
         Some(&key_a),
         Some(&format!(
-            r#"{{"name":"quota-rb","spec_digest":"{SPEC_HEX_A}","queue_object_id":951,"min_replicas":2,"max_replicas":4}}"#
+            r#"{{"name":"quota-rb","spec_digest":"{SPEC_HEX_A}","min_replicas":2,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -2636,9 +2695,7 @@ fn rollback_does_not_switch_on_quota_full_log_failure_or_missing_spec() {
         "PATCH",
         "/v1/functions/quota-rb",
         Some(&key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":952}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "body={body}");
 
@@ -2654,9 +2711,9 @@ fn rollback_does_not_switch_on_quota_full_log_failure_or_missing_spec() {
     assert_eq!(st, 200);
     let scale_rev2 = r#"{"tenant_id":1,"name":"quota-rb","revision":2,"desired_replicas":1,"sample":{"queued":1,"in_flight":0,"oldest_queued_age_ms":5,"sampled_at_unix_ms":1700000010000}}"#;
     let (st, body) = send(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(scale_rev2),
     );
@@ -2770,7 +2827,7 @@ fn rollback_does_not_switch_on_quota_full_log_failure_or_missing_spec() {
         "/v1/functions",
         Some(&key_a),
         Some(
-            r#"{"name":"nospec-rb","image":"registry.local/nospec:v1","queue_object_id":953,"min_replicas":1,"max_replicas":4}"#,
+            r#"{"name":"nospec-rb","image":"registry.local/nospec:v1","min_replicas":1,"max_replicas":4}"#,
         ),
     );
     assert_eq!(st, 201, "body={body}");
@@ -2779,9 +2836,7 @@ fn rollback_does_not_switch_on_quota_full_log_failure_or_missing_spec() {
         "PATCH",
         "/v1/functions/nospec-rb",
         Some(&key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":954}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "body={body}");
 
@@ -2843,6 +2898,7 @@ fn dedup_to_exited_replica_advances_slot_and_creates_live_replacement() {
     .with_tenants(tenants);
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let internal_addr = api.internal_addr();
 
     let (st, body) = send(
         addr,
@@ -2850,7 +2906,7 @@ fn dedup_to_exited_replica_advances_slot_and_creates_live_replacement() {
         "/v1/functions",
         Some(&key_a),
         Some(&format!(
-            r#"{{"name":"exited-dedup","spec_digest":"{SPEC_HEX_A}","queue_object_id":961,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"exited-dedup","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -2860,9 +2916,9 @@ fn dedup_to_exited_replica_advances_slot_and_creates_live_replacement() {
     // First create commits job 0:1 in the log, then the proxy drops the reply.
     proxy.drop_create_reply.store(true, Ordering::Release);
     let (st, err_body) = send(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(scale_one),
     );
@@ -2896,9 +2952,9 @@ fn dedup_to_exited_replica_advances_slot_and_creates_live_replacement() {
     // Retry hits dedup on the exited job, skips that slot, and spawns a fresh live job.
     proxy.drop_create_reply.store(false, Ordering::Release);
     let (st, ok_body) = send(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(scale_one),
     );
@@ -2959,6 +3015,7 @@ fn expired_slot_request_id_advances_slot_and_bounds_retries() {
     .with_tenants(tenants);
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let internal_addr = api.internal_addr();
 
     let (st, body) = send(
         addr,
@@ -2966,7 +3023,7 @@ fn expired_slot_request_id_advances_slot_and_bounds_retries() {
         "/v1/functions",
         Some(&key_a),
         Some(&format!(
-            r#"{{"name":"expired-slot","spec_digest":"{SPEC_HEX_A}","queue_object_id":965,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"expired-slot","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -2977,9 +3034,9 @@ fn expired_slot_request_id_advances_slot_and_bounds_retries() {
     proxy.shorten_next_deadline.store(true, Ordering::Release);
     proxy.drop_create_reply.store(true, Ordering::Release);
     let (st, err_body) = send(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(scale_one),
     );
@@ -2991,9 +3048,9 @@ fn expired_slot_request_id_advances_slot_and_bounds_retries() {
     // for slot 0 and accepts slot 1 with a fresh request id.
     proxy.drop_create_reply.store(false, Ordering::Release);
     let (st, ok_body) = send(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(scale_one),
     );
@@ -3035,9 +3092,9 @@ fn expired_slot_request_id_advances_slot_and_bounds_retries() {
     proxy.expire_all_creates.store(true, Ordering::Release);
     let scale_two = r#"{"tenant_id":1,"name":"expired-slot","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000031000}}"#;
     let (st, bound_body) = send(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(scale_two),
     );
@@ -3081,7 +3138,7 @@ fn rollback_composes_with_exited_dedup_and_expired_slot() {
         "/v1/functions",
         Some(&key_a),
         Some(&format!(
-            r#"{{"name":"compose-rb","spec_digest":"{SPEC_HEX_A}","queue_object_id":971,"min_replicas":1,"max_replicas":4}}"#
+            r#"{{"name":"compose-rb","spec_digest":"{SPEC_HEX_A}","min_replicas":1,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -3090,9 +3147,7 @@ fn rollback_composes_with_exited_dedup_and_expired_slot() {
         "PATCH",
         "/v1/functions/compose-rb",
         Some(&key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":972}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "body={body}");
 

@@ -16,11 +16,11 @@ use super::parsers::{api_error, parse_error_envelope, required_bool, required_st
 use super::types::ApiClientError;
 
 // ===========================================================================
-// 4b. `ServiceAuthFeed`: `GET /v1/internal/ingress/service-auth` Poller (Issue 278)
+// 4b. `ServiceAuthFeed`: `GET /internal/v1/ingress/service-auth` Poller (Issue 278)
 // ===========================================================================
 
 /// `GET <path>?service_id=<id>`: the API's hashed tokens and `auth_required` for one service.
-pub const SERVICE_AUTH_SNAPSHOT_PATH: &str = "/v1/internal/ingress/service-auth";
+pub const SERVICE_AUTH_SNAPSHOT_PATH: &str = "/internal/v1/ingress/service-auth";
 
 /// The only `token_hash` scheme this router can check.
 pub const SERVICE_TOKEN_HASH_SCHEME: &str = "rvisor-service-token-v1";

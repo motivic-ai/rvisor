@@ -1,7 +1,7 @@
 //! Function-pool discovery and [`PoolAutoscaler`] reconciliation.
 //!
 //! Fetches the control plane's internal function registry snapshot from
-//! `GET /v1/internal/functions` on `rvisor-infra-api`, parses and validates every
+//! `GET /internal/v1/functions` on `rvisor-infra-api`, parses and validates every
 //! function record, and reconciles the managed subset of pools in [`PoolAutoscaler`].
 //!
 //! # Fail-Safe Invariants
@@ -27,7 +27,7 @@ use crate::json::{JsonValue, parse_json_with_max_depth};
 use crate::pool_scaler::{PoolAutoscaler, PoolScalerConfig, PoolSpec};
 
 /// Internal API path serving the active function registry snapshot.
-pub const FUNCTIONS_DISCOVERY_PATH: &str = "/v1/internal/functions";
+pub const FUNCTIONS_DISCOVERY_PATH: &str = "/internal/v1/functions";
 
 /// Default TCP connect timeout when contacting `rvisor-infra-api`.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -194,7 +194,7 @@ impl From<FunctionDiscoveryError> for AutoscalerError {
     }
 }
 
-/// One function record returned by `GET /v1/internal/functions`.
+/// One function record returned by `GET /internal/v1/functions`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredFunction {
     pub name: String,
@@ -276,7 +276,7 @@ pub struct FunctionSyncReport {
     pub removed: usize,
 }
 
-/// Client that polls `GET /v1/internal/functions` and reconciles [`PoolAutoscaler`].
+/// Client that polls `GET /internal/v1/functions` and reconciles [`PoolAutoscaler`].
 #[derive(Clone, Debug)]
 pub struct FunctionDiscoveryClient {
     config: FunctionDiscoveryConfig,
@@ -329,7 +329,7 @@ impl FunctionDiscoveryClient {
             .collect()
     }
 
-    /// Fetch and parse a fresh snapshot from `GET /v1/internal/functions`.
+    /// Fetch and parse a fresh snapshot from `GET /internal/v1/functions`.
     pub fn fetch(&self) -> Result<Vec<DiscoveredFunction>, FunctionDiscoveryError> {
         self.config.validate()?;
         let body = http_get_functions(&self.config)?;
@@ -440,7 +440,7 @@ pub(crate) fn error_body_preview(body: &[u8]) -> String {
     http_util::error_body_preview(body)
 }
 
-/// Perform a bounded HTTP/1.1 `GET /v1/internal/functions` request.
+/// Perform a bounded HTTP/1.1 `GET /internal/v1/functions` request.
 fn http_get_functions(config: &FunctionDiscoveryConfig) -> Result<Vec<u8>, FunctionDiscoveryError> {
     let resp = http_request(
         config,
@@ -495,7 +495,7 @@ pub(crate) fn http_request(
     })
 }
 
-/// Parse the JSON body of `GET /v1/internal/functions` into validated [`DiscoveredFunction`]s.
+/// Parse the JSON body of `GET /internal/v1/functions` into validated [`DiscoveredFunction`]s.
 ///
 /// Uses [`crate::json::parse_json`] with exact 64-bit integer preservation so full 64-bit
 /// identifiers (`tenant_id`, `queue_object_id`, timestamps) never lose precision through `f64`.

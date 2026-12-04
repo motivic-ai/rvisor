@@ -262,7 +262,7 @@ fn api_ingress_directory_caching_version_invalidation_and_fail_closed_errors() {
 
     let server = MockApiServer::start(Arc::new(move |req| {
         assert_eq!(req.method, "GET");
-        assert_eq!(req.path, "/v1/ingress/lookup");
+        assert_eq!(req.path, "/internal/v1/ingress/lookup");
         assert_eq!(req.header("authorization"), Some("Bearer edge-dir-token"));
         calls_bg.fetch_add(1, Ordering::AcqRel);
         let ver = ver_bg.load(Ordering::Acquire);
@@ -527,7 +527,7 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
     let phase_bg = Arc::clone(&phase);
 
     let server = MockApiServer::start(Arc::new(move |req| {
-        assert_eq!(req.path, "/v1/ingress/lookup");
+        assert_eq!(req.path, "/internal/v1/ingress/lookup");
         let p = phase_bg.load(Ordering::Acquire);
         let body = match p {
             1 => {
@@ -750,7 +750,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 lookup_calls_bg.fetch_add(1, Ordering::AcqRel);
                 let host = req.query_param("host").unwrap_or_default();
                 let ver = hub_bg.version();
@@ -769,7 +769,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
                     )
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 assert_eq!(
                     req.header("authorization"),
                     Some("Bearer internal-wake-tok")
@@ -793,7 +793,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
                 let ver = hub_bg.version();
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 assert_eq!(
                     req.header("authorization"),
                     Some("Bearer internal-wake-tok")
@@ -919,7 +919,7 @@ fn acme_http01_server_backed_live_by_api_ingress_directory() {
     let api_server = MockApiServer::start(Arc::new(move |req| {
         assert_eq!(req.method, "GET");
         api_hits_bg.fetch_add(1, Ordering::AcqRel);
-        if req.path == "/v1/ingress/acme/app.custom.example/tok_live_98765" {
+        if req.path == "/internal/v1/ingress/acme/app.custom.example/tok_live_98765" {
             MockHttpResponse::json(
                 200,
                 "OK",
@@ -1077,7 +1077,7 @@ fn async_remote_signer_pool_parallel_throughput_prefix_validation_backpressure_r
         }
 
         match (req.method.as_str(), req.path.as_str()) {
-            ("POST", "/v1/internal/ingress/sign") => {
+            ("POST", "/internal/v1/ingress/sign") => {
                 let now_active = active_bg.fetch_add(1, Ordering::AcqRel) + 1;
                 max_conc_bg.fetch_max(now_active, Ordering::AcqRel);
                 total_bg.fetch_add(1, Ordering::AcqRel);
@@ -1105,7 +1105,7 @@ fn async_remote_signer_pool_parallel_throughput_prefix_validation_backpressure_r
                 let sig_b64 = base64_encode(&sig);
                 MockHttpResponse::json(200, "OK", format!(r#"{{"signature_b64":"{sig_b64}"}}"#))
             }
-            ("POST", "/v1/internal/ingress/certs/fetch") => {
+            ("POST", "/internal/v1/ingress/certs/fetch") => {
                 let priv_b64 = base64_encode(PRIV_KEY_SECRET);
                 MockHttpResponse::json(
                     200,
@@ -1405,7 +1405,7 @@ fn lookup_network_alias_resolves_job_id_and_handles_404_and_auth() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         assert_eq!(req.method, "GET");
-        assert_eq!(req.path, "/v1/internal/aliases");
+        assert_eq!(req.path, "/internal/v1/aliases");
         if req.header("authorization") != Some("Bearer alias-secret") {
             return MockHttpResponse::json(401, "Unauthorized", r#"{"error":"unauthorized"}"#);
         }
@@ -1457,7 +1457,7 @@ fn wakeup_service_serializes_queued_wait_false_and_clamps_timeout_ms() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         assert_eq!(req.method, "POST");
-        assert_eq!(req.path, "/v1/internal/ingress/wakeup");
+        assert_eq!(req.path, "/internal/v1/ingress/wakeup");
         seen_bg
             .lock()
             .unwrap()
@@ -1546,7 +1546,7 @@ fn wakeup_service_rejects_200_missing_version_and_non_integer_version() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         assert_eq!(req.method, "POST");
-        assert_eq!(req.path, "/v1/internal/ingress/wakeup");
+        assert_eq!(req.path, "/internal/v1/ingress/wakeup");
         match phase_bg.fetch_add(1, Ordering::AcqRel) {
             0 => MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 5),
             1 => MockHttpResponse::json(202, "Accepted", r#"{}"#),
@@ -1608,7 +1608,7 @@ fn scale_from_zero_wakeup_202_higher_version_reconciles_without_long_poll() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let ver = hub_bg.version();
                 let ep = ready_bg.load(Ordering::Acquire).then_some(backend_addr);
                 MockHttpResponse::json(
@@ -1617,13 +1617,13 @@ fn scale_from_zero_wakeup_202_higher_version_reconciles_without_long_poll() {
                     replica_pool_lookup_json("race.apps.rvisor.local", "svc-race", ver, ep),
                 )
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 // Replica became ready between the edge's last lookup (v10) and this POST (v11).
                 ready_bg.store(true, Ordering::Release);
                 hub_bg.set_version(11);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 11)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 // Never answer during the test (unblocks only when hub shuts down on Drop).
                 let _ = hub_bg.wait_after(u64::MAX, Duration::from_secs(30));
                 MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 11)
@@ -1684,7 +1684,7 @@ fn scale_from_zero_too_many_waiters_fallback_refreshes_and_serves() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let is_ready = ready_bg.load(Ordering::Acquire);
                 let ver = if is_ready { 31 } else { 30 };
                 let ep = is_ready.then_some(backend_addr);
@@ -1694,10 +1694,10 @@ fn scale_from_zero_too_many_waiters_fallback_refreshes_and_serves() {
                     replica_pool_lookup_json("tmw.apps.rvisor.local", "svc-tmw", ver, ep),
                 )
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 30)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 version_calls_bg.fetch_add(1, Ordering::AcqRel);
                 // Make replica ready once the edge hits the waiter cap so the fallback refresh finds it.
                 ready_bg.store(true, Ordering::Release);
@@ -1757,19 +1757,19 @@ fn scale_from_zero_wake_post_failure_fails_held_requests_immediately() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+            ("GET", "/internal/v1/ingress/lookup") => MockHttpResponse::json(
                 200,
                 "OK",
                 replica_pool_lookup_json("fail.apps.rvisor.local", "svc-fail", 50, None),
             ),
-            ("POST", "/v1/internal/ingress/wakeup") => MockHttpResponse::api_error(
+            ("POST", "/internal/v1/ingress/wakeup") => MockHttpResponse::api_error(
                 503,
                 "Service Unavailable",
                 "wakeup_rejected",
                 DEFAULT_DIRECTORY_EPOCH,
                 50,
             ),
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 version_calls_bg.fetch_add(1, Ordering::AcqRel);
                 MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 50)
             }
@@ -1861,7 +1861,7 @@ fn scale_from_zero_two_cold_services_share_single_version_long_poll() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 let ver = hub_bg.version();
                 match host.as_str() {
@@ -1892,12 +1892,12 @@ fn scale_from_zero_two_cold_services_share_single_version_long_poll() {
                     ),
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 wake_count_bg.fetch_add(1, Ordering::AcqRel);
                 let ver = hub_bg.version();
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -2000,7 +2000,7 @@ fn scale_from_zero_hold_deadline_times_out_and_unwatches_service() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let ver = hub_bg.version();
                 MockHttpResponse::json(
                     200,
@@ -2008,11 +2008,11 @@ fn scale_from_zero_hold_deadline_times_out_and_unwatches_service() {
                     replica_pool_lookup_json("timeout.apps.rvisor.local", "svc-timeout", ver, None),
                 )
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = hub_bg.version();
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -2088,7 +2088,7 @@ fn idle_edge_stops_sending_version_requests_after_served_and_timed_out_holds() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 let ver = hub_bg.version();
                 match host.as_str() {
@@ -2121,11 +2121,11 @@ fn idle_edge_stops_sending_version_requests_after_served_and_timed_out_holds() {
                     ),
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = hub_bg.version();
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -2305,7 +2305,7 @@ fn api_replica_wakeup_clamps_wait_to_max_wake_demand_ttl() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         assert_eq!(req.method, "POST");
-        assert_eq!(req.path, "/v1/internal/ingress/wakeup");
+        assert_eq!(req.path, "/internal/v1/ingress/wakeup");
         seen_bg
             .lock()
             .unwrap()
@@ -2555,7 +2555,7 @@ fn watcher_per_service_refreshed_at_survives_unrelated_lookup_version_bump() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 let ver = mock_version_bg.load(Ordering::Acquire);
                 match host.as_str() {
@@ -2581,11 +2581,11 @@ fn watcher_per_service_refreshed_at_survives_unrelated_lookup_version_bump() {
                     ),
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -2715,7 +2715,7 @@ fn scale_from_zero_stale_cache_already_ready_replica_reconciles_inline_without_v
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 let ver = mock_version_bg.load(Ordering::Acquire);
                 match host.as_str() {
@@ -2744,11 +2744,11 @@ fn scale_from_zero_stale_cache_already_ready_replica_reconciles_inline_without_v
                     ),
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 version_calls_bg.fetch_add(1, Ordering::AcqRel);
                 let ver = mock_version_bg.load(Ordering::Acquire);
                 MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, ver)
@@ -2958,7 +2958,7 @@ fn stale_lookup_does_not_downgrade_pool_or_cache() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 match host.as_str() {
                     "same.apps.rvisor.local" => {
@@ -3042,10 +3042,10 @@ fn stale_lookup_does_not_downgrade_pool_or_cache() {
                     ),
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 11)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 11)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
@@ -3238,7 +3238,7 @@ fn refresh_bypasses_concurrently_written_stale_cache_entry() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 if intercept_bg.load(Ordering::Acquire) {
                     let is_first = {
@@ -3272,7 +3272,7 @@ fn refresh_bypasses_concurrently_written_stale_cache_entry() {
                     replica_pool_lookup_json(&host, "svc-bypass", 10, None),
                 )
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 MockHttpResponse::version_ok(DEFAULT_DIRECTORY_EPOCH, 11)
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
@@ -3364,7 +3364,7 @@ fn transient_lookup_failure_after_version_bump_retries_without_advancing_after()
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 lookup_calls_bg.fetch_add(1, Ordering::AcqRel);
                 if fail_503_bg.swap(false, Ordering::AcqRel) {
                     saw_503_bg.signal_arrived();
@@ -3386,11 +3386,11 @@ fn transient_lookup_failure_after_version_bump_retries_without_advancing_after()
                     ),
                 )
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -3526,7 +3526,7 @@ fn inline_refresh_transient_failure_still_retries_and_releases_hold() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let n = lookup_calls_bg.fetch_add(1, Ordering::AcqRel);
                 if n == 1 {
                     // Lookup #1 is the inline refresh inside `ensure_replica`.
@@ -3553,11 +3553,11 @@ fn inline_refresh_transient_failure_still_retries_and_releases_hold() {
                     ),
                 )
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let _ = lookups_at_poll_bg.compare_exchange(
                     0,
                     lookup_calls_bg.load(Ordering::Acquire),
@@ -3685,7 +3685,7 @@ fn poll_parked_above_later_lower_refreshed_at_restarts_immediately() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 match host.as_str() {
                     "b.apps.rvisor.local" => {
@@ -3726,11 +3726,11 @@ fn poll_parked_above_later_lower_refreshed_at_restarts_immediately() {
                     ),
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -3845,12 +3845,12 @@ fn immediate_non_advancing_version_poll_does_not_spin() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+            ("GET", "/internal/v1/ingress/lookup") => MockHttpResponse::json(
                 200,
                 "OK",
                 replica_pool_lookup_json("spin.apps.rvisor.local", "svc-spin", 5, None),
             ),
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 if calls_bg.fetch_add(1, Ordering::AcqRel) == 0 {
                     first_gate_bg.signal_arrived();
                 }
@@ -3909,12 +3909,12 @@ fn watcher_stop_aborts_parked_long_poll_promptly() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+            ("GET", "/internal/v1/ingress/lookup") => MockHttpResponse::json(
                 200,
                 "OK",
                 replica_pool_lookup_json("stop.apps.rvisor.local", "svc-stop", 1, None),
             ),
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -3972,7 +3972,7 @@ fn wakeup_sub_millisecond_wait_rounds_up_to_one_ms() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 bodies_bg
                     .lock()
                     .unwrap()
@@ -4179,7 +4179,7 @@ fn failing_service_does_not_starve_other_watched_service() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 match host.as_str() {
                     "x-starve.apps.rvisor.local" => {
@@ -4220,11 +4220,11 @@ fn failing_service_does_not_starve_other_watched_service() {
                     _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = hub_bg.version();
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -4405,7 +4405,7 @@ fn retry_is_not_delayed_by_parked_poll() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 match host.as_str() {
                     "z-parked.apps.rvisor.local" => MockHttpResponse::json(
@@ -4442,10 +4442,10 @@ fn retry_is_not_delayed_by_parked_poll() {
                     _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 1)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -4578,7 +4578,7 @@ fn needs_retry_service_excluded_from_poll_after_and_version_bump_refresh() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 match host.as_str() {
                     "x-oldref.apps.rvisor.local" => {
@@ -4619,11 +4619,11 @@ fn needs_retry_service_excluded_from_poll_after_and_version_bump_refresh() {
                     _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = mock_version_bg.load(Ordering::Acquire);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -4783,7 +4783,7 @@ fn api_restart_reconciles_cached_service_and_resets_directory() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 let is_restarted = epoch_bg.get() != DEFAULT_DIRECTORY_EPOCH_U64;
                 let ep_hex = epoch_bg.hex();
@@ -4895,7 +4895,7 @@ fn api_restart_releases_watched_cold_service_hold() {
         let is_restarted = epoch_bg.get() != DEFAULT_DIRECTORY_EPOCH_U64;
         let ep_hex = epoch_bg.hex();
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let ver = if is_restarted { hub_bg.version() } else { 40 };
                 let rep = (is_restarted && ready_bg.load(Ordering::Acquire))
                     .then_some(("job-000g00000000000y", backend_addr));
@@ -4911,11 +4911,11 @@ fn api_restart_releases_watched_cold_service_hold() {
                     ),
                 )
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = if is_restarted { hub_bg.version() } else { 40 };
                 MockHttpResponse::wakeup_accepted(&ep_hex, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after: u64 = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -5043,7 +5043,7 @@ fn api_restart_seen_first_by_version_poll_resets_watcher() {
     let api_server = MockApiServer::start(Arc::new(move |req| {
         let ep_hex = epoch_bg.hex();
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 lookups_bg.fetch_add(1, Ordering::AcqRel);
                 let ver = ver_bg.load(Ordering::Acquire);
                 let rep = ready_bg
@@ -5061,11 +5061,11 @@ fn api_restart_seen_first_by_version_poll_resets_watcher() {
                     ),
                 )
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let ver = ver_bg.load(Ordering::Acquire);
                 MockHttpResponse::wakeup_accepted(&ep_hex, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 queries_bg
                     .lock()
                     .unwrap()
@@ -5200,7 +5200,7 @@ fn out_of_order_answers_in_new_epoch_do_not_trigger_second_restart() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let n = seq_bg.fetch_add(1, Ordering::AcqRel);
                 match n {
                     0 => MockHttpResponse::json(
@@ -5324,7 +5324,7 @@ fn immediate_version_poll_does_not_spin_near_retry_deadline() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 match host.as_str() {
                     "x-spin.apps.rvisor.local" => {
@@ -5356,7 +5356,7 @@ fn immediate_version_poll_does_not_spin_near_retry_deadline() {
                     _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
                 }
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 if version_calls_bg.fetch_add(1, Ordering::AcqRel) == 0 {
                     first_poll_bg.signal_arrived();
                 }
@@ -5448,7 +5448,7 @@ fn replica_pool_service_ids_leave_out_a_resolved_single_job_route() {
     let endpoint: SocketAddr = "127.0.0.1:41212".parse().unwrap();
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+            ("GET", "/internal/v1/ingress/lookup") => MockHttpResponse::json(
                 200,
                 "OK",
                 single_job_lookup_json(
@@ -5492,7 +5492,7 @@ fn stale_single_job_lookup_through_second_hostname_does_not_downgrade() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 match host.as_str() {
                     "sj1.apps.rvisor.local" => {
@@ -5630,7 +5630,7 @@ fn stale_non_routable_lookup_after_newer_routable_is_not_cached() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let n = seq_bg.fetch_add(1, Ordering::AcqRel);
                 match n {
                     0 => MockHttpResponse::json(
@@ -5742,7 +5742,7 @@ fn out_of_order_answers_are_not_a_restart() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let n = seq_bg.fetch_add(1, Ordering::AcqRel);
                 match n {
                     0 => {
@@ -5854,7 +5854,7 @@ fn epoch_change_with_higher_version_resets_directory_and_reconciles_service() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 let is_e2 = epoch_bg.get() == SECOND_DIRECTORY_EPOCH_U64;
                 let ep_hex = epoch_bg.hex();
@@ -6076,7 +6076,7 @@ fn missing_and_malformed_directory_epoch_rejected_at_every_site() {
         let wake_body = format!(r#"{{{ep_part}"directory_version":20}}"#);
         let api_server = MockApiServer::start(Arc::new(move |req| {
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+                ("GET", "/internal/v1/ingress/lookup") => MockHttpResponse::json(
                     200,
                     "OK",
                     replica_pool_lookup_json(
@@ -6086,7 +6086,7 @@ fn missing_and_malformed_directory_epoch_rejected_at_every_site() {
                         None,
                     ),
                 ),
-                ("POST", "/v1/internal/ingress/wakeup") => {
+                ("POST", "/internal/v1/ingress/wakeup") => {
                     MockHttpResponse::json(202, "Accepted", wake_body.clone())
                 }
                 _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
@@ -6170,7 +6170,7 @@ fn missing_and_malformed_directory_epoch_rejected_at_every_site() {
 
                 let api_server = MockApiServer::start(Arc::new(move |req| {
                     match (req.method.as_str(), req.path.as_str()) {
-                        ("GET", "/v1/ingress/lookup") => {
+                        ("GET", "/internal/v1/ingress/lookup") => {
                             if bad_served_bg.load(Ordering::Acquire) {
                                 if let Some(d) = dir_slot_bg.lock().unwrap().as_ref() {
                                     ver_obs_bg.store(d.directory_version(), Ordering::Release);
@@ -6201,10 +6201,10 @@ fn missing_and_malformed_directory_epoch_rejected_at_every_site() {
                                 )
                             }
                         }
-                        ("POST", "/v1/internal/ingress/wakeup") => {
+                        ("POST", "/internal/v1/ingress/wakeup") => {
                             MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 10)
                         }
-                        ("GET", "/v1/internal/ingress/version") => {
+                        ("GET", "/internal/v1/ingress/version") => {
                             if !bad_served_bg.swap(true, Ordering::AcqRel) {
                                 poll0_gate_bg.arrive_and_wait();
                                 MockHttpResponse::json(200, "OK", bad_version_body.clone())
@@ -6318,7 +6318,7 @@ fn alternating_epochs_bound_watcher_poll_rate() {
 
         let api_server = MockApiServer::start(Arc::new(move |req| {
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/ingress/lookup") => {
+                ("GET", "/internal/v1/ingress/lookup") => {
                     lookup_calls_bg.fetch_add(1, Ordering::AcqRel);
                     let ep = if flip_on_lookup && alternate_bg.load(Ordering::Acquire) {
                         flip(&epoch_bg)
@@ -6337,7 +6337,7 @@ fn alternating_epochs_bound_watcher_poll_rate() {
                         ),
                     )
                 }
-                ("GET", "/v1/internal/ingress/version") => {
+                ("GET", "/internal/v1/ingress/version") => {
                     if version_calls_bg.fetch_add(1, Ordering::AcqRel) == 0 {
                         first_poll_bg.signal_arrived();
                     }
@@ -6422,7 +6422,7 @@ fn late_old_epoch_answer_flips_and_recovers_to_new_epoch() {
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let n = seq_bg.fetch_add(1, Ordering::AcqRel);
                 match n {
                     0 => MockHttpResponse::json(

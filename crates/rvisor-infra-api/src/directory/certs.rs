@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_protocol::TenantId;
@@ -97,9 +98,19 @@ struct CertStoreInner {
 ///
 /// Private key material is handed out ONLY via authorized signer lookups and is never
 /// persisted into warden snapshots or returned on public/tenant metadata endpoints.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CertificateKeySource {
     inner: Arc<RwLock<CertStoreInner>>,
+    next_cert_id: Arc<AtomicU64>,
+}
+
+impl Default for CertificateKeySource {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(CertStoreInner::default())),
+            next_cert_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
 }
 
 impl fmt::Debug for CertificateKeySource {
@@ -115,6 +126,11 @@ impl CertificateKeySource {
     /// Construct an empty certificate key source.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Allocate the next server-assigned non-zero certificate sequence ID.
+    pub fn allocate_cert_id(&self) -> u64 {
+        self.next_cert_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Store or update a certificate + private key keyed by `(tenant_id, cert_id)`.
@@ -184,6 +200,8 @@ impl CertificateKeySource {
         let meta = material.metadata();
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.next_cert_id
+            .fetch_max(cert_id.saturating_add(1), Ordering::Relaxed);
         // Clean up any previous hostname index entry owned by this `(tenant_id, cert_id)` (B6).
         let prev_host = guard
             .by_key

@@ -192,8 +192,7 @@ fn start_test_api_with_interval(watch_interval: Duration) -> TestCluster {
 
 fn create_sandbox(addr: SocketAddr, auth: &str, req_byte: u8) -> (String, JobId) {
     let req_id = format!("{req_byte:02x}").repeat(16);
-    let spec = format!("{req_byte:02x}").repeat(32);
-    let body = format!(r#"{{"request_id":"{req_id}","spec":"{spec}"}}"#);
+    let body = "{}";
     let resp = http_send(
         addr,
         "POST",
@@ -201,8 +200,9 @@ fn create_sandbox(addr: SocketAddr, auth: &str, req_byte: u8) -> (String, JobId)
         &[
             ("Authorization", auth),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &req_id),
         ],
-        &body,
+        body,
     );
     assert_eq!(resp.status, 201, "create sandbox failed: {}", resp.body);
     let id_str = extract_json_str(&resp.body, "job_id").expect("job_id in create response");
@@ -249,6 +249,7 @@ fn exit_job(log: &SharedShardLog, job_id: JobId, attempt: u32, epoch: u64, reaso
 fn tunnel_get_or_create_lookup_headers_and_multi_key_access() {
     let mut c = start_test_api();
     let addr = c.api.local_addr();
+    let int_addr = c.api.internal_addr();
 
     let (id_str, job_id) = create_sandbox(addr, &c.auth_a1, 0x11);
     place_job(&c.log, job_id, 1, 1);
@@ -276,10 +277,19 @@ fn tunnel_get_or_create_lookup_headers_and_multi_key_access() {
     let gen1 = extract_json_u64(&r1.body, "generation").expect("generation");
     let created1 = extract_json_u64(&r1.body, "created_at_unix_ms").expect("created_at_unix_ms");
 
-    assert_eq!(tid1.len(), 32, "tunnel_id must be 32 lowercase hex: {tid1}");
+    let tid1_suffix = tid1
+        .strip_prefix("tunnel-")
+        .expect("tunnel_id must have tunnel- prefix");
+    assert_eq!(
+        tid1_suffix.len(),
+        20,
+        "tunnel_id suffix must be 20 Crockford base32 chars: {tid1}"
+    );
     assert!(
-        tid1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "tunnel_id must be lowercase hex: {tid1}"
+        tid1_suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z')),
+        "tunnel_id suffix must be lowercase alphanumeric: {tid1}"
     );
     assert_eq!(url1, format!("https://{host1}"));
     assert_eq!(port1, 8080);
@@ -445,9 +455,9 @@ fn tunnel_get_or_create_lookup_headers_and_multi_key_access() {
     // Lookup is an ordinary replica_pool with scale_from_zero: false, no owner_job_id,
     // and one sandbox member {"job_id":..., "port":8080} with no "endpoint".
     let lookup = http_send(
-        addr,
+        int_addr,
         "GET",
-        &format!("/v1/ingress/lookup?host={host1}"),
+        &format!("/internal/v1/ingress/lookup?host={host1}"),
         &[("Authorization", &c.auth_admin)],
         "",
     );
@@ -630,7 +640,7 @@ fn tunnel_conflict_both_directions_and_per_job_limit() {
         r#"{"auth":"token"}"#,
     );
     assert_eq!(first.status, 201, "{}", first.body);
-    let tid1 = extract_json_str(&first.body, "tunnel_id").unwrap();
+    let _tid1 = extract_json_str(&first.body, "tunnel_id").unwrap();
     let host1 = extract_json_str(&first.body, "hostname").unwrap();
     let tok1 = extract_json_str(&first.body, "token").unwrap();
     let svc1 = format!(
@@ -655,10 +665,8 @@ fn tunnel_conflict_both_directions_and_per_job_limit() {
         Some("tunnel_conflict")
     );
     assert!(
-        c1.body.contains(&format!(r#""tunnel_id":"{tid1}""#))
-            && c1.body.contains(r#""auth":"token""#)
-            && c1.body.contains(r#""current":{"#),
-        "conflict must include current tunnel_id and auth: {}",
+        c1.body.contains("token") && c1.body.contains("8001"),
+        "conflict message must mention current auth and port: {}",
         c1.body
     );
     assert_eq!(c.api.ingress().directory_version(), ver1);
@@ -684,7 +692,7 @@ fn tunnel_conflict_both_directions_and_per_job_limit() {
         r#"{"auth":"public"}"#,
     );
     assert_eq!(pub_r.status, 201, "{}", pub_r.body);
-    let tid2 = extract_json_str(&pub_r.body, "tunnel_id").unwrap();
+    let _tid2 = extract_json_str(&pub_r.body, "tunnel_id").unwrap();
     let ver2 = c.api.ingress().directory_version();
 
     let c2 = http_send(
@@ -703,8 +711,7 @@ fn tunnel_conflict_both_directions_and_per_job_limit() {
         Some("tunnel_conflict")
     );
     assert!(
-        c2.body.contains(&format!(r#""tunnel_id":"{tid2}""#))
-            && c2.body.contains(r#""auth":"public""#),
+        c2.body.contains("public") && c2.body.contains("8002"),
         "conflict must include current tunnel_id and auth: {}",
         c2.body
     );
@@ -759,6 +766,7 @@ fn tunnel_conflict_both_directions_and_per_job_limit() {
 fn tunnel_list_delete_with_id_stale_id_and_recreate() {
     let mut c = start_test_api();
     let addr = c.api.local_addr();
+    let int_addr = c.api.internal_addr();
 
     let (id_str, job_id) = create_sandbox(addr, &c.auth_a1, 0x33);
     place_job(&c.log, job_id, 1, 1);
@@ -826,7 +834,7 @@ fn tunnel_list_delete_with_id_stale_id_and_recreate() {
     let p9000 = list.body.find(r#""port":9000"#).expect("port 9000");
     assert!(p3000 < p8080 && p8080 < p9000, "{}", list.body);
 
-    // Delete 8080 with its live tunnel_id -> 200 {"removed":true}, revokes token.
+    // Delete 8080 with its live tunnel_id -> 200 {"deleted":true,"id":"<old_tid>"}, revokes token.
     let del1 = http_send(
         addr,
         "DELETE",
@@ -835,7 +843,10 @@ fn tunnel_list_delete_with_id_stale_id_and_recreate() {
         "",
     );
     assert_eq!(del1.status, 200, "{}", del1.body);
-    assert_eq!(del1.body.trim(), r#"{"removed":true}"#);
+    assert_eq!(
+        del1.body.trim(),
+        format!(r#"{{"deleted":true,"id":"{old_tid}"}}"#)
+    );
     assert!(
         c.api
             .service_tokens()
@@ -844,7 +855,7 @@ fn tunnel_list_delete_with_id_stale_id_and_recreate() {
         "delete must revoke tunnel token"
     );
 
-    // Repeat delete with same id -> 200 {"removed":false}.
+    // Repeat delete with same id -> 404 not_found.
     let del2 = http_send(
         addr,
         "DELETE",
@@ -852,14 +863,17 @@ fn tunnel_list_delete_with_id_stale_id_and_recreate() {
         &[("Authorization", &c.auth_a1)],
         "",
     );
-    assert_eq!(del2.status, 200, "{}", del2.body);
-    assert_eq!(del2.body.trim(), r#"{"removed":false}"#);
+    assert_eq!(del2.status, 404, "{}", del2.body);
+    assert_eq!(
+        extract_json_str(&del2.body, "error").as_deref(),
+        Some("not_found")
+    );
 
     // Old hostname lookup fails, and Tenant B cannot hijack the released label early.
     let old_lookup = http_send(
-        addr,
+        int_addr,
         "GET",
-        &format!("/v1/ingress/lookup?host={old_host}"),
+        &format!("/internal/v1/ingress/lookup?host={old_host}"),
         &[("Authorization", &c.auth_admin)],
         "",
     );
@@ -901,7 +915,7 @@ fn tunnel_list_delete_with_id_stale_id_and_recreate() {
     assert_ne!(new_host, old_host);
     assert_ne!(new_tok, old_tok);
 
-    // Delete with the STALE tunnel_id -> 200 {"removed":false}; new tunnel & token untouched!
+    // Delete with the STALE tunnel_id -> 404 not_found; new tunnel & token untouched!
     let ver_before_stale = c.api.ingress().directory_version();
     let del_stale = http_send(
         addr,
@@ -910,8 +924,11 @@ fn tunnel_list_delete_with_id_stale_id_and_recreate() {
         &[("Authorization", &c.auth_a1)],
         "",
     );
-    assert_eq!(del_stale.status, 200, "{}", del_stale.body);
-    assert_eq!(del_stale.body.trim(), r#"{"removed":false}"#);
+    assert_eq!(del_stale.status, 404, "{}", del_stale.body);
+    assert_eq!(
+        extract_json_str(&del_stale.body, "error").as_deref(),
+        Some("not_found")
+    );
     assert_eq!(c.api.ingress().directory_version(), ver_before_stale);
     assert!(
         c.api
@@ -930,7 +947,7 @@ fn tunnel_list_delete_with_id_stale_id_and_recreate() {
     assert_eq!(g_live.status, 200);
     assert_eq!(g_live.body, recreated.body);
 
-    // Delete WITHOUT tunnel_id removes whatever is on the port; second call returns removed: false.
+    // Delete WITHOUT tunnel_id removes whatever is on the port; second call returns 404.
     let del_any = http_send(
         addr,
         "DELETE",
@@ -939,7 +956,10 @@ fn tunnel_list_delete_with_id_stale_id_and_recreate() {
         "",
     );
     assert_eq!(del_any.status, 200, "{}", del_any.body);
-    assert_eq!(del_any.body.trim(), r#"{"removed":true}"#);
+    assert_eq!(
+        del_any.body.trim(),
+        format!(r#"{{"deleted":true,"id":"{new_tid}"}}"#)
+    );
     assert!(
         c.api
             .service_tokens()
@@ -954,8 +974,11 @@ fn tunnel_list_delete_with_id_stale_id_and_recreate() {
         &[("Authorization", &c.auth_a1)],
         "",
     );
-    assert_eq!(del_any_again.status, 200, "{}", del_any_again.body);
-    assert_eq!(del_any_again.body.trim(), r#"{"removed":false}"#);
+    assert_eq!(del_any_again.status, 404, "{}", del_any_again.body);
+    assert_eq!(
+        extract_json_str(&del_any_again.body, "error").as_deref(),
+        Some("not_found")
+    );
 
     c.api.shutdown();
 }
@@ -1083,14 +1106,12 @@ fn tunnel_rotate_idempotency_errors_and_verification() {
             extract_json_str(&bad.body, "error").as_deref(),
             Some("tunnel_generation_conflict")
         );
-        assert_eq!(
-            extract_json_str(&bad.body, "tunnel_id").as_deref(),
-            Some(tid.as_str()),
+        assert!(
+            bad.body.contains("generation is 3")
+                && bad.body.contains(&format!("expected {bad_gen}")),
             "{}",
             bad.body
         );
-        assert_eq!(extract_json_u64(&bad.body, "generation"), Some(3));
-        assert!(bad.body.contains(r#""current":{"#), "{}", bad.body);
     }
 
     // Stale tunnel_id -> 404 not_found.
@@ -1102,13 +1123,30 @@ fn tunnel_rotate_idempotency_errors_and_verification() {
             ("Authorization", &c.auth_a1),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tunnel_id":"00000000000000000000000000000000","from_generation":3}"#,
+        r#"{"tunnel_id":"tunnel-00000000000000000000","from_generation":3}"#,
     );
     assert_eq!(stale.status, 404, "{}", stale.body);
     assert_eq!(
         extract_json_str(&stale.body, "error").as_deref(),
         Some("not_found")
     );
+
+    // Unconditional rotate with empty body advances generation 3 -> 4 without requiring tunnel_id/from_generation.
+    let rot_uncond = http_send(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{id_str}/tunnels/8080/rotate"),
+        &[
+            ("Authorization", &c.auth_a1),
+            ("Content-Type", "application/json"),
+        ],
+        "",
+    );
+    assert_eq!(rot_uncond.status, 200, "{}", rot_uncond.body);
+    assert_eq!(extract_json_u64(&rot_uncond.body, "generation"), Some(4));
+    let tok4 = extract_json_str(&rot_uncond.body, "token").unwrap();
+    assert!(c.api.service_tokens().verify(1, &svc, &tok3).is_none());
+    assert!(c.api.service_tokens().verify(1, &svc, &tok4).is_some());
 
     // Public tunnel -> 409 tunnel_not_token_auth.
     let pub_r = http_send(
@@ -1190,7 +1228,7 @@ fn tunnel_rotate_on_exited_sandbox_and_delete_with_empty_id_are_refused() {
     exit_job(&c.log, job_id, 1, 1, ExitReason::Exited);
     for (tunnel_id, status, error) in [
         (tid.as_str(), 409, "not_running"),
-        ("00000000000000000000000000000000", 404, "not_found"),
+        ("tunnel-00000000000000000000", 404, "not_found"),
     ] {
         let rot = http_send(
             addr,
@@ -1210,6 +1248,7 @@ fn tunnel_rotate_on_exited_sandbox_and_delete_with_empty_id_are_refused() {
 fn replica_member_shape_validation_and_roundtrip() {
     let mut c = start_test_api();
     let addr = c.api.local_addr();
+    let int_addr = c.api.internal_addr();
     let (id1, _) = create_sandbox(addr, &c.auth_a1, 0x51);
     let (id2, _) = create_sandbox(addr, &c.auth_a1, 0x52);
 
@@ -1293,9 +1332,9 @@ fn replica_member_shape_validation_and_roundtrip() {
     );
     assert_eq!(ep_create.status, 201, "{}", ep_create.body);
     let ep_lookup = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=ep-shape.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=ep-shape.apps.rvisor.local",
         &[("Authorization", &c.auth_admin)],
         "",
     );
@@ -1341,9 +1380,9 @@ fn replica_member_shape_validation_and_roundtrip() {
     );
     assert_eq!(port_create.status, 201, "{}", port_create.body);
     let port_lookup = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=port-shape.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=port-shape.apps.rvisor.local",
         &[("Authorization", &c.auth_admin)],
         "",
     );
@@ -1358,6 +1397,7 @@ fn replica_member_shape_validation_and_roundtrip() {
 fn tunnel_tenant_isolation_and_owned_route_refusals() {
     let mut c = start_test_api();
     let addr = c.api.local_addr();
+    let int_addr = c.api.internal_addr();
 
     let (id_str, job_id) = create_sandbox(addr, &c.auth_a1, 0x44);
     place_job(&c.log, job_id, 1, 1);
@@ -1474,9 +1514,9 @@ fn tunnel_tenant_isolation_and_owned_route_refusals() {
 
     // Tunnel route is still intact.
     let lookup = http_send(
-        addr,
+        int_addr,
         "GET",
-        &format!("/v1/ingress/lookup?host={host}"),
+        &format!("/internal/v1/ingress/lookup?host={host}"),
         &[("Authorization", &c.auth_admin)],
         "",
     );
@@ -1501,6 +1541,7 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 fn watcher_terminal_exit_removes_routes_tokens_and_wakes_version_poll() {
     let mut c = start_test_api_with_interval(Duration::from_millis(20));
     let addr = c.api.local_addr();
+    let int_addr = c.api.internal_addr();
 
     let (id_str, job_id) = create_sandbox(addr, &c.auth_a1, 0x61);
     place_job(&c.log, job_id, 1, 1);
@@ -1541,9 +1582,9 @@ fn watcher_terminal_exit_removes_routes_tokens_and_wakes_version_poll() {
     let poll_thread = thread::spawn(move || {
         let started = Instant::now();
         let resp = http_send(
-            addr,
+            int_addr,
             "GET",
-            &format!("/v1/internal/ingress/version?after={ver_before}&timeout_ms=5000"),
+            &format!("/internal/v1/ingress/version?after={ver_before}&timeout_ms=5000"),
             &[("Authorization", &poll_admin)],
             "",
         );
@@ -1567,9 +1608,9 @@ fn watcher_terminal_exit_removes_routes_tokens_and_wakes_version_poll() {
 
     for host in [&host1, &host2] {
         let lookup = http_send(
-            addr,
+            int_addr,
             "GET",
-            &format!("/v1/ingress/lookup?host={host}"),
+            &format!("/internal/v1/ingress/lookup?host={host}"),
             &[("Authorization", &c.auth_admin)],
             "",
         );
@@ -1598,6 +1639,7 @@ fn watcher_terminal_exit_removes_routes_tokens_and_wakes_version_poll() {
 fn watcher_moved_empties_members_and_resume_restores_member() {
     let mut c = start_test_api_with_interval(Duration::from_millis(20));
     let addr = c.api.local_addr();
+    let int_addr = c.api.internal_addr();
 
     // Start pending (no placement yet).
     let (id_str, job_id) = create_sandbox(addr, &c.auth_a1, 0x62);
@@ -1623,9 +1665,9 @@ fn watcher_moved_empties_members_and_resume_restores_member() {
 
     // Pending job has no members.
     let pending_lookup = http_send(
-        addr,
+        int_addr,
         "GET",
-        &format!("/v1/ingress/lookup?host={host}"),
+        &format!("/internal/v1/ingress/lookup?host={host}"),
         &[("Authorization", &c.auth_admin)],
         "",
     );
@@ -1637,9 +1679,9 @@ fn watcher_moved_empties_members_and_resume_restores_member() {
     assert!(
         wait_until(Duration::from_secs(1), || {
             let l = http_send(
-                addr,
+                int_addr,
                 "GET",
-                &format!("/v1/ingress/lookup?host={host}"),
+                &format!("/internal/v1/ingress/lookup?host={host}"),
                 &[("Authorization", &c.auth_admin)],
                 "",
             );
@@ -1652,14 +1694,19 @@ fn watcher_moved_empties_members_and_resume_restores_member() {
         "watcher did not populate live placement member"
     );
 
-    // Stopped (`ExitReason::Moved`): empties members, keeps tunnel_id, hostname, and token.
+    // Stopped (`ExitReason::Moved`): capture snapshot before exit, then stop.
+    let manifest_bytes = [0xabu8; 32];
+    let inc = c.log.query_job(job_id).incarnation;
+    c.log
+        .record_manifest_owner(job_id, manifest_bytes, inc)
+        .expect("record manifest owner");
     exit_job(&c.log, job_id, 1, 1, ExitReason::Moved);
     assert!(
         wait_until(Duration::from_secs(1), || {
             let l = http_send(
-                addr,
+                int_addr,
                 "GET",
-                &format!("/v1/ingress/lookup?host={host}"),
+                &format!("/internal/v1/ingress/lookup?host={host}"),
                 &[("Authorization", &c.auth_admin)],
                 "",
             );
@@ -1686,23 +1733,17 @@ fn watcher_moved_empties_members_and_resume_restores_member() {
     );
 
     // Resume and place again (live move to new epoch): member comes back with same tunnel_id and token.
-    let manifest_bytes = [0xabu8; 32];
-    c.log
-        .record_manifest_owner(job_id, manifest_bytes, 0)
-        .expect("record manifest owner");
     let resume_req_id = "63".repeat(16);
-    let manifest_digest = "ab".repeat(32);
     let resume_resp = http_send(
         addr,
         "POST",
-        "/v1/sandboxes",
+        &format!("/v1/sandboxes/{id_str}/resume"),
         &[
             ("Authorization", &c.auth_a1),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &resume_req_id),
         ],
-        &format!(
-            r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"{id_str}","manifest_digest":"{manifest_digest}"}}"#
-        ),
+        "{}",
     );
     assert!(
         matches!(resume_resp.status, 200 | 201),
@@ -1714,9 +1755,9 @@ fn watcher_moved_empties_members_and_resume_restores_member() {
     assert!(
         wait_until(Duration::from_secs(1), || {
             let l = http_send(
-                addr,
+                int_addr,
                 "GET",
-                &format!("/v1/ingress/lookup?host={host}"),
+                &format!("/internal/v1/ingress/lookup?host={host}"),
                 &[("Authorization", &c.auth_admin)],
                 "",
             );
@@ -1764,6 +1805,7 @@ fn watcher_failing_query_job_changes_nothing() {
     )
     .expect("start remote-log api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let (id_str, job_id) = create_sandbox(addr, &auth_a, 0x64);
     place_job(&shared_log, job_id, 1, 1);
@@ -1800,9 +1842,9 @@ fn watcher_failing_query_job_changes_nothing() {
 
     assert_eq!(api.ingress().directory_version(), ver_before);
     let lookup = http_send(
-        addr,
+        int_addr,
         "GET",
-        &format!("/v1/ingress/lookup?host={host}"),
+        &format!("/internal/v1/ingress/lookup?host={host}"),
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1862,6 +1904,7 @@ fn watcher_server_shutdown_is_prompt() {
 fn tunnel_generic_token_routes_refuse_and_workspace_tokens_excluded() {
     let mut c = start_test_api();
     let addr = c.api.local_addr();
+    let int_addr = c.api.internal_addr();
 
     let (id_str, job_id) = create_sandbox(addr, &c.auth_a1, 0x71);
     place_job(&c.log, job_id, 1, 1);
@@ -1944,9 +1987,9 @@ fn tunnel_generic_token_routes_refuse_and_workspace_tokens_excluded() {
 
     // Admin cannot mint or revoke router tokens on a job-owned tunnel service.
     let rt_mint = http_send(
-        addr,
+        int_addr,
         "POST",
-        &format!("/v1/internal/services/{svc}/router-tokens"),
+        &format!("/internal/v1/services/{svc}/router-tokens"),
         &[
             ("Authorization", &c.auth_admin),
             ("Content-Type", "application/json"),
@@ -1960,9 +2003,9 @@ fn tunnel_generic_token_routes_refuse_and_workspace_tokens_excluded() {
     );
 
     let rt_revoke = http_send(
-        addr,
+        int_addr,
         "DELETE",
-        &format!("/v1/internal/services/{svc}/router-tokens/any-id"),
+        &format!("/internal/v1/services/{svc}/router-tokens/any-id"),
         &[("Authorization", &c.auth_admin)],
         "",
     );
@@ -1993,9 +2036,9 @@ fn tunnel_generic_token_routes_refuse_and_workspace_tokens_excluded() {
     assert_eq!(snap.tokens[0].token_id, tok_id);
 
     let verify_ws = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/service-auth/verify",
+        "/internal/v1/ingress/service-auth/verify",
         &[
             ("Authorization", &c.auth_admin),
             ("Content-Type", "application/json"),
@@ -2010,9 +2053,9 @@ fn tunnel_generic_token_routes_refuse_and_workspace_tokens_excluded() {
     );
 
     let verify_tunnel = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/service-auth/verify",
+        "/internal/v1/ingress/service-auth/verify",
         &[
             ("Authorization", &c.auth_admin),
             ("Content-Type", "application/json"),
@@ -2123,7 +2166,7 @@ fn tunnel_server_wide_cap_refuses_and_frees_on_delete() {
         "",
     );
     assert_eq!(del.status, 200, "{}", del.body);
-    assert!(del.body.contains(r#""removed":true"#));
+    assert!(del.body.contains(r#""deleted":true"#));
 
     let after = http_send(
         addr,
@@ -2168,6 +2211,7 @@ fn watcher_budget_round_robin_reaches_all_jobs() {
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // 2 alive sandboxes + 4 sandboxes that will exit: with budget=1, round-robin must wrap
     // past the alive sandboxes and clean up all 4 exited sandboxes across multiple rounds.
@@ -2217,9 +2261,9 @@ fn watcher_budget_round_robin_reaches_all_jobs() {
         wait_until(Duration::from_secs(3), || {
             exiting.iter().all(|(_, host)| {
                 http_send(
-                    addr,
+                    int_addr,
                     "GET",
-                    &format!("/v1/ingress/lookup?host={host}"),
+                    &format!("/internal/v1/ingress/lookup?host={host}"),
                     &[("Authorization", auth_admin)],
                     "",
                 )
@@ -2240,9 +2284,9 @@ fn watcher_budget_round_robin_reaches_all_jobs() {
     // Alive sandboxes remain routable.
     for host in &alive_hosts {
         let l = http_send(
-            addr,
+            int_addr,
             "GET",
-            &format!("/v1/ingress/lookup?host={host}"),
+            &format!("/internal/v1/ingress/lookup?host={host}"),
             &[("Authorization", auth_admin)],
             "",
         );
@@ -2300,6 +2344,7 @@ fn watcher_unreachable_shard_does_not_stall_healthy_shard() {
     )
     .expect("start multi-shard api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let mut s0_hosts = Vec::new();
     for i in 0u8..6 {
@@ -2350,9 +2395,9 @@ fn watcher_unreachable_shard_does_not_stall_healthy_shard() {
     assert!(
         wait_until(Duration::from_secs(3), || {
             let gone = http_send(
-                addr,
+                int_addr,
                 "GET",
-                &format!("/v1/ingress/lookup?host={host_s1}"),
+                &format!("/internal/v1/ingress/lookup?host={host_s1}"),
                 &[("Authorization", auth_admin)],
                 "",
             )
@@ -2374,9 +2419,9 @@ fn watcher_unreachable_shard_does_not_stall_healthy_shard() {
     // Every tunnel on unreachable shard 0 remains untouched.
     for host in &s0_hosts {
         let l = http_send(
-            addr,
+            int_addr,
             "GET",
-            &format!("/v1/ingress/lookup?host={host}"),
+            &format!("/internal/v1/ingress/lookup?host={host}"),
             &[("Authorization", auth_admin)],
             "",
         );
@@ -2424,6 +2469,7 @@ fn vivid_sandbox_cannot_create_tunnel() {
     let mut c = start_test_api();
     let addr = c.api.local_addr();
 
+    let idem_key = "33".repeat(16);
     let create = http_send(
         addr,
         "POST",
@@ -2432,11 +2478,9 @@ fn vivid_sandbox_cannot_create_tunnel() {
             ("Authorization", &c.auth_a1),
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
+            ("Idempotency-Key", &idem_key),
         ],
-        &format!(
-            r#"{{"request_id":"{}","runtime":"vivid","cpu_millis":500,"memory_mib":256}}"#,
-            "33".repeat(16)
-        ),
+        r#"{"runtime":"vivid","vcpus":0.5,"ram_mib":256}"#,
     );
     assert_eq!(create.status, 201, "create vivid failed: {}", create.body);
     let id_str = extract_json_str(&create.body, "job_id").expect("job_id");

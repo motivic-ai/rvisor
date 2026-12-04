@@ -1016,7 +1016,7 @@ fn make_placement_req(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> BatchPlace
     BatchPlacementRequest::new(JobId::new(0, seq), req)
 }
 
-/// Deterministic request_id generator that targets a specific shard (`0` or `1`)
+/// Deterministic Idempotency-Key generator that targets a specific shard (`0` or `1`)
 /// under `SplitAcrossShards` routing so Test 1 exercises both Shard 0 and Shard 1 reliably.
 fn find_request_id_for_shard(
     tenant_id: u64,
@@ -1024,9 +1024,16 @@ fn find_request_id_for_shard(
     start_nonce: u64,
 ) -> (String, [u8; 16]) {
     for nonce in start_nonce..start_nonce + 10_000 {
+        let key = format!("m5-t{tenant_id}-n{nonce}");
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(b"rvisor.idempotency-key.v1\0");
+        ctx.update(&tenant_id.to_le_bytes());
+        ctx.update(b"/v1/sandboxes");
+        ctx.update(b"\0");
+        ctx.update(key.as_bytes());
+        let digest = ctx.finish();
         let mut rid = [0u8; 16];
-        rid[0..8].copy_from_slice(&tenant_id.to_le_bytes());
-        rid[8..16].copy_from_slice(&nonce.to_le_bytes());
+        rid.copy_from_slice(&digest.as_ref()[..16]);
         let probe_req = JobCreateRequest {
             gpu_count: 0,
             gpu_kind: rvisor_protocol::GpuKind::ANY,
@@ -1059,11 +1066,10 @@ fn find_request_id_for_shard(
             origin_request_id: [0; 16],
         };
         if route_shard(&probe_req, 2) == target_shard {
-            let hex: String = rid.iter().map(|b| format!("{b:02x}")).collect();
-            return (hex, rid);
+            return (key, rid);
         }
     }
-    panic!("could not find request_id hashing to shard {target_shard}");
+    panic!("could not find idempotency key hashing to shard {target_shard}");
 }
 
 // ============================================================================
@@ -1086,6 +1092,7 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
     //    (MembershipApiBridge::discover_shard_configs) and wired for live C0 worker listing.
     let api_tmp = temp_dir("t1-api");
     let addr_file = api_tmp.path().join("api.addr");
+    let internal_addr_file = api_tmp.path().join("api-internal.addr");
     let admin_key = "e2e-admin-master-key-0001";
     let c0_addrs = c0.all_rpc_addrs();
 
@@ -1093,15 +1100,20 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
     let mut api_cmd = Command::new(api_bin);
     api_cmd
         .args(["--listen", "127.0.0.1:0"])
+        .args(["--internal-listen", "127.0.0.1:0"])
         .args(["--api-key", admin_key])
         .args(["--batch-window-ms", "2"])
         .arg("--addr-file")
-        .arg(&addr_file);
+        .arg(&addr_file)
+        .arg("--internal-addr-file")
+        .arg(&internal_addr_file);
     for a in &c0_addrs {
         api_cmd.arg("--membership-addr").arg(a.to_string());
     }
     let mut api_proc = ChildGuard::spawn("rvisor-infra-api", &mut api_cmd);
     let api_addr = wait_for_addr_file(&addr_file, &mut api_proc, Duration::from_secs(10));
+    let internal_addr =
+        wait_for_addr_file(&internal_addr_file, &mut api_proc, Duration::from_secs(10));
 
     wait_until(Duration::from_secs(5), "API /healthz ready", || {
         api_proc.assert_still_running();
@@ -1115,9 +1127,9 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
     let tenant_b_key = "e2e-tenant-b-key-202";
 
     let create_ta = http_send(
-        api_addr,
+        internal_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &[
             ("Authorization", &admin_auth),
             ("Content-Type", "application/json"),
@@ -1129,9 +1141,9 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
     assert_eq!(create_ta.status, 201, "create tenant A: {}", create_ta.body);
 
     let create_tb = http_send(
-        api_addr,
+        internal_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &[
             ("Authorization", &admin_auth),
             ("Content-Type", "application/json"),
@@ -1177,25 +1189,23 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
         || sched.worker_table_len() == 4,
     );
 
-    // Verify admin GET /v1/frontend/workers returns all 4 workers while Tenant A gets 403!
+    // Verify admin GET /internal/v1/workers returns all 4 workers while Tenant A gets 403!
     let ta_auth = format!("Bearer {tenant_a_key}");
     let tb_auth = format!("Bearer {tenant_b_key}");
 
     let admin_workers = http_send(
-        api_addr,
+        internal_addr,
         "GET",
-        "/v1/frontend/workers",
-        &[("Authorization", &admin_auth)],
+        "/internal/v1/workers",
+        &[
+            ("Authorization", &admin_auth),
+            ("Accept", "application/json"),
+        ],
         "",
     );
     assert_eq!(
         admin_workers.status, 200,
-        "admin frontend workers: {}",
-        admin_workers.body
-    );
-    assert!(
-        admin_workers.body.contains(r#""total":4"#),
-        "expected 4 workers in frontend summary: {}",
+        "admin internal workers: {}",
         admin_workers.body
     );
     for wid in &joined_wids {
@@ -1209,23 +1219,15 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
     }
 
     let ta_workers = http_send(
-        api_addr,
+        internal_addr,
         "GET",
-        "/v1/frontend/workers",
-        &[("Authorization", &ta_auth)],
-        "",
-    );
-    assert_eq!(ta_workers.status, 403, "Tenant A must get 403 on workers");
-    let ta_workers_v1 = http_send(
-        api_addr,
-        "GET",
-        "/v1/workers",
+        "/internal/v1/workers",
         &[("Authorization", &ta_auth), ("Accept", "application/json")],
         "",
     );
     assert_eq!(
-        ta_workers_v1.status, 403,
-        "Tenant A must get 403 on /v1/workers"
+        ta_workers.status, 403,
+        "Tenant A must get 403 on /internal/v1/workers"
     );
 
     // 6. Verify Wasmtime pack.wasm behavior and live zero-downtime swap to spread.wasm while requests flow!
@@ -1253,12 +1255,11 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
             "/v1/sandboxes",
             &[
                 ("Authorization", &ta_auth),
+                ("Idempotency-Key", &rid_hex),
                 ("Content-Type", "application/json"),
                 ("Accept", "application/json"),
             ],
-            &format!(
-                r#"{{"request_id":"{rid_hex}","tier":"on-demand","cpu_millis":500,"memory_mib":256}}"#
-            ),
+            r#"{"tier":"on-demand","vcpus":0.5,"ram_mib":256}"#,
         );
         assert_eq!(
             resp.status, 201,
@@ -1283,12 +1284,11 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
             "/v1/sandboxes",
             &[
                 ("Authorization", &tb_auth),
+                ("Idempotency-Key", &rid_hex),
                 ("Content-Type", "application/json"),
                 ("Accept", "application/json"),
             ],
-            &format!(
-                r#"{{"request_id":"{rid_hex}","tier":"on-demand","cpu_millis":500,"memory_mib":256}}"#
-            ),
+            r#"{"tier":"on-demand","vcpus":0.5,"ram_mib":256}"#,
         );
         assert_eq!(
             resp.status, 201,
@@ -1311,12 +1311,11 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
         "/v1/sandboxes",
         &[
             ("Authorization", &tb_auth),
+            ("Idempotency-Key", &over_quota_rid),
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
         ],
-        &format!(
-            r#"{{"request_id":"{over_quota_rid}","tier":"on-demand","cpu_millis":500,"memory_mib":8192}}"#
-        ),
+        r#"{"tier":"on-demand","vcpus":0.5,"ram_mib":8192}"#,
     );
     assert_eq!(
         over_quota.status, 403,
@@ -1421,12 +1420,11 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
             "/v1/sandboxes",
             &[
                 ("Authorization", &ta_auth),
+                ("Idempotency-Key", rid_hex),
                 ("Content-Type", "application/json"),
                 ("Accept", "application/json"),
             ],
-            &format!(
-                r#"{{"request_id":"{rid_hex}","tier":"on-demand","cpu_millis":500,"memory_mib":256}}"#
-            ),
+            r#"{"tier":"on-demand","vcpus":0.5,"ram_mib":256}"#,
         );
         assert_eq!(
             resp.status, 200,
@@ -1444,19 +1442,18 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
     for idx in 0..8u64 {
         let target_shard: ShardId = if idx < 6 { 0 } else { 1 };
         let (rid_hex, _) = find_request_id_for_shard(101, target_shard, 5_000 + idx * 100);
-        let body = format!(
-            r#"{{"request_id":"{rid_hex}","tier":"on-demand","cpu_millis":500,"memory_mib":256}}"#
-        );
+        let body = r#"{"tier":"on-demand","vcpus":0.5,"ram_mib":256}"#;
         let r1 = http_send(
             api_addr,
             "POST",
             "/v1/sandboxes",
             &[
                 ("Authorization", &ta_auth),
+                ("Idempotency-Key", &rid_hex),
                 ("Content-Type", "application/json"),
                 ("Accept", "application/json"),
             ],
-            &body,
+            body,
         );
         assert_eq!(
             r1.status, 201,
@@ -1469,17 +1466,18 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
                 .is_ok_and(|id| id.shard == target_shard)
         );
 
-        // Immediate retry with identical request_id -> must deduplicate to exact same JobId!
+        // Immediate retry with identical Idempotency-Key -> must deduplicate to exact same JobId!
         let r2 = http_send(
             api_addr,
             "POST",
             "/v1/sandboxes",
             &[
                 ("Authorization", &ta_auth),
+                ("Idempotency-Key", &rid_hex),
                 ("Content-Type", "application/json"),
                 ("Accept", "application/json"),
             ],
-            &body,
+            body,
         );
         assert_eq!(
             r2.status, 200,

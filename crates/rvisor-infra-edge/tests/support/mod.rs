@@ -476,7 +476,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parsed body received on `POST /v1/internal/ingress/wakeup`.
+/// Parsed body received on `POST /internal/v1/ingress/wakeup`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(dead_code)]
 pub struct RecordedWakeBody {
@@ -515,7 +515,7 @@ fn extract_json_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
-/// Parse a `POST /v1/internal/ingress/wakeup` JSON body into a [`RecordedWakeBody`].
+/// Parse a `POST /internal/v1/ingress/wakeup` JSON body into a [`RecordedWakeBody`].
 #[allow(dead_code)]
 pub fn parse_wake_body(raw: &[u8]) -> Result<RecordedWakeBody, String> {
     let text = std::str::from_utf8(raw).map_err(|e| format!("non-utf8 wake body: {e}"))?;
@@ -549,7 +549,7 @@ pub fn parse_wake_body(raw: &[u8]) -> Result<RecordedWakeBody, String> {
     })
 }
 
-/// Gated recorder for parsed `POST /v1/internal/ingress/wakeup` bodies.
+/// Gated recorder for parsed `POST /internal/v1/ingress/wakeup` bodies.
 #[derive(Default)]
 #[allow(dead_code)]
 pub struct WakeRecorder {

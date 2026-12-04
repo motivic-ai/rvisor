@@ -1213,7 +1213,7 @@ impl MockHoldApi {
                         let conn_shutdown_rx = conn_shutdown_rx.clone();
                         async move {
                             let path = req.uri().path().to_owned();
-                            if path == "/v1/ingress/lookup" {
+                            if path == "/internal/v1/ingress/lookup" {
                                 let woken = st.woken.load(Ordering::Acquire);
                                 let (ver, hold_ms, max_held, replicas_json) = if woken {
                                     let reps = match st.replica_endpoint {
@@ -1270,7 +1270,7 @@ impl MockHoldApi {
                                 return Ok::<_, Infallible>(resp);
                             }
 
-                            if path == "/v1/internal/ingress/wakeup" {
+                            if path == "/internal/v1/ingress/wakeup" {
                                 let raw = req
                                     .into_body()
                                     .collect()
@@ -1298,7 +1298,7 @@ impl MockHoldApi {
                                 return Ok(resp);
                             }
 
-                            if path == "/v1/internal/ingress/version" {
+                            if path == "/internal/v1/ingress/version" {
                                 let after =
                                     query_param_u64(req.uri().query(), "after").unwrap_or(0);
                                 let timeout_ms = query_param_u64(req.uri().query(), "timeout_ms")

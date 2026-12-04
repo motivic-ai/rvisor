@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
-//! A create from inline `image`/`argv`/`tty` boots the musl `spinloop` fixture on a real
+//! A create from inline `image`/`command`/`tty` boots the musl `spinloop` fixture on a real
 //! scheduler, worker and warden, and the terminate records one exit.
 //!
 //! Skips when the sibling binaries (`rvisor-infra-scheduler`, `rvisor-worker`, `rvisor-warden`)
@@ -174,6 +174,7 @@ fn inline_tty_spec_boots_spinloop_on_a_real_worker() {
     let sched = wait_for_addr_file(&sched_addr_file).to_string();
 
     let api_addr_file = dir.path().join("api.addr");
+    let internal_addr_file = dir.path().join("api-internal.addr");
     let _api = spawn(
         Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
             .args([
@@ -186,12 +187,21 @@ fn inline_tty_spec_boots_spinloop_on_a_real_worker() {
             .arg(dir.path().join("api"))
             .arg("--addr-file")
             .arg(&api_addr_file)
+            .arg("--internal-addr-file")
+            .arg(&internal_addr_file)
             .arg("--blob-dir")
             .arg(&blobs)
             .arg("--image-alias")
             .arg(format!("spin={image_hex}")),
     );
     let api = wait_for_addr_file(&api_addr_file);
+    let internal_api = wait_for_addr_file(&internal_addr_file);
+
+    assert_eq!(
+        http(api, "GET", "/v1/workers", "").0,
+        404,
+        "/v1/workers must not be exposed on the public listener"
+    );
 
     let _worker = spawn(
         Command::new(bin_dir.join("rvisor-worker"))
@@ -209,7 +219,10 @@ fn inline_tty_spec_boots_spinloop_on_a_real_worker() {
             .arg(bin_dir.join("rvisor-warden")),
     );
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !http(api, "GET", "/v1/workers", "").1.contains("worker_id") {
+    while !http(internal_api, "GET", "/internal/v1/workers", "")
+        .1
+        .contains("worker_id")
+    {
         assert!(Instant::now() < deadline, "no worker joined in 30 s");
         thread::sleep(Duration::from_millis(50));
     }
@@ -218,24 +231,16 @@ fn inline_tty_spec_boots_spinloop_on_a_real_worker() {
         api,
         "POST",
         "/v1/sandboxes",
-        r#"{"image":"spin","argv":["spinloop"],"tty":true,"wait_ready":true,"wait_timeout_ms":20000}"#,
+        r#"{"image":"spin","command":["spinloop"],"tty":true,"wait":true,"wait_timeout_ms":20000}"#,
     );
     assert_eq!(status, 201, "{body}");
     assert_eq!(field(&body, "state"), Some("running"), "{body}");
+    assert_eq!(field(&body, "spec_digest"), None, "{body}");
     let job = field(&body, "job_id").unwrap().to_owned();
-    let spec = LocalDirStore::open(&blobs)
-        .unwrap()
-        .get_cold_boot_spec(&rvisor_blob::BlobId::new(
-            rvisor_blob::BlobTag::new(
-                rvisor_blob::HashAlgorithm::Sha256Leaf,
-                rvisor_blob::BlobClass::Index,
-            ),
-            {
-                let hex = field(&body, "spec_digest").expect("spec_digest");
-                std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
-            },
-        ))
-        .unwrap();
+    let store = LocalDirStore::open(&blobs).unwrap();
+    let specs = store.list(Some(rvisor_blob::BlobClass::Index)).unwrap();
+    assert_eq!(specs.len(), 1, "expected one composed spec blob");
+    let spec = store.get_cold_boot_spec(&specs[0].0).unwrap();
     assert_eq!(spec.image, image);
     assert!(spec.tty);
 

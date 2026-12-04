@@ -6,6 +6,7 @@ use crate::directory::{
     ReplicaEndpoint, ReplicaState,
 };
 use crate::service_auth::ServiceAuthMode;
+use crate::tenancy::AuthIdentity;
 use rvisor_protocol::{JobId, TenantId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -106,6 +107,7 @@ fn pool_retry_rechecks_inherited_replica_ownership() {
             &json_req("POST", "/v1/ingress/routes", body),
             tenant,
             srv.test_state(),
+            false,
         )
     };
     let seed = route(&format!(
@@ -213,7 +215,7 @@ fn handle_ingress_upsert_route_retries_on_concurrent_pool_change_and_rechecks_b3
             "/v1/ingress/routes",
             r#"{"hostname":"race-first-b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-race-first"}}"#,
         );
-        let resp = handle_ingress_upsert_route(&req, AuthIdentity::Tenant(10), state);
+        let resp = handle_ingress_upsert_route(&req, AuthIdentity::Tenant(10), state, false);
         assert_eq!(
             resp.status,
             403,
@@ -300,7 +302,7 @@ fn handle_ingress_upsert_route_retries_on_concurrent_pool_change_and_rechecks_b3
             "/v1/ingress/routes",
             r#"{"hostname":"race-ok-b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-race-ok"}}"#,
         );
-        let resp = handle_ingress_upsert_route(&req, AuthIdentity::Tenant(10), state);
+        let resp = handle_ingress_upsert_route(&req, AuthIdentity::Tenant(10), state, false);
         assert_eq!(
             resp.status,
             201,
@@ -360,7 +362,7 @@ fn handle_ingress_upsert_route_retries_on_concurrent_pool_change_and_rechecks_b3
             "/v1/ingress/routes",
             r#"{"hostname":"race-exhaust-b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-race-exhaust"}}"#,
         );
-        let resp = handle_ingress_upsert_route(&req, AuthIdentity::Tenant(10), state);
+        let resp = handle_ingress_upsert_route(&req, AuthIdentity::Tenant(10), state, false);
         assert_eq!(
             resp.status,
             503,
@@ -413,6 +415,7 @@ fn tenant_replica_pool_refuses_explicit_and_inherited_endpoints() {
         ),
         AuthIdentity::Tenant(10),
         state,
+        false,
     );
     assert_eq!(explicit.status, 403);
     assert!(matches!(
@@ -432,6 +435,7 @@ fn tenant_replica_pool_refuses_explicit_and_inherited_endpoints() {
         ),
         AuthIdentity::Admin,
         state,
+        false,
     );
     assert_eq!(admin_seed.status, 201);
 
@@ -443,6 +447,7 @@ fn tenant_replica_pool_refuses_explicit_and_inherited_endpoints() {
         ),
         AuthIdentity::Tenant(10),
         state,
+        false,
     );
     assert_eq!(inherit.status, 403);
     assert!(matches!(
@@ -461,6 +466,7 @@ fn tenant_replica_pool_refuses_explicit_and_inherited_endpoints() {
         ),
         AuthIdentity::Tenant(10),
         state,
+        false,
     );
     assert_eq!(replace_port.status, 201);
     let IngressLookupOutcome::Resolved(rec) = dir.lookup("port-ok.apps.rvisor.local") else {

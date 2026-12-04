@@ -466,17 +466,20 @@ fn cli_mtls_end_to_end_log_worker_sighup_rotation_and_sigterm() {
     let mut api_guard = ChildGuard(api_child);
     let api_addr = wait_for_addr_file(&api_addr_file, &mut api_guard, Duration::from_secs(10));
 
-    // 1. POST /v1/sandboxes creates a job in the mTLS log, GET reads it back.
+    // 1. POST /v1/sandboxes creates a job in the mTLS log, GET reads it back (JSON-only).
     let created = http_send(
         api_addr,
         "POST",
         "/v1/sandboxes",
-        &[],
-        "request_id=0102030405060708090a0b0c0d0e0f10\n",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "cli-mtls-create-1"),
+        ],
+        "{}",
     );
     assert_eq!(created.status, 201, "create body={}", created.body);
     assert!(
-        created.body.contains("job_id=job-0000000000000001\n"),
+        created.body.contains(r#""job_id":"job-0000000000000001""#),
         "unexpected create body: {}",
         created.body
     );
@@ -490,7 +493,7 @@ fn cli_mtls_end_to_end_log_worker_sighup_rotation_and_sigterm() {
     );
     assert_eq!(fetched.status, 200, "get body={}", fetched.body);
     assert!(
-        fetched.body.contains("job_id=job-0000000000000001"),
+        fetched.body.contains(r#""job_id":"job-0000000000000001""#),
         "unexpected get body: {}",
         fetched.body
     );
@@ -653,8 +656,11 @@ fn cli_mtls_end_to_end_log_worker_sighup_rotation_and_sigterm() {
         api_addr,
         "POST",
         "/v1/sandboxes",
-        &[],
-        "request_id=2122232425262728292a2b2c2d2e2f30\n",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "cli-mtls-create-2"),
+        ],
+        "{}",
     );
     assert_eq!(created2.status, 201, "create2 body={}", created2.body);
 
@@ -780,6 +786,18 @@ fn cli_mtls_fail_closed_negative_cases() {
         ],
         "wrong-region leaf SVID",
     );
+
+    // 5. Removed --public-only-no-internal flag is rejected.
+    run_expect_fail(
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--public-only-no-internal",
+        ],
+        "removed --public-only-no-internal flag",
+    );
 }
 
 #[cfg(unix)]
@@ -877,10 +895,13 @@ fn mtls_console_attach_bidirectional_relay_does_not_deadlock() {
         addr,
         "POST",
         "/v1/sandboxes",
-        &[],
-        "request_id=a1a2a3a4a5a6a7a8a9aaabacadaeafb0\n",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "mtls-console-1"),
+        ],
+        "{}",
     );
-    assert_eq!(created.status, 201);
+    assert_eq!(created.status, 201, "create body={}", created.body);
     shared_log
         .append_placement(
             LeaderTerm(1),

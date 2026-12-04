@@ -1,19 +1,18 @@
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    CreateMode, Digest, ExitReason, HostArch, JobId, JobKind, JobRuntime, JobTier,
-    PreemptionOutcome, RequestId, TenantId,
+    Digest, ExitReason, HostArch, JobId, JobKind, JobRuntime, JobTier, PreemptionOutcome,
+    RequestId, TenantId,
 };
 
 use crate::directory::{
     BalancingPolicy, IngressTlsMode, ReplicaAddress, ReplicaEndpoint, ReplicaPoolPatch,
     ReplicaState,
 };
-use crate::http::HttpRequest;
+use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::service_auth::ServiceAuthMode;
 use crate::tenancy::TierQuota;
@@ -21,15 +20,80 @@ use crate::tenancy::TierQuota;
 use super::VIVID_SANDBOX_ONLY;
 use super::create_parse::{CreateParseError, get_non_null, parse_json_u32};
 
+/// Parse and validate the `Idempotency-Key` HTTP header (`1..=128` visible ASCII bytes).
+/// Rejects conflicting duplicate headers with `400 invalid_idempotency_key`.
+pub(crate) fn parse_idempotency_key_header(
+    req: &HttpRequest,
+) -> Result<Option<String>, HttpResponse> {
+    let mut found: Option<String> = None;
+    for raw in req.headers_named("idempotency-key") {
+        let trimmed = trim_ascii_ows(raw);
+        if trimmed.is_empty() {
+            return Err(HttpResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_idempotency_key",
+                "Idempotency-Key header must not be empty",
+            ));
+        }
+        rvisor_common::id::validate_idempotency_key(trimmed).map_err(|err| {
+            HttpResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_idempotency_key",
+                &format!("invalid Idempotency-Key: {err}"),
+            )
+        })?;
+        if let Some(ref prev) = found {
+            if prev != trimmed {
+                return Err(HttpResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_idempotency_key",
+                    "conflicting Idempotency-Key headers",
+                ));
+            }
+        } else {
+            found = Some(trimmed.to_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// Deterministically derive a 16-byte log `RequestId` from `(tenant_id, route, idempotency_key)`.
+pub(crate) fn derive_request_id_from_idempotency_key(
+    tenant_id: TenantId,
+    route: &str,
+    key: &str,
+) -> RequestId {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.idempotency-key.v1\0");
+    ctx.update(&tenant_id.to_le_bytes());
+    ctx.update(route.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(key.as_bytes());
+    let digest = ctx.finish();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_ref()[..16]);
+    out
+}
+
+/// Uniform `200 OK` JSON envelope for all `DELETE` endpoints: `{"deleted": true, "id": "<id>"}`.
+pub(crate) fn deleted_response(id: &str) -> HttpResponse {
+    let mut obj = JsonObject::new();
+    obj.insert("deleted".into(), JsonValue::from(true));
+    obj.insert("id".into(), JsonValue::from(id));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
 /// The codec's refusal as this crate's bad-request message.
 pub(crate) fn parse_job_id(input: &str) -> Result<JobId, String> {
     input
         .parse::<JobId>()
         .map_err(|err| format!("invalid job_id: {err}"))
-}
-
-pub(crate) fn parse_request_id(input: &str) -> Result<RequestId, String> {
-    decode_hex::<16>(input, "request_id")
 }
 
 pub(crate) fn parse_digest(input: &str, field: &str) -> Result<Digest, String> {
@@ -49,29 +113,9 @@ fn decode_hex<const N: usize>(input: &str, field: &str) -> Result<[u8; N], Strin
         .map_err(|_| format!("{field} contains non-hex character"))
 }
 
-pub(super) fn parse_kv_lines(text: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut map = BTreeMap::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let (k, v) = line
-            .split_once('=')
-            .ok_or_else(|| format!("malformed key=value line `{line}`"))?;
-        let key = k.trim();
-        if key.is_empty() {
-            return Err("empty key in key=value payload".to_owned());
-        }
-        if map.insert(key.to_owned(), v.trim().to_owned()).is_some() {
-            return Err(format!("duplicate key `{key}` in key=value payload"));
-        }
-    }
-    Ok(map)
-}
-
 pub(super) fn parse_job_kind(s: &str, runtime: JobRuntime) -> Result<JobKind, CreateParseError> {
-    let kind = match s.trim().to_ascii_lowercase().as_str() {
+    let trimmed = s.trim();
+    let kind = match trimmed.to_ascii_lowercase().as_str() {
         "sandbox" => JobKind::Sandbox,
         "image-build" | "image_build" => JobKind::ImageBuild,
         "function" => JobKind::Function,
@@ -85,11 +129,11 @@ pub(super) fn parse_job_kind(s: &str, runtime: JobRuntime) -> Result<JobKind, Cr
     match kind {
         JobKind::Sandbox => Ok(kind),
         _ if runtime == JobRuntime::Vivid => Err(CreateParseError::UnsupportedJobKind(format!(
-            "JobKind::{kind:?}: {VIVID_SANDBOX_ONLY}"
+            "kind `{trimmed}` is not supported: {VIVID_SANDBOX_ONLY}"
         ))),
         JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
             Err(CreateParseError::UnsupportedJobKind(format!(
-                "JobKind::{kind:?} execution is not yet enabled on workers"
+                "kind `{trimmed}` is not supported on this endpoint"
             )))
         }
     }
@@ -99,25 +143,10 @@ pub(super) fn parse_job_runtime(s: &str) -> Result<JobRuntime, CreateParseError>
     match s.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
-        "rustvm" => Err(CreateParseError::UnsupportedRuntime(
-            "runtime `rustvm` is reserved and not yet implemented".to_owned(),
-        )),
         "vivid" => Ok(JobRuntime::Vivid),
         other => Err(CreateParseError::InvalidRequest(format!(
-            "invalid runtime `{other}`: expected `rvisor`, `bare` or `vivid`"
+            "invalid runtime `{other}`: expected `rvisor`, `vivid`, or `bare`"
         ))),
-    }
-}
-
-/// `clone` is a create (new job id) that must name a snapshot manifest.
-pub(super) fn parse_create_mode(s: &str) -> Result<(CreateMode, bool), String> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "create" => Ok((CreateMode::Create, false)),
-        "clone" => Ok((CreateMode::Create, true)),
-        "resume" => Ok((CreateMode::Resume, false)),
-        other => Err(format!(
-            "invalid mode `{other}`: expected `create`, `clone` or `resume`"
-        )),
     }
 }
 
@@ -307,9 +336,9 @@ pub(super) fn parse_ingress_target_json(
         .unwrap_or("single_job")
         .trim()
         .to_ascii_lowercase();
-    let auth_mode = match get_non_null(target_obj, "auth_mode") {
-        Some(v) => Some(ServiceAuthMode::parse(
-            v.as_str().ok_or("`auth_mode` must be a string")?,
+    let auth_mode = match get_non_null(target_obj, "auth") {
+        Some(v) => Some(ServiceAuthMode::parse_public(
+            v.as_str().ok_or("`auth` must be a string")?,
         )?),
         None => None,
     };

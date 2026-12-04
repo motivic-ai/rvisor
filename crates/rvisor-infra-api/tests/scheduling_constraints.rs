@@ -83,8 +83,6 @@ fn full_scheduling_constraints_payload_succeeds_and_logs_resources() {
         "runtime": "rvisor",
         "image": "test",
         "tty": true,
-        "max_pids": 100,
-        "unknown_field": true,
         "arch": "x86_64",
         "os": "linux",
         "cpu_caps": ["avx2", "avx512f"],
@@ -209,9 +207,9 @@ fn vivid_accepts_constraints_while_rustvm_and_unknown_runtimes_are_refused() {
     let addr = api.local_addr();
 
     let (status, body) = post_json(addr, r#"{"runtime":"rustvm"}"#);
-    assert_eq!(status, 501, "body={body}");
+    assert_eq!(status, 400, "body={body}");
     assert!(
-        body.contains("unsupported_runtime") && body.contains("rustvm"),
+        body.contains("invalid_request") && body.contains("rustvm"),
         "{body}"
     );
 
@@ -223,24 +221,15 @@ fn vivid_accepts_constraints_while_rustvm_and_unknown_runtimes_are_refused() {
             r#"{"requested":768,"unused":null}"#,
         ),
     ] {
-        for (ct, payload) in [
-            (
-                "application/json",
-                format!(r#"{{"runtime":"vivid","vcpus":{cpu},"ram_mib":{ram},"sensitive":true}}"#),
-            ),
-            (
-                "text/plain",
-                format!("runtime=vivid\nvcpus={cpu}\nram_mib={ram}\nsensitive=true"),
-            ),
-        ] {
-            let (status, body) = post(addr, ct, &payload);
-            assert_eq!(status, 201, "{payload}: {body}");
-            let record = log.query_job(job_id_of(&body)).create_request.unwrap();
-            assert_eq!(record.runtime, JobRuntime::Vivid);
-            assert_eq!(record.cpu_millis, 1500);
-            assert_eq!(record.memory_mib, 768);
-            assert!(record.flags.is_sensitive());
-        }
+        let payload =
+            format!(r#"{{"runtime":"vivid","vcpus":{cpu},"ram_mib":{ram},"sensitive":true}}"#);
+        let (status, body) = post_json(addr, &payload);
+        assert_eq!(status, 201, "{payload}: {body}");
+        let record = log.query_job(job_id_of(&body)).create_request.unwrap();
+        assert_eq!(record.runtime, JobRuntime::Vivid);
+        assert_eq!(record.cpu_millis, 1500);
+        assert_eq!(record.memory_mib, 768);
+        assert!(record.flags.is_sensitive());
     }
     let count = log.list_jobs().len();
     for (field, requested) in [("vcpus", "1.5"), ("ram_mib", "768")] {
@@ -255,45 +244,30 @@ fn vivid_accepts_constraints_while_rustvm_and_unknown_runtimes_are_refused() {
                 format!(r#"{{"requested":{requested},"unknown":0}}"#),
             ),
         ] {
-            for (ct, payload) in [
-                (
-                    "application/json",
-                    format!(r#"{{"runtime":"vivid","{field}":{value}}}"#),
-                ),
-                ("text/plain", format!("runtime=vivid\n{field}={value}")),
-            ] {
-                let (status, body) = post(addr, ct, &payload);
-                assert_eq!(status, 400, "{payload}: {body}");
-                assert!(
-                    body.contains("invalid_request")
-                        && body.contains(&format!("`{field}.{member}`")),
-                    "{body}"
-                );
-            }
+            let payload = format!(r#"{{"runtime":"vivid","{field}":{value}}}"#);
+            let (status, body) = post_json(addr, &payload);
+            assert_eq!(status, 400, "{payload}: {body}");
+            assert!(
+                body.contains("invalid_request") && body.contains(&format!("`{field}.{member}`")),
+                "{body}"
+            );
         }
     }
     for (field, legacy, value) in [
         ("vcpus", "cpu_millis", "2"),
         ("ram_mib", "memory_mib", "768"),
     ] {
-        for (ct, payload) in [
-            (
-                "application/json",
-                format!(r#"{{"runtime":"vivid","{field}":{value},"{legacy}":512}}"#),
-            ),
-            (
-                "text/plain",
-                format!("runtime=vivid\n{field}={value}\n{legacy}=512"),
-            ),
-        ] {
-            let (status, body) = post(addr, ct, &payload);
-            assert_eq!(status, 400, "{payload}: {body}");
-            assert!(
-                body.contains("invalid_request") && body.contains(legacy) && body.contains(field),
-                "{body}"
-            );
-        }
+        let payload = format!(r#"{{"runtime":"vivid","{field}":{value},"{legacy}":512}}"#);
+        let (status, body) = post_json(addr, &payload);
+        assert_eq!(status, 400, "{payload}: {body}");
+        assert!(
+            body.contains("invalid_request") && body.contains(legacy),
+            "{body}"
+        );
     }
+    // Public /v1/sandboxes is JSON-only: text/plain key=value payloads are rejected.
+    let (status, body) = post(addr, "text/plain", "runtime=vivid\nvcpus=1.5\nram_mib=768");
+    assert_eq!(status, 400, "text/plain must be rejected: {body}");
     assert_eq!(log.list_jobs().len(), count);
 
     let (status, body) = post_json(addr, r#"{"runtime":"unknown-rt"}"#);
@@ -301,19 +275,19 @@ fn vivid_accepts_constraints_while_rustvm_and_unknown_runtimes_are_refused() {
 }
 
 #[test]
-fn legacy_cpu_millis_and_memory_mib_unchanged() {
+fn legacy_cpu_millis_and_memory_mib_rejected() {
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let api = start_server(&log);
     let addr = api.local_addr();
 
-    let (status, body) = post_json(addr, r#"{"cpu_millis":64,"memory_mib":64}"#);
-    assert_eq!(status, 201, "body={body}");
-    let jid = job_id_of(&body);
-    let rec = log
-        .query_job(jid)
-        .create_request
-        .expect("logged create request");
-    assert_eq!(rec.cpu_millis, 64);
-    assert_eq!(rec.memory_mib, 64);
-    assert!(!rec.flags.is_sensitive());
+    for payload in [
+        r#"{"cpu_millis":500}"#,
+        r#"{"memory_mib":256}"#,
+        r#"{"cpu_millis":500,"memory_mib":256}"#,
+    ] {
+        let (status, body) = post_json(addr, payload);
+        assert_eq!(status, 400, "payload={payload} body={body}");
+        assert!(body.contains("invalid_request"), "{body}");
+    }
+    assert!(log.list_jobs().is_empty());
 }

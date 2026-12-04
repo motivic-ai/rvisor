@@ -455,10 +455,14 @@ fn data_backing_persists_shares_and_survives_store_restart() {
 
     let mut rec = FunctionPoolRecord::new(9, "embed", 77);
     rec.image = Some("img:v1".to_owned());
-    store_a.create(rec).unwrap();
+    let created = store_a.create(rec).unwrap();
+    assert_ne!(created.queue_object_id, 0);
 
     assert!(store_b.poll_now());
-    assert_eq!(store_b.get(9, "embed").unwrap().queue_object_id, 77);
+    assert_eq!(
+        store_b.get(9, "embed").unwrap().queue_object_id,
+        created.queue_object_id
+    );
 
     store_b
         .update(

@@ -266,59 +266,61 @@ fn start_stack_with_wakeup(wakeup: Option<Arc<dyn IngressWakeupHandler>>) -> Api
 #[test]
 fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() {
     let api = start_stack();
-    let addr = api.local_addr();
+    let pub_addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // Tenant cannot mint router tokens (admin-only).
     let (st, _) = http_req(
-        addr,
+        int_addr,
         Some(KEY_A),
         "POST",
-        "/v1/internal/services/svc-a/router-tokens",
+        "/internal/v1/services/svc-a/router-tokens",
         "{}",
     );
     assert_eq!(st, 403);
 
     // Admin minting with wrong explicit tenant_id is rejected (409).
     let (st, _) = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/services/svc-a/router-tokens",
+        "/internal/v1/services/svc-a/router-tokens",
         r#"{"tenant_id":20}"#,
     );
     assert_eq!(st, 409);
 
     // Admin mints a scoped router token for (TENANT_A, svc-a).
     let (st, body) = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/services/svc-a/router-tokens",
+        "/internal/v1/services/svc-a/router-tokens",
         r#"{"label":"router-a"}"#,
     );
     assert_eq!(st, 201, "{body}");
     let router_tok = json_str(&body, "token").expect("token in issue response");
     let token_id = json_str(&body, "token_id").expect("token_id in issue response");
     assert!(router_tok.starts_with("rvrt_"), "{router_tok}");
+    assert!(token_id.starts_with("router-tok-"), "{token_id}");
 
     // Listing exposes metadata only (never the plaintext secret).
     let (st, list_body) = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "GET",
-        "/v1/internal/services/svc-a/router-tokens",
+        "/internal/v1/services/svc-a/router-tokens",
         "",
     );
     assert_eq!(st, 200, "{list_body}");
     assert!(list_body.contains(&token_id), "{list_body}");
     assert!(!list_body.contains(&router_tok), "plaintext leaked");
 
-    // 1. GET /v1/internal/ingress/service-auth?service_id=
+    // 1. GET /internal/v1/ingress/service-auth?service_id=
     let (st, body) = http_req(
-        addr,
+        int_addr,
         Some(&router_tok),
         "GET",
-        "/v1/internal/ingress/service-auth?service_id=svc-a",
+        "/internal/v1/ingress/service-auth?service_id=svc-a",
         "",
     );
     assert_eq!(st, 200, "{body}");
@@ -328,10 +330,10 @@ fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() 
     let mut denied_bodies = Vec::new();
     for other in ["svc-a2", "svc-b", "nonexistent-svc"] {
         let (st, b) = http_req(
-            addr,
+            int_addr,
             Some(&router_tok),
             "GET",
-            &format!("/v1/internal/ingress/service-auth?service_id={other}"),
+            &format!("/internal/v1/ingress/service-auth?service_id={other}"),
             "",
         );
         assert_eq!(st, 403, "service-auth {other}: {b}");
@@ -344,13 +346,13 @@ fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() 
         "foreign and unknown services must return identical 403 bodies: {denied_bodies:?}"
     );
 
-    // 2. GET /v1/ingress/lookup?host=
+    // 2. GET /internal/v1/ingress/lookup?host=
     for own_host in ["web-a.apps.rvisor.local", "shop.a.example"] {
         let (st, b) = http_req(
-            addr,
+            int_addr,
             Some(&router_tok),
             "GET",
-            &format!("/v1/ingress/lookup?host={own_host}"),
+            &format!("/internal/v1/ingress/lookup?host={own_host}"),
             "",
         );
         assert_eq!(st, 200, "lookup {own_host}: {b}");
@@ -366,10 +368,10 @@ fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() 
         "does-not-exist.apps.rvisor.local",
     ] {
         let (st, b) = http_req(
-            addr,
+            int_addr,
             Some(&router_tok),
             "GET",
-            &format!("/v1/ingress/lookup?host={other_host}"),
+            &format!("/internal/v1/ingress/lookup?host={other_host}"),
             "",
         );
         assert_eq!(st, 403, "lookup {other_host}: {b}");
@@ -382,23 +384,23 @@ fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() 
         "out-of-scope lookups must not leak domain state: {lookup_denied:?}"
     );
 
-    // 3. POST /v1/internal/ingress/sign
+    // 3. POST /internal/v1/ingress/sign
     // Own custom domain + own cert -> 200.
     let (st, b) = http_req(
-        addr,
+        int_addr,
         Some(&router_tok),
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &sign_body("shop.a.example", TENANT_A, 101),
     );
     assert_eq!(st, 200, "sign custom domain: {b}");
     // Own platform wildcard host with tenant A or wildcard tenant 0 -> 200.
     for tid in [TENANT_A, PLATFORM_WILDCARD_TENANT_ID] {
         let (st, b) = http_req(
-            addr,
+            int_addr,
             Some(&router_tok),
             "POST",
-            "/v1/internal/ingress/sign",
+            "/internal/v1/ingress/sign",
             &sign_body("web-a.apps.rvisor.local", tid, 1),
         );
         assert_eq!(st, 200, "sign wildcard tid={tid}: {b}");
@@ -417,39 +419,44 @@ fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() 
     ];
     for (host, tid, cid) in bad_signs {
         let (st, b) = http_req(
-            addr,
+            int_addr,
             Some(&router_tok),
             "POST",
-            "/v1/internal/ingress/sign",
+            "/internal/v1/ingress/sign",
             &sign_body(host, tid, cid),
         );
         assert_eq!(st, 403, "sign ({host}, {tid}, {cid}): {b}");
     }
 
     // 4. Every non-whitelisted route returns 403 (never 200/404/etc.).
-    let forbidden_routes = [
+    let forbidden_internal_routes = [
         (
             "POST",
-            "/v1/internal/ingress/certs/fetch",
+            "/internal/v1/ingress/certs/fetch",
             r#"{"hostname":"shop.a.example","tenant_id":10,"cert_id":101}"#,
         ),
         (
             "POST",
-            "/v1/internal/ingress/service-auth/verify",
+            "/internal/v1/ingress/service-auth/verify",
             r#"{"service_id":"svc-a","token":"x"}"#,
         ),
-        ("GET", "/v1/internal/aliases?network_id=1&alias=a", ""),
-        ("GET", "/v1/internal/locations/job-001g000000000005", ""),
+        ("GET", "/internal/v1/aliases?network_id=1&alias=a", ""),
+        ("GET", "/internal/v1/locations/job-001g000000000005", ""),
+        ("GET", "/internal/v1/workers", ""),
+        ("GET", "/internal/v1/tenants", ""),
+        ("POST", "/internal/v1/services/svc-a/router-tokens", "{}"),
+    ];
+    for (method, path, req_body) in forbidden_internal_routes {
+        let (st, b) = http_req(int_addr, Some(&router_tok), method, path, req_body);
+        assert_eq!(st, 403, "{method} {path}: {b}");
+    }
+    let forbidden_public_routes = [
         ("GET", "/v1/sandboxes", ""),
         ("POST", "/v1/sandboxes", "{}"),
-        ("GET", "/v1/workers", ""),
-        ("GET", "/v1/tenants", ""),
         ("GET", "/v1/ingress/certs", ""),
-        ("POST", "/v1/internal/services/svc-a/router-tokens", "{}"),
-        ("GET", "/v1/frontend/sandboxes", ""),
     ];
-    for (method, path, req_body) in forbidden_routes {
-        let (st, b) = http_req(addr, Some(&router_tok), method, path, req_body);
+    for (method, path, req_body) in forbidden_public_routes {
+        let (st, b) = http_req(pub_addr, Some(&router_tok), method, path, req_body);
         assert_eq!(st, 403, "{method} {path}: {b}");
     }
 
@@ -465,52 +472,53 @@ fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() 
         )
         .unwrap();
     let (st, b) = http_req(
-        addr,
+        int_addr,
         Some(&router_tok),
         "GET",
-        "/v1/ingress/lookup?host=web-a.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=web-a.apps.rvisor.local",
         "",
     );
     assert_eq!(st, 403, "reassigned host lookup: {b}");
     let (st, b) = http_req(
-        addr,
+        int_addr,
         Some(&router_tok),
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &sign_body("web-a.apps.rvisor.local", TENANT_A, 1),
     );
     assert_eq!(st, 403, "reassigned host sign: {b}");
 
     // 6. Revoking the token makes all three routes return 401.
     let (st, b) = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "DELETE",
-        &format!("/v1/internal/services/svc-a/router-tokens/{token_id}"),
+        &format!("/internal/v1/services/svc-a/router-tokens/{token_id}"),
         "",
     );
     assert_eq!(st, 200, "revoke: {b}");
+    assert!(b.contains(r#""deleted":true"#), "revoke: {b}");
     let (st, _) = http_req(
-        addr,
+        int_addr,
         Some(&router_tok),
         "GET",
-        "/v1/internal/ingress/service-auth?service_id=svc-a",
+        "/internal/v1/ingress/service-auth?service_id=svc-a",
         "",
     );
     assert_eq!(st, 401);
     let (st, _) = http_req(
-        addr,
+        int_addr,
         Some(&router_tok),
         "GET",
-        "/v1/ingress/lookup?host=shop.a.example",
+        "/internal/v1/ingress/lookup?host=shop.a.example",
         "",
     );
     assert_eq!(st, 401);
     let (st, _) = http_req(
-        addr,
+        int_addr,
         Some(&router_tok),
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &sign_body("shop.a.example", TENANT_A, 101),
     );
     assert_eq!(st, 401);
@@ -519,30 +527,31 @@ fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() 
 #[test]
 fn deleting_all_routes_of_a_service_revokes_its_scoped_router_tokens() {
     let api = start_stack();
-    let addr = api.local_addr();
+    let pub_addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let (st, body) = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/services/svc-a2/router-tokens",
+        "/internal/v1/services/svc-a2/router-tokens",
         "{}",
     );
     assert_eq!(st, 201, "{body}");
     let tok = json_str(&body, "token").expect("token");
 
     let (st, _) = http_req(
-        addr,
+        int_addr,
         Some(&tok),
         "GET",
-        "/v1/ingress/lookup?host=web-a2.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=web-a2.apps.rvisor.local",
         "",
     );
     assert_eq!(st, 200);
 
     // Delete svc-a2's only route via the HTTP API.
     let (st, b) = http_req(
-        addr,
+        pub_addr,
         Some(ADMIN_KEY),
         "DELETE",
         "/v1/ingress/routes?host=web-a2.apps.rvisor.local&tenant_id=10",
@@ -552,10 +561,10 @@ fn deleting_all_routes_of_a_service_revokes_its_scoped_router_tokens() {
 
     // Router token was automatically revoked (401, not 403/200).
     let (st, _) = http_req(
-        addr,
+        int_addr,
         Some(&tok),
         "GET",
-        "/v1/internal/ingress/service-auth?service_id=svc-a2",
+        "/internal/v1/ingress/service-auth?service_id=svc-a2",
         "",
     );
     assert_eq!(st, 401);
@@ -595,14 +604,14 @@ impl IngressWakeupHandler for RecordingWakeupHandler {
 fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
     let recorder = Arc::new(RecordingWakeupHandler::default());
     let api = start_stack_with_wakeup(Some(recorder.clone()));
-    let addr = api.local_addr();
+    let addr = api.internal_addr();
 
     // Mint a scoped router token for (TENANT_A, svc-a).
     let (st, body) = http_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/services/svc-a/router-tokens",
+        "/internal/v1/services/svc-a/router-tokens",
         r#"{"label":"wakeup-router-a"}"#,
     );
     assert_eq!(st, 201, "{body}");
@@ -614,7 +623,7 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
         addr,
         Some(&router_tok),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-a","timeout_ms":250}"#,
     );
     assert_eq!(st, 200, "{body}");
@@ -630,7 +639,7 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
         addr,
         Some(&router_tok),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-a","hostname":"shop.a.example","timeout_ms":250}"#,
     );
     assert_eq!(st, 200, "{body}");
@@ -646,7 +655,7 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
             addr,
             Some(&router_tok),
             "POST",
-            "/v1/internal/ingress/wakeup",
+            "/internal/v1/ingress/wakeup",
             &format!(r#"{{"service_id":"{other}"}}"#),
         );
         assert_eq!(st, 403, "wakeup {other}: {b}");
@@ -674,7 +683,7 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
             addr,
             Some(&router_tok),
             "POST",
-            "/v1/internal/ingress/wakeup",
+            "/internal/v1/ingress/wakeup",
             &format!(r#"{{"service_id":"svc-a","hostname":"{foreign_host}"}}"#),
         );
         assert_eq!(st, 403, "wakeup foreign host {foreign_host}: {b}");
@@ -689,7 +698,7 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
         addr,
         Some(&router_tok),
         "GET",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         "",
     );
     assert_eq!(st, 405);
@@ -701,7 +710,7 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
             addr,
             Some(tenant_key),
             "POST",
-            "/v1/internal/ingress/wakeup",
+            "/internal/v1/ingress/wakeup",
             r#"{"service_id":"svc-a"}"#,
         );
         assert_eq!(st, 403, "tenant key wakeup: {b}");
@@ -714,12 +723,12 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
         (None, "not-json"),
         (Some("rvrt_malformed"), r#"{"service_id":"svc-a"}"#),
         (
-            Some("rvrt_rt_0000000000000000.deadbeef"),
+            Some("rvrt_router-tok-0000000000000000.deadbeef"),
             r#"{"service_id":"svc-a"}"#,
         ),
-        (Some("rvrt_rt_0000000000000000.deadbeef"), "{}"),
+        (Some("rvrt_router-tok-0000000000000000.deadbeef"), "{}"),
     ] {
-        let (st, b) = http_req(addr, tok, "POST", "/v1/internal/ingress/wakeup", req_body);
+        let (st, b) = http_req(addr, tok, "POST", "/internal/v1/ingress/wakeup", req_body);
         assert_eq!(st, 401, "unauth wakeup tok={tok:?}: {b}");
     }
     assert!(recorder.take_calls().is_empty());
@@ -730,7 +739,7 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
             addr,
             Some(ADMIN_KEY),
             "POST",
-            "/v1/internal/ingress/wakeup",
+            "/internal/v1/ingress/wakeup",
             &format!(r#"{{"service_id":"{svc}"}}"#),
         );
         assert_eq!(st, 200, "admin wakeup {svc}: {b}");
@@ -746,7 +755,7 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
         addr,
         Some(ADMIN_KEY),
         "DELETE",
-        &format!("/v1/internal/services/svc-a/router-tokens/{token_id}"),
+        &format!("/internal/v1/services/svc-a/router-tokens/{token_id}"),
         "",
     );
     assert_eq!(st, 200, "revoke: {b}");
@@ -754,7 +763,7 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
         addr,
         Some(&router_tok),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-a"}"#,
     );
     assert_eq!(st, 401, "revoked token wakeup: {b}");
@@ -768,13 +777,14 @@ fn scoped_router_token_allows_wakeup_strictly_for_own_service() {
 fn deleting_all_routes_of_a_service_revokes_router_token_for_wakeup() {
     let recorder = Arc::new(RecordingWakeupHandler::default());
     let api = start_stack_with_wakeup(Some(recorder.clone()));
-    let addr = api.local_addr();
+    let pub_addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let (st, body) = http_req(
-        addr,
+        int_addr,
         Some(ADMIN_KEY),
         "POST",
-        "/v1/internal/services/svc-a2/router-tokens",
+        "/internal/v1/services/svc-a2/router-tokens",
         "{}",
     );
     assert_eq!(st, 201, "{body}");
@@ -782,10 +792,10 @@ fn deleting_all_routes_of_a_service_revokes_router_token_for_wakeup() {
 
     // Works before route deletion.
     let (st, b) = http_req(
-        addr,
+        int_addr,
         Some(&tok),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-a2"}"#,
     );
     assert_eq!(st, 200, "wakeup before delete: {b}");
@@ -793,7 +803,7 @@ fn deleting_all_routes_of_a_service_revokes_router_token_for_wakeup() {
 
     // Delete svc-a2's only route -> auto-revokes router token.
     let (st, b) = http_req(
-        addr,
+        pub_addr,
         Some(ADMIN_KEY),
         "DELETE",
         "/v1/ingress/routes?host=web-a2.apps.rvisor.local&tenant_id=10",
@@ -803,10 +813,10 @@ fn deleting_all_routes_of_a_service_revokes_router_token_for_wakeup() {
 
     // Wakeup now fails closed with 401 and ZERO handler invocations.
     let (st, b) = http_req(
-        addr,
+        int_addr,
         Some(&tok),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         r#"{"service_id":"svc-a2"}"#,
     );
     assert_eq!(st, 401, "wakeup after service route delete: {b}");

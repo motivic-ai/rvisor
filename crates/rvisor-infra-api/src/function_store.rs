@@ -815,6 +815,20 @@ pub(crate) trait FunctionStoreBacking: Send + Sync {
         expected: Option<&[u8]>,
         new_value: Option<&[u8]>,
     ) -> Result<(), FunctionBackingError>;
+
+    /// Provision (create-or-open) the `rvisor-infra-data` queue for `(tenant_id, name, revision)`
+    /// in tenant namespace `tenant-<tenant_id>` under name `fn/<name>/rev/<revision>`.
+    ///
+    /// Returns `Ok(Some(object_id))` when backed by `rvisor-infra-data`, or `Ok(None)` for
+    /// in-memory stores (which derive a deterministic non-zero `queue_object_id`).
+    fn provision_queue(
+        &self,
+        _tenant_id: TenantId,
+        _name: &str,
+        _revision: u64,
+    ) -> Result<Option<u64>, FunctionBackingError> {
+        Ok(None)
+    }
 }
 
 /// Default in-process memory backing for [`crate::FunctionPoolStore`].
@@ -1229,6 +1243,25 @@ impl FunctionStoreBacking for DataFunctionBacking {
                 }
             }
         }
+    }
+
+    fn provision_queue(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+    ) -> Result<Option<u64>, FunctionBackingError> {
+        let namespace = format!("tenant-{tenant_id}");
+        let queue_name = crate::functions::function_queue_name(name, revision);
+        self.run_with_failover(DATA_FAILOVER_BUDGET, true, |pooled, _dict_id| {
+            let req = CreateOrOpenReq::named(ObjectKind::Queue, &namespace, &queue_name);
+            let resp = pooled
+                .client
+                .create_or_open(&req)
+                .map_err(FailoverStepError::Data)?;
+            Ok(Some(resp.object_id))
+        })
+        .map_err(FailoverOutcome::into_backing)
     }
 }
 

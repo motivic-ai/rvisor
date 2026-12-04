@@ -16,8 +16,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_infra_autoscaler::{
-    FleetSignals, FunctionDiscoveryConfig, FunctionPoolActuator, FunctionQueueSource,
-    HttpFunctionApiClient, JsonValue, PoolLoad, parse_json,
+    FleetSignals, FunctionApiClient, FunctionDiscoveryConfig, FunctionPoolActuator,
+    FunctionQueueSource, HttpFunctionApiClient, JsonValue, PoolLoad, parse_json,
 };
 use rvisor_infra_data::DataError;
 use rvisor_infra_log::rpc::WorkerSummary;
@@ -333,6 +333,7 @@ fn json_u64(obj: &JsonValue, field: &str) -> u64 {
 fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision() {
     let dir = temp_dir("scale-and-retire");
     let addr_file = dir.path().join("api.addr");
+    let internal_addr_file = dir.path().join("api-internal.addr");
 
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let worker = MockTerminateWorker::start();
@@ -358,10 +359,14 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
     cmd.args([
         "--listen",
         "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
         "--log",
         &log_server.local_addr().to_string(),
         "--addr-file",
         addr_file.to_str().unwrap(),
+        "--internal-addr-file",
+        internal_addr_file.to_str().unwrap(),
         "--api-key",
         ADMIN_KEY,
         "--ready-timeout-ms",
@@ -369,6 +374,8 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
     ]);
     let mut api_child = ChildGuard::spawn("rvisor-infra-api", &mut cmd);
     let api_addr = wait_for_addr_file(&addr_file, &mut api_child, Duration::from_secs(10));
+    let internal_addr =
+        wait_for_addr_file(&internal_addr_file, &mut api_child, Duration::from_secs(10));
 
     // Create a min_replicas=0 function pool with a valid spec_digest.
     let (status, create_body) = http_call(
@@ -377,15 +384,20 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
         "/v1/functions",
         Some(ADMIN_KEY),
         Some(&format!(
-            r#"{{"name":"echo-fn","spec_digest":"{SPEC_HEX_A}","queue_object_id":9001,"min_replicas":0,"max_replicas":4,"target_concurrency":2,"scaleup_window_ms":0,"scaledown_window_ms":5000}}"#
+            r#"{{"name":"echo-fn","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4,"target_concurrency":2,"scaleup_window_ms":0,"scaledown_window_ms":5000}}"#
         )),
     );
     assert_eq!(status, 201, "create function failed: {create_body}");
 
-    let mut api_cfg = FunctionDiscoveryConfig::new(api_addr);
+    let mut api_cfg = FunctionDiscoveryConfig::new(internal_addr);
     api_cfg.admin_token = Some(ADMIN_KEY.to_owned());
     let mut api_client =
         HttpFunctionApiClient::new(api_cfg).expect("construct HttpFunctionApiClient");
+    let discovered_rev1 = api_client.list_functions().expect("discover rev 1");
+    assert_eq!(discovered_rev1.len(), 1);
+    let rev1_queue_id = discovered_rev1[0].queue_object_id;
+    assert_ne!(rev1_queue_id, 0);
+
     let t0 = Instant::now();
     let base_unix_ms = 1_700_000_000_000u64;
     let mut queues = FakeQueueSource::new(t0);
@@ -393,7 +405,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
 
     // 1. Backlog arrives -> actuator scales from 0 to 2 and API creates 2 Function jobs.
     queues.set(
-        9001,
+        rev1_queue_id,
         PoolLoad::Function {
             queued: 4,
             in_flight: 0,
@@ -428,7 +440,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
     let (st, status_body) = http_call(
         api_addr,
         "GET",
-        "/v1/functions/echo-fn/status?tenant_id=0",
+        "/v1/functions/echo-fn/status?tenant_id=1",
         Some(ADMIN_KEY),
         None,
     );
@@ -472,7 +484,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
     // Active work holds at desired=2 without posting again before refresh.
     let t1 = t0 + Duration::from_secs(1);
     queues.set(
-        9001,
+        rev1_queue_id,
         PoolLoad::Function {
             queued: 0,
             in_flight: 4,
@@ -494,7 +506,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
     let (st, ready_body) = http_call(
         api_addr,
         "GET",
-        "/v1/functions/echo-fn/status?tenant_id=0",
+        "/v1/functions/echo-fn/status?tenant_id=1",
         Some(ADMIN_KEY),
         None,
     );
@@ -512,7 +524,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
 
     // 3. Backlog clears: inside the 5s scale-down stabilisation window, replicas stay running.
     let t2 = t0 + Duration::from_secs(2);
-    queues.set(9001, idle_load(), t2);
+    queues.set(rev1_queue_id, idle_load(), t2);
     let mut fleet3 = FleetSignals::new(base_unix_ms + 2_000);
     let r3 = actuator.run_round(
         &mut api_client,
@@ -527,7 +539,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
 
     // 4. After the 5s scale-down window elapses, actuator scales to 0 and API terminates both jobs.
     let t3 = t0 + Duration::from_secs(8);
-    queues.set(9001, idle_load(), t3);
+    queues.set(rev1_queue_id, idle_load(), t3);
     let mut fleet4 = FleetSignals::new(base_unix_ms + 8_000);
     let r4 = actuator.run_round(
         &mut api_client,
@@ -571,7 +583,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
     let (st, idle_body) = http_call(
         api_addr,
         "GET",
-        "/v1/functions/echo-fn/status?tenant_id=0",
+        "/v1/functions/echo-fn/status?tenant_id=1",
         Some(ADMIN_KEY),
         None,
     );
@@ -595,14 +607,19 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
         "PATCH",
         "/v1/functions/echo-fn",
         Some(ADMIN_KEY),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":9002}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "patch function failed: {patch_body}");
+    let discovered_revs = api_client.list_functions().expect("discover rev 2");
+    let rev2_queue_id = discovered_revs
+        .iter()
+        .find(|f| f.revision == 2)
+        .expect("rev 2 discovered")
+        .queue_object_id;
+    assert_ne!(rev2_queue_id, rev1_queue_id);
     let t4 = t0 + Duration::from_secs(9);
-    queues.set(9001, idle_load(), t4);
-    queues.set(9002, idle_load(), t4);
+    queues.set(rev1_queue_id, idle_load(), t4);
+    queues.set(rev2_queue_id, idle_load(), t4);
 
     let mut fleet5 = FleetSignals::new(base_unix_ms + 9_000);
     let r5 = actuator.run_round(
@@ -618,7 +635,7 @@ fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision()
     let (st, after_retire_body) = http_call(
         api_addr,
         "GET",
-        "/v1/functions/echo-fn/status?tenant_id=0",
+        "/v1/functions/echo-fn/status?tenant_id=1",
         Some(ADMIN_KEY),
         None,
     );
