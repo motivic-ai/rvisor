@@ -179,16 +179,6 @@ impl RingConfig {
         self
     }
 
-    /// Returns the default configuration sized for virtual NIC GSO/TSO rings (512 KiB capacity,
-    /// supporting 64 KiB payloads plus [`NIC_FRAME_META_LEN`](crate::NIC_FRAME_META_LEN)).
-    pub const fn nic_default() -> Self {
-        Self {
-            capacity: crate::nic::NIC_DEFAULT_CAPACITY,
-            max_msg_len: crate::nic::NIC_DEFAULT_MAX_MSG_LEN,
-            spin: SpinPolicy::Iters(DEFAULT_SPIN_ITERS),
-        }
-    }
-
     /// Validates that `capacity` and `max_msg_len` satisfy ring invariants.
     pub fn validate(&self) -> Result<(), RingError> {
         if !self.capacity.is_power_of_two() {

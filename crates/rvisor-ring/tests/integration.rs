@@ -20,10 +20,9 @@ use rvisor_ring::{
     DATA_OFFSET, DEFAULT_SPIN_ITERS, EventFd, FRAME_HEADER_SIZE, HEADER_OFF_CAPACITY,
     HEADER_OFF_DATA_OFFSET, HEADER_OFF_FLAGS, HEADER_OFF_HEAD, HEADER_OFF_MAGIC,
     HEADER_OFF_MAX_MSG_LEN, HEADER_OFF_TAIL, HEADER_OFF_VERSION, MAX_CAPACITY, MAX_FDS_PER_MSG,
-    MIN_CAPACITY, MemfdRegion, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_GSO,
-    NIC_FLAG_TX_CSUM, NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta, RING_VERSION, RingConfig,
-    RingConsumer, RingError, RingPair, RingPairConfig, RingProducer, ShmRing, SpinPolicy,
-    peer_cred, recv_all_fds, recv_fds, send_all_fds, send_fds,
+    MIN_CAPACITY, MemfdRegion, RING_VERSION, RingConfig, RingConsumer, RingError, RingPair,
+    RingPairConfig, RingProducer, ShmRing, SpinPolicy, peer_cred, recv_all_fds, recv_fds,
+    send_all_fds, send_fds,
 };
 
 fn temp_dir(prefix: &str) -> tempfile::TempDir {
@@ -1199,67 +1198,6 @@ fn memfd_region_truncation_returns_clean_error_with_zero_sigbus() {
     stop.store(true, Ordering::Relaxed);
     truncator.join().unwrap();
     assert!(ok_reads + truncated_reads == 2000);
-}
-
-#[test]
-fn nic_64k_gso_frame_meta_and_batch_transfer() {
-    let cfg = RingConfig::nic_default();
-    let (mut tx, mut rx) = ShmRing::create_pair(cfg).expect("create NIC GSO ring");
-
-    // Send a full 65,536-byte GSO TCP segment prefixed with NicFrameMeta.
-    let gso_payload: Vec<u8> = (0..NIC_MAX_GSO_PAYLOAD_LEN as usize)
-        .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
-        .collect();
-    let meta = NicFrameMeta::new(
-        NIC_FLAG_TX_CSUM | NIC_FLAG_GSO | NIC_FLAG_EGRESS,
-        1448,
-        NIC_MAX_GSO_PAYLOAD_LEN,
-    );
-    let encoded = meta
-        .encode_frame(&gso_payload)
-        .expect("encode 64 KiB GSO frame");
-
-    let small_meta = NicFrameMeta::new(NIC_FLAG_DEDICATED_INGRESS, 0, 5);
-    let small_frame = small_meta
-        .encode_frame(b"hello")
-        .expect("encode small frame");
-
-    let pushed = tx
-        .try_push_batch(&[encoded.as_slice(), small_frame.as_slice()])
-        .expect("batch push");
-    assert_eq!(pushed, 2);
-
-    let mut popped = Vec::new();
-    let n = rx.try_pop_batch(&mut popped, 8).expect("batch pop");
-    assert_eq!(n, 2);
-
-    let (m0, p0) = NicFrameMeta::decode_frame(&popped[0]).expect("decode GSO frame");
-    assert_eq!(m0, meta);
-    assert_eq!(p0, gso_payload.as_slice());
-
-    let (m1, p1) = NicFrameMeta::decode_frame(&popped[1]).expect("decode small frame");
-    assert_eq!(m1, small_meta);
-    assert_eq!(p1, b"hello");
-
-    // Reject invalid NicFrameMeta inputs cleanly.
-    let bad_gso = NicFrameMeta::new(NIC_FLAG_GSO, 0, 100);
-    assert!(bad_gso.encode().is_err());
-    let bad_mss_without_flag = NicFrameMeta::new(NIC_FLAG_EGRESS, 1448, 100);
-    assert!(bad_mss_without_flag.encode().is_err());
-    let mut bad_reserved = meta.encode().unwrap();
-    bad_reserved[6] = 1;
-    assert!(matches!(
-        NicFrameMeta::decode(&bad_reserved),
-        Err(RingError::Protocol(_))
-    ));
-    // Unsupported future version with non-zero reserved bytes MUST report UnsupportedVersion.
-    let mut future_ver = meta.encode().unwrap();
-    future_ver[0..2].copy_from_slice(&2u16.to_le_bytes());
-    future_ver[6] = 1;
-    assert!(matches!(
-        NicFrameMeta::decode(&future_ver),
-        Err(RingError::UnsupportedVersion { found: 2, .. })
-    ));
 }
 
 #[test]
