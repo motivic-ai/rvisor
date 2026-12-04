@@ -796,9 +796,6 @@ impl Kernel {
         } else {
             exit
         };
-        if !res.was_last_in_group && !tasks.is_group_exiting(thread_group) {
-            tasks.exit_group_stop(thread_group, thread);
-        }
         if res.was_last_in_group {
             if let Some(vfs) = &self.vfs {
                 vfs.unregister_proc_process(res.tgid);
