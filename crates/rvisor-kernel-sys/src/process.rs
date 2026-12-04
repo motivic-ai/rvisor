@@ -790,6 +790,9 @@ impl Kernel {
             .map(|(_, sid)| sid);
         let tgid = tasks.task_meta(thread, task).map(|m| m.tgid);
         let res = tasks.exit_task_with_status(owner, status, thread);
+        for child_tg in res.pdeathsig_signaled {
+            self.vcpus.kick_thread_group(tasks, child_tg);
+        }
         // The exit decided the group's status under its locks: report what a waiter reads.
         let exit = if res.group_exited {
             crate::signal::decode_wait_status(res.wait_status)

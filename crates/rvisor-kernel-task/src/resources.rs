@@ -113,7 +113,7 @@ impl GroupResources {
 }
 
 define_atomic_row! {
-    /// Cross-task readable per-task identity (24 bytes).
+    /// Cross-task readable per-task identity (32 bytes).
     #[derive(Debug)]
     pub struct TaskIdentity {
         pub comm_lo: AtomicU64,
@@ -121,6 +121,9 @@ define_atomic_row! {
         pub pdeathsig: AtomicU32,
         /// Bitmask of `TASK_FLAG_*` (e.g. `TASK_FLAG_NO_NEW_PRIVS`).
         pub flags: AtomicU32,
+        /// Per-task CPU affinity bitmask (`sched_setaffinity`/`sched_getaffinity`);
+        /// `0` means default (all online CPUs).
+        pub cpu_affinity: AtomicU64,
     }
 }
 
@@ -346,6 +349,24 @@ impl TaskTables {
             .get_guarded(&self.tasks, task)
             .ok_or(Errno::ESRCH)?;
         id.pdeathsig.store(signo as u32, Ordering::Release);
+        Ok(())
+    }
+
+    /// Stored per-task CPU affinity bitmask (`sched_getaffinity`), or `0` when unset
+    /// (meaning all online sandbox CPUs).
+    pub fn cpu_affinity(&self, task: Handle<Task>) -> u64 {
+        self.task_identity
+            .get_guarded(&self.tasks, task)
+            .map_or(0, |id| id.cpu_affinity.load(Ordering::Acquire))
+    }
+
+    /// Store per-task CPU affinity bitmask (`sched_setaffinity`).
+    pub fn set_cpu_affinity(&self, task: Handle<Task>, mask: u64) -> Result<(), Errno> {
+        let id = self
+            .task_identity
+            .get_guarded(&self.tasks, task)
+            .ok_or(Errno::ESRCH)?;
+        id.cpu_affinity.store(mask, Ordering::Release);
         Ok(())
     }
 }

@@ -4333,3 +4333,41 @@ fn tty_followups_session_clear_tty_on_steal_and_exit() {
         env.ok("close", &[master]);
     });
 }
+
+#[test]
+fn madvise_dontfork_and_dofork_via_syscall() {
+    const MADV_DONTFORK: u64 = 10;
+    const MADV_DOFORK: u64 = 11;
+    each_arch(|env| {
+        let SyscallOutcome::Return(va) = mmap(
+            env,
+            2 * PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1i64 as u64,
+            0,
+        ) else {
+            panic!("anon mmap");
+        };
+        env.write(va, &[0xA1; 16]);
+        env.write(va + PAGE, &[0xB2; 16]);
+
+        assert_eq!(env.ok("madvise", &[va + PAGE, PAGE, MADV_DONTFORK]), 0);
+        let child = env.mm.fork_cow(&env.thread, env.as_handle).unwrap();
+        let mut buf = [0u8; 16];
+        env.mm.copy_in(child, va, &mut buf).unwrap();
+        assert_eq!(buf, [0xA1; 16]);
+        assert_eq!(
+            env.mm.handle_fault(child, va + PAGE, Access::READ),
+            Err(FaultError::map_error(va + PAGE))
+        );
+        assert_eq!(env.read(va + PAGE, 16), vec![0xB2; 16]);
+        env.mm.destroy_address_space(&env.thread, child).unwrap();
+
+        assert_eq!(env.ok("madvise", &[va + PAGE, PAGE, MADV_DOFORK]), 0);
+        let child2 = env.mm.fork_cow(&env.thread, env.as_handle).unwrap();
+        env.mm.copy_in(child2, va + PAGE, &mut buf).unwrap();
+        assert_eq!(buf, [0xB2; 16]);
+        env.mm.destroy_address_space(&env.thread, child2).unwrap();
+    });
+}

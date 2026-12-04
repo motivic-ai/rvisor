@@ -1268,6 +1268,7 @@ impl TaskTables {
             id.comm_hi.store(0, Ordering::Relaxed);
             id.pdeathsig.store(0, Ordering::Relaxed);
             id.flags.store(0, Ordering::Relaxed);
+            id.cpu_affinity.store(0, Ordering::Relaxed);
         });
         self.task_caps.init(draft, |c| {
             c.effective

@@ -65,6 +65,10 @@ pub enum Madvise {
     DontNeed,
     /// `MADV_FREE` (anonymous memory only).
     Free,
+    /// `MADV_DONTFORK` (exclude range from child address spaces on `fork`).
+    DontFork,
+    /// `MADV_DOFORK` (restore normal inheritance across `fork`).
+    DoFork,
 }
 
 /// Bitmask of mapping attributes stored in [`MappingRow::flags`].
@@ -91,10 +95,17 @@ impl MappingFlags {
     pub const NO_MAYWRITE: Self = Self(1 << 7);
     /// Device mapping ([`MappingKind::Device`]): never executable.
     pub const DEVICE: Self = Self(1 << 8);
+    /// `MADV_DONTFORK`: omitted from child address spaces created by `fork_cow`.
+    pub const DONTFORK: Self = Self(1 << 9);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     #[inline]
@@ -130,6 +141,11 @@ impl MappingFlags {
     #[inline]
     pub const fn is_file(self) -> bool {
         self.contains(Self::FILE)
+    }
+
+    #[inline]
+    pub const fn is_dontfork(self) -> bool {
+        self.contains(Self::DONTFORK)
     }
 }
 

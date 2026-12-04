@@ -20,7 +20,7 @@ use rvisor_kernel_core::kind::{AddressSpace, FileContent};
 use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
 use rvisor_kernel_frames::{ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_mm::{
-    FileBacking, MappingFlags, MmError, MmManager, PageInExtent, PageInOutcome,
+    FileBacking, Madvise, MappingFlags, MmError, MmManager, PageInExtent, PageInOutcome,
 };
 use rvisor_kernel_table::{
     DeferredList, Handle, PersistError, RegisteredThread, Table, TableSchemaDescriptor,
@@ -1477,6 +1477,12 @@ impl SnapshotEngine {
                                     base_file_page: 0,
                                 });
                             space_has_lazy = true;
+                        }
+                    }
+                    for vma in &space_desc.vmas {
+                        let vma_flags = MappingFlags(vma.flags);
+                        if !vma_flags.is_immutable() && vma_flags.is_dontfork() {
+                            mm.madvise(thread, as_handle, vma.start, vma.len, Madvise::DontFork)?;
                         }
                     }
                     if space_has_lazy {

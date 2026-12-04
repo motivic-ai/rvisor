@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_sys::{
-    MAX_SYSCALL_NR, PLACEHOLDER_SYSCALL_NR, RestartKind, SyscallArgs, SyscallOutcome,
-    dispatch_syscall, dispatch_syscall_arm64, dispatch_syscall_x86_64, lookup_syscall,
-    lookup_syscall_arm64, lookup_syscall_x86_64, sys,
+    MAX_SYSCALL_NR, RestartKind, SyscallArgs, SyscallOutcome, dispatch_syscall,
+    dispatch_syscall_arm64, dispatch_syscall_x86_64, lookup_syscall, lookup_syscall_arm64,
+    lookup_syscall_x86_64, sys,
 };
 
 struct TempDir(PathBuf);
@@ -125,79 +125,84 @@ pub mod sys {
 }
 
 #[test]
-fn placeholder_syscall_is_generated_and_dispatched() {
-    let entry_arm64 =
-        lookup_syscall_arm64(PLACEHOLDER_SYSCALL_NR).expect("placeholder registered on arm64");
-    assert_eq!(entry_arm64.nr, PLACEHOLDER_SYSCALL_NR);
-    assert_eq!(entry_arm64.name, "placeholder");
+fn real_syscalls_are_generated_and_slot_511_is_unregistered() {
+    const GETPID_ARM64: usize = 172;
+    const GETPID_X86_64: usize = 39;
+    const EXIT_GROUP_ARM64: usize = 94;
+    const EXIT_GROUP_X86_64: usize = 231;
+    const RETIRED_PLACEHOLDER_NR: usize = MAX_SYSCALL_NR - 1;
 
-    let entry_x86_64 =
-        lookup_syscall_x86_64(PLACEHOLDER_SYSCALL_NR).expect("placeholder registered on x86_64");
-    assert_eq!(entry_x86_64.nr, PLACEHOLDER_SYSCALL_NR);
-    assert_eq!(entry_x86_64.name, "placeholder");
+    // Real syscalls are registered in both architecture tables and in REGISTERED_SYSCALLS.
+    let entry_arm64 = lookup_syscall_arm64(GETPID_ARM64).expect("getpid registered on arm64");
+    assert_eq!(entry_arm64.nr, GETPID_ARM64);
+    assert_eq!(entry_arm64.name, "getpid");
 
-    let entry_active =
-        lookup_syscall(PLACEHOLDER_SYSCALL_NR).expect("placeholder registered on active arch");
-    assert_eq!(entry_active.nr, PLACEHOLDER_SYSCALL_NR);
-    assert_eq!(entry_active.name, "placeholder");
+    let entry_x86_64 = lookup_syscall_x86_64(GETPID_X86_64).expect("getpid registered on x86_64");
+    assert_eq!(entry_x86_64.nr, GETPID_X86_64);
+    assert_eq!(entry_x86_64.name, "getpid");
 
-    let mut env = common::TestKernelEnv::new_stub();
+    let exit_arm64 =
+        lookup_syscall_arm64(EXIT_GROUP_ARM64).expect("exit_group registered on arm64");
+    assert_eq!(exit_arm64.nr, EXIT_GROUP_ARM64);
+    assert_eq!(exit_arm64.name, "exit_group");
+
+    let exit_x86_64 =
+        lookup_syscall_x86_64(EXIT_GROUP_X86_64).expect("exit_group registered on x86_64");
+    assert_eq!(exit_x86_64.nr, EXIT_GROUP_X86_64);
+    assert_eq!(exit_x86_64.name, "exit_group");
+
+    #[cfg(target_arch = "x86_64")]
+    let active_getpid_nr = GETPID_X86_64;
+    #[cfg(not(target_arch = "x86_64"))]
+    let active_getpid_nr = GETPID_ARM64;
+    let entry_active = lookup_syscall(active_getpid_nr).expect("getpid registered on active arch");
+    assert_eq!(entry_active.nr, active_getpid_nr);
+    assert_eq!(entry_active.name, "getpid");
 
     let spec = sys::REGISTERED_SYSCALLS
         .iter()
-        .find(|s| s.name == "placeholder")
-        .expect("placeholder present in REGISTERED_SYSCALLS");
-    assert_eq!(spec.nr_arm64, Some(PLACEHOLDER_SYSCALL_NR));
-    assert_eq!(spec.nr_x86_64, Some(PLACEHOLDER_SYSCALL_NR));
-    {
-        let mut ctx = env.make_ctx();
-        assert_eq!(
-            (spec.handler)(
-                &mut ctx,
-                &SyscallArgs {
-                    args: [7, 0, 0, 0, 0, 0]
-                }
-            ),
-            SyscallOutcome::Return(7)
-        );
-    }
+        .find(|s| s.name == "getpid")
+        .expect("getpid present in REGISTERED_SYSCALLS");
+    assert_eq!(spec.nr_arm64, Some(GETPID_ARM64));
+    assert_eq!(spec.nr_x86_64, Some(GETPID_X86_64));
 
+    assert!(
+        sys::REGISTERED_SYSCALLS
+            .iter()
+            .all(|s| s.name != "placeholder"),
+        "step-0 placeholder must not be present in production REGISTERED_SYSCALLS"
+    );
+
+    let mut env = common::TestKernelEnv::new_stub();
     let default_args = SyscallArgs::default();
-    let value_args = SyscallArgs {
-        args: [42, 0, 0, 0, 0, 0],
-    };
+    let expected_pid = u64::from(env.tasks.task_meta(&env.thread, env.task).unwrap().tgid);
 
     {
         let mut ctx = env.make_ctx();
         assert_eq!(
-            dispatch_syscall_arm64(PLACEHOLDER_SYSCALL_NR, &mut ctx, &default_args),
-            SyscallOutcome::Error(Errno::ENOSYS)
+            (spec.handler)(&mut ctx, &default_args),
+            SyscallOutcome::Return(expected_pid)
         );
         assert_eq!(
-            dispatch_syscall_arm64(PLACEHOLDER_SYSCALL_NR, &mut ctx, &value_args),
-            SyscallOutcome::Return(42)
+            dispatch_syscall_arm64(GETPID_ARM64, &mut ctx, &default_args),
+            SyscallOutcome::Return(expected_pid)
+        );
+        assert_eq!(
+            dispatch_syscall_x86_64(GETPID_X86_64, &mut ctx, &default_args),
+            SyscallOutcome::Return(expected_pid)
+        );
+        assert_eq!(
+            dispatch_syscall(active_getpid_nr, &mut ctx, &default_args),
+            SyscallOutcome::Return(expected_pid)
         );
 
-        assert_eq!(
-            dispatch_syscall_x86_64(PLACEHOLDER_SYSCALL_NR, &mut ctx, &default_args),
-            SyscallOutcome::Error(Errno::ENOSYS)
-        );
-        assert_eq!(
-            dispatch_syscall_x86_64(PLACEHOLDER_SYSCALL_NR, &mut ctx, &value_args),
-            SyscallOutcome::Return(42)
-        );
-
-        assert_eq!(
-            dispatch_syscall(PLACEHOLDER_SYSCALL_NR, &mut ctx, &default_args),
-            SyscallOutcome::Error(Errno::ENOSYS)
-        );
-        assert_eq!(
-            dispatch_syscall(PLACEHOLDER_SYSCALL_NR, &mut ctx, &value_args),
-            SyscallOutcome::Return(42)
-        );
-
-        // Unregistered and out-of-range slots return ENOSYS cleanly across all tables.
-        for nr in [PLACEHOLDER_SYSCALL_NR - 1, MAX_SYSCALL_NR, usize::MAX] {
+        // Retired slot 511, adjacent unregistered slot, and out-of-range slots return ENOSYS cleanly.
+        for nr in [
+            RETIRED_PLACEHOLDER_NR,
+            RETIRED_PLACEHOLDER_NR - 1,
+            MAX_SYSCALL_NR,
+            usize::MAX,
+        ] {
             assert!(lookup_syscall_arm64(nr).is_none());
             assert!(lookup_syscall_x86_64(nr).is_none());
             assert!(lookup_syscall(nr).is_none());

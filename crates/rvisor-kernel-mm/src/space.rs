@@ -1603,9 +1603,10 @@ impl<P: Platform> MmManager<P> {
     /// (`ENOMEM`) if the range has a hole, after doing its work on the mapped parts.
     /// `DontNeed` drops pages that refault correctly (anonymous, brk, `FileContent`) and
     /// leaves ELF and private-extent pages alone. `Free` is anonymous-only.
+    /// `DontFork` / `DoFork` split boundary VMAs and toggle [`MappingFlags::DONTFORK`].
     pub fn madvise(
         &self,
-        _thread: &RegisteredThread,
+        thread: &RegisteredThread,
         as_handle: Handle<AddressSpace>,
         addr: u64,
         len: u64,
@@ -1622,10 +1623,79 @@ impl<P: Platform> MmManager<P> {
         let end = start + range.len;
 
         let slot = self.get_slot(as_handle)?;
-        let map_w = self
+        let mut map_w = self
             .mapping_lock
             .write(&self.as_table, as_handle)
             .ok_or(MmError::InvalidAddressSpace)?;
+
+        if matches!(op, Madvise::DontFork | Madvise::DoFork) {
+            let dontfork = op == Madvise::DontFork;
+            let covered: u64 = {
+                let idx = slot
+                    .vma_index
+                    .try_read()
+                    .expect("mapping_lock guarantees exclusivity");
+                if idx.overlaps_immutable(start, end) {
+                    return Err(MmError::InvalidArgument);
+                }
+                idx.entries()[idx.overlapping_range(start, end)]
+                    .iter()
+                    .map(|v| v.end.min(end) - v.start.max(start))
+                    .sum()
+            };
+            if covered > 0 {
+                self.split_vma_at_boundary(thread, as_handle, &mut map_w, &slot, start)?;
+                self.split_vma_at_boundary(thread, as_handle, &mut map_w, &slot, end)?;
+                let targets: Vec<VmaEntry> = {
+                    let mut idx = slot
+                        .vma_index
+                        .try_write()
+                        .expect("mapping_lock guarantees exclusivity");
+                    idx.set_dontfork_in_range(start, end, dontfork)
+                };
+                for entry in targets {
+                    *self.mapping_row.write(
+                        &mut map_w,
+                        &self.mapping_owner,
+                        &self.mapping_table,
+                        entry.handle,
+                    ) = entry.to_row();
+                }
+                map_w.write(&self.mapping_meta).mapping_seq =
+                    map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
+
+                let mut active_w = self
+                    .active_lock
+                    .write(&self.as_table, as_handle)
+                    .ok_or(MmError::InvalidAddressSpace)?;
+                drop(map_w);
+                {
+                    let mut active = slot
+                        .active
+                        .try_write()
+                        .expect("active_lock guarantees exclusivity");
+                    let idx_range = active.split_boundaries(start, end);
+                    for i in idx_range.clone() {
+                        let run = &mut active.runs_mut()[i];
+                        run.flags = if dontfork {
+                            run.flags.union(MappingFlags::DONTFORK)
+                        } else {
+                            run.flags.without(MappingFlags::DONTFORK)
+                        };
+                    }
+                    active.finish_bulk_update(idx_range);
+                }
+                active_w.write(&self.active_meta).active_seq =
+                    active_w.read(&self.active_meta).active_seq.wrapping_add(1);
+                drop(active_w);
+            } else {
+                drop(map_w);
+            }
+            if covered < end - start {
+                return Err(MmError::NotMapped);
+            }
+            return Ok(());
+        }
         let (covered, discard) = {
             let idx = slot
                 .vma_index
@@ -2122,9 +2192,12 @@ impl<P: Platform> MmManager<P> {
                     .vma_index
                     .try_read()
                     .expect("mapping_lock guarantees reader safety");
-                // Device mappings are not inherited (as `MADV_DONTFORK`): the child has a hole.
+                // Device mappings and `MADV_DONTFORK` VMAs are not inherited: the child has a hole.
                 for (e, origin) in idx.entries_with_origins() {
-                    if !e.flags.is_immutable() && e.kind != MappingKind::Device {
+                    if !e.flags.is_immutable()
+                        && e.kind != MappingKind::Device
+                        && !e.flags.is_dontfork()
+                    {
                         user_vmas.push((e, origin.cloned()));
                         // Only anonymous MAP_SHARED VMAs need eager zero-frame materialization;
                         // file-backed MAP_SHARED VMAs share backing directly through FileContent.
@@ -2173,7 +2246,8 @@ impl<P: Platform> MmManager<P> {
             }
         }
 
-        // 2b. Collect non-immutable parent runs to share and writable private runs to write-protect.
+        // 2b. Collect non-immutable, fork-inheritable parent runs to share and writable private
+        // runs to write-protect.
         let parent_user_runs: Vec<ActiveRun> = {
             let active = parent_slot
                 .active
@@ -2183,7 +2257,7 @@ impl<P: Platform> MmManager<P> {
                 .runs()
                 .iter()
                 .copied()
-                .filter(|r| !r.flags.is_immutable())
+                .filter(|r| !r.flags.is_immutable() && !r.flags.is_dontfork())
                 .collect()
         };
 
@@ -2366,6 +2440,7 @@ impl<P: Platform> MmManager<P> {
                 let total = active.runs().len();
                 for run in active.runs_mut() {
                     if !run.flags.is_immutable()
+                        && !run.flags.is_dontfork()
                         && run.flags.is_private()
                         && (!run.file_content.is_valid() || run.is_cow_private)
                         && let Some(cur_prot) = run.installed_prot
