@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hint::black_box;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -33,22 +33,11 @@ use rvisor_protocol::{
     PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[inline]
@@ -183,8 +172,8 @@ fn bench_wal_buffered_and_group_commit() {
     // 1. Buffered WAL (flush at end, no fsync).
     let n = 200_000u64;
     {
-        let tmp = TempDir::new("rvisor-bench-wal-buf");
-        let mut cfg = ShardLogConfig::persistent(&tmp.0, 0, term);
+        let tmp = tempdir("rvisor-bench-wal-buf");
+        let mut cfg = ShardLogConfig::persistent(tmp.path(), 0, term);
         cfg.sync_mode = SyncMode::Buffered;
         cfg.wal_buffer_bytes = 256 * 1024;
         let mut log = ShardLog::open_with_config(cfg).unwrap();
@@ -213,8 +202,8 @@ fn bench_wal_buffered_and_group_commit() {
     ];
 
     for &(batch_size, batches) in batch_configs {
-        let tmp = TempDir::new("rvisor-bench-wal-sync");
-        let mut cfg = ShardLogConfig::persistent(&tmp.0, 0, term);
+        let tmp = tempdir("rvisor-bench-wal-sync");
+        let mut cfg = ShardLogConfig::persistent(tmp.path(), 0, term);
         cfg.sync_mode = if batch_size == 1 {
             SyncMode::Always
         } else {
@@ -506,8 +495,8 @@ fn print_shared_row(
 }
 
 fn bench_shared_creates(term: LeaderTerm, writers: usize, ops_per_thread: u64) {
-    let tmp = TempDir::new("rvisor-bench-shared-create");
-    let shared = open_shared_always(&tmp.0, term);
+    let tmp = tempdir("rvisor-bench-shared-create");
+    let shared = open_shared_always(tmp.path(), term);
     let syncs_before = shared.wal_sync_count();
     let barrier = Arc::new(Barrier::new(writers + 1));
     let mut handles = Vec::with_capacity(writers);
@@ -556,8 +545,8 @@ fn bench_shared_creates(term: LeaderTerm, writers: usize, ops_per_thread: u64) {
 }
 
 fn bench_shared_lifecycle(term: LeaderTerm, writers: usize, jobs_per_thread: u64) {
-    let tmp = TempDir::new("rvisor-bench-shared-lifecycle");
-    let shared = open_shared_always(&tmp.0, term);
+    let tmp = tempdir("rvisor-bench-shared-lifecycle");
+    let shared = open_shared_always(tmp.path(), term);
     let syncs_before = shared.wal_sync_count();
     let barrier = Arc::new(Barrier::new(writers + 1));
     let mut handles = Vec::with_capacity(writers);
@@ -650,9 +639,9 @@ fn bench_shared_readers(term: LeaderTerm) {
     const READER_WINDOW: Duration = Duration::from_millis(500);
     const BG_WRITERS: usize = 16;
 
-    let tmp = TempDir::new("rvisor-bench-shared-readers");
-    let seed_ids = seed_jobs(&tmp.0, term, SEED_JOBS, true);
-    let shared = open_shared_always(&tmp.0, term);
+    let tmp = tempdir("rvisor-bench-shared-readers");
+    let seed_ids = seed_jobs(tmp.path(), term, SEED_JOBS, true);
+    let shared = open_shared_always(tmp.path(), term);
 
     // 1. Baseline: 1 reader thread, 0 writers.
     {
@@ -785,9 +774,9 @@ fn bench_shared_batched_placements(term: LeaderTerm) {
 
         // Batched: append_placements of `batch_size` records per call.
         {
-            let tmp = TempDir::new("rvisor-bench-shared-place-batch");
-            let job_ids = seed_jobs(&tmp.0, term, total_records, false);
-            let shared = open_shared_always(&tmp.0, term);
+            let tmp = tempdir("rvisor-bench-shared-place-batch");
+            let job_ids = seed_jobs(tmp.path(), term, total_records, false);
+            let shared = open_shared_always(tmp.path(), term);
             let syncs_before = shared.wal_sync_count();
 
             let chunks: Vec<Vec<(LeaderTerm, PlacementRecord)>> = job_ids
@@ -844,9 +833,9 @@ fn bench_shared_batched_placements(term: LeaderTerm) {
 
         // Loop: append_placement one record at a time for the same records.
         {
-            let tmp = TempDir::new("rvisor-bench-shared-place-loop");
-            let job_ids = seed_jobs(&tmp.0, term, total_records, false);
-            let shared = open_shared_always(&tmp.0, term);
+            let tmp = tempdir("rvisor-bench-shared-place-loop");
+            let job_ids = seed_jobs(tmp.path(), term, total_records, false);
+            let shared = open_shared_always(tmp.path(), term);
             let syncs_before = shared.wal_sync_count();
 
             let chunks: Vec<Vec<(LeaderTerm, PlacementRecord)>> = job_ids
@@ -905,9 +894,9 @@ fn bench_shared_batched_placements(term: LeaderTerm) {
 
 fn bench_shared_group_commit() {
     let term = LeaderTerm(1);
-    let probe = TempDir::new("rvisor-bench-shared-fs");
+    let probe = tempdir("rvisor-bench-shared-fs");
     let fs_desc =
-        detect_tempdir_filesystem(&probe.0).unwrap_or_else(|| "not determined".to_string());
+        detect_tempdir_filesystem(probe.path()).unwrap_or_else(|| "not determined".to_string());
     drop(probe);
 
     println!("--- SharedShardLog group-commit (SyncMode::Always, file-backed WAL) ---");

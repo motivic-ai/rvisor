@@ -9,9 +9,9 @@ fn same_batch_resume_conflict_and_placement_use_job_overlay() {
     // `JobId` is assigned by `ShardLog` during staging and returned only after Phase 3 commits.
     // `CreateMode::Resume`, however, targets an already-known stopped `JobId`, so a resume, a
     // conflicting second resume, and a placement for the resumed job can all share one batch.
-    let dir_batched = TempWalDir::new("overlay-resume-batched");
+    let dir_batched = temp_wal_dir("overlay-resume-batched");
     let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
-    let dir_sep = TempWalDir::new("overlay-resume-separate");
+    let dir_sep = temp_wal_dir("overlay-resume-separate");
     let separate = SharedShardLog::new(open_durable_shard_log(&dir_sep));
 
     let seed = |log: &SharedShardLog| {
@@ -154,7 +154,7 @@ fn run_post_wal_panic_case(
     apply_hook: Option<BatchApplyHook>,
     expect_first_applied_in_mem: bool,
 ) {
-    let dir = TempWalDir::new(label);
+    let dir = temp_wal_dir(label);
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let seed_job = shared
@@ -276,7 +276,7 @@ fn run_post_wal_panic_case(
     let seed_after = shared.query_job(seed_job);
 
     drop(shared);
-    let reopen_res = ShardLog::open(&dir.0, 0, LeaderTerm(1));
+    let reopen_res = ShardLog::open(dir.path(), 0, LeaderTerm(1));
 
     assert_poisoned_io(
         &next_create,
@@ -363,7 +363,7 @@ fn leader_panic_during_apply_poisons_wal_until_reopen() {
 
 #[test]
 fn solo_leader_panic_between_write_and_sync_poisons_wal_until_reopen() {
-    let dir = TempWalDir::new("solo-panic-write-sync");
+    let dir = temp_wal_dir("solo-panic-write-sync");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let seed_job = shared
@@ -392,7 +392,7 @@ fn solo_leader_panic_between_write_and_sync_poisons_wal_until_reopen() {
     let next_term = shared.advance_leader_term(LeaderTerm(3));
 
     drop(shared);
-    let reopen_res = ShardLog::open(&dir.0, 0, LeaderTerm(1));
+    let reopen_res = ShardLog::open(dir.path(), 0, LeaderTerm(1));
 
     assert_poisoned_io(
         &next_create,
@@ -413,7 +413,7 @@ fn solo_leader_panic_between_write_and_sync_poisons_wal_until_reopen() {
 
 #[test]
 fn compact_rotate_failure_after_wal_rename_poisons_wal_until_reopen() {
-    let dir = TempWalDir::new("compact-post-wal-rename");
+    let dir = temp_wal_dir("compact-post-wal-rename");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let job1 = shared
@@ -458,7 +458,7 @@ fn compact_rotate_failure_after_wal_rename_poisons_wal_until_reopen() {
     let next_sync = shared.sync();
     // Inspect disk state before `next_compact` so an unpoisoned second compact
     // cannot mask writes silently lost to the unlinked WAL inode.
-    let present_before_second_compact = ShardLog::open(&dir.0, 0, LeaderTerm(1))
+    let present_before_second_compact = ShardLog::open(dir.path(), 0, LeaderTerm(1))
         .expect("reopen after post-rotate writes")
         .job(JobId::new(0, 3))
         .is_some();
@@ -471,7 +471,8 @@ fn compact_rotate_failure_after_wal_rename_poisons_wal_until_reopen() {
 
     drop(shared);
     let reopened = SharedShardLog::new(
-        ShardLog::open(&dir.0, 0, LeaderTerm(1)).expect("reopen after failed rotate must succeed"),
+        ShardLog::open(dir.path(), 0, LeaderTerm(1))
+            .expect("reopen after failed rotate must succeed"),
     );
 
     assert_poisoned_io(
@@ -502,7 +503,7 @@ fn compact_rotate_failure_after_wal_rename_poisons_wal_until_reopen() {
 
 #[test]
 fn compact_failure_before_wal_rename_keeps_storage_usable_and_replays_new_writes() {
-    let dir = TempWalDir::new("compact-pre-wal-rename");
+    let dir = temp_wal_dir("compact-pre-wal-rename");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let job1 = shared
@@ -516,7 +517,7 @@ fn compact_failure_before_wal_rename_keeps_storage_usable_and_replays_new_writes
 
     // Block creation of `wal.log.tmp` so `snapshot.bin` is written and atomically renamed,
     // then rotation fails before `fs::rename(&wal_tmp, &wal_path)`.
-    let wal_tmp = dir.0.join(crate::wal::WAL_TMP_NAME);
+    let wal_tmp = dir.path().join(crate::wal::WAL_TMP_NAME);
     std::fs::create_dir(&wal_tmp).expect("create wal.log.tmp dir blocker");
 
     let compact_err = shared
@@ -527,7 +528,7 @@ fn compact_failure_before_wal_rename_keeps_storage_usable_and_replays_new_writes
         "expected Io error, got {compact_err:?}"
     );
     assert!(
-        dir.0.join(crate::wal::SNAPSHOT_FILE_NAME).is_file(),
+        dir.path().join(crate::wal::SNAPSHOT_FILE_NAME).is_file(),
         "snapshot.bin must have been renamed before the failure"
     );
     std::fs::remove_dir(&wal_tmp).expect("remove wal.log.tmp dir blocker");
@@ -547,7 +548,7 @@ fn compact_failure_before_wal_rename_keeps_storage_usable_and_replays_new_writes
     // Reopen loads `snapshot.bin` (at log_index 2), skips unrotated WAL records 1..=2,
     // and replays post-failure records 3..=4.
     let reopened = SharedShardLog::new(
-        ShardLog::open(&dir.0, 0, LeaderTerm(1))
+        ShardLog::open(dir.path(), 0, LeaderTerm(1))
             .expect("reopen with snapshot + unrotated WAL + post-failure tail must succeed"),
     );
     assert_eq!(reopened.ping(), (0, LeaderTerm(1), 4));
@@ -557,9 +558,9 @@ fn compact_failure_before_wal_rename_keeps_storage_usable_and_replays_new_writes
     assert_eq!(reopened.query_job(job3).placement, Some(p3));
 }
 
-pub(super) fn count_wal_exit_records(dir: &TempWalDir) -> usize {
+pub(super) fn count_wal_exit_records(dir: &tempfile::TempDir) -> usize {
     let loaded = WalStorage::open_and_load(
-        dir.0.clone(),
+        dir.path().to_path_buf(),
         0,
         LeaderTerm(1),
         crate::SyncMode::Always,
@@ -575,7 +576,7 @@ pub(super) fn count_wal_exit_records(dir: &TempWalDir) -> usize {
 
 #[test]
 fn same_batch_api_and_worker_stop_exits_deduplicate_and_record_manifest_once() {
-    let dir = TempWalDir::new("stop-manifest-dedup");
+    let dir = temp_wal_dir("stop-manifest-dedup");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let job_id = shared
@@ -705,9 +706,9 @@ fn same_batch_api_and_worker_stop_exits_deduplicate_and_record_manifest_once() {
 
 #[test]
 fn same_batch_stop_exit_then_killed_exit_matches_separate_batches() {
-    let dir_batched = TempWalDir::new("stop-then-killed-batched");
+    let dir_batched = temp_wal_dir("stop-then-killed-batched");
     let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
-    let dir_sep = TempWalDir::new("stop-then-killed-separate");
+    let dir_sep = temp_wal_dir("stop-then-killed-separate");
     let separate = SharedShardLog::new(open_durable_shard_log(&dir_sep));
 
     let seed = |log: &SharedShardLog| {

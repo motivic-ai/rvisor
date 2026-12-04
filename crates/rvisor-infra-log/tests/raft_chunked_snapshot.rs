@@ -8,8 +8,6 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,25 +19,11 @@ use rvisor_protocol::LeaderTerm;
 
 const LARGE_SNAP_BYTES: usize = 34 * 1024 * 1024; // 34 MiB > 31.75 MiB MAX_SNAPSHOT_BYTES
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-raft-chunked-snap-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-raft-chunked-snap-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Deterministic state machine whose `encode_snapshot()` produces a `LARGE_SNAP_BYTES`
@@ -148,7 +132,7 @@ fn large_34mib_snapshot_compaction_and_chunked_install_over_tcp() {
     }
     assert_eq!(DEFAULT_SNAPSHOT_CHUNK_BYTES, 4 * 1024 * 1024);
 
-    let root = TempDir::new("e2e-34mib");
+    let root = tempdir("e2e-34mib");
     let b1 = BoundRaftNode::<LargeBlobSm>::bind_ephemeral().expect("bind 1");
     let b2 = BoundRaftNode::<LargeBlobSm>::bind_ephemeral().expect("bind 2");
     let b3 = BoundRaftNode::<LargeBlobSm>::bind_ephemeral().expect("bind 3");
@@ -160,7 +144,7 @@ fn large_34mib_snapshot_compaction_and_chunked_install_over_tcp() {
             id,
             cfg.clone(),
             WalDurability::Fdatasync,
-            Some(root.0.join(format!("node-{id}"))),
+            Some(root.path().join(format!("node-{id}"))),
         );
         rcfg.default_timeout = Duration::from_secs(15);
         RaftNode::spawn(rcfg, LargeBlobSm::new(), Some(bound)).expect("spawn voter")
@@ -189,7 +173,10 @@ fn large_34mib_snapshot_compaction_and_chunked_install_over_tcp() {
     );
 
     // Verify `raft.snap` exists on disk and is > 34 MiB.
-    let leader_snap_file = root.0.join(format!("node-{leader_id}")).join("raft.snap");
+    let leader_snap_file = root
+        .path()
+        .join(format!("node-{leader_id}"))
+        .join("raft.snap");
     let snap_file_len = fs::metadata(&leader_snap_file)
         .expect("leader raft.snap exists")
         .len();
@@ -208,7 +195,7 @@ fn large_34mib_snapshot_compaction_and_chunked_install_over_tcp() {
     let final_index = nodes[leader_idx].last_index();
 
     // Spawn blank learner node 4 and add it to the cluster.
-    let learner_dir = root.0.join("node-4");
+    let learner_dir = root.path().join("node-4");
     let b4 = BoundRaftNode::<LargeBlobSm>::bind_ephemeral().expect("bind learner 4");
     let addr4 = b4.addr;
     let mut cfg4 = RaftConfig::new(

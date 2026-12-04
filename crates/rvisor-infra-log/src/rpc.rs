@@ -19,7 +19,7 @@ use crate::log::{
 };
 
 /// 4-byte magic framing internal log client/server RPC messages (`"RVSC"`).
-pub const CONTROL_FRAME_MAGIC: [u8; 4] = *b"RVSC";
+pub const CONTROL_FRAME_MAGIC: [u8; 4] = rvisor_protocol::magic::CONTROL_FRAME_MAGIC;
 
 /// Current internal log RPC protocol version.
 ///

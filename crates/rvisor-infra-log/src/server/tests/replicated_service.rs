@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,27 +14,11 @@ use super::super::*;
 use crate::raft::{ClusterConfig, NodeId, RaftConfig, ReplicatedShardLog, WalDurability};
 use crate::rpc::RpcError;
 
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-log-repl-svc-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-log-repl-svc-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn make_create(seed: u8) -> JobCreateRequest {
@@ -77,7 +59,7 @@ fn make_create(seed: u8) -> JobCreateRequest {
 }
 
 struct TestCluster {
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
     nodes: Vec<Arc<ReplicatedShardLog>>,
     servers: Vec<LogServer>,
     rpc_addrs: Vec<SocketAddr>,
@@ -85,7 +67,7 @@ struct TestCluster {
 
 impl TestCluster {
     fn start(label: &str, op_timeout: Duration) -> Self {
-        let dir = TempDir::new(label);
+        let dir = tempdir(label);
         let mut bound_raft = Vec::with_capacity(3);
         let mut peers = Vec::with_capacity(3);
         for i in 0..3u64 {
@@ -119,7 +101,7 @@ impl TestCluster {
                 id,
                 initial_cluster.clone(),
                 WalDurability::WriteOnly,
-                Some(dir.0.join(format!("node-{id}"))),
+                Some(dir.path().join(format!("node-{id}"))),
             );
             cfg.default_timeout = op_timeout;
             let node = Arc::new(

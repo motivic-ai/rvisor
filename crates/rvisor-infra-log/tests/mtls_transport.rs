@@ -730,3 +730,28 @@ fn empty_allowed_roles_and_verify_log_peer_errors() {
         Err(LogMtlsError::InvalidPeerRole { .. })
     ));
 }
+
+#[test]
+fn empty_region_is_rejected_fail_closed() {
+    let now = now_unix_secs();
+    let auth = bootstrap_authority(TRUST_DOMAIN, now);
+    let bundle = auth.trust_bundle_store();
+    let (_, _, resolver) = issue_resolver(
+        &auth,
+        TRUST_DOMAIN,
+        &SvidRole::log(REGION, SHARD_0, "node-1"),
+        now,
+        3600,
+    );
+
+    let cfg = LogMtlsConfig::new(TRUST_DOMAIN, "", Arc::clone(&resolver), bundle.clone());
+    assert!(matches!(cfg.peer_policy(), Err(LogMtlsError::Svid(_))));
+    assert!(matches!(
+        LogMtlsListener::bind("127.0.0.1:0", cfg),
+        Err(LogMtlsError::Svid(_))
+    ));
+    assert!(matches!(
+        LogMtlsConnector::new(TRUST_DOMAIN, "", Some(SHARD_0.to_owned()), resolver, bundle),
+        Err(LogMtlsError::Svid(_))
+    ));
+}
