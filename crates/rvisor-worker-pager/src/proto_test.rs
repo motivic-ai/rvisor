@@ -79,6 +79,34 @@ fn roundtrip_all_requests_and_responses() {
             seq: 1234,
             payload: vec![1, 2, 3, 4, 5],
         },
+        PagerRequest::HeadExternal {
+            grant_id: 3,
+            key: "datasets/file.parquet".into(),
+        },
+        PagerRequest::ListExternal {
+            grant_id: 3,
+            prefix: "datasets/".into(),
+            delimiter: Some("/".into()),
+            continuation_token: Some("tok-1".into()),
+            max_keys: Some(50),
+        },
+        PagerRequest::ListExternal {
+            grant_id: 3,
+            prefix: String::new(),
+            delimiter: None,
+            continuation_token: None,
+            max_keys: None,
+        },
+        PagerRequest::PutExternal {
+            grant_id: 4,
+            key: "out/checkpoint.bin".into(),
+            offset: 512,
+            len: 16_384,
+        },
+        PagerRequest::DeleteExternal {
+            grant_id: 4,
+            key: "out/old.bin".into(),
+        },
     ];
 
     for (i, req) in requests.iter().enumerate() {
@@ -119,6 +147,32 @@ fn roundtrip_all_requests_and_responses() {
             payload: vec![9, 8, 7],
         },
         PagerResponse::NotPresent,
+        PagerResponse::ExternalHead {
+            size: 1_048_576,
+            pin: ExternalPin::Etag("etag-abc".into()),
+            last_modified_unix_ms: Some(1_700_000_000_000),
+        },
+        PagerResponse::ExternalHead {
+            size: 0,
+            pin: ExternalPin::VersionId("v42".into()),
+            last_modified_unix_ms: None,
+        },
+        PagerResponse::ExternalList {
+            page: ExternalListPage {
+                entries: vec![ExternalListEntry {
+                    key: "datasets/a.bin".into(),
+                    size: 1234,
+                    etag: Some("e1".into()),
+                    last_modified_unix_ms: Some(1_700_000_123_000),
+                }],
+                common_prefixes: vec!["datasets/sub/".into()],
+                next_continuation_token: Some("tok-next".into()),
+                is_truncated: true,
+            },
+        },
+        PagerResponse::ExternalPutComplete {
+            pin: ExternalPin::VersionId("v99".into()),
+        },
         PagerResponse::Error {
             code: ErrorCode::Unauthorized,
             message: "grant denied".into(),

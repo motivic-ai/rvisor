@@ -1,349 +1,54 @@
-//! Worker-authorized external bucket mount resolution and strictly tenant-isolated caching.
-//!
-//! External bucket objects are addressed by guessable `(bucket, key)` names rather than
-//! unguessable content hashes. The pager enforces:
-//! 1. **Authoritative worker registration:** only `grant_id`s registered for a sandbox's `JobId`
-//!    by `rvisor-worker` are permitted (the warden supplies nothing the pager trusts).
-//! 2. **Strict prefix validation:** keys must stay within `grant.prefix` with no traversal (`..`).
-//! 3. **Strict tenant-scoped cache paths:** bytes are cached under
-//!    `<cache_dir>/ext/<tenant_id>/<64-hex-hash(bucket, key, pin)>` so two tenants can never
-//!    share a cache file or satisfy each other's lookups.
-//! 4. **Content pinning:** versioned buckets pin by `VersionId`, unversioned buckets pin by
-//!    `If-Match: "<etag>"`; overwritten objects surface cleanly as
-//!    [`PagerError::ExternalContentChanged`], never torn data.
+//! Strictly tenant-isolated sparse file cache (`ExternalCache`) with LRU eviction, budget
+//! reservations, and `F_SETLEASE` detachment handling.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
 
-#[cfg(not(unix))]
-use std::io::{Seek, SeekFrom, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-
-/// Platform `O_NONBLOCK` flag passed to `OpenOptionsExt::custom_flags` so cache-file opens never
-/// stall for `lease-break-time` when a descriptor holder acquires an `F_SETLEASE` lease.
-#[cfg(target_os = "linux")]
-const O_NONBLOCK_FLAG: i32 = 0o4000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK_FLAG: i32 = 0x0004;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-const O_NONBLOCK_FLAG: i32 = 0o4000;
-
-/// Maximum retries when detaching a leased or concurrently unlinked cache file.
-const MAX_LEASE_RETRIES: usize = 4;
-
-use rvisor_blob::{
-    BlobError, BucketMountGrant, ExternalObjectRef, ExternalPin, ExternalRangeStore, hash_data,
-    hex_encode, validate_key_within_prefix,
-};
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_blob::{BucketMountGrant, ExternalPin, validate_key_within_prefix};
+use rvisor_protocol::TenantId;
 
 use crate::error::{ErrorCode, PagerError};
 use crate::presence::cleanup_tmp_files;
 
-/// Worker-supplied authoritative registration describing a sandbox's identity and permissions.
-///
-/// The pager checks every external resolve, peer transfer, and volume relay call against this
-/// registration rather than trusting claims from the warden.
-#[derive(Clone, Debug)]
-pub struct SandboxRegistration {
-    /// Globally unique job identifier of the sandbox.
-    pub job_id: JobId,
-    /// Owning tenant identifier.
-    pub tenant_id: TenantId,
-    /// Authoritative per-job placement epoch stamped onto outbound volume relay calls.
-    pub placement_epoch: PlacementEpoch,
-    /// External bucket mount grants authorized for this sandbox.
-    pub bucket_grants: Vec<BucketMountGrant>,
-    /// Shared volume IDs this sandbox is allowed to call through the volume relay.
-    pub volume_allowlist: Vec<u64>,
-    /// Optional kernel-authenticated peer UID checked via `SO_PEERCRED` on Unix socket attach.
-    pub expected_peer_uid: Option<u32>,
-    /// Optional kernel-authenticated peer PID checked via `SO_PEERCRED` on Unix socket attach.
-    pub expected_peer_pid: Option<i32>,
-}
+use super::{
+    ExternalCacheStats, ExternalFetcher, ResolvedExternalRange, SandboxRegistration,
+    external_object_hash, file_dev_ino, lock_unheld_nonblock, open_rw_nonblock,
+    open_shared_nonblock, write_all_at_offset,
+};
 
-impl SandboxRegistration {
-    /// Construct a minimal registration with no external grants or volumes.
-    pub fn new(job_id: JobId, tenant_id: TenantId, placement_epoch: PlacementEpoch) -> Self {
-        Self {
-            job_id,
-            tenant_id,
-            placement_epoch,
-            bucket_grants: Vec::new(),
-            volume_allowlist: Vec::new(),
-            expected_peer_uid: None,
-            expected_peer_pid: None,
-        }
-    }
-
-    /// Attach external bucket mount grants.
-    pub fn with_bucket_grants(mut self, grants: Vec<BucketMountGrant>) -> Self {
-        self.bucket_grants = grants;
-        self
-    }
-
-    /// Attach allowed shared volume IDs.
-    pub fn with_volume_allowlist(mut self, allowlist: Vec<u64>) -> Self {
-        self.volume_allowlist = allowlist;
-        self
-    }
-
-    /// Require `SO_PEERCRED` UID/PID validation on incoming Unix socket connections.
-    pub fn with_expected_peer_cred(mut self, uid: Option<u32>, pid: Option<i32>) -> Self {
-        self.expected_peer_uid = uid;
-        self.expected_peer_pid = pid;
-        self
-    }
-
-    /// Find an authorized [`BucketMountGrant`] for `grant_id` belonging to this sandbox.
-    pub fn find_grant(&self, grant_id: u32) -> Option<&BucketMountGrant> {
-        self.bucket_grants
-            .iter()
-            .find(|g| g.grant_id == grant_id && g.tenant_id == self.tenant_id)
-    }
-
-    /// Returns `true` if `volume_id` is in this sandbox's worker-registered allowlist.
-    pub fn is_volume_allowed(&self, volume_id: u64) -> bool {
-        self.volume_allowlist.contains(&volume_id)
-    }
-}
-
-/// Pluggable backend for content-pinned ranged reads from external object stores.
-pub trait ExternalFetcher: Send + Sync {
-    /// Register a worker-authorized [`BucketMountGrant`].
-    fn register_grant(&self, grant: BucketMountGrant) -> Result<(), BlobError> {
-        let _ = grant;
-        Ok(())
-    }
-
-    /// Revoke a previously registered grant for `(tenant_id, grant_id)`.
-    fn revoke_grant(&self, tenant_id: u64, grant_id: u32) {
-        let _ = (tenant_id, grant_id);
-    }
-
-    /// Resolve the total byte size of a content-pinned external object.
-    ///
-    /// Must return [`BlobError::ExternalContentChanged`] if an unversioned object's current ETag
-    /// no longer matches `pin`. Returning `Ok(None)` indicates the pinned object exists (e.g. a
-    /// non-latest version on a versioned bucket) and its range should be fetched directly.
-    fn head_pinned(
-        &self,
-        grant: &BucketMountGrant,
-        key: &str,
-        pin: &ExternalPin,
-    ) -> Result<Option<u64>, BlobError>;
-
-    /// Perform a content-pinned ranged read of `[offset, offset + len)`.
-    ///
-    /// Must return [`BlobError::ExternalContentChanged`] if the pinned version or ETag no longer
-    /// matches.
-    fn get_range_pinned(
-        &self,
-        grant: &BucketMountGrant,
-        key: &str,
-        pin: &ExternalPin,
-        offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>, BlobError>;
-}
-
-/// Default [`ExternalFetcher`] backed by [`rvisor_blob::ExternalRangeStore`].
-#[derive(Debug)]
-pub struct ExternalRangeStoreFetcher {
-    store: Arc<ExternalRangeStore>,
-}
-
-impl ExternalRangeStoreFetcher {
-    /// Wrap an [`ExternalRangeStore`].
-    pub fn new(store: Arc<ExternalRangeStore>) -> Self {
-        Self { store }
-    }
-
-    /// Return the underlying [`ExternalRangeStore`].
-    pub fn store(&self) -> &Arc<ExternalRangeStore> {
-        &self.store
-    }
-}
-
-impl ExternalFetcher for ExternalRangeStoreFetcher {
-    fn register_grant(&self, grant: BucketMountGrant) -> Result<(), BlobError> {
-        self.store.register_grant(grant)
-    }
-
-    fn revoke_grant(&self, tenant_id: u64, grant_id: u32) {
-        let _ = self.store.revoke_grant(tenant_id, grant_id);
-    }
-
-    fn head_pinned(
-        &self,
-        grant: &BucketMountGrant,
-        key: &str,
-        pin: &ExternalPin,
-    ) -> Result<Option<u64>, BlobError> {
-        let (obj_ref, meta) = self
-            .store
-            .head_and_pin(grant.tenant_id, grant.grant_id, key)?;
-        match (pin, &obj_ref.pin) {
-            (ExternalPin::Etag(expected), ExternalPin::Etag(actual)) => {
-                if normalize_etag_str(expected) != normalize_etag_str(actual) {
-                    return Err(BlobError::ExternalContentChanged {
-                        bucket: grant.bucket.clone(),
-                        key: key.to_owned(),
-                        expected_pin: pin.to_string(),
-                    });
-                }
-                Ok(Some(meta.size))
-            }
-            (ExternalPin::Etag(_), ExternalPin::VersionId(_)) => {
-                // Verify ETag conditionally via 0-byte pinned check.
-                let obj = ExternalObjectRef {
-                    grant_id: grant.grant_id,
-                    key: key.to_owned(),
-                    pin: pin.clone(),
-                };
-                self.store.get_range(grant.tenant_id, &obj, 0, 0)?;
-                Ok(Some(meta.size))
-            }
-            (ExternalPin::VersionId(expected), ExternalPin::VersionId(actual)) => {
-                if expected == actual {
-                    Ok(Some(meta.size))
-                } else {
-                    // Older pinned version on a versioned bucket: confirm it still exists.
-                    let obj = ExternalObjectRef {
-                        grant_id: grant.grant_id,
-                        key: key.to_owned(),
-                        pin: pin.clone(),
-                    };
-                    self.store.get_range(grant.tenant_id, &obj, 0, 0)?;
-                    Ok(None)
-                }
-            }
-            (ExternalPin::VersionId(_), ExternalPin::Etag(_)) => {
-                Err(BlobError::ExternalContentChanged {
-                    bucket: grant.bucket.clone(),
-                    key: key.to_owned(),
-                    expected_pin: pin.to_string(),
-                })
-            }
-        }
-    }
-
-    fn get_range_pinned(
-        &self,
-        grant: &BucketMountGrant,
-        key: &str,
-        pin: &ExternalPin,
-        offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>, BlobError> {
-        let obj = ExternalObjectRef {
-            grant_id: grant.grant_id,
-            key: key.to_owned(),
-            pin: pin.clone(),
-        };
-        self.store.get_range(grant.tenant_id, &obj, offset, len)
-    }
-}
-
-/// Resolved external object range returned by [`ExternalCache::resolve`].
-#[derive(Debug)]
-pub struct ResolvedExternalRange {
-    /// Read-only file handle referring to the tenant-scoped sparse cache file.
-    pub file: File,
-    /// Starting byte offset of the present fetch-unit span.
-    pub present_offset: u64,
-    /// Byte length of the present fetch-unit span.
-    pub present_len: u64,
-    /// Total byte length of the external object.
-    pub total_len: u64,
-    /// Tenant-scoped cache file path (`<cache_dir>/ext/<tenant_id>/<hash>`).
-    pub cache_path: PathBuf,
-}
-
-/// Compute the deterministic 64-hex hash of `(bucket, key, pin)` used as the filename under
-/// `<cache_dir>/ext/<tenant_id>/`.
-pub fn external_object_hash(bucket: &str, key: &str, pin: &ExternalPin) -> String {
-    let mut buf = Vec::with_capacity(bucket.len() + key.len() + 64);
-    buf.extend_from_slice(b"rvisor-ext-v1\0");
-    buf.extend_from_slice(&(bucket.len() as u32).to_le_bytes());
-    buf.extend_from_slice(bucket.as_bytes());
-    buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
-    buf.extend_from_slice(key.as_bytes());
-    match pin {
-        ExternalPin::VersionId(v) => {
-            buf.push(1);
-            buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            buf.extend_from_slice(v.as_bytes());
-        }
-        ExternalPin::Etag(e) => {
-            buf.push(2);
-            let norm = normalize_etag_str(e);
-            buf.extend_from_slice(&(norm.len() as u32).to_le_bytes());
-            buf.extend_from_slice(norm.as_bytes());
-        }
-    }
-    let id = hash_data(&buf);
-    hex_encode(&id.digest)
-}
-
-/// Point-in-time metrics and budget accounting snapshot for [`ExternalCache`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ExternalCacheStats {
-    /// Number of currently tracked cached external objects across all tenants.
-    pub cached_objects: usize,
-    /// Total accounted bytes across all cached external objects.
-    pub accounted_bytes: u64,
-    /// Configured global byte budget (`None` = unlimited).
-    pub max_cache_bytes: Option<u64>,
-    /// Configured per-tenant byte budget (`None` = unlimited).
-    pub max_tenant_bytes: Option<u64>,
-    /// Total fetch-unit cache hits.
-    pub hits: u64,
-    /// Total fetch-unit cache misses.
-    pub misses: u64,
-    /// Total objects evicted by LRU eviction.
-    pub evictions: u64,
-    /// Total bytes reclaimed by LRU eviction.
-    pub evicted_bytes: u64,
-    /// Total resolves refused with [`PagerError::QuotaExceeded`].
-    pub quota_denials: u64,
-    /// Total leased cache files detached after `O_NONBLOCK` returned `WouldBlock`.
-    pub lease_detachments: u64,
-    /// Number of pre-existing external cache files discovered during startup scan.
-    pub recovered_objects: usize,
-    /// Total bytes discovered during startup scan.
-    pub recovered_bytes: u64,
-}
+/// Maximum retries when detaching a leased or concurrently unlinked cache file.
+const MAX_LEASE_RETRIES: usize = 4;
 
 #[derive(Debug)]
-struct ExtCachedObject {
-    path: PathBuf,
-    total_len: u64,
-    accounted_bytes: u64,
-    present_units: HashSet<u32>,
-    last_access_seq: u64,
-    generation: u64,
-    file_id: Option<(u64, u64)>,
+pub(super) struct ExtCachedObject {
+    pub(super) path: PathBuf,
+    pub(super) bucket: Option<String>,
+    pub(super) key: Option<String>,
+    pub(super) total_len: u64,
+    pub(super) accounted_bytes: u64,
+    pub(super) present_units: HashSet<u32>,
+    pub(super) last_access_seq: u64,
+    pub(super) generation: u64,
+    pub(super) file_id: Option<(u64, u64)>,
     /// True for entries discovered on startup whose unit presence is unknown until re-fetched.
-    recovered_only: bool,
+    pub(super) recovered_only: bool,
 }
 
 #[derive(Debug, Default)]
-struct ExtCacheState {
-    objects: HashMap<ExtCacheKey, ExtCachedObject>,
-    accounted_bytes: u64,
-    tenant_bytes: HashMap<TenantId, u64>,
+pub(super) struct ExtCacheState {
+    pub(super) objects: HashMap<ExtCacheKey, ExtCachedObject>,
+    pub(super) accounted_bytes: u64,
+    pub(super) tenant_bytes: HashMap<TenantId, u64>,
     /// Sum of `reserved_target(k).saturating_sub(accounted(k))` across all keys.
-    reserved_bytes: u64,
+    pub(super) reserved_bytes: u64,
     /// Per-tenant sum of `reserved_target(k).saturating_sub(accounted(k))`.
-    tenant_reserved: HashMap<TenantId, u64>,
+    pub(super) tenant_reserved: HashMap<TenantId, u64>,
     /// Per-key cached excess `reserved_target(k).saturating_sub(accounted(k))` currently reflected
     /// in `reserved_bytes` and `tenant_reserved`.
     in_flight_excess: HashMap<ExtCacheKey, u64>,
@@ -367,7 +72,7 @@ impl ExtCacheState {
         self.next_gen
     }
 
-    fn global_used(&self) -> u64 {
+    pub(super) fn global_used(&self) -> u64 {
         self.accounted_bytes.saturating_add(self.reserved_bytes)
     }
 
@@ -375,7 +80,7 @@ impl ExtCacheState {
         self.tenant_bytes.get(&tenant_id).copied().unwrap_or(0)
     }
 
-    fn tenant_used(&self, tenant_id: TenantId) -> u64 {
+    pub(super) fn tenant_used(&self, tenant_id: TenantId) -> u64 {
         self.tenant_accounted(tenant_id)
             .saturating_add(self.tenant_reserved.get(&tenant_id).copied().unwrap_or(0))
     }
@@ -513,7 +218,7 @@ impl ExtCacheState {
     }
 }
 
-struct ExtReservationGuard<'a> {
+pub(super) struct ExtReservationGuard<'a> {
     state: &'a Mutex<ExtCacheState>,
     key: ExtCacheKey,
     target_bytes: u64,
@@ -523,9 +228,12 @@ struct ExtReservationGuard<'a> {
 impl ExtReservationGuard<'_> {
     /// Update the cached object's accounted bytes to `final_bytes` while keeping the key-level
     /// reservation armed until the caller opens its shared read descriptor.
+    #[allow(clippy::too_many_arguments)]
     fn commit_bytes(
         &mut self,
         path: &Path,
+        bucket: &str,
+        obj_key: &str,
         total_len: u64,
         final_bytes: u64,
         file_id: Option<(u64, u64)>,
@@ -535,6 +243,8 @@ impl ExtReservationGuard<'_> {
         let seq = guard.next_seq();
         let generation = if guard.objects.contains_key(&self.key) {
             let entry = guard.objects.get_mut(&self.key).expect("checked");
+            entry.bucket = Some(bucket.to_owned());
+            entry.key = Some(obj_key.to_owned());
             entry.total_len = total_len;
             entry.last_access_seq = seq;
             if file_id.is_some() {
@@ -550,6 +260,8 @@ impl ExtReservationGuard<'_> {
                 self.key.clone(),
                 ExtCachedObject {
                     path: path.to_path_buf(),
+                    bucket: Some(bucket.to_owned()),
+                    key: Some(obj_key.to_owned()),
                     total_len,
                     accounted_bytes: 0,
                     present_units: HashSet::new(),
@@ -627,7 +339,7 @@ impl ExtInflight {
     }
 }
 
-type ExtCacheKey = (TenantId, String);
+pub(super) type ExtCacheKey = (TenantId, String);
 type ExtInflightKey = (TenantId, String, u32);
 type ExtInflightMap = Mutex<HashMap<ExtInflightKey, Arc<ExtInflight>>>;
 
@@ -637,8 +349,8 @@ pub struct ExternalCache {
     fetch_unit_bytes: usize,
     max_cache_bytes: Option<u64>,
     max_tenant_bytes: Option<u64>,
-    fetcher: Arc<dyn ExternalFetcher>,
-    state: Mutex<ExtCacheState>,
+    pub(super) fetcher: Arc<dyn ExternalFetcher>,
+    pub(super) state: Mutex<ExtCacheState>,
     inflight: ExtInflightMap,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -779,15 +491,30 @@ impl ExternalCache {
     /// every grant belongs to `reg.tenant_id`.
     pub fn register_sandbox_grants(&self, reg: &SandboxRegistration) -> Result<(), PagerError> {
         for grant in &reg.bucket_grants {
-            if grant.tenant_id != reg.tenant_id {
-                return Err(PagerError::Unauthorized(format!(
-                    "grant {} tenant {} does not match sandbox {:?} tenant {}",
-                    grant.grant_id, grant.tenant_id, reg.job_id, reg.tenant_id
-                )));
-            }
-            self.fetcher.register_grant(grant.clone())?;
+            self.register_grant_for_sandbox(reg, grant)?;
         }
         Ok(())
+    }
+
+    /// Invalidate and unlink all cached entries belonging to `(tenant_id, bucket, key)` across
+    /// any pin, updating global and per-tenant byte accounting.
+    pub(super) fn invalidate_object(&self, tenant_id: TenantId, bucket: &str, key: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let matching_keys: Vec<ExtCacheKey> = state
+            .objects
+            .iter()
+            .filter(|(ck, obj)| {
+                ck.0 == tenant_id
+                    && obj.bucket.as_deref() == Some(bucket)
+                    && obj.key.as_deref() == Some(key)
+            })
+            .map(|(ck, _)| ck.clone())
+            .collect();
+        for ck in matching_keys {
+            if let Some(removed) = state.remove_object_entry(&ck) {
+                let _ = fs::remove_file(&removed.path);
+            }
+        }
     }
 
     /// Resolve `[offset, offset + len)` of an external bucket object authorized by `reg`.
@@ -881,6 +608,8 @@ impl ExternalCache {
                         };
                         let generation = reservation.commit_bytes(
                             &cache_path,
+                            &grant.bucket,
+                            key,
                             final_len,
                             final_len,
                             file_id,
@@ -965,8 +694,15 @@ impl ExternalCache {
                     self.remove_orphan_ext_file(&cache_key, &cache_path, file_id);
                     return Err(e);
                 }
-                let generation =
-                    reservation.commit_bytes(&cache_path, total_len, total_len, file_id, true);
+                let generation = reservation.commit_bytes(
+                    &cache_path,
+                    &grant.bucket,
+                    key,
+                    total_len,
+                    total_len,
+                    file_id,
+                    true,
+                );
                 match open_shared_nonblock(&cache_path) {
                     Ok(ro) => {
                         let ro_file_id = ro.metadata().ok().and_then(|m| file_dev_ino(&m));
@@ -1128,6 +864,8 @@ impl ExternalCache {
                     let seq = guard.next_seq();
                     let (generation, expected_file_id) = {
                         let entry = guard.objects.get_mut(&cache_key).expect("checked");
+                        entry.bucket = Some(grant.bucket.clone());
+                        entry.key = Some(key.to_owned());
                         entry.total_len = total_len;
                         entry.last_access_seq = seq;
                         (entry.generation, entry.file_id)
@@ -1226,7 +964,7 @@ impl ExternalCache {
     /// entries (within `tenant_id` for `max_tenant_bytes` and globally for `max_cache_bytes`)
     /// before allowing any bytes to be written. Returns [`PagerError::QuotaExceeded`] without
     /// evicting innocent entries if the budget cannot be satisfied.
-    fn reserve_budget(
+    pub(super) fn reserve_budget(
         &self,
         tenant_id: TenantId,
         cache_key: &ExtCacheKey,
@@ -1375,7 +1113,7 @@ impl ExternalCache {
     /// tenant acquired an `F_SETLEASE` lease on a handed-out descriptor), verifying generation
     /// (or observed `(dev, ino)` on the cold path) under the state lock so a newly created
     /// replacement file is never unlinked.
-    fn detach_leased_entry(
+    pub(super) fn detach_leased_entry(
         &self,
         cache_key: &ExtCacheKey,
         cache_path: &Path,
@@ -1583,9 +1321,10 @@ impl ExternalCache {
                 return Err(e);
             }
 
-            let committed = self.commit_fetched_unit(
+            let committed = self.commit_fetched_unit_with_identity(
                 &cache_key,
                 cache_path,
+                Some((&grant.bucket, key)),
                 total_len,
                 unit_idx,
                 expected_gen,
@@ -1610,14 +1349,37 @@ impl ExternalCache {
         result
     }
 
+    #[cfg(test)]
+    pub(super) fn commit_fetched_unit(
+        &self,
+        cache_key: &ExtCacheKey,
+        cache_path: &Path,
+        total_len: u64,
+        unit_idx: u32,
+        expected_gen: Option<u64>,
+        file_id: Option<(u64, u64)>,
+    ) -> bool {
+        self.commit_fetched_unit_with_identity(
+            cache_key,
+            cache_path,
+            None,
+            total_len,
+            unit_idx,
+            expected_gen,
+            file_id,
+        )
+    }
+
     /// Commit `unit_idx` into `state.objects[cache_key]` only if the entry still matches
     /// `expected_gen` and `file_id` (or, on a cold insert, `cache_path` on disk still refers to
     /// `file_id`). Returns `false` if a concurrent lease detachment replaced the inode, so the
     /// caller never poisons the replacement inode's `present_units` or `file_id`.
-    fn commit_fetched_unit(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_fetched_unit_with_identity(
         &self,
         cache_key: &ExtCacheKey,
         cache_path: &Path,
+        identity: Option<(&str, &str)>,
         total_len: u64,
         unit_idx: u32,
         expected_gen: Option<u64>,
@@ -1641,6 +1403,10 @@ impl ExternalCache {
             }
             let need_account = {
                 let entry = guard.objects.get_mut(cache_key).expect("checked");
+                if let Some((b, k)) = identity {
+                    entry.bucket = Some(b.to_owned());
+                    entry.key = Some(k.to_owned());
+                }
                 entry.total_len = total_len;
                 entry.present_units.insert(unit_idx);
                 entry.last_access_seq = seq;
@@ -1670,6 +1436,8 @@ impl ExternalCache {
                 cache_key.clone(),
                 ExtCachedObject {
                     path: cache_path.to_path_buf(),
+                    bucket: identity.map(|(b, _)| b.to_owned()),
+                    key: identity.map(|(_, k)| k.to_owned()),
                     total_len,
                     accounted_bytes: 0,
                     present_units,
@@ -1763,6 +1531,8 @@ fn scan_existing_ext_dir(
             (item.tenant_id, item.file_name),
             ExtCachedObject {
                 path: item.path,
+                bucket: None,
+                key: None,
                 total_len: item.bytes,
                 accounted_bytes: item.bytes,
                 present_units: HashSet::new(),
@@ -1779,73 +1549,3 @@ fn scan_existing_ext_dir(
 
     Ok((count, total_bytes))
 }
-
-fn normalize_etag_str(raw: &str) -> &str {
-    raw.trim().trim_matches('"')
-}
-
-struct InUse;
-
-/// Open `path` read-only with `O_NONBLOCK` and probe an exclusive `flock`.
-///
-/// Succeeds with `Ok(Some(file))` only if no reader holds a shared/exclusive `flock` and no
-/// write lease blocks the open. Returns `Ok(None)` if the file is already gone (`NotFound`), or
-/// `Err(InUse)` if locked, leased (`WouldBlock`), or on any other error (fail-closed).
-fn lock_unheld_nonblock(path: &Path) -> Result<Option<File>, InUse> {
-    let file = match open_ro_nonblock(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(InUse),
-    };
-    file.try_lock().map_err(|_| InUse)?;
-    Ok(Some(file))
-}
-
-/// Open `path` read-only with `O_NONBLOCK` and take a non-blocking shared `flock` so eviction
-/// skips the file while the caller holds the returned descriptor.
-fn open_shared_nonblock(path: &Path) -> std::io::Result<File> {
-    let file = open_ro_nonblock(path)?;
-    let _ = file.try_lock_shared();
-    Ok(file)
-}
-
-fn open_ro_nonblock(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(O_NONBLOCK_FLAG);
-    opts.open(path)
-}
-
-fn open_rw_nonblock(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    opts.custom_flags(O_NONBLOCK_FLAG);
-    opts.open(path)
-}
-
-#[cfg(unix)]
-fn file_dev_ino(meta: &fs::Metadata) -> Option<(u64, u64)> {
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn file_dev_ino(_meta: &fs::Metadata) -> Option<(u64, u64)> {
-    None
-}
-
-#[cfg(unix)]
-fn write_all_at_offset(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
-    file.write_all_at(data, offset)
-}
-
-#[cfg(not(unix))]
-fn write_all_at_offset(mut file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(data)
-}
-
-#[cfg(test)]
-#[path = "external_test.rs"]
-mod tests;

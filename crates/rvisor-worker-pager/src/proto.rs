@@ -21,7 +21,7 @@
 //! The receiver pops the ring frame, sees `fd_count > 0`, calls `recv_all_fds`, and verifies that
 //! the 8-byte ancillary tag matches `req_id`.
 
-use rvisor_blob::{BlobClass, BlobId, BlobMeta, ExternalPin};
+use rvisor_blob::{BlobClass, BlobId, BlobMeta, ExternalListEntry, ExternalListPage, ExternalPin};
 use rvisor_common::bin::{BinError, BinReader};
 use rvisor_protocol::JobId;
 
@@ -57,6 +57,9 @@ pub const MAX_STRING_LEN: usize = 4 * 1024;
 /// Maximum volume relay payload length in a single ring message.
 pub const MAX_VOLUME_RELAY_PAYLOAD: usize = 120 * 1024;
 
+/// Maximum number of entries or common prefixes permitted in a single `ExternalList` response.
+pub const MAX_EXTERNAL_LIST_ITEMS: usize = 1_000;
+
 // Request discriminants (1..=127)
 const REQ_HELLO: u8 = 1;
 const REQ_RESOLVE_BLOB: u8 = 2;
@@ -70,6 +73,10 @@ const REQ_PEER_PULL: u8 = 9;
 const REQ_PEER_RELEASE: u8 = 10;
 const REQ_VOLUME_RELAY: u8 = 11;
 const REQ_QUERY_BLOB_PRESENCE: u8 = 12;
+const REQ_HEAD_EXTERNAL: u8 = 13;
+const REQ_LIST_EXTERNAL: u8 = 14;
+const REQ_PUT_EXTERNAL: u8 = 15;
+const REQ_DELETE_EXTERNAL: u8 = 16;
 
 // Response discriminants (128..=255)
 const RESP_HELLO_ACK: u8 = 128;
@@ -78,6 +85,9 @@ const RESP_RESOLVED: u8 = 130;
 const RESP_PUT_COMPLETE: u8 = 131;
 const RESP_VOLUME_RELAY_REPLY: u8 = 132;
 const RESP_NOT_PRESENT: u8 = 133;
+const RESP_EXTERNAL_HEAD: u8 = 134;
+const RESP_EXTERNAL_LIST: u8 = 135;
+const RESP_EXTERNAL_PUT_COMPLETE: u8 = 136;
 const RESP_ERROR: u8 = 255;
 
 /// Returns `true` if `version` is within the supported protocol version range.
@@ -190,13 +200,39 @@ pub enum PagerRequest {
         seq: u64,
         payload: Vec<u8>,
     },
+    /// Issue an authorized `HeadObject` on an external bucket mount to obtain size, pin, and
+    /// last-modified timestamp. Reply: [`PagerResponse::ExternalHead`] (0 fds).
+    HeadExternal { grant_id: u32, key: String },
+    /// Issue an authorized `ListObjectsV2` on an external bucket mount.
+    /// Reply: [`PagerResponse::ExternalList`] (0 fds).
+    ListExternal {
+        grant_id: u32,
+        prefix: String,
+        delimiter: Option<String>,
+        continuation_token: Option<String>,
+        max_keys: Option<u32>,
+    },
+    /// Upload `[offset, offset + len)` from an attached staging file descriptor (`fd_count = 1`)
+    /// into a writable external bucket mount. Reply: [`PagerResponse::ExternalPutComplete`] (0 fds).
+    PutExternal {
+        grant_id: u32,
+        key: String,
+        offset: u64,
+        len: u64,
+    },
+    /// Delete an object from a writable external bucket mount.
+    /// Reply: [`PagerResponse::Ok`] (0 fds).
+    DeleteExternal { grant_id: u32, key: String },
 }
 
 impl PagerRequest {
     /// Expected number of `SCM_RIGHTS` file descriptors accompanying this request.
     pub const fn expected_fd_count(&self) -> u8 {
         match self {
-            Self::PutMemfd { .. } | Self::PeerServe { .. } | Self::PeerPull { .. } => 1,
+            Self::PutMemfd { .. }
+            | Self::PeerServe { .. }
+            | Self::PeerPull { .. }
+            | Self::PutExternal { .. } => 1,
             _ => 0,
         }
     }
@@ -215,6 +251,10 @@ impl PagerRequest {
             Self::PeerPull { .. } => REQ_PEER_PULL,
             Self::PeerRelease { .. } => REQ_PEER_RELEASE,
             Self::VolumeRelay { .. } => REQ_VOLUME_RELAY,
+            Self::HeadExternal { .. } => REQ_HEAD_EXTERNAL,
+            Self::ListExternal { .. } => REQ_LIST_EXTERNAL,
+            Self::PutExternal { .. } => REQ_PUT_EXTERNAL,
+            Self::DeleteExternal { .. } => REQ_DELETE_EXTERNAL,
         }
     }
 }
@@ -247,6 +287,16 @@ pub enum PagerResponse {
     /// Non-fetching presence query reply indicating no unit in the requested range is cached
     /// (0 accompanying file descriptors).
     NotPresent,
+    /// Metadata reply for [`PagerRequest::HeadExternal`].
+    ExternalHead {
+        size: u64,
+        pin: ExternalPin,
+        last_modified_unix_ms: Option<u64>,
+    },
+    /// Paginated listing reply for [`PagerRequest::ListExternal`].
+    ExternalList { page: ExternalListPage },
+    /// Upload completion reply for [`PagerRequest::PutExternal`].
+    ExternalPutComplete { pin: ExternalPin },
     /// Structured error response.
     Error { code: ErrorCode, message: String },
 }
@@ -268,6 +318,9 @@ impl PagerResponse {
             Self::PutComplete { .. } => RESP_PUT_COMPLETE,
             Self::VolumeRelayReply { .. } => RESP_VOLUME_RELAY_REPLY,
             Self::NotPresent => RESP_NOT_PRESENT,
+            Self::ExternalHead { .. } => RESP_EXTERNAL_HEAD,
+            Self::ExternalList { .. } => RESP_EXTERNAL_LIST,
+            Self::ExternalPutComplete { .. } => RESP_EXTERNAL_PUT_COMPLETE,
             Self::Error { .. } => RESP_ERROR,
         }
     }
@@ -333,16 +386,7 @@ pub fn encode_request(
         } => {
             buf.extend_from_slice(&grant_id.to_le_bytes());
             write_str(&mut buf, key, "external.key")?;
-            match pin {
-                ExternalPin::VersionId(v) => {
-                    buf.push(1);
-                    write_str(&mut buf, v, "external.pin.version_id")?;
-                }
-                ExternalPin::Etag(e) => {
-                    buf.push(2);
-                    write_str(&mut buf, e, "external.pin.etag")?;
-                }
-            }
+            write_pin(&mut buf, pin)?;
             buf.extend_from_slice(&offset.to_le_bytes());
             buf.extend_from_slice(&len.to_le_bytes());
         }
@@ -417,6 +461,42 @@ pub fn encode_request(
             buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             buf.extend_from_slice(payload);
         }
+        PagerRequest::HeadExternal { grant_id, key } => {
+            buf.extend_from_slice(&grant_id.to_le_bytes());
+            write_str(&mut buf, key, "external.key")?;
+        }
+        PagerRequest::ListExternal {
+            grant_id,
+            prefix,
+            delimiter,
+            continuation_token,
+            max_keys,
+        } => {
+            buf.extend_from_slice(&grant_id.to_le_bytes());
+            write_str(&mut buf, prefix, "external.list.prefix")?;
+            write_opt_str(&mut buf, delimiter.as_deref(), "external.list.delimiter")?;
+            write_opt_str(
+                &mut buf,
+                continuation_token.as_deref(),
+                "external.list.continuation_token",
+            )?;
+            write_opt_u32(&mut buf, *max_keys);
+        }
+        PagerRequest::PutExternal {
+            grant_id,
+            key,
+            offset,
+            len,
+        } => {
+            buf.extend_from_slice(&grant_id.to_le_bytes());
+            write_str(&mut buf, key, "external.key")?;
+            buf.extend_from_slice(&offset.to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+        }
+        PagerRequest::DeleteExternal { grant_id, key } => {
+            buf.extend_from_slice(&grant_id.to_le_bytes());
+            write_str(&mut buf, key, "external.key")?;
+        }
     }
 
     Ok(buf)
@@ -462,16 +542,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
         REQ_RESOLVE_EXTERNAL => {
             let grant_id = r.get_u32().map_err(map_bin_err)?;
             let key = read_str(&mut r, "external.key")?;
-            let pin_kind = r.get_u8().map_err(map_bin_err)?;
-            let pin = match pin_kind {
-                1 => ExternalPin::VersionId(read_str(&mut r, "external.pin.version_id")?),
-                2 => ExternalPin::Etag(read_str(&mut r, "external.pin.etag")?),
-                other => {
-                    return Err(PagerError::Protocol(format!(
-                        "invalid external pin discriminant: {other}"
-                    )));
-                }
-            };
+            let pin = read_pin(&mut r)?;
             let offset = r.get_u64().map_err(map_bin_err)?;
             let len = r.get_u64().map_err(map_bin_err)?;
             PagerRequest::ResolveExternal {
@@ -579,6 +650,42 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
                 payload,
             }
         }
+        REQ_HEAD_EXTERNAL => {
+            let grant_id = r.get_u32().map_err(map_bin_err)?;
+            let key = read_str(&mut r, "external.key")?;
+            PagerRequest::HeadExternal { grant_id, key }
+        }
+        REQ_LIST_EXTERNAL => {
+            let grant_id = r.get_u32().map_err(map_bin_err)?;
+            let prefix = read_str(&mut r, "external.list.prefix")?;
+            let delimiter = read_opt_str(&mut r, "external.list.delimiter")?;
+            let continuation_token = read_opt_str(&mut r, "external.list.continuation_token")?;
+            let max_keys = read_opt_u32(&mut r)?;
+            PagerRequest::ListExternal {
+                grant_id,
+                prefix,
+                delimiter,
+                continuation_token,
+                max_keys,
+            }
+        }
+        REQ_PUT_EXTERNAL => {
+            let grant_id = r.get_u32().map_err(map_bin_err)?;
+            let key = read_str(&mut r, "external.key")?;
+            let offset = r.get_u64().map_err(map_bin_err)?;
+            let len = r.get_u64().map_err(map_bin_err)?;
+            PagerRequest::PutExternal {
+                grant_id,
+                key,
+                offset,
+                len,
+            }
+        }
+        REQ_DELETE_EXTERNAL => {
+            let grant_id = r.get_u32().map_err(map_bin_err)?;
+            let key = read_str(&mut r, "external.key")?;
+            PagerRequest::DeleteExternal { grant_id, key }
+        }
         other => {
             return Err(PagerError::Protocol(format!(
                 "unknown pager request msg_type: {other}"
@@ -661,6 +768,55 @@ pub fn encode_response(
             buf.extend_from_slice(payload);
         }
         PagerResponse::NotPresent => {}
+        PagerResponse::ExternalHead {
+            size,
+            pin,
+            last_modified_unix_ms,
+        } => {
+            buf.extend_from_slice(&size.to_le_bytes());
+            write_pin(&mut buf, pin)?;
+            write_opt_u64(&mut buf, *last_modified_unix_ms);
+        }
+        PagerResponse::ExternalList { page } => {
+            if page.entries.len() > MAX_EXTERNAL_LIST_ITEMS {
+                return Err(PagerError::InvalidRequest(format!(
+                    "external list entry count {} exceeds maximum {MAX_EXTERNAL_LIST_ITEMS}",
+                    page.entries.len()
+                )));
+            }
+            if page.common_prefixes.len() > MAX_EXTERNAL_LIST_ITEMS {
+                return Err(PagerError::InvalidRequest(format!(
+                    "external list common_prefixes count {} exceeds maximum {MAX_EXTERNAL_LIST_ITEMS}",
+                    page.common_prefixes.len()
+                )));
+            }
+            buf.push(u8::from(page.is_truncated));
+            write_opt_str(
+                &mut buf,
+                page.next_continuation_token.as_deref(),
+                "external.list.next_continuation_token",
+            )?;
+            buf.extend_from_slice(&(page.entries.len() as u32).to_le_bytes());
+            for entry in &page.entries {
+                write_str(&mut buf, &entry.key, "external.list.entry.key")?;
+                buf.extend_from_slice(&entry.size.to_le_bytes());
+                write_opt_str(&mut buf, entry.etag.as_deref(), "external.list.entry.etag")?;
+                write_opt_u64(&mut buf, entry.last_modified_unix_ms);
+            }
+            buf.extend_from_slice(&(page.common_prefixes.len() as u32).to_le_bytes());
+            for cp in &page.common_prefixes {
+                write_str(&mut buf, cp, "external.list.common_prefix")?;
+            }
+            if buf.len() > DEFAULT_PAGER_MAX_MSG_LEN as usize {
+                return Err(PagerError::InvalidRequest(format!(
+                    "encoded ExternalList response ({} bytes) exceeds max frame size {DEFAULT_PAGER_MAX_MSG_LEN}; pass a smaller max_keys",
+                    buf.len()
+                )));
+            }
+        }
+        PagerResponse::ExternalPutComplete { pin } => {
+            write_pin(&mut buf, pin)?;
+        }
         PagerResponse::Error { code, message } => {
             buf.extend_from_slice(&(*code as u16).to_le_bytes());
             let truncated = if message.len() > MAX_STRING_LEN {
@@ -732,6 +888,70 @@ pub fn decode_response(bytes: &[u8]) -> Result<ResponseFrame, PagerError> {
             PagerResponse::VolumeRelayReply { payload }
         }
         RESP_NOT_PRESENT => PagerResponse::NotPresent,
+        RESP_EXTERNAL_HEAD => {
+            let size = r.get_u64().map_err(map_bin_err)?;
+            let pin = read_pin(&mut r)?;
+            let last_modified_unix_ms = read_opt_u64(&mut r)?;
+            PagerResponse::ExternalHead {
+                size,
+                pin,
+                last_modified_unix_ms,
+            }
+        }
+        RESP_EXTERNAL_LIST => {
+            let is_truncated = match r.get_u8().map_err(map_bin_err)? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(PagerError::Protocol(format!(
+                        "invalid ExternalList is_truncated flag: {other}"
+                    )));
+                }
+            };
+            let next_continuation_token =
+                read_opt_str(&mut r, "external.list.next_continuation_token")?;
+            let entry_count = r.get_u32().map_err(map_bin_err)? as usize;
+            if entry_count > MAX_EXTERNAL_LIST_ITEMS {
+                return Err(PagerError::Protocol(format!(
+                    "external list entry count {entry_count} exceeds maximum {MAX_EXTERNAL_LIST_ITEMS}"
+                )));
+            }
+            let mut entries = Vec::with_capacity(entry_count.min(256));
+            for _ in 0..entry_count {
+                let key = read_str(&mut r, "external.list.entry.key")?;
+                let size = r.get_u64().map_err(map_bin_err)?;
+                let etag = read_opt_str(&mut r, "external.list.entry.etag")?;
+                let last_modified_unix_ms = read_opt_u64(&mut r)?;
+                entries.push(ExternalListEntry {
+                    key,
+                    size,
+                    etag,
+                    last_modified_unix_ms,
+                });
+            }
+            let cp_count = r.get_u32().map_err(map_bin_err)? as usize;
+            if cp_count > MAX_EXTERNAL_LIST_ITEMS {
+                return Err(PagerError::Protocol(format!(
+                    "external list common_prefixes count {cp_count} exceeds maximum {MAX_EXTERNAL_LIST_ITEMS}"
+                )));
+            }
+            let mut common_prefixes = Vec::with_capacity(cp_count.min(256));
+            for _ in 0..cp_count {
+                common_prefixes.push(read_str(&mut r, "external.list.common_prefix")?);
+            }
+            PagerResponse::ExternalList {
+                page: ExternalListPage {
+                    entries,
+                    common_prefixes,
+                    next_continuation_token,
+                    is_truncated,
+                },
+            }
+        }
+        RESP_EXTERNAL_PUT_COMPLETE => {
+            let pin = read_pin(&mut r)?;
+            PagerResponse::ExternalPutComplete { pin }
+        }
         RESP_ERROR => {
             let raw_code = r.get_u16().map_err(map_bin_err)?;
             let code = ErrorCode::from_u16(raw_code).ok_or_else(|| {
@@ -817,6 +1037,99 @@ fn read_str(r: &mut BinReader<'_>, field: &'static str) -> Result<String, PagerE
     r.get_str_u32(MAX_STRING_LEN)
         .map(str::to_owned)
         .map_err(|err| PagerError::Protocol(format!("{field}: {err}")))
+}
+
+fn write_opt_str(
+    buf: &mut Vec<u8>,
+    opt: Option<&str>,
+    field: &'static str,
+) -> Result<(), PagerError> {
+    match opt {
+        Some(s) => {
+            buf.push(1);
+            write_str(buf, s, field)
+        }
+        None => {
+            buf.push(0);
+            Ok(())
+        }
+    }
+}
+
+fn read_opt_str(r: &mut BinReader<'_>, field: &'static str) -> Result<Option<String>, PagerError> {
+    match r.get_u8().map_err(map_bin_err)? {
+        0 => Ok(None),
+        1 => Ok(Some(read_str(r, field)?)),
+        other => Err(PagerError::Protocol(format!(
+            "invalid {field} presence flag: {other}"
+        ))),
+    }
+}
+
+fn write_opt_u64(buf: &mut Vec<u8>, opt: Option<u64>) {
+    match opt {
+        Some(v) => {
+            buf.push(1);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn read_opt_u64(r: &mut BinReader<'_>) -> Result<Option<u64>, PagerError> {
+    match r.get_u8().map_err(map_bin_err)? {
+        0 => Ok(None),
+        1 => Ok(Some(r.get_u64().map_err(map_bin_err)?)),
+        other => Err(PagerError::Protocol(format!(
+            "invalid optional u64 presence flag: {other}"
+        ))),
+    }
+}
+
+fn write_opt_u32(buf: &mut Vec<u8>, opt: Option<u32>) {
+    match opt {
+        Some(v) => {
+            buf.push(1);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn read_opt_u32(r: &mut BinReader<'_>) -> Result<Option<u32>, PagerError> {
+    match r.get_u8().map_err(map_bin_err)? {
+        0 => Ok(None),
+        1 => Ok(Some(r.get_u32().map_err(map_bin_err)?)),
+        other => Err(PagerError::Protocol(format!(
+            "invalid optional u32 presence flag: {other}"
+        ))),
+    }
+}
+
+fn write_pin(buf: &mut Vec<u8>, pin: &ExternalPin) -> Result<(), PagerError> {
+    match pin {
+        ExternalPin::VersionId(v) => {
+            buf.push(1);
+            write_str(buf, v, "external.pin.version_id")
+        }
+        ExternalPin::Etag(e) => {
+            buf.push(2);
+            write_str(buf, e, "external.pin.etag")
+        }
+    }
+}
+
+fn read_pin(r: &mut BinReader<'_>) -> Result<ExternalPin, PagerError> {
+    match r.get_u8().map_err(map_bin_err)? {
+        1 => Ok(ExternalPin::VersionId(read_str(
+            r,
+            "external.pin.version_id",
+        )?)),
+        2 => Ok(ExternalPin::Etag(read_str(r, "external.pin.etag")?)),
+        other => Err(PagerError::Protocol(format!(
+            "invalid external pin discriminant: {other}"
+        ))),
+    }
 }
 
 fn read_blob_id(r: &mut BinReader<'_>) -> Result<BlobId, PagerError> {
