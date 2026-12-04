@@ -1,7 +1,7 @@
 //! Virtio pmem device: a range of guest physical memory the guest uses as a persistent-memory
 //! disk (`/dev/pmemN`), which a filesystem mounted with `dax` maps into processes without a copy.
 
-use crate::device::{Interrupt, VirtioDevice};
+use crate::device::{Interrupt, VirtioDevice, read_config_slice};
 use crate::error::Error;
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::queue::Queue;
@@ -61,12 +61,7 @@ impl VirtioDevice for Pmem {
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        for (i, dst) in data.iter_mut().enumerate() {
-            let pos = offset
-                .checked_add(i as u64)
-                .and_then(|v| usize::try_from(v).ok());
-            *dst = pos.and_then(|p| self.config.get(p).copied()).unwrap_or(0);
-        }
+        read_config_slice(&self.config, offset, data);
     }
 
     fn write_config(&mut self, _offset: u64, _data: &[u8]) {}

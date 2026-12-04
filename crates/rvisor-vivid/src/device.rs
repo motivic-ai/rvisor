@@ -94,3 +94,14 @@ pub trait VirtioDevice: Send {
     /// Resets device-internal state after the driver writes `0` to `Status`.
     fn reset(&mut self);
 }
+
+/// Copies bytes from a static device configuration buffer `cfg` starting at `offset` into `data`,
+/// zero-filling any bytes past the end of `cfg` or past `u64` / `usize` overflow.
+pub(crate) fn read_config_slice(cfg: &[u8], offset: u64, data: &mut [u8]) {
+    for (i, dst) in data.iter_mut().enumerate() {
+        let pos = offset
+            .checked_add(i as u64)
+            .and_then(|v| usize::try_from(v).ok());
+        *dst = pos.and_then(|p| cfg.get(p).copied()).unwrap_or(0);
+    }
+}
