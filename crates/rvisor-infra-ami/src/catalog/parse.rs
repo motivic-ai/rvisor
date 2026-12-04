@@ -37,6 +37,94 @@ pub(super) fn to_canonical_json(snapshot: &MachineCatalogSnapshot) -> String {
     out
 }
 
+/// Verify that an already syntax-validated RFC 8259 JSON string contains no duplicate object keys
+/// at any nesting depth (including keys that collide after JSON string unescaping).
+fn reject_duplicate_json_keys(input: &str) -> Result<(), CatalogError> {
+    enum Frame {
+        Array,
+        Object {
+            keys: std::collections::HashSet<String>,
+            expect_key: bool,
+        },
+    }
+
+    let bytes = input.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                stack.push(Frame::Object {
+                    keys: std::collections::HashSet::new(),
+                    expect_key: true,
+                });
+                i += 1;
+            }
+            b'[' => {
+                stack.push(Frame::Array);
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                i += 1;
+            }
+            b',' => {
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = true;
+                }
+                i += 1;
+            }
+            b':' => {
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = false;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        break;
+                    }
+                }
+                if let Some(Frame::Object { keys, expect_key }) = stack.last_mut()
+                    && *expect_key
+                {
+                    let raw = &input[start..i];
+                    let Value::String(decoded) =
+                        parse_str(raw, raw.len()).map_err(|err| CatalogError::JsonParse {
+                            offset: start,
+                            detail: err.to_string(),
+                        })?
+                    else {
+                        return Err(CatalogError::JsonParse {
+                            offset: start,
+                            detail: format!("expected JSON key string, got {raw:?}"),
+                        });
+                    };
+                    if !keys.insert(decoded.clone()) {
+                        return Err(CatalogError::JsonParse {
+                            offset: start,
+                            detail: format!("duplicate JSON object key {decoded:?}"),
+                        });
+                    }
+                    *expect_key = false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn from_json_unvalidated(input: &str) -> Result<MachineCatalogSnapshot, CatalogError> {
     let root = parse_str(input, MAX_CATALOG_JSON_BYTES).map_err(|err| match err {
         JsonError::TooLarge { len, max } => CatalogError::InputTooLarge {
@@ -48,6 +136,7 @@ pub(super) fn from_json_unvalidated(input: &str) -> Result<MachineCatalogSnapsho
             detail: other.to_string(),
         },
     })?;
+    reject_duplicate_json_keys(input)?;
     decode_snapshot(root)
 }
 

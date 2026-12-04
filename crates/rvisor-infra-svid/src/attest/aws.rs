@@ -195,6 +195,8 @@ impl NodeAttestor for AwsIidAttestor {
         })?;
         let doc_val = parse_json_str(json_str, MAX_AWS_IID_DOC_LEN)
             .map_err(|e| AttestationError::InvalidEvidence(format!("AWS IID document: {e}")))?;
+        crate::gcp_attest::reject_duplicate_json_keys(json_str)
+            .map_err(|e| AttestationError::InvalidEvidence(format!("AWS IID document: {e}")))?;
         let doc = as_object(&doc_val).map_err(|_| {
             AttestationError::InvalidEvidence("AWS IID document must be a JSON object".into())
         })?;

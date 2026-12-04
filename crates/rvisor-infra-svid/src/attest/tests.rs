@@ -688,3 +688,16 @@ fn aws_iid_cms_rejects_malformed_ber_non_sha256_and_oversized_without_panicking(
         Err(AttestationError::InvalidEvidence(_))
     ));
 }
+
+#[test]
+fn duplicate_json_keys_rejected_across_nesting_and_unicode_escapes() {
+    use crate::gcp_attest::reject_duplicate_json_keys;
+
+    assert!(reject_duplicate_json_keys(r#"{"a":1,"b":{"a":2,"c":[1,{"a":3}]}}"#).is_ok());
+    assert!(reject_duplicate_json_keys(r#"{"alg":"EdDSA","alg":"none"}"#).is_err());
+    assert!(reject_duplicate_json_keys(r#"{"sub":"good","\u0073ub":"evil"}"#).is_err());
+    assert!(
+        reject_duplicate_json_keys(r#"{"google":{"compute_engine":{"zone":"a","zone":"b"}}}"#)
+            .is_err()
+    );
+}

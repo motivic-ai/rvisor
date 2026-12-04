@@ -41,8 +41,16 @@ fn json_parser_rejects_oversized_and_malformed_inputs() {
         Err(CatalogError::JsonParse { .. })
     ));
     assert!(matches!(
-        MachineCatalogSnapshot::from_json("{\"schema_version\":1,\"schema_version\":1}"),
-        Err(CatalogError::JsonParse { .. })
+        MachineCatalogSnapshot::from_json(
+            "{\"schema_version\":1,\"generated_at_unix_secs\":1,\"profiles\":[],\"schema_version\":1}"
+        ),
+        Err(CatalogError::JsonParse { detail, .. }) if detail.contains("duplicate JSON object key")
+    ));
+    assert!(matches!(
+        MachineCatalogSnapshot::from_json(
+            "{\"schema_version\":1,\"generated_at_unix_secs\":1,\"profiles\":[],\"\\u0073chema_version\":1}"
+        ),
+        Err(CatalogError::JsonParse { detail, .. }) if detail.contains("duplicate JSON object key")
     ));
     assert!(matches!(
         MachineCatalogSnapshot::from_json(
