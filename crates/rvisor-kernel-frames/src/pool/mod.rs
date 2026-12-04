@@ -356,6 +356,12 @@ impl ExtentPool {
             let Some(entry) = state.extents.get(&slice.extent) else {
                 return false;
             };
+            if !entry
+                .refs
+                .is_range_resident(slice.start_page, slice.page_count)
+            {
+                return false;
+            }
             let Some(region) = state.regions.get(&entry.region_id) else {
                 return false;
             };

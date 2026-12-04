@@ -530,9 +530,16 @@ fn selective_hugepage_opt_in_skips_sparse_and_advises_aligned_dense_slices() {
         assert_eq!(sub_calls[0].1, HUGEPAGE_BYTES);
         assert_eq!(sub_calls[0].2, HUGEPAGE_BYTES);
 
+        // Out-of-bounds or released slices MUST NOT advise neighboring slab pages.
+        let oob = ExtentSlice::new(dense_2m.extent, 0, HUGEPAGE_PAGES * 2);
+        assert!(!pool.advise_hugepage_slice(oob));
+        assert!(host.take_advised().is_empty());
+
         for sl in [sparse_small, sparse_2m, dense_small, dense_2m, dense_6m] {
             pool.release_range(sl).unwrap();
         }
+        assert!(!pool.advise_hugepage_slice(dense_2m));
+        assert!(host.take_advised().is_empty());
         assert_eq!(pool.live_frames(), 0);
     });
 }
