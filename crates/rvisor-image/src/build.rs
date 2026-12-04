@@ -19,6 +19,7 @@ use crate::dockerfile::{
 use crate::error::ImageError;
 use crate::format::{ImageConfig, ImageInodeId, InodeKind, MAX_PATH_LEN, ROOT_INODE_ID};
 use crate::ingest::{IngestOptions, IngestStats, ingest_dir_filtered};
+use crate::mounts::{RunMount, canonical_mount_string, parse_run_mount};
 use crate::reader::ImageReader;
 use crate::registry::TargetPlatform;
 
@@ -616,12 +617,34 @@ impl BuildPlan {
                 stack.push(dep);
             }
             for step in &sp.steps {
-                if let BuildStepKind::Copy {
-                    from: CopyFrom::Stage(dep),
-                    ..
-                } = &step.kind
-                {
-                    stack.push(*dep);
+                match &step.kind {
+                    BuildStepKind::Copy {
+                        from: CopyFrom::Stage(dep),
+                        ..
+                    } => {
+                        stack.push(*dep);
+                    }
+                    BuildStepKind::Run { mounts, .. } => {
+                        for raw in mounts {
+                            if let Ok(parsed) = parse_run_mount(raw) {
+                                let from_opt = match &parsed {
+                                    RunMount::Bind(b) => b.from.as_deref(),
+                                    RunMount::Cache(c) => c.from.as_deref(),
+                                    RunMount::Tmpfs(_) => None,
+                                };
+                                if let Some(from_val) = from_opt
+                                    && let CopyFrom::Stage(dep) = resolve_copy_from(
+                                        from_val,
+                                        sp.stage_index,
+                                        &all_stage_names,
+                                    )?
+                                {
+                                    stack.push(dep);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -838,7 +861,7 @@ fn expand_copy_sources(
     Ok(out)
 }
 
-fn resolve_copy_from(
+pub(crate) fn resolve_copy_from(
     from_val: &str,
     current_stage_idx: usize,
     all_stage_names: &HashMap<String, usize>,
@@ -946,10 +969,19 @@ pub enum StepParent {
 }
 
 /// Source `ImageReader` and backing [`BlobStore`] used to resolve matched files for `COPY`/`ADD`
-/// cache keys (either the build context or a `--from=<stage|image>` rootfs).
+/// and `RUN --mount=type=bind` cache keys (either the build context or a `--from=<stage|image>`
+/// rootfs).
 pub struct CopySourceFs<'a, S: BlobStore + ?Sized> {
     pub reader: &'a ImageReader,
     pub store: &'a S,
+}
+
+impl<S: BlobStore + ?Sized> Copy for CopySourceFs<'_, S> {}
+
+impl<S: BlobStore + ?Sized> Clone for CopySourceFs<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// Deterministically compute the [`StepCacheKey`] for `step`, hashing:
@@ -967,11 +999,33 @@ pub struct CopySourceFs<'a, S: BlobStore + ?Sized> {
 ///    writes multiple extents, so a `COPY` of the same file through the other transport can
 ///    populate a second step-cache entry. An unchanged repeat on either transport hits its
 ///    populated entry.
+///
+/// For `RUN` steps that declare `type=bind` mounts, use
+/// [`compute_step_cache_key_with_bind_sources`] to supply the resolved bind mount source
+/// filesystems.
 pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
     parent: &StepParent,
     platform: &TargetPlatform,
     step: &BuildStep,
     copy_source: Option<CopySourceFs<'_, S>>,
+) -> Result<StepCacheKey, ImageError> {
+    let empty_binds = BTreeMap::new();
+    compute_step_cache_key_with_bind_sources(parent, platform, step, copy_source, &empty_binds)
+}
+
+/// Deterministically compute the [`StepCacheKey`] for `step`, additionally digesting the
+/// mounted content subtrees of any `RUN --mount=type=bind` mounts from `bind_sources`.
+///
+/// `bind_sources` maps `BindMountSpec::from` (`None` for the build context, `Some(stage_or_image)`
+/// for a stage or external image) to its resolved [`CopySourceFs`]. Cache and tmpfs mounts hash
+/// only their canonical options (never mutable cache contents). Missing bind sources fail closed
+/// with [`ImageError::BuildPlan`].
+pub fn compute_step_cache_key_with_bind_sources<S: BlobStore + ?Sized>(
+    parent: &StepParent,
+    platform: &TargetPlatform,
+    step: &BuildStep,
+    copy_source: Option<CopySourceFs<'_, S>>,
+    bind_sources: &BTreeMap<Option<String>, CopySourceFs<'_, S>>,
 ) -> Result<StepCacheKey, ImageError> {
     let mut h = Sha256::new();
     h.update(STEP_CACHE_KEY_DOMAIN);
@@ -1016,7 +1070,7 @@ pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
         } => {
             h.update([1u8]);
             hash_command_form(&mut h, command);
-            hash_str_slice(&mut h, mounts);
+            hash_run_mounts(&mut h, mounts, bind_sources)?;
             hash_opt_str(&mut h, network.as_deref());
             hash_opt_str(&mut h, security.as_deref());
             hash_u32(&mut h, heredocs.len() as u32);
@@ -1381,47 +1435,137 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                 let inode = src_fs.reader.getattr(*ino)?;
                 h.update([2u8, u8::from(is_add && *named), inode.kind as u8]);
                 hash_opt_str(h, link_to.as_deref());
-                // Mode (with --chmod override hashed above, plus source mode).
-                h.update(inode.mode.to_le_bytes());
-                h.update(inode.uid.to_le_bytes());
-                h.update(inode.gid.to_le_bytes());
-                h.update(inode.size.to_le_bytes());
-                h.update(inode.rdev_major.to_le_bytes());
-                h.update(inode.rdev_minor.to_le_bytes());
-                // Source mtimes are intentionally excluded so fresh checkouts hit the cache:
-                // a hit reuses the cached layer's timestamps, while a miss preserves incoming mtimes.
-                match inode.kind {
-                    InodeKind::Regular => {
-                        let extents = src_fs.reader.file_extents(*ino)?;
-                        hash_u32(h, extents.len() as u32);
-                        for ext in extents {
-                            // Canonicalize packed sub-blob extents into their standalone
-                            // content-addressed BlobId so unrelated files shifting ExtentPacker
-                            // offsets NEVER bust this step's cache key!
-                            let canonical_blob_id = canonical_extent_blob_id(
-                                src_fs.store,
-                                &ext.blob_id,
-                                ext.blob_offset,
-                                ext.len,
-                            )?;
-                            h.update(ext.file_offset.to_le_bytes());
-                            h.update(ext.len.to_le_bytes());
-                            h.update(canonical_blob_id.to_bytes());
-                        }
-                    }
-                    InodeKind::Symlink => {
-                        let target = src_fs.reader.readlink(*ino)?;
-                        hash_bytes(h, target);
-                    }
-                    InodeKind::Directory
-                    | InodeKind::CharDevice
-                    | InodeKind::BlockDevice
-                    | InodeKind::Fifo => {}
-                }
+                hash_source_inode(h, *src_fs, *ino)?;
             }
         }
     }
 
+    Ok(())
+}
+
+fn hash_run_mounts<S: BlobStore + ?Sized>(
+    h: &mut Sha256,
+    mounts: &[String],
+    bind_sources: &BTreeMap<Option<String>, CopySourceFs<'_, S>>,
+) -> Result<(), ImageError> {
+    hash_u32(h, mounts.len() as u32);
+    for raw in mounts {
+        let parsed = parse_run_mount(raw)?;
+        let canonical = canonical_mount_string(&parsed);
+        match &parsed {
+            RunMount::Cache(_) | RunMount::Tmpfs(_) => {
+                h.update([0u8]);
+                hash_str(h, &canonical);
+            }
+            RunMount::Bind(spec) => {
+                h.update([1u8]);
+                hash_str(h, &canonical);
+                let src_fs = lookup_bind_source(bind_sources, &spec.from).ok_or_else(|| {
+                    ImageError::BuildPlan(format!(
+                        "RUN --mount=type=bind (source={:?}, from={:?}) requires a resolved bind source ImageReader",
+                        spec.source, spec.from
+                    ))
+                })?;
+                hash_bind_mount_source(h, &spec.source, src_fs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lookup_bind_source<'a, S: BlobStore + ?Sized>(
+    bind_sources: &BTreeMap<Option<String>, CopySourceFs<'a, S>>,
+    from: &Option<String>,
+) -> Option<CopySourceFs<'a, S>> {
+    if let Some(&fs) = bind_sources.get(from) {
+        return Some(fs);
+    }
+    if let Some(target_name) = from {
+        for (k, &fs) in bind_sources {
+            if let Some(candidate) = k
+                && candidate.eq_ignore_ascii_case(target_name)
+            {
+                return Some(fs);
+            }
+        }
+    }
+    None
+}
+
+fn hash_bind_mount_source<S: BlobStore + ?Sized>(
+    h: &mut Sha256,
+    source: &str,
+    src_fs: CopySourceFs<'_, S>,
+) -> Result<(), ImageError> {
+    let cleaned = normalize_rel_src(source)?;
+    let lookup_path = if cleaned.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{cleaned}")
+    };
+    let Some(root_ino) = src_fs.reader.resolve_path_follow(&lookup_path, true)? else {
+        return Err(ImageError::BuildPlan(format!(
+            "RUN bind mount source {source:?} does not exist in source image"
+        )));
+    };
+    let root_inode = src_fs.reader.getattr(root_ino)?;
+    let mut entries: BTreeMap<String, ImageInodeId> = BTreeMap::new();
+    entries.insert(String::new(), root_ino);
+    if root_inode.kind.is_dir() {
+        walk_tree(src_fs.reader, root_ino, "", |rel, ino, _| {
+            entries.insert(rel.to_owned(), ino);
+            Ok(true)
+        })?;
+    }
+
+    hash_u32(h, entries.len() as u32);
+    for (rel_path, ino) in entries {
+        hash_str(h, &rel_path);
+        let inode = src_fs.reader.getattr(ino)?;
+        h.update([inode.kind as u8]);
+        hash_source_inode(h, src_fs, ino)?;
+    }
+    Ok(())
+}
+
+/// Hash canonical inode metadata (excluding `mtime`) and content (extent blob IDs or symlink
+/// target) from `src_fs`.
+fn hash_source_inode<S: BlobStore + ?Sized>(
+    h: &mut Sha256,
+    src_fs: CopySourceFs<'_, S>,
+    ino: ImageInodeId,
+) -> Result<(), ImageError> {
+    let inode = src_fs.reader.getattr(ino)?;
+    h.update(inode.mode.to_le_bytes());
+    h.update(inode.uid.to_le_bytes());
+    h.update(inode.gid.to_le_bytes());
+    h.update(inode.size.to_le_bytes());
+    h.update(inode.rdev_major.to_le_bytes());
+    h.update(inode.rdev_minor.to_le_bytes());
+    // Source mtimes are intentionally excluded so fresh checkouts hit the cache:
+    // a hit reuses the cached layer's timestamps, while a miss preserves incoming mtimes.
+    match inode.kind {
+        InodeKind::Regular => {
+            let extents = src_fs.reader.file_extents(ino)?;
+            hash_u32(h, extents.len() as u32);
+            for ext in extents {
+                // Canonicalize packed sub-blob extents into their standalone
+                // content-addressed BlobId so unrelated files shifting ExtentPacker
+                // offsets NEVER bust this step's cache key!
+                let canonical_blob_id =
+                    canonical_extent_blob_id(src_fs.store, &ext.blob_id, ext.blob_offset, ext.len)?;
+                h.update(ext.file_offset.to_le_bytes());
+                h.update(ext.len.to_le_bytes());
+                h.update(canonical_blob_id.to_bytes());
+            }
+        }
+        InodeKind::Symlink => {
+            let target = src_fs.reader.readlink(ino)?;
+            hash_bytes(h, target);
+        }
+        InodeKind::Directory | InodeKind::CharDevice | InodeKind::BlockDevice | InodeKind::Fifo => {
+        }
+    }
     Ok(())
 }
 
