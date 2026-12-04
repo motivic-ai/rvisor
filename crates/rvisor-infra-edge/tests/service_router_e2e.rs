@@ -692,10 +692,10 @@ fn service_router_e2e_passthrough_chain_h2_multiplex_balance_and_client_ip() {
             tenant_id: 42,
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             worker_threads: 1,
-            tls: Some(ServiceTlsConfig::local_der(
-                vec![cert.cert_der.clone()],
-                cert.pkcs8_der.clone(),
-            )),
+            tls: Some(
+                ServiceTlsConfig::local_der(vec![cert.cert_der.clone()], cert.pkcs8_der.clone())
+                    .with_service_domain("apps.rvisor.test"),
+            ),
             expect_proxy_v2: true,
             client_ip_forwarding: ClientIpForwardingConfig::default(),
             upstream_h2_prior_knowledge: true,
@@ -1247,10 +1247,10 @@ fn service_router_e2e_scale_from_zero_h2_and_h1_coalesced_hold_and_timeout() {
             tenant_id: 12,
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             worker_threads: 1,
-            tls: Some(ServiceTlsConfig::local_der(
-                vec![cert.cert_der.clone()],
-                cert.pkcs8_der.clone(),
-            )),
+            tls: Some(
+                ServiceTlsConfig::local_der(vec![cert.cert_der.clone()], cert.pkcs8_der.clone())
+                    .with_service_domain("apps.rvisor.test"),
+            ),
             scale_from_zero: Some((Arc::clone(&coord), wakeup as Arc<dyn ReplicaWakeup>)),
             ..ServiceRouterConfig::default()
         };
@@ -1664,10 +1664,13 @@ fn service_router_e2e_websocket_sse_h2_stream_graceful_replica_and_router_drain(
                 service_id: "svc-goaway".into(),
                 tenant_id: 20,
                 worker_threads: 1,
-                tls: Some(ServiceTlsConfig::local_der(
-                    vec![cert.cert_der.clone()],
-                    cert.pkcs8_der.clone(),
-                )),
+                tls: Some(
+                    ServiceTlsConfig::local_der(
+                        vec![cert.cert_der.clone()],
+                        cert.pkcs8_der.clone(),
+                    )
+                    .with_service_domain("apps.rvisor.test"),
+                ),
                 upstream_h2_prior_knowledge: true,
                 ..ServiceRouterConfig::default()
             },
@@ -1840,13 +1843,16 @@ fn service_router_e2e_remote_tls13_signer_zero_local_private_key() {
                     service_id: "svc-remote-tls".into(),
                     tenant_id: 99,
                     worker_threads: 1,
-                    tls: Some(ServiceTlsConfig::remote_signer(
-                        vec![cert.cert_der.clone()],
-                        Arc::clone(&signer_pool),
-                        99,
-                        TEST_HOST,
-                        777,
-                    )),
+                    tls: Some(
+                        ServiceTlsConfig::remote_signer(
+                            vec![cert.cert_der.clone()],
+                            Arc::clone(&signer_pool),
+                            99,
+                            TEST_HOST,
+                            777,
+                        )
+                        .with_service_domain("apps.rvisor.test"),
+                    ),
                     upstream_h2_prior_knowledge: true,
                     ..ServiceRouterConfig::default()
                 },
@@ -1892,6 +1898,18 @@ fn service_router_e2e_remote_tls13_signer_zero_local_private_key() {
 
 #[test]
 fn service_router_cli_subcommand_smoke() {
+    let tmp = std::env::temp_dir().join(format!(
+        "rvisor-edge-sr-smoke-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let tok_file = tmp.join("bearer.token");
+    std::fs::write(&tok_file, "smoke-tok").expect("write bearer token");
+    let tok_path = tok_file.to_string_lossy().into_owned();
     let args: Vec<String> = vec![
         "service-router",
         "--listen",
@@ -1905,15 +1923,17 @@ fn service_router_cli_subcommand_smoke() {
         "--drain-timeout-ms",
         "100",
         "--expect-proxy-v2",
-        "--bearer-token",
-        "smoke-tok",
+        "--bearer-token-file",
+        &tok_path,
         "--run-ms",
         "25",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
-    rvisor_infra_edge::run_cli(&args).expect("service-router CLI smoke must succeed");
+    let res = rvisor_infra_edge::run_cli(&args);
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("service-router CLI smoke must succeed");
 }
 
 // ===========================================================================

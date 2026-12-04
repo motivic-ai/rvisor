@@ -496,7 +496,10 @@ fn cli_router_denies_by_default_and_opens_only_on_explicit_public() {
     assert_eq!(status(at, None), 401, "no auth flags must deny");
     assert_eq!(status(at, Some("Bearer anything")), 401);
 
-    let (_g, at) = spawn_router(&["--bearer-token", "cli-secret"]);
+    let tmp = support::temp_dir::TempDir::new();
+    let bearer_file = tmp.0.join("bearer.token");
+    fs::write(&bearer_file, "cli-secret").unwrap();
+    let (_g, at) = spawn_router(&["--bearer-token-file", bearer_file.to_str().unwrap()]);
     assert_eq!(status(at, None), 401);
     assert_eq!(status(at, Some("Bearer cli-secret")), 502, "past the gate");
 
@@ -513,13 +516,20 @@ fn cli_router_denies_by_default_and_opens_only_on_explicit_public() {
 
 #[test]
 fn cli_router_refuses_contradictory_auth_flags() {
+    let tmp = support::temp_dir::TempDir::new();
+    let tok_file = tmp.0.join("tok");
+    fs::write(&tok_file, "x").unwrap();
+    let tok_path = tok_file.to_str().unwrap();
     let dead_api = DeadPort::reserve();
     let api = dead_api.addr().to_string();
     for (with_backend, extra) in [
-        (true, vec!["--public", "--bearer-token", "x"]),
-        (true, vec!["--bearer-token", "x", "--public"]),
+        (true, vec!["--public", "--bearer-token-file", tok_path]),
+        (true, vec!["--bearer-token-file", tok_path, "--public"]),
         (true, vec!["--api", api.as_str(), "--public"]),
-        (true, vec!["--api", api.as_str(), "--bearer-token", "x"]),
+        (
+            true,
+            vec!["--api", api.as_str(), "--bearer-token-file", tok_path],
+        ),
         (false, vec!["--api-host-check"]),
         (false, vec!["--scale-from-zero"]),
         (true, vec!["--tls-remote-signer"]),
@@ -533,10 +543,21 @@ fn cli_router_refuses_contradictory_auth_flags() {
             vec![
                 "--api",
                 api.as_str(),
-                "--router-token",
-                "rvrt_a.b",
-                "--api-token",
-                "signer-tok",
+                "--router-token-file",
+                tok_path,
+                "--api-token-file",
+                tok_path,
+            ],
+        ),
+        (
+            true,
+            vec![
+                "--api",
+                api.as_str(),
+                "--api-key-file",
+                tok_path,
+                "--api-token-file",
+                tok_path,
             ],
         ),
     ] {
@@ -1297,7 +1318,7 @@ fn cli_router_api_host_check_skips_draining_and_unhealthy_members() {
     assert_eq!(backend_a.accepted(), a_after_unhealthy + 6);
 }
 
-fn tun_args(key_path: &str) -> [(&str, &str); 7] {
+fn tun_args<'a>(key_path: &'a str, token_path: &'a str) -> [(&'a str, &'a str); 7] {
     [
         ("--tun", "edge0"),
         ("--tunnel-bind", "127.0.0.1:0"),
@@ -1305,7 +1326,7 @@ fn tun_args(key_path: &str) -> [(&str, &str); 7] {
         ("--region", "1"),
         ("--edge-ingress-addr", "fd00:7276:3::1"),
         ("--api", "127.0.0.1:0"),
-        ("--api-token", "edge-signer-test"),
+        ("--api-token-file", token_path),
     ]
 }
 
@@ -1313,10 +1334,12 @@ fn tun_args(key_path: &str) -> [(&str, &str); 7] {
 fn cli_router_refuses_tun_without_an_api_credential() {
     let tmp = support::temp_dir::TempDir::new();
     let path = tmp.0.join("key");
+    let tok = tmp.0.join("tok");
     let secret = "aB".repeat(32);
     std::fs::write(&path, &secret).unwrap();
-    let args = tun_args(path.to_str().unwrap());
-    assert_tun_refused(&args[..6], "--api-token", &secret);
+    std::fs::write(&tok, "edge-signer-test").unwrap();
+    let args = tun_args(path.to_str().unwrap(), tok.to_str().unwrap());
+    assert_tun_refused(&args[..6], "--api-token-file", &secret);
 }
 
 fn run_cli<'a>(args: impl IntoIterator<Item = &'a str>) -> Output {
@@ -1352,9 +1375,11 @@ fn check_refusal(out: Output, flag: &str, secret: &str) -> String {
 fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
     let tmp = support::temp_dir::TempDir::new();
     let path = tmp.0.join("key");
+    let good_tok = tmp.0.join("good-token");
     let secret = "aB".repeat(32);
     std::fs::write(&path, &secret).unwrap();
-    let mut options = tun_args(path.to_str().unwrap());
+    std::fs::write(&good_tok, "edge-signer-test").unwrap();
+    let mut options = tun_args(path.to_str().unwrap(), good_tok.to_str().unwrap());
     // Even a privileged caller cannot create this name. Also check that no
     // device with its 15-byte prefix was left behind.
     let device = format!("rt{:013x}", std::process::id());
@@ -1362,42 +1387,53 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
     options[0].1 = &invalid_device;
     let blank = tmp.0.join("blank-token");
     std::fs::write(&blank, " \n").unwrap();
-    for (token, flag) in [
-        (&["--api-token="][..], "--api-token"),
+    let two_words = tmp.0.join("two-words");
+    std::fs::write(&two_words, "two words").unwrap();
+    let bad_ctrl = tmp.0.join("bad-ctrl");
+    std::fs::write(&bad_ctrl, "bad\x7fvalue").unwrap();
+    let dash_tok = tmp.0.join("dash-tok");
+    std::fs::write(&dash_tok, "--invalid").unwrap();
+    for (token, flag, expected) in [
         (
-            &["--api-token-file", blank.to_str().unwrap()],
+            vec!["--api-token-file", blank.to_str().unwrap()],
             "--api-token-file",
+            "is empty",
         ),
-        (&["--router-token", " "], "--router-token"),
-        (&["--router-token", "two words"], "--router-token"),
-        (&["--router-token", "bad\x7fvalue"], "--router-token"),
-        (&["--router-token=--invalid"], "--router-token"),
-        (&["--router-token"], "--router-token"),
+        (
+            vec!["--api-key-file", blank.to_str().unwrap()],
+            "--api-key-file",
+            "is empty",
+        ),
+        (
+            vec!["--router-token-file", two_words.to_str().unwrap()],
+            "--router-token-file",
+            "--tun requires a well-formed API credential",
+        ),
+        (
+            vec!["--router-token-file", bad_ctrl.to_str().unwrap()],
+            "--router-token-file",
+            "--tun requires a well-formed API credential",
+        ),
+        (
+            vec!["--router-token-file", dash_tok.to_str().unwrap()],
+            "--router-token-file",
+            "--tun requires a well-formed API credential",
+        ),
+        (
+            vec!["--router-token-file"],
+            "--router-token-file",
+            "--router-token-file requires a value",
+        ),
     ] {
-        let args = token
+        let args = options[..6]
             .iter()
-            .copied()
-            .chain(options[..6].iter().flat_map(|&(k, v)| [k, v]));
+            .flat_map(|&(k, v)| [k, v])
+            .chain(token.iter().copied());
         let output = check_refusal(run_cli(args), flag, &secret);
-        let expected = if flag == "--api-token-file" {
-            "is empty"
-        } else if token.len() == 1 && token[0] == "--router-token" {
-            "--router-token requires a value"
-        } else {
-            "--tun requires a well-formed API credential"
-        };
         assert!(
             output.contains(expected) && !output.contains("create --tun device"),
             "{output}"
         );
-        if let Some(value) = token
-            .get(1)
-            .copied()
-            .or_else(|| token[0].split_once('=').map(|(_, v)| v))
-            .filter(|value| flag != "--api-token-file" && !value.trim().is_empty())
-        {
-            assert!(!output.contains(value), "credential value in diagnostic");
-        }
         #[cfg(target_os = "linux")]
         assert!(
             !tappers::Interface::new(&device).unwrap().exists().unwrap(),
@@ -1406,52 +1442,62 @@ fn cli_router_refuses_invalid_tun_credentials_before_device_creation() {
     }
 }
 
-const CREDENTIAL_FLAGS: [&str; 4] = [
-    "--router-token",
+const REJECTED_SECRET_ARGV_FLAGS: [&str; 5] = [
     "--api-token",
+    "--router-token",
     "--bearer-token",
     "--wakeup-token",
+    "--warden-auth-key",
 ];
 
 #[test]
-fn cli_router_masks_credentials_in_other_options() {
-    const SENTINEL: &str = "CREDENTIAL_SENTINEL";
-    for flag in CREDENTIAL_FLAGS {
-        for option in ["--policy", "--listen", "--tenant-id", "--service-id"] {
-            let inline = format!("{flag}={SENTINEL}");
-            for credential in [&[inline.as_str()][..], &[flag, SENTINEL]] {
-                let out = run_cli([option].into_iter().chain(credential.iter().copied()));
-                let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-                assert!(
-                    !output.contains(SENTINEL),
-                    "credential leaked after {option}"
-                );
-                assert!(!out.status.success() && !output.contains("ready"));
-                assert!(output.contains(&format!("{option} requires a value")));
-            }
-        }
-        for value in [
-            "--policy=CREDENTIAL_SENTINEL",
-            "--listen=CREDENTIAL_SENTINEL",
-        ] {
-            let out = run_cli([flag, value]);
-            assert_missing_value(&out, flag, true);
+fn cli_rejects_raw_secret_argv_flags_with_file_and_env_hint() {
+    const SENTINEL: &str = "CREDENTIAL_SENTINEL_NEVER_ECHO";
+    for flag in REJECTED_SECRET_ARGV_FLAGS {
+        let inline = format!("{flag}={SENTINEL}");
+        for args in [vec![flag, SENTINEL], vec![inline.as_str()], vec![flag]] {
+            let out = command_output(
+                router_command()
+                    .env("RVISOR_ROUTER_TOKEN", "env-fallback-sentinel")
+                    .args(["service-router", "--run-ms", "0", "--api", "127.0.0.1:0"])
+                    .args(&args),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            assert!(!out.status.success(), "{flag} ({args:?}) must be rejected");
             let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-            assert!(!output.contains(SENTINEL), "credential operand leaked");
+            assert!(!output.contains("ready"), "{flag} started: {output}");
+            assert!(
+                !output.contains(SENTINEL),
+                "secret echoed for {flag}: {output}"
+            );
+            assert!(output.contains(flag), "missing {flag} in {output}");
+            assert!(
+                output.contains("-file"),
+                "missing *-file hint for {flag}: {output}"
+            );
+            assert!(
+                output.contains("RVISOR_"),
+                "missing env var hint for {flag}: {output}"
+            );
+        }
+    }
 
-            let out = run_cli([format!("{flag}={value}").as_str()]);
-            let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-            assert!(!output.contains(SENTINEL), "inline credential leaked");
-            assert!(out.status.success() && output.contains("service-router ready "));
-        }
-        let out = run_cli([format!("--policy={flag}={SENTINEL}").as_str()]);
+    // Also verify `attach-proxy` rejects `--warden-auth-key` on CLI argv.
+    for args in [
+        vec!["attach-proxy", "--warden-auth-key", SENTINEL],
+        vec![
+            "attach-proxy",
+            "--warden-auth-key=CREDENTIAL_SENTINEL_NEVER_ECHO",
+        ],
+    ] {
+        let out = command_output(router_command().args(&args), Duration::from_secs(10)).unwrap();
+        assert!(!out.status.success(), "attach-proxy {args:?} must fail");
         let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-        assert!(!output.contains(SENTINEL));
-        assert!(
-            !out.status.success()
-                && output.contains("invalid --policy")
-                && !output.contains("ready")
-        );
+        assert!(!output.contains("ready"), "{output}");
+        assert!(!output.contains(SENTINEL), "{output}");
+        assert!(output.contains("--warden-auth-key-file"), "{output}");
+        assert!(output.contains("RVISOR_WARDEN_AUTH_KEY"), "{output}");
     }
 }
 
@@ -1465,40 +1511,6 @@ fn assert_missing_value(out: &Output, flag: &str, option_shaped: bool) {
         ));
     }
     assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), message);
-}
-
-#[test]
-fn cli_router_refuses_trailing_credential_before_environment_fallback() {
-    for flag in CREDENTIAL_FLAGS {
-        let out = command_output(
-            router_command()
-                .env("RVISOR_ROUTER_TOKEN", "environment-sentinel")
-                .args([
-                    "service-router",
-                    "--run-ms",
-                    "0",
-                    "--api",
-                    "127.0.0.1:0",
-                    flag,
-                ]),
-            Duration::from_secs(10),
-        )
-        .unwrap();
-        assert_missing_value(&out, flag, false);
-    }
-}
-
-#[test]
-fn cli_router_refuses_tun_flags_as_credential_operands() {
-    for flag in CREDENTIAL_FLAGS {
-        for (tun_flag, value) in &tun_args("unused")[..5] {
-            let inline = format!("{tun_flag}={value}");
-            for word in [*tun_flag, inline.as_str()] {
-                let out = run_cli(["--api", "127.0.0.1:0", flag, word]);
-                assert_missing_value(&out, flag, true);
-            }
-        }
-    }
 }
 
 #[test]
@@ -1528,6 +1540,7 @@ fn cli_router_checks_boundaries_before_credentials_or_api_requests() {
     let tmp = support::temp_dir::TempDir::new();
     fs::write(tmp.0.join("--tun=edge0"), ARG).unwrap();
     fs::write(tmp.0.join("key"), "aB".repeat(32)).unwrap();
+    fs::write(tmp.0.join("wakeup.tok"), ARG).unwrap();
     let headers = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&headers);
     let api = MockApiServer::start(Arc::new(move |req| {
@@ -1549,67 +1562,43 @@ fn cli_router_checks_boundaries_before_credentials_or_api_requests() {
                 &api.addr().to_string(),
             ]);
         if tun {
-            cmd.args(tun_args("key")[..5].iter().flat_map(|&(k, v)| [k, v]));
+            cmd.args(
+                tun_args("key", "--tun=edge0")[..5]
+                    .iter()
+                    .flat_map(|&(k, v)| [k, v]),
+            );
         }
         command_output(cmd.args(extra), Duration::from_secs(10)).unwrap()
     };
 
-    let token = format!("--router-token={ARG}");
-    let wakeup = format!("--wakeup-token={ARG}");
     for (tun, extra, flag, option_shaped) in [
         (
             true,
             vec![
                 "--policy=bounded-hash",
                 "--hash-header",
-                "--wakeup-token",
-                &token,
+                "--wakeup-token-file",
             ],
             "--hash-header",
             true,
         ),
         (
             true,
-            vec![
-                "--policy=bounded-hash",
-                "--hash-header",
-                "--wakeup-token",
-                "--router-token",
-                &format!("--service-id={ARG}"),
-            ],
-            "--hash-header",
-            true,
-        ),
-        (
-            true,
-            vec![
-                "--service-id",
-                "--wakeup-token",
-                "--router-token",
-                &format!("--policy={ARG}"),
-            ],
-            "--service-id",
-            true,
-        ),
-        (
-            true,
-            vec![&wakeup, "--api-token-file"],
+            vec!["--wakeup-token-file=wakeup.tok", "--api-token-file"],
             "--api-token-file",
             false,
         ),
         (
             false,
-            vec![&wakeup, "--api-token-file", "--tun=edge0"],
+            vec![
+                "--wakeup-token-file=wakeup.tok",
+                "--api-token-file",
+                "--tun=edge0",
+            ],
             "--api-token-file",
             true,
         ),
-        (false, vec![&token, "--listen"], "--listen", false),
-        (
-            false,
-            vec![&wakeup, "--router-token", "--listen", "127.0.0.1:0"],
-            "--router-token",
-            true,
-        ),
+        (false, vec!["--listen"], "--listen", false),
     ] {
         let out = run(tun, &extra);
         for stream in [&out.stdout, &out.stderr] {
@@ -1634,9 +1623,11 @@ fn cli_router_checks_boundaries_before_credentials_or_api_requests() {
 fn cli_router_requires_tun_flags_together() {
     let tmp = support::temp_dir::TempDir::new();
     let path = tmp.0.join("key");
+    let tok = tmp.0.join("tok");
     let secret = "aB".repeat(32);
     std::fs::write(&path, &secret).unwrap();
-    let args = tun_args(path.to_str().unwrap());
+    std::fs::write(&tok, "edge-signer-test").unwrap();
+    let args = tun_args(path.to_str().unwrap(), tok.to_str().unwrap());
     for &(option, value) in &args[1..5] {
         assert_tun_refused(&[(option, value)], option, &secret);
     }
@@ -1669,11 +1660,13 @@ fn cli_router_requires_tun_flags_together() {
 fn cli_router_refuses_missing_unreadable_and_malformed_key_files() {
     let tmp = support::temp_dir::TempDir::new();
     let path = tmp.0.join("key");
+    let tok = tmp.0.join("tok");
     let secret = "aB".repeat(32);
-    let args = tun_args(path.to_str().unwrap());
+    std::fs::write(&tok, "edge-signer-test").unwrap();
+    let args = tun_args(path.to_str().unwrap(), tok.to_str().unwrap());
     assert_tun_refused(&args, "--tunnel-key-file", &secret);
     assert_tun_refused(
-        &tun_args(tmp.0.to_str().unwrap()),
+        &tun_args(tmp.0.to_str().unwrap(), tok.to_str().unwrap()),
         "--tunnel-key-file",
         &secret,
     );

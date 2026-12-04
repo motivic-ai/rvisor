@@ -3269,11 +3269,16 @@ mod tests {
         let mut downgraded = good.clone();
         assert_eq!(downgraded[4], 2);
         downgraded[4] = 1;
-        assert_eq!(peek_hairpin_meta(&downgraded).unwrap().header.version, 1);
         assert_eq!(
-            rx.handle_inter_region_frame(&downgraded, Instant::now()),
-            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+            peek_hairpin_meta(&downgraded),
+            Err(crate::tunnel::HairpinError::Wire(
+                rvisor_protocol::WireError::UnsupportedVersion(1)
+            ))
         );
+        assert!(matches!(
+            rx.handle_inter_region_frame(&downgraded, Instant::now()),
+            InterRegionAction::Dropped(_)
+        ));
         assert!(relayed(&mut rx, &good));
     }
 

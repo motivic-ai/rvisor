@@ -1,4 +1,4 @@
-//! The edge shares the 48-byte RVTN [`TunnelHeader`] (versions 1 and 2), 40-byte
+//! The edge shares the 48-byte RVTN [`TunnelHeader`] (version 2), 40-byte
 //! [`MovedPayload`], empty `UnknownSandbox` payload and 32-byte intra-region
 //! HMAC-SHA256 trailer with the worker switch.
 //!
@@ -10,13 +10,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use rvisor_protocol::{JobId, PlacementEpoch, WireError, WorkerId};
 
 use crate::crypto::{
-    CryptoError, RelaySubkey, aead_seal_in_place, chacha20_xor_in_place, hmac_sha256,
-    hmac_sha256_parts, verify_aead_tag, verify_hmac_sha256_parts,
+    CryptoError, RelaySubkey, aead_open_in_place_appended, aead_seal_in_place, hmac_sha256,
+    hmac_sha256_parts, verify_hmac_sha256_parts,
 };
 
 pub use rvisor_protocol::wire::rvtn::{
-    AEAD_TAG_LEN, HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION,
-    TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION,
+    AEAD_TAG_LEN, HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN, TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION,
 };
 
 /// Convenience alias for [`TUNNEL_PROTOCOL_VERSION`].
@@ -40,31 +39,10 @@ pub fn intra_region_mac_key(tunnel_key: &[u8; 32]) -> [u8; 32] {
     hmac_sha256(tunnel_key, INTRA_REGION_MAC_LABEL)
 }
 
-/// Returns `true` if `version` is within `[N - 1, N]` (`1..=2`).
+/// Returns `true` if `version` is the supported RVTN protocol version (`2`).
 #[inline]
 pub const fn is_supported_tunnel_version(version: u8) -> bool {
-    version >= MIN_TUNNEL_PROTOCOL_VERSION && version <= TUNNEL_PROTOCOL_VERSION
-}
-
-/// Negotiate the highest mutually supported tunnel protocol version between two endpoints.
-#[inline]
-pub const fn negotiate_tunnel_version(
-    local_min: u8,
-    local_max: u8,
-    peer_min: u8,
-    peer_max: u8,
-) -> Option<u8> {
-    let low = if local_min > peer_min {
-        local_min
-    } else {
-        peer_min
-    };
-    let high = if local_max < peer_max {
-        local_max
-    } else {
-        peer_max
-    };
-    if low <= high { Some(high) } else { None }
+    version == TUNNEL_PROTOCOL_VERSION
 }
 
 /// Canonical bitflags carried in [`TunnelHeader::flags`] (bytes `6..8`).
@@ -762,12 +740,12 @@ pub(crate) fn open_relay_payload(
     key: &RelaySubkey,
 ) -> Result<Vec<u8>, CryptoError> {
     let (aad, body) = frame.split_at(TunnelHeader::WIRE_LEN + RelayEnvelopePrefix::WIRE_LEN);
-    let (ciphertext, tag) = body.split_at(meta.header.payload_len as usize);
     let nonce = meta.prefix().nonce();
-    verify_aead_tag(&key.0, &nonce, aad, ciphertext, tag.try_into().unwrap())?;
-    let mut plaintext = ciphertext.to_vec();
-    chacha20_xor_in_place(&key.0, 1, &nonce, &mut plaintext);
-    Ok(plaintext)
+    let mut buf = body.to_vec();
+    let plaintext_len = aead_open_in_place_appended(&key.0, &nonce, aad, &mut buf)?;
+    debug_assert_eq!(plaintext_len, meta.header.payload_len as usize);
+    buf.truncate(plaintext_len);
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -807,10 +785,11 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_header_v1_v2_and_moved_roundtrip() {
-        assert_eq!(negotiate_tunnel_version(1, 2, 1, 1), Some(1));
-        assert_eq!(negotiate_tunnel_version(1, 2, 1, 2), Some(2));
-        assert_eq!(negotiate_tunnel_version(2, 2, 1, 1), None);
+    fn tunnel_header_v2_only_and_moved_roundtrip() {
+        assert!(!is_supported_tunnel_version(0));
+        assert!(!is_supported_tunnel_version(1));
+        assert!(is_supported_tunnel_version(2));
+        assert!(!is_supported_tunnel_version(3));
 
         let hdr = TunnelHeader::data(
             JobId::new(7, 42),
@@ -825,11 +804,16 @@ mod tests {
         assert_eq!(raw.len(), 48);
         assert_eq!(TunnelHeader::decode(&raw).unwrap(), hdr);
 
-        // N - 1 (version 1) round-trip
+        // Version 1 is rejected (pre-1.0 single-version RVTN v2).
         let mut hdr_v1 = hdr;
-        hdr_v1.version = MIN_TUNNEL_PROTOCOL_VERSION;
-        let raw_v1 = hdr_v1.encode().unwrap();
-        assert_eq!(TunnelHeader::decode(&raw_v1).unwrap(), hdr_v1);
+        hdr_v1.version = 1;
+        assert_eq!(hdr_v1.encode(), Err(WireError::UnsupportedVersion(1)));
+        let mut raw_v1 = raw;
+        raw_v1[4] = 1;
+        assert_eq!(
+            TunnelHeader::decode(&raw_v1),
+            Err(WireError::UnsupportedVersion(1))
+        );
 
         let moved = MovedPayload {
             new_worker_id: 55,

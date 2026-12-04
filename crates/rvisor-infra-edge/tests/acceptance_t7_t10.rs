@@ -28,13 +28,13 @@ use rvisor_infra_edge::packet::{
     build_ipv4_packet, build_ipv4_tcp_packet, build_ipv4_udp_packet, build_ipv6_packet,
 };
 use rvisor_infra_edge::port_blocks::{
-    AllocationStrategy, AllocatorError, AllocatorPortBlockLookup, BenchmarkProfile, PoolConfig,
-    PoolId, PortBlockAllocator, run_decision7_benchmark,
+    AllocatorError, AllocatorPortBlockLookup, PoolConfig, PoolId, PortBlockAllocator,
 };
 use rvisor_infra_edge::router::{
     DropReason, EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory, LocationLookup,
     LookupResult, RemoteRegionPeer, RouteAction, SandboxLocation,
 };
+use rvisor_infra_edge::run_cli;
 use rvisor_infra_edge::sni_proxy::{
     ConsistentHashRing, GlbDecision, InMemorySniDirectory, PROXY_V2_SIGNATURE, ProxyNode,
     ProxyV2Command, ProxyV2Header, SniProxyConfig, SniProxyServer, SniTarget,
@@ -44,7 +44,6 @@ use rvisor_infra_edge::tunnel::{
     MovedPayload, TunnelFlags, TunnelHeader, TunnelMessageType, encode_data_frame_into,
     encode_moved_frame, encode_unknown_sandbox_frame,
 };
-use rvisor_infra_edge::{benchmark_router_throughput, benchmark_sni_proxy_overhead, run_cli};
 use rvisor_protocol::{JobId, PlacementEpoch};
 
 fn bind_udp_loopback() -> UdpSocket {
@@ -1353,67 +1352,20 @@ fn t7c_resumable_exec_pty_stream_survives_sandbox_move_and_edge_restart() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Built-in benchmark & CLI verification test
+// 10. CLI verification test
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t7_t10_benchmarks_and_cli_smoke() {
-    // 1. Stateless L3/L4 router throughput
-    let router_res = benchmark_router_throughput(50_000, 1_200);
-    assert_eq!(router_res.packets, 50_000);
-    assert!(router_res.mpps > 0.0 && router_res.gbps > 0.0);
-    println!(
-        "[bench] stateless router: {:.3} Mpps, {:.3} Gbps, {:.1} ns/pkt (pkt={} B)",
-        router_res.mpps, router_res.gbps, router_res.ns_per_packet, router_res.packet_bytes
-    );
-
-    // 2. Shared-IPv4 SNI TCP proxy overhead
-    let sni_res = benchmark_sni_proxy_overhead(20, 4096).unwrap();
-    assert_eq!(sni_res.connections, 20);
-    assert!(sni_res.avg_conn_setup_and_splice_us > 0.0);
-    println!(
-        "[bench] sni proxy: conns={} avg={:.1} us p50={:.1} us p99={:.1} us {:.2} Mbps",
-        sni_res.connections,
-        sni_res.avg_conn_setup_and_splice_us,
-        sni_res.p50_us,
-        sni_res.p99_us,
-        sni_res.aggregate_mbps
-    );
-
-    // 3. T10 Decision 7 empirical port-block strategy benchmark across all 18 cells x 3 strategies = 54 rows!
-    let report = run_decision7_benchmark(BenchmarkProfile::Quick);
-    assert_eq!(report.rows.len(), 54);
-
-    // Verify fundamental empirical relationships at 50k/s, 10% egress, 60s lifetime:
-    let find_row = |strat: AllocationStrategy| {
-        report
-            .rows
-            .iter()
-            .find(|r| {
-                r.workload.create_rate_per_sec == 50_000
-                    && (r.workload.egress_fraction - 0.10).abs() < 1e-6
-                    && r.workload.lifetime_secs == 60
-                    && r.strategy == strat
-            })
-            .expect("missing 50k/10%/60s cell")
-    };
-    let pt = find_row(AllocationStrategy::PlacementTime);
-    let ff = find_row(AllocationStrategy::FirstFlow);
-    let lc = find_row(AllocationStrategy::LeasedChunkDetachOnMove);
-
-    // At 10% egress & 60s lifetime, First-Flow and Leased-Chunk use dramatically fewer IPv4s than Placement-Time!
-    assert!(ff.peak_ipv4_addresses * 4 < pt.peak_ipv4_addresses);
-    assert!(lc.peak_ipv4_addresses * 3 < pt.peak_ipv4_addresses);
-    // Leased-Chunk uses dramatically fewer consensus writes/sec than First-Flow!
-    assert!(lc.consensus_writes_per_sec * 5.0 < ff.consensus_writes_per_sec);
-    // Placement-Time and Leased-Chunk have 0 ms modeled consensus RTT on first-flow p50; First-Flow pays consensus RTT!
-    assert!(pt.modeled_first_flow_p50_ms < 0.5);
-    assert!(lc.modeled_first_flow_p50_ms < 0.5);
-    assert!(ff.modeled_first_flow_p50_ms >= report.consensus_p50_rtt_ms);
-    // Leased-Chunk keeps the edge routing table far smaller than per-block tables!
-    assert!(lc.edge_table_entries * 4 < ff.edge_table_entries);
-
-    // 4. Verify CLI `run_cli` help and bounded daemon run.
+fn t7_t10_cli_smoke() {
     run_cli(&["--help".into()]).unwrap();
+    run_cli(&["--version".into()]).unwrap();
     run_cli(&["run".into(), "--run-ms".into(), "20".into()]).unwrap();
+
+    // Embedded benchmark subcommands were moved to `cargo bench -p rvisor-infra-edge --bench ...`.
+    for removed in ["bench-t10", "bench-router", "bench-sni"] {
+        assert!(
+            run_cli(&[removed.into()]).is_err(),
+            "{removed} should not be a production CLI subcommand"
+        );
+    }
 }

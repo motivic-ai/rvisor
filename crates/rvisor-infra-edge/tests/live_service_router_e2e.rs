@@ -773,8 +773,12 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
     assert!(service_token.starts_with("rvst_"), "{service_token}");
 
     // 5. Spawn the REAL `rvisor-infra-edge service-router` binary with 0 `--backend` flags,
-    //    scoped `--router-token`, `--api-host-check`, `--scale-from-zero`, and
+    //    scoped `--router-token-file`, `--api-host-check`, `--scale-from-zero`, and
     //    `--tls-remote-signer` (zero private keys!).
+    let router_token_path = tmp.0.join("router.token");
+    fs::write(&router_token_path, &router_token).expect("write router token");
+    let wakeup_token_path = tmp.0.join("wakeup.token");
+    fs::write(&wakeup_token_path, ADMIN_KEY).expect("write wakeup token");
     let router_args = vec![
         "service-router".to_owned(),
         "--listen".to_owned(),
@@ -785,16 +789,16 @@ fn live_cross_process_service_router_tls13_scale_from_zero_and_multi_cert_sni() 
         TENANT_ID.to_string(),
         "--api".to_owned(),
         api_addr.to_string(),
-        "--router-token".to_owned(),
-        router_token,
+        "--router-token-file".to_owned(),
+        router_token_path.display().to_string(),
         "--api-host-check".to_owned(),
         "--host-cache-ttl-ms".to_owned(),
         "200".to_owned(),
         "--auth-poll-ms".to_owned(),
         "100".to_owned(),
         "--scale-from-zero".to_owned(),
-        "--wakeup-token".to_owned(),
-        ADMIN_KEY.to_owned(),
+        "--wakeup-token-file".to_owned(),
+        wakeup_token_path.display().to_string(),
         "--cold-start-timeout-ms".to_owned(),
         "8000".to_owned(),
         "--tls-remote-signer".to_owned(),
@@ -1098,6 +1102,10 @@ fn live_cross_process_service_router_periodic_load_report_against_real_api() {
 
     // Spawn the real `service-router` binary with --scale-from-zero, extended
     // --cold-start-timeout-ms 120000 (> 60 s), and --load-report-ms 1000, capturing stderr.
+    let router_token_path = tmp.0.join("router-load.token");
+    fs::write(&router_token_path, &router_token).expect("write router token");
+    let wakeup_token_path = tmp.0.join("wakeup-load.token");
+    fs::write(&wakeup_token_path, ADMIN_KEY).expect("write wakeup token");
     let router_args = vec![
         "service-router".to_owned(),
         "--listen".to_owned(),
@@ -1108,16 +1116,16 @@ fn live_cross_process_service_router_periodic_load_report_against_real_api() {
         tenant_id.to_string(),
         "--api".to_owned(),
         api_addr.to_string(),
-        "--router-token".to_owned(),
-        router_token,
+        "--router-token-file".to_owned(),
+        router_token_path.display().to_string(),
         "--api-host-check".to_owned(),
         "--host-cache-ttl-ms".to_owned(),
         "200".to_owned(),
         "--auth-poll-ms".to_owned(),
         "100".to_owned(),
         "--scale-from-zero".to_owned(),
-        "--wakeup-token".to_owned(),
-        ADMIN_KEY.to_owned(),
+        "--wakeup-token-file".to_owned(),
+        wakeup_token_path.display().to_string(),
         "--cold-start-timeout-ms".to_owned(),
         "120000".to_owned(),
         "--load-report-ms".to_owned(),

@@ -13,7 +13,7 @@
 //!   external client IP:port and authority from [`crate::proxy_tier::ProxyTierServer`], paired
 //!   with anti-spoofing `X-Forwarded-For` + RFC 7239 `Forwarded` injection and optional upstream
 //!   PROXY v2.
-//! - Constant-time bearer-token authentication (`ring::constant_time::verify_slices_are_equal`)
+//! - Constant-time bearer-token authentication (`crate::crypto::ct_eq`)
 //!   evaluated BEFORE touching [`ServicePool`] or triggering scale-from-zero so unauthenticated
 //!   probes can never wake replicas from zero.
 //! - Full protocol support: multiplexed HTTP/2 (including gRPC headers, trailers, and streaming
@@ -248,7 +248,7 @@ pub enum ServiceAuthConfig {
     #[default]
     Public,
     /// Require `Authorization: Bearer <token>` matching one of the configured secret tokens
-    /// via constant-time comparison (`ring::constant_time::verify_slices_are_equal`).
+    /// via constant-time comparison (`crate::crypto::ct_eq`).
     /// An empty token list fails closed (`401 Unauthorized` for every request).
     BearerTokens(Vec<Vec<u8>>),
     /// The API's hashed tokens and `auth_required`, swapped live by
@@ -298,8 +298,7 @@ impl ServiceAuthConfig {
                 };
                 let mut matched = false;
                 for expected in tokens {
-                    #[allow(deprecated)]
-                    if ring::constant_time::verify_slices_are_equal(candidate, expected).is_ok() {
+                    if crate::crypto::ct_eq(candidate, expected) {
                         matched = true;
                     }
                 }
@@ -461,8 +460,7 @@ impl HashedServiceAuth {
         }
         let (token_id, expected_hash) = witness.as_ref()?;
         let (_, current_hash) = snap.tokens.get(token_id)?;
-        #[allow(deprecated)]
-        if ring::constant_time::verify_slices_are_equal(current_hash, expected_hash).is_ok() {
+        if crate::crypto::ct_eq(current_hash, expected_hash) {
             Some(snap.deny_after)
         } else {
             None
@@ -506,8 +504,7 @@ fn verify_bearer_against_snapshot<'a>(
     let token_id = parse_service_token_id(token)?;
     let (salt, expected) = snap.tokens.get(token_id)?;
     let computed = service_token_hash(salt, token);
-    #[allow(deprecated)]
-    if ring::constant_time::verify_slices_are_equal(&computed, expected).is_ok() {
+    if crate::crypto::ct_eq(&computed, expected) {
         Some((token_id, *expected))
     } else {
         None
@@ -1145,18 +1142,17 @@ impl ResolvesServerCert for ServiceCertResolver {
                 return Some(Arc::clone(&stored.certified_key));
             }
             drop(custom_guard);
-            if let Some(ref svc_domain) = self.service_domain {
-                if matches_wildcard_service_domain(&norm_sni, svc_domain) {
-                    return Some(Arc::clone(&self.default_cert));
-                }
-                return None;
+            if let Some(ref svc_domain) = self.service_domain
+                && matches_wildcard_service_domain(&norm_sni, svc_domain)
+            {
+                return Some(Arc::clone(&self.default_cert));
             }
-            return Some(Arc::clone(&self.default_cert));
+            return None;
         }
         drop(custom_guard);
 
-        // 3. Legacy single-certificate mode (backward compatible with local_der / remote_signer).
-        Some(Arc::clone(&self.default_cert))
+        // Fail closed when neither a directory, service_domain, nor custom cert is configured.
+        None
     }
 }
 
