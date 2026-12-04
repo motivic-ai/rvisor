@@ -188,7 +188,11 @@ pub(crate) fn execute_terminate(
     state: &ApiState,
     deadline_at: Option<Instant>,
 ) -> Result<TerminateOpSuccess, TerminateOpError> {
-    execute_terminate_inner(job_id, grace_ms, auth, state, deadline_at, None)
+    let res = execute_terminate_inner(job_id, grace_ms, auth, state, deadline_at, None);
+    if res.is_ok() {
+        state.idle_tracker.unregister(job_id);
+    }
+    res
 }
 
 /// Like [`execute_terminate`], but skips terminating if the job's current

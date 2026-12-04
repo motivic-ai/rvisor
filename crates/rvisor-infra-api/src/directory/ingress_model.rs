@@ -345,6 +345,7 @@ pub struct IngressLookupRecord {
     pub domain_kind: DomainKind,
     pub exposure_mode: ExposureMode,
     pub target: IngressTarget,
+    pub owner_job_id: Option<JobId>,
     pub cert_id: u64,
     pub cert_tenant_id: TenantId,
     pub ownership: Option<DomainOwnership>,

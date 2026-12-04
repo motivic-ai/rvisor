@@ -9,6 +9,7 @@ use crate::directory::{
     ReplicaAddress, private_network_id,
 };
 use crate::http::{HttpRequest, HttpResponse};
+use crate::idle_pause::IdleActivityTracker;
 use crate::json::{JsonObject, JsonValue};
 use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::tenancy::AuthIdentity;
@@ -1005,7 +1006,11 @@ fn handle_ingress_lookup_inner(
             {
                 rec.cert_id = active_cid;
             }
-            HttpResponse::json(200, "OK", &ingress_lookup_to_json(&rec, &dir_epoch))
+            HttpResponse::json(
+                200,
+                "OK",
+                &ingress_lookup_to_json(&rec, &dir_epoch, &state.idle_tracker),
+            )
         }
         IngressLookupOutcome::InvalidHostname { directory_version } => {
             let mut obj = JsonObject::new();
@@ -1338,7 +1343,11 @@ fn ingress_route_to_json(rec: &IngressRouteRecord, include_internal_fields: bool
     JsonValue::Object(obj)
 }
 
-fn ingress_lookup_to_json(rec: &IngressLookupRecord, directory_epoch: &str) -> JsonValue {
+fn ingress_lookup_to_json(
+    rec: &IngressLookupRecord,
+    directory_epoch: &str,
+    idle_tracker: &IdleActivityTracker,
+) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("routable".into(), JsonValue::from(true));
     obj.insert("hostname".into(), JsonValue::from(rec.hostname.as_str()));
@@ -1363,6 +1372,18 @@ fn ingress_lookup_to_json(rec: &IngressLookupRecord, directory_epoch: &str) -> J
         t.remove("network_id");
         if matches!(rec.target, IngressTarget::SingleJob { .. }) {
             t.remove("auth_mode");
+        }
+        if matches!(rec.target, IngressTarget::ReplicaPool { .. })
+            && let Some(owner_job_id) = rec.owner_job_id
+            && idle_tracker
+                .policy_for(owner_job_id)
+                .is_some_and(|p| p.auto_resume)
+        {
+            t.insert(
+                "owner_job_id".into(),
+                JsonValue::from(owner_job_id.to_string()),
+            );
+            t.insert("auto_resume".into(), JsonValue::from(true));
         }
     }
     obj.insert("target".into(), target);

@@ -7,6 +7,7 @@ use rvisor_protocol::{
 
 use crate::backend::BackendError;
 use crate::http::HttpResponse;
+use crate::idle_pause::IdlePausePolicy;
 use crate::json::{JsonObject, JsonValue};
 use crate::membership_bridge::{MembershipApiError, MembershipWorkerView};
 
@@ -48,11 +49,17 @@ pub(crate) struct SandboxView {
     exit: Option<ExitRecord>,
     exit_count: u64,
     batch_start_deadline_unix_ms: u64,
+    idle_policy: Option<IdlePausePolicy>,
 }
 
 impl SandboxView {
     pub(super) fn with_batch_start_deadline(mut self, batch_start_deadline_unix_ms: u64) -> Self {
         self.batch_start_deadline_unix_ms = batch_start_deadline_unix_ms;
+        self
+    }
+
+    pub(super) fn with_idle_policy(mut self, idle_policy: Option<IdlePausePolicy>) -> Self {
+        self.idle_policy = idle_policy;
         self
     }
 
@@ -72,6 +79,7 @@ impl SandboxView {
             exit: None,
             exit_count: 0,
             batch_start_deadline_unix_ms: 0,
+            idle_policy: None,
         }
     }
 
@@ -91,6 +99,7 @@ impl SandboxView {
             exit: st.exit,
             exit_count: st.exit_count,
             batch_start_deadline_unix_ms: 0,
+            idle_policy: None,
         }
     }
 
@@ -112,6 +121,7 @@ impl SandboxView {
             batch_start_deadline_unix_ms: st
                 .create_request
                 .map_or(0, |r| r.batch_start_deadline_unix_ms),
+            idle_policy: None,
         }
     }
 
@@ -145,6 +155,16 @@ impl SandboxView {
                 "last_snapshot_id".into(),
                 JsonValue::from(format_snapshot_id(&snap)),
             );
+        }
+        if let Some(policy) = self.idle_policy {
+            obj.insert("auto_pause".into(), JsonValue::from(policy.auto_pause));
+            obj.insert("auto_resume".into(), JsonValue::from(policy.auto_resume));
+            if policy.auto_pause {
+                obj.insert(
+                    "idle_timeout_ms".into(),
+                    JsonValue::from(policy.idle_timeout_ms),
+                );
+            }
         }
         if let Some(exit) = self.exit {
             let mut exit_obj = JsonObject::new();

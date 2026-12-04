@@ -154,6 +154,9 @@ pub(crate) fn handle(
         )
         .with_header("Retry-After", "1");
     };
+    let _activity = state
+        .idle_tracker
+        .begin_activity(job_id, state.now_unix_ms());
     let mut request_id = [0u8; 16];
     if let Err(err) = fill_random_bytes(&mut request_id) {
         return HttpResponse::error(
