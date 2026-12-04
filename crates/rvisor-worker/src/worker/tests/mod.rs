@@ -256,9 +256,6 @@ pub(super) fn starting_entry(job_id: JobId, epoch: PlacementEpoch) -> ActiveSand
     }
 }
 
-/// The job leaves the active table, its `Failed` exit enters the outbox and the exited
-/// table in the same journal write, and a terminate then answers `AlreadyExited`.
-
 pub(super) fn vivid_item(job_id: JobId, source: SpawnSource) -> SpawnItem {
     SpawnItem {
         gpu_count: 0,
