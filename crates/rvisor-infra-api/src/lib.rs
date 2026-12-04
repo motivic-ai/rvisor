@@ -120,7 +120,8 @@ pub use service_auth::{
     service_token_hash,
 };
 pub use spec::{
-    MAX_IMAGE_ALIAS_LEN, MAX_INLINE_SPEC_BYTES, MAX_INLINE_SPEC_STRINGS, SpecStore,
+    MAX_IMAGE_ALIAS_LEN, MAX_INLINE_SPEC_BYTES, MAX_INLINE_SPEC_STRINGS, MAX_NET_POLICY_SPEC_BYTES,
+    NET_POLICY_HEADER_LEN, NET_POLICY_SPEC_MAGIC, NET_POLICY_SPEC_VERSION, SpecStore,
     format_blob_id_hex, parse_blob_id_hex, parse_image_alias,
 };
 pub use tenancy::{

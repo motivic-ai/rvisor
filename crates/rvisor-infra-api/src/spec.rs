@@ -4,9 +4,51 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rvisor_blob::{BlobError, BlobId, BlobStore, ColdBootSpec, hash_index};
+use rvisor_blob::{
+    BlobClass, BlobError, BlobId, BlobStore, BlobTag, ColdBootOptions, ColdBootSpec, HashAlgorithm,
+    hash_index,
+};
+use rvisor_protocol::Digest;
 
 use crate::json::JsonValue;
+
+/// Wire magic bytes for `NetPolicySpec` (`"RVNP"`, Issue #1374).
+pub const NET_POLICY_SPEC_MAGIC: [u8; 4] = *b"RVNP";
+/// Supported wire format version for `NetPolicySpec` v1.
+pub const NET_POLICY_SPEC_VERSION: u16 = 1;
+/// Fixed header length for `NetPolicySpec` v1 (`4 magic + 2 version + 1 default_action + 1 flags + 2 cidr_count + 2 domain_count`).
+pub const NET_POLICY_HEADER_LEN: usize = 12;
+/// Maximum encoded byte length of `NetPolicySpec` v1 enforced at submit time (Issue #1374).
+pub const MAX_NET_POLICY_SPEC_BYTES: usize = 8192;
+
+/// Submit-time validation of `ColdBootOptions::net_policy` without linking
+/// `rvisor-worker-switch` (Issue #1374): checks the 8192-byte cap, the 12-byte
+/// header floor, the `"RVNP"` magic, and wire version `1`. The worker performs
+/// full rule decoding and compilation at spawn.
+pub(crate) fn validate_net_policy_header(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_NET_POLICY_SPEC_BYTES {
+        return Err(format!(
+            "`net_policy` length {} exceeds maximum {MAX_NET_POLICY_SPEC_BYTES} bytes",
+            bytes.len()
+        ));
+    }
+    if bytes.len() < NET_POLICY_HEADER_LEN {
+        return Err(format!(
+            "`net_policy` length {} is shorter than the {NET_POLICY_HEADER_LEN}-byte RVNP header",
+            bytes.len()
+        ));
+    }
+    if bytes[0..4] != NET_POLICY_SPEC_MAGIC {
+        return Err("`net_policy` has invalid magic (expected `RVNP`)".to_owned());
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != NET_POLICY_SPEC_VERSION {
+        return Err(format!(
+            "unsupported `net_policy` version {version} (expected {NET_POLICY_SPEC_VERSION})"
+        ));
+    }
+    Ok(())
+}
 
 /// Most entries accepted in each of `argv` and `env`.
 pub const MAX_INLINE_SPEC_STRINGS: usize = 256;
@@ -107,6 +149,7 @@ pub(crate) struct InlineSpec {
     pub(crate) argv: Vec<String>,
     pub(crate) env: Vec<String>,
     pub(crate) tty: bool,
+    pub(crate) net_policy: Option<Vec<u8>>,
 }
 
 pub(crate) fn parse_argv_with(
@@ -226,15 +269,71 @@ impl SpecStore {
         {
             return Err(ComposeError::UnknownImage);
         }
+        if let Some(ref policy) = inline.net_policy {
+            validate_net_policy_header(policy).map_err(ComposeError::Invalid)?;
+        }
         let bytes = ColdBootSpec {
             image,
             argv: inline.argv,
             env: inline.env,
             tty: inline.tty,
-            options: Default::default(),
+            options: ColdBootOptions {
+                net_policy: inline.net_policy,
+                ..Default::default()
+            },
         }
         .encode()
         .map_err(|e| ComposeError::Invalid(e.to_string()))?;
+        Ok(ComposedSpec {
+            id: hash_index(&bytes),
+            bytes,
+        })
+    }
+
+    /// Load and decode a stored [`ColdBootSpec`] by digest, returning `Ok(None)` when the
+    /// blob is not present in this store (e.g. remote-only store or synthetic test digest).
+    pub(crate) fn load_spec(&self, digest: Digest) -> Result<Option<ColdBootSpec>, ComposeError> {
+        let id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            digest,
+        );
+        match self.store.get(&id) {
+            Ok(bytes) => ColdBootSpec::decode(&bytes)
+                .map(Some)
+                .map_err(|e| ComposeError::Invalid(format!("invalid cold_boot_spec: {e}"))),
+            Err(BlobError::NotFound(_)) => Ok(None),
+            Err(err) => Err(ComposeError::Store(err)),
+        }
+    }
+
+    /// If `digest` resolves to a stored [`ColdBootSpec`], validate its `options.net_policy`
+    /// header (bound, magic, version) at submit time (Issue #1374).
+    pub(crate) fn validate_stored_net_policy(
+        &self,
+        digest: Digest,
+    ) -> Result<Option<ColdBootSpec>, ComposeError> {
+        let Some(spec) = self.load_spec(digest)? else {
+            return Ok(None);
+        };
+        if let Some(ref policy) = spec.options.net_policy {
+            validate_net_policy_header(policy).map_err(ComposeError::Invalid)?;
+        }
+        Ok(Some(spec))
+    }
+
+    /// Compose a new [`ColdBootSpec`] identical to `spec` with `options.net_policy` set to
+    /// `policy` (validated first), for inheriting a parent's egress policy on clone/resume.
+    pub(crate) fn with_net_policy(
+        &self,
+        spec: &ColdBootSpec,
+        policy: Vec<u8>,
+    ) -> Result<ComposedSpec, ComposeError> {
+        validate_net_policy_header(&policy).map_err(ComposeError::Invalid)?;
+        let mut cloned = spec.clone();
+        cloned.options.net_policy = Some(policy);
+        let bytes = cloned
+            .encode()
+            .map_err(|e| ComposeError::Invalid(e.to_string()))?;
         Ok(ComposedSpec {
             id: hash_index(&bytes),
             bytes,
@@ -248,6 +347,57 @@ impl SpecStore {
             Ok(stored) if stored == spec.bytes => Ok(()),
             Ok(_) | Err(BlobError::NotFound(_)) => self.store.put(&spec.id, &spec.bytes).map(drop),
             Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_policy(len: usize) -> Vec<u8> {
+        assert!(len >= NET_POLICY_HEADER_LEN);
+        let mut bytes = vec![0u8; len];
+        bytes[0..4].copy_from_slice(&NET_POLICY_SPEC_MAGIC);
+        bytes[4..6].copy_from_slice(&NET_POLICY_SPEC_VERSION.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn validate_net_policy_header_enforces_size_magic_and_version() {
+        assert!(validate_net_policy_header(&valid_policy(NET_POLICY_HEADER_LEN)).is_ok());
+        assert!(validate_net_policy_header(&valid_policy(MAX_NET_POLICY_SPEC_BYTES)).is_ok());
+
+        let too_long = valid_policy(MAX_NET_POLICY_SPEC_BYTES + 1);
+        assert!(
+            validate_net_policy_header(&too_long)
+                .unwrap_err()
+                .contains("exceeds maximum")
+        );
+
+        let too_short = valid_policy(NET_POLICY_HEADER_LEN)[..NET_POLICY_HEADER_LEN - 1].to_vec();
+        assert!(
+            validate_net_policy_header(&too_short)
+                .unwrap_err()
+                .contains("shorter than")
+        );
+
+        let mut bad_magic = valid_policy(NET_POLICY_HEADER_LEN);
+        bad_magic[0..4].copy_from_slice(b"BAD!");
+        assert!(
+            validate_net_policy_header(&bad_magic)
+                .unwrap_err()
+                .contains("invalid magic")
+        );
+
+        for bad_ver in [0u16, 2u16, u16::MAX] {
+            let mut bytes = valid_policy(NET_POLICY_HEADER_LEN);
+            bytes[4..6].copy_from_slice(&bad_ver.to_le_bytes());
+            assert!(
+                validate_net_policy_header(&bytes)
+                    .unwrap_err()
+                    .contains("unsupported `net_policy` version")
+            );
         }
     }
 }

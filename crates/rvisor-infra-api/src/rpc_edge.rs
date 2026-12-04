@@ -260,6 +260,24 @@ impl ApiRpcHandler {
             normalized_name.as_ref().map(|_| ("name", None)).into_iter(),
         )
         .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
+        if job_req.runtime == rvisor_protocol::JobRuntime::Rvisor
+            && job_req.spec_digest != [0u8; 32]
+            && let Some(spec_store) = &self.state.spec_store
+        {
+            spec_store
+                .validate_stored_net_policy(job_req.spec_digest)
+                .map_err(|err| match err {
+                    crate::spec::ComposeError::Invalid(msg) => {
+                        RpcError::new(StatusCode::InvalidArgument, msg)
+                    }
+                    crate::spec::ComposeError::UnknownImage => {
+                        RpcError::new(StatusCode::InvalidArgument, "unknown image")
+                    }
+                    crate::spec::ComposeError::Store(e) => {
+                        RpcError::new(StatusCode::Unavailable, e.to_string())
+                    }
+                })?;
+        }
         if !manifest_allowed(&self.state, &job_req)
             .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?
         {

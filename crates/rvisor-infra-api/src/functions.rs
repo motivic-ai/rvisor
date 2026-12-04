@@ -3603,6 +3603,7 @@ fn compose_inline_spec(
             .map_err(|m| bad_request(&m))?
             .unwrap_or_default(),
         tty: false,
+        net_policy: None,
     };
     let spec = specs
         .compose(inline, !matches!(auth, AuthIdentity::Tenant(_)), |id| {

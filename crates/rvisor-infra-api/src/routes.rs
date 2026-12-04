@@ -1506,7 +1506,7 @@ fn handle_create_sandbox(
 }
 
 /// The fields of a fork's body; each means what it means in a create.
-const FORK_FIELDS: [&str; 7] = [
+const FORK_FIELDS: [&str; 8] = [
     "request_id",
     "tier",
     "preemption_outcome",
@@ -1514,6 +1514,7 @@ const FORK_FIELDS: [&str; 7] = [
     "wait_timeout_ms",
     "cpu_millis",
     "memory_mib",
+    "spec_digest",
 ];
 
 /// `POST /v1/sandboxes/<id>/fork`: a new sandbox from a fork snapshot of a running one, in one
@@ -1583,9 +1584,23 @@ fn handle_fork(
         "runtime".into(),
         JsonValue::from(job_runtime_str(record.runtime)),
     );
+    // Inherit the parent's spec_digest when the fork declares none so the child cannot
+    // shed the parent's per-job net_policy or ColdBootOptions (Issue #1374).
+    if get_non_null(&obj, "spec_digest").is_none() && record.spec_digest != [0u8; 32] {
+        obj.insert(
+            "spec_digest".into(),
+            JsonValue::from(encode_hex(&record.spec_digest)),
+        );
+    }
     let mut create = req.clone();
     create.body = JsonValue::Object(obj).to_json_string().into_bytes();
-    create_sandbox(&create, auth, state, wants_json, Some(parent))
+    create_sandbox(
+        &create,
+        auth,
+        state,
+        wants_json,
+        Some((parent, record.spec_digest)),
+    )
 }
 
 /// Whether the job whose latest record is `record` is the child the fork `request_id` made: its
@@ -1606,7 +1621,7 @@ fn create_sandbox(
     auth: AuthIdentity,
     state: &ApiState,
     wants_json: bool,
-    fork_of: Option<JobId>,
+    fork_of: Option<(JobId, Digest)>,
 ) -> HttpResponse {
     let accept_ns = stage_trace::stamp();
     let parsed = parse_create_request(req);
@@ -1795,12 +1810,78 @@ fn create_sandbox(
         return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
     }
     let mut missing_snapshot = false;
+    let mut source_spec_digest: Option<Digest> =
+        fork_of.map(|(_, d)| d).filter(|&d| d != [0u8; 32]);
+    if fork_of.is_some()
+        && !parsed.inline_given
+        && job_req.spec_digest == [0u8; 32]
+        && let Some(parent_digest) = source_spec_digest
+    {
+        parsed.spec_digest = parent_digest;
+        job_req.spec_digest = parent_digest;
+    }
     if let Some(t) = resumed {
+        if t.prev.spec_digest != [0u8; 32] {
+            source_spec_digest = Some(t.prev.spec_digest);
+        }
         missing_snapshot = t.missing_current_snapshot(&job_req);
         job_req = match t.apply(job_req) {
             Ok(req) => req,
             Err(refusal) => return not_resumable_response(refusal, wants_json),
         };
+    }
+    // Issue #1374: submit-time validation of ColdBootOptions::net_policy (8192-byte cap,
+    // `RVNP` magic, version 1) and fail-closed policy inheritance on fork/resume when a
+    // replacement spec declares no net_policy of its own.
+    let mut inherited_policy_spec: Option<crate::spec::ComposedSpec> = None;
+    if job_req.runtime == JobRuntime::Rvisor
+        && let Some(spec_store) = &state.spec_store
+    {
+        let mut child_spec = if job_req.spec_digest != [0u8; 32] {
+            match spec_store.validate_stored_net_policy(job_req.spec_digest) {
+                Ok(spec) => spec,
+                Err(err) => return compose_error_response(err, wants_json),
+            }
+        } else {
+            None
+        };
+        if let Some(parent_digest) = source_spec_digest
+            && parent_digest != job_req.spec_digest
+        {
+            let parent_policy = match spec_store.validate_stored_net_policy(parent_digest) {
+                Ok(spec) => spec.and_then(|s| s.options.net_policy),
+                Err(err) => return compose_error_response(err, wants_json),
+            };
+            if let Some(parent_policy) = parent_policy {
+                if parsed.inline_given {
+                    if parsed.inline.net_policy.is_none() {
+                        parsed.inline.net_policy = Some(parent_policy);
+                    }
+                } else if job_req.spec_digest != [0u8; 32] {
+                    match child_spec.take() {
+                        Some(spec) if spec.options.net_policy.is_none() => {
+                            let composed = match spec_store.with_net_policy(&spec, parent_policy) {
+                                Ok(c) => c,
+                                Err(err) => return compose_error_response(err, wants_json),
+                            };
+                            parsed.spec_digest = composed.id.digest;
+                            job_req.spec_digest = composed.id.digest;
+                            inherited_policy_spec = Some(composed);
+                        }
+                        Some(_) => {}
+                        None => {
+                            return HttpResponse::error(
+                                wants_json,
+                                400,
+                                "Bad Request",
+                                "invalid_request",
+                                "cannot inherit parent `net_policy` into an unknown `spec_digest`",
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
     match manifest_allowed(state, &job_req) {
         Ok(true) => {}
@@ -1839,7 +1920,7 @@ fn create_sandbox(
         Some(accept_ns),
         parsed.spec_digest,
         |target_shard, log_request_id, reservation, job_req, requested_spec_digest| {
-            if let Some(parent) = fork_of {
+            if let Some((parent, _)) = fork_of {
                 fork_request_id = Some(log_request_id);
                 // A front that remembers the child names its manifest again and pauses nothing.
                 // Only the request that took the snapshot claims it, so a retry the log does
@@ -1866,6 +1947,17 @@ fn create_sandbox(
                             .digest
                     }
                 };
+            }
+            if let (Some(spec_store), Some(composed)) =
+                (&state.spec_store, inherited_policy_spec.take())
+                && state
+                    .tenants
+                    .known_request_job(target_shard, effective_tenant_id, log_request_id, now_ms)
+                    .is_none()
+            {
+                spec_store
+                    .put(&composed)
+                    .map_err(|err| spec_store_unavailable(&err, wants_json))?;
             }
             if let Some(specs) = specs {
                 let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));

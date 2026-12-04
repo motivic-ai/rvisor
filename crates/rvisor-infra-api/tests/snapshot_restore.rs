@@ -3723,3 +3723,306 @@ fn http_resume_preserves_environment_id_and_mesh_ids() {
     assert_eq!(resumed_req.environment_id, 23);
     assert_eq!(resumed_req.mesh_ids, [mesh_a, mesh_b, 0, 0]);
 }
+
+#[test]
+fn create_validates_net_policy_header_and_size_at_submit_time() {
+    use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, MemoryStore, hash_index};
+    use rvisor_infra_api::{
+        MAX_NET_POLICY_SPEC_BYTES, NET_POLICY_HEADER_LEN, NET_POLICY_SPEC_MAGIC,
+        NET_POLICY_SPEC_VERSION, SpecStore,
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let log = SharedShardLog::new(ShardLog::in_memory(0, TERM));
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_spec_store(SpecStore::new(Arc::clone(&store) as Arc<dyn BlobStore>)),
+    )
+    .unwrap();
+
+    let put_spec = |policy: Option<Vec<u8>>| -> [u8; 32] {
+        let bytes = ColdBootSpec {
+            image: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0x42; 32],
+            ),
+            argv: vec!["/bin/true".into()],
+            env: Vec::new(),
+            tty: false,
+            options: ColdBootOptions {
+                net_policy: policy,
+                ..Default::default()
+            },
+        }
+        .encode()
+        .unwrap();
+        let id = hash_index(&bytes);
+        store.put(&id, &bytes).unwrap();
+        id.digest
+    };
+
+    let make_policy = |magic: [u8; 4], ver: u16, len: usize| -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        if len >= 4 {
+            bytes[0..4].copy_from_slice(&magic);
+        }
+        if len >= 6 {
+            bytes[4..6].copy_from_slice(&ver.to_le_bytes());
+        }
+        bytes
+    };
+
+    // Invalid policies are refused at submit time with 400 before touching the log.
+    for (label, policy) in [
+        (
+            "bad magic",
+            make_policy(*b"BAD!", NET_POLICY_SPEC_VERSION, NET_POLICY_HEADER_LEN),
+        ),
+        (
+            "bad version",
+            make_policy(NET_POLICY_SPEC_MAGIC, 2, NET_POLICY_HEADER_LEN),
+        ),
+        (
+            "too short",
+            make_policy(
+                NET_POLICY_SPEC_MAGIC,
+                NET_POLICY_SPEC_VERSION,
+                NET_POLICY_HEADER_LEN - 1,
+            ),
+        ),
+        (
+            "too long",
+            make_policy(
+                NET_POLICY_SPEC_MAGIC,
+                NET_POLICY_SPEC_VERSION,
+                MAX_NET_POLICY_SPEC_BYTES + 1,
+            ),
+        ),
+    ] {
+        let digest = put_spec(Some(policy));
+        let (status, body) = http(
+            api.local_addr(),
+            "POST",
+            "/v1/sandboxes",
+            &format!(r#"{{"spec_digest":"{}"}}"#, hex(&digest)),
+        );
+        assert_eq!(status, 400, "{label}: {body}");
+        assert!(body.contains("invalid_request"), "{label}: {body}");
+    }
+    assert!(
+        log.list_jobs().is_empty(),
+        "rejected submits must not append to log"
+    );
+
+    // Valid RVNP v1 header at both minimum and maximum size succeeds.
+    for (idx, len) in [NET_POLICY_HEADER_LEN, MAX_NET_POLICY_SPEC_BYTES]
+        .into_iter()
+        .enumerate()
+    {
+        let digest = put_spec(Some(make_policy(
+            NET_POLICY_SPEC_MAGIC,
+            NET_POLICY_SPEC_VERSION,
+            len,
+        )));
+        let (status, body) = http(
+            api.local_addr(),
+            "POST",
+            "/v1/sandboxes",
+            &format!(
+                r#"{{"request_id":"0000000000000000000000000000010{idx}","spec_digest":"{}"}}"#,
+                hex(&digest)
+            ),
+        );
+        assert_eq!(status, 201, "len={len}: {body}");
+    }
+}
+
+#[test]
+fn fork_and_resume_inherit_parent_net_policy() {
+    use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, MemoryStore, hash_index};
+    use rvisor_infra_api::{
+        NET_POLICY_HEADER_LEN, NET_POLICY_SPEC_MAGIC, NET_POLICY_SPEC_VERSION, SpecStore,
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let log = SharedShardLog::new(ShardLog::in_memory(0, TERM));
+    let worker = MockWorker::start();
+    log.register_worker(WorkerSummary {
+        worker_id: WORKER,
+        identity: "worker-42".into(),
+        listen_addr: worker.addr.to_string(),
+        tunnel_addr: String::new(),
+        arch: HostArch::X86_64,
+        lease_term: LeaseTerm(11),
+        total_cpu_millis: 8000,
+        free_cpu_millis: 8000,
+        total_memory_mib: 16384,
+        free_memory_mib: 16384,
+        reclaimable: false,
+        draining: false,
+        active_jobs: 0,
+    });
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_spec_store(SpecStore::new(Arc::clone(&store) as Arc<dyn BlobStore>)),
+    )
+    .unwrap();
+
+    let make_policy = |tag: u8| -> Vec<u8> {
+        let mut bytes = vec![0u8; NET_POLICY_HEADER_LEN];
+        bytes[0..4].copy_from_slice(&NET_POLICY_SPEC_MAGIC);
+        bytes[4..6].copy_from_slice(&NET_POLICY_SPEC_VERSION.to_le_bytes());
+        bytes[6] = tag;
+        bytes
+    };
+    let put_spec = |argv: &str, policy: Option<Vec<u8>>| -> [u8; 32] {
+        let bytes = ColdBootSpec {
+            image: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0x55; 32],
+            ),
+            argv: vec![argv.into()],
+            env: Vec::new(),
+            tty: false,
+            options: ColdBootOptions {
+                net_policy: policy,
+                ..Default::default()
+            },
+        }
+        .encode()
+        .unwrap();
+        let id = hash_index(&bytes);
+        store.put(&id, &bytes).unwrap();
+        id.digest
+    };
+
+    let parent_policy = make_policy(1);
+    let explicit_child_policy = make_policy(0);
+    let parent_spec = put_spec("/bin/parent", Some(parent_policy.clone()));
+    let no_policy_spec = put_spec("/bin/child-no-policy", None);
+    let explicit_policy_spec =
+        put_spec("/bin/child-own-policy", Some(explicit_child_policy.clone()));
+
+    let (status, body) = http(
+        api.local_addr(),
+        "POST",
+        "/v1/sandboxes",
+        &format!(
+            r#"{{"request_id":"00000000000000000000000000000201","spec_digest":"{}"}}"#,
+            hex(&parent_spec)
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    let parent = job_id_of(&body);
+    run_job(&log, parent, 1);
+    worker.set_manifest([0xE1; 32]);
+
+    // 1. Fork omitting spec_digest inherits the parent's exact spec_digest.
+    let (status, body) = http(
+        api.local_addr(),
+        "POST",
+        &format!("/v1/sandboxes/{parent}/fork"),
+        r#"{"request_id":"00000000000000000000000000000202"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let child_same = job_id_of(&body);
+    assert_eq!(
+        log.query_job(child_same)
+            .create_request
+            .unwrap()
+            .spec_digest,
+        parent_spec
+    );
+
+    // 2. Fork naming a replacement spec with no net_policy copies the parent's net_policy.
+    worker.set_manifest([0xE2; 32]);
+    let (status, body) = http(
+        api.local_addr(),
+        "POST",
+        &format!("/v1/sandboxes/{parent}/fork"),
+        &format!(
+            r#"{{"request_id":"00000000000000000000000000000203","spec_digest":"{}"}}"#,
+            hex(&no_policy_spec)
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    let child_inherited = job_id_of(&body);
+    let inherited_digest = log
+        .query_job(child_inherited)
+        .create_request
+        .unwrap()
+        .spec_digest;
+    assert_ne!(inherited_digest, no_policy_spec);
+    let inherited_blob = store
+        .get(&BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            inherited_digest,
+        ))
+        .unwrap();
+    let decoded = ColdBootSpec::decode(&inherited_blob).unwrap();
+    assert_eq!(decoded.argv, vec!["/bin/child-no-policy"]);
+    assert_eq!(decoded.options.net_policy, Some(parent_policy.clone()));
+
+    // 3. Fork naming a spec with its own explicit valid net_policy keeps the explicit policy.
+    worker.set_manifest([0xE3; 32]);
+    let (status, body) = http(
+        api.local_addr(),
+        "POST",
+        &format!("/v1/sandboxes/{parent}/fork"),
+        &format!(
+            r#"{{"request_id":"00000000000000000000000000000204","spec_digest":"{}"}}"#,
+            hex(&explicit_policy_spec)
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    let child_explicit = job_id_of(&body);
+    assert_eq!(
+        log.query_job(child_explicit)
+            .create_request
+            .unwrap()
+            .spec_digest,
+        explicit_policy_spec
+    );
+
+    // 4. Fork naming an unknown spec_digest when parent has net_policy fails closed with 400.
+    let (status, body) = http(
+        api.local_addr(),
+        "POST",
+        &format!("/v1/sandboxes/{parent}/fork"),
+        &format!(
+            r#"{{"request_id":"00000000000000000000000000000205","spec_digest":"{}"}}"#,
+            hex(&[0x99; 32])
+        ),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid_request"), "{body}");
+
+    // 5. Stop parent and resume with a replacement spec carrying no net_policy: parent policy
+    // is copied into the resumed spec rather than dropped.
+    worker.set_manifest([0xE4; 32]);
+    let (status, body) = http(
+        api.local_addr(),
+        "POST",
+        &format!("/v1/sandboxes/{parent}/snapshot"),
+        r#"{"mode":"stop"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = http(
+        api.local_addr(),
+        "POST",
+        "/v1/sandboxes",
+        &format!(
+            r#"{{"mode":"resume","job_id":"{parent}","request_id":"00000000000000000000000000000206","spec_digest":"{}"}}"#,
+            hex(&no_policy_spec)
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    let resumed_digest = log.query_job(parent).create_request.unwrap().spec_digest;
+    assert_eq!(resumed_digest, inherited_digest);
+}
