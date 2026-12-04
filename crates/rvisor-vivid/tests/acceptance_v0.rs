@@ -3115,6 +3115,7 @@ mod x86_64_machine_tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use rvisor_guest::agent::Client;
     use rvisor_kernel_core::{Host as _, PlatformError};
     use rvisor_kernel_platform::kvm::x86_64::{
         X86_64, X86_64BootState, X86_64VcpuConfig, X86_64VmConfig,
@@ -3122,6 +3123,7 @@ mod x86_64_machine_tests {
     use rvisor_kernel_platform::{
         BackingRegistry, GuestRam, Kvm, LinuxHost, MachineArch, SystemEvent, VmExit,
     };
+    use rvisor_protocol::{WardenExec, WardenExecResult};
     use rvisor_vivid::block::{
         Block, BlockBackend, FileBlockBackend, MAX_REQUESTS_PER_NOTIFY, VIRTIO_BLK_S_OK,
         VIRTIO_BLK_T_IN,
@@ -4309,6 +4311,153 @@ mod x86_64_machine_tests {
             "vivid 4-vCPU boot+SMP+reboot completed in {:?}",
             t0.elapsed()
         );
+    }
+
+    pub(super) fn run_exec_through_the_agent_channel() {
+        if !kvm_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        let manifest_path = rootfs_path.with_file_name("MANIFEST");
+        let named = std::env::var_os("RVISOR_VIVID_FIXTURE");
+        let manifest = match fs::read_to_string(&manifest_path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound && named.is_none() => {
+                eprintln!(
+                    "skipping Vivid guest-agent exec test: missing {}",
+                    manifest_path.display()
+                );
+                return;
+            }
+            result => result.expect("read fixture MANIFEST"),
+        };
+        if !manifest
+            .lines()
+            .any(|line| line.starts_with("vivid_agent_sha256="))
+        {
+            assert!(
+                named.is_none(),
+                "RVISOR_VIVID_FIXTURE is set, but {} has no guest agent",
+                manifest_path.display()
+            );
+            eprintln!("skipping Vivid guest-agent exec test: fixture has no guest agent");
+            return;
+        }
+
+        let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "agent-exec");
+        let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+        let block =
+            Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
+        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+
+        let prepared = X86_64Machine::build(
+            MachineConfig {
+                ram_bytes: GUEST_RAM_BYTES,
+                vcpus: 1,
+                initrd: None,
+                extra_cmdline: String::from("init=/sbin/vivid-init rvisor.agent=/dev/hvc1"),
+                console: ConsoleConfig {
+                    output_capacity: 64 * 1024,
+                    input_capacity: 4096,
+                    input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                },
+                root_disk: Some(block),
+                output_capacity: 0,
+                agent_channel: Some(Default::default()),
+                extra: Default::default(),
+            },
+            &mut kernel,
+        )
+        .expect("X86_64Machine::build");
+
+        let socket = prepared
+            .take_agent_channel()
+            .expect("agent channel socket must be present");
+        socket
+            .set_read_timeout(Some(BOOT_DEADLINE))
+            .expect("set agent read timeout");
+        socket
+            .set_write_timeout(Some(BOOT_DEADLINE))
+            .expect("set agent write timeout");
+
+        let t0 = Instant::now();
+        let mut machine = prepared.start().expect("X86_64Machine::start");
+
+        if !machine.wait_console(b"serving on /dev/hvc1", t0 + BOOT_DEADLINE) {
+            let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+            let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+            let exit = machine.stop();
+            panic!(
+                "guest agent did not print 'serving on /dev/hvc1' within \
+                 {BOOT_DEADLINE:?} (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+            );
+        }
+
+        let mut client = Client::hello(socket.try_clone().expect("clone agent socket"), socket)
+            .expect("agent hello");
+
+        let ok_res = client
+            .exec(WardenExec {
+                argv: vec![String::from("/bin/echo"), String::from("hello-vivid-agent")],
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: 10_000,
+            })
+            .expect("exec echo");
+        assert_eq!(
+            ok_res,
+            WardenExecResult::Exited {
+                exit_code: 0,
+                stdout: b"hello-vivid-agent\n".to_vec(),
+                stderr: Vec::new(),
+            }
+        );
+
+        let err_res = client
+            .exec(WardenExec {
+                argv: vec![
+                    String::from("/bin/sh"),
+                    String::from("-c"),
+                    String::from("printf out-bytes; printf err-bytes >&2; exit 42"),
+                ],
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: 10_000,
+            })
+            .expect("exec non-zero");
+        assert_eq!(
+            err_res,
+            WardenExecResult::Exited {
+                exit_code: 42,
+                stdout: b"out-bytes".to_vec(),
+                stderr: b"err-bytes".to_vec(),
+            }
+        );
+
+        let env_res = client
+            .exec(WardenExec {
+                argv: vec![
+                    String::from("/bin/sh"),
+                    String::from("-c"),
+                    String::from("pwd; printf '%s' \"$VIVID_TEST_ENV\""),
+                ],
+                env: vec![(String::from("VIVID_TEST_ENV"), String::from("ok"))],
+                workdir: Some(String::from("/bin")),
+                timeout_ms: 10_000,
+            })
+            .expect("exec env and workdir");
+        assert_eq!(
+            env_res,
+            WardenExecResult::Exited {
+                exit_code: 0,
+                stdout: b"/bin\nok".to_vec(),
+                stderr: Vec::new(),
+            }
+        );
+
+        assert_eq!(machine.stop(), MachineExit::Stopped);
     }
 
     pub(super) fn run_guest_reset_and_power_off_are_reported_distinctly() {
@@ -10148,9 +10297,11 @@ fn every_configured_vcpu_comes_online_in_the_guest() {
 
 /// A command sent over the agent channel runs in the guest; its output and exit status come back.
 #[test]
-#[ignore = "acceptance: V0 guest exec"]
 fn exec_through_the_agent_channel_returns_output_and_exit_status() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid guest-agent exec test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_exec_through_the_agent_channel();
 }
 
 /// A guest reset ends the machine loop with a result that says so. So does a guest power-off, with a

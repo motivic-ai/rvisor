@@ -1365,6 +1365,45 @@ mod linux {
         let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
         assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Idle));
 
+        // StartColdBoot with lease_deadline_ms == 0 is refused and leaves monitor Idle.
+        let zero_lease = sample_cold_boot(500, 0);
+        send_msg(
+            &mut client,
+            30,
+            &WardenControlMessage::StartColdBoot(zero_lease),
+        );
+        let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(hdr.correlation_id, 30);
+        match msg {
+            WardenControlMessage::Error { code, message } => {
+                assert_eq!(code, error_codes::RUNTIME_INIT_FAILED);
+                assert!(message.contains("lease_deadline_ms"), "msg: {message}");
+            }
+            other => panic!("expected Error for zero lease_deadline_ms, got {other:?}"),
+        }
+
+        // StartColdBoot with non-zero spec_blob without overlay disks is refused and leaves monitor Idle.
+        let mut unresolved_spec = sample_cold_boot(500, 60_000);
+        unresolved_spec.spec_blob = BlobId::new(rvisor_protocol::BlobTag(1), [0x42; 32]);
+        send_msg(
+            &mut client,
+            31,
+            &WardenControlMessage::StartColdBoot(unresolved_spec),
+        );
+        let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(hdr.correlation_id, 31);
+        match msg {
+            WardenControlMessage::Error { code, message } => {
+                assert_eq!(code, error_codes::EOPNOTSUPP);
+                assert!(message.contains("spec_blob"), "msg: {message}");
+            }
+            other => panic!("expected Error for unresolved spec_blob, got {other:?}"),
+        }
+
+        send_msg(&mut client, 32, &WardenControlMessage::QueryStatus);
+        let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Idle));
+
         // Now start via StartColdBoot.
         let start = sample_cold_boot(501, 60_000);
         send_msg(&mut client, 4, &WardenControlMessage::StartColdBoot(start));
@@ -1466,6 +1505,10 @@ mod linux {
             child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
         assert_eq!(status.code(), Some(0), "stderr: {stderr}");
         assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
+        assert!(
+            stderr.contains("ConsoleResize"),
+            "expected ConsoleResize diagnostic on stderr, got: {stderr:?}"
+        );
         assert_dir_entries(dir.path(), &["exit.journal", "rootfs.ext4"]);
     }
 
@@ -1900,6 +1943,66 @@ mod linux {
         assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
         assert_dir_entries(dir.path(), &[]);
     }
+
+    #[test]
+    fn monitor_terminate_honors_grace_period_and_allows_immediate_override() {
+        let Some((kernel, fixture_rootfs)) = kvm_and_fixture() else {
+            return;
+        };
+        let dir = TempDir::new("terminate-grace");
+        let rootfs = copy_rootfs_into(&fixture_rootfs, dir.path());
+        let (mut child, sock_path, journal_path) =
+            spawn_fixture_monitor(dir.path(), &kernel, &rootfs, "init=/sbin/vivid-init");
+
+        let mut client =
+            connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
+        let start = sample_cold_boot(950, 60_000);
+        send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+        let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(msg, WardenControlMessage::Ready);
+
+        // Request a long grace period and verify the machine remains running during it.
+        send_msg(
+            &mut client,
+            2,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 10_000 }),
+        );
+        thread::sleep(Duration::from_millis(150));
+        send_msg(&mut client, 3, &WardenControlMessage::QueryStatus);
+        let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(hdr.correlation_id, 3);
+        assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
+
+        // A follow-up Terminate with grace_ms == 0 cuts the grace window short immediately.
+        let t0 = Instant::now();
+        send_msg(
+            &mut client,
+            4,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        );
+        let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        assert_eq!(hdr.correlation_id, 4);
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "immediate Terminate override should not wait for the 10s grace window"
+        );
+        let WardenControlMessage::Exited(record) = msg else {
+            panic!("expected Exited after immediate Terminate override, got {msg:?}");
+        };
+        assert_eq!(record.reason, ExitReason::Killed);
+        assert_eq!(record.exit_code, 9);
+        assert_eq!(
+            ExitJournal::read_file(&journal_path).expect("journal"),
+            record
+        );
+        drop(client);
+
+        let (status, stdout, stderr) =
+            child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+        assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+        assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
+        assert_dir_entries(dir.path(), &["exit.journal", "rootfs.ext4"]);
+    }
 }
 
 // CI reruns fully qualified names beginning with linux_ with capture disabled and checks for skips.
@@ -1986,7 +2089,7 @@ mod linux_agent {
             send_msg(
                 &mut self.client,
                 99,
-                &Msg::Terminate(WardenTerminate { grace_ms: 60_000 }),
+                &Msg::Terminate(WardenTerminate { grace_ms: 0 }),
             );
         }
 
