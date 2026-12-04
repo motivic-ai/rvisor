@@ -91,7 +91,7 @@ fn parked_write_submitted_before_unwind_remains_writable() {
     service.discard_final_applies();
     assert!(!service.log.is_unresolved(*sync_tok));
     let err = service
-        .finish_pipelined_commit(&entry, pending)
+        .finish_pipelined_commit(&mut RequestCtx::default(), &entry, pending)
         .unwrap_err();
     assert_eq!(err.status_code(), crate::error::StatusCode::Timeout);
     node.shutdown();
@@ -115,7 +115,9 @@ fn parked_write_shutdown_releases_a_sleeping_gate_waiter() {
         let entry = entry.clone();
         std::thread::spawn(move || {
             let result = {
-                let _gate = service.durable_gate(&entry).unwrap();
+                let _gate = service
+                    .durable_gate(&RequestCtx::default(), &entry)
+                    .unwrap();
                 entry.pending_applies.wait_empty(&service)
             };
             tx.send(result).unwrap();
@@ -189,10 +191,13 @@ fn enqueue_add<'a>(
     r.write_u64(entry.meta.object_id);
     r.write_i64(1);
     let target = entry.clone();
+    let mut ctx = RequestCtx::default();
+    let gate = service.durable_gate(&ctx, entry).unwrap();
     service
         .enqueue_pipelined_under_gate(
+            &mut ctx,
             entry,
-            service.durable_gate(entry).unwrap(),
+            gate,
             PipelinedWalPayload {
                 prefix: &[],
                 payload: r.as_slice(),
@@ -216,7 +221,7 @@ fn open_fenced_session(service: &DataService) -> u64 {
     req.write_u64(1);
     let mut out = BinWriter::new();
     service
-        .handle_session_open_fenced(req.as_slice(), &mut out)
+        .handle_session_open_fenced(&mut RequestCtx::default(), req.as_slice(), &mut out)
         .unwrap();
     BinReader::new(out.as_slice()).read_u64().unwrap()
 }
@@ -252,7 +257,7 @@ fn local_close_with_a_delayed_receipt(expiry: bool) {
         service.tick_reaper();
     } else {
         assert!(matches!(
-            service.close_session(sid),
+            service.close_session(&mut RequestCtx::default(), sid),
             Err(DataError::Timeout(_))
         ));
     }
@@ -267,11 +272,21 @@ fn local_close_with_a_delayed_receipt(expiry: bool) {
             .ephemeral_objects
             .contains(&id)
     );
-    assert_eq!(service.finish_pipelined_commit(&entry, pending).unwrap(), 1);
+    assert_eq!(
+        service
+            .finish_pipelined_commit(&mut RequestCtx::default(), &entry, pending)
+            .unwrap(),
+        1
+    );
     if expiry {
         service.tick_reaper();
     } else {
-        assert_eq!(service.close_session(sid).unwrap(), 1);
+        assert_eq!(
+            service
+                .close_session(&mut RequestCtx::default(), sid)
+                .unwrap(),
+            1
+        );
     }
     assert!(!service.sessions.lock().unwrap().contains(sid));
     assert!(service.lookup_object_unchecked(id).is_err());
@@ -333,13 +348,18 @@ fn durable_apply_panic_aborts_and_reopens_from_the_wal() {
             record.write_u64(id);
             record.write_i64(1);
             let target = entry.clone();
-            let _ = service.commit_ordered_durable(&entry, record.as_slice(), move || {
-                let PrimitiveBody::Counter(counter) = &target.body else {
-                    unreachable!()
-                };
-                counter.add(37).unwrap();
-                panic!("injected fault after mutating the counter");
-            });
+            let _ = service.commit_ordered_durable(
+                &mut RequestCtx::default(),
+                &entry,
+                record.as_slice(),
+                move || {
+                    let PrimitiveBody::Counter(counter) = &target.body else {
+                        unreachable!()
+                    };
+                    counter.add(37).unwrap();
+                    panic!("injected fault after mutating the counter");
+                },
+            );
         }
         panic!("durable apply returned to caller");
     }
@@ -465,9 +485,14 @@ fn an_abandoned_local_burst_finishes_its_submitted_adds() {
                 },
             })
             .collect();
-        service.enqueue_same_object_burst_run(items, &outputs, &mut drains, &mut 0, &mut |_, _| {
-            unreachable!("counter has headroom")
-        });
+        service.enqueue_same_object_burst_run(
+            &mut RequestCtx::default(),
+            items,
+            &outputs,
+            &mut drains,
+            &mut 0,
+            &mut |_, _| unreachable!("counter has headroom"),
+        );
         staged = drains.len() == 1 && entry.pending_applies.pending_count() == 1;
         panic!("burst abandoned before the shared sync");
     }));
@@ -479,7 +504,11 @@ fn an_abandoned_local_burst_finishes_its_submitted_adds() {
     assert_eq!(c.get(), 3);
     assert_eq!(
         service
-            .finish_pipelined_commit(&entry, enqueue_add(&service, &entry))
+            .finish_pipelined_commit(
+                &mut RequestCtx::default(),
+                &entry,
+                enqueue_add(&service, &entry),
+            )
             .unwrap(),
         4
     );
@@ -519,9 +548,9 @@ fn partial_local_session_close_can_finish_after_wal_repair_and_restart() {
         .copied()
         .collect::<Vec<_>>();
     let last = service.lookup_object_unchecked(ids[1]).unwrap();
-    let gate = service.durable_gate(&last).unwrap();
+    let gate = service.durable_gate(&RequestCtx::default(), &last).unwrap();
     let failed = std::thread::scope(|scope| {
-        let close = scope.spawn(|| service.close_session(id));
+        let close = scope.spawn(|| service.close_session(&mut RequestCtx::default(), id));
         let deadline = Instant::now() + Duration::from_secs(3);
         while service.lookup_object_unchecked(ids[0]).is_ok() && Instant::now() < deadline {
             std::thread::yield_now();
@@ -537,7 +566,12 @@ fn partial_local_session_close_can_finish_after_wal_repair_and_restart() {
     let (_log, service) = open();
     assert!(service.lookup_object_unchecked(ids[0]).is_err());
     assert!(service.lookup_object_unchecked(ids[1]).is_ok());
-    assert_eq!(service.close_session(id).unwrap(), 1);
+    assert_eq!(
+        service
+            .close_session(&mut RequestCtx::default(), id)
+            .unwrap(),
+        1
+    );
 }
 
 fn group_commit_service(path: &std::path::Path) -> (Arc<LocalWalDataLog>, DataService) {
@@ -560,7 +594,7 @@ fn ordinary_session(service: &DataService) -> u64 {
     req.write_str("close");
     let mut out = BinWriter::new();
     service
-        .handle_open_session(req.as_slice(), &mut out)
+        .handle_open_session(&mut RequestCtx::default(), req.as_slice(), &mut out)
         .unwrap();
     BinReader::new(out.as_slice()).read_u64().unwrap()
 }
@@ -596,15 +630,28 @@ fn restart_before_close_retry(fenced: bool, fail_sync: bool) {
     let entry = service.lookup_object_unchecked(id).unwrap();
     let add = enqueue_add(&service, &entry);
     if fail_sync {
-        assert_eq!(service.finish_pipelined_commit(&entry, add).unwrap(), 1);
+        assert_eq!(
+            service
+                .finish_pipelined_commit(&mut RequestCtx::default(), &entry, add)
+                .unwrap(),
+            1
+        );
         log.fail_next_syncs(1);
-        assert!(matches!(service.close_session(sid), Err(DataError::Io(_))));
+        assert!(matches!(
+            service.close_session(&mut RequestCtx::default(), sid),
+            Err(DataError::Io(_))
+        ));
     } else {
         assert!(matches!(
-            service.close_session(sid),
+            service.close_session(&mut RequestCtx::default(), sid),
             Err(DataError::Timeout(_))
         ));
-        assert_eq!(service.finish_pipelined_commit(&entry, add).unwrap(), 1);
+        assert_eq!(
+            service
+                .finish_pipelined_commit(&mut RequestCtx::default(), &entry, add)
+                .unwrap(),
+            1
+        );
     }
     drop((entry, service, log));
     if !fenced && fail_sync {
@@ -635,13 +682,25 @@ fn restart_before_close_retry(fenced: bool, fail_sync: bool) {
         if fenced && restart == 1 {
             assert_eq!(read.unwrap(), 1);
             assert_eq!(delete_count(&log, id), 0);
-            assert_eq!(server.service().close_session(sid).unwrap(), 1);
+            assert_eq!(
+                server
+                    .service()
+                    .close_session(&mut RequestCtx::default(), sid)
+                    .unwrap(),
+                1
+            );
         } else {
             assert!(
                 matches!(read, Err(DataError::NotFound(_))),
                 "recovered read: {read:?}"
             );
-            assert_eq!(server.service().close_session(sid).unwrap(), 0);
+            assert_eq!(
+                server
+                    .service()
+                    .close_session(&mut RequestCtx::default(), sid)
+                    .unwrap(),
+                0
+            );
         }
         assert_eq!(delete_count(&log, id), 1);
         assert_eq!(client.counter_get(unbound, false).unwrap(), 0);
@@ -677,7 +736,10 @@ fn retried_close_and_heartbeat_after_restart_do_not_act_on_new_session() {
         assert_eq!(s1, 1);
         let c1 = attached_counter(&service, s1);
         log.fail_next_syncs(1);
-        assert!(matches!(service.close_session(s1), Err(DataError::Io(_))));
+        assert!(matches!(
+            service.close_session(&mut RequestCtx::default(), s1),
+            Err(DataError::Io(_))
+        ));
         (s1, c1)
     };
 
@@ -748,8 +810,18 @@ fn snapshot_carries_session_id_floor_across_compaction() {
         let s1 = ordinary_session(&service);
         let s2 = ordinary_session(&service);
         assert_eq!((s1, s2), (1, 2));
-        assert_eq!(service.close_session(s1).unwrap(), 0);
-        assert_eq!(service.close_session(s2).unwrap(), 0);
+        assert_eq!(
+            service
+                .close_session(&mut RequestCtx::default(), s1)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            service
+                .close_session(&mut RequestCtx::default(), s2)
+                .unwrap(),
+            0
+        );
         let snap = service
             .encode_snapshot(log.last_index(), log.leader_term())
             .unwrap();
@@ -927,7 +999,11 @@ fn replay_collects_only_until_the_first_server_takes_the_service() {
     assert_eq!(service.sync_from_log().unwrap(), 3);
     // One candidate disappears between replay and bind.
     let entry = service.lookup_object_unchecked(withdrawn).unwrap();
-    assert!(service.delete_local_session_object(&entry).unwrap());
+    assert!(
+        service
+            .delete_local_session_object(&mut RequestCtx::default(), &entry)
+            .unwrap()
+    );
     let service = Arc::new(service);
     let bind = || {
         crate::DataServer::bind(
@@ -1097,7 +1173,9 @@ fn publisher_reports_timeout_when_a_helper_logged_its_create() {
         "resync",
         Box::new(move || {
             let entry = service.lookup_object_unchecked(seed + 1).unwrap();
-            service.ensure_object_logged(&entry).unwrap();
+            service
+                .ensure_object_logged(&mut RequestCtx::default(), &entry)
+                .unwrap();
             assert_eq!(helper.counter_add(seed + 1, 9, true).unwrap(), 9);
             service.recover_leadership().unwrap();
             assert_eq!(helper.counter_get(seed + 1, false).unwrap(), 9);
@@ -1121,7 +1199,9 @@ fn publisher_reports_timeout_when_a_helper_logged_its_create() {
         "gate-timeout",
         Box::new(move || {
             let entry = service.lookup_object_unchecked(seed + 2).unwrap();
-            service.ensure_object_logged(&entry).unwrap();
+            service
+                .ensure_object_logged(&mut RequestCtx::default(), &entry)
+                .unwrap();
             assert_eq!(helper.counter_add(seed + 2, 9, true).unwrap(), 9);
             for node in followers {
                 node.set_partitioned(true);
@@ -1170,7 +1250,7 @@ fn publisher_reports_timeout_when_a_helpers_timed_out_create_commits() {
             for node in &followers {
                 node.set_partitioned(true);
             }
-            let add = svc.ensure_object_logged(&entry);
+            let add = svc.ensure_object_logged(&mut RequestCtx::default(), &entry);
             for node in &followers {
                 node.set_partitioned(false);
             }
@@ -1248,7 +1328,12 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
             (delete_count(&log, orphan), delete_count(&log, owned)),
             (1, 0)
         );
-        assert_eq!(service.close_session(sid).unwrap(), 1);
+        assert_eq!(
+            service
+                .close_session(&mut RequestCtx::default(), sid)
+                .unwrap(),
+            1
+        );
         assert!(matches!(
             service.lookup_object_unchecked(owned),
             Err(DataError::NotFound(_))
@@ -1297,7 +1382,12 @@ fn recovery_deletes_an_object_created_before_the_fenced_open() {
         Err(DataError::NotFound(_))
     ));
     assert_eq!(delete_count(&log, 77), 1);
-    assert_eq!(service.close_session(44).unwrap(), 0);
+    assert_eq!(
+        service
+            .close_session(&mut RequestCtx::default(), 44)
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -1308,7 +1398,9 @@ fn simultaneous_local_closes_count_each_object_once() {
     let sid = ordinary_session(&service);
     let a = attached_counter(&service, sid);
     let entry = service.lookup_object_unchecked(a).unwrap();
-    let gate = service.durable_gate(&entry).unwrap();
+    let gate = service
+        .durable_gate(&RequestCtx::default(), &entry)
+        .unwrap();
     let initial = Arc::strong_count(&entry);
     let wait_for_closers = |n| {
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1319,7 +1411,7 @@ fn simultaneous_local_closes_count_each_object_once() {
     };
     let start_close = || {
         let service = service.clone();
-        std::thread::spawn(move || service.close_session(sid))
+        std::thread::spawn(move || service.close_session(&mut RequestCtx::default(), sid))
     };
     let first = start_close();
     assert!(wait_for_closers(1));
@@ -1413,13 +1505,16 @@ fn a_timed_out_create_retires_the_gate_for_writers_holding_the_entry() {
     }
     let entry = original.get().unwrap();
     assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
-    let refusal = server.service().durable_gate(entry).map(drop);
+    let refusal = server
+        .service()
+        .durable_gate(&RequestCtx::default(), entry)
+        .map(drop);
     assert!(
         matches!(&refusal, Err(DataError::NotFound(reason)) if reason == "creation of object 1 was not confirmed"),
         "{refusal:?}"
     );
     assert!(matches!(
-        server.service().open_existing(entry),
+        server.service().open_existing(&RequestCtx::default(), entry),
         Err(DataError::NotLeader { msg, .. }) if msg == UNCONFIRMED
     ));
 }
@@ -1434,7 +1529,8 @@ fn publisher_keeps_a_logged_entry_when_its_gate_refuses_the_create() {
         "logged",
         Box::new(move || {
             let entry = svc.lookup_object_unchecked(1).unwrap();
-            svc.ensure_object_logged(&entry).unwrap();
+            svc.ensure_object_logged(&mut RequestCtx::default(), &entry)
+                .unwrap();
             assert_eq!(helper.counter_add(1, 9, true).unwrap(), 9);
             svc.signal_shutdown();
         }),
@@ -1700,7 +1796,7 @@ fn publisher_rollback_preserves_the_held_writers_resync_refusal() {
             let id = 1;
             let entry = svc.lookup_object_unchecked(id).unwrap();
             partition_followers(nodes, leader, true);
-            let helper = svc.ensure_object_logged(&entry);
+            let helper = svc.ensure_object_logged(&mut RequestCtx::default(), &entry);
             partition_followers(nodes, leader, false);
             let committed = wait_for(|| nodes.iter().all(|n| n.applied_index() == 2));
             let handle = follower.open_object_with_flags(
@@ -1721,7 +1817,7 @@ fn publisher_rollback_preserves_the_held_writers_resync_refusal() {
             let recovered = svc.recover_leadership();
             let open = client.open_object("pending", "counter", Some(ObjectKind::Counter));
             let publisher = finish();
-            let held = svc.durable_gate(&entry).map(drop);
+            let held = svc.durable_gate(&RequestCtx::default(), &entry).map(drop);
             assert_eq!((recovered.unwrap(), open.unwrap().object_id), (2, id));
             assert!(
                 matches!(publisher, Err(DataError::Timeout(_))),
