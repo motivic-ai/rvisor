@@ -1,6 +1,7 @@
-use super::{Vfs, child_mode, root_exists};
+use super::{Vfs, child_mode, child_uid, root_exists};
 use crate::abi::{
-    S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK, Stat, is_dir, is_symlink,
+    S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK, S_ISVTX, Stat, is_dir,
+    is_symlink,
 };
 use crate::fd_table::FdTable;
 use crate::fs::CreateInodeSpec;
@@ -170,9 +171,17 @@ impl Vfs {
                 .get_fs_for_thread(thread, rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
             self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
-            if !cred.cap_dac_override {
+            if !cred.cap_dac_override || !cred.cap_fowner {
                 let pmeta = fs.read_inode_meta(rp.parent.inode)?;
-                cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
+                if !cred.cap_dac_override {
+                    cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
+                }
+                if !cred.cap_fowner
+                    && (pmeta.mode & S_ISVTX) != 0
+                    && let Ok(entry_uid) = child_uid(thread, &fs, rp.parent.dentry, &rp.name)
+                {
+                    cred.check_sticky(pmeta.mode, pmeta.uid, entry_uid)?;
+                }
             }
             fs.rmdir(thread, rp.parent.dentry, &rp.name)
         })();
@@ -233,9 +242,17 @@ impl Vfs {
                 });
             }
             self.check_namespace_mutable(thread, rp.parent.mount, &fs)?;
-            if !cred.cap_dac_override {
+            if !cred.cap_dac_override || !cred.cap_fowner {
                 let pmeta = fs.read_inode_meta(rp.parent.inode)?;
-                cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
+                if !cred.cap_dac_override {
+                    cred.check_inode(pmeta.mode, pmeta.uid, pmeta.gid, MAY_WRITE | MAY_EXEC)?;
+                }
+                if !cred.cap_fowner
+                    && (pmeta.mode & S_ISVTX) != 0
+                    && let Ok(entry_uid) = child_uid(thread, &fs, rp.parent.dentry, &rp.name)
+                {
+                    cred.check_sticky(pmeta.mode, pmeta.uid, entry_uid)?;
+                }
             }
             fs.unlink(thread, rp.parent.dentry, &rp.name)
         })();
@@ -618,22 +635,37 @@ impl Vfs {
                 .mounts
                 .get_fs_for_thread(thread, old_rp.parent.mount)
                 .ok_or(Errno::ENOENT)?;
-            if !cred.cap_dac_override {
+            if !cred.cap_dac_override || !cred.cap_fowner {
                 let old_meta = fs.read_inode_meta(old_rp.parent.inode)?;
-                cred.check_inode(
-                    old_meta.mode,
-                    old_meta.uid,
-                    old_meta.gid,
-                    MAY_WRITE | MAY_EXEC,
-                )?;
-                if new_rp.parent.inode != old_rp.parent.inode {
-                    let new_meta = fs.read_inode_meta(new_rp.parent.inode)?;
+                if !cred.cap_dac_override {
                     cred.check_inode(
-                        new_meta.mode,
-                        new_meta.uid,
-                        new_meta.gid,
+                        old_meta.mode,
+                        old_meta.uid,
+                        old_meta.gid,
                         MAY_WRITE | MAY_EXEC,
                     )?;
+                }
+                if !cred.cap_fowner
+                    && (old_meta.mode & S_ISVTX) != 0
+                    && let Ok(src_uid) = child_uid(thread, &fs, old_rp.parent.dentry, &old_rp.name)
+                {
+                    cred.check_sticky(old_meta.mode, old_meta.uid, src_uid)?;
+                }
+                let new_meta = if new_rp.parent.inode != old_rp.parent.inode {
+                    let m = fs.read_inode_meta(new_rp.parent.inode)?;
+                    if !cred.cap_dac_override {
+                        cred.check_inode(m.mode, m.uid, m.gid, MAY_WRITE | MAY_EXEC)?;
+                    }
+                    m
+                } else {
+                    old_meta
+                };
+                if !cred.cap_fowner
+                    && (flags & crate::abi::RENAME_NOREPLACE) == 0
+                    && (new_meta.mode & S_ISVTX) != 0
+                    && let Ok(dst_uid) = child_uid(thread, &fs, new_rp.parent.dentry, &new_rp.name)
+                {
+                    cred.check_sticky(new_meta.mode, new_meta.uid, dst_uid)?;
                 }
             }
             // Same-dentry no-op rename succeeds before read-only / non-mutable FS checks

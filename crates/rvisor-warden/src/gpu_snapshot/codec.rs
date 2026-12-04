@@ -117,7 +117,7 @@ pub fn decode_gpu_config_flags(flags: u64) -> Result<DecodedGpuConfigFlags, Snap
 // ---------------------------------------------------------------------------
 
 /// Magic header for GPU memory extent tree index payloads (`"RVGE"`).
-pub const GPU_EXTENT_TREE_MAGIC: [u8; 4] = *b"RVGE";
+pub const GPU_EXTENT_TREE_MAGIC: [u8; 4] = rvisor_protocol::magic::GPU_EXTENT_TREE_MAGIC;
 /// Current wire version for GPU memory extent tree index payloads.
 pub const GPU_EXTENT_TREE_VERSION: u16 = 1;
 

@@ -1300,3 +1300,88 @@ fn snapshot_live_with_after_phase1_phase1_error_skips_hook() {
         );
     });
 }
+
+#[test]
+fn cancellable_blob_store_allows_writes_and_reads_when_uncancelled() {
+    let inner: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let store = super::cancel_store::CancellableBlobStore {
+        inner: Arc::clone(&inner),
+        cancelled,
+    };
+
+    let (data_id, data_meta) = store.put_data(b"hello-cancellable").unwrap();
+    assert_eq!(data_meta.size, 17);
+    assert_eq!(store.get(&data_id).unwrap(), b"hello-cancellable");
+    assert_eq!(store.get_range(&data_id, 6, 11).unwrap(), b"cancellable");
+    let mut dst = [0u8; 5];
+    store.get_range_into(&data_id, 0, &mut dst).unwrap();
+    assert_eq!(&dst, b"hello");
+
+    let payload = b"explicit-put-blob";
+    let (put_id, manifest) =
+        rvisor_blob::LeafManifest::compute(BlobClass::Data, payload, 4096).unwrap();
+    store.put(&put_id, payload).unwrap();
+    store.store_leaf_manifest(&put_id, &manifest).unwrap();
+    assert!(store.head(&put_id).unwrap().is_some());
+
+    let env = IndexEnvelope::new(
+        rvisor_blob::IndexKind::ExtentTreeNode,
+        vec![data_id, put_id],
+        b"idx".to_vec(),
+    );
+    let (idx_id, _) = store.put_index(&env).unwrap();
+    assert!(store.head(&idx_id).unwrap().is_some());
+    assert_eq!(inner.list(None).unwrap().len(), 3);
+}
+
+#[test]
+fn cancellable_blob_store_rejects_writes_after_cancel_without_partial_blobs() {
+    let inner: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let store = super::cancel_store::CancellableBlobStore {
+        inner: Arc::clone(&inner),
+        cancelled: Arc::clone(&cancelled),
+    };
+
+    // Pre-seed one blob before cancellation.
+    let (seed_id, _) = store.put_data(b"pre-cancel-seed").unwrap();
+    assert_eq!(inner.list(None).unwrap().len(), 1);
+
+    // Trip cancellation and verify every write method fails immediately with Interrupted.
+    cancelled.store(true, Ordering::Release);
+
+    let assert_interrupted = |res: Result<(), BlobError>, op: &str| match res {
+        Err(BlobError::Io(e)) => {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::Interrupted,
+                "{op} should fail with Interrupted, got {e:?}"
+            );
+        }
+        other => panic!("{op} expected Err(BlobError::Io(Interrupted)), got {other:?}"),
+    };
+
+    let (put_id, manifest) =
+        rvisor_blob::LeafManifest::compute(BlobClass::Data, b"blocked-put", 4096).unwrap();
+    assert_interrupted(store.put(&put_id, b"blocked-put").map(|_| ()), "put");
+    assert_interrupted(store.put_data(b"blocked-data").map(|_| ()), "put_data");
+    assert_interrupted(
+        store.store_leaf_manifest(&put_id, &manifest),
+        "store_leaf_manifest",
+    );
+    let env = IndexEnvelope::new(
+        rvisor_blob::IndexKind::ExtentTreeNode,
+        vec![seed_id],
+        b"blocked-idx".to_vec(),
+    );
+    assert_interrupted(store.put_index(&env).map(|_| ()), "put_index");
+
+    // Inner store must contain zero partial blobs from the cancelled writes,
+    // while reads of previously committed blobs still succeed.
+    let listed = inner.list(None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, seed_id);
+    assert!(inner.head(&put_id).unwrap().is_none());
+    assert_eq!(store.get(&seed_id).unwrap(), b"pre-cancel-seed");
+}

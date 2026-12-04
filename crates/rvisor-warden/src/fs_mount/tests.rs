@@ -1175,3 +1175,153 @@ fn proc_meta_snapshot_roundtrip_and_rejects_truncated_and_hostile_blobs() {
         Err(SnapshotError::InvalidManifest(_))
     ));
 }
+
+#[test]
+fn rvcd0002_negative_decode_table() {
+    let valid = ConsoleFdSnapshot {
+        console_tty: ConsoleTtyState::Live(7),
+        entries: vec![SavedConsoleFd {
+            table_id: 1,
+            fd: 2,
+            desc_id: 3,
+            stream: 1,
+            status_flags: 0,
+            cloexec: true,
+        }],
+    }
+    .encode();
+    assert!(ConsoleFdSnapshot::decode(&valid).is_ok());
+
+    let mut wrong_magic = valid.clone();
+    wrong_magic[..8].copy_from_slice(b"BADMAGIC");
+
+    let mut trailing = valid.clone();
+    trailing.push(0xAA);
+
+    let mut bad_tty_tag = Vec::from(*b"RVCD0002");
+    bad_tty_tag.push(3);
+    bad_tty_tag.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut live_pty_zero = Vec::from(*b"RVCD0002");
+    live_pty_zero.push(1);
+    live_pty_zero.extend_from_slice(&0u64.to_le_bytes());
+    live_pty_zero.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut live_pty_max = Vec::from(*b"RVCD0002");
+    live_pty_max.push(1);
+    live_pty_max.extend_from_slice(&u64::MAX.to_le_bytes());
+    live_pty_max.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut oversized_count = Vec::from(*b"RVCD0002");
+    oversized_count.push(0);
+    oversized_count.extend_from_slice(&65_537u32.to_le_bytes());
+
+    let mut count_exceeds_bytes = Vec::from(*b"RVCD0002");
+    count_exceeds_bytes.push(0);
+    count_exceeds_bytes.extend_from_slice(&2u32.to_le_bytes());
+    count_exceeds_bytes.extend_from_slice(&[0u8; 25]); // only 1 entry present
+
+    let mut bad_cloexec = valid.clone();
+    *bad_cloexec.last_mut().unwrap() = 2;
+
+    let cases: &[(&str, &[u8])] = &[
+        ("empty", &[]),
+        ("truncated_magic", &valid[..4]),
+        ("truncated_tty_tag", &valid[..8]),
+        ("truncated_live_pty_id", &valid[..13]),
+        ("truncated_entry", &valid[..valid.len() - 1]),
+        ("wrong_magic", &wrong_magic),
+        ("trailing_bytes", &trailing),
+        ("invalid_tty_tag", &bad_tty_tag),
+        ("live_pty_zero", &live_pty_zero),
+        ("live_pty_max", &live_pty_max),
+        ("oversized_count", &oversized_count),
+        ("count_exceeds_bytes", &count_exceeds_bytes),
+        ("invalid_cloexec_flag", &bad_cloexec),
+    ];
+
+    for &(name, bytes) in cases {
+        let res = ConsoleFdSnapshot::decode(bytes);
+        assert!(
+            matches!(res, Err(SnapshotError::InvalidManifest(_))),
+            "RVCD0002 case {name} should fail with InvalidManifest, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn rvpm0002_negative_decode_table() {
+    let valid = ProcMetaSnapshot {
+        entries: vec![SavedProcMeta {
+            tgid: 1,
+            comm: "init".into(),
+            cmdline: vec!["/init".into()],
+            exe: Some("/init".into()),
+            auxv: vec![1, 2, 3, 4],
+            vmas: vec![SavedVmaOrigin {
+                start: 0x1000,
+                end: 0x2000,
+                file_offset: 0,
+                dev: 1,
+                ino: 2,
+                path: "/init".into(),
+                deleted: false,
+            }],
+        }],
+    }
+    .encode();
+    assert!(ProcMetaSnapshot::decode(&valid).is_ok());
+
+    let mut wrong_magic = valid.clone();
+    wrong_magic[..8].copy_from_slice(b"RVPM9999");
+
+    let mut trailing = valid.clone();
+    trailing.push(0xFF);
+
+    let mut oversized_entries = Vec::from(PROC_META_MAGIC);
+    oversized_entries.extend_from_slice(&65_537u32.to_le_bytes());
+
+    let mut oversized_argc = Vec::from(PROC_META_MAGIC);
+    oversized_argc.extend_from_slice(&1u32.to_le_bytes()); // 1 entry
+    oversized_argc.extend_from_slice(&1u32.to_le_bytes()); // tgid
+    put_str(&mut oversized_argc, "app");
+    oversized_argc.extend_from_slice(&65_537u32.to_le_bytes()); // argc > MAX_SAVED_CMDLINE_ARGS
+
+    let mut oversized_auxv = Vec::from(PROC_META_MAGIC);
+    oversized_auxv.extend_from_slice(&1u32.to_le_bytes());
+    oversized_auxv.extend_from_slice(&1u32.to_le_bytes());
+    put_str(&mut oversized_auxv, "app");
+    oversized_auxv.extend_from_slice(&0u32.to_le_bytes()); // argc = 0
+    oversized_auxv.push(0); // exe = None
+    oversized_auxv.extend_from_slice(&((MAX_SAVED_STRING_LEN as u32) + 1).to_le_bytes());
+
+    let mut oversized_vmas = Vec::from(PROC_META_MAGIC);
+    oversized_vmas.extend_from_slice(&1u32.to_le_bytes());
+    oversized_vmas.extend_from_slice(&1u32.to_le_bytes());
+    put_str(&mut oversized_vmas, "app");
+    oversized_vmas.extend_from_slice(&0u32.to_le_bytes());
+    oversized_vmas.push(0);
+    oversized_vmas.extend_from_slice(&0u32.to_le_bytes()); // auxv = 0
+    oversized_vmas.extend_from_slice(&131_073u32.to_le_bytes()); // vma_count > MAX_SAVED_VMA_ORIGINS
+
+    let cases: &[(&str, &[u8])] = &[
+        ("empty", &[]),
+        ("truncated_magic", &valid[..5]),
+        ("truncated_count", &valid[..11]),
+        ("truncated_body", &valid[..valid.len() - 1]),
+        ("wrong_magic", &wrong_magic),
+        ("trailing_bytes", &trailing),
+        ("oversized_entries", &oversized_entries),
+        ("oversized_argc", &oversized_argc),
+        ("oversized_auxv", &oversized_auxv),
+        ("oversized_vmas", &oversized_vmas),
+    ];
+
+    for &(name, bytes) in cases {
+        let res = ProcMetaSnapshot::decode(bytes);
+        assert!(
+            matches!(res, Err(SnapshotError::InvalidManifest(_))),
+            "RVPM0002 case {name} should fail with InvalidManifest, got {res:?}"
+        );
+    }
+}
