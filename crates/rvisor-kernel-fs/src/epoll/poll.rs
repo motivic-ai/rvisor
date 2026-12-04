@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{FileDescription, Task, WaitEntry, WaitQueue};
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{Deadline, WaitKind, WaitResult, WakeKind};
@@ -11,7 +12,6 @@ use rvisor_kernel_task::{Deadline, WaitKind, WaitResult, WakeKind};
 use crate::abi::PollEvents;
 use crate::fd_table::FdTable;
 use crate::file::PinnedFile;
-use crate::name::host_to_errno;
 use crate::ops::FileKind;
 use crate::vfs::Vfs;
 
@@ -194,7 +194,7 @@ pub fn poll_fds(
                     let we = tasks
                         .wait_table()
                         .attach(q, WakeKind::Task { task }, 0, 0, thread)
-                        .map_err(host_to_errno)?;
+                        .map_err(HostError::to_errno)?;
                     guard.wq_entries.push((q, we));
                 }
             }

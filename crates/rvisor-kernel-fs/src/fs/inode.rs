@@ -8,7 +8,6 @@ use super::{
     INODE_FLAG_DEAD, INODE_FLAG_EVICTABLE, INODE_PIN_MASK, InodeMeta,
 };
 use crate::abi::{Stat, is_dir};
-use crate::name::host_to_errno;
 use crate::ops::FileKind;
 use core::sync::atomic::Ordering;
 use rvisor_kernel_abi::errno::Errno;
@@ -386,7 +385,7 @@ impl Filesystem {
                 if let Some(backing) = &self.backing {
                     backing.release_inode_reservation();
                 }
-                return Err(host_to_errno(e));
+                return Err(e.to_errno());
             }
         };
         self.inode_pin

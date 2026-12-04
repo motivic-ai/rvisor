@@ -9,12 +9,11 @@
 use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::host;
+use rvisor_kernel_core::{HostError, host};
 use rvisor_kernel_table::{QuiescenceDomain, RegisteredThread};
 
 use crate::abi::{PollEvents, SeekFrom, Stat, makedev};
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig};
-use crate::name::host_to_errno;
 use crate::ops::{FileKind, FileOpContext, FileOps, ReadinessListener};
 
 /// Character device backend tag: `/dev/null` (`1:3`).
@@ -71,7 +70,7 @@ impl FileOps for CharDevFileOps {
                 Ok(buf.len())
             }
             CHAR_DEV_RANDOM | CHAR_DEV_URANDOM => {
-                host().fill_random(buf).map_err(host_to_errno)?;
+                host().fill_random(buf).map_err(HostError::to_errno)?;
                 Ok(buf.len())
             }
             _ => Err(Errno::ENXIO),
@@ -145,7 +144,7 @@ impl DevFs {
         thread: &RegisteredThread,
     ) -> Result<Self, Errno> {
         let config = FilesystemConfig::compact("devfs");
-        let fs = Filesystem::new(quiescence, thread, config, None).map_err(host_to_errno)?;
+        let fs = Filesystem::new(quiescence, thread, config, None).map_err(HostError::to_errno)?;
         let root = fs.root_dentry();
 
         for &(name, maj, min, tag) in DEVICES {

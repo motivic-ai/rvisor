@@ -20,13 +20,13 @@ use rvisor_kernel_abi::signal::{
     SI_KERNEL, SI_TKILL, SI_USER, SIGBUS, SIGCHLD, SIGFPE, SIGILL, SIGIO, SIGSEGV, SIGSYS, SIGTRAP,
     SigInfo, SigSet,
 };
+use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{Task, ThreadGroup, WaitQueue};
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::{TaskTables, WaitKind, WaitResult, WakeKind};
 
 use crate::abi::{O_CLOEXEC, O_NONBLOCK, OpenFlags, PollEvents, Stat};
 use crate::epoll::EpollRegistry;
-use crate::name::host_to_errno;
 use crate::ops::{FileOpContext, FileOps};
 use crate::pipe::TaskWaitGuard;
 
@@ -217,11 +217,11 @@ impl SignalFd {
         let task = owner.handle();
         let wq = tasks
             .ensure_task_signalfd_wait_queue(task, thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let entry = tasks
             .wait_table()
             .attach(wq, WakeKind::Task { task }, 0, 0, thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let guard = TaskWaitGuard::new(tasks, wq, entry);
 
         let result = loop {
@@ -328,7 +328,7 @@ impl SignalFdStore {
         match self.tasks.ensure_signalfd_wait_queue(sh, thread) {
             Ok(wq) => Ok(Some(wq)),
             Err(rvisor_kernel_core::HostError::NotFound) => Ok(None),
-            Err(e) => Err(host_to_errno(e)),
+            Err(e) => Err(e.to_errno()),
         }
     }
 

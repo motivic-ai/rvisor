@@ -6,14 +6,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::{FileDescription, Task, ThreadGroup, WaitEntry, WaitQueue};
+use rvisor_kernel_core::{HostError, LockLevel};
 use rvisor_kernel_table::{DeferredList, GlobalLock, Handle, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::{DeferredAction, EpollWakeDrainer, TaskTables};
 
 use crate::abi::{PollEvents, Stat};
 use crate::file::FileReleaseHook;
-use crate::name::host_to_errno;
 use crate::ops::{FileKind, FileOpContext, FileOps};
 use crate::vfs::Vfs;
 
@@ -108,7 +107,7 @@ impl EpollRegistry {
             .tasks
             .wait_table()
             .create_queue(thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let epoch = self.tasks.wait_table().sandbox_epoch();
         let id = self.next_epoll_id.fetch_add(1, Ordering::Relaxed);
         let inst = Arc::new(EpollInstance::new(id, wq, epoch));

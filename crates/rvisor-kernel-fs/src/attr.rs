@@ -12,13 +12,12 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::{Dentry, FileDescription, Inode};
+use rvisor_kernel_core::{HostError, host};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 
 use crate::abi::{OpenFlags, PollEvents, S_IFREG, SeekFrom, Stat};
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
-use crate::name::host_to_errno;
 use crate::ops::{FileKind, FileOpContext, FileOps, ReadinessListener};
 
 /// Context supplied to [`AttrOps`] callbacks (`on_open`, `on_close`, `show`, `store`,
@@ -1134,8 +1133,8 @@ impl AttrTree {
         let backing = Arc::new(AttrFsBacking {
             store: Arc::clone(&store),
         });
-        let fs =
-            Filesystem::new(quiescence, thread, config, Some(backing)).map_err(host_to_errno)?;
+        let fs = Filesystem::new(quiescence, thread, config, Some(backing))
+            .map_err(HostError::to_errno)?;
         Ok(Self { fs, store })
     }
 

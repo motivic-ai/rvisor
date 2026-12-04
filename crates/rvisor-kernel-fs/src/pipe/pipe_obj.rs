@@ -4,14 +4,13 @@ use std::sync::Mutex;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGPIPE, SigInfo};
-use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::{Task, WaitQueue};
+use rvisor_kernel_core::{HostError, LockLevel};
 use rvisor_kernel_table::{DeferredList, GlobalLock, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{TaskTables, WaitKind, WaitResult, WakeKind};
 
 use crate::abi::PollEvents;
 use crate::epoll::EpollRegistry;
-use crate::name::host_to_errno;
 
 use super::buffer::PipeRing;
 use super::{
@@ -223,7 +222,7 @@ impl Pipe {
         let entry = tasks
             .wait_table()
             .attach(self.write_wq, WakeKind::Task { task }, 0, 0, thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let guard = TaskWaitGuard::new(tasks, self.write_wq, entry);
         let result = loop {
             let ticket = tasks.prepare_wait(task);
@@ -309,7 +308,7 @@ impl Pipe {
         let entry = tasks
             .wait_table()
             .attach(self.read_wq, WakeKind::Task { task }, 0, 0, thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let guard = TaskWaitGuard::new(tasks, self.read_wq, entry);
 
         let result = loop {
@@ -456,7 +455,7 @@ impl Pipe {
         let entry = tasks
             .wait_table()
             .attach(self.write_wq, WakeKind::Task { task }, 0, 0, thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let guard = TaskWaitGuard::new(tasks, self.write_wq, entry);
 
         let result = loop {

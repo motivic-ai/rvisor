@@ -1732,39 +1732,21 @@ fn bench_dense_vs_padded_throughput() {
 mod linux_backing {
     use super::*;
     use std::ffi::CString;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{File, OpenOptions};
     use std::io::Write;
     use std::os::unix::fs::FileExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
-    use std::path::PathBuf;
 
     const PAGE_SIZE: usize = 4096;
     const PM_PRESENT: u64 = 1 << 63;
     const PM_SWAPPED: u64 = 1 << 62;
     const PM_FILE_OR_SHMEM: u64 = 1 << 61;
 
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDirGuard {
-        path: PathBuf,
-    }
-
-    impl TempDirGuard {
-        fn new(prefix: &str) -> Self {
-            let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "rvisor-spike1-{prefix}-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+    fn make_tempdir(prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-spike1-{prefix}-"))
+            .tempdir()
+            .unwrap()
     }
 
     struct MmapRegion {
@@ -1924,7 +1906,7 @@ mod linux_backing {
             "Pad/Dns"
         );
 
-        let tmp = TempDirGuard::new("clone-pages");
+        let tmp = make_tempdir("clone-pages");
         let pagemap = File::open("/proc/self/pagemap").expect("open /proc/self/pagemap");
 
         let rows = 16_384usize;
@@ -1934,7 +1916,7 @@ mod linux_backing {
         let pad_len = rows * 64; // 1024 KiB (256 pages)
 
         let write_file = |name: &str, len: usize, byte: u8| -> File {
-            let p = tmp.path.join(name);
+            let p = tmp.path().join(name);
             let mut f = OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -2027,12 +2009,12 @@ mod linux_backing {
         println!("BENCH 6: Linux Table Backing — MAP_PRIVATE + pagemap vs Chunk CoW memfd");
         println!("========================================================================");
 
-        let tmp = TempDirGuard::new("backing");
+        let tmp = make_tempdir("backing");
         let pagemap = File::open("/proc/self/pagemap").expect("open /proc/self/pagemap");
 
         // 1. Verify MADV_DONTNEED hazard (A:F8.2) empirically on this Linux kernel!
         {
-            let p = tmp.path.join("madv_check.bin");
+            let p = tmp.path().join("madv_check.bin");
             let mut f = OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -2084,7 +2066,7 @@ mod linux_backing {
         for &mb in &[4usize, 16, 64] {
             let len = mb * 1024 * 1024;
             let pages = len / PAGE_SIZE;
-            let p = tmp.path.join(format!("pm_{mb}m.bin"));
+            let p = tmp.path().join(format!("pm_{mb}m.bin"));
             let mut f = OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -2131,7 +2113,7 @@ mod linux_backing {
         let table_bytes = 16 * 1024 * 1024usize;
         let total_pages = table_bytes / PAGE_SIZE; // 4096
         let total_rows = table_bytes / 64; // 262,144 rows of 64B
-        let base_path = tmp.path.join("base_16m.bin");
+        let base_path = tmp.path().join("base_16m.bin");
         let mut base_file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -2631,7 +2613,7 @@ mod linux_backing {
         println!("BENCH 6B: Linux 6.7+ PAGEMAP_SCAN & Async UFFD-WP Incremental Dirty Tracking");
         println!("========================================================================");
 
-        let tmp = TempDirGuard::new("pmscan");
+        let tmp = make_tempdir("pmscan");
         let pagemap = File::open("/proc/self/pagemap").expect("open /proc/self/pagemap");
 
         let file_dirty_filter = PmScanFilter {
@@ -2678,7 +2660,7 @@ mod linux_backing {
         for &mb in &[4usize, 16, 64] {
             let len = mb * 1024 * 1024;
             let pages = len / PAGE_SIZE;
-            let p = tmp.path.join(format!("pms_{mb}m.bin"));
+            let p = tmp.path().join(format!("pms_{mb}m.bin"));
             let mut f = OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -2760,7 +2742,7 @@ mod linux_backing {
 
         // Check whether MAP_PRIVATE file-backed mappings accept UFFDIO_REGISTER_MODE_WP on this kernel!
         {
-            let fp = tmp.path.join("uffd_file_probe.bin");
+            let fp = tmp.path().join("uffd_file_probe.bin");
             let mut f = OpenOptions::new()
                 .create(true)
                 .read(true)

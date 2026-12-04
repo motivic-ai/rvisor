@@ -11,14 +11,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::{Dentry, FileContent, Inode};
+use rvisor_kernel_core::{HostError, host};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 
 use crate::abi::{Dirent, OpenFlags, PollEvents, SeekFrom, Stat};
 use crate::extentfs::FileContentHost;
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking};
-use crate::name::host_to_errno;
 use crate::ops::{FileKind, FileOpContext, FileOps};
 
 /// Bytes of one regular file: inline until first `mmap`, then an F3 `FileContent`
@@ -561,8 +560,8 @@ impl MemFs {
         let backing = Arc::new(MemFsBacking {
             store: Arc::clone(&store),
         });
-        let fs =
-            Filesystem::new(quiescence, thread, config, Some(backing)).map_err(host_to_errno)?;
+        let fs = Filesystem::new(quiescence, thread, config, Some(backing))
+            .map_err(HostError::to_errno)?;
         Ok(Self { fs, store })
     }
 

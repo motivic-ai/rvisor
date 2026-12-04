@@ -8,14 +8,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::{Task, WaitQueue};
+use rvisor_kernel_core::{HostError, LockLevel};
 use rvisor_kernel_table::{DeferredList, GlobalLock, Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{TaskTables, WaitKind, WaitResult, WakeKind};
 
 use crate::abi::{O_CLOEXEC, O_NONBLOCK, OpenFlags, PollEvents, Stat};
 use crate::epoll::EpollRegistry;
-use crate::name::host_to_errno;
 use crate::ops::{FileOpContext, FileOps};
 use crate::pipe::TaskWaitGuard;
 
@@ -151,7 +150,7 @@ impl EventFd {
         let entry = tasks
             .wait_table()
             .attach(self.wq, WakeKind::Task { task }, 0, 0, thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let guard = TaskWaitGuard::new(tasks, self.wq, entry);
 
         let result = loop {
@@ -235,7 +234,7 @@ impl EventFd {
         let entry = tasks
             .wait_table()
             .attach(self.wq, WakeKind::Task { task }, 0, 0, thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let guard = TaskWaitGuard::new(tasks, self.wq, entry);
 
         let result = loop {
@@ -294,7 +293,7 @@ impl EventFdStore {
             .tasks
             .wait_table()
             .create_queue(thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let efd = Arc::new(EventFd::new(id, initval, semaphore, wq));
         self.items.write().unwrap().insert(id, efd);
@@ -378,7 +377,7 @@ impl EventFdStore {
             .tasks
             .wait_table()
             .create_queue(thread)
-            .map_err(host_to_errno)?;
+            .map_err(HostError::to_errno)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let efd = Arc::new(EventFd {
             id,

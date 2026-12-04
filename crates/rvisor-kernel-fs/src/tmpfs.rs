@@ -10,13 +10,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{Dentry, Inode};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 
 use crate::abi::{S_ALLPERMS, S_IFDIR};
 use crate::fs::{CreateInodeSpec, Filesystem, FilesystemConfig, FsBacking, FsUsage};
 use crate::memfs::MemFileStore;
-use crate::name::host_to_errno;
 use crate::ops::FileKind;
 
 /// Default `tmpfs` byte cap (`64 MiB`).
@@ -260,7 +260,7 @@ impl TmpFs {
             fs_cfg,
             Some(Arc::clone(&backing) as Arc<dyn FsBacking>),
         )
-        .map_err(host_to_errno)?;
+        .map_err(HostError::to_errno)?;
 
         let root_mode = S_IFDIR | (config.root_mode & S_ALLPERMS);
         let _ = fs.update_inode_meta(fs.root_inode(), |m| {

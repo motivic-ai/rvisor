@@ -18,7 +18,7 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use core::sync::atomic::AtomicU64;
 #[cfg(target_os = "linux")]
-use persistence_common::{LinuxHostScope, linux_host};
+use persistence_common::LinuxHostScope;
 #[cfg(target_os = "linux")]
 use rvisor_kernel_core::kind::Dentry;
 #[cfg(target_os = "linux")]
@@ -521,7 +521,10 @@ fn s2_full_roundtrip_all_column_kinds_retired_gen_floor_and_unlocked_locks() {
 fn s2_linux_real_map_private_and_pagemap_scan_end_to_end() {
     let host = router_host();
     let _scope = LinuxHostScope::enter();
-    let tmp = linux_host::TempDirGuard::new("linux-e2e");
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-s2-linux-e2e-")
+        .tempdir()
+        .expect("create unique temp dir");
 
     let domain = QuiescenceDomain::new();
     let mut thread = domain.register();

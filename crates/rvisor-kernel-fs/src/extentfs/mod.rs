@@ -25,12 +25,12 @@ mod image;
 
 use crate::abi::{S_IFDIR, is_reg, is_symlink};
 use crate::fs::{Filesystem, FilesystemConfig, FsBacking};
-use crate::name::host_to_errno;
 use crate::ops::FileKind;
 use backing::{ExtentFsBacking, OverlayInodeMeta, OverlayState};
 use core::sync::atomic::AtomicU64;
 use file::{ExtentFileHandle, ExtentFsCounters, validate_base_ino};
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{FileContent, Inode};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
@@ -124,7 +124,7 @@ impl ExtentFs {
             fs_cfg,
             Some(Arc::clone(&backing) as Arc<dyn FsBacking>),
         )
-        .map_err(host_to_errno)?;
+        .map_err(HostError::to_errno)?;
 
         // Ensure overlay `mkdir`/`symlink` auto-allocated inodes never collide with image-local IDs.
         fs.ensure_next_ino_at_least(OVERLAY_INO_BASE);
