@@ -10,7 +10,7 @@
 //!   if at least one execute bit (`0o111`) is set.
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_task::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FSETID, CapSets};
+use rvisor_kernel_task::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CapSets};
 
 use crate::abi::is_dir;
 use crate::walk::LookupFlags;
@@ -29,25 +29,28 @@ pub struct DacCred {
     pub fsgid: u32,
     pub cap_dac_override: bool,
     pub cap_dac_read_search: bool,
+    pub cap_fowner: bool,
     pub cap_fsetid: bool,
 }
 
 impl DacCred {
-    /// Privileged root caller with full DAC and `CAP_FSETID` capabilities.
+    /// Privileged root caller with full DAC, `CAP_FOWNER`, and `CAP_FSETID` capabilities.
     pub const ROOT: Self = Self {
         fsuid: 0,
         fsgid: 0,
         cap_dac_override: true,
         cap_dac_read_search: true,
+        cap_fowner: true,
         cap_fsetid: true,
     };
 
-    /// Root caller (`uid=0, gid=0`) with both DAC override capabilities dropped.
+    /// Root caller (`uid=0, gid=0`) with DAC, `CAP_FOWNER`, and `CAP_FSETID` capabilities dropped.
     pub const NO_DAC_CAPS: Self = Self {
         fsuid: 0,
         fsgid: 0,
         cap_dac_override: false,
         cap_dac_read_search: false,
+        cap_fowner: false,
         cap_fsetid: false,
     };
 
@@ -65,6 +68,7 @@ impl DacCred {
             fsgid,
             cap_dac_override: caps.has_effective(CAP_DAC_OVERRIDE),
             cap_dac_read_search: caps.has_effective(CAP_DAC_READ_SEARCH),
+            cap_fowner: caps.has_effective(CAP_FOWNER),
             cap_fsetid: caps.has_effective(CAP_FSETID),
         }
     }
@@ -122,7 +126,7 @@ impl DacCred {
     }
 
     /// Linux `check_sticky` (`fs/namei.c`): when `S_ISVTX` is set on `dir_mode`, only the
-    /// directory owner, the entry owner, or a privileged caller may unlink, rmdir, or
+    /// directory owner, the entry owner, or a caller with `CAP_FOWNER` may unlink, rmdir, or
     /// rename/replace/exchange the entry.
     #[inline]
     pub const fn check_sticky(
@@ -134,7 +138,7 @@ impl DacCred {
         if (dir_mode & crate::abi::S_ISVTX) == 0 {
             return Ok(());
         }
-        if self.cap_dac_override || self.fsuid == dir_uid || self.fsuid == entry_uid {
+        if self.cap_fowner || self.fsuid == dir_uid || self.fsuid == entry_uid {
             return Ok(());
         }
         Err(Errno::EPERM)

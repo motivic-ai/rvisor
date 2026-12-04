@@ -5,7 +5,7 @@
 mod ipc_devfs_common;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_fs::{DacCred, OpenFlags, RENAME_EXCHANGE, S_ISVTX};
+use rvisor_kernel_fs::{DacCred, OpenFlags, RENAME_EXCHANGE, RENAME_NOREPLACE, S_ISVTX};
 
 use ipc_devfs_common::TestEnv;
 
@@ -15,6 +15,7 @@ const fn unprivileged(uid: u32) -> DacCred {
         fsgid: uid,
         cap_dac_override: false,
         cap_dac_read_search: false,
+        cap_fowner: false,
         cap_fsetid: false,
     }
 }
@@ -240,5 +241,138 @@ fn sticky_dir_blocks_non_owner_cross_dir_rename_and_exchange() {
     assert_eq!(
         env.vfs.stat(&env.thread, env.fs_ctx, b"/sticky/alice_file"),
         Err(Errno::ENOENT)
+    );
+}
+
+#[test]
+fn sticky_dir_uses_cap_fowner_and_noreplace_returns_eexist() {
+    let env = TestEnv::new();
+
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/sticky", 0o777)
+        .unwrap();
+    env.vfs
+        .chmod(&env.thread, env.fs_ctx, b"/sticky", 0o1777)
+        .unwrap();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/dest", 0o777)
+        .unwrap();
+    env.vfs
+        .chmod(&env.thread, env.fs_ctx, b"/dest", 0o777)
+        .unwrap();
+
+    let fd_a = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/sticky/alice",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o666,
+        )
+        .unwrap();
+    env.vfs.close(&env.thread, &env.fds, fd_a).unwrap();
+    env.vfs
+        .chown(
+            &env.thread,
+            env.fs_ctx,
+            b"/sticky/alice",
+            Some(1000),
+            Some(1000),
+            false,
+        )
+        .unwrap();
+
+    let fd_b = env
+        .vfs
+        .open(
+            &env.thread,
+            env.fs_ctx,
+            &env.fds,
+            b"/dest/bob",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o666,
+        )
+        .unwrap();
+    env.vfs.close(&env.thread, &env.fds, fd_b).unwrap();
+    env.vfs
+        .chown(
+            &env.thread,
+            env.fs_ctx,
+            b"/dest/bob",
+            Some(2000),
+            Some(2000),
+            false,
+        )
+        .unwrap();
+
+    let bob_dac_only = DacCred {
+        cap_dac_override: true,
+        ..unprivileged(2000)
+    };
+    let bob_fowner = DacCred {
+        cap_fowner: true,
+        ..unprivileged(2000)
+    };
+
+    // 1. RENAME_NOREPLACE against an existing entry in a sticky dir returns EEXIST (not EPERM).
+    let err = env
+        .vfs
+        .rename_at_with_cred(
+            &env.thread,
+            env.fs_ctx,
+            None,
+            b"/dest/bob",
+            None,
+            b"/sticky/alice",
+            RENAME_NOREPLACE,
+            unprivileged(2000),
+        )
+        .unwrap_err();
+    assert_eq!(err, Errno::EEXIST);
+
+    // 2. CAP_DAC_OVERRIDE alone (without CAP_FOWNER) does NOT bypass S_ISVTX.
+    let err = env
+        .vfs
+        .rename_at_with_cred(
+            &env.thread,
+            env.fs_ctx,
+            None,
+            b"/sticky/alice",
+            None,
+            b"/dest/stolen",
+            0,
+            bob_dac_only,
+        )
+        .unwrap_err();
+    assert_eq!(err, Errno::EPERM);
+    assert_eq!(
+        env.vfs
+            .unlink_with_cred(&env.thread, env.fs_ctx, b"/sticky/alice", bob_dac_only),
+        Err(Errno::EPERM)
+    );
+
+    // 3. CAP_FOWNER (even without CAP_DAC_OVERRIDE) DOES override S_ISVTX on 0o1777.
+    env.vfs
+        .rename_at_with_cred(
+            &env.thread,
+            env.fs_ctx,
+            None,
+            b"/sticky/alice",
+            None,
+            b"/dest/moved_by_fowner",
+            0,
+            bob_fowner,
+        )
+        .unwrap();
+    assert_eq!(
+        env.vfs.stat(&env.thread, env.fs_ctx, b"/sticky/alice"),
+        Err(Errno::ENOENT)
+    );
+    assert!(
+        env.vfs
+            .stat(&env.thread, env.fs_ctx, b"/dest/moved_by_fowner")
+            .is_ok()
     );
 }

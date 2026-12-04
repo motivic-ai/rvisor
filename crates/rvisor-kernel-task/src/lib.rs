@@ -62,8 +62,8 @@ pub mod wait;
 pub mod wait_queue;
 
 pub use caps::{
-    CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FSETID, CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN,
-    CAP_SYS_NICE, CapSets, TaskCaps,
+    CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_FULL_SET, CAP_LAST_CAP,
+    CAP_SYS_ADMIN, CAP_SYS_NICE, CapSets, TaskCaps,
 };
 pub use clock::{
     ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, VvarClockSource,
