@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTRAP, SIGTSTP,
-    SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, SigInfo, SigSet,
+    KernelSigAction, SI_KERNEL, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTERM,
+    SIGTRAP, SIGTSTP, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, SigInfo, SigSet,
 };
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
@@ -2153,4 +2153,121 @@ fn ptrace_substitute_signal_mixed_masks_and_exec_cleanup() {
     }
 
     tasks.exit_task(tracer.owner, 0, &thread);
+}
+
+#[test]
+fn pdeathsig_delivers_on_parent_exit_and_non_last_parent_thread_exit() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+
+    // 1. Single-threaded parent exits: child with pdeathsig receives it with SI_KERNEL;
+    //    child whose pdeathsig was cleared to 0 does not; grandchild (not inherited) does not.
+    let parent = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let child_sig = tasks
+        .fork_process(&parent.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let child_cleared = tasks
+        .fork_process(&parent.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    tasks.set_pdeathsig(child_sig.task, SIGUSR1).unwrap();
+    tasks.set_pdeathsig(child_cleared.task, SIGUSR2).unwrap();
+    tasks.set_pdeathsig(child_cleared.task, 0).unwrap();
+    let grandchild = tasks
+        .fork_process(&child_sig.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    assert_eq!(
+        tasks.pdeathsig(grandchild.task),
+        0,
+        "pdeathsig must be cleared in child on fork"
+    );
+
+    let exit_res = tasks.exit_task_with_status(parent.owner, ExitStatus::Normal(0), &thread);
+    assert_eq!(exit_res.pdeathsig_signaled, vec![child_sig.thread_group]);
+    let delivered = tasks
+        .dequeue_deliverable_signal(&child_sig.owner, &thread)
+        .expect("child with pdeathsig must receive SIGUSR1 when parent exits");
+    assert_eq!(delivered.signo, SIGUSR1);
+    assert_eq!(delivered.info.code, SI_KERNEL);
+    assert!(
+        tasks
+            .dequeue_deliverable_signal(&child_cleared.owner, &thread)
+            .is_none(),
+        "child with cleared pdeathsig must not be signaled"
+    );
+    assert!(
+        tasks
+            .dequeue_deliverable_signal(&grandchild.owner, &thread)
+            .is_none(),
+        "grandchild must not inherit parent's pdeathsig"
+    );
+
+    // 2. Multi-threaded parent: non-last parent thread exits -> its child gets pdeathsig
+    //    immediately even though the parent thread group is still alive!
+    let mt_parent = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let mt_worker = tasks
+        .clone_thread_with_options(&mt_parent.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let mt_child = tasks
+        .fork_process(&mt_worker.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    tasks.set_pdeathsig(mt_child.task, SIGTERM).unwrap();
+
+    let worker_exit = tasks.exit_task_with_status(mt_worker.owner, ExitStatus::Normal(0), &thread);
+    assert!(!worker_exit.was_last_in_group);
+    assert_eq!(worker_exit.pdeathsig_signaled, vec![mt_child.thread_group]);
+    let delivered2 = tasks
+        .dequeue_deliverable_signal(&mt_child.owner, &thread)
+        .expect("child must receive pdeathsig when its creating parent thread exits");
+    assert_eq!(delivered2.signo, SIGTERM);
+    assert_eq!(delivered2.info.code, SI_KERNEL);
+
+    tasks.exit_task(mt_child.owner, 0, &thread);
+    tasks.exit_task(mt_parent.owner, 0, &thread);
+    tasks.exit_task(grandchild.owner, 0, &thread);
+    tasks.exit_task(child_cleared.owner, 0, &thread);
+    tasks.exit_task(child_sig.owner, 0, &thread);
+    tasks.exit_task(init.owner, 0, &thread);
+}
+
+#[test]
+fn cpu_affinity_set_get_and_fork_clone_inheritance() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+
+    assert_eq!(tasks.cpu_affinity(init.task), 0);
+    tasks.set_cpu_affinity(init.task, 0b101).unwrap();
+    assert_eq!(tasks.cpu_affinity(init.task), 0b101);
+
+    let forked = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    assert_eq!(tasks.cpu_affinity(forked.task), 0b101);
+
+    let cloned = tasks
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    assert_eq!(tasks.cpu_affinity(cloned.task), 0b101);
+
+    tasks.set_cpu_affinity(forked.task, 0b001).unwrap();
+    assert_eq!(tasks.cpu_affinity(forked.task), 0b001);
+    assert_eq!(tasks.cpu_affinity(init.task), 0b101);
+
+    assert_eq!(
+        tasks.set_cpu_affinity(Handle::INVALID, 1),
+        Err(Errno::ESRCH)
+    );
+
+    tasks.exit_task(cloned.owner, 0, &thread);
+    tasks.exit_task(forked.owner, 0, &thread);
+    tasks.exit_task(init.owner, 0, &thread);
 }

@@ -2630,3 +2630,184 @@ fn ret_of(o: SyscallOutcome) -> u64 {
         other => panic!("expected a return value, got {other:?}"),
     }
 }
+
+#[test]
+fn prctl_pdeathsig_validation_clearing_and_parent_exit_delivery() {
+    const PR_SET_PDEATHSIG: u64 = 1;
+    const PR_GET_PDEATHSIG: u64 = 2;
+    for arch in ARCHES {
+        let mut env = new_env(arch);
+        let buf = map_rw(&env, PAGE_U64);
+
+        // Out-of-range signal numbers (including high-32-bit values) are rejected.
+        for bad in [65u64, u64::MAX, (1u64 << 32) | 9] {
+            assert_eq!(
+                call(&mut env, "prctl", a(&[PR_SET_PDEATHSIG, bad])),
+                err(Errno::EINVAL)
+            );
+        }
+        assert_eq!(
+            call(&mut env, "prctl", a(&[PR_GET_PDEATHSIG, 0])),
+            err(Errno::EFAULT)
+        );
+
+        // Set, read back, and clear with 0.
+        assert_eq!(
+            call(&mut env, "prctl", a(&[PR_SET_PDEATHSIG, SIGUSR1 as u64])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "prctl", a(&[PR_GET_PDEATHSIG, buf])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(u32_at(&env, buf), SIGUSR1 as u32);
+        assert_eq!(
+            call(&mut env, "prctl", a(&[PR_SET_PDEATHSIG, 0])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(
+            call(&mut env, "prctl", a(&[PR_GET_PDEATHSIG, buf])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(u32_at(&env, buf), 0);
+
+        // Fork child, configure pdeathsig on child via prctl, then exit parent -> child gets signal.
+        let parent = env
+            .tasks
+            .fork_process(
+                env.owner.as_ref().unwrap(),
+                rvisor_kernel_task::ForkOptions::default(),
+                &env.thread,
+            )
+            .unwrap();
+        let mut child = env
+            .tasks
+            .fork_process(
+                &parent.owner,
+                rvisor_kernel_task::ForkOptions::default(),
+                &env.thread,
+            )
+            .unwrap();
+        {
+            let mut ctx = SyscallCtx {
+                mm: &env.mm,
+                tasks: &env.tasks,
+                owner: &mut child.owner,
+                thread_group: child.thread_group,
+                address_space: env.as_handle,
+                thread: &mut env.thread,
+                deferred: &mut env.deferred,
+                syscall_nr: 0,
+                orig_arg0: 0,
+                fp_restored: false,
+                fp_xstate: None,
+                vfs: None,
+                fd_table: None,
+                fs_ctx: None,
+                net: None,
+                kernel: None,
+            };
+            assert_eq!(
+                dispatch(&mut ctx, "prctl", a(&[PR_SET_PDEATHSIG, SIGUSR2 as u64])),
+                SyscallOutcome::Return(0)
+            );
+        }
+        let exit_res = env.tasks.exit_task_with_status(
+            parent.owner,
+            rvisor_kernel_task::ExitStatus::Normal(0),
+            &env.thread,
+        );
+        assert_eq!(exit_res.pdeathsig_signaled, vec![child.thread_group]);
+        assert!(
+            env.tasks
+                .pending_signals(&child.owner, &env.thread)
+                .contains(SIGUSR2)
+        );
+
+        env.tasks.exit_task(child.owner, 0, &env.thread);
+        env.teardown();
+    }
+}
+
+#[test]
+fn sched_affinity_round_trip_errors_and_fork_inheritance() {
+    for arch in ARCHES {
+        let mut env = new_env(arch);
+        let buf = map_rw(&env, PAGE_U64);
+
+        // Default mask is online CPU 0 (0b1).
+        assert_eq!(
+            call(&mut env, "sched_getaffinity", a(&[0, 8, buf])),
+            SyscallOutcome::Return(8)
+        );
+        assert_eq!(u64_at(&env, buf), 1);
+
+        // Empty intersection with online CPUs -> EINVAL.
+        write(&env, buf, &0b10u64.to_le_bytes());
+        assert_eq!(
+            call(&mut env, "sched_setaffinity", a(&[0, 8, buf])),
+            err(Errno::EINVAL)
+        );
+        // Missing / negative PID -> ESRCH.
+        write(&env, buf, &1u64.to_le_bytes());
+        assert_eq!(
+            call(&mut env, "sched_setaffinity", a(&[-1i64 as u64, 8, buf])),
+            err(Errno::ESRCH)
+        );
+        assert_eq!(
+            call(&mut env, "sched_setaffinity", a(&[999_999, 8, buf])),
+            err(Errno::ESRCH)
+        );
+        assert_eq!(
+            call(&mut env, "sched_getaffinity", a(&[-1i64 as u64, 8, buf])),
+            err(Errno::ESRCH)
+        );
+        // Invalid user pointer -> EFAULT.
+        assert_eq!(
+            call(&mut env, "sched_setaffinity", a(&[0, 8, 0])),
+            err(Errno::EFAULT)
+        );
+        assert_eq!(
+            call(&mut env, "sched_getaffinity", a(&[0, 8, 0])),
+            err(Errno::EFAULT)
+        );
+
+        // Setting a superset mask intersects with online CPUs and persists on the task.
+        write(&env, buf, &0b111u64.to_le_bytes());
+        assert_eq!(
+            call(&mut env, "sched_setaffinity", a(&[0, 8, buf])),
+            SyscallOutcome::Return(0)
+        );
+        assert_eq!(env.tasks.cpu_affinity(env.task), 1);
+        write(&env, buf, &0u64.to_le_bytes());
+        assert_eq!(
+            call(&mut env, "sched_getaffinity", a(&[0, 8, buf])),
+            SyscallOutcome::Return(8)
+        );
+        assert_eq!(u64_at(&env, buf), 1);
+
+        // Forked child inherits affinity and can be queried/updated by TID.
+        let child = env
+            .tasks
+            .fork_process(
+                env.owner.as_ref().unwrap(),
+                rvisor_kernel_task::ForkOptions::default(),
+                &env.thread,
+            )
+            .unwrap();
+        assert_eq!(env.tasks.cpu_affinity(child.task), 1);
+        write(&env, buf, &0u64.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut env,
+                "sched_getaffinity",
+                a(&[u64::from(child.tid), 8, buf]),
+            ),
+            SyscallOutcome::Return(8)
+        );
+        assert_eq!(u64_at(&env, buf), 1);
+
+        env.tasks.exit_task(child.owner, 0, &env.thread);
+        env.teardown();
+    }
+}

@@ -408,6 +408,9 @@ pub struct ExitTaskResult {
     /// Tracee thread groups queued `SIGKILL` because this exiting tracer had
     /// `PTRACE_O_EXITKILL` set on them (caller should kick their vCPUs).
     pub exitkill_signaled: Vec<Handle<ThreadGroup>>,
+    /// Child thread groups queued their configured `PR_SET_PDEATHSIG` signal
+    /// because this exiting task was their parent (caller should kick their vCPUs).
+    pub pdeathsig_signaled: Vec<Handle<ThreadGroup>>,
 }
 
 /// Child status returned by [`TaskTables::wait_for_child`].
@@ -508,6 +511,7 @@ impl TaskTables {
         let mut spawned = self.clone_thread(tg, blocked, thread, handles)?;
         self.set_comm(spawned.task, &self.comm(parent_task));
         self.set_task_identity_flags(spawned.task, self.task_identity_flags(parent_task));
+        let _ = self.set_cpu_affinity(spawned.task, self.cpu_affinity(parent_task));
         let _ = self.set_caps(spawned.task, self.caps(parent_task));
         self.set_task_credentials_by_handle(spawned.task, self.task_credentials(parent_owner));
         self.set_task_groups_by_handle(spawned.task, self.task_groups(parent_task));
@@ -595,6 +599,7 @@ impl TaskTables {
         )?;
         self.set_comm(spawned.task, &self.comm(parent_task));
         self.set_task_identity_flags(spawned.task, self.task_identity_flags(parent_task));
+        let _ = self.set_cpu_affinity(spawned.task, self.cpu_affinity(parent_task));
         let _ = self.set_caps(spawned.task, self.caps(parent_task));
         self.set_task_credentials_by_handle(spawned.task, self.task_credentials(parent_owner));
         self.set_task_groups_by_handle(spawned.task, self.task_groups(parent_task));
@@ -746,6 +751,7 @@ impl TaskTables {
                 group_exited: false,
                 orphaned_pgrp_signaled: false,
                 exitkill_signaled: Vec::new(),
+                pdeathsig_signaled: Vec::new(),
             };
         };
         let tg = meta.thread_group;
@@ -781,6 +787,7 @@ impl TaskTables {
         let mut auto_reap_sh = Handle::INVALID;
         let mut auto_reaped = false;
         let mut ptrace_exit_tracees: Vec<(Handle<ThreadGroup>, bool)> = Vec::new();
+        let mut pdeathsig_children: Vec<Handle<ThreadGroup>> = Vec::new();
 
         let last_in_group = {
             let mut pt_guard = self.process_tree_lock.write();
@@ -927,6 +934,14 @@ impl TaskTables {
                         };
                         if self.is_alive_locked(&pt_guard, child) {
                             consider(c_links.pgid);
+                            if let Some(child_lc) =
+                                self.tg_lifecycle
+                                    .read_with(&pt_guard, &self.thread_groups, child)
+                                && (child_lc.parent_task == task
+                                    || !child_lc.parent_task.is_valid())
+                            {
+                                pdeathsig_children.push(child);
+                            }
                         }
                         child = c_links.sibling_links.next;
                     }
@@ -1089,6 +1104,36 @@ impl TaskTables {
                 }
                 true
             } else {
+                // Linux `PR_SET_PDEATHSIG` triggers when the parent thread exits, even if
+                // sibling threads remain in the parent thread group.
+                if let Some(ex_links) = self
+                    .tg_tree
+                    .read_with(&pt_guard, &self.thread_groups, tg)
+                    .copied()
+                {
+                    let mut child = ex_links.children.head;
+                    while child.is_valid() {
+                        let Some(c_links) = self
+                            .tg_tree
+                            .read_with(&pt_guard, &self.thread_groups, child)
+                            .copied()
+                        else {
+                            break;
+                        };
+                        if self.is_alive_locked(&pt_guard, child)
+                            && let Some(child_lc) = self.tg_lifecycle.write_with(
+                                &mut pt_guard,
+                                &self.thread_groups,
+                                child,
+                            )
+                            && child_lc.parent_task == task
+                        {
+                            child_lc.parent_task = Handle::INVALID;
+                            pdeathsig_children.push(child);
+                        }
+                        child = c_links.sibling_links.next;
+                    }
+                }
                 if let Some(stop_sig) = stop_completed_sig {
                     parent_stop_notify =
                         self.record_group_stop_report_locked(&mut pt_guard, tg, stop_sig, thread);
@@ -1147,6 +1192,34 @@ impl TaskTables {
             }
             self.ptrace_resume_group(tracee_tg);
         }
+        // Deliver configured `PR_SET_PDEATHSIG` signals to surviving children of this task.
+        let mut pdeathsig_signaled = Vec::new();
+        for child_tg in pdeathsig_children {
+            let Some(members) = self.thread_group_tasks(child_tg) else {
+                continue;
+            };
+            let mut sent_sigs: Vec<i32> = Vec::new();
+            for member in members {
+                let sig = self.pdeathsig(member);
+                if sig > 0 && !sent_sigs.contains(&sig) {
+                    sent_sigs.push(sig);
+                }
+            }
+            let mut queued_any = false;
+            for sig in sent_sigs {
+                let info = SigInfo {
+                    signo: sig,
+                    code: SI_KERNEL,
+                    ..SigInfo::default()
+                };
+                if self.queue_group_signal(child_tg, sig, info, thread).is_ok() {
+                    queued_any = true;
+                }
+            }
+            if queued_any {
+                pdeathsig_signaled.push(child_tg);
+            }
+        }
 
         ExitTaskResult {
             task,
@@ -1161,6 +1234,7 @@ impl TaskTables {
             group_exited,
             orphaned_pgrp_signaled,
             exitkill_signaled,
+            pdeathsig_signaled,
         }
     }
 

@@ -455,6 +455,7 @@ pub struct TaskSnapshot {
     pub tgid: u32,
     pub comm: [u8; TASK_COMM_LEN],
     pub pdeathsig: i32,
+    pub cpu_affinity: u64,
     pub resources: TaskResourceIds,
     pub general_regs: TaskGeneralRegs,
     pub fp_state: TaskFpState,
@@ -1048,6 +1049,7 @@ impl TaskTreeSnapshot {
             put_u32(&mut out, task.tgid);
             out.extend_from_slice(&task.comm);
             put_i32(&mut out, task.pdeathsig);
+            put_u64(&mut out, task.cpu_affinity);
             put_u32(&mut out, task.resources.address_space_id);
             put_u32(&mut out, task.resources.fs_context_id);
             put_u32(&mut out, task.resources.fd_table_id);
@@ -1157,7 +1159,7 @@ impl TaskTreeSnapshot {
         // BEFORE calling `Vec::with_capacity`.
         const MIN_SH_BYTES: usize = 8;
         const MIN_TG_BYTES: usize = 20 + 4 + 16 + RLIM_NLIMITS * 16 + 12;
-        const MIN_TASK_BYTES: usize = 40 + 288 + 528 + 1 + 72 + 128 + 4 + 32 + 4 + 4;
+        const MIN_TASK_BYTES: usize = 48 + 288 + 528 + 1 + 72 + 128 + 4 + 32 + 4 + 4;
         const SIGACTION_BYTES: usize = 36;
         const SIGINFO_BYTES: usize = 124;
 
@@ -1327,6 +1329,7 @@ impl TaskTreeSnapshot {
             let tgid = r.take_u32()?;
             let comm = r.take_array::<TASK_COMM_LEN>()?;
             let pdeathsig = r.take_i32()?;
+            let cpu_affinity = r.take_u64()?;
             let resources = TaskResourceIds {
                 address_space_id: r.take_u32()?,
                 fs_context_id: r.take_u32()?,
@@ -1469,6 +1472,7 @@ impl TaskTreeSnapshot {
                 tgid,
                 comm,
                 pdeathsig,
+                cpu_affinity,
                 resources,
                 general_regs,
                 fp_state,
@@ -1523,6 +1527,7 @@ struct PendingTaskCapture {
     tgid: u32,
     comm: [u8; TASK_COMM_LEN],
     pdeathsig: i32,
+    cpu_affinity: u64,
     handles: TaskHandleSet,
     general_regs: TaskGeneralRegs,
     fp_state: TaskFpState,
@@ -1917,6 +1922,7 @@ impl TaskTables {
                         tgid: meta.tgid,
                         comm: self.comm(cur),
                         pdeathsig: self.pdeathsig(cur),
+                        cpu_affinity: self.cpu_affinity(cur),
                         handles: self.task_handles(thread, cur).unwrap_or_default(),
                         general_regs,
                         fp_state,
@@ -1982,6 +1988,7 @@ impl TaskTables {
                     tgid: pt.tgid,
                     comm: pt.comm,
                     pdeathsig: pt.pdeathsig,
+                    cpu_affinity: pt.cpu_affinity,
                     resources,
                     general_regs: pt.general_regs,
                     fp_state: pt.fp_state,
@@ -2296,6 +2303,7 @@ fn restore_task_fields(
     let task = owner.handle();
     tables.set_comm(task, &snap.comm);
     tables.set_pdeathsig(task, snap.pdeathsig)?;
+    tables.set_cpu_affinity(task, snap.cpu_affinity)?;
     tables.set_task_credentials(owner, snap.credentials);
     tables.set_task_groups(owner, snap.groups.clone());
     *tables.general_regs_mut(owner) = snap.general_regs;

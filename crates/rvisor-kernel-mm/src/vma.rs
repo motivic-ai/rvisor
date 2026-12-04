@@ -343,6 +343,27 @@ impl VmaIndex {
         out
     }
 
+    /// Set or clear [`MappingFlags::DONTFORK`] on every entry strictly within `[start, end)`.
+    pub(crate) fn set_dontfork_in_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        dontfork: bool,
+    ) -> Vec<VmaEntry> {
+        let r = self.overlapping_range(start, end);
+        let mut out = Vec::with_capacity(r.len());
+        for entry in &mut self.entries[r] {
+            debug_assert!(entry.start >= start && entry.end <= end);
+            entry.flags = if dontfork {
+                entry.flags.union(MappingFlags::DONTFORK)
+            } else {
+                entry.flags.without(MappingFlags::DONTFORK)
+            };
+            out.push(*entry);
+        }
+        out
+    }
+
     /// Attach `origin` to the VMA matching exact `[start, end)` (snapshot restore),
     /// recording any additive `offset_bias` needed when the restored backing starts at a
     /// smaller offset than `saved_file_offset` (e.g. a lazy private snapshot backing at 0).

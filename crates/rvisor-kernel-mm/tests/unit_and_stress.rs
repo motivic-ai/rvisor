@@ -16,8 +16,8 @@ use rvisor_kernel_arch::{AddressRange, AddressSpaceLayout, ArchKind, Regs};
 use rvisor_kernel_core::{Access, Exit, Platform, PlatformCaps, Prot, VcpuConfig, VcpuId};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{
-    FaultError, FaultResolution, MappingKind, MmConfig, MmError, MmManager, TrampolineConfig,
-    VdsoConfig, X86_64_SIGRETURN_TRAMPOLINE,
+    FaultError, FaultResolution, Madvise, MappingFlags, MappingKind, MmConfig, MmError, MmManager,
+    TrampolineConfig, VdsoConfig, X86_64_SIGRETURN_TRAMPOLINE,
 };
 use rvisor_kernel_table::{QuiescenceDomain, TableSet};
 
@@ -1420,6 +1420,172 @@ fn prot_write_only_readable_anonymous_cow_and_mprotect() {
     mm.destroy_address_space(&thread, child2).unwrap();
     mm.destroy_address_space(&thread, child).unwrap();
     mm.destroy_address_space(&thread, parent).unwrap();
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
+}
+
+#[test]
+fn madvise_dontfork_and_dofork_split_fork_cow_and_errors() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let parent = mm.create_address_space(&thread).unwrap();
+    let rw = Prot::READ.union(Prot::WRITE);
+
+    let base = 0x0000_0000_3000_0000u64;
+    mm.mmap_anonymous(
+        &thread,
+        parent,
+        base,
+        3 * PAGE_U64,
+        rw,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm.write_guest_u64(parent, base, 0x1111_1111_1111_1111)
+        .unwrap();
+    mm.write_guest_u64(parent, base + PAGE_U64, 0x2222_2222_2222_2222)
+        .unwrap();
+    mm.write_guest_u64(parent, base + 2 * PAGE_U64, 0x3333_3333_3333_3333)
+        .unwrap();
+
+    // Also map a MAP_SHARED anonymous VMA and mark it whole-VMA DONTFORK.
+    let shared_base = base + 8 * PAGE_U64;
+    mm.mmap_anonymous(
+        &thread,
+        parent,
+        shared_base,
+        PAGE_U64,
+        rw,
+        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm.write_guest_u64(parent, shared_base, 0x4444_4444_4444_4444)
+        .unwrap();
+
+    // Mark the middle page of the 3-page private VMA and the entire shared VMA DONTFORK.
+    mm.madvise(
+        &thread,
+        parent,
+        base + PAGE_U64,
+        PAGE_U64,
+        Madvise::DontFork,
+    )
+    .unwrap();
+    mm.madvise(&thread, parent, shared_base, PAGE_U64, Madvise::DontFork)
+        .unwrap();
+
+    // Verify VMA split and DONTFORK flags on parent.
+    let vmas = mm.list_vmas(parent).unwrap();
+    let mid_vma = vmas
+        .iter()
+        .find(|v| v.start == base + PAGE_U64 && v.end == base + 2 * PAGE_U64)
+        .expect("middle page must be split into its own VMA");
+    assert!(mid_vma.flags.contains(MappingFlags::DONTFORK));
+    let left_vma = vmas
+        .iter()
+        .find(|v| v.start == base && v.end == base + PAGE_U64)
+        .expect("left VMA present");
+    assert!(!left_vma.flags.contains(MappingFlags::DONTFORK));
+    let right_vma = vmas
+        .iter()
+        .find(|v| v.start == base + 2 * PAGE_U64 && v.end == base + 3 * PAGE_U64)
+        .expect("right VMA present");
+    assert!(!right_vma.flags.contains(MappingFlags::DONTFORK));
+
+    // Fork: child inherits pages 0 and 2, but NOT page 1 or shared_base.
+    let child = mm.fork_cow(&thread, parent).unwrap();
+    assert_eq!(
+        mm.read_guest_u64(child, base).unwrap(),
+        0x1111_1111_1111_1111
+    );
+    assert_eq!(
+        mm.read_guest_u64(child, base + 2 * PAGE_U64).unwrap(),
+        0x3333_3333_3333_3333
+    );
+    assert_eq!(
+        mm.handle_fault(child, base + PAGE_U64, Access::READ),
+        Err(FaultError::map_error(base + PAGE_U64))
+    );
+    assert_eq!(
+        mm.backing_slice_for_page(child, base + PAGE_U64).unwrap(),
+        None
+    );
+    assert_eq!(
+        mm.handle_fault(child, shared_base, Access::READ),
+        Err(FaultError::map_error(shared_base))
+    );
+    assert_eq!(mm.backing_slice_for_page(child, shared_base).unwrap(), None);
+
+    // Parent retains its DONTFORK pages untouched and with refcount 1 (not shared with child).
+    assert_eq!(
+        mm.read_guest_u64(parent, base + PAGE_U64).unwrap(),
+        0x2222_2222_2222_2222
+    );
+    assert_eq!(
+        mm.read_guest_u64(parent, shared_base).unwrap(),
+        0x4444_4444_4444_4444
+    );
+    let mid_slice = mm
+        .backing_slice_for_page(parent, base + PAGE_U64)
+        .unwrap()
+        .expect("parent middle page still backed");
+    assert_eq!(
+        pool.page_refcount(mid_slice.extent, mid_slice.start_page),
+        1
+    );
+
+    // MADV_DOFORK restores inheritance for subsequent forks.
+    mm.madvise(&thread, parent, base + PAGE_U64, PAGE_U64, Madvise::DoFork)
+        .unwrap();
+    let child2 = mm.fork_cow(&thread, parent).unwrap();
+    assert_eq!(
+        mm.read_guest_u64(child2, base + PAGE_U64).unwrap(),
+        0x2222_2222_2222_2222
+    );
+    assert_eq!(
+        mm.handle_fault(child2, shared_base, Access::READ),
+        Err(FaultError::map_error(shared_base))
+    );
+
+    // Validation & error cases.
+    assert_eq!(
+        mm.madvise(&thread, parent, base + 1, PAGE_U64, Madvise::DontFork),
+        Err(MmError::InvalidArgument)
+    );
+    assert_eq!(
+        mm.madvise(
+            &thread,
+            parent,
+            mm.layout().sigreturn_trampoline_page,
+            PAGE_U64,
+            Madvise::DontFork,
+        ),
+        Err(MmError::RuleH2Violation)
+    );
+    assert_eq!(
+        mm.madvise(
+            &thread,
+            parent,
+            base + 4 * PAGE_U64,
+            PAGE_U64,
+            Madvise::DontFork,
+        ),
+        Err(MmError::NotMapped)
+    );
+    assert_eq!(
+        mm.madvise(&thread, parent, base, 0, Madvise::DontFork),
+        Ok(())
+    );
+
+    mm.destroy_address_space(&thread, child2).unwrap();
+    mm.destroy_address_space(&thread, child).unwrap();
+    mm.destroy_address_space(&thread, parent).unwrap();
+    drop(thread);
     drop(mm);
     assert_eq!(pool.live_frames(), 0);
 }

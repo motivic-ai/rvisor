@@ -16,6 +16,17 @@ use crate::{RestartKind, SyscallCtx, SyscallOutcome};
 /// the `ProcFsConfig` default until the warden plumbs a configured count.
 pub(crate) const SANDBOX_NR_CPUS: u32 = 1;
 
+/// Bitmask of online CPUs for `nr_cpus` (`1..=64`).
+pub(crate) const fn online_cpu_mask(nr_cpus: u32) -> u64 {
+    if nr_cpus >= 64 {
+        u64::MAX
+    } else if nr_cpus == 0 {
+        0
+    } else {
+        (1u64 << nr_cpus) - 1
+    }
+}
+
 /// Guest memory reported by `sysinfo`; matches the `ProcFsConfig` default.
 pub(crate) const SANDBOX_TOTAL_RAM: u64 = 512 * 1024 * 1024;
 

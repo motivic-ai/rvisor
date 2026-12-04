@@ -1,12 +1,11 @@
 //! `prctl(2)` — `PR_SET_NAME`/`PR_GET_NAME`, `PR_SET_PDEATHSIG`/`PR_GET_PDEATHSIG`,
-//! `PR_SET_DUMPABLE`/`PR_GET_DUMPABLE` and `PR_SET_CHILD_SUBREAPER`/
-//! `PR_GET_CHILD_SUBREAPER`; every other option is `EINVAL`.
-//!
-//! The parent-death signal is recorded but not yet sent when the parent exits.
+//! `PR_SET_DUMPABLE`/`PR_GET_DUMPABLE`, `PR_SET_CHILD_SUBREAPER`/
+//! `PR_GET_CHILD_SUBREAPER`, and `PR_SET_NO_NEW_PRIVS`/`PR_GET_NO_NEW_PRIVS`;
+//! every other option is `EINVAL`.
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_task::TASK_COMM_LEN;
 use rvisor_kernel_arch::arm64::syscall::SYS_PRCTL as SYS_PRCTL_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_PRCTL as SYS_PRCTL_X86_64;
+use rvisor_kernel_task::TASK_COMM_LEN;
 
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -29,7 +28,10 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let arg2 = args.args[1];
     let task = ctx.owner.handle();
     let res = match args.args[0] as i32 {
-        PR_SET_PDEATHSIG => ctx.tasks.set_pdeathsig(task, arg2 as i32).map(|()| 0),
+        PR_SET_PDEATHSIG => i32::try_from(arg2)
+            .map_err(|_| Errno::EINVAL)
+            .and_then(|sig| ctx.tasks.set_pdeathsig(task, sig))
+            .map(|()| 0),
         PR_GET_PDEATHSIG => ctx.write_i32(arg2, ctx.tasks.pdeathsig(task)).map(|()| 0),
         PR_GET_DUMPABLE => ctx.tasks.dumpable(ctx.thread_group).map(u64::from),
         PR_SET_DUMPABLE => u32::try_from(arg2)
@@ -46,7 +48,10 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             .set_child_subreaper(ctx.thread_group, arg2 != 0)
             .map(|()| 0),
         PR_GET_CHILD_SUBREAPER => {
-            let on = ctx.tasks.is_child_subreaper(ctx.thread_group).unwrap_or(false);
+            let on = ctx
+                .tasks
+                .is_child_subreaper(ctx.thread_group)
+                .unwrap_or(false);
             ctx.write_i32(arg2, i32::from(on)).map(|()| 0)
         }
         PR_SET_NO_NEW_PRIVS => {

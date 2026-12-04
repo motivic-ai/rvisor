@@ -1,8 +1,9 @@
-//! `madvise(2)` — `MADV_DONTNEED`/`MADV_FREE` drop pages; hints only validate the range.
+//! `madvise(2)` — `MADV_DONTNEED`/`MADV_FREE` drop pages; `MADV_DONTFORK`/`MADV_DOFORK`
+//! toggle VMA fork inheritance; advisory hints validate the range.
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::arm64::syscall::SYS_MADVISE as SYS_MADVISE_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_MADVISE as SYS_MADVISE_X86_64;
-use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_mm::{Madvise, MmError};
 
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
@@ -34,9 +35,12 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let op = match args.args[2] as i32 {
         MADV_DONTNEED => Madvise::DontNeed,
         MADV_FREE => Madvise::Free,
-        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_DONTFORK
-        | MADV_DOFORK | MADV_MERGEABLE | MADV_UNMERGEABLE | MADV_HUGEPAGE | MADV_NOHUGEPAGE
-        | MADV_DONTDUMP | MADV_DODUMP => Madvise::Check,
+        MADV_DONTFORK => Madvise::DontFork,
+        MADV_DOFORK => Madvise::DoFork,
+        MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_MERGEABLE
+        | MADV_UNMERGEABLE | MADV_HUGEPAGE | MADV_NOHUGEPAGE | MADV_DONTDUMP | MADV_DODUMP => {
+            Madvise::Check
+        }
         // Application-visible side effects we cannot honour yet.
         MADV_REMOVE => return Errno::ENOSYS.into(),
         MADV_HWPOISON => return Errno::EPERM.into(),

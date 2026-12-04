@@ -47,10 +47,6 @@ pub use signal::{
 /// Upper bound (exclusive) for direct-indexed Linux syscall numbers.
 pub const MAX_SYSCALL_NR: usize = 512;
 
-/// Sentinel syscall slot used by the step-0 placeholder item (`src/sys/placeholder.rs`).
-/// Sits above all real Linux arm64 and x86-64 syscall numbers so G1 packages never collide with it.
-pub const PLACEHOLDER_SYSCALL_NR: usize = MAX_SYSCALL_NR - 1;
-
 /// Raw syscall argument registers passed to a syscall handler.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct SyscallArgs {

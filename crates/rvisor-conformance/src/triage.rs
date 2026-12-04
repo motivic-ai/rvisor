@@ -42,7 +42,6 @@ pub struct RankRow {
 /// Names of syscalls with a handler in the host architecture's dispatch table.
 pub fn registered_syscalls() -> BTreeSet<&'static str> {
     (0..rvisor_kernel_sys::MAX_SYSCALL_NR)
-        .filter(|&nr| nr != rvisor_kernel_sys::PLACEHOLDER_SYSCALL_NR)
         .filter_map(lookup_host)
         .map(|e| e.name)
         .collect()

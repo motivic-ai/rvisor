@@ -475,6 +475,7 @@ fn test2_multithreaded_regs_restart_signals_sigaltstack_cleartid() {
             .unwrap();
         tables.set_comm(w.task, format!("worker-{i}").as_bytes());
         tables.set_pdeathsig(w.task, SIGUSR1).unwrap();
+        tables.set_cpu_affinity(w.task, 1u64 << (i % 4)).unwrap();
 
         // Arm a RestartRecord (e.g. FutexWait with absolute monotonic deadline) on worker 1.
         if i == 1 {
@@ -598,6 +599,10 @@ fn test2_multithreaded_regs_restart_signals_sigaltstack_cleartid() {
         assert_eq!(rt.private_state(r_owner), tables.private_state(orig_owner));
         assert_eq!(rt.comm(*r_task), tables.comm(orig_owner.handle()));
         assert_eq!(rt.pdeathsig(*r_task), tables.pdeathsig(orig_owner.handle()));
+        assert_eq!(
+            rt.cpu_affinity(*r_task),
+            tables.cpu_affinity(orig_owner.handle())
+        );
         assert_eq!(
             rt.pending_signals(r_owner, &thread),
             tables.pending_signals(orig_owner, &thread)
