@@ -209,6 +209,24 @@ pub(crate) fn apply_constraints_selective(
     apply_ram_mib: bool,
     req: &mut JobCreateRequest,
 ) -> Result<(), String> {
+    (req.gpu_count, req.gpu_kind) = match &constraints.gpu {
+        Some(gpu) => {
+            if req.runtime != rvisor_protocol::JobRuntime::Rvisor
+                || !matches!(
+                    req.kind,
+                    rvisor_protocol::JobKind::Sandbox | rvisor_protocol::JobKind::Function
+                )
+            {
+                return Err("gpu requires a sandbox or function with runtime rvisor".into());
+            }
+            gpu.validate().map_err(|e| e.to_string())?;
+            (
+                gpu.count,
+                rvisor_protocol::GpuKind::new(&gpu.kind).map_err(|e| e.to_string())?,
+            )
+        }
+        None => (0, rvisor_protocol::GpuKind::ANY),
+    };
     req.flags = req.flags.with_sensitive(constraints.sensitive);
     if apply_vcpus {
         req.cpu_millis = constraints.vcpus_millis.requested;
@@ -348,6 +366,8 @@ mod tests {
 
     fn dummy_create_request() -> JobCreateRequest {
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
@@ -371,6 +391,10 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         }
     }
 
@@ -423,9 +447,55 @@ mod tests {
 
         let mut req = dummy_create_request();
         apply_constraints_to_create_request(&parsed, &mut req).expect("apply");
+        assert_eq!(req.gpu_count, 2);
+        assert_eq!(req.gpu_kind.as_str(), "h100");
         assert_eq!(req.cpu_millis, 250);
         assert_eq!(req.memory_mib, 256);
         assert!(!req.flags.is_sensitive());
+    }
+
+    #[test]
+    fn gpu_constraint_requires_supported_runtime_kind_and_length() {
+        let error =
+            parse_scheduling_constraints_str(r#"{"gpu":{"kind":"12345678901234567","count":1}}"#)
+                .unwrap_err();
+        assert!(
+            error.contains("gpu.kind") && error.contains("16"),
+            "{error}"
+        );
+        let constraints = parse_scheduling_constraints_str(r#"{"gpu":{"kind":"L40S","count":1}}"#)
+            .unwrap()
+            .unwrap();
+        let mut req = dummy_create_request();
+        for runtime in [
+            rvisor_protocol::JobRuntime::Bare,
+            rvisor_protocol::JobRuntime::Vivid,
+        ] {
+            req.runtime = runtime;
+            assert!(
+                apply_constraints_to_create_request(&constraints, &mut req)
+                    .unwrap_err()
+                    .contains("gpu")
+            );
+        }
+        req.runtime = rvisor_protocol::JobRuntime::Rvisor;
+        for kind in [
+            rvisor_protocol::JobKind::ImageBuild,
+            rvisor_protocol::JobKind::Workflow,
+        ] {
+            req.kind = kind;
+            assert!(
+                apply_constraints_to_create_request(&constraints, &mut req)
+                    .unwrap_err()
+                    .contains("gpu")
+            );
+        }
+        req.kind = rvisor_protocol::JobKind::Function;
+        apply_constraints_to_create_request(&constraints, &mut req).unwrap();
+        assert_eq!((req.gpu_count, req.gpu_kind.as_str()), (1, "l40s"));
+        apply_constraints_to_create_request(&JobSchedulingConstraints::default(), &mut req)
+            .unwrap();
+        assert_eq!((req.gpu_count, req.gpu_kind.as_str()), (0, ""));
     }
 
     #[test]

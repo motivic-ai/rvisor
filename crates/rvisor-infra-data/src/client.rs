@@ -17,12 +17,13 @@ use rvisor_protocol::JobId;
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinReader, BinWriter, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
-    DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite,
-    FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, FutureAwaitResp, FutureSubscribeResp, HelloResp,
-    LockAcquireResp, LockCheckResp, LockMode, LockRenewResp, MAX_BLOB_ROOTS_PAGE,
-    MIN_DATA_PROTO_VERSION, ObjectKind, ObjectSummary, Opcode, QueueDelivery, QueuePutResp,
-    QueueStatsResp, RingAppendResp, RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp,
-    decode_error_payload, read_raw_frame, write_frame,
+    DATA_PROTO_VERSION, DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictScanEntry,
+    DictScanResp, DictTxWrite, FLAG_DURABLE, FLAG_GRANT, FLAG_STALE_OK, FrameHeader,
+    FutureAwaitResp, FutureSubscribeResp, HelloResp, LockAcquireResp, LockCheckResp, LockMode,
+    LockRenewResp, MAX_BLOB_ROOTS_PAGE, MIN_DATA_PROTO_VERSION, ObjectKind, ObjectScanEntry,
+    ObjectScanResp, ObjectSummary, Opcode, QueueDelivery, QueuePeekEntry, QueuePeekResp,
+    QueuePeekState, QueuePutResp, QueueStatsResp, RingAppendResp, RingFetchItem, RingFetchResp,
+    RingSeekResp, RingStatsResp, decode_error_payload, read_raw_frame, write_frame,
 };
 use crate::server::BoundAddress;
 use crate::tls::{
@@ -120,6 +121,8 @@ pub struct DataClient {
     resp_buf: Vec<u8>,
     /// The server sent its shutdown notice; nothing more is sent on this connection.
     drained: bool,
+    /// When set, every unary request runs under this grant handle.
+    grant_handle: Option<u32>,
 }
 
 impl Drop for DataClient {
@@ -226,6 +229,7 @@ impl DataClient {
             req_buf: BinWriter::with_capacity(64 * 1024),
             resp_buf: Vec::with_capacity(64 * 1024),
             drained: false,
+            grant_handle: None,
         }
     }
 
@@ -300,8 +304,14 @@ impl DataClient {
         Ok(())
     }
 
-    fn call_unary(&mut self, opcode: Opcode, flags: u16) -> Result<(), DataError> {
+    fn call_unary(&mut self, opcode: Opcode, mut flags: u16) -> Result<(), DataError> {
         self.check_drained()?;
+        if let Some(handle) = self.grant_handle
+            && opcode != Opcode::GrantPresent
+        {
+            self.req_buf.write_u32(handle);
+            flags |= FLAG_GRANT;
+        }
         let sid = self.alloc_stream_id();
         let payload = self.req_buf.as_slice();
         let hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
@@ -375,6 +385,24 @@ impl DataClient {
         Ok(resp)
     }
 
+    /// Present a job's signed grant and answer the handle the server gives it on this
+    /// connection. A worker presents; see [`Self::act_under_grant`] for using the handle.
+    pub fn present_grant(&mut self, signed_grant: &[u8]) -> Result<u32, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_raw(signed_grant);
+        self.call_unary(Opcode::GrantPresent, 0)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let handle = r.read_u32()?;
+        r.finish()?;
+        Ok(handle)
+    }
+
+    /// Send every later unary request under `handle` (`None` goes back to the peer's own
+    /// identity). Pipelined sends carry no grant.
+    pub fn act_under_grant(&mut self, handle: Option<u32>) {
+        self.grant_handle = handle;
+    }
+
     pub fn ping(&mut self, nonce: u64) -> Result<(u64, u64), DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(nonce);
@@ -398,22 +426,25 @@ impl DataClient {
         Ok((sid, exp))
     }
 
-    /// Open a session fenced by `(job_id, placement_epoch)` (`Opcode::SessionOpenFenced`).
+    /// Open a session fenced by the job's `(incarnation, placement_epoch)`
+    /// (`Opcode::SessionOpenFenced`).
     ///
-    /// Rejects with [`DataError::FencingTokenStale`] if `placement_epoch` is strictly less than
-    /// the highest epoch already recorded for `job_id`. If `placement_epoch` is strictly greater,
-    /// all active sessions for `job_id` at lower epochs are immediately revoked (releasing their
-    /// session-bound locks and deleting their ephemeral objects).
+    /// Rejects with [`DataError::FencingTokenStale`] if the pair is below the highest already
+    /// recorded for `job_id`. If it is above, all active sessions for `job_id` below it are
+    /// revoked at once (releasing their session-bound locks and deleting their ephemeral
+    /// objects).
     pub fn session_open_fenced(
         &mut self,
         ttl_ms: u64,
         job_id: JobId,
+        incarnation: u64,
         placement_epoch: u64,
     ) -> Result<(u64, u64), DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(ttl_ms);
         self.req_buf.write_u32(u32::from(job_id.shard));
         self.req_buf.write_u64(job_id.sequence);
+        self.req_buf.write_u64(incarnation);
         self.req_buf.write_u64(placement_epoch);
         self.call_unary(Opcode::SessionOpenFenced, 0)?;
         let mut r = BinReader::new(&self.resp_buf);
@@ -452,6 +483,92 @@ impl DataClient {
         let resp = CreateOrOpenResp::decode(&mut r)?;
         r.finish()?;
         Ok(resp)
+    }
+
+    pub fn open_object(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        kind: Option<ObjectKind>,
+    ) -> Result<CreateOrOpenResp, DataError> {
+        self.open_object_with_flags(namespace, name, kind, 0)
+    }
+
+    pub fn open_object_with_flags(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        kind: Option<ObjectKind>,
+        flags: u16,
+    ) -> Result<CreateOrOpenResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_str(namespace);
+        self.req_buf.write_str(name);
+        self.req_buf.write_u8(kind.map_or(0, |k| k as u8));
+        self.call_unary(Opcode::OpenObject, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let resp = CreateOrOpenResp::decode(&mut r)?;
+        r.finish()?;
+        Ok(resp)
+    }
+
+    pub fn object_scan(
+        &mut self,
+        namespace: &str,
+        kind_filter: Option<ObjectKind>,
+        name_prefix: &str,
+        after_name: Option<&str>,
+        limit: u32,
+    ) -> Result<ObjectScanResp, DataError> {
+        self.object_scan_with_flags(namespace, kind_filter, name_prefix, after_name, limit, 0)
+    }
+
+    pub fn object_scan_with_flags(
+        &mut self,
+        namespace: &str,
+        kind_filter: Option<ObjectKind>,
+        name_prefix: &str,
+        after_name: Option<&str>,
+        limit: u32,
+        flags: u16,
+    ) -> Result<ObjectScanResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_str(namespace);
+        self.req_buf.write_u8(kind_filter.map_or(0, |k| k as u8));
+        self.req_buf.write_str(name_prefix);
+        self.req_buf.write_opt_str(after_name);
+        self.req_buf.write_u32(limit);
+        self.call_unary(Opcode::ObjectScan, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let done = r.read_bool_u8("done")?;
+        let cursor = r.read_string()?;
+        let count = r.read_checked_count(22)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let object_id = r.read_u64()?;
+            let kind_raw = r.read_u8()?;
+            let kind = ObjectKind::from_u8(kind_raw)
+                .ok_or_else(|| DataError::InvalidFrame(format!("unknown kind {kind_raw}")))?;
+            let cons_raw = r.read_u8()?;
+            let consistency = crate::proto::Consistency::from_u8(cons_raw).ok_or_else(|| {
+                DataError::InvalidFrame(format!("unknown consistency {cons_raw}"))
+            })?;
+            let name = r.read_string()?;
+            let entry_count = r.read_u64()?;
+            entries.push(ObjectScanEntry {
+                object_id,
+                kind,
+                consistency,
+                name,
+                count: entry_count,
+            });
+        }
+        r.finish()?;
+        Ok(ObjectScanResp {
+            done,
+            cursor,
+            entries,
+        })
     }
 
     pub fn delete_object(&mut self, object_id: u64) -> Result<bool, DataError> {
@@ -841,6 +958,30 @@ impl DataClient {
         auto_ack: bool,
         durable: bool,
     ) -> Result<Vec<QueueDelivery>, DataError> {
+        self.queue_get_with_budget(
+            object_id,
+            consumer_id,
+            max_items,
+            wait_ms,
+            visibility_timeout_ms,
+            auto_ack,
+            durable,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_get_with_budget(
+        &mut self,
+        object_id: u64,
+        consumer_id: &str,
+        max_items: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+        durable: bool,
+        max_bytes: Option<u32>,
+    ) -> Result<Vec<QueueDelivery>, DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
         self.req_buf.write_str(consumer_id);
@@ -848,6 +989,9 @@ impl DataClient {
         self.req_buf.write_u32(wait_ms);
         self.req_buf.write_u64(visibility_timeout_ms);
         self.req_buf.write_u8(u8::from(auto_ack));
+        if let Some(budget) = max_bytes {
+            self.req_buf.write_u32(budget);
+        }
         let flags = if durable { FLAG_DURABLE } else { 0 };
         self.call_unary(Opcode::QueueGet, flags)?;
         let mut r = BinReader::new(&self.resp_buf);
@@ -906,7 +1050,7 @@ impl DataClient {
     pub fn queue_stats(&mut self, object_id: u64) -> Result<QueueStatsResp, DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
-        self.call_unary(Opcode::QueueStatsV2, 0)?;
+        self.call_unary(Opcode::QueueStats, 0)?;
         let mut r = BinReader::new(&self.resp_buf);
         let resp = QueueStatsResp {
             queued: r.read_u64()?,
@@ -920,6 +1064,61 @@ impl DataClient {
         };
         r.finish()?;
         Ok(resp)
+    }
+
+    pub fn queue_peek(
+        &mut self,
+        object_id: u64,
+        after_seq: Option<u64>,
+        limit: u32,
+        preview_bytes: u32,
+        stale_ok: bool,
+    ) -> Result<QueuePeekResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_opt_u64(after_seq);
+        self.req_buf.write_u32(limit);
+        self.req_buf.write_u32(preview_bytes);
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.call_unary(Opcode::QueuePeek, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let done = r.read_bool_u8("done")?;
+        let queued = r.read_u64()?;
+        let in_flight = r.read_u64()?;
+        let count = r.read_checked_count(46)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let seq = r.read_u64()?;
+            let state_raw = r.read_u8()?;
+            let state = QueuePeekState::from_u8(state_raw).ok_or_else(|| {
+                DataError::InvalidFrame(format!("invalid QueuePeek state {state_raw}"))
+            })?;
+            let attempts = r.read_u32()?;
+            let age_ms = r.read_opt_u64()?;
+            let expire_at_ms = r.read_u64()?;
+            let visible_at_ms = r.read_u64()?;
+            let consumer_id = r.read_string()?;
+            let body_len = r.read_u64()?;
+            let preview = r.read_bytes_vec()?;
+            entries.push(QueuePeekEntry {
+                seq,
+                state,
+                attempts,
+                age_ms,
+                expire_at_ms,
+                visible_at_ms,
+                consumer_id,
+                body_len,
+                preview,
+            });
+        }
+        r.finish()?;
+        Ok(QueuePeekResp {
+            done,
+            queued,
+            in_flight,
+            entries,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1055,6 +1254,50 @@ impl DataClient {
             done,
             total_len,
             keys,
+        })
+    }
+
+    pub fn dict_scan(
+        &mut self,
+        object_id: u64,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: u32,
+        preview_bytes: u32,
+        stale_ok: bool,
+    ) -> Result<DictScanResp, DataError> {
+        self.req_buf.clear();
+        self.req_buf.write_u64(object_id);
+        self.req_buf.write_bytes(prefix);
+        self.req_buf.write_opt_bytes(after_key);
+        self.req_buf.write_u32(limit);
+        self.req_buf.write_u32(preview_bytes);
+        let flags = if stale_ok { FLAG_STALE_OK } else { 0 };
+        self.call_unary(Opcode::DictScan, flags)?;
+        let mut r = BinReader::new(&self.resp_buf);
+        let done = r.read_bool_u8("done")?;
+        let dict_version = r.read_u64()?;
+        let live_len = r.read_u64()?;
+        let count = r.read_checked_count(24)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let key = r.read_bytes_vec()?;
+            let version = r.read_u64()?;
+            let value_len = r.read_u64()?;
+            let preview = r.read_bytes_vec()?;
+            entries.push(DictScanEntry {
+                key,
+                version,
+                value_len,
+                preview,
+            });
+        }
+        r.finish()?;
+        Ok(DictScanResp {
+            done,
+            dict_version,
+            live_len,
+            entries,
         })
     }
 

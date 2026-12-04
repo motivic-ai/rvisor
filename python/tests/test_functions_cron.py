@@ -658,6 +658,10 @@ class FunctionsCronSdkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.create_function("infer", 10, image="img", runtime="vm")
             with self.assertRaises(ValueError):
+                client.create_function("infer", 10, image="img", runtime="vivid")
+            with self.assertRaises(ValueError):
+                client.create_function("infer", 10, image="img", runtime=JobRuntime.VIVID)
+            with self.assertRaises(ValueError):
                 client.update_function("infer", max_concurrency=0)
             with self.assertRaises(ValueError):
                 client.update_function("infer", target_concurrency=4, max_concurrency=2)
@@ -841,6 +845,7 @@ class FunctionsCronSdkTests(unittest.TestCase):
             {"spec_digest": True},
             {"tier": 123},
             {"runtime": "vm"},
+            {"runtime": "vivid"},
             {"current": "true"},
             {"next_revision": 0},
         ):

@@ -759,6 +759,7 @@ fn decode_tcp_engine(r: &mut Reader<'_>) -> Result<TcpEngineSnapshot, SnapshotEr
             force_syn_cookies,
             sandbox_epoch: c_epoch,
             promoted,
+            inode: 0,
         });
     }
 

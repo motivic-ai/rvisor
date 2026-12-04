@@ -4,6 +4,7 @@
 
 use std::env;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -99,17 +100,42 @@ impl Personality {
                    --data-socket <path>          Forward sandbox /run/rvisor/data to rvisor-infra-data Unix socket\n\
                    --data-worker-socket <path>   Connect sandbox /run/rvisor/data to local worker-data relay socket\n\
                    --data-namespace-prefix <str> Per-tenant --data-namespace prefix (default: tenant)\n\
+                   --gpu-scrub-command <path>   Run <path> <card UUID> to scrub and health-check a whole card\n\
+                   --gpu-scrub-timeout-ms <n>   Scrub command timeout in milliseconds (default: 60000)\n\
                    --gpu-broker-cgroup-parent <dir> Parent cgroup v2 dir for confined gpuio brokers\n\
                    --gpu-broker-uid <uid>        Non-root UID for confined gpuio broker processes\n\
                    --gpu-broker-gid <gid>        Non-root GID for confined gpuio broker processes\n\
                    --nvidia-driver-layer <dir>   Host-matching NVIDIA userspace driver layer directory\n\
+                   --vivid-monitor-bin <path>    Monitor binary for jobs of the vivid runtime (without it they are refused)\n\
+                   --vivid-cache-dir <dir>       Directory of shared Vivid image lowers (requires --vivid-monitor-bin)\n\
+                   --vivid-initrd <path>         Runtime cpio for Vivid image jobs (requires --vivid-monitor-bin)\n\
+                   --vivid-upper-mib <n>         Private upper size in MiB (default 1024; requires --vivid-monitor-bin)\n\
+                   --vivid-monitor-arg <arg>     Argument passed to every monitor (repeatable; requires --vivid-monitor-bin)\n\
                    --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
                    --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
                    --net-tunnel-bind <ip:port>   UDP address for cross-host switch tunnel traffic (default: 127.0.0.1:0)\n\
+                   --net-edge <ip:port>          Trusted regional edge tunnel address (repeatable, requires --net).\n\
+                                                 On a reply cache miss, the worker attempts the first entry as given. Match the sender as the socket reports it\n\
+                                                 ([::ffff:a.b.c.d]:port for IPv4 on dual-stack IPv6). With the wrong form, ingress is dropped or never arrives,\n\
+                                                 and the reply may fail or arrive. Authenticated, decoded edge-ingress data from an unlisted sender is dropped\n\
+                                                 and counted as unlisted. A bad MAC counts as an authentication failure from any sender. Unreceived datagrams count nowhere.\n\
+                                                 Startup rejects missing or malformed entries, port 0, duplicates, and unspecified, multicast or limited broadcast\n\
+                                                 (255.255.255.255) addresses, including IPv4-mapped forms. Subnet-directed broadcasts cannot be identified and are accepted.\n\
+                                                 Link-local IPv6 requires a nonzero numeric zone. All other addresses require a zero or absent zone.\n\
+                                                 The worker rejects its own tunnel address, including the equivalent IPv4-mapped or plain IPv4 form.\n\
+                                                 When regional edges change, update the flags and restart every worker.\n\
+                   --net-api <ip:port>           Control-plane API address for sandbox location and alias lookups (requires --net)\n\
+                   --net-api-key-file <path>     Bearer token file for --net-api (requires --net-api)\n\
                    --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
                    --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
                    --egress-uplink-deny <cidr>   CIDR denied by host uplink (repeatable; requires --egress-uplink host)\n\
+                   --tls-cert <pem>              PEM leaf (+ intermediate) X.509-SVID certificate chain\n\
+                   --tls-key <pem>               PEM PKCS#8 Ed25519 private key matching --tls-cert\n\
+                   --tls-trust-bundle <pem>      PEM SPIFFE trust-anchor bundle\n\
+                   --tls-trust-domain <domain>   SPIFFE trust domain (e.g. rvisor.internal)\n\
+                   --tls-region <region>         Expected SPIFFE region for this worker and mesh peers\n\
+                   --upgrade-handover-sock <path> Unix domain socket path for side-by-side live worker handover\n\
                    -h, --help                    Print this help message and exit\n"
             }
             Self::Pager => {
@@ -177,6 +203,33 @@ fn vec_arc_ptr_eq<T: ?Sized>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
         })
 }
 
+/// How this worker runs `JobRuntime::Vivid` jobs (`--vivid-monitor-bin`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VividConfig {
+    /// The per-job monitor binary (`rvisor-vivid-monitor`).
+    pub monitor_bin: PathBuf,
+    /// Arguments handed to every monitor after the worker's own (`--vivid-monitor-arg`).
+    pub monitor_args: Vec<String>,
+    pub cache_dir: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
+    pub upper_mib: u64,
+}
+
+/// mTLS 1.3 X.509-SVID configuration parsed from `--tls-*` CLI flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerTlsConfig {
+    /// Path to PEM-encoded leaf (+ intermediate) X.509-SVID certificate chain.
+    pub cert_path: PathBuf,
+    /// Path to PEM-encoded PKCS#8 Ed25519 private key matching `cert_path`.
+    pub key_path: PathBuf,
+    /// Path to PEM-encoded SPIFFE trust-anchor bundle.
+    pub trust_bundle_path: PathBuf,
+    /// Expected SPIFFE trust domain (e.g. `"rvisor.internal"`).
+    pub trust_domain: String,
+    /// Expected SPIFFE region for this worker and mesh peers (e.g. `"us-west"`).
+    pub region: String,
+}
+
 /// Validated runtime configuration for the `worker` personality.
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -226,6 +279,8 @@ pub struct WorkerConfig {
     /// Optional prefix for per-tenant `--data-namespace` (`--data-namespace-prefix`).
     /// Defaults to `"tenant"`, producing `"{prefix}-{tenant_id}"` (e.g. `"tenant-42"`).
     pub data_namespace_prefix: Option<String>,
+    pub gpu_scrub_command: Option<PathBuf>,
+    pub gpu_scrub_timeout_ms: u64,
     /// Optional parent cgroup v2 directory for confined `gpuio` brokers
     /// (`--gpu-broker-cgroup-parent`). When set together with non-root
     /// `gpu_broker_uid` / `gpu_broker_gid`, `worker::run` constructs a
@@ -240,6 +295,14 @@ pub struct WorkerConfig {
     pub nvidia_driver_layer: Option<PathBuf>,
     /// `--net`: sandboxes get an `eth0` on the worker's switch.
     pub net: Option<NetConfig>,
+    /// `--vivid-monitor-bin`: this worker starts a monitor for each `JobRuntime::Vivid` job.
+    /// Without it such a job is refused.
+    pub vivid: Option<VividConfig>,
+    /// Optional mTLS 1.3 X.509-SVID configuration (`--tls-*`).
+    pub tls: Option<WorkerTlsConfig>,
+    /// Optional Unix domain socket path for side-by-side live worker handover
+    /// (`--upgrade-handover-sock`).
+    pub upgrade_handover_sock: Option<PathBuf>,
     /// Optional admission-time spec validator invoked before reserving capacity
     /// or spawning a warden. When `None`, `worker::run` installs a read-only
     /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
@@ -255,7 +318,10 @@ pub struct WorkerConfig {
     /// enabling deterministic testing without root/BPF).
     pub gpu_broker_manager: Option<Arc<GpuBrokerManager>>,
     /// Optional injected [`GpuScrubAdapter`] (overrides default/persisted scrub
-    /// initialization in `worker::run`).
+    /// initialization in `worker::run`). Which of its slots are clean at start is the
+    /// embedder's to decide: the worker neither clears its marks nor scrubs for it, so the
+    /// rule that a slot is clean only once this run has scrubbed it holds for the adapter the
+    /// worker opens itself and not for this one.
     pub gpu_scrub_adapter: Option<Arc<dyn GpuScrubAdapter>>,
 }
 
@@ -288,10 +354,15 @@ impl fmt::Debug for WorkerConfig {
             .field("data_worker_socket", &self.data_worker_socket)
             .field("data_namespace_prefix", &self.data_namespace_prefix)
             .field("gpu_broker_cgroup_parent", &self.gpu_broker_cgroup_parent)
+            .field("gpu_scrub_command", &self.gpu_scrub_command)
+            .field("gpu_scrub_timeout_ms", &self.gpu_scrub_timeout_ms)
             .field("gpu_broker_uid", &self.gpu_broker_uid)
             .field("gpu_broker_gid", &self.gpu_broker_gid)
             .field("nvidia_driver_layer", &self.nvidia_driver_layer)
             .field("net", &self.net)
+            .field("vivid", &self.vivid)
+            .field("tls", &self.tls)
+            .field("upgrade_handover_sock", &self.upgrade_handover_sock)
             .field(
                 "spec_validator",
                 &self.spec_validator.as_ref().map(|_| CustomHookDebug),
@@ -344,10 +415,15 @@ impl PartialEq for WorkerConfig {
             && self.data_worker_socket == other.data_worker_socket
             && self.data_namespace_prefix == other.data_namespace_prefix
             && self.gpu_broker_cgroup_parent == other.gpu_broker_cgroup_parent
+            && self.gpu_scrub_command == other.gpu_scrub_command
+            && self.gpu_scrub_timeout_ms == other.gpu_scrub_timeout_ms
             && self.gpu_broker_uid == other.gpu_broker_uid
             && self.gpu_broker_gid == other.gpu_broker_gid
             && self.nvidia_driver_layer == other.nvidia_driver_layer
             && self.net == other.net
+            && self.vivid == other.vivid
+            && self.tls == other.tls
+            && self.upgrade_handover_sock == other.upgrade_handover_sock
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
                 &self.snapshot_committed_hook,
@@ -362,6 +438,17 @@ impl PartialEq for WorkerConfig {
 impl Eq for WorkerConfig {}
 
 impl WorkerConfig {
+    pub(crate) fn validate_gpu_broker(&self) -> Result<(), String> {
+        if self.gpu_scrub_command.is_some()
+            && self.gpu_broker_manager.is_none()
+            && (self.gpu_broker_cgroup_parent.is_none()
+                || !matches!(self.gpu_broker_uid, Some(1..))
+                || self.gpu_broker_gid.is_none())
+        {
+            return Err("--gpu-scrub-command requires --gpu-broker-cgroup-parent, a non-root --gpu-broker-uid and --gpu-broker-gid, or an injected broker manager".into());
+        }
+        Ok(())
+    }
     /// Attach an admission-time [`SpecValidatorHook`].
     pub fn with_spec_validator(mut self, validator: Arc<dyn SpecValidatorHook>) -> Self {
         self.spec_validator = Some(validator);
@@ -421,6 +508,18 @@ impl WorkerConfig {
     /// Inject a custom [`GpuScrubAdapter`] (e.g. a pre-opened [`crate::PersistedGpuScrubAdapter`]).
     pub fn with_gpu_scrub_adapter(mut self, adapter: Arc<dyn GpuScrubAdapter>) -> Self {
         self.gpu_scrub_adapter = Some(adapter);
+        self
+    }
+
+    /// Configure mTLS 1.3 X.509-SVID mesh credentials (`--tls-*`).
+    pub fn with_tls(mut self, tls: WorkerTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Configure the live-upgrade handover Unix domain socket (`--upgrade-handover-sock`).
+    pub fn with_upgrade_handover_sock(mut self, path: impl Into<PathBuf>) -> Self {
+        self.upgrade_handover_sock = Some(path.into());
         self
     }
 
@@ -545,12 +644,25 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut data_worker_socket: Option<PathBuf> = None;
     let mut data_namespace_prefix: Option<String> = None;
     let mut gpu_broker_cgroup_parent: Option<PathBuf> = None;
+    let mut gpu_scrub_command = None;
+    let mut gpu_scrub_timeout_ms = None;
     let mut gpu_broker_uid: Option<u32> = None;
     let mut gpu_broker_gid: Option<u32> = None;
     let mut nvidia_driver_layer: Option<PathBuf> = None;
+    let mut vivid_cache_dir = None;
+    let mut vivid_initrd = None;
+    let mut vivid_upper_mib = None;
+    let mut vivid_monitor_bin: Option<PathBuf> = None;
+    let mut vivid_monitor_args: Vec<String> = Vec::new();
     let mut net = false;
     let mut net_tunnel_bind_set = false;
     let mut net_config = NetConfig::default();
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_trust_bundle: Option<PathBuf> = None;
+    let mut tls_trust_domain: Option<String> = None;
+    let mut tls_region: Option<String> = None;
+    let mut upgrade_handover_sock: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -589,6 +701,36 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                 }
                 inherit_warden_stdout = true;
             }
+            "--vivid-monitor-bin" => {
+                vivid_monitor_bin = Some(PathBuf::from(next_val("--vivid-monitor-bin")?));
+            }
+            "--vivid-cache-dir" => vivid_cache_dir = Some(PathBuf::from(next_val(flag)?)),
+            "--vivid-initrd" => vivid_initrd = Some(PathBuf::from(next_val(flag)?)),
+            "--vivid-upper-mib" => {
+                let raw = next_val(flag)?;
+                // ext4_writer uses 4 KiB blocks with 32-bit block numbers.
+                let size = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (2..(16 << 20)).contains(n))
+                    .ok_or_else(|| format!("invalid {flag}: {raw} (expected 2..=16777215 MiB)"))?;
+                vivid_upper_mib = Some(size);
+            }
+            "--vivid-monitor-arg" => {
+                let arg = next_val("--vivid-monitor-arg")?;
+                let flag = arg.split('=').next().unwrap();
+                match flag {
+                    "--root-disk" => {
+                        return Err("every Vivid job would write the same --root-disk".into());
+                    }
+                    "--job-dir" | "--control-socket" | "--exit-journal" => {
+                        return Err(format!(
+                            "the worker already supplies {flag} for each Vivid job"
+                        ));
+                    }
+                    _ => vivid_monitor_args.push(arg),
+                }
+            }
             "--net" => {
                 if inline_val.is_some() {
                     return Err("--net does not take a value".into());
@@ -617,6 +759,34 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                     format!("invalid --net-tunnel-bind value `{raw}` (want <ip:port>): {e}")
                 })?;
                 net_tunnel_bind_set = true;
+            }
+            "--net-edge" => {
+                let raw = next_val("--net-edge")?;
+                let addr = parse_validated_net_addr(
+                    "--net-edge",
+                    &raw,
+                    "need the unicast address of one edge",
+                )?;
+                if net_config.edge_addrs.contains(&addr) {
+                    return Err(format!("duplicate --net-edge value `{raw}`"));
+                }
+                net_config.edge_addrs.push(addr);
+            }
+            "--net-api" => {
+                let raw = next_val("--net-api")?;
+                let addr = parse_validated_net_addr(
+                    "--net-api",
+                    &raw,
+                    "need the unicast address of the API server",
+                )?;
+                net_config.api_addr = Some(addr);
+            }
+            "--net-api-key-file" => {
+                let raw = next_val("--net-api-key-file")?;
+                if raw.is_empty() {
+                    return Err("`--net-api-key-file` path must not be empty".into());
+                }
+                net_config.api_key_file = Some(PathBuf::from(raw));
             }
             "--egress-uplink" => {
                 let raw = next_val("--egress-uplink")?;
@@ -676,6 +846,13 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
             "--gpu-broker-cgroup-parent" => {
                 gpu_broker_cgroup_parent =
                     Some(PathBuf::from(next_val("--gpu-broker-cgroup-parent")?));
+            }
+            "--gpu-scrub-command" => gpu_scrub_command = Some(next_val(flag)?.into()),
+            "--gpu-scrub-timeout-ms" => {
+                let n = next_val(flag)?
+                    .parse::<std::num::NonZeroU64>()
+                    .map_err(|e| format!("invalid {flag}: {e}"))?;
+                gpu_scrub_timeout_ms = Some(n.get());
             }
             "--gpu-broker-uid" => {
                 let raw = next_val("--gpu-broker-uid")?;
@@ -750,6 +927,48 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --pass-interval-ms value `{raw}`: {e}"))?;
             }
+            "--tls-cert" => {
+                let raw = next_val("--tls-cert")?;
+                if raw.is_empty() {
+                    return Err("--tls-cert must not be empty".into());
+                }
+                tls_cert = Some(PathBuf::from(raw));
+            }
+            "--tls-key" => {
+                let raw = next_val("--tls-key")?;
+                if raw.is_empty() {
+                    return Err("--tls-key must not be empty".into());
+                }
+                tls_key = Some(PathBuf::from(raw));
+            }
+            "--tls-trust-bundle" => {
+                let raw = next_val("--tls-trust-bundle")?;
+                if raw.is_empty() {
+                    return Err("--tls-trust-bundle must not be empty".into());
+                }
+                tls_trust_bundle = Some(PathBuf::from(raw));
+            }
+            "--tls-trust-domain" => {
+                let raw = next_val("--tls-trust-domain")?;
+                if raw.is_empty() {
+                    return Err("--tls-trust-domain must not be empty".into());
+                }
+                tls_trust_domain = Some(raw);
+            }
+            "--tls-region" => {
+                let raw = next_val("--tls-region")?;
+                if raw.is_empty() {
+                    return Err("--tls-region must not be empty".into());
+                }
+                tls_region = Some(raw);
+            }
+            "--upgrade-handover-sock" => {
+                let raw = next_val("--upgrade-handover-sock")?;
+                if raw.is_empty() {
+                    return Err("--upgrade-handover-sock path must not be empty".into());
+                }
+                upgrade_handover_sock = Some(PathBuf::from(raw));
+            }
             other => return Err(format!("unknown option `{other}` (run with --help)")),
         }
         i += 1;
@@ -763,9 +982,12 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         journal_dir.ok_or_else(|| "missing required option --journal-dir <dir>".to_owned())?;
     if !net && (net_tunnel_bind_set || net_config != NetConfig::default()) {
         return Err(
-            "--net-tenant, --net-egress-block, --net-tunnel-bind, and --egress-uplink* need --net"
+            "--net-tenant, --net-egress-block, --net-tunnel-bind, --net-edge, --net-api, --net-api-key-file, and --egress-uplink* need --net"
                 .into(),
         );
+    }
+    if net_config.api_key_file.is_some() && net_config.api_addr.is_none() {
+        return Err("--net-api-key-file needs --net-api".into());
     }
     if net_config.egress_uplink != EgressUplinkMode::Host
         && (!net_config.egress_uplink_allow.is_empty() || !net_config.egress_uplink_deny.is_empty())
@@ -778,6 +1000,25 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     if data_socket.is_some() && data_worker_socket.is_some() {
         return Err("`--data-socket` and `--data-worker-socket` are mutually exclusive".into());
     }
+    if vivid_monitor_bin.is_none() {
+        for (present, flag) in [
+            (vivid_cache_dir.is_some(), "--vivid-cache-dir"),
+            (vivid_initrd.is_some(), "--vivid-initrd"),
+            (vivid_upper_mib.is_some(), "--vivid-upper-mib"),
+            (!vivid_monitor_args.is_empty(), "--vivid-monitor-arg"),
+        ] {
+            if present {
+                return Err(format!("{flag} needs --vivid-monitor-bin"));
+            }
+        }
+    }
+    let vivid = vivid_monitor_bin.map(|monitor_bin| VividConfig {
+        monitor_bin,
+        monitor_args: vivid_monitor_args,
+        cache_dir: vivid_cache_dir,
+        initrd: vivid_initrd,
+        upper_mib: vivid_upper_mib.unwrap_or(1024),
+    });
     if data_namespace_prefix.is_some() && data_socket.is_none() && data_worker_socket.is_none() {
         return Err(
             "`--data-namespace-prefix` requires `--data-socket <path>` or `--data-worker-socket <path>`"
@@ -785,7 +1026,45 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         );
     }
 
-    Ok(WorkerConfig {
+    if gpu_scrub_timeout_ms.is_some() && gpu_scrub_command.is_none() {
+        return Err("--gpu-scrub-timeout-ms requires --gpu-scrub-command".into());
+    }
+
+    let any_tls = tls_cert.is_some()
+        || tls_key.is_some()
+        || tls_trust_bundle.is_some()
+        || tls_trust_domain.is_some()
+        || tls_region.is_some();
+    let tls = if any_tls {
+        let cert_path = tls_cert.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-cert (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        let key_path = tls_key.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-key (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        let trust_bundle_path = tls_trust_bundle.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-trust-bundle (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        let trust_domain = tls_trust_domain.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-trust-domain (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        let region = tls_region.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-region (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        Some(WorkerTlsConfig {
+            cert_path,
+            key_path,
+            trust_bundle_path,
+            trust_domain,
+            region,
+        })
+    } else {
+        None
+    };
+
+    let config = WorkerConfig {
+        gpu_scrub_command,
+        gpu_scrub_timeout_ms: gpu_scrub_timeout_ms.unwrap_or(60_000),
         control_plane,
         listen,
         blob_dir,
@@ -816,12 +1095,52 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         gpu_broker_gid,
         nvidia_driver_layer,
         net: net.then_some(net_config),
+        vivid,
+        tls,
+        upgrade_handover_sock,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
-    })
+    };
+    config.validate_gpu_broker()?;
+    Ok(config)
+}
+
+fn parse_validated_net_addr(
+    flag: &str,
+    raw: &str,
+    unicast_hint: &str,
+) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = raw
+        .parse()
+        .map_err(|e| format!("invalid {flag} value `{raw}` (want <ip:port>): {e}"))?;
+    let ip = addr.ip().to_canonical();
+    if ip.is_unspecified() || addr.port() == 0 {
+        return Err(format!(
+            "invalid {flag} value `{raw}` (need a specified IP and nonzero port)"
+        ));
+    }
+    if ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST) {
+        return Err(format!("invalid {flag} value `{raw}` ({unicast_hint})"));
+    }
+    if let SocketAddr::V6(v6) = addr {
+        match (v6.ip().is_unicast_link_local(), v6.scope_id()) {
+            (true, 0) => {
+                return Err(format!(
+                    "invalid {flag} value `{raw}` (a link-local address needs its numeric zone, [fe80::x%N]:port)"
+                ));
+            }
+            (false, 1..) => {
+                return Err(format!(
+                    "invalid {flag} value `{raw}` (a zone is only valid on a link-local address)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(addr)
 }
 
 fn parse_egress_block(raw: &str) -> Option<(std::net::Ipv4Addr, u16, u16)> {
@@ -1010,11 +1329,16 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace_prefix: None,
+                gpu_scrub_command: None,
+                gpu_scrub_timeout_ms: 60_000,
                 gpu_broker_cgroup_parent: None,
                 gpu_broker_uid: None,
                 gpu_broker_gid: None,
                 nvidia_driver_layer: None,
                 net: None,
+                vivid: None,
+                tls: None,
+                upgrade_handover_sock: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
                 job_lifecycle_hooks: Vec::new(),
@@ -1025,19 +1349,344 @@ mod tests {
     }
 
     #[test]
-    fn parse_worker_net_flags() {
+    fn gpu_scrub_flags_validate_timeout_and_broker() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "--control-plane",
+                "127.0.0.1:0",
+                "--listen",
+                "127.0.0.1:0",
+                "--blob-dir",
+                ".",
+                "--journal-dir",
+                ".",
+            ];
+            args.extend_from_slice(extra);
+            parse_worker_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
+        };
+        assert!(
+            parse(&["--gpu-scrub-command", "scrub"])
+                .unwrap_err()
+                .contains("--gpu-scrub-command requires")
+        );
+        assert_eq!(parse(&[]).unwrap().gpu_scrub_timeout_ms, 60_000);
+        let mut invalid = parse(&[]).unwrap();
+        invalid.gpu_scrub_command = Some("scrub".into());
+        assert_eq!(
+            crate::worker::run(invalid).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(
+            parse(&[
+                "--gpu-scrub-command",
+                "scrub",
+                "--gpu-scrub-timeout-ms",
+                "0"
+            ])
+            .unwrap_err()
+            .contains("--gpu-scrub-timeout-ms")
+        );
+        assert!(
+            parse(&["--gpu-scrub-timeout-ms", "5"])
+                .unwrap_err()
+                .contains("requires --gpu-scrub-command")
+        );
+        let broker = [
+            "--gpu-broker-cgroup-parent",
+            ".",
+            "--gpu-broker-uid",
+            "1",
+            "--gpu-broker-gid",
+            "1",
+        ];
+        for omitted in 0..3 {
+            let mut args = vec!["--gpu-scrub-command", "scrub"];
+            for (i, pair) in broker.chunks(2).enumerate() {
+                if i != omitted {
+                    args.extend_from_slice(pair);
+                }
+            }
+            assert!(
+                parse(&args)
+                    .unwrap_err()
+                    .contains("--gpu-scrub-command requires")
+            );
+        }
+        let mut args = broker.to_vec();
+        args.extend([
+            "--gpu-scrub-command",
+            "scrub",
+            "--gpu-scrub-timeout-ms",
+            "42",
+        ]);
+        let config = parse(&args).unwrap();
+        assert_eq!(config.gpu_scrub_command, Some("scrub".into()));
+        assert_eq!(config.gpu_scrub_timeout_ms, 42);
+    }
+
+    fn parse(extra: &[&str]) -> Result<Option<NetConfig>, String> {
         let base = [
             "--control-plane=127.0.0.1:7000",
             "--listen=127.0.0.1:0",
             "--blob-dir=/tmp/b",
             "--journal-dir=/tmp/j",
         ];
-        let parse = |extra: &[&str]| {
-            parse_args("rvisor-worker", base.iter().chain(extra)).map(|a| match a {
-                CliAction::RunWorker(cfg) => cfg.net,
-                other => panic!("{other:?}"),
-            })
-        };
+        parse_args("rvisor-worker", base.iter().chain(extra)).map(|a| match a {
+            CliAction::RunWorker(cfg) => cfg.net,
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[test]
+    fn net_edge_parses_one_or_more_addresses_in_order() {
+        let first = "[::1]:45002";
+        let second = "127.0.0.1:45001";
+        assert_eq!(
+            parse(&["--net", "--net-edge", first])
+                .unwrap()
+                .unwrap()
+                .edge_addrs,
+            [first.parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            parse(&["--net-edge=[::1]:45002", "--net", "--net-edge", second])
+                .unwrap()
+                .unwrap()
+                .edge_addrs,
+            [
+                first.parse::<SocketAddr>().unwrap(),
+                second.parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn net_edge_rejects_invalid_missing_and_duplicate_addresses() {
+        for bad in [
+            "",
+            "invalid",
+            "127.0.0.1",
+            "::1:45000",
+            "localhost:45000",
+            "127.0.0.1:65536",
+            "0.0.0.0:45000",
+            "[::]:45000",
+            "[::ffff:0.0.0.0]:45000",
+            "127.0.0.1:0",
+            "[::1]:0",
+        ] {
+            let err = parse(&["--net", "--net-edge", bad]).unwrap_err();
+            assert!(
+                err.contains("--net-edge") && err.contains(&format!("`{bad}`")),
+                "{err}"
+            );
+        }
+        let err = parse(&["--net", "--net-edge"]).unwrap_err();
+        assert!(err.contains("--net-edge"), "{err}");
+        let duplicate = "[0:0:0:0:0:0:0:1]:45000";
+        let err = parse(&["--net", "--net-edge=[::1]:45000", "--net-edge", duplicate]).unwrap_err();
+        assert!(
+            err.contains("--net-edge") && err.contains(duplicate),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn net_edge_rejects_multicast_and_broadcast() {
+        for raw in [
+            "239.255.73.19:45000",
+            "[ff02::1]:45000",
+            "[::ffff:239.255.73.19]:45000",
+            "255.255.255.255:45000",
+            "[::ffff:255.255.255.255]:45000",
+        ] {
+            let err = parse(&["--net", "--net-edge", raw]).unwrap_err();
+            assert_eq!(
+                err,
+                format!("invalid --net-edge value `{raw}` (need the unicast address of one edge)")
+            );
+        }
+    }
+
+    #[test]
+    fn net_edge_rejects_zones_outside_link_local() {
+        for raw in ["[::1%7]:45000", "[::ffff:127.0.0.1%7]:45000"] {
+            let err = parse(&["--net", "--net-edge", raw]).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "invalid --net-edge value `{raw}` (a zone is only valid on a link-local address)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn net_edge_requires_and_preserves_link_local_zone() {
+        let raw = "[fe80::2]:45000";
+        let err = parse(&["--net", "--net-edge", raw]).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "invalid --net-edge value `{raw}` (a link-local address needs its numeric zone, [fe80::x%N]:port)"
+            )
+        );
+        let scoped = "[fe80::2%7]:45000";
+        let cfg = parse(&["--net", "--net-edge", scoped]).unwrap().unwrap();
+        assert_eq!(cfg.edge_addrs, [scoped.parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn net_edge_preserves_a_mapped_address() {
+        let mapped = "[::ffff:10.0.0.1]:45000";
+        assert_eq!(
+            parse(&["--net", "--net-edge", mapped])
+                .unwrap()
+                .unwrap()
+                .edge_addrs,
+            [mapped.parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn net_edge_accepts_the_tunnel_port_on_another_host() {
+        assert!(
+            parse(&[
+                "--net",
+                "--net-edge=10.0.0.1:45000",
+                "--net-tunnel-bind=10.0.0.2:45000",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn net_edge_requires_net() {
+        let err = parse(&["--net-edge=127.0.0.1:45000"]).unwrap_err();
+        assert!(
+            err.contains("--net-edge") && err.contains("need --net"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn net_api_flags_parse_and_validate() {
+        // Valid `--net --net-api` without key file (space and `=` forms, IPv4 and IPv6).
+        assert_eq!(
+            parse(&["--net", "--net-api", "127.0.0.1:8080"]),
+            Ok(Some(NetConfig {
+                api_addr: Some("127.0.0.1:8080".parse().unwrap()),
+                ..NetConfig::default()
+            }))
+        );
+        assert_eq!(
+            parse(&["--net", "--net-api=[::1]:8081"]),
+            Ok(Some(NetConfig {
+                api_addr: Some("[::1]:8081".parse().unwrap()),
+                ..NetConfig::default()
+            }))
+        );
+        assert_eq!(
+            parse(&["--net", "--net-api", "[fe80::2%7]:8080"]),
+            Ok(Some(NetConfig {
+                api_addr: Some("[fe80::2%7]:8080".parse().unwrap()),
+                ..NetConfig::default()
+            }))
+        );
+
+        // Valid `--net --net-api` with `--net-api-key-file` (both space and `=` forms).
+        assert_eq!(
+            parse(&[
+                "--net",
+                "--net-api=127.0.0.1:8080",
+                "--net-api-key-file",
+                "/run/rvisor/api.key",
+            ]),
+            Ok(Some(NetConfig {
+                api_addr: Some("127.0.0.1:8080".parse().unwrap()),
+                api_key_file: Some(PathBuf::from("/run/rvisor/api.key")),
+                ..NetConfig::default()
+            }))
+        );
+        assert_eq!(
+            parse(&[
+                "--net-api-key-file=/run/rvisor/api.key",
+                "--net",
+                "--net-api",
+                "10.0.0.5:8080",
+            ]),
+            Ok(Some(NetConfig {
+                api_addr: Some("10.0.0.5:8080".parse().unwrap()),
+                api_key_file: Some(PathBuf::from("/run/rvisor/api.key")),
+                ..NetConfig::default()
+            }))
+        );
+
+        // Missing `--net`.
+        let err = parse(&["--net-api=127.0.0.1:8080"]).unwrap_err();
+        assert!(
+            err.contains("--net-api") && err.contains("need --net"),
+            "{err}"
+        );
+        let err = parse(&["--net-api-key-file=/run/rvisor/api.key"]).unwrap_err();
+        assert!(
+            err.contains("--net-api-key-file") && err.contains("need --net"),
+            "{err}"
+        );
+
+        // `--net-api-key-file` without `--net-api`.
+        let err = parse(&["--net", "--net-api-key-file", "/run/rvisor/api.key"]).unwrap_err();
+        assert_eq!(err, "--net-api-key-file needs --net-api");
+
+        // Empty or missing `--net-api-key-file`.
+        for args in [
+            vec!["--net", "--net-api=127.0.0.1:8080", "--net-api-key-file"],
+            vec!["--net", "--net-api=127.0.0.1:8080", "--net-api-key-file="],
+            vec![
+                "--net",
+                "--net-api=127.0.0.1:8080",
+                "--net-api-key-file",
+                "",
+            ],
+        ] {
+            let err = parse(&args).unwrap_err();
+            assert!(err.contains("--net-api-key-file"), "{args:?}: {err}");
+        }
+
+        // Malformed, port-0, unspecified, multicast, broadcast, and invalid-zone `--net-api`.
+        let err = parse(&["--net", "--net-api"]).unwrap_err();
+        assert!(err.contains("--net-api"), "{err}");
+        for bad in [
+            "",
+            "invalid",
+            "127.0.0.1",
+            "::1:8080",
+            "localhost:8080",
+            "127.0.0.1:65536",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "[::ffff:0.0.0.0]:8080",
+            "239.255.73.19:8080",
+            "[ff02::1]:8080",
+            "[::ffff:239.255.73.19]:8080",
+            "255.255.255.255:8080",
+            "[::ffff:255.255.255.255]:8080",
+            "[fe80::2]:8080",
+            "[::1%7]:8080",
+            "[::ffff:127.0.0.1%7]:8080",
+        ] {
+            let err = parse(&["--net", "--net-api", bad]).unwrap_err();
+            assert!(
+                err.contains("--net-api") && err.contains(&format!("`{bad}`")),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_worker_net_flags() {
         assert_eq!(parse(&[]), Ok(None));
         assert_eq!(parse(&["--net"]), Ok(Some(NetConfig::default())));
         assert_eq!(
@@ -1110,19 +1759,6 @@ mod tests {
 
     #[test]
     fn parse_worker_egress_uplink_flags() {
-        let base = [
-            "--control-plane=127.0.0.1:7000",
-            "--listen=127.0.0.1:0",
-            "--blob-dir=/tmp/b",
-            "--journal-dir=/tmp/j",
-        ];
-        let parse = |extra: &[&str]| {
-            parse_args("rvisor-worker", base.iter().chain(extra)).map(|a| match a {
-                CliAction::RunWorker(cfg) => cfg.net,
-                other => panic!("{other:?}"),
-            })
-        };
-
         // `--egress-uplink host` with repeatable IPv4 + IPv6 allow/deny CIDRs.
         assert_eq!(
             parse(&[
@@ -1259,11 +1895,16 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace_prefix: None,
+                gpu_scrub_command: None,
+                gpu_scrub_timeout_ms: 60_000,
                 gpu_broker_cgroup_parent: None,
                 gpu_broker_uid: None,
                 gpu_broker_gid: None,
                 nvidia_driver_layer: None,
                 net: None,
+                vivid: None,
+                tls: None,
+                upgrade_handover_sock: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
                 job_lifecycle_hooks: Vec::new(),
@@ -1356,6 +1997,104 @@ mod tests {
         let err = parse_args("rvisor-worker", base.iter().chain(&["--pager-admin-sock"]))
             .expect_err("missing value for --pager-admin-sock must fail");
         assert!(err.contains("--pager-admin-sock"), "{err}");
+    }
+
+    #[test]
+    fn parse_worker_vivid_monitor_flags() {
+        let base = [
+            "--control-plane=127.0.0.1:7000",
+            "--listen=127.0.0.1:0",
+            "--blob-dir=/tmp/b",
+            "--journal-dir=/tmp/j",
+        ];
+        let vivid = |extra: &[&str]| match parse_args("rvisor-worker", base.iter().chain(extra)) {
+            Ok(CliAction::RunWorker(cfg)) => Ok(cfg.vivid),
+            Ok(_) => panic!("expected RunWorker"),
+            Err(err) => Err(err),
+        };
+
+        assert_eq!(vivid(&[]), Ok(None));
+        assert_eq!(
+            vivid(&["--vivid-monitor-bin", "/opt/monitor"]),
+            Ok(Some(VividConfig {
+                monitor_bin: PathBuf::from("/opt/monitor"),
+                monitor_args: Vec::new(),
+                cache_dir: None,
+                initrd: None,
+                upper_mib: 1024,
+            }))
+        );
+        // An argument is passed on as written, with its own `=` and in the order given.
+        assert_eq!(
+            vivid(&[
+                "--vivid-initrd",
+                "/boot/cpio",
+                "--vivid-upper-mib=2",
+                "--vivid-cache-dir",
+                "/cache",
+                "--vivid-monitor-arg=--kernel=/boot/k",
+                "--vivid-monitor-bin=/opt/monitor",
+                "--vivid-monitor-arg",
+                "--vcpus",
+                "--vivid-monitor-arg",
+                "2",
+            ]),
+            Ok(Some(VividConfig {
+                monitor_bin: PathBuf::from("/opt/monitor"),
+                cache_dir: Some("/cache".into()),
+                initrd: Some("/boot/cpio".into()),
+                upper_mib: 2,
+                monitor_args: vec!["--kernel=/boot/k".into(), "--vcpus".into(), "2".into()],
+            }))
+        );
+
+        let monitor = "--vivid-monitor-bin=/opt/monitor";
+        assert_eq!(
+            vivid(&[monitor, "--vivid-upper-mib=16777215"])
+                .unwrap()
+                .unwrap()
+                .upper_mib,
+            16_777_215
+        );
+
+        for flag in [
+            "--root-disk",
+            "--job-dir",
+            "--control-socket",
+            "--exit-journal",
+        ] {
+            for arg in [flag.to_string(), format!("{flag}=/shared")] {
+                let err = vivid(&[
+                    "--vivid-monitor-bin=/opt/monitor",
+                    "--vivid-monitor-arg",
+                    &arg,
+                ])
+                .unwrap_err();
+                assert!(err.contains(flag), "{err}");
+                if flag != "--root-disk" {
+                    assert!(err.contains("worker already supplies"), "{err}");
+                }
+            }
+        }
+
+        for flag in [
+            "--vivid-cache-dir=x",
+            "--vivid-initrd=x",
+            "--vivid-upper-mib=2",
+        ] {
+            assert!(vivid(&[flag]).unwrap_err().contains("--vivid-monitor-bin"));
+        }
+        for n in ["1", "0", "16777216", "no", "18446744073709551615"] {
+            assert!(
+                vivid(&["--vivid-monitor-bin=m", "--vivid-upper-mib", n])
+                    .unwrap_err()
+                    .contains("--vivid-upper-mib")
+            );
+        }
+        let err = vivid(&["--vivid-monitor-arg=--vcpus=2"]).unwrap_err();
+        assert!(err.contains("--vivid-monitor-bin"), "{err}");
+        let err = vivid(&["--vivid-monitor-bin"]).unwrap_err();
+        assert!(err.contains("--vivid-monitor-bin"), "{err}");
     }
 
     #[test]
@@ -1513,5 +2252,95 @@ mod tests {
             }
         );
         assert_eq!(Personality::ImageBuild.name(), "image-build");
+    }
+
+    #[test]
+    fn parse_tls_and_upgrade_handover_sock_flags() {
+        let base = [
+            "--control-plane",
+            "127.0.0.1:7000",
+            "--listen",
+            "127.0.0.1:0",
+            "--blob-dir",
+            "/tmp/b",
+            "--journal-dir",
+            "/tmp/j",
+        ];
+
+        // Full TLS + handover socket parses cleanly.
+        let act = parse_args(
+            "rvisor-worker",
+            base.iter().chain(&[
+                "--tls-cert",
+                "/etc/rvisor/worker.crt",
+                "--tls-key=/etc/rvisor/worker.key",
+                "--tls-trust-bundle",
+                "/etc/rvisor/bundle.pem",
+                "--tls-trust-domain",
+                "rvisor.internal",
+                "--tls-region=us-west",
+                "--upgrade-handover-sock",
+                "/run/rvisor/handover.sock",
+            ]),
+        )
+        .expect("full tls and handover sock");
+        match act {
+            CliAction::RunWorker(cfg) => {
+                assert_eq!(
+                    cfg.tls,
+                    Some(WorkerTlsConfig {
+                        cert_path: PathBuf::from("/etc/rvisor/worker.crt"),
+                        key_path: PathBuf::from("/etc/rvisor/worker.key"),
+                        trust_bundle_path: PathBuf::from("/etc/rvisor/bundle.pem"),
+                        trust_domain: "rvisor.internal".into(),
+                        region: "us-west".into(),
+                    })
+                );
+                assert_eq!(
+                    cfg.upgrade_handover_sock,
+                    Some(PathBuf::from("/run/rvisor/handover.sock"))
+                );
+            }
+            other => panic!("expected RunWorker, got {other:?}"),
+        }
+
+        // Partial TLS flags must fail closed.
+        let tls_pairs = [
+            ("--tls-cert", "/tmp/c.pem"),
+            ("--tls-key", "/tmp/k.pem"),
+            ("--tls-trust-bundle", "/tmp/b.pem"),
+            ("--tls-trust-domain", "rvisor.internal"),
+            ("--tls-region", "us-west"),
+        ];
+        for omit in 0..tls_pairs.len() {
+            let mut args: Vec<&str> = base.to_vec();
+            for (idx, (flag, val)) in tls_pairs.iter().enumerate() {
+                if idx != omit {
+                    args.push(flag);
+                    args.push(val);
+                }
+            }
+            let err = parse_args("rvisor-worker", args).expect_err("partial tls must fail");
+            assert!(
+                err.contains("partial TLS configuration"),
+                "omit={omit} err={err}"
+            );
+        }
+
+        // Empty values must fail closed.
+        for (flag, _) in tls_pairs {
+            let mut args: Vec<&str> = base.to_vec();
+            args.push(flag);
+            args.push("");
+            let err = parse_args("rvisor-worker", args).expect_err("empty tls flag must fail");
+            assert!(err.contains("must not be empty"), "flag={flag} err={err}");
+        }
+
+        let err = parse_args(
+            "rvisor-worker",
+            base.iter().chain(&["--upgrade-handover-sock="]),
+        )
+        .expect_err("empty --upgrade-handover-sock must fail");
+        assert!(err.contains("must not be empty"), "err={err}");
     }
 }

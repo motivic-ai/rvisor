@@ -21,13 +21,15 @@ const LEADER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PRE_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 const WORKLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-const ALL_WORKLOADS: [&str; 6] = [
+const ALL_WORKLOADS: [&str; 8] = [
     "dict_rw",
+    "dict_hot",
     "queue_mpmc",
     "queue_revisions",
     "counter_contend",
     "lock_fencing",
     "ring_fanout",
+    "future_wakeup",
 ];
 
 // ---------------------------------------------------------------------------
@@ -521,4 +523,443 @@ fn python_workloads_three_node_raft_leader_kill() {
     let ring_row = &rows["ring_fanout"];
     let ring_redelivered = field_u64(ring_row, "ring_redelivered", "ring_fanout");
     eprintln!("python_workloads: ring_fanout ring_redelivered={ring_redelivered}");
+}
+
+fn start_single_node(dir: &TempDir) -> (ChildGuard, String) {
+    let addr_file = dir.path().join("node-1.addr");
+    let mut srv_cmd = Command::new(BIN);
+    srv_cmd
+        .args(["--node-id", "1"])
+        .arg("--state-dir")
+        .arg(dir.path().join("state-1"))
+        .args(["--durability", "buffered", "--region", "us-east"])
+        .arg("--addr-file")
+        .arg(&addr_file);
+    let mut server = ChildGuard::spawn_server(srv_cmd, dir.path().join("node-1.stderr"));
+    let addr = published_addr(&mut server, &addr_file)
+        .unwrap_or_else(|| panic!("single node exited early: {}", server.stderr()));
+    // The address is published before the node has elected itself.
+    find_leader(std::slice::from_ref(&addr), LEADER_WAIT_TIMEOUT);
+    (server, addr)
+}
+
+#[test]
+fn a_started_single_node_accepts_a_create() {
+    let dir = TempDir::new("single-node-ready");
+    let (_server, addr) = start_single_node(&dir);
+    let mut cli = DataClient::connect_str(&addr).expect("connect to the single node");
+    let req = CreateOrOpenReq::named(ObjectKind::Counter, "ready", "first");
+    cli.create_or_open(&req)
+        .expect("a create right after start");
+}
+
+fn future_wakeup_processes(mode: &str) {
+    let dir = TempDir::new("future-wakeup");
+    let (_server, addr) = start_single_node(&dir);
+    let pythonpath = env::join_paths([workloads_dir(), repo_root().join("python/src")]).unwrap();
+    let spawn = |role: &str| {
+        let mut cmd = python3_cmd();
+        cmd.current_dir(dir.path())
+            .env("PYTHONPATH", &pythonpath)
+            .arg(workloads_dir().join("tests/future_process.py"))
+            .args([role, mode, &addr]);
+        ChildGuard::spawn_logged(
+            cmd,
+            dir.path().join(format!("{role}.stdout")),
+            dir.path().join(format!("{role}.stderr")),
+        )
+    };
+    let finish = |proc: &mut ChildGuard| {
+        let status = proc.wait_exit(WORKLOAD_WAIT_TIMEOUT);
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "future {mode}: {status:?}\n{}\n{}",
+            proc.stdout(),
+            proc.stderr()
+        );
+    };
+    let mut resolver = spawn("resolver");
+    let mut waiters = spawn("waiters");
+    finish(&mut resolver);
+    finish(&mut waiters);
+    let mut checker = spawn("check");
+    finish(&mut checker);
+    let stdout = checker.stdout();
+    let fanouts: Vec<_> = stdout
+        .lines()
+        .filter(|s| s.starts_with("FANOUT "))
+        .collect();
+    let expected: &[&str] = if mode == "resolved" {
+        &[
+            "FANOUT 1 successful_wakeups=1 timeouts=0",
+            "FANOUT 8 successful_wakeups=8 timeouts=0",
+            "FANOUT 64 successful_wakeups=64 timeouts=0",
+        ]
+    } else {
+        &["FANOUT 8 successful_wakeups=0 timeouts=8"]
+    };
+    assert_eq!(fanouts, expected, "future {mode}: {stdout}");
+    eprintln!("future {mode}: {}", stdout.lines().last().unwrap());
+}
+
+#[test]
+fn future_wakeup_across_processes() {
+    future_wakeup_processes("resolved");
+}
+
+#[test]
+fn future_wakeup_unresolved_times_out() {
+    future_wakeup_processes("pending");
+}
+
+#[test]
+fn python_workloads_single_node_dict_hot_and_queue_ack_modes() {
+    require_python3();
+
+    let dir = TempDir::new("single-node");
+    let (server, addr) = start_single_node(&dir);
+
+    let py_path = env::join_paths([workloads_dir(), repo_root().join("python").join("src")])
+        .expect("join PYTHONPATH");
+
+    let cases: [(&str, &str, &[&str], &str); 4] = [
+        ("dict-hot-1", "dict_hot", &["--hot-keys", "1"], "claim_ack"),
+        ("dict-hot-4", "dict_hot", &["--hot-keys", "4"], "claim_ack"),
+        (
+            "queue-explicit",
+            "queue_mpmc",
+            &["--queue-ack", "explicit"],
+            "claim_ack",
+        ),
+        (
+            "queue-auto",
+            "queue_mpmc",
+            &["--queue-ack", "auto"],
+            "one_call",
+        ),
+    ];
+
+    for (label, wl, extra_args, expected_removal) in cases {
+        let out_dir = dir.path().join(format!("out-{label}"));
+        fs::create_dir_all(&out_dir).expect("create case out dir");
+        let mut cmd = python3_cmd();
+        cmd.env("PYTHONPATH", &py_path)
+            .args(["-m", "data_workloads", "run"])
+            .args(["--adapter", "rvisor"])
+            .args(["--urls", &addr])
+            .args(["--workloads", wl])
+            .args(["--clients", "4"])
+            .args(["--ops", "30"])
+            .args(["--payload-bytes", "64"])
+            .args(["--queue-visibility-timeout", "2"])
+            .args(["--timeout", "10"])
+            .args(["--open-timeout", "30"])
+            .args(extra_args)
+            .arg("--out-dir")
+            .arg(&out_dir);
+
+        let mut py_proc = ChildGuard::spawn_logged(
+            cmd,
+            dir.path().join(format!("{label}.stdout")),
+            dir.path().join(format!("{label}.stderr")),
+        );
+        let status = py_proc.wait_exit(WORKLOAD_WAIT_TIMEOUT).unwrap_or_else(|| {
+            panic!(
+                "single-node case {label} timed out:\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- server ---\n{}",
+                py_proc.stdout(),
+                py_proc.stderr(),
+                server.stderr(),
+            )
+        });
+        let py_stdout = py_proc.stdout();
+        let py_stderr = py_proc.stderr();
+        assert!(
+            status.success(),
+            "single-node case {label} failed (status={status}):\n--- stdout ---\n{py_stdout}\n--- stderr ---\n{py_stderr}\n--- server ---\n{}",
+            server.stderr(),
+        );
+        let rows = parse_result_lines(&py_stdout);
+        let row = rows
+            .get(wl)
+            .unwrap_or_else(|| panic!("missing RESULT line for {wl} in {label}:\n{py_stdout}"));
+        assert_eq!(row.get("runtime").map(String::as_str), Some("rvisor"));
+        assert_eq!(
+            row.get("queue_removal").map(String::as_str),
+            Some(expected_removal),
+            "case {label} unexpected queue_removal:\n{py_stdout}"
+        );
+        assert_eq!(field_u64(row, "violations", wl), 0, "{py_stdout}");
+        assert_eq!(field_u64(row, "incomplete", wl), 0, "{py_stdout}");
+        assert!(field_u64(row, "ok", wl) > 0, "{py_stdout}");
+    }
+}
+
+#[test]
+fn python_workloads_three_node_raft_queue_auto_ack_leader_kill() {
+    require_python3();
+
+    let mut cluster = RaftCluster::start("raft-auto-ack");
+    let addrs = cluster.client_addrs();
+    let initial_leader = find_leader(&addrs, LEADER_WAIT_TIMEOUT);
+    eprintln!(
+        "python_workloads(auto-ack): initial leader is node {} ({})",
+        cluster.members[initial_leader].id, addrs[initial_leader]
+    );
+
+    let run_dir = TempDir::new("run-auto-ack");
+    let out_dir = run_dir.path().join("out");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+    let mark_file = run_dir.path().join("kill.mark");
+
+    let py_path = env::join_paths([workloads_dir(), repo_root().join("python").join("src")])
+        .expect("join PYTHONPATH");
+    let urls_csv = addrs.join(",");
+
+    let mut cmd = python3_cmd();
+    cmd.env("PYTHONPATH", &py_path)
+        .args(["-m", "data_workloads", "run"])
+        .args(["--adapter", "rvisor"])
+        .args(["--urls", &urls_csv])
+        .args(["--workloads", "queue_mpmc"])
+        .args(["--queue-ack", "auto"])
+        .args(["--clients", "4"])
+        .args(["--duration", "60"])
+        .args(["--post-mark-duration", "10"])
+        .args(["--queue-visibility-timeout", "2"])
+        .args(["--payload-bytes", "64"])
+        .args(["--timeout", "10"])
+        .args(["--open-timeout", "30"])
+        .arg("--mark-file")
+        .arg(&mark_file)
+        .arg("--out-dir")
+        .arg(&out_dir);
+
+    let mut py_proc = ChildGuard::spawn_logged(
+        cmd,
+        run_dir.path().join("python.stdout"),
+        run_dir.path().join("python.stderr"),
+    );
+
+    let pre_kill = wait_for(
+        "pre-kill acknowledged queue_mpmc ops (auto-ack)",
+        PRE_KILL_WAIT_TIMEOUT,
+        || {
+            if let Some(status) = py_proc.exited() {
+                panic!(
+                    "queue_mpmc auto-ack runner exited before leader kill (status={status}):\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- cluster ---\n{}",
+                    py_proc.stdout(),
+                    py_proc.stderr(),
+                    cluster.stderr_dump(),
+                );
+            }
+            let c = count_acked_lines(&out_dir.join("queue_mpmc.jsonl"));
+            (c >= 2).then_some(c)
+        },
+    );
+
+    let leader_idx = find_leader(&addrs, LEADER_WAIT_TIMEOUT);
+    eprintln!(
+        "python_workloads(auto-ack): killing leader node {} ({}) after pre_kill={pre_kill}",
+        cluster.members[leader_idx].id, addrs[leader_idx]
+    );
+    cluster.members[leader_idx].proc.kill_and_reap();
+    fs::write(&mark_file, "kill\n").expect("write kill mark file");
+
+    let status = py_proc.wait_exit(WORKLOAD_WAIT_TIMEOUT).unwrap_or_else(|| {
+        panic!(
+            "queue_mpmc auto-ack runner did not finish within {WORKLOAD_WAIT_TIMEOUT:?}:\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- cluster ---\n{}",
+            py_proc.stdout(),
+            py_proc.stderr(),
+            cluster.stderr_dump(),
+        )
+    });
+
+    let py_stdout = py_proc.stdout();
+    let py_stderr = py_proc.stderr();
+    assert!(
+        status.success(),
+        "queue_mpmc auto-ack runner/checker failed (status={status}):\n--- stdout ---\n{py_stdout}\n--- stderr ---\n{py_stderr}\n--- cluster ---\n{}",
+        cluster.stderr_dump(),
+    );
+
+    let rows = parse_result_lines(&py_stdout);
+    let row = rows
+        .get("queue_mpmc")
+        .unwrap_or_else(|| panic!("missing RESULT line for queue_mpmc:\n{py_stdout}"));
+    assert_eq!(row.get("runtime").map(String::as_str), Some("rvisor"));
+    assert_eq!(
+        row.get("queue_removal").map(String::as_str),
+        Some("one_call"),
+        "expected queue_removal=one_call:\n{py_stdout}"
+    );
+    assert_eq!(field_u64(row, "violations", "queue_mpmc"), 0, "{py_stdout}");
+    assert_eq!(field_u64(row, "incomplete", "queue_mpmc"), 0, "{py_stdout}");
+    let before = field_u64(row, "ok_before_mark", "queue_mpmc");
+    let after = field_u64(row, "ok_after_mark", "queue_mpmc");
+    assert!(
+        before > 0 && after > 0,
+        "queue_mpmc(auto-ack) did not span leader kill (before_mark={before}, after_mark={after}):\n{py_stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `workloads/cross_host_run.py`, with every "host" being this machine
+// ---------------------------------------------------------------------------
+
+/// A directory holding an `ssh` that drops its options and destination and runs the command here.
+#[cfg(target_os = "linux")]
+fn stub_ssh_dir(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("create stub bin dir");
+    let ssh = bin.join("ssh");
+    let script =
+        "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift 2\nexec sh -c \"$*\"\n";
+    fs::write(&ssh, script).expect("write stub ssh");
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).expect("chmod stub ssh");
+    bin
+}
+
+/// The script, asked to stop (so that it stops what it started) if the test ends while it runs.
+#[cfg(target_os = "linux")]
+struct CrossHostRun(ChildGuard);
+
+#[cfg(target_os = "linux")]
+impl CrossHostRun {
+    fn start(dir: &Path, label: &str, node_bin: &str, kill_after: &str) -> Self {
+        let paths = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+        let path = env::join_paths(std::iter::once(stub_ssh_dir(dir)).chain(paths)).expect("PATH");
+        let mut cmd = python3_cmd();
+        cmd.env("PATH", path)
+            .arg(workloads_dir().join("cross_host_run.py"))
+            .args(["--node", "a@n1=127.0.0.1", "--node", "a@n2=127.0.0.2"])
+            .args(["--node", "a@n3=127.0.0.3", "--client", "a@c"])
+            .args(["--node-bin", node_bin, "--src"])
+            .arg(repo_root())
+            .arg("--work-dir")
+            .arg(dir.join(label))
+            .args([
+                "--clients",
+                "2",
+                "--kill-after",
+                kill_after,
+                "--after-kill",
+                "12",
+            ])
+            .args(["--drain-timeout", "20"]);
+        Self(ChildGuard::spawn_logged(
+            cmd,
+            dir.join(format!("{label}.stdout")),
+            dir.join(format!("{label}.stderr")),
+        ))
+    }
+
+    fn terminate(&self) {
+        let pid = self.0.child.id().to_string();
+        let _ = Command::new("kill").args(["-TERM", &pid]).status();
+    }
+
+    fn exit_code(&mut self, timeout: Duration) -> i32 {
+        let status = self.0.wait_exit(timeout).unwrap_or_else(|| {
+            panic!(
+                "cross_host_run.py did not finish within {timeout:?}:\n{}\n{}",
+                self.0.stdout(),
+                self.0.stderr()
+            )
+        });
+        status.code().expect("exit code")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CrossHostRun {
+    fn drop(&mut self) {
+        if self.0.exited().is_none() {
+            self.terminate();
+            self.0.wait_exit(Duration::from_secs(60));
+        }
+    }
+}
+
+/// The run directory's process directories, none of which may still have its recorded process.
+#[cfg(target_os = "linux")]
+fn cross_host_dirs_all_stopped(work_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for run_dir in fs::read_dir(work_dir).expect("read work dir") {
+        for proc_dir in fs::read_dir(run_dir.unwrap().path()).expect("read run dir") {
+            dirs.push(proc_dir.unwrap().path());
+        }
+    }
+    for dir in &dirs {
+        let rec = fs::read_to_string(dir.join("pid")).expect("pid file");
+        let (pid, started) = rec.split_once(' ').expect("pid and start time");
+        let runs = fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            let after_name = stat.rsplit_once(')').map(|(_, rest)| rest).unwrap_or("");
+            after_name.split_whitespace().nth(19) == Some(started)
+        });
+        assert!(!runs, "{} still has its process {pid}", dir.display());
+        assert!(
+            !dir.join("state").exists(),
+            "{} kept its state",
+            dir.display()
+        );
+    }
+    dirs
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_host_script_kills_the_leader_and_cleans_up_on_every_exit() {
+    require_python3();
+    let tmp = TempDir::new("cross-host");
+
+    let mut clean = CrossHostRun::start(tmp.path(), "clean", BIN, "15");
+    let code = clean.exit_code(Duration::from_secs(240));
+    let (stdout, stderr) = (clean.0.stdout(), clean.0.stderr());
+    assert_eq!(code, 0, "clean run:\n{stdout}\n{stderr}");
+    assert!(stdout.contains("killed the leader"), "{stdout}");
+    let rows = parse_result_lines(&stdout);
+    for &wl in &ALL_WORKLOADS {
+        let row = rows
+            .get(wl)
+            .unwrap_or_else(|| panic!("missing RESULT line for {wl}:\n{stdout}"));
+        assert_eq!(field_u64(row, "violations", wl), 0, "{stdout}");
+        assert_eq!(field_u64(row, "incomplete", wl), 0, "{stdout}");
+        assert!(field_u64(row, "ok_before_mark", wl) > 0, "{stdout}");
+        assert!(field_u64(row, "ok_after_mark", wl) > 0, "{stdout}");
+    }
+    assert_eq!(
+        cross_host_dirs_all_stopped(&tmp.path().join("clean")).len(),
+        4
+    );
+
+    // A node that cannot start is a failure of the run, not a result.
+    let missing = tmp.path().join("no-such-binary");
+    let mut bad = CrossHostRun::start(tmp.path(), "bad", missing.to_str().unwrap(), "15");
+    let code = bad.exit_code(Duration::from_secs(120));
+    let stderr = bad.0.stderr();
+    assert_eq!(code, 2, "missing node binary:\n{stderr}");
+    assert!(stderr.contains("node 1 is not running"), "{stderr}");
+    assert_eq!(
+        cross_host_dirs_all_stopped(&tmp.path().join("bad")).len(),
+        3
+    );
+
+    // SIGTERM while the workloads run stops the nodes and the client.
+    let mut term = CrossHostRun::start(tmp.path(), "term", BIN, "120");
+    wait_for("the workloads to start", Duration::from_secs(120), || {
+        assert!(
+            term.0.exited().is_none(),
+            "ended early:\n{}",
+            term.0.stderr()
+        );
+        term.0.stdout().contains("workloads started").then_some(())
+    });
+    term.terminate();
+    let code = term.exit_code(Duration::from_secs(120));
+    assert_eq!(code, 2, "SIGTERM:\n{}", term.0.stderr());
+    assert_eq!(
+        cross_host_dirs_all_stopped(&tmp.path().join("term")).len(),
+        4
+    );
 }

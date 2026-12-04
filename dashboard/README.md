@@ -26,7 +26,7 @@ All package versions in `package.json` are pinned without ranges. React tracks t
 The browser page issues same-origin relative `GET` requests only:
 
 - `GET /v1/frontend/sandboxes` — sandbox inventory and summary counts
-- `GET /v1/frontend/sandboxes/<shard>:<sequence>` — full detail for one sandbox
+- `GET /v1/frontend/sandboxes/<job_id>` — full detail for one sandbox
 - `GET /v1/frontend/workers` — cluster worker list (returns `403` for tenant keys, rendered as "Not permitted")
 - `GET /v1/frontend/quotas` — tenant tier quota configuration and active usage
 
@@ -46,7 +46,19 @@ npm run build
 
 ## Running
 
-### Against a local `rvisor-infra-api` stack
+### Native `rvisor dashboard` CLI proxy
+
+Once `dashboard/dist/` is built, you can serve the static bundle and proxy read-only `/v1/*` requests directly with the native Rust CLI (no Python required):
+
+```sh
+rvisor dashboard \
+  --url http://127.0.0.1:8080 \
+  --api-key-file /path/to/api.key
+```
+
+`rvisor dashboard` also reads `RVISOR_API_URL`, `RVISOR_API_KEY`, and `RVISOR_API_KEY_FILE` from the environment, binds `127.0.0.1:0` by default, prints the listening URL to stdout, and enforces the same read-only (`GET`/`HEAD`), path-validation, no-redirect, body-size (`--max-upstream-bytes`), deadline (`--upstream-deadline-secs`), and key-redaction guarantees as `dev_server.py`. Pass `--dist <DIR>` to override `dashboard/dist`, `--addr-file <PATH>` to write the bound URL atomically, and `--exit-on-stdin-eof` for supervised lifecycles.
+
+### Against a local `rvisor-infra-api` stack (`dev_server.py`)
 
 Build `dashboard/dist/` first, then start `dev_server.py` with the upstream API URL and bearer key via environment variables (or a key file):
 
@@ -108,7 +120,7 @@ All view state lives in the URL query string (nothing is stored in `localStorage
 | `q` | empty | Case-insensitive substring filter matching `job_id` or `state` |
 | `states` | all enabled | Comma-separated subset of `running,pending,placed,stopped,exited`, or `none` |
 | `sort` | `id:asc` | `id:asc`, `id:desc`, `state:asc`, `state:desc` |
-| `id` | none | Selected sandbox `job_id` (`<shard>:<sequence>`) shown in the detail pane |
+| `id` | none | Selected sandbox `job_id` (`job-` and 16 characters) shown in the detail pane |
 | `t0`, `t1` | none | Absolute RFC 3339 UTC timestamps (e.g. `2026-12-01T10:00:00Z`) carried and displayed in the detail pane as a time-range placeholder |
 
 Example:

@@ -402,6 +402,34 @@ pub trait FileOps: Send + Sync {
     fn epoll_instance_id(&self, _ctx: &FileOpContext<'_>) -> Option<u64> {
         None
     }
+
+    /// Capture backend state for `VfsSnapshot` as opaque bytes, or return a
+    /// refusal reason. Called with zero kernel locks held.
+    fn snapshot_capture(&self, _backend_id: u64, _backend_aux: u64) -> Result<Vec<u8>, String> {
+        Err("snapshot not supported".to_owned())
+    }
+
+    /// Restore backend state from opaque bytes captured by [`Self::snapshot_capture`],
+    /// returning `(backend_id, backend_aux)` for the restored `FileDescription`.
+    /// Called with zero kernel locks held.
+    fn snapshot_restore(
+        &self,
+        _thread: &RegisteredThread,
+        _bytes: &[u8],
+    ) -> Result<(u64, u64), String> {
+        Err("snapshot restore not supported".to_owned())
+    }
+
+    /// Called once by a restore after it has created `file` for what
+    /// [`Self::snapshot_restore`] returned. Called with zero kernel locks held.
+    fn snapshot_restored(
+        &self,
+        _thread: &RegisteredThread,
+        _file: Handle<FileDescription>,
+        _backend_id: u64,
+        _backend_aux: u64,
+    ) {
+    }
 }
 
 /// Fixed-slot dispatch table mapping [`FileKind`] -> `Arc<dyn FileOps>`.

@@ -399,11 +399,6 @@ impl LockEngineState {
             }
         }
     }
-
-    /// Check if `holder_id` could acquire `mode` right now (used by `wait_until_retryable`).
-    fn can_acquire_now(&mut self, holder_id: &str, mode: LockMode, now_ms: u64) -> bool {
-        self.plan_acquire(holder_id, mode, 0, now_ms).is_ok()
-    }
 }
 
 /// Thread-safe distributed lock (`Lock`, `RLock`, or `RWLock`) with TTL leases and blocking wait,
@@ -486,13 +481,13 @@ impl LockObject {
 
         // Fast try before registering waiter counters.
         let now_ms = clock.now_ms();
-        match g.try_acquire(holder_id, resolved_mode, ttl_ms, now_ms, false) {
-            Ok(resp) => return Ok(resp),
-            Err(err) if deadline.is_none() => return Err(err),
-            Err(_) => {}
-        }
+        let first = g.try_acquire(holder_id, resolved_mode, ttl_ms, now_ms, false);
+        let (mut last_contended, dl) = match (first, deadline) {
+            (Ok(resp), _) => return Ok(resp),
+            (Err(err @ DataError::LockContended { .. }), Some(dl)) => (err, dl),
+            (Err(err), _) => return Err(err),
+        };
 
-        let dl = deadline.unwrap();
         let is_excl = resolved_mode == LockMode::Exclusive;
         g.waiters += 1;
         if is_excl {
@@ -508,9 +503,7 @@ impl LockObject {
             }
             let now_inst = Instant::now();
             if now_inst >= dl {
-                break Err(DataError::Timeout(format!(
-                    "timed out waiting {clamped_wait}ms to acquire lock for '{holder_id}'"
-                )));
+                break Err(last_contended);
             }
             let mut wait_dur = dl.saturating_duration_since(now_inst);
             let now_ms = clock.now_ms();
@@ -533,8 +526,10 @@ impl LockObject {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
             }
             let now_ms = clock.now_ms();
-            if let Ok(resp) = g.try_acquire(holder_id, resolved_mode, ttl_ms, now_ms, false) {
-                break Ok(resp);
+            match g.try_acquire(holder_id, resolved_mode, ttl_ms, now_ms, false) {
+                Ok(resp) => break Ok(resp),
+                Err(err @ DataError::LockContended { .. }) => last_contended = err,
+                Err(err) => break Err(err),
             }
         };
 
@@ -573,7 +568,7 @@ impl LockObject {
         g.plan_acquire(holder_id, resolved_mode, ttl_ms, now_ms)
     }
 
-    /// Wait until the lock becomes potentially acquirable (or closed/shutdown/cancelled/timeout)
+    /// Wait until the lock becomes potentially acquirable (or closed/shutdown/cancelled/contended)
     /// WITHOUT mutating active grants (caller does NOT hold `durable_gate` while waiting).
     #[allow(clippy::too_many_arguments)]
     pub fn wait_until_retryable(
@@ -581,7 +576,7 @@ impl LockObject {
         holder_id: &str,
         mode: LockMode,
         deadline: Instant,
-        clamped_wait: u32,
+        mut last_contended: DataError,
         clock: &dyn Clock,
         shutdown: &AtomicBool,
         cancel: Option<&AtomicBool>,
@@ -602,14 +597,16 @@ impl LockObject {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
             }
             let now_ms = clock.now_ms();
-            if !g.commit_in_flight && g.can_acquire_now(holder_id, resolved_mode, now_ms) {
-                break Ok(());
+            if !g.commit_in_flight {
+                match g.plan_acquire(holder_id, resolved_mode, 0, now_ms) {
+                    Ok(_) => break Ok(()),
+                    Err(err @ DataError::LockContended { .. }) => last_contended = err,
+                    Err(err) => break Err(err),
+                }
             }
             let now_inst = Instant::now();
             if now_inst >= deadline {
-                break Err(DataError::Timeout(format!(
-                    "timed out waiting {clamped_wait}ms to acquire lock for '{holder_id}'"
-                )));
+                break Err(last_contended);
             }
             let mut wait_dur = deadline.saturating_duration_since(now_inst);
             if !g.commit_in_flight
@@ -843,15 +840,28 @@ impl LockObject {
 
     /// Reap expired grants at `now_ms` via [`LeaseEngine::tick`] and wake waiting threads.
     pub fn tick(&self, now_ms: u64) -> usize {
+        self.tick_and_check(now_ms).0
+    }
+
+    /// Reap expired grants at `now_ms`, returning `(reaped, still_needs_tick)` under one mutex
+    /// acquisition. Stays registered while `commit_in_flight` is set so a concurrent WAL commit
+    /// cannot lose registration.
+    pub fn tick_and_check(&self, now_ms: u64) -> (usize, bool) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.commit_in_flight {
-            return 0;
+            return (0, true);
         }
         let n = g.reap_expired(now_ms);
         if n > 0 && g.waiters > 0 {
             self.cv.notify_all();
         }
-        n
+        (n, g.engine.active_lease_count() > 0)
+    }
+
+    /// Returns `true` if this lock has active TTL leases or an in-flight WAL commit.
+    pub fn needs_tick(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.commit_in_flight || g.engine.active_lease_count() > 0
     }
 
     /// Apply a deterministic [`LeaseCommand`] directly onto the backing [`LeaseEngine`].

@@ -1203,6 +1203,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
         )
         .unwrap_err();
     assert!(conflict.is_revision_conflict());
+    assert_eq!(conflict.error_code(), Some("revision_conflict"));
     assert_eq!(conflict.status_code(), Some(409));
     assert!(matches!(
         conflict,

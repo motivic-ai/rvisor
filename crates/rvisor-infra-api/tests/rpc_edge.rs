@@ -31,8 +31,9 @@ use rvisor_protocol::{
 };
 use rvisor_rpc::edge::{
     CreateSandboxRequest, EdgeServiceClient, ExecStreamChunk, ExecStreamRequest, GetSandboxRequest,
-    JobTier, ListSandboxesRequest, METHOD_TERMINATE_SANDBOX, PreemptionOutcome, SandboxState,
-    TerminateSandboxRequest, TerminateSandboxResponse,
+    JobTier, ListSandboxesRequest, METHOD_TERMINATE_SANDBOX, PreemptionOutcome, RestoreMode,
+    RestoreSandboxRequest, SandboxExitReason, SandboxState, TerminateSandboxRequest,
+    TerminateSandboxResponse,
 };
 use rvisor_rpc::{
     CallOptions, ClientConn, ClientConnectConfig, RecvItem, StatusCode, SyncClientConn,
@@ -497,6 +498,453 @@ fn base_create_req(req_id: [u8; 16], name: &str) -> CreateSandboxRequest {
 // 1. Plaintext TCP End-to-End CRUD, Wait-Ready, Deadlines & Live Mock Worker Terminate
 // ============================================================================
 
+fn sandbox_api(batch_enabled: bool) -> (ApiServer, SharedShardLog, EdgeServiceClient) {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(log.clone()),
+    )
+    .with_batch_tier(batch_enabled)
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    let server = ApiServer::start(cfg).unwrap();
+    let conn =
+        ClientConn::connect(server.rpc_addr().unwrap(), ClientConnectConfig::default()).unwrap();
+    (server, log, EdgeServiceClient::new(conn))
+}
+
+fn place_job(log: &SharedShardLog, id: JobId, epoch: u64) -> PlacementRecord {
+    let placement = PlacementRecord::assigned(id, 7, Attempt(1), PlacementEpoch(epoch), 0, 0, 1);
+    log.append_placement(LeaderTerm(1), placement).unwrap();
+    placement
+}
+
+fn end_job(
+    log: &SharedShardLog,
+    placement: PlacementRecord,
+    reason: ExitReason,
+    snapshot: Option<[u8; 32]>,
+) {
+    let id = placement.job_id;
+    if let Some(digest) = snapshot {
+        log.record_manifest_owner(id, digest, log.query_job(id).incarnation)
+            .unwrap();
+    }
+    log.append_exit(
+        LeaderTerm(1),
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: id,
+            worker_id: 7,
+            attempt: Attempt(1),
+            epoch: placement.epoch,
+            reason,
+            exit_code: 0,
+            exited_at_unix_ms: 2,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        },
+    )
+    .unwrap();
+}
+
+fn resume_request(id: JobId, n: u8) -> RestoreSandboxRequest {
+    RestoreSandboxRequest {
+        request_id: [n; 16],
+        manifest_digest: [0; 32],
+        mode: RestoreMode::Resume,
+        job_shard: id.shard,
+        job_seq: id.sequence,
+        tier: JobTier::OnDemand,
+        preemption: PreemptionOutcome::Move,
+        wait_ready: false,
+        cpu_millis: 0,
+        memory_mib: 0,
+        name: String::new(),
+    }
+}
+
+#[test]
+fn restore_with_zero_digest_uses_the_stopped_jobs_current_snapshot() {
+    let (server, log, client) = sandbox_api(false);
+    let opts = CallOptions::default();
+    let snapshot = [0xab; 32];
+    for (n, digest) in [(1, Some(snapshot)), (2, None)] {
+        let job = client
+            .create_sandbox(&base_create_req([n; 16], ""), &opts)
+            .unwrap();
+        let id = JobId::new(job.job_shard, job.job_seq);
+        end_job(&log, place_job(&log, id, 1), ExitReason::Moved, digest);
+        let req = resume_request(id, n + 2);
+        let result = client.restore_sandbox(&req, &opts);
+        let err = if digest.is_some() {
+            let resumed = result.unwrap();
+            assert_eq!(
+                JobId::new(resumed.sandbox.job_shard, resumed.sandbox.job_seq),
+                id
+            );
+            assert_eq!(
+                log.query_job(id).create_request.unwrap().manifest_digest,
+                snapshot
+            );
+            end_job(&log, place_job(&log, id, 2), ExitReason::Moved, None);
+            assert_eq!(log.query_job(id).last_snapshot, Some(snapshot));
+            client
+                .restore_sandbox(&resume_request(id, 5), &opts)
+                .unwrap_err()
+        } else {
+            result.unwrap_err()
+        };
+        assert_eq!(err.code, StatusCode::InvalidArgument);
+        let http = http_post_json(
+            server.local_addr(),
+            "/v1/sandboxes",
+            None,
+            &format!(r#"{{"mode":"resume","job_id":"{id}"}}"#),
+        );
+        assert_eq!(http.status, 400);
+        assert_eq!(
+            extract_json_str(&http.body, "message"),
+            Some(err.message.as_str())
+        );
+        assert_eq!(
+            err.message,
+            "manifest_digest is required to resume a stopped sandbox with no current snapshot"
+        );
+        let clone = RestoreSandboxRequest {
+            mode: RestoreMode::Clone,
+            ..req
+        };
+        assert_eq!(
+            client.restore_sandbox(&clone, &opts).unwrap_err().code,
+            StatusCode::InvalidArgument
+        );
+    }
+}
+
+#[test]
+fn digest_free_resume_retry_replays_after_later_stop_without_snapshot_on_http_and_rvrp() {
+    let (server, log, client) = sandbox_api(false);
+    let opts = CallOptions::default();
+    let snapshot = [0xcd; 32];
+
+    // RVRP four-step sequence (#2317):
+    let rvrp_created = client
+        .create_sandbox(&base_create_req([0x11; 16], ""), &opts)
+        .unwrap();
+    let rvrp_id = JobId::new(rvrp_created.job_shard, rvrp_created.job_seq);
+    end_job(
+        &log,
+        place_job(&log, rvrp_id, 1),
+        ExitReason::Moved,
+        Some(snapshot),
+    );
+
+    // 1. Accept digest-free resume with request_id [0x21; 16].
+    let rvrp_resume = resume_request(rvrp_id, 0x21);
+    let first = client.restore_sandbox(&rvrp_resume, &opts).unwrap();
+    assert_eq!(
+        JobId::new(first.sandbox.job_shard, first.sandbox.job_seq),
+        rvrp_id
+    );
+    assert_eq!(log.query_job(rvrp_id).incarnation, 2);
+
+    // 2. Retry while incarnation 2 is pending -> replay.
+    let while_pending = client.restore_sandbox(&rvrp_resume, &opts).unwrap();
+    assert_eq!(
+        JobId::new(
+            while_pending.sandbox.job_shard,
+            while_pending.sandbox.job_seq
+        ),
+        rvrp_id
+    );
+    assert_eq!(log.query_job(rvrp_id).incarnation, 2);
+
+    // 3. Incarnation 2 stops without a snapshot of its own.
+    end_job(&log, place_job(&log, rvrp_id, 2), ExitReason::Moved, None);
+    assert_eq!(log.query_job(rvrp_id).current_snapshot(), None);
+
+    // 4. Retry with the original accepted request_id -> replay, NOT InvalidArgument.
+    let after_stop = client.restore_sandbox(&rvrp_resume, &opts).unwrap();
+    assert_eq!(
+        JobId::new(after_stop.sandbox.job_shard, after_stop.sandbox.job_seq),
+        rvrp_id
+    );
+    assert_eq!(log.query_job(rvrp_id).incarnation, 2);
+
+    // 5. Fresh digest-free resume with a new request_id -> refused with InvalidArgument.
+    let fresh_err = client
+        .restore_sandbox(&resume_request(rvrp_id, 0x22), &opts)
+        .unwrap_err();
+    assert_eq!(fresh_err.code, StatusCode::InvalidArgument);
+    assert_eq!(
+        fresh_err.message,
+        "manifest_digest is required to resume a stopped sandbox with no current snapshot"
+    );
+
+    // HTTP four-step sequence (#2317):
+    let http_created = http_post_json(
+        server.local_addr(),
+        "/v1/sandboxes",
+        None,
+        r#"{"request_id":"31313131313131313131313131313131"}"#,
+    );
+    assert_eq!(http_created.status, 201);
+    let http_id: JobId = extract_json_str(&http_created.body, "job_id")
+        .unwrap()
+        .parse()
+        .unwrap();
+    end_job(
+        &log,
+        place_job(&log, http_id, 1),
+        ExitReason::Moved,
+        Some(snapshot),
+    );
+
+    let http_resume_body = format!(
+        r#"{{"mode":"resume","job_id":"{http_id}","request_id":"41414141414141414141414141414141"}}"#
+    );
+    // 1. Accept digest-free resume.
+    let r1 = http_post_json(
+        server.local_addr(),
+        "/v1/sandboxes",
+        None,
+        &http_resume_body,
+    );
+    assert_eq!(r1.status, 201, "body={}", r1.body);
+    assert_eq!(log.query_job(http_id).incarnation, 2);
+
+    // 2. Retry while incarnation 2 is pending -> 200 replay.
+    let r2 = http_post_json(
+        server.local_addr(),
+        "/v1/sandboxes",
+        None,
+        &http_resume_body,
+    );
+    assert_eq!(r2.status, 200, "body={}", r2.body);
+    assert_eq!(
+        extract_json_str(&r2.body, "job_id"),
+        Some(http_id.to_string().as_str())
+    );
+
+    // 3. Incarnation 2 stops without a snapshot of its own.
+    end_job(&log, place_job(&log, http_id, 2), ExitReason::Moved, None);
+    assert_eq!(log.query_job(http_id).current_snapshot(), None);
+
+    // 4. Retry with the original accepted request_id -> 200 replay, NOT 400.
+    let r3 = http_post_json(
+        server.local_addr(),
+        "/v1/sandboxes",
+        None,
+        &http_resume_body,
+    );
+    assert_eq!(r3.status, 200, "body={}", r3.body);
+    assert_eq!(
+        extract_json_str(&r3.body, "job_id"),
+        Some(http_id.to_string().as_str())
+    );
+    assert_eq!(log.query_job(http_id).incarnation, 2);
+
+    // 5. Fresh digest-free resume with a new request_id -> 400 invalid_request.
+    let fresh_http_body = format!(
+        r#"{{"mode":"resume","job_id":"{http_id}","request_id":"42424242424242424242424242424242"}}"#
+    );
+    let r4 = http_post_json(server.local_addr(), "/v1/sandboxes", None, &fresh_http_body);
+    assert_eq!(r4.status, 400, "body={}", r4.body);
+    assert_eq!(
+        extract_json_str(&r4.body, "message"),
+        Some("manifest_digest is required to resume a stopped sandbox with no current snapshot")
+    );
+}
+
+#[test]
+fn resumed_batch_uses_the_fronts_batch_gate() {
+    let (enabled, log, client) = sandbox_api(true);
+    let response = http_post_json(
+        enabled.local_addr(),
+        "/v1/sandboxes",
+        None,
+        r#"{"tier":"batch","within_ms":60000}"#,
+    );
+    assert_eq!(response.status, 201);
+    let id = extract_json_str(&response.body, "job_id")
+        .unwrap()
+        .parse()
+        .unwrap();
+    end_job(
+        &log,
+        place_job(&log, id, 1),
+        ExitReason::Moved,
+        Some([0xab; 32]),
+    );
+
+    let disabled = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_rpc_listen("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    let disabled_client = EdgeServiceClient::new(
+        ClientConn::connect(disabled.rpc_addr().unwrap(), ClientConnectConfig::default()).unwrap(),
+    );
+    let req = resume_request(id, 2);
+    let opts = CallOptions::default();
+    let err = disabled_client.restore_sandbox(&req, &opts).unwrap_err();
+    let http = http_post_json(
+        disabled.local_addr(),
+        "/v1/sandboxes",
+        None,
+        &format!(r#"{{"mode":"resume","job_id":"{id}"}}"#),
+    );
+    assert_eq!((http.status, err.code), (501, StatusCode::Unimplemented));
+    assert_eq!(
+        extract_json_str(&http.body, "message"),
+        Some(err.message.as_str())
+    );
+
+    let restored = client.restore_sandbox(&req, &opts).unwrap();
+    assert!(!restored.deduplicated);
+    assert_eq!(
+        (restored.sandbox.job_shard, restored.sandbox.job_seq),
+        (id.shard, id.sequence)
+    );
+    assert_eq!(restored.sandbox.tier, JobTier::Spot);
+    assert_eq!(
+        log.query_job(id)
+            .create_request
+            .unwrap()
+            .flags
+            .tier()
+            .unwrap(),
+        rvisor_protocol::JobTier::Batch
+    );
+}
+
+#[test]
+fn resume_retry_reports_the_killed_job_and_fresh_resumes_are_refused() {
+    let (server, log, client) = sandbox_api(false);
+    let opts = CallOptions::default();
+    let job = client
+        .create_sandbox(
+            &CreateSandboxRequest {
+                tier: JobTier::Spot,
+                preemption: PreemptionOutcome::Stop,
+                ..base_create_req([1; 16], "resumable")
+            },
+            &opts,
+        )
+        .unwrap();
+    let id = JobId::new(job.job_shard, job.job_seq);
+    end_job(
+        &log,
+        place_job(&log, id, 1),
+        ExitReason::Moved,
+        Some([0xab; 32]),
+    );
+    let req = resume_request(id, 2);
+    let resumed = client.restore_sandbox(&req, &opts).unwrap();
+    assert!(!resumed.deduplicated);
+    assert_eq!(
+        (resumed.sandbox.tier, resumed.sandbox.preemption),
+        (JobTier::Spot, PreemptionOutcome::Stop)
+    );
+    assert_eq!(resumed.sandbox.name, "resumable");
+    let placement = place_job(&log, id, 2);
+    log.report_ready(ReadyReport {
+        job_id: id,
+        attempt: placement.attempt,
+        epoch: placement.epoch,
+        control_endpoint: String::new(),
+        ready: true,
+        error_code: 0,
+        error_message: String::new(),
+    });
+    let get = GetSandboxRequest {
+        job_shard: id.shard,
+        job_seq: id.sequence,
+    };
+    assert_eq!(
+        client.get_sandbox(&get, &opts).unwrap().state,
+        SandboxState::Running
+    );
+    let fresh = resume_request(id, 3);
+    assert_eq!(
+        client.restore_sandbox(&fresh, &opts).unwrap_err().code,
+        StatusCode::AlreadyExists
+    );
+    end_job(&log, placement, ExitReason::Killed, None);
+    assert_eq!(
+        client.restore_sandbox(&fresh, &opts).unwrap_err().code,
+        StatusCode::FailedPrecondition
+    );
+    let retry = client.restore_sandbox(&req, &opts).unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(retry.sandbox, client.get_sandbox(&get, &opts).unwrap());
+    assert_eq!(retry.sandbox.exit_reason, SandboxExitReason::Killed);
+    let http = http_post_json(
+        server.local_addr(),
+        "/v1/sandboxes",
+        None,
+        &format!(
+            r#"{{"mode":"resume","job_id":"{id}","request_id":"{}"}}"#,
+            "02".repeat(16)
+        ),
+    );
+    assert_eq!(http.status, 200);
+    assert_eq!(extract_json_str(&http.body, "reason"), Some("killed"));
+}
+
+#[test]
+fn get_and_list_report_killed_and_exited_reasons() {
+    let (_server, log, client) = sandbox_api(false);
+    let opts = CallOptions::default();
+    let mut expected_records = Vec::new();
+    for (n, reason, expected) in [
+        (1, Some(ExitReason::Killed), SandboxExitReason::Killed),
+        (2, Some(ExitReason::Exited), SandboxExitReason::Exited),
+        (3, Some(ExitReason::Signaled), SandboxExitReason::Signaled),
+        (4, Some(ExitReason::Moved), SandboxExitReason::Moved),
+        (5, Some(ExitReason::Failed), SandboxExitReason::Failed),
+        (6, None, SandboxExitReason::None),
+    ] {
+        let job = client
+            .create_sandbox(&base_create_req([n; 16], ""), &opts)
+            .unwrap();
+        let id = JobId::new(job.job_shard, job.job_seq);
+        if let Some(reason) = reason {
+            end_job(&log, place_job(&log, id, 1), reason, None);
+        }
+        let record = client
+            .get_sandbox(
+                &GetSandboxRequest {
+                    job_shard: id.shard,
+                    job_seq: id.sequence,
+                },
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(record.exit_reason, expected);
+        expected_records.push((id, expected));
+    }
+    // Above 256 jobs the list uses shard summaries without per-job queries.
+    let mut filler = log.query_job(expected_records[0].0).create_request.unwrap();
+    for n in 0..251u128 {
+        filler.request_id = n.to_le_bytes();
+        log.append_create(Some(LeaderTerm(1)), filler, 1).unwrap();
+    }
+    for limit in [6, 257] {
+        let list = client
+            .list_sandboxes(&ListSandboxesRequest { limit }, &opts)
+            .unwrap();
+        assert_eq!(list.sandboxes.len(), limit as usize);
+        for ((id, reason), record) in expected_records.iter().zip(list.sandboxes) {
+            assert_eq!(JobId::new(record.job_shard, record.job_seq), *id);
+            assert_eq!(record.exit_reason, *reason);
+        }
+    }
+}
+
 #[test]
 fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
     let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(5)));
@@ -505,6 +953,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
         worker_id: 77,
         identity: "worker-77".to_owned(),
         listen_addr: worker.addr.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(9),
         total_cpu_millis: 8000,
@@ -571,6 +1020,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
                     PlacementEpoch(3),
                     1,
                     0,
+                    1_000,
                 );
                 log_bg
                     .append_placement(LeaderTerm(5), placement)
@@ -680,6 +1130,8 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
                 reason: ExitReason::Exited,
                 exit_code: 42,
                 exited_at_unix_ms: 1_700_000_005_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("append exit");
@@ -1058,9 +1510,41 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         "expected deduplicated=true on RVRP retry"
     );
     assert_eq!(
-        format!("{}:{}", rvrp_retry.job_shard, rvrp_retry.job_seq),
+        JobId::new(rvrp_retry.job_shard, rvrp_retry.job_seq).to_string(),
         http_job_id
     );
+
+    for (key, opts, request_id) in [
+        (t10_key.as_str(), &opts_10, [0x51; 16]),
+        ("admin-root-key", &opts_admin, [0x52; 16]),
+    ] {
+        let payload = format!(
+            r#"{{"runtime":"vivid","request_id":"{}"}}"#,
+            hex_16(&request_id)
+        );
+        let http = http_post_json(http_addr, "/v1/sandboxes", Some(key), &payload);
+        assert_eq!(http.status, 201, "{}", http.body);
+        let job: JobId = extract_json_str(&http.body, "job_id")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let log = servers[usize::from(job.shard)].shared_log();
+        let before = log.query_job(job);
+        assert_eq!(
+            before.create_request.unwrap().runtime,
+            rvisor_protocol::JobRuntime::Vivid
+        );
+        let retry = CreateSandboxRequest {
+            spec_digest: [0; 32],
+            image_digest: [0; 32],
+            preemption: PreemptionOutcome::Terminate,
+            ..base_create_req(request_id, "")
+        };
+        let err = client.create_sandbox(&retry, opts).unwrap_err();
+        assert_eq!(err.code, StatusCode::AlreadyExists);
+        assert_eq!(err.message, "request_id conflicts with an existing sandbox");
+        assert_eq!(log.query_job(job), before);
+    }
 
     // RVRP -> HTTP same-tenant idempotent deduplication across 4 shards!
     let req_rvrp_first = [0x66; 16];
@@ -1068,6 +1552,15 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         .create_sandbox(&base_create_req(req_rvrp_first, ""), &opts_10)
         .expect("RVRP first create");
     assert!(!rvrp_first.deduplicated);
+
+    let retry = client
+        .create_sandbox(&base_create_req(req_rvrp_first, ""), &opts_10)
+        .unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(
+        (retry.job_shard, retry.job_seq),
+        (rvrp_first.job_shard, rvrp_first.job_seq)
+    );
 
     let http_retry_body = format!(
         r#"{{"request_id":"{}","tier":"on-demand","memory_mib":512}}"#,
@@ -1081,7 +1574,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     );
     assert_eq!(
         extract_json_str(&http_retry.body, "job_id").unwrap(),
-        format!("{}:{}", rvrp_first.job_shard, rvrp_first.job_seq)
+        JobId::new(rvrp_first.job_shard, rvrp_first.job_seq).to_string()
     );
 
     // RVRP takes `image_digest` as the spec when `spec_digest` is zero; HTTP ignores it. The
@@ -1105,7 +1598,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     assert_eq!(http_same.status, 200, "{}", http_same.body);
     assert_eq!(
         extract_json_str(&http_same.body, "job_id").unwrap(),
-        format!("{}:{}", rvrp_image_only.job_shard, rvrp_image_only.job_seq)
+        JobId::new(rvrp_image_only.job_shard, rvrp_image_only.job_seq).to_string()
     );
     let other_spec = format!(
         r#"{{"request_id":"{}","spec_digest":"{}"}}"#,
@@ -1859,6 +2352,13 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
     let job_a = JobId::new(resp_a.job_shard, resp_a.job_seq);
     assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_a);
 
+    assert_eq!(
+        server
+            .aliases()
+            .lookup_by_network(job_a.private_network_id().unwrap(), "web"),
+        Some(job_a)
+    );
+
     // 2. Rebind "web" to sandbox B.
     let req_b = base_create_req([0xB2; 16], "web");
     let resp_b = client.create_sandbox(&req_b, &opts).expect("create B");
@@ -1866,6 +2366,13 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
     let job_b = JobId::new(resp_b.job_shard, resp_b.job_seq);
     assert_ne!(job_a, job_b);
     assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_b);
+
+    assert_eq!(
+        server
+            .aliases()
+            .lookup_by_network(job_a.private_network_id().unwrap(), "web"),
+        None
+    );
 
     // 3. Replay A's CreateSandbox request_id with name="web": must return deduplicated A
     //    WITHOUT rolling back "web" -> A!
@@ -1903,6 +2410,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
         worker_id: 88,
         identity: "worker-88".to_owned(),
         listen_addr: worker.addr.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(4),
         total_cpu_millis: 8000,
@@ -1993,7 +2501,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
     shared_log
         .append_placement(
             LeaderTerm(2),
-            PlacementRecord::assigned(job_placed, 88, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job_placed, 88, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap();
     let mut sync_conn =
@@ -2054,4 +2562,87 @@ fn stream_exec_bounds_infinite_empty_frames_with_resource_exhausted() {
         .recv_next()
         .expect_err("empty ExecStreamRequest flood must be capped");
     assert_eq!(err.code, StatusCode::ResourceExhausted);
+}
+
+#[test]
+fn list_sandboxes_above_256_jobs_preserves_tier_preemption_and_limits_over_remote_log() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log_server = LogServer::bind("127.0.0.1:0", shared_log).expect("bind remote log");
+
+    let api_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(log_server.local_addr()),
+    )
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    let server = ApiServer::start(api_cfg).expect("start ApiServer");
+
+    let conn =
+        ClientConn::connect(server.rpc_addr().unwrap(), ClientConnectConfig::default()).unwrap();
+    let client = EdgeServiceClient::new(conn);
+    let opts = CallOptions::default().with_deadline(Duration::from_secs(30));
+
+    // Create 257 sandboxes (> LIST_ENRICH_QUERY_CAP = 256) with mixed tiers, preemption outcomes,
+    // and requested CPU/memory limits so `ListSandboxes` uses the `JobSummary` list row directly.
+    const TOTAL: usize = 257;
+    let mut expected = Vec::with_capacity(TOTAL);
+    for i in 0..TOTAL {
+        let mut req_id = [0u8; 16];
+        req_id[0] = 0xE1;
+        req_id[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+        let (tier, preemption) = match i % 3 {
+            0 => (
+                rvisor_rpc::edge::JobTier::Spot,
+                rvisor_rpc::edge::PreemptionOutcome::Stop,
+            ),
+            1 => (
+                rvisor_rpc::edge::JobTier::Spot,
+                rvisor_rpc::edge::PreemptionOutcome::Terminate,
+            ),
+            _ => (
+                rvisor_rpc::edge::JobTier::OnDemand,
+                rvisor_rpc::edge::PreemptionOutcome::Move,
+            ),
+        };
+        let cpu_millis = 250 + ((i as u32 % 8) * 250);
+        let memory_mib = 256 + ((i as u32 % 4) * 256);
+        let mut req = base_create_req(req_id, "");
+        req.tier = tier;
+        req.preemption = preemption;
+        req.cpu_millis = cpu_millis;
+        req.memory_mib = memory_mib;
+        let created = client
+            .create_sandbox(&req, &opts)
+            .expect("create sandbox for >256 list test");
+        expected.push((
+            created.job_shard,
+            created.job_seq,
+            tier,
+            preemption,
+            cpu_millis,
+            memory_mib,
+        ));
+    }
+
+    let list = client
+        .list_sandboxes(&ListSandboxesRequest { limit: 0 }, &opts)
+        .expect("list 257 sandboxes");
+    assert_eq!(list.sandboxes.len(), TOTAL);
+    for (rec, &(shard, seq, tier, preemption, cpu_millis, memory_mib)) in
+        list.sandboxes.iter().zip(expected.iter())
+    {
+        assert_eq!((rec.job_shard, rec.job_seq), (shard, seq));
+        assert_eq!(rec.tier, tier, "job {shard}:{seq} tier mismatch");
+        assert_eq!(
+            rec.preemption, preemption,
+            "job {shard}:{seq} preemption mismatch"
+        );
+        assert_eq!(
+            rec.cpu_millis, cpu_millis,
+            "job {shard}:{seq} cpu_millis mismatch"
+        );
+        assert_eq!(
+            rec.memory_mib, memory_mib,
+            "job {shard}:{seq} memory_mib mismatch"
+        );
+    }
 }

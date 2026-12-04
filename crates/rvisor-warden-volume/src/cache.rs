@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use rvisor_protocol::WireError;
+
 use crate::locks::LocalLockTable;
 use crate::proto::{
     BlobSlice, EXTENT_ALIGN, Extent, ExtentBacking, ExtentVersion, ExternalExtentRef, InodeAttr,
@@ -14,6 +16,52 @@ use crate::proto::{
 
 /// Extent page size in bytes (`4096`).
 pub const PAGE_SIZE: usize = EXTENT_ALIGN as usize;
+
+/// Maximum payload bytes packed into a single `BlobUploader::upload_extent_data` call,
+/// matching `rvisor-worker-pager`'s default `max_upload_bytes` (`rvisor_blob::DEFAULT_BLOB_CAP`,
+/// 8 MiB).
+pub const MAX_EXTENT_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+/// Tracks coalesced blob `ExtentDelta` runs across `MAX_EXTENT_UPLOAD_BYTES`-bounded upload
+/// batches so framing calculations match `upload_dirty_snapshots` exactly.
+#[derive(Copy, Clone, Default)]
+struct CoalesceRunCounter {
+    batch_bytes: usize,
+    run_count: usize,
+    cur_run: Option<(u64, u32)>,
+}
+
+impl CoalesceRunCounter {
+    fn preview(self, file_offset: u64, len: usize) -> Self {
+        let len_u32 = len as u32;
+        let next_end = file_offset.checked_add(u64::from(len_u32));
+        if self.batch_bytes > 0 && self.batch_bytes.saturating_add(len) > MAX_EXTENT_UPLOAD_BYTES {
+            return Self {
+                batch_bytes: len,
+                run_count: self.run_count + 1,
+                cur_run: next_end.map(|end| (end, len_u32)),
+            };
+        }
+        let next_batch_bytes = self.batch_bytes.saturating_add(len);
+        match self.cur_run {
+            Some((expected_off, run_blob_len))
+                if expected_off == file_offset && run_blob_len.checked_add(len_u32).is_some() =>
+            {
+                let new_blob_len = run_blob_len + len_u32;
+                Self {
+                    batch_bytes: next_batch_bytes,
+                    run_count: self.run_count,
+                    cur_run: next_end.map(|end| (end, new_blob_len)),
+                }
+            }
+            _ => Self {
+                batch_bytes: next_batch_bytes,
+                run_count: self.run_count + 1,
+                cur_run: next_end.map(|end| (end, len_u32)),
+            },
+        }
+    }
+}
 
 /// Active file lease held locally on an inode.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -59,7 +107,7 @@ pub struct DirtyPage {
     /// to merge disjoint concurrent writers inside one 4 KiB extent without clobbering.
     pub dirty_ranges: Vec<DirtyRange>,
     /// `true` when `dirty_ranges` tracks the exact set of locally modified bytes in this page;
-    /// `false` for pages restored from `RVVS v1` snapshots where exact sub-page ranges were not
+    /// `false` for pages restored from mount snapshots where exact sub-page ranges were not
     /// persisted (which fail closed on version conflict instead of overwriting the whole page).
     pub subpage_ranges_exact: bool,
     /// Write generation captured by the most recent publish snapshot of this page (`0` before any
@@ -103,6 +151,15 @@ pub struct DirtyPageSnapshot {
     pub write_gen: u64,
 }
 
+/// One committed extent produced by publishing one or more coalesced dirty pages, together with
+/// its concatenated bytes and the `(file_offset, snap_write_gen)` of every constituent page.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedExtent {
+    pub extent: Extent,
+    pub bytes: Vec<u8>,
+    pub pages: Vec<(u64, u64)>,
+}
+
 /// Open file descriptor state tracked by `SharedVolumeMount`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct OpenFileEntry {
@@ -120,9 +177,22 @@ pub struct InodeCacheEntry {
     pub dirty_pages: BTreeMap<u64, DirtyPage>,
     pub lease: Option<ActiveFileLease>,
     pub lease_revoked: bool,
+    /// `true` once this mount's `unlink` or replacing `rename` removed this inode (or a local
+    /// unlink removed a never-published file under a directory lease). Dirty pages stay intact
+    /// so still-open descriptors can read them back, while `sync_mount()` skips this inode.
+    pub unlinked: bool,
     /// Root leased directory inode if this file was created under a directory lease and has
     /// not yet been published to the volume service.
     pub created_under_dir_lease: Option<InodeId>,
+    /// `true` when the guest set this file's size locally (via local-only `truncate` on a file
+    /// pending in a directory-lease batch) and no publish has carried that size yet.
+    pub unpublished_size: bool,
+    /// `true` ONLY after a split `CreateFile` actually committed on the service with size `0`
+    /// while `local_size > attr.size`, authorizing `publish_inode_internal` to finish the
+    /// trailing size extension via `VolumeRequest::Truncate` (kept separate from
+    /// `unpublished_size` so a never-published file that lost its directory lease still fails
+    /// closed with `InconsistentState` without issuing RPCs).
+    pub pending_trailing_truncate: bool,
     pub writable_shared_mmaps: u32,
     pub shared_mmap_revoked: bool,
     pub open_read_handles: u32,
@@ -143,7 +213,10 @@ impl InodeCacheEntry {
             dirty_pages: BTreeMap::new(),
             lease: None,
             lease_revoked: false,
+            unlinked: false,
             created_under_dir_lease: None,
+            unpublished_size: false,
+            pending_trailing_truncate: false,
             writable_shared_mmaps: 0,
             shared_mmap_revoked: false,
             open_read_handles: 0,
@@ -191,6 +264,49 @@ impl InodeCacheEntry {
         !self.dirty_pages.is_empty()
     }
 
+    /// Returns `true` if this inode has any unpublished local state: either buffered dirty pages
+    /// or an unpublished local size set by a local-only truncate on a directory-lease batch file.
+    pub fn has_unpublished_state(&self) -> bool {
+        !self.dirty_pages.is_empty() || self.unpublished_size
+    }
+
+    /// Returns `true` if this inode is live (not unlinked) and has unpublished local state.
+    ///
+    /// This is the single definition of "unpublished" used across `sync_mount`,
+    /// `release_idle_leases`, `export_mount_state`, `close`, and `VolumeFs` flush.
+    pub fn needs_publish(&self) -> bool {
+        !self.unlinked && self.has_unpublished_state()
+    }
+
+    /// Returns `true` when no open handle and no writable shared mapping refers to this inode.
+    pub const fn is_unreferenced(&self) -> bool {
+        self.open_read_handles == 0
+            && self.open_write_handles == 0
+            && self.writable_shared_mmaps == 0
+    }
+
+    /// Drop buffered dirty pages and unpublished size markers for an unlinked inode once no open
+    /// handle and no writable shared mapping refers to it.
+    ///
+    /// Keeps the cache entry clean (rather than removing it) so any still-held lease or local lock
+    /// remains tracked until released and `flush_dir_batch` retries still observe `unlinked`.
+    pub fn drop_unreferenced_unlinked_dirty(&mut self) -> bool {
+        if self.unlinked && self.is_unreferenced() {
+            let dropped = !self.dirty_pages.is_empty()
+                || self.unpublished_size
+                || self.pending_trailing_truncate
+                || self.dirty_mtime_unix_ms.is_some();
+            self.dirty_pages.clear();
+            self.unpublished_size = false;
+            self.pending_trailing_truncate = false;
+            self.dirty_mtime_unix_ms = None;
+            self.local_size = self.attr.size;
+            dropped
+        } else {
+            false
+        }
+    }
+
     /// Total unpublished dirty bytes across all buffered dirty pages.
     pub fn dirty_bytes(&self) -> u64 {
         self.dirty_pages
@@ -229,7 +345,7 @@ impl InodeCacheEntry {
     /// preserving cached bytes for extents whose version and backing did not change.
     pub fn apply_revalidated(&mut self, attr: InodeAttr, extents: Vec<Extent>) {
         self.attr = attr;
-        if self.dirty_pages.is_empty() {
+        if !self.has_unpublished_state() {
             self.local_size = self.attr.size;
         } else {
             self.local_size = self.local_size.max(self.attr.size);
@@ -270,7 +386,7 @@ impl InodeCacheEntry {
     ) -> bool {
         let mut needs_refresh = self.attr.size != revalidated_size;
         self.attr.size = revalidated_size;
-        if self.dirty_pages.is_empty() {
+        if !self.has_unpublished_state() {
             self.local_size = revalidated_size;
         } else {
             self.local_size = self.local_size.max(revalidated_size);
@@ -440,6 +556,86 @@ impl InodeCacheEntry {
         out
     }
 
+    /// Count the number of coalesced blob `ExtentDelta` runs that all current non-empty dirty
+    /// pages will produce when packed into `MAX_EXTENT_UPLOAD_BYTES`-bounded blob uploads.
+    pub fn coalesced_dirty_run_count(&self) -> usize {
+        let mut runs = CoalesceRunCounter::default();
+        for (&file_offset, page) in &self.dirty_pages {
+            let len = self.effective_dirty_len(file_offset, page);
+            if len == 0 {
+                continue;
+            }
+            runs = runs.preview(file_offset, len);
+        }
+        runs.run_count
+    }
+
+    /// Snapshot up to `max_bytes` of dirty pages for an outgoing `Publish` RPC, enforcing that
+    /// the coalesced `ExtentDelta` list (plus optional `expected_base_versions` when
+    /// `always_enforce_versions` is true or any included page has `strict_version_check`) fits
+    /// within `max_frame_len`.
+    ///
+    /// Updates `last_snapshot_gen` ONLY for pages actually included in the returned chunk.
+    /// Returns `Err(WireError::FrameTooLarge { .. })` when non-empty dirty pages exist but even
+    /// a single page cannot fit in `max_frame_len`.
+    pub fn snapshot_dirty_chunk_for_publish_bounded(
+        &mut self,
+        max_bytes: usize,
+        always_enforce_versions: bool,
+        max_frame_len: usize,
+    ) -> Result<Vec<DirtyPageSnapshot>, WireError> {
+        let mut out = Vec::new();
+        let mut acc_bytes = 0usize;
+        let mut runs = CoalesceRunCounter::default();
+        let mut enforce_versions = always_enforce_versions;
+        let local_size = self.local_size;
+
+        for (&file_offset, page) in &mut self.dirty_pages {
+            let from_size = local_size.saturating_sub(file_offset).min(EXTENT_ALIGN) as usize;
+            let len = (page.valid_len as usize).min(from_size).min(PAGE_SIZE);
+            if len == 0 {
+                continue;
+            }
+            if !out.is_empty()
+                && (acc_bytes.saturating_add(len) > max_bytes
+                    || acc_bytes.saturating_add(len) > u32::MAX as usize)
+            {
+                break;
+            }
+
+            let next_runs = runs.preview(file_offset, len);
+            let next_enforce_versions = enforce_versions || page.strict_version_check;
+            let next_page_count = out.len() + 1;
+            let frame_len = crate::proto::publish_request_frame_len(
+                next_runs.run_count,
+                next_enforce_versions.then_some(next_page_count),
+            );
+            if frame_len > max_frame_len {
+                if out.is_empty() {
+                    return Err(WireError::FrameTooLarge {
+                        len: frame_len.try_into().unwrap_or(u32::MAX),
+                        max: max_frame_len.try_into().unwrap_or(u32::MAX),
+                    });
+                }
+                break;
+            }
+
+            page.last_snapshot_gen = page.write_gen;
+            out.push(DirtyPageSnapshot {
+                file_offset,
+                bytes: page.data[..len].to_vec(),
+                base_version: page.base_version,
+                strict_version_check: page.strict_version_check,
+                can_subpage_rebase: page.can_subpage_rebase(),
+                write_gen: page.write_gen,
+            });
+            acc_bytes = acc_bytes.saturating_add(len);
+            runs = next_runs;
+            enforce_versions = next_enforce_versions;
+        }
+        Ok(out)
+    }
+
     /// Snapshot all non-empty dirty pages for full publish or directory-batch creation.
     pub fn snapshot_all_dirty(&self) -> Vec<DirtyPageSnapshot> {
         self.snapshot_dirty_chunk(usize::MAX)
@@ -449,7 +645,7 @@ impl InodeCacheEntry {
     /// clean extents while preserving any page that was written concurrently mid-publish.
     pub fn mark_published(
         &mut self,
-        committed: Vec<(u64, u64, Extent, Vec<u8>)>,
+        committed: Vec<CommittedExtent>,
         new_size: u64,
         mtime_unix_ms: u64,
     ) {
@@ -457,27 +653,34 @@ impl InodeCacheEntry {
         self.local_size = self.local_size.max(self.attr.size);
         self.attr.mtime_unix_ms = self.attr.mtime_unix_ms.max(mtime_unix_ms);
 
-        for (file_offset, snap_gen, ext, bytes) in committed {
-            let new_ver = ext.version;
-            self.insert_clean_extent_splitting(ext, Some(bytes));
+        for item in committed {
+            let new_ver = item.extent.version;
+            self.insert_clean_extent_splitting(item.extent, Some(item.bytes));
 
-            let remove_dirty = match self.dirty_pages.get_mut(&file_offset) {
-                Some(dirty) if dirty.write_gen == snap_gen => true,
-                Some(dirty) => {
-                    // Concurrent write landed while publish was in flight; advance base version
-                    // monotonically and retain ONLY dirty ranges written after `snap_gen`.
-                    dirty.base_version = dirty.base_version.max(new_ver);
-                    dirty.dirty_ranges.retain(|r| r.write_gen > snap_gen);
-                    false
+            for (file_offset, snap_gen) in item.pages {
+                let remove_dirty = match self.dirty_pages.get_mut(&file_offset) {
+                    Some(dirty) if dirty.write_gen == snap_gen => true,
+                    Some(dirty) => {
+                        // Concurrent write landed while publish was in flight; advance base version
+                        // monotonically and retain ONLY dirty ranges written after `snap_gen`.
+                        dirty.base_version = dirty.base_version.max(new_ver);
+                        dirty.dirty_ranges.retain(|r| r.write_gen > snap_gen);
+                        false
+                    }
+                    None => false,
+                };
+                if remove_dirty {
+                    self.dirty_pages.remove(&file_offset);
                 }
-                None => false,
-            };
-            if remove_dirty {
-                self.dirty_pages.remove(&file_offset);
             }
         }
 
-        if self.dirty_pages.is_empty() {
+        if new_size == self.local_size {
+            self.unpublished_size = false;
+            self.pending_trailing_truncate = false;
+        }
+
+        if !self.has_unpublished_state() {
             self.dirty_mtime_unix_ms = None;
         }
     }
@@ -894,6 +1097,7 @@ mod tests {
     fn test_entry(size: u64) -> InodeCacheEntry {
         InodeCacheEntry::new(
             InodeAttr {
+                symlink_target: None,
                 inode: 42,
                 parent: 1,
                 kind: FileKind::Regular,
@@ -1046,10 +1250,8 @@ mod tests {
         // {0..64, gen=3} and {128..256, gen=2}, so a subsequent rebase onto another sandbox's v2
         // write to [64..128) NEVER clobbers [64..128)!
         entry.mark_published(
-            vec![(
-                0,
-                snap_a[0].write_gen,
-                Extent {
+            vec![CommittedExtent {
+                extent: Extent {
                     file_offset: 0,
                     len: 128,
                     backing: ExtentBacking::Blob(BlobSlice {
@@ -1065,8 +1267,9 @@ mod tests {
                     }),
                     version: 1,
                 },
-                snap_a[0].bytes.clone(),
-            )],
+                bytes: snap_a[0].bytes.clone(),
+                pages: vec![(0, snap_a[0].write_gen)],
+            }],
             128,
             10,
         );
@@ -1094,5 +1297,67 @@ mod tests {
         assert_eq!(&page.data[0..64], &vec![b'3'; 64][..]);
         assert_eq!(&page.data[64..128], &vec![b'R'; 64][..]);
         assert_eq!(&page.data[128..256], &vec![b'2'; 128][..]);
+    }
+
+    #[test]
+    fn has_unpublished_state_tracks_local_size_without_dirty_pages() {
+        let mut entry = test_entry(0);
+        assert!(!entry.has_dirty_data());
+        assert!(!entry.has_unpublished_state());
+
+        // `truncate_local` updates both `local_size` and `attr.size`; only the explicit
+        // `unpublished_size` marker marks a size-only entry as having unpublished state.
+        entry.truncate_local(4096);
+        assert!(!entry.has_dirty_data());
+        assert!(!entry.has_unpublished_state());
+        assert_eq!(entry.attr.size, 4096);
+        assert_eq!(entry.local_size, 4096);
+
+        entry.unpublished_size = true;
+        assert!(entry.has_unpublished_state());
+
+        // Shrinking back to 0 while keeping the explicit marker remains unpublished (so a
+        // retry after a failed batch flush overwrites prior non-empty CreateFile state).
+        entry.truncate_local(0);
+        assert!(entry.has_unpublished_state());
+        assert_eq!(entry.attr.size, 0);
+        assert_eq!(entry.local_size, 0);
+
+        // Extending again and publishing clears `unpublished_size` when `new_size == local_size`.
+        entry.truncate_local(5000);
+        assert!(entry.has_unpublished_state());
+        entry.mark_published(Vec::new(), 5000, 42);
+        assert_eq!(entry.attr.size, 5000);
+        assert_eq!(entry.local_size, 5000);
+        assert!(!entry.unpublished_size);
+        assert!(!entry.has_unpublished_state());
+    }
+
+    #[test]
+    fn needs_publish_and_drop_unreferenced_unlinked_dirty() {
+        let mut entry = test_entry(0);
+        entry.open_write_handles = 1;
+        entry.write_dirty_page(0, 0, b"hello", None, 10);
+        entry.unpublished_size = true;
+        assert!(entry.has_unpublished_state());
+        assert!(entry.needs_publish());
+
+        // Marking unlinked clears `needs_publish()`, but keeps dirty pages while referenced.
+        entry.unlinked = true;
+        assert!(!entry.needs_publish());
+        assert!(!entry.drop_unreferenced_unlinked_dirty());
+        assert!(entry.has_dirty_data());
+        assert!(entry.unpublished_size);
+
+        // Once the last handle and mapping are gone, dirty pages and size marker drop cleanly.
+        entry.open_write_handles = 0;
+        assert!(entry.is_unreferenced());
+        assert!(entry.drop_unreferenced_unlinked_dirty());
+        assert!(!entry.has_dirty_data());
+        assert!(!entry.unpublished_size);
+        assert!(!entry.has_unpublished_state());
+        assert!(!entry.needs_publish());
+        assert!(entry.dirty_mtime_unix_ms.is_none());
+        assert_eq!(entry.local_size, entry.attr.size);
     }
 }

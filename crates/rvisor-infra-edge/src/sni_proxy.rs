@@ -18,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, poll};
 use rvisor_protocol::JobId;
 
 use crate::crypto::sha256;
@@ -765,7 +766,6 @@ impl ConsistentHashRing {
 pub struct SniTarget {
     pub job_id: JobId,
     pub backend_addr: SocketAddr,
-    pub network_id: u64,
 }
 
 /// Pluggable directory mapping lowercase SNI hostname -> internal sandbox ingress endpoint.
@@ -843,6 +843,14 @@ pub struct DrainReport {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SniProxyMetrics {
     pub connections_accepted: u64,
+    /// Client drain handle could not be registered before handler start.
+    pub connections_registration_failed: u64,
+    pub connections_handler_start_failed: u64,
+    /// Connected backend could not be registered for drain, before forwarding any bytes.
+    pub connections_backend_registration_failed: u64,
+    /// After routing, cloning the client or backend socket or starting the upload thread failed.
+    pub connections_splice_start_failed: u64,
+    /// Both the PROXY header and buffered ClientHello were written to the backend.
     pub connections_routed: u64,
     pub connections_sni_parse_failed: u64,
     pub connections_unknown_sni: u64,
@@ -880,13 +888,27 @@ pub struct SniProxyServer {
     listen_addr: SocketAddr,
     shared: Arc<ProxySharedState>,
     accept_thread: Option<JoinHandle<()>>,
+    wake_accept: Option<io::PipeWriter>,
 }
 
 impl SniProxyServer {
     /// Bind `config.listen_addr` (`127.0.0.1:0` in tests) and spawn the SNI proxy accept loop.
     pub fn start(config: SniProxyConfig, directory: Arc<dyn SniDirectory>) -> io::Result<Self> {
+        Self::start_with_spawn(config, directory, |conn| {
+            conn.spawn_with(SniConnection::run).map(drop)
+        })
+    }
+
+    /// `spawn` returns an error only when no handler was started.
+    fn start_with_spawn(
+        config: SniProxyConfig,
+        directory: Arc<dyn SniDirectory>,
+        mut spawn: impl FnMut(SniConnection) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen_addr)?;
         let listen_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let (wake_reader, wake_accept) = io::pipe()?;
 
         let shared = Arc::new(ProxySharedState {
             draining: AtomicBool::new(false),
@@ -904,55 +926,83 @@ impl SniProxyServer {
         let accept_thread = thread::Builder::new()
             .name("rvisor-sni-proxy-accept".into())
             .spawn(move || {
+                let mut fds = [
+                    PollFd::new(&listener, PollFlags::IN),
+                    PollFd::new(&wake_reader, PollFlags::IN),
+                ];
                 loop {
-                    if shared_bg.draining.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match listener.accept() {
+                    let accepted = match poll(&mut fds, None) {
+                        Ok(_) if !fds[1].revents().is_empty() => break,
+                        Ok(_) => listener.accept(),
+                        Err(e) => Err(e.into()),
+                    };
+                    match accepted {
                         Ok((stream, client_addr)) => {
                             if shared_bg.draining.load(Ordering::Acquire) {
                                 let _ = stream.shutdown(Shutdown::Both);
                                 break;
+                            }
+                            // BSD sockets can inherit O_NONBLOCK from the listener.
+                            #[cfg(not(target_os = "linux"))]
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
                             }
                             let conn_id = shared_bg.next_conn_id.fetch_add(1, Ordering::Relaxed);
                             {
                                 let mut m = shared_bg.metrics.lock().unwrap();
                                 m.connections_accepted += 1;
                             }
-                            if let Ok(client_clone) = stream.try_clone() {
-                                let mut reg = shared_bg.active.lock().unwrap();
-                                reg.conns.insert(
-                                    conn_id,
-                                    ActiveConnHandle {
-                                        client: client_clone,
-                                        backend: None,
-                                    },
-                                );
+                            // Drain needs its own handle before the handler can start.
+                            let Ok(client_clone) = stream.try_clone() else {
+                                shared_bg
+                                    .metrics
+                                    .lock()
+                                    .unwrap()
+                                    .connections_registration_failed += 1;
+                                continue;
+                            };
+                            shared_bg.active.lock().unwrap().conns.insert(
+                                conn_id,
+                                ActiveConnHandle {
+                                    client: client_clone,
+                                    backend: None,
+                                },
+                            );
+                            if spawn(SniConnection {
+                                conn_id,
+                                client: stream,
+                                client_addr,
+                                local_addr: listen_addr,
+                                config: config.clone(),
+                                directory: Arc::clone(&directory),
+                                shared: Arc::clone(&shared_bg),
+                            })
+                            .is_err()
+                            {
+                                shared_bg
+                                    .metrics
+                                    .lock()
+                                    .unwrap()
+                                    .connections_handler_start_failed += 1;
+                                // A starter that failed may still hold a handle to the socket.
+                                let removed =
+                                    shared_bg.active.lock().unwrap().conns.remove(&conn_id);
+                                if let Some(handle) = removed {
+                                    let _ = handle.client.shutdown(Shutdown::Both);
+                                }
+                                shared_bg.active_cv.notify_all();
                             }
-                            let cfg = config.clone();
-                            let dir = Arc::clone(&directory);
-                            let st = Arc::clone(&shared_bg);
-                            let _ = thread::Builder::new()
-                                .name(format!("rvisor-sni-conn-{conn_id}"))
-                                .spawn(move || {
-                                    handle_sni_connection(
-                                        conn_id,
-                                        stream,
-                                        client_addr,
-                                        listen_addr,
-                                        cfg,
-                                        dir,
-                                        st,
-                                    );
-                                });
                         }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            if shared_bg.draining.load(Ordering::Acquire) {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(1));
+                        Err(_) if shared_bg.draining.load(Ordering::Acquire) => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
                         }
+                        Err(_) => thread::sleep(Duration::from_millis(1)),
                     }
                 }
                 // Drop `listener` immediately so new TCP connects fail closed.
@@ -966,6 +1016,7 @@ impl SniProxyServer {
             listen_addr,
             shared,
             accept_thread: Some(accept_thread),
+            wake_accept: Some(wake_accept),
         })
     }
 
@@ -992,19 +1043,8 @@ impl SniProxyServer {
         let start = Instant::now();
         self.shared.draining.store(true, Ordering::Release);
 
-        // Wake the blocking `listener.accept()` immediately so it drops TcpListener and exits.
-        if self.accept_thread.is_some() {
-            let wake_addr = match self.listen_addr {
-                SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
-                }
-                SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
-                    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6.port())
-                }
-                other => other,
-            };
-            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
-        }
+        // Closing the sole writer wakes poll with HUP even at the descriptor limit.
+        drop(self.wake_accept.take());
 
         // Wait for the accept loop to stop and drop its TcpListener.
         if let Some(h) = self.accept_thread.take() {
@@ -1081,15 +1121,42 @@ impl Drop for ConnGuard {
     }
 }
 
-fn handle_sni_connection(
+struct SniConnection {
     conn_id: u64,
-    mut client: TcpStream,
+    client: TcpStream,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
     config: SniProxyConfig,
     directory: Arc<dyn SniDirectory>,
     shared: Arc<ProxySharedState>,
+}
+
+impl SniConnection {
+    fn run(self) {
+        handle_sni_connection(self, TcpStream::try_clone, spawn_splice)
+    }
+
+    fn spawn_with(self, run: impl FnOnce(Self) + Send + 'static) -> io::Result<JoinHandle<()>> {
+        thread::Builder::new()
+            .name(format!("rvisor-sni-conn-{}", self.conn_id))
+            .spawn(move || run(self))
+    }
+}
+
+fn handle_sni_connection(
+    conn: SniConnection,
+    mut clone_socket: impl FnMut(&TcpStream) -> io::Result<TcpStream>,
+    start_splice: impl FnOnce(TcpStream, TcpStream) -> io::Result<JoinHandle<u64>>,
 ) {
+    let SniConnection {
+        conn_id,
+        mut client,
+        client_addr,
+        local_addr,
+        config,
+        directory,
+        shared,
+    } = conn;
     let _guard = ConnGuard {
         conn_id,
         shared: Arc::clone(&shared),
@@ -1134,11 +1201,19 @@ fn handle_sni_connection(
     let _ = backend.set_nodelay(true);
 
     // Register backend leg in ActiveRegistry so bounded drain can reset both sides cleanly.
-    if let Ok(backend_clone) = backend.try_clone() {
-        let mut reg = shared.active.lock().unwrap();
-        if let Some(entry) = reg.conns.get_mut(&conn_id) {
-            entry.backend = Some(backend_clone);
-        }
+    if let Ok(handle) = clone_socket(&backend)
+        && let Some(entry) = shared.active.lock().unwrap().conns.get_mut(&conn_id)
+    {
+        entry.backend = Some(handle);
+    } else {
+        shared
+            .metrics
+            .lock()
+            .unwrap()
+            .connections_backend_registration_failed += 1;
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = backend.shutdown(Shutdown::Both);
+        return;
     }
     if shared.force_reset.load(Ordering::Acquire) {
         let _ = client.shutdown(Shutdown::Both);
@@ -1172,38 +1247,17 @@ fn handle_sni_connection(
     }
 
     // 5. Bidirectional raw encrypted byte splice (edge NEVER terminates TLS).
-    let Ok(mut client_r) = client.try_clone() else {
+    let start_upload = || start_splice(clone_socket(&client)?, clone_socket(&backend)?);
+    let Ok(c2b_handle) = start_upload() else {
+        shared
+            .metrics
+            .lock()
+            .unwrap()
+            .connections_splice_start_failed += 1;
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = backend.shutdown(Shutdown::Both);
         return;
     };
-    let Ok(mut backend_w) = backend.try_clone() else {
-        return;
-    };
-
-    let c2b_handle = thread::spawn(move || -> u64 {
-        let mut total = 0u64;
-        let mut buf = [0u8; 16_384];
-        loop {
-            match client_r.read(&mut buf) {
-                Ok(0) => {
-                    let _ = backend_w.shutdown(Shutdown::Write);
-                    break;
-                }
-                Ok(n) => {
-                    if backend_w.write_all(&buf[..n]).is_err() {
-                        let _ = client_r.shutdown(Shutdown::Both);
-                        break;
-                    }
-                    total += n as u64;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    let _ = backend_w.shutdown(Shutdown::Both);
-                    break;
-                }
-            }
-        }
-        total
-    });
 
     let mut b2c_total = 0u64;
     let mut buf = [0u8; 16_384];
@@ -1234,54 +1288,578 @@ fn handle_sni_connection(
     m.bytes_backend_to_client += b2c_total;
 }
 
+fn spawn_splice(mut client_r: TcpStream, mut backend_w: TcpStream) -> io::Result<JoinHandle<u64>> {
+    thread::Builder::new().spawn(move || {
+        let mut total = 0u64;
+        let mut buf = [0u8; 16_384];
+        loop {
+            match client_r.read(&mut buf) {
+                Ok(0) => {
+                    let _ = backend_w.shutdown(Shutdown::Write);
+                    break;
+                }
+                Ok(n) => {
+                    if backend_w.write_all(&buf[..n]).is_err() {
+                        let _ = client_r.shutdown(Shutdown::Both);
+                        break;
+                    }
+                    total += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = backend_w.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+        }
+        total
+    })
+}
+
 /// Forward a raw TCP connection to a GLB peer proxy node verbatim (useful when a
 /// draining primary hands off a newly arriving connection to its secondary).
+/// Returns an I/O error if connection or upload setup fails. After setup, returns the
+/// bytes fully forwarded (client to peer, peer to client), including on a copy error.
+/// EOF half-closes the destination. A read, write, or half-close error shuts down both legs.
 pub fn forward_raw_tcp_to_peer(
-    mut client: TcpStream,
+    client: TcpStream,
     peer_addr: SocketAddr,
     connect_timeout: Duration,
 ) -> io::Result<(u64, u64)> {
-    let mut peer = TcpStream::connect_timeout(&peer_addr, connect_timeout)?;
+    let peer = TcpStream::connect_timeout(&peer_addr, connect_timeout)?;
+    forward_connected_to_peer(client, peer)
+}
+
+fn forward_connected_to_peer(client: TcpStream, peer: TcpStream) -> io::Result<(u64, u64)> {
     let _ = client.set_nodelay(true);
     let _ = peer.set_nodelay(true);
 
-    let mut c_r = client.try_clone()?;
-    let mut p_w = peer.try_clone()?;
-    let t = thread::spawn(move || -> u64 {
-        let mut n_total = 0u64;
-        let mut buf = [0u8; 16_384];
-        while let Ok(n) = c_r.read(&mut buf) {
-            if n == 0 {
-                let _ = p_w.shutdown(Shutdown::Write);
-                break;
-            }
-            if p_w.write_all(&buf[..n]).is_err() {
-                break;
-            }
-            n_total += n as u64;
-        }
-        n_total
-    });
+    let c_r = client.try_clone()?;
+    let p_w = peer.try_clone()?;
+    let upload = thread::Builder::new().spawn(move || copy_raw_tcp(&c_r, &p_w))?;
+    let download = copy_raw_tcp(&peer, &client);
+    Ok((upload.join().unwrap_or(0), download))
+}
 
-    let mut p2c = 0u64;
-    let mut buf = [0u8; 16_384];
-    while let Ok(n) = peer.read(&mut buf) {
-        if n == 0 {
-            let _ = client.shutdown(Shutdown::Write);
-            break;
+fn copy_raw_tcp(mut source: &TcpStream, mut destination: &TcpStream) -> u64 {
+    let mut total = 0;
+    let mut buf = [0; 16_384];
+    loop {
+        match source.read(&mut buf) {
+            Ok(0) => {
+                if destination.shutdown(Shutdown::Write).is_ok() {
+                    return total;
+                }
+                break;
+            }
+            Ok(n) => {
+                if destination.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                total += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        if client.write_all(&buf[..n]).is_err() {
-            break;
-        }
-        p2c += n as u64;
     }
-    let c2p = t.join().unwrap_or(0);
-    Ok((c2p, p2c))
+    let _ = source.shutdown(Shutdown::Both);
+    let _ = destination.shutdown(Shutdown::Both);
+    total
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
+
+    /// Bounds a hang only; no assertion depends on anything finishing sooner.
+    const HANG: Duration = Duration::from_secs(60);
+
+    struct WatchedHandler {
+        handle: JoinHandle<()>,
+        returned: mpsc::Receiver<()>,
+    }
+
+    impl WatchedHandler {
+        fn join(self) {
+            let returned = self.returned.recv_timeout(HANG);
+            assert_ne!(
+                returned,
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "handler hung"
+            );
+            self.handle.join().expect("handler panicked");
+            returned.unwrap();
+        }
+    }
+
+    fn watch_handler(
+        done: &mpsc::Sender<WatchedHandler>,
+        conn: SniConnection,
+        run: impl FnOnce(SniConnection) + Send + 'static,
+    ) -> io::Result<()> {
+        let (finished, returned) = mpsc::channel();
+        let handle = conn.spawn_with(move |conn| {
+            run(conn);
+            let _ = finished.send(());
+        })?;
+        done.send(WatchedHandler { handle, returned }).unwrap();
+        Ok(())
+    }
+
+    /// Fails the first connection's start and keeps its stream open until the accept loop ends.
+    fn fail_first_handler(
+        done: mpsc::Sender<WatchedHandler>,
+    ) -> impl FnMut(SniConnection) -> io::Result<()> + Send + 'static {
+        let mut held = Vec::new();
+        move |conn| {
+            if conn.conn_id == 1 {
+                held.push(conn.client);
+                return Err(io::Error::other("injected handler start failure"));
+            }
+            watch_handler(&done, conn, SniConnection::run)
+        }
+    }
+
+    fn assert_closed(mut stream: &TcpStream) {
+        stream.set_read_timeout(Some(HANG)).unwrap();
+        let read = stream.read(&mut [0]).map_err(|e| e.kind());
+        assert!(
+            matches!(read, Ok(0) | Err(io::ErrorKind::ConnectionReset)),
+            "{read:?}"
+        );
+    }
+
+    fn accept_before_hang(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let mut fds = [PollFd::new(listener, PollFlags::IN)];
+        assert_eq!(poll(&mut fds, Some(&HANG.try_into().unwrap())).unwrap(), 1);
+        let (stream, _) = listener.accept().expect("connection ready");
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(HANG)).unwrap();
+        stream
+    }
+
+    fn proxy_config() -> SniProxyConfig {
+        SniProxyConfig {
+            hello_read_timeout: HANG,
+            backend_connect_timeout: HANG,
+            ..Default::default()
+        }
+    }
+
+    fn drain_before_hang(proxy: &mut SniProxyServer, timeout: Duration) -> DrainReport {
+        let addr = proxy.local_addr();
+        thread::scope(|scope| {
+            let (done, returned) = mpsc::channel();
+            scope.spawn(move || {
+                if returned.recv_timeout(HANG) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    // Rescue a broken wake so the test can join the accept thread and fail.
+                    let _ = TcpStream::connect_timeout(&addr, HANG);
+                    panic!("drain hung");
+                }
+            });
+            let report = proxy.begin_drain(timeout);
+            let _ = done.send(());
+            report
+        })
+    }
+
+    #[test]
+    fn zero_timeout_drain_joins_idle_accept_without_a_client() {
+        let mut proxy =
+            SniProxyServer::start(proxy_config(), Arc::new(InMemorySniDirectory::default()))
+                .unwrap();
+        let report = drain_before_hang(&mut proxy, Duration::ZERO);
+        assert!(proxy.accept_thread.is_none());
+        assert!(proxy.shared.active.lock().unwrap().accept_stopped);
+        assert_eq!((report.drained_gracefully, report.forcibly_reset), (0, 0));
+        assert_eq!(proxy.metrics(), SniProxyMetrics::default());
+    }
+
+    #[test]
+    fn zero_timeout_drain_reaps_just_accepted_client() {
+        let (started, handler) = mpsc::channel();
+        let mut proxy = SniProxyServer::start_with_spawn(
+            proxy_config(),
+            Arc::new(InMemorySniDirectory::default()),
+            move |conn| watch_handler(&started, conn, SniConnection::run),
+        )
+        .unwrap();
+        let _idle_client = TcpStream::connect(proxy.local_addr()).unwrap();
+        let handler = handler.recv_timeout(HANG).unwrap();
+        let report = drain_before_hang(&mut proxy, Duration::ZERO);
+        handler.join();
+        assert_eq!((report.drained_gracefully, report.forcibly_reset), (0, 1));
+        assert_eq!(proxy.active_connections(), 0);
+        assert_eq!(proxy.metrics().connections_sni_parse_failed, 1);
+    }
+
+    #[test]
+    fn handler_start_failure_closes_client_and_leaves_nothing_to_drain() {
+        let mut proxy = SniProxyServer::start_with_spawn(
+            proxy_config(),
+            Arc::new(InMemorySniDirectory::default()),
+            fail_first_handler(mpsc::channel().0),
+        )
+        .unwrap();
+        // The accept loop counts and unregisters before it shuts the socket down.
+        assert_closed(&TcpStream::connect(proxy.local_addr()).unwrap());
+        assert_eq!(proxy.active_connections(), 0);
+        assert_eq!(
+            proxy.metrics(),
+            SniProxyMetrics {
+                connections_accepted: 1,
+                connections_handler_start_failed: 1,
+                ..Default::default()
+            }
+        );
+        let report = drain_before_hang(&mut proxy, HANG);
+        assert_eq!((report.drained_gracefully, report.forcibly_reset), (0, 0));
+    }
+
+    #[test]
+    fn next_connection_routes_after_handler_start_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let directory = Arc::new(InMemorySniDirectory::default());
+        directory.insert(
+            "app.example",
+            SniTarget {
+                job_id: JobId::new(1, 1),
+                backend_addr: listener.local_addr().unwrap(),
+            },
+        );
+        let (done, handler_done) = mpsc::channel();
+        let mut proxy =
+            SniProxyServer::start_with_spawn(proxy_config(), directory, fail_first_handler(done))
+                .unwrap();
+        assert_closed(&TcpStream::connect(proxy.local_addr()).unwrap());
+
+        let mut client = TcpStream::connect(proxy.local_addr()).unwrap();
+        client.set_read_timeout(Some(HANG)).unwrap();
+        let hello = build_tls_client_hello("app.example", 0, 0);
+        client.write_all(&hello).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let mut backend = accept_before_hang(&listener);
+        let mut received = Vec::new();
+        backend.read_to_end(&mut received).unwrap();
+        let (header, len) = ProxyV2Header::decode(&received).unwrap();
+        assert_eq!(header.src_addr, Some(client.local_addr().unwrap()));
+        assert_eq!(&received[len..], hello);
+        assert_eq!(proxy.metrics().connections_routed, 1);
+        assert_eq!(proxy.active_connections(), 1);
+        backend.write_all(b"ok").unwrap();
+        drop(backend);
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"ok");
+
+        handler_done.recv_timeout(HANG).unwrap().join();
+        assert_eq!(proxy.active_connections(), 0);
+        let metrics = proxy.metrics();
+        assert_eq!(metrics.connections_accepted, 2);
+        assert_eq!(metrics.connections_handler_start_failed, 1);
+        assert_eq!(drain_before_hang(&mut proxy, HANG).forcibly_reset, 0);
+    }
+
+    struct InnerFailureTest {
+        proxy: SniProxyServer,
+        listener: TcpListener,
+        done: mpsc::Receiver<WatchedHandler>,
+        hello: Vec<u8>,
+        // Duplicates of both sockets, alive across the peers' close checks.
+        _held: mpsc::Receiver<TcpStream>,
+    }
+
+    impl InnerFailureTest {
+        fn start(
+            first: impl FnOnce(SniConnection, mpsc::Sender<TcpStream>) + Send + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let directory = Arc::new(InMemorySniDirectory::default());
+            directory.insert(
+                "app.example",
+                SniTarget {
+                    job_id: JobId::new(1, 1),
+                    backend_addr: listener.local_addr().unwrap(),
+                },
+            );
+            let (done, handler_done) = mpsc::channel();
+            let (hold, held) = mpsc::channel();
+            let mut first = Some((first, hold));
+            let proxy = SniProxyServer::start_with_spawn(proxy_config(), directory, move |conn| {
+                let failure = first.take();
+                watch_handler(&done, conn, move |conn| match failure {
+                    Some((fail, hold)) => fail(conn, hold),
+                    None => conn.run(),
+                })
+            })
+            .unwrap();
+            Self {
+                proxy,
+                listener,
+                done: handler_done,
+                hello: build_tls_client_hello("app.example", 0, 0),
+                _held: held,
+            }
+        }
+
+        fn connect(&self) -> (TcpStream, TcpStream) {
+            let mut client = TcpStream::connect(self.proxy.local_addr()).unwrap();
+            client.set_read_timeout(Some(HANG)).unwrap();
+            client.write_all(&self.hello).unwrap();
+            (client, accept_before_hang(&self.listener))
+        }
+
+        fn assert_forwarded_hello(&self, client: &TcpStream, backend: &mut TcpStream) {
+            let mut expected =
+                ProxyV2Header::proxy(client.local_addr().unwrap(), self.proxy.local_addr())
+                    .unwrap()
+                    .encode();
+            expected.extend_from_slice(&self.hello);
+            let mut received = vec![0; expected.len()];
+            backend.read_exact(&mut received).unwrap();
+            assert_eq!(received, expected);
+        }
+
+        fn assert_handler_returned(&self) {
+            self.done.recv_timeout(HANG).unwrap().join();
+            assert_eq!(self.proxy.active_connections(), 0);
+        }
+
+        fn after_backend_registration_failure() -> Self {
+            let test = Self::start(|conn, hold| {
+                hold.send(conn.client.try_clone().expect("duplicate client"))
+                    .unwrap();
+                handle_sni_connection(
+                    conn,
+                    move |backend| {
+                        // A failed duplicate must not pass for the injected failure.
+                        hold.send(backend.try_clone().expect("duplicate backend"))
+                            .unwrap();
+                        Err(io::Error::other("injected backend clone failure"))
+                    },
+                    spawn_splice,
+                )
+            });
+            let (client, backend) = test.connect();
+            // The backend stays silent. Even a single byte of the PROXY header fails this read.
+            assert_closed(&backend);
+            assert_closed(&client);
+            test.assert_handler_returned();
+            assert_eq!(
+                test.proxy.metrics(),
+                SniProxyMetrics {
+                    connections_accepted: 1,
+                    connections_backend_registration_failed: 1,
+                    ..Default::default()
+                }
+            );
+            test
+        }
+    }
+
+    #[test]
+    fn backend_registration_failure_closes_both_legs_before_forwarding() {
+        let mut test = InnerFailureTest::after_backend_registration_failure();
+        let report = drain_before_hang(&mut test.proxy, HANG);
+        assert_eq!((report.drained_gracefully, report.forcibly_reset), (0, 0));
+    }
+
+    #[test]
+    fn forced_drain_ends_next_silent_backend_after_registration_failure() {
+        let mut test = InnerFailureTest::after_backend_registration_failure();
+        let (client, mut backend) = test.connect();
+        test.assert_forwarded_hello(&client, &mut backend);
+        client.shutdown(Shutdown::Write).unwrap();
+        // Wait for the upload splice's FIN, keeping the backend write side open through join.
+        assert_eq!(backend.read(&mut [0]).unwrap(), 0);
+        let report = drain_before_hang(&mut test.proxy, Duration::ZERO);
+        assert_eq!((report.drained_gracefully, report.forcibly_reset), (0, 1));
+        test.assert_handler_returned();
+        assert_closed(&client);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum SpliceFailure {
+        ClientClone,
+        BackendClone,
+        ThreadStart,
+    }
+
+    #[test]
+    fn splice_client_clone_failure_closes_both_legs_counts_hello_and_allows_next_route() {
+        assert_splice_failure(SpliceFailure::ClientClone);
+    }
+
+    #[test]
+    fn splice_backend_clone_failure_closes_both_legs_counts_hello_and_allows_next_route() {
+        assert_splice_failure(SpliceFailure::BackendClone);
+    }
+
+    #[test]
+    fn splice_start_failure_closes_both_legs_counts_hello_and_allows_next_route() {
+        assert_splice_failure(SpliceFailure::ThreadStart);
+    }
+
+    fn assert_splice_failure(failure: SpliceFailure) {
+        let mut test = InnerFailureTest::start(move |conn, hold| {
+            hold.send(conn.client.try_clone().expect("duplicate client"))
+                .unwrap();
+            let mut registration = true;
+            let client_addr = conn.client_addr;
+            handle_sni_connection(
+                conn,
+                |socket| {
+                    if registration {
+                        registration = false;
+                        hold.send(socket.try_clone().expect("duplicate backend"))
+                            .unwrap();
+                    } else {
+                        let stage = if socket.peer_addr().unwrap() == client_addr {
+                            SpliceFailure::ClientClone
+                        } else {
+                            SpliceFailure::BackendClone
+                        };
+                        if stage == failure {
+                            return Err(io::Error::other("injected splice clone failure"));
+                        }
+                    }
+                    Ok(socket.try_clone().expect("uninjected clone must succeed"))
+                },
+                |_, _| {
+                    assert!(
+                        failure == SpliceFailure::ThreadStart,
+                        "expected clone failure"
+                    );
+                    Err(io::Error::other("injected splice start failure"))
+                },
+            )
+        });
+        let (client, mut backend) = test.connect();
+        test.assert_forwarded_hello(&client, &mut backend);
+        assert_closed(&backend);
+        assert_closed(&client);
+        test.assert_handler_returned();
+        assert_eq!(
+            test.proxy.metrics(),
+            SniProxyMetrics {
+                connections_accepted: 1,
+                connections_routed: 1,
+                connections_splice_start_failed: 1,
+                bytes_client_to_backend: test.hello.len() as u64,
+                ..Default::default()
+            }
+        );
+
+        let (mut client, mut backend) = test.connect();
+        test.assert_forwarded_hello(&client, &mut backend);
+        client.write_all(b"up").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut upload = Vec::new();
+        backend.read_to_end(&mut upload).unwrap();
+        assert_eq!(upload, b"up");
+        backend.write_all(b"down").unwrap();
+        backend.shutdown(Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"down");
+        test.assert_handler_returned();
+        assert_eq!(
+            test.proxy.metrics(),
+            SniProxyMetrics {
+                connections_accepted: 2,
+                connections_routed: 2,
+                connections_splice_start_failed: 1,
+                bytes_client_to_backend: 2 * test.hello.len() as u64 + 2,
+                bytes_backend_to_client: 4,
+                ..Default::default()
+            }
+        );
+        assert_eq!(drain_before_hang(&mut test.proxy, HANG).forcibly_reset, 0);
+    }
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect_timeout(&listener.local_addr().unwrap(), HANG).unwrap();
+        (stream, accept_before_hang(&listener))
+    }
+
+    fn with_peer_forward(
+        client_timeout: Option<Duration>,
+        check: impl FnOnce(TcpStream, TcpStream, mpsc::Receiver<(u64, u64)>),
+    ) {
+        let (client_leg, mut client) = tcp_pair();
+        let (peer_leg, peer) = tcp_pair();
+        client_leg.set_read_timeout(client_timeout).unwrap();
+        // Queue bytes before starting even the upload with a short read timeout.
+        client.write_all(b"up").unwrap();
+        let client_copy = client_leg.try_clone().expect("duplicate client");
+        let peer_copy = peer_leg.try_clone().expect("duplicate peer");
+        // Keep both originals through the close checks. Dropping the external
+        // endpoints on a failed check also releases the scoped forwarding thread.
+        thread::scope(|scope| {
+            let (done, result) = mpsc::channel();
+            scope.spawn(move || {
+                let counts = forward_connected_to_peer(client_copy, peer_copy).unwrap();
+                let _ = done.send(counts);
+            });
+            check(client, peer, result);
+        });
+    }
+
+    #[test]
+    fn peer_forward_client_read_timeout_closes_waiting_peer() {
+        with_peer_forward(
+            Some(Duration::from_millis(25)),
+            |client, mut peer, result| {
+                let mut up = [0; 2];
+                peer.read_exact(&mut up).unwrap();
+                assert_eq!(&up, b"up");
+                assert_closed(&peer);
+                assert_closed(&client);
+                assert_eq!(result.recv_timeout(HANG).unwrap(), (2, 0));
+                let _ = peer.write_all(b"reply after EOF");
+            },
+        );
+    }
+
+    #[test]
+    fn peer_forward_reset_closes_idle_client() {
+        with_peer_forward(None, |client, mut peer, result| {
+            let mut up = [0; 2];
+            peer.read_exact(&mut up).unwrap();
+            assert_eq!(&up, b"up");
+            peer.write_all(b"down").unwrap();
+            let mut down = [0; 4];
+            (&client).read_exact(&mut down).unwrap();
+            assert_eq!(&down, b"down");
+            socket2::SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(peer);
+            assert_closed(&client);
+            assert_eq!(result.recv_timeout(HANG).unwrap(), (2, 4));
+        });
+    }
+
+    #[test]
+    fn peer_forward_preserves_half_close_and_reply() {
+        with_peer_forward(None, |mut client, mut peer, result| {
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut bytes = Vec::new();
+            peer.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"up");
+            peer.write_all(b"reply").unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            bytes.clear();
+            client.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"reply");
+            assert_eq!(result.recv_timeout(HANG).unwrap(), (2, 5));
+        });
+    }
 
     #[test]
     fn incremental_sni_handles_pq_client_hello_byte_by_byte_and_multi_record() {

@@ -12,12 +12,12 @@ use std::time::UNIX_EPOCH;
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 
 use rvisor_protocol::{BlobClass, BlobId, BlobTag, HashAlgorithm};
 
 use crate::DEFAULT_LEAF_SIZE;
-use crate::envelope::{ColdBootOptions, ColdBootSpec, IndexEnvelope};
+use crate::envelope::{ColdBootSpec, IndexEnvelope};
 use crate::error::BlobError;
 use crate::frame::{FRAMED_MAGIC, decode_framed_header};
 use crate::hash::{LeafManifest, hash_blob_with_leaf_size, hash_data, hash_index};
@@ -88,6 +88,14 @@ pub trait BlobStore: Send + Sync {
     /// List blobs stored in `class` (or both classes when `class` is `None`).
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError>;
 
+    /// Persist a [`LeafManifest`] sidecar beside `id` when supported by the backend.
+    ///
+    /// Backends that do not store sidecars ignore the hint and return `Ok(())`.
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        let _ = (id, manifest);
+        Ok(())
+    }
+
     /// Hash `data` as a [`BlobClass::Data`] blob under [`DEFAULT_LEAF_SIZE`] and store it.
     fn put_data(&self, data: &[u8]) -> Result<(BlobId, BlobMeta), BlobError> {
         let id = hash_data(data);
@@ -128,26 +136,6 @@ pub trait BlobStore: Send + Sync {
     fn get_cold_boot_spec(&self, id: &BlobId) -> Result<ColdBootSpec, BlobError> {
         let env = self.get_index(id)?;
         ColdBootSpec::from_envelope(&env)
-    }
-
-    /// Encode `spec` and `options` as an [`IndexKind::Spec`](crate::IndexKind::Spec) index blob
-    /// and store it.
-    fn put_cold_boot_spec_with_options(
-        &self,
-        spec: &ColdBootSpec,
-        options: &ColdBootOptions,
-    ) -> Result<(BlobId, BlobMeta), BlobError> {
-        let env = spec.to_envelope_with_options(options)?;
-        self.put_index(&env)
-    }
-
-    /// Fetch, verify, and decode a [`ColdBootSpec`] and its [`ColdBootOptions`] index blob.
-    fn get_cold_boot_spec_with_options(
-        &self,
-        id: &BlobId,
-    ) -> Result<(ColdBootSpec, ColdBootOptions), BlobError> {
-        let env = self.get_index(id)?;
-        ColdBootSpec::from_envelope_with_options(&env)
     }
 
     /// Read `id` and verify its bytes match `id` under [`DEFAULT_LEAF_SIZE`].
@@ -224,6 +212,10 @@ impl<S: BlobStore + ?Sized> BlobStore for Arc<S> {
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         (**self).list(class)
     }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        (**self).store_leaf_manifest(id, manifest)
+    }
 }
 
 impl<S: BlobStore + ?Sized> BlobStore for Box<S> {
@@ -257,6 +249,10 @@ impl<S: BlobStore + ?Sized> BlobStore for Box<S> {
 
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         (**self).list(class)
+    }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        (**self).store_leaf_manifest(id, manifest)
     }
 }
 
@@ -310,13 +306,22 @@ impl fmt::Debug for LocalDirStore {
 }
 
 impl LocalDirStore {
+    /// Return the directories that [`Self::open`] creates for blob and lock files.
+    pub fn write_dirs(root: &Path) -> [PathBuf; 3] {
+        [
+            root.join(BlobClass::Data.key_prefix()),
+            root.join(BlobClass::Index.key_prefix()),
+            root.join(LOCK_DIR),
+        ]
+    }
+
     /// Open (or initialize) a local directory blob store at `root`, creating `<root>/d`,
     /// `<root>/i`, and `<root>/locks`.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, BlobError> {
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(root.join(BlobClass::Data.key_prefix()))?;
-        fs::create_dir_all(root.join(BlobClass::Index.key_prefix()))?;
-        fs::create_dir_all(root.join(LOCK_DIR))?;
+        for dir in Self::write_dirs(&root) {
+            fs::create_dir_all(dir)?;
+        }
         Ok(Self {
             root,
             open_files: RwLock::default(),
@@ -335,10 +340,29 @@ impl LocalDirStore {
         Ok(self.root.join(key))
     }
 
-    /// Open the stored blob file for `id` read-only.
+    /// Open the stored blob file for `id` read-only. The store writes regular files only:
+    /// anything else at the path is an error that names the key, and the open does not wait
+    /// for a FIFO's writer.
     pub fn open_file(&self, id: &BlobId) -> Result<File, BlobError> {
-        let path = self.blob_path(id)?;
-        File::open(&path).map_err(|e| map_not_found(e, *id))
+        let key = format_key(id)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = options
+            .open(self.root.join(&key))
+            .map_err(|err| match err.kind() {
+                ErrorKind::NotFound => BlobError::NotFound(*id),
+                // A socket, for one, cannot be opened at all.
+                kind => BlobError::Io(io::Error::new(kind, format!("blob {key}: {err}"))),
+            })?;
+        if !file.metadata()?.is_file() {
+            return Err(BlobError::Io(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("blob {key} is not a regular file"),
+            )));
+        }
+        Ok(file)
     }
 
     /// Store a verified [`LeafManifest`] sidecar under `<root>/lm/` atomically.
@@ -446,6 +470,13 @@ impl LocalDirStore {
 }
 
 fn acquire_stripe_lock(path: &Path) -> Result<File, BlobError> {
+    // The store never makes a link here, and creating through one writes outside the store.
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(BlobError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("stripe lock {} is a symbolic link", path.display()),
+        )));
+    }
     let file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -473,8 +504,9 @@ impl BlobStore for LocalDirStore {
     }
 
     fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
-        let path = self.blob_path(id)?;
-        fs::read(&path).map_err(|e| map_not_found(e, *id))
+        let mut data = Vec::new();
+        io::Read::read_to_end(&mut self.open_file(id)?, &mut data)?;
+        Ok(data)
     }
 
     fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
@@ -600,6 +632,10 @@ impl BlobStore for LocalDirStore {
         out.sort_by_key(|(id, _)| *id);
         Ok(out)
     }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        self.put_leaf_manifest(id, manifest)
+    }
 }
 
 fn write_atomic(
@@ -669,14 +705,6 @@ fn read_exact_at_offset(mut file: &File, buf: &mut [u8], offset: u64) -> io::Res
     file.read_exact(buf)
 }
 
-fn map_not_found(err: io::Error, id: BlobId) -> BlobError {
-    if err.kind() == ErrorKind::NotFound {
-        BlobError::NotFound(id)
-    } else {
-        BlobError::Io(err)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -718,6 +746,74 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_blob_path_that_is_not_a_regular_file_is_refused_without_waiting() {
+        let dir = TempDir::new("kind");
+        let store = Arc::new(LocalDirStore::open(&dir.0).unwrap());
+        let data = b"a blob";
+        let id = hash_data(data);
+        store.put(&id, data).unwrap();
+        let path = store.blob_path(&id).unwrap();
+        let key = format_key(&id).unwrap();
+        let names_key = |res: Result<(), BlobError>, kind: ErrorKind| {
+            matches!(res, Err(BlobError::Io(err))
+                if err.to_string().contains(&key) && err.kind() == kind)
+        };
+
+        fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = {
+            let store = Arc::clone(&store);
+            thread::spawn(move || {
+                let got = [
+                    store.get(&id).map(drop),
+                    store.get_range(&id, 0, 1).map(drop),
+                    store.get_range_into(&id, 0, &mut [0]),
+                    store.open_file(&id).map(drop),
+                ];
+                let _ = done_tx.send(());
+                got
+            })
+        };
+        // A reader that panicked hangs up and is joined below; one held in an open is left
+        // behind when the assertion fails.
+        let waited = matches!(
+            done_rx.recv_timeout(Duration::from_secs(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert!(!waited, "a read waited on a FIFO");
+        let got = reader.join().unwrap();
+        assert!(
+            got.into_iter()
+                .all(|res| names_key(res, ErrorKind::InvalidInput))
+        );
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(names_key(store.get(&id).map(drop), ErrorKind::InvalidInput));
+
+        // A socket cannot be opened; the error is the system's, with the key. It is bound
+        // under a short name, since a socket's path has a small limit.
+        fs::remove_dir(&path).unwrap();
+        let short = dir.0.join("s");
+        let _socket = std::os::unix::net::UnixListener::bind(&short).unwrap();
+        fs::rename(&short, &path).unwrap();
+        let system = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap_err()
+            .kind();
+        assert!(names_key(store.get(&id).map(drop), system));
+        assert!(names_key(store.get_range(&id, 0, 1).map(drop), system));
+    }
+
+    #[test]
     fn conditional_delete_is_atomic_against_put_from_another_instance() {
         let dir = TempDir::new("cond-delete");
         let collector = LocalDirStore::open(&dir.0).unwrap();
@@ -752,5 +848,60 @@ mod tests {
             "a put that returned OK was deleted by a delete conditioned on the older copy"
         );
         assert_eq!(collector.get(&id).unwrap(), data);
+    }
+
+    #[test]
+    fn store_leaf_manifest_persists_verified_sidecar_on_local_dir_store() {
+        let dir = TempDir::new("store-leaf-manifest");
+        let store = LocalDirStore::open(&dir.0).unwrap();
+        let data = vec![0xab; 2 * DEFAULT_LEAF_SIZE as usize + 17];
+        let (id, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+
+        // Store only the sidecar via the BlobStore trait method (without putting the blob),
+        // proving get_leaf_manifest reads the persisted sidecar rather than hashing the blob.
+        BlobStore::store_leaf_manifest(&store, &id, &manifest).unwrap();
+        assert!(store.leaf_manifest_path(&id).unwrap().is_file());
+        let loaded = store.get_leaf_manifest(&id).unwrap();
+        assert_eq!(loaded, manifest);
+        loaded.verify_id(&id).unwrap();
+
+        let wrong_id = hash_data(b"mismatched");
+        assert!(matches!(
+            BlobStore::store_leaf_manifest(&store, &wrong_id, &manifest),
+            Err(BlobError::BlobIdMismatch { .. })
+        ));
+
+        let concrete = Arc::new(LocalDirStore::open(dir.0.join("dyn")).unwrap());
+        let dyn_store: Arc<dyn BlobStore> = Arc::clone(&concrete) as Arc<dyn BlobStore>;
+        dyn_store.store_leaf_manifest(&id, &manifest).unwrap();
+        assert!(concrete.leaf_manifest_path(&id).unwrap().is_file());
+        assert_eq!(concrete.get_leaf_manifest(&id).unwrap(), manifest);
+    }
+
+    #[test]
+    fn store_leaf_manifest_persists_verified_sidecar_on_memory_store_and_dyn_arc() {
+        let mem = Arc::new(crate::tiered::MemoryStore::new());
+        let data = vec![0xcd; 3 * DEFAULT_LEAF_SIZE as usize];
+        let (id, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+
+        assert!(matches!(
+            mem.get_leaf_manifest(&id),
+            Err(BlobError::NotFound(_))
+        ));
+
+        let dyn_store: Arc<dyn BlobStore> = Arc::clone(&mem) as Arc<dyn BlobStore>;
+        dyn_store.store_leaf_manifest(&id, &manifest).unwrap();
+        let loaded = mem.get_leaf_manifest(&id).unwrap();
+        assert_eq!(loaded, manifest);
+        loaded.verify_id(&id).unwrap();
+
+        let boxed: Box<dyn BlobStore> = Box::new(Arc::clone(&mem));
+        let data2 = vec![0xef; DEFAULT_LEAF_SIZE as usize + 1];
+        let (id2, manifest2) =
+            LeafManifest::compute(BlobClass::Data, &data2, DEFAULT_LEAF_SIZE).unwrap();
+        boxed.store_leaf_manifest(&id2, &manifest2).unwrap();
+        assert_eq!(mem.get_leaf_manifest(&id2).unwrap(), manifest2);
     }
 }

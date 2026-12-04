@@ -6,7 +6,7 @@
 //! - Copy-per-call 64-byte/worker columnar SoA refresh into linear memory.
 //! - Pre-call `JobTier` bucketing so `JobTier::OnDemand` invocations NEVER even see
 //!   reclaimable workers in linear memory, paired with authoritative host post-validation
-//!   against all 6 Repo Rule 6 generated built-in stages and deterministic fallback.
+//!   against the generated built-in stages and deterministic fallback.
 //! - Pre-instantiated & pre-touched standby live atomic plugin swaps (`pack` <-> `spread`)
 //!   with zero downtime, zero dropped requests, and zero page-fault jitter.
 //! - Parallel background shadow mode with agreement/diff metrics & traces (lazily spawned).
@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use rvisor_protocol::{JobKind, JobTier, WorkerId};
+use rvisor_protocol::{GpuKind, JobCreateRequest, JobTier, WorkerId};
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, ResourceLimiter, Store, StoreLimits,
     StoreLimitsBuilder, Trap, TypedFunc,
@@ -43,7 +43,7 @@ use crate::plugin::trace::{
 };
 use crate::plugin::wasm_gen::{build_pack_plugin_wasm, build_spread_plugin_wasm};
 use crate::reservations::ReservationTracker;
-use crate::stages::{FilterReject, StageContext, run_builtin_stages};
+use crate::stages::{StageContext, run_builtin_stages, unplaceable};
 use crate::table::{REGION_FLAG_HOST_ELIGIBLE, REGION_FLAG_RECLAIMABLE, WorkerTable};
 
 /// Default per-call Wasmtime fuel budget (50M fuel: accommodates large batches while
@@ -944,7 +944,7 @@ impl PluginHost {
 
     /// Execute one placement batch against `table` + `reservations` at monotonic instant `now`.
     ///
-    /// Never panics or hangs on hostile/trapping plugins; always enforces all 6 generated
+    /// Never panics or hangs on hostile/trapping plugins; always enforces all generated
     /// built-in stages and falls back deterministically to the native placer if needed.
     pub fn place_batch(
         &self,
@@ -1086,7 +1086,7 @@ pub fn compare_replay(
 
 /// Execute a batch through a compiled [`ActivePluginSlot`], bucketing `OnDemand` requests
 /// so `JobTier::OnDemand` invocations NEVER see reclaimable workers in Wasm linear memory,
-/// then authoritatively verifying every returned placement against all 6 built-in stages.
+/// then authoritatively verifying every returned placement against the built-in stages.
 #[allow(clippy::too_many_arguments)]
 fn execute_slot_batch(
     slot: &ActivePluginSlot,
@@ -1128,14 +1128,9 @@ fn execute_slot_batch(
         };
     }
 
-    // Short-circuit unsupported `JobKind`s BEFORE invoking Wasmtime so direct `place_batch`
-    // calls with `JobKind::Workflow` refuse cleanly with `worker_id: None`, zero
-    // spurious `fallback_count`, and zero Wasmtime instance reset/teardown.
-    let has_unsupported_kind = requests.iter().any(|r| match r.request.kind {
-        JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => false,
-        JobKind::Workflow => true,
-    });
-    if has_unsupported_kind {
+    // Reject unsupported requests before invoking Wasmtime.
+    let has_unplaceable = requests.iter().any(|r| unplaceable(&r.request).is_some());
+    if has_unplaceable {
         let mut schedulable_indices = Vec::with_capacity(b);
         let mut schedulable_reqs = Vec::with_capacity(b);
         let mut decisions = Vec::with_capacity(b);
@@ -1146,8 +1141,8 @@ fn execute_slot_batch(
         };
 
         for (idx, req) in requests.iter().enumerate() {
-            match req.request.kind {
-                JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {
+            match unplaceable(&req.request) {
+                None => {
                     schedulable_indices.push(idx);
                     schedulable_reqs.push(req.clone());
                     decisions.push(PlacementDecision {
@@ -1158,7 +1153,7 @@ fn execute_slot_batch(
                         fallback_reason: FallbackReason::None,
                     });
                 }
-                JobKind::Workflow => {
+                Some(reject) => {
                     decisions.push(PlacementDecision {
                         job_id: req.job_id,
                         worker_id: None,
@@ -1168,7 +1163,7 @@ fn execute_slot_batch(
                     });
                     if cfg.trace_enabled {
                         let mut sr = StageRejectionCounts::default();
-                        sr.record(FilterReject::UnsupportedJobKind);
+                        sr.record(reject);
                         req_traces[idx] = Some(RequestDecisionTrace {
                             request_index: idx as u32,
                             job_id: req.job_id,
@@ -1342,13 +1337,13 @@ fn execute_mixed_tier_buckets(
     );
 
     // Carry accepted OnDemand placements forward as extra reservations for the Spot bucket.
-    let mut extra_res: Vec<(usize, u32, u32, u32)> = Vec::new();
+    let mut extra_res: Vec<(usize, &JobCreateRequest)> = Vec::new();
     for (i, dec) in od_res.decisions.iter().enumerate() {
         if let Some(wid) = dec.worker_id
             && let Some(wi) = table.index_of(wid)
         {
             let r = &od_reqs[i].request;
-            extra_res.push((wi, r.cpu_millis, r.memory_mib, 1));
+            extra_res.push((wi, r));
         }
     }
 
@@ -1456,7 +1451,7 @@ fn execute_single_wasm_bucket(
     slot: &ActivePluginSlot,
     table: &WorkerTable,
     reservations: &ReservationTracker,
-    extra_reserved: &[(usize, u32, u32, u32)],
+    extra_reserved: &[(usize, &JobCreateRequest)],
     requests: &[BatchPlacementRequest],
     seed: u64,
     batch_id: u64,
@@ -1481,12 +1476,12 @@ fn execute_single_wasm_bucket(
             });
         }
     }
-    for &(wi, cpu, mem, jobs) in extra_reserved {
+    for &(wi, req) in extra_reserved {
         abi_reserved.push(AbiReservation {
             worker_idx: wi as u32,
-            cpu_millis: cpu,
-            memory_mib: mem,
-            active_jobs: jobs,
+            cpu_millis: req.cpu_millis,
+            memory_mib: req.memory_mib,
+            active_jobs: 1,
         });
     }
 
@@ -1782,7 +1777,7 @@ fn execute_single_wasm_bucket(
         }
     };
 
-    // 3. Authoritative host post-validation against all 6 generated built-in filter stages!
+    // 3. Authoritative host post-validation against all generated built-in filter stages!
     //    Uses a sparse capacity overlay (`O(R + B)`) instead of cloning 3 * W columns (`240 KiB` at W=20k).
     let val_start = Instant::now();
     let mut overlay = SparseCapacityOverlay::with_capacity(abi_reserved.len() + b);
@@ -1793,6 +1788,9 @@ fn execute_single_wasm_bucket(
         }
     }
 
+    for &(wi, req) in extra_reserved {
+        overlay.spend_gpus(wi, req);
+    }
     let mut decisions = Vec::with_capacity(b);
     let mut req_traces = Vec::with_capacity(if cfg.trace_enabled { b } else { 0 });
     let mut placed_count = 0u32;
@@ -1817,10 +1815,13 @@ fn execute_single_wasm_bucket(
                         let row = table.row(wi);
                         let meta = table.host_meta[wi];
                         let ctx = StageContext {
+                            free_gpus: overlay.free_gpus(table, wi, &item.request),
                             worker: &row,
                             arch: meta.arch,
                             page_size_bytes: meta.page_size_bytes,
                             user_va_bits: meta.user_va_bits,
+                            vivid: meta.vivid,
+                            vivid_partial_restore: meta.vivid_partial_restore,
                             connected: meta.connected,
                             lease_expired: now >= meta.lease_expires_at,
                             effective_free_cpu_millis: eff_cpu,
@@ -1854,7 +1855,7 @@ fn execute_single_wasm_bucket(
 
         match validation_res {
             Ok(Some((wi, wid, affinity))) => {
-                overlay.spend(wi, req.cpu_millis, req.memory_mib, 1);
+                overlay.spend_job(wi, req);
                 placed_count += 1;
 
                 decisions.push(PlacementDecision {
@@ -1998,7 +1999,7 @@ fn classify_wasm_error(err: &wasmtime::Error, memory_limit_denied: bool) -> Fall
     }
 }
 
-/// Pure-Rust native batch placer running all 6 Repo Rule 6 built-in stages with the exact
+/// Pure-Rust native batch placer running the built-in stages with the exact
 /// same scoring, sticky restore affinity, sampling, and deterministic tie-breaking as the
 /// compiled `pack.wasm` / `spread.wasm` plugins.
 #[allow(clippy::too_many_arguments)]
@@ -2043,6 +2044,7 @@ pub fn place_batch_native(
 /// Sparse O(R + B) per-batch capacity overlay avoiding cloning `3 * W` columns
 /// (`240 KiB` at `W = 20,000`) on every placement batch.
 struct SparseCapacityOverlay {
+    gpu_jobs: HashMap<usize, Vec<(GpuKind, u16)>>,
     deltas: HashMap<usize, (u32, u32, u32)>,
 }
 
@@ -2050,7 +2052,33 @@ impl SparseCapacityOverlay {
     fn with_capacity(cap: usize) -> Self {
         Self {
             deltas: HashMap::with_capacity(cap),
+            gpu_jobs: HashMap::new(),
         }
+    }
+
+    fn spend_job(&mut self, wi: usize, req: &JobCreateRequest) {
+        self.spend(wi, req.cpu_millis, req.memory_mib, 1);
+        self.spend_gpus(wi, req);
+    }
+
+    fn spend_gpus(&mut self, wi: usize, req: &JobCreateRequest) {
+        if req.gpu_count > 0 {
+            self.gpu_jobs
+                .entry(wi)
+                .or_default()
+                .push((req.gpu_kind, req.gpu_count));
+        }
+    }
+
+    fn free_gpus(&self, table: &WorkerTable, wi: usize, req: &JobCreateRequest) -> u16 {
+        if req.gpu_count == 0 {
+            return 0;
+        }
+        table.free_gpus(
+            wi,
+            req.gpu_kind,
+            self.gpu_jobs.get(&wi).map_or(&[], Vec::as_slice),
+        )
     }
 
     #[inline]
@@ -2084,7 +2112,7 @@ impl SparseCapacityOverlay {
 fn place_batch_native_with_extra(
     table: &WorkerTable,
     reservations: &ReservationTracker,
-    extra_reserved: &[(usize, u32, u32, u32)],
+    extra_reserved: &[(usize, &JobCreateRequest)],
     requests: &[BatchPlacementRequest],
     seed: u64,
     batch_id: u64,
@@ -2161,7 +2189,7 @@ fn place_batch_native_with_extra(
 fn place_mixed_tier_native_buckets(
     table: &WorkerTable,
     reservations: &ReservationTracker,
-    extra_reserved: &[(usize, u32, u32, u32)],
+    extra_reserved: &[(usize, &JobCreateRequest)],
     requests: &[BatchPlacementRequest],
     seed: u64,
     batch_id: u64,
@@ -2221,7 +2249,7 @@ fn place_mixed_tier_native_buckets(
             && let Some(wi) = table.index_of(wid)
         {
             let r = &od_reqs[i].request;
-            combined_extra.push((wi, r.cpu_millis, r.memory_mib, 1));
+            combined_extra.push((wi, r));
         }
     }
 
@@ -2304,7 +2332,7 @@ fn place_mixed_tier_native_buckets(
 fn place_batch_native_single_bucket(
     table: &WorkerTable,
     reservations: &ReservationTracker,
-    extra_reserved: &[(usize, u32, u32, u32)],
+    extra_reserved: &[(usize, &JobCreateRequest)],
     requests: &[BatchPlacementRequest],
     seed: u64,
     batch_id: u64,
@@ -2332,9 +2360,9 @@ fn place_batch_native_single_bucket(
             overlay.spend(wi, totals.cpu_millis, totals.memory_mib, totals.active_jobs);
         }
     }
-    for &(wi, cpu, mem, jobs) in extra_reserved {
+    for &(wi, req) in extra_reserved {
         if wi < w {
-            overlay.spend(wi, cpu, mem, jobs);
+            overlay.spend_job(wi, req);
         }
     }
 
@@ -2435,10 +2463,13 @@ fn place_single_native(
         let row = table.row(wi);
         let meta = table.host_meta[wi];
         let ctx = StageContext {
+            free_gpus: overlay.free_gpus(table, wi, &item.request),
             worker: &row,
             arch: meta.arch,
             page_size_bytes: meta.page_size_bytes,
             user_va_bits: meta.user_va_bits,
+            vivid: meta.vivid,
+            vivid_partial_restore: meta.vivid_partial_restore,
             connected: meta.connected,
             lease_expired: now >= meta.lease_expires_at,
             effective_free_cpu_millis: eff_cpu,
@@ -2546,10 +2577,13 @@ fn place_single_native_sampled(
         let row = table.row(wi);
         let meta = table.host_meta[wi];
         let ctx = StageContext {
+            free_gpus: overlay.free_gpus(table, wi, &item.request),
             worker: &row,
             arch: meta.arch,
             page_size_bytes: meta.page_size_bytes,
             user_va_bits: meta.user_va_bits,
+            vivid: meta.vivid,
+            vivid_partial_restore: meta.vivid_partial_restore,
             connected: meta.connected,
             lease_expired: now >= meta.lease_expires_at,
             effective_free_cpu_millis: eff_cpu,
@@ -2623,7 +2657,7 @@ fn finalize_single_native(
     fallback_reason: FallbackReason,
 ) -> (PlacementDecision, RequestDecisionTrace) {
     let (chosen_worker_id, affinity_tier, score) = if let Some((wi, wid, aff, sc)) = best {
-        overlay.spend(wi, item.request.cpu_millis, item.request.memory_mib, 1);
+        overlay.spend_job(wi, &item.request);
         (Some(wid), aff, sc)
     } else {
         (None, AffinityTier::None, -1)
@@ -2665,10 +2699,13 @@ fn count_builtin_rejections(
         let row = table.row(wi);
         let meta = table.host_meta[wi];
         let ctx = StageContext {
+            free_gpus: overlay.free_gpus(table, wi, &item.request),
             worker: &row,
             arch: meta.arch,
             page_size_bytes: meta.page_size_bytes,
             user_va_bits: meta.user_va_bits,
+            vivid: meta.vivid,
+            vivid_partial_restore: meta.vivid_partial_restore,
             connected: meta.connected,
             lease_expired: now >= meta.lease_expires_at,
             effective_free_cpu_millis: eff_cpu,
@@ -2705,6 +2742,8 @@ mod tests {
         BatchPlacementRequest::new(
             JobId::new(0, seq),
             JobCreateRequest {
+                gpu_count: 0,
+                gpu_kind: rvisor_protocol::GpuKind::ANY,
                 record_version: RECORD_VERSION,
                 blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
                 kind: JobKind::Sandbox,
@@ -2726,8 +2765,146 @@ mod tests {
                     JobTier::OnDemand | JobTier::Spot => 0,
                 },
                 expected_incarnation: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
+                attribution_id: [0; 16],
+                origin_request_id: [0; 16],
             },
         )
+    }
+
+    #[test]
+    fn gpu_batch_debits_the_last_card_across_native_and_wasm_tier_buckets() {
+        let now = Instant::now();
+        let mut table = WorkerTable::new();
+        let meta = WorkerHostMeta::compliant(HostArch::X86_64, now + Duration::from_secs(60));
+        table.upsert(
+            WorkerRow {
+                worker_id: 1,
+                lease_term: 1,
+                shape_class: 1,
+                free_cpu_millis: 4000,
+                total_cpu_millis: 4000,
+                free_memory_mib: 4096,
+                total_memory_mib: 4096,
+                ..Default::default()
+            },
+            meta,
+        );
+        table.set_worker_gpu_classes(1, 1, &[]);
+        table.sync_soa_bytes();
+        let reservations = ReservationTracker::new(0);
+        let wasm = PluginHost::with_builtin_spread(PluginHostConfig::default()).unwrap();
+        for second in [JobTier::OnDemand, JobTier::Spot] {
+            let mut requests = [
+                make_req(1, JobTier::OnDemand, 125, 256, 1),
+                make_req(2, second, 125, 256, 1),
+            ];
+            for r in &mut requests {
+                r.request.gpu_count = 1;
+            }
+            for result in [
+                wasm.place_batch(&table, &reservations, &requests, 1, now),
+                place_batch_native(
+                    &table,
+                    &reservations,
+                    &requests,
+                    1,
+                    0,
+                    now,
+                    BuiltinPolicy::Spread,
+                    0,
+                    true,
+                    FallbackReason::None,
+                ),
+            ] {
+                assert_eq!(result.decisions[0].worker_id, Some(1));
+                assert_eq!(result.decisions[1].worker_id, None);
+            }
+        }
+    }
+
+    #[test]
+    fn vivid_restore_filters_sticky_native_samples_and_validates_wasm_choices() {
+        let now = Instant::now();
+        let mut table = WorkerTable::new();
+        let mut meta = WorkerHostMeta::compliant(HostArch::X86_64, now + Duration::from_secs(60));
+        for worker_id in 1..=2 {
+            meta.vivid = true;
+            meta.vivid_partial_restore = worker_id == 2;
+            table.upsert(
+                WorkerRow {
+                    worker_id,
+                    lease_term: 1,
+                    shape_class: 1,
+                    free_cpu_millis: 4000,
+                    total_cpu_millis: 4000,
+                    free_memory_mib: 8192,
+                    total_memory_mib: 8192,
+                    ..Default::default()
+                },
+                meta,
+            );
+        }
+        table.sync_soa_bytes();
+        let reservations = ReservationTracker::new(0);
+        let mut req = make_req(1, JobTier::OnDemand, 500, 256, 1);
+        req.request.runtime = rvisor_protocol::JobRuntime::Vivid;
+        req.request.manifest_digest = [9; 32];
+        req.request.affinity_hint.worker_id = 1;
+        let requests = [req];
+        let host = PluginHost::with_builtin_spread(PluginHostConfig::default()).unwrap();
+        for (index, expected) in [
+            (
+                0,
+                FallbackReason::HostValidationRejected(FilterReject::VividLazyMemoryUnavailable),
+            ),
+            (1, FallbackReason::None),
+        ] {
+            host.swap_plugin_bytes(
+                "fixed",
+                &build_hostile_bypass_wasm(index, u64::from(index) + 1),
+            )
+            .unwrap();
+            let result = host.place_batch(&table, &reservations, &requests, 1, now);
+            assert_eq!(result.decisions[0].worker_id, Some(2));
+            assert_eq!(result.decisions[0].fallback_reason, expected);
+        }
+        for sample_k in [0, 1] {
+            let result = place_batch_native(
+                &table,
+                &reservations,
+                &requests,
+                1,
+                1,
+                now,
+                BuiltinPolicy::Pack,
+                sample_k,
+                true,
+                FallbackReason::NoPluginLoaded,
+            );
+            assert_eq!(result.decisions[0].worker_id, Some(2));
+            assert_eq!(
+                result.trace.requests[0].stage_rejections.vivid_lazy_memory,
+                1
+            );
+        }
+        let counts = count_builtin_rejections(
+            &table,
+            &SparseCapacityOverlay::with_capacity(0),
+            &requests[0],
+            0,
+            now,
+            2,
+        );
+        assert_eq!(counts.vivid_lazy_memory, 1);
+        assert_eq!(counts.total_rejected(), 1);
+        let recorded =
+            RecordedBatch::capture(1, &table, &reservations, &requests, 1, 0, now, vec![]);
+        let replay = RecordedBatch::decode(&recorded.encode()).unwrap();
+        let (table, _) = replay.materialize(now);
+        assert!(table.host_meta[0].vivid && !table.host_meta[0].vivid_partial_restore);
+        assert!(table.host_meta[1].vivid && table.host_meta[1].vivid_partial_restore);
     }
 
     #[test]
@@ -2973,5 +3150,119 @@ mod tests {
         assert_eq!(res_mixed.trace.placed_count, 2);
         assert_eq!(res_mixed.trace.fallback_count, 0);
         assert_eq!(res_mixed.trace.batch_fallback_reason, FallbackReason::None);
+    }
+
+    #[test]
+    fn mixed_model_worker_reservations_track_last_matching_card() {
+        use rvisor_protocol::{GpuClass, GpuSlotClass};
+
+        let now = Instant::now();
+        let meta = WorkerHostMeta::compliant(HostArch::X86_64, now + Duration::from_secs(60));
+        let mut table = WorkerTable::with_capacity(2);
+        table.upsert(
+            WorkerRow {
+                worker_id: 1,
+                lease_term: 1,
+                last_telemetry_ms: 0,
+                shape_class: 1,
+                az_id: 1,
+                vpc_id: 1,
+                reclaim_notice_ms: 0,
+                free_cpu_millis: 8000,
+                free_memory_mib: 16384,
+                total_cpu_millis: 8000,
+                total_memory_mib: 16384,
+                active_jobs: 0,
+                region_id: 1,
+                reclaimable: 0,
+                draining: 0,
+            },
+            meta,
+        );
+        table.set_worker_gpu_classes(
+            1,
+            2,
+            &[
+                GpuSlotClass {
+                    class: GpuClass {
+                        pci_device_id: 1,
+                        ..Default::default()
+                    },
+                    model: "NVIDIA L40S".into(),
+                    count: 1,
+                },
+                GpuSlotClass {
+                    class: GpuClass {
+                        pci_device_id: 2,
+                        ..Default::default()
+                    },
+                    model: "NVIDIA H100 80GB HBM3".into(),
+                    count: 1,
+                },
+            ],
+        );
+        table.sync_soa_bytes();
+
+        let reservations = ReservationTracker::new(0);
+        let host = PluginHost::with_builtin_spread(PluginHostConfig::default()).unwrap();
+
+        let gpu_req = |seq: u64, tier: JobTier, kind: &str| {
+            let mut r = make_req(seq, tier, 500, 256, 1);
+            r.request.gpu_count = 1;
+            r.request.gpu_kind = GpuKind::new(kind).unwrap();
+            r
+        };
+
+        // 1. Same-tier batch: 1 L40S + 1 L40S + 1 H100 on a worker with 1 L40S + 1 H100.
+        //    First L40S takes the last L40S; second L40S cannot place; H100 still places.
+        let same_tier = host.place_batch(
+            &table,
+            &reservations,
+            &[
+                gpu_req(1, JobTier::OnDemand, "l40s"),
+                gpu_req(2, JobTier::OnDemand, "l40s"),
+                gpu_req(3, JobTier::OnDemand, "h100"),
+            ],
+            0,
+            now,
+        );
+        assert_eq!(same_tier.decisions[0].worker_id, Some(1));
+        assert_eq!(same_tier.decisions[1].worker_id, None);
+        assert_eq!(same_tier.decisions[2].worker_id, Some(1));
+
+        // 2. Mixed-tier batch (OnDemand L40S carries forward into Spot bucket):
+        //    OnDemand L40S takes the last L40S; Spot L40S cannot place; Spot H100 places.
+        let mixed_tier = host.place_batch(
+            &table,
+            &reservations,
+            &[
+                gpu_req(4, JobTier::OnDemand, "l40s"),
+                gpu_req(5, JobTier::Spot, "l40s"),
+                gpu_req(6, JobTier::Spot, "h100"),
+            ],
+            0,
+            now,
+        );
+        assert_eq!(mixed_tier.decisions[0].worker_id, Some(1));
+        assert_eq!(mixed_tier.decisions[1].worker_id, None);
+        assert_eq!(mixed_tier.decisions[2].worker_id, Some(1));
+
+        // 3. Prior active GPU placement on the worker (1 L40S held):
+        //    a new L40S cannot place, while an H100 still places.
+        table
+            .gpu_jobs
+            .insert(1, vec![(GpuKind::new("l40s").unwrap(), 1)]);
+        let with_held = host.place_batch(
+            &table,
+            &reservations,
+            &[
+                gpu_req(7, JobTier::OnDemand, "l40s"),
+                gpu_req(8, JobTier::OnDemand, "h100"),
+            ],
+            0,
+            now,
+        );
+        assert_eq!(with_held.decisions[0].worker_id, None);
+        assert_eq!(with_held.decisions[1].worker_id, Some(1));
     }
 }

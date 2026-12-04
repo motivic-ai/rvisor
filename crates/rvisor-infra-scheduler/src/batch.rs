@@ -17,7 +17,9 @@ use std::net::SocketAddr;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
-use rvisor_infra_membership::{GroupId, MembershipClient};
+use rvisor_infra_membership::{
+    DEFAULT_MEMBERSHIP_TLS_SERVER_NAME, GroupId, MembershipClient, MembershipMtlsConnector,
+};
 use rvisor_protocol::JobId;
 
 use crate::reservations::ReservationTracker;
@@ -61,6 +63,24 @@ pub fn discover_membership_shard_count(
     rpc_timeout: Duration,
     max_shard_probe: u16,
 ) -> Option<u16> {
+    discover_membership_shard_count_with_mtls(
+        addrs,
+        preferred_leader,
+        rpc_timeout,
+        max_shard_probe,
+        None,
+    )
+}
+
+/// Like [`discover_membership_shard_count`], optionally authenticating each probe over mTLS 1.3
+/// using `mtls`.
+pub fn discover_membership_shard_count_with_mtls(
+    addrs: &[SocketAddr],
+    preferred_leader: &mut usize,
+    rpc_timeout: Duration,
+    max_shard_probe: u16,
+    mtls: Option<&MembershipMtlsConnector>,
+) -> Option<u16> {
     if addrs.is_empty() || rpc_timeout.is_zero() || max_shard_probe == 0 {
         return None;
     }
@@ -68,7 +88,16 @@ pub fn discover_membership_shard_count(
     let start_idx = *preferred_leader % n;
     for offset in 0..n {
         let idx = (start_idx + offset) % n;
-        let Ok(mut client) = MembershipClient::connect_timeout(addrs[idx], rpc_timeout) else {
+        let client_res = match mtls {
+            Some(connector) => MembershipClient::connect_with_mtls(
+                addrs[idx],
+                rpc_timeout,
+                connector,
+                DEFAULT_MEMBERSHIP_TLS_SERVER_NAME,
+            ),
+            None => MembershipClient::connect_timeout(addrs[idx], rpc_timeout),
+        };
+        let Ok(mut client) = client_res else {
             continue;
         };
         let mut count = 0u16;

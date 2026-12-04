@@ -16,7 +16,8 @@ use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, ProcMemory, Vfs};
 use rvisor_kernel_mm::{
     DeviceMapping, FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager,
-    PinnedGuestBacking, ResolvedGuestWord, SharedFutexBacking, VmaInfo, prot_from_abi,
+    NamedVmaInfo, PinnedGuestBacking, ResolvedGuestWord, SharedFutexBacking, VmaInfo, VmaOrigin,
+    prot_from_abi,
 };
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
@@ -96,6 +97,21 @@ pub trait GuestMm: Send + Sync {
         flags: u32,
     ) -> Result<u64, MmError>;
 
+    /// Like [`Self::mmap_anonymous_abi`], attaching optional `/proc/<pid>/maps` [`VmaOrigin`].
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_anonymous_abi_with_origin(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+        _origin: Option<Arc<VmaOrigin>>,
+    ) -> Result<u64, MmError> {
+        self.mmap_anonymous_abi(thread, as_handle, addr, len, prot_bits, flags)
+    }
+
     /// Linux `munmap(2)` enforcing Rule H2 and alignment.
     fn munmap(
         &self,
@@ -129,6 +145,7 @@ pub trait GuestMm: Send + Sync {
         _file_content: Handle<FileContent>,
         _file_offset: u64,
         _may_write: bool,
+        _origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
         Err(MmError::Unsupported)
     }
@@ -145,6 +162,7 @@ pub trait GuestMm: Send + Sync {
         _flags: u32,
         _may_write: bool,
         _map: DeviceMapping,
+        _origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
         Err(MmError::Unsupported)
     }
@@ -300,6 +318,18 @@ pub trait GuestMm: Send + Sync {
         Err(MmError::Unsupported)
     }
 
+    /// Current mappings of `as_handle` with [`VmaOrigin`] metadata in address order.
+    fn list_vmas_with_origins(
+        &self,
+        as_handle: Handle<AddressSpace>,
+    ) -> Result<Vec<NamedVmaInfo>, MmError> {
+        Ok(self
+            .list_vmas(as_handle)?
+            .into_iter()
+            .map(|vma| NamedVmaInfo { vma, origin: None })
+            .collect())
+    }
+
     /// Materialize and pin `[addr, addr + len)` as a single contiguous backing extent.
     fn pin_backing(
         &self,
@@ -321,6 +351,13 @@ impl ProcMemory for GuestMmProcView {
         self.0
             .upgrade()
             .and_then(|mm| mm.list_vmas(space).ok())
+            .unwrap_or_default()
+    }
+
+    fn named_vmas(&self, space: Handle<AddressSpace>) -> Vec<NamedVmaInfo> {
+        self.0
+            .upgrade()
+            .and_then(|mm| mm.list_vmas_with_origins(space).ok())
             .unwrap_or_default()
     }
 }
@@ -395,6 +432,29 @@ impl<P: Platform> GuestMm for MmManager<P> {
     }
 
     #[inline]
+    fn mmap_anonymous_abi_with_origin(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+        origin: Option<Arc<VmaOrigin>>,
+    ) -> Result<u64, MmError> {
+        MmManager::mmap_anonymous_with_origin(
+            self,
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot_from_abi(prot_bits)?,
+            flags,
+            origin,
+        )
+    }
+
+    #[inline]
     fn munmap(
         &self,
         thread: &RegisteredThread,
@@ -429,13 +489,14 @@ impl<P: Platform> GuestMm for MmManager<P> {
         file_content: Handle<FileContent>,
         file_offset: u64,
         may_write: bool,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
         let extra = if may_write {
             MappingFlags::default()
         } else {
             MappingFlags::NO_MAYWRITE
         };
-        MmManager::mmap_file_ext(
+        MmManager::mmap_file_ext_with_origin(
             self,
             thread,
             as_handle,
@@ -446,6 +507,7 @@ impl<P: Platform> GuestMm for MmManager<P> {
             file_content,
             file_offset,
             extra,
+            origin,
         )
     }
 
@@ -460,8 +522,9 @@ impl<P: Platform> GuestMm for MmManager<P> {
         flags: u32,
         may_write: bool,
         map: DeviceMapping,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
-        MmManager::mmap_device(
+        MmManager::mmap_device_with_origin(
             self,
             thread,
             as_handle,
@@ -471,6 +534,7 @@ impl<P: Platform> GuestMm for MmManager<P> {
             flags,
             may_write,
             map,
+            origin,
         )
     }
 
@@ -623,6 +687,14 @@ impl<P: Platform> GuestMm for MmManager<P> {
     #[inline]
     fn list_vmas(&self, as_handle: Handle<AddressSpace>) -> Result<Vec<VmaInfo>, MmError> {
         MmManager::list_vmas(self, as_handle)
+    }
+
+    #[inline]
+    fn list_vmas_with_origins(
+        &self,
+        as_handle: Handle<AddressSpace>,
+    ) -> Result<Vec<NamedVmaInfo>, MmError> {
+        MmManager::list_vmas_with_origins(self, as_handle)
     }
 }
 

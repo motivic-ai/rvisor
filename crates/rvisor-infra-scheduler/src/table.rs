@@ -23,7 +23,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use rvisor_protocol::{GpuSlotClass, HostArch, HostProbe, LeaseTerm, ShapeClassId, WorkerId};
+use rvisor_protocol::{
+    GpuKind, GpuSlotClass, HostArch, HostProbe, LeaseTerm, ShapeClassId, WorkerId,
+};
 
 use crate::gpu_class::{GpuClassInterner, GpuClassRequirement, WorkerGpuSlot};
 use crate::stages::{REQUIRED_PAGE_SIZE_BYTES, min_va_bits_for_arch};
@@ -194,6 +196,8 @@ pub struct WorkerHostMeta {
     pub arch: HostArch,
     pub page_size_bytes: u32,
     pub user_va_bits: u8,
+    pub vivid: bool,
+    pub vivid_partial_restore: bool,
     pub connected: bool,
     pub lease_expires_at: Instant,
 }
@@ -205,6 +209,8 @@ impl WorkerHostMeta {
             arch: probe.arch,
             page_size_bytes: probe.page_size_bytes,
             user_va_bits: probe.user_va_bits,
+            vivid: probe.vivid,
+            vivid_partial_restore: probe.vivid_partial_restore,
             connected: true,
             lease_expires_at,
         }
@@ -216,6 +222,8 @@ impl WorkerHostMeta {
             arch,
             page_size_bytes: REQUIRED_PAGE_SIZE_BYTES,
             user_va_bits: min_va_bits_for_arch(arch),
+            vivid: false,
+            vivid_partial_restore: false,
             connected: true,
             lease_expires_at,
         }
@@ -319,6 +327,7 @@ pub struct WorkerTable {
     gpu_classes: GpuClassInterner,
     worker_gpu_slots: Vec<Vec<WorkerGpuSlot>>,
     worker_gpu_count: Vec<u16>,
+    pub(crate) gpu_jobs: HashMap<WorkerId, Vec<(GpuKind, u16)>>,
     // O(1) lookup by worker_id
     id_to_index: HashMap<WorkerId, usize>,
     // Bounded offline/historical locality memory surviving worker drain/eviction (M5 Demo 5)
@@ -363,6 +372,7 @@ impl WorkerTable {
             gpu_classes: GpuClassInterner::new(),
             worker_gpu_slots: Vec::with_capacity(cap),
             worker_gpu_count: Vec::with_capacity(cap),
+            gpu_jobs: HashMap::new(),
             id_to_index: HashMap::with_capacity(cap),
             remembered_locality: HashMap::new(),
             remembered_order: VecDeque::new(),
@@ -528,6 +538,35 @@ impl WorkerTable {
     pub fn worker_gpu_count(&self, worker_id: WorkerId) -> Option<u16> {
         let idx = self.index_of(worker_id)?;
         Some(self.worker_gpu_count[idx])
+    }
+
+    pub(crate) fn free_gpus(&self, idx: usize, kind: GpuKind, batch: &[(GpuKind, u16)]) -> u16 {
+        let slots = &self.worker_gpu_slots[idx];
+        let total = if slots.is_empty() && kind == GpuKind::ANY {
+            self.worker_gpu_count[idx]
+        } else {
+            slots
+                .iter()
+                .filter(|slot| kind.matches(&slot.model))
+                .fold(0u16, |n, slot| n.saturating_add(slot.count))
+        };
+        self.gpu_jobs
+            .get(&self.worker_id[idx])
+            .into_iter()
+            .flatten()
+            .chain(batch)
+            .fold(total, |free, &(held, count)| {
+                if held == GpuKind::ANY
+                    || kind == held
+                    || slots
+                        .iter()
+                        .any(|s| kind.matches(&s.model) && held.matches(&s.model))
+                {
+                    free.saturating_sub(count)
+                } else {
+                    free
+                }
+            })
     }
 
     /// Reconstruct the [`GpuSlotClass`] inventory advertised by `worker_id`.

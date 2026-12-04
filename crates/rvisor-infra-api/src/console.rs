@@ -21,14 +21,15 @@ use rvisor_protocol::{
 use crate::http::{HttpRequest, HttpResponse};
 use crate::routes::{
     ApiState, DEFAULT_TERMINATE_GRACE_MS, TerminateWait, WorkerLookupError,
-    backend_unavailable_response, execute_terminate_at_epoch, format_job_id, parse_job_id,
-    resolve_worker, wait_for_placement_for_terminate,
+    backend_unavailable_response, execute_terminate_at_epoch, parse_job_id, resolve_worker,
+    wait_for_placement_for_terminate,
 };
 use crate::tenancy::AuthIdentity;
-use crate::worker_rpc::{WorkerRpcError, open_console, read_console};
+use crate::worker_rpc::{WorkerRpcError, WorkerStream, open_console, read_console};
 
 const OUTPUT_MAX_LEN: u32 = 1 << 20;
 const RELAY_POLL: Duration = Duration::from_millis(200);
+const MTLS_RELAY_IDLE_SLEEP: Duration = Duration::from_millis(2);
 const EXIT_LINGER: Duration = Duration::from_secs(5);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -72,7 +73,7 @@ impl Drop for AttachSlot {
 /// An accepted attach: the worker connection and what to do when the stream ends.
 #[derive(Debug)]
 pub(crate) struct ConsoleUpgrade {
-    worker: TcpStream,
+    worker: WorkerStream,
     job_id: JobId,
     attach_epoch: PlacementEpoch,
     kill_on_close: bool,
@@ -80,11 +81,11 @@ pub(crate) struct ConsoleUpgrade {
     _slot: AttachSlot,
 }
 
-struct Target {
-    listen_addr: String,
-    leader_term: LeaderTerm,
-    lease_term: LeaseTerm,
-    epoch: PlacementEpoch,
+pub(crate) struct Target {
+    pub(crate) listen_addr: String,
+    pub(crate) leader_term: LeaderTerm,
+    pub(crate) lease_term: LeaseTerm,
+    pub(crate) epoch: PlacementEpoch,
 }
 
 fn error(
@@ -103,7 +104,7 @@ fn not_found(job_id: JobId, wants_json: bool) -> HttpResponse {
         404,
         "Not Found",
         "not_found",
-        &format!("sandbox {} not found", format_job_id(job_id)),
+        &format!("sandbox {} not found", job_id),
     )
 }
 
@@ -128,6 +129,7 @@ fn placement_from_exit(exit: ExitRecord) -> Option<PlacementRecord> {
         exit.epoch,
         0,
         0,
+        0,
     ))
 }
 
@@ -138,6 +140,21 @@ fn locate(
     auth: AuthIdentity,
     state: &ApiState,
     wants_json: bool,
+) -> Result<Target, HttpResponse> {
+    locate_worker(job_id, auth, state, wants_json, WorkerOperation::Console)
+}
+
+pub(crate) enum WorkerOperation {
+    Console,
+    Exec { snapshot: bool },
+}
+
+pub(crate) fn locate_worker(
+    job_id: JobId,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+    operation: WorkerOperation,
 ) -> Result<Target, HttpResponse> {
     let status = state
         .backend
@@ -151,7 +168,55 @@ fn locate(
     {
         return Err(not_found(job_id, wants_json));
     }
-    let placement = match status.placement {
+    if matches!(operation, WorkerOperation::Exec { snapshot: true })
+        && status
+            .create_request
+            .is_some_and(|r| r.runtime == rvisor_protocol::JobRuntime::Vivid)
+    {
+        return Err(HttpResponse::error(
+            wants_json,
+            400,
+            "Bad Request",
+            "invalid_request",
+            crate::routes::VIVID_NO_CHECKPOINT,
+        ));
+    }
+    let placement = if matches!(operation, WorkerOperation::Exec { .. }) {
+        if status.exit.is_some() {
+            return Err(error(
+                wants_json,
+                409,
+                "Conflict",
+                "sandbox_exited",
+                "sandbox has exited",
+            ));
+        }
+        if status.ready {
+            status.placement
+        } else {
+            let ready = state
+                .backend
+                .wait_ready(job_id, state.default_wait_timeout_ms, &state.stop)
+                .map_err(|err| backend_unavailable_response(&err, wants_json))?;
+            if !ready.ready {
+                return Err(error(
+                    wants_json,
+                    409,
+                    "Conflict",
+                    "sandbox_not_ready",
+                    if ready.failed_message.is_empty() {
+                        "sandbox did not become ready"
+                    } else {
+                        &ready.failed_message
+                    },
+                ));
+            }
+            ready.placement
+        }
+    } else {
+        status.placement
+    };
+    let placement = match placement {
         Some(p) => p,
         None => match status.exit {
             Some(exit) => match placement_from_exit(exit) {
@@ -297,6 +362,7 @@ pub(crate) fn handle_output(
         read,
         state.worker_rpc_timeout,
         state.peer_key.as_ref(),
+        state.worker_mtls.as_deref(),
     ) {
         Ok(resp) => {
             if let Some(err) = status_error(resp.status, wants_json) {
@@ -398,6 +464,7 @@ pub(crate) fn handle_attach(
         attach,
         state.worker_rpc_timeout,
         state.peer_key.as_ref(),
+        state.worker_mtls.as_deref(),
     ) {
         Ok((status, worker)) => {
             if let Some(err) = status_error(status, wants_json) {
@@ -450,7 +517,12 @@ fn write_all_until(mut w: &TcpStream, mut buf: &[u8], give_up: &dyn Fn() -> bool
 
 /// Copy bytes between an upgraded client connection and the worker until either side
 /// ends or the server stops; then apply `kill_on_close`.
-pub(crate) fn relay(up: ConsoleUpgrade, client: TcpStream, buffered: Vec<u8>, state: &ApiState) {
+pub(crate) fn relay(
+    up: ConsoleUpgrade,
+    mut client: TcpStream,
+    buffered: Vec<u8>,
+    state: &ApiState,
+) {
     let ConsoleUpgrade {
         worker,
         job_id,
@@ -459,9 +531,17 @@ pub(crate) fn relay(up: ConsoleUpgrade, client: TcpStream, buffered: Vec<u8>, st
         auth,
         _slot,
     } = up;
-    copy_both_ways(&client, &worker, &buffered, &state.stop);
+    match worker {
+        WorkerStream::Plain(worker_tcp) => {
+            copy_both_ways_plain(&client, &worker_tcp, &buffered, &state.stop);
+            let _ = worker_tcp.shutdown(Shutdown::Both);
+        }
+        WorkerStream::Mtls(mut worker_tls) => {
+            copy_both_ways_mtls(&mut client, &mut worker_tls, &buffered, &state.stop);
+            let _ = worker_tls.get_ref().shutdown(Shutdown::Both);
+        }
+    }
     let _ = client.shutdown(Shutdown::Both);
-    let _ = worker.shutdown(Shutdown::Both);
     if kill_on_close {
         let _ = execute_terminate_at_epoch(
             job_id,
@@ -474,7 +554,138 @@ pub(crate) fn relay(up: ConsoleUpgrade, client: TcpStream, buffered: Vec<u8>, st
     }
 }
 
-fn copy_both_ways(client: &TcpStream, worker: &TcpStream, buffered: &[u8], stop: &Arc<AtomicBool>) {
+fn copy_both_ways_mtls(
+    client: &mut TcpStream,
+    worker: &mut rvisor_infra_svid::MtlsClientStream,
+    buffered: &[u8],
+    stop: &Arc<AtomicBool>,
+) {
+    keepalive(client);
+    keepalive(worker.get_ref());
+    let _ = client.set_nodelay(true);
+    let _ = worker.get_ref().set_nodelay(true);
+    if client.set_nonblocking(true).is_err() || worker.get_ref().set_nonblocking(true).is_err() {
+        return;
+    }
+
+    let mut to_worker: Vec<u8> = buffered.to_vec();
+    let mut to_worker_off = 0usize;
+    let mut to_client: Vec<u8> = Vec::new();
+    let mut to_client_off = 0usize;
+    let mut buf = vec![0u8; RELAY_CHUNK];
+    let mut worker_eof = false;
+    let mut client_write_closed = false;
+    let mut linger_until: Option<Instant> = None;
+
+    loop {
+        if stop.load(Ordering::Acquire) || linger_until.is_some_and(|t| Instant::now() >= t) {
+            break;
+        }
+        let mut progressed = false;
+
+        // 1. Flush queued client -> worker bytes.
+        if !worker_eof && to_worker_off < to_worker.len() {
+            match worker.write(&to_worker[to_worker_off..]) {
+                Ok(0) => {
+                    worker_eof = true;
+                    progressed = true;
+                }
+                Ok(n) => {
+                    to_worker_off += n;
+                    progressed = true;
+                    if to_worker_off == to_worker.len() {
+                        to_worker.clear();
+                        to_worker_off = 0;
+                    }
+                    let _ = worker.flush();
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted || timed_out(&e) => {
+                    let _ = worker.flush();
+                }
+                Err(_) => {
+                    worker_eof = true;
+                    progressed = true;
+                }
+            }
+        }
+
+        // 2. Flush queued worker -> client bytes.
+        if to_client_off < to_client.len() {
+            match client.write(&to_client[to_client_off..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    to_client_off += n;
+                    progressed = true;
+                    if to_client_off == to_client.len() {
+                        to_client.clear();
+                        to_client_off = 0;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted || timed_out(&e) => {}
+                Err(_) => break,
+            }
+        }
+
+        // 3. Once worker has reached EOF and all buffered worker output has drained to the
+        //    client, half-close the client write side and start the exit linger timer.
+        if worker_eof && to_client_off == to_client.len() && !client_write_closed {
+            let _ = client.shutdown(Shutdown::Write);
+            client_write_closed = true;
+            if linger_until.is_none() {
+                linger_until = Some(Instant::now() + EXIT_LINGER);
+            }
+        }
+
+        // 4. Read worker -> client when outbound client buffer is empty.
+        if !worker_eof && to_client.is_empty() {
+            match worker.read(&mut buf) {
+                Ok(0) => {
+                    worker_eof = true;
+                    progressed = true;
+                }
+                Ok(n) => {
+                    to_client.extend_from_slice(&buf[..n]);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted || timed_out(&e) => {}
+                Err(_) => {
+                    worker_eof = true;
+                    progressed = true;
+                }
+            }
+        }
+
+        // 5. Read client -> worker when outbound worker buffer is empty.
+        if to_worker.is_empty() {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if linger_until.is_none() && !worker_eof {
+                        to_worker.extend_from_slice(&buf[..n]);
+                        progressed = true;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted || timed_out(&e) => {}
+                Err(_) => break,
+            }
+        }
+
+        if !progressed {
+            let _ = worker.flush();
+            if client.take_error().is_ok_and(|e| e.is_some()) {
+                break;
+            }
+            thread::sleep(MTLS_RELAY_IDLE_SLEEP);
+        }
+    }
+}
+
+fn copy_both_ways_plain(
+    client: &TcpStream,
+    worker: &TcpStream,
+    buffered: &[u8],
+    stop: &Arc<AtomicBool>,
+) {
     for s in [client, worker] {
         keepalive(s);
         let _ = s.set_nodelay(true);
@@ -573,6 +784,8 @@ mod tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 0,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }
     }
 

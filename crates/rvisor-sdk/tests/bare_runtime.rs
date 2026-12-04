@@ -123,17 +123,29 @@ fn parse_and_format_job_runtime() {
     assert_eq!(parse_job_runtime("rvisor").unwrap(), JobRuntime::Rvisor);
     assert_eq!(parse_job_runtime("RVISOR").unwrap(), JobRuntime::Rvisor);
     assert_eq!(parse_job_runtime(" bare ").unwrap(), JobRuntime::Bare);
+    assert_eq!(job_runtime_str(JobRuntime::Vivid), "vivid");
+    assert_eq!(parse_job_runtime("vivid").unwrap(), JobRuntime::Vivid);
+    assert_eq!(parse_job_runtime(" VIVID ").unwrap(), JobRuntime::Vivid);
     for bad in ["", "vm", "docker", "container"] {
+        let err = parse_job_runtime(bad)
+            .expect_err(&format!("expected error for `{bad}`"))
+            .to_string();
         assert!(
-            parse_job_runtime(bad).is_err(),
-            "expected error for `{bad}`"
+            err.contains("`rvisor`, `bare`, or `vivid`"),
+            "unexpected error for `{bad}`: {err}"
         );
     }
+    assert!(rvisor_sdk::functions::parse_job_runtime("vivid").is_err());
+    assert!(rvisor_sdk::functions::parse_job_runtime("VIVID").is_err());
+    assert!(rvisor_sdk::workflows::parse_job_runtime("vivid").is_err());
+    assert!(rvisor_sdk::workflows::parse_job_runtime("VIVID").is_err());
 }
 
 #[test]
 fn sandbox_info_parses_runtime_in_json_and_kv_and_allows_omission() {
-    let json_bare = parse_json(r#"{"job_id":"0:1","state":"pending","runtime":"bare"}"#).unwrap();
+    let json_bare =
+        parse_json(r#"{"job_id":"job-0000000000000001","state":"pending","runtime":"bare"}"#)
+            .unwrap();
     let info = SandboxInfo::from_json_value(&json_bare).unwrap();
     assert_eq!(info.runtime, Some(JobRuntime::Bare));
     assert!(
@@ -143,32 +155,52 @@ fn sandbox_info_parses_runtime_in_json_and_kv_and_allows_omission() {
     );
 
     let json_rvisor =
-        parse_json(r#"{"job_id":"0:2","state":"running","runtime":"rvisor"}"#).unwrap();
+        parse_json(r#"{"job_id":"job-0000000000000002","state":"running","runtime":"rvisor"}"#)
+            .unwrap();
     let info = SandboxInfo::from_json_value(&json_rvisor).unwrap();
     assert_eq!(info.runtime, Some(JobRuntime::Rvisor));
 
-    let json_omitted = parse_json(r#"{"job_id":"0:3","state":"pending"}"#).unwrap();
+    let json_vivid =
+        parse_json(r#"{"job_id":"job-000000000000000b","state":"pending","runtime":"vivid"}"#)
+            .unwrap();
+    let info = SandboxInfo::from_json_value(&json_vivid).unwrap();
+    assert_eq!(info.runtime, Some(JobRuntime::Vivid));
+    assert!(
+        info.to_json_value()
+            .to_json_string()
+            .contains(r#""runtime":"vivid""#)
+    );
+    assert!(info.to_kv_text().contains("runtime=vivid\n"));
+
+    let json_omitted =
+        parse_json(r#"{"job_id":"job-0000000000000003","state":"pending"}"#).unwrap();
     let info = SandboxInfo::from_json_value(&json_omitted).unwrap();
     assert_eq!(info.runtime, None);
 
-    let json_null = parse_json(r#"{"job_id":"0:30","state":"pending","runtime":null}"#).unwrap();
+    let json_null =
+        parse_json(r#"{"job_id":"job-000000000000000y","state":"pending","runtime":null}"#)
+            .unwrap();
     let info = SandboxInfo::from_json_value(&json_null).unwrap();
     assert_eq!(info.runtime, None);
 
-    let kv_bare = "job_id=0:4\nstate=pending\nruntime=bare\n";
+    let kv_bare = "job_id=job-0000000000000004\nstate=pending\nruntime=bare\n";
     let info = SandboxInfo::from_kv_text(kv_bare).unwrap();
     assert_eq!(info.runtime, Some(JobRuntime::Bare));
 
-    let kv_omitted = "job_id=0:5\nstate=pending\n";
+    let kv_vivid = "job_id=job-000000000000000c\nstate=pending\nruntime=vivid\n";
+    let info = SandboxInfo::from_kv_text(kv_vivid).unwrap();
+    assert_eq!(info.runtime, Some(JobRuntime::Vivid));
+
+    let kv_omitted = "job_id=job-0000000000000005\nstate=pending\n";
     let info = SandboxInfo::from_kv_text(kv_omitted).unwrap();
     assert_eq!(info.runtime, None);
 
     for bad_payload in [
-        r#"{"job_id":"0:6","state":"pending","runtime":"vm"}"#,
-        r#"{"job_id":"0:7","state":"pending","runtime":""}"#,
-        r#"{"job_id":"0:8","state":"pending","runtime":123}"#,
-        r#"{"job_id":"0:9","state":"pending","runtime":true}"#,
-        r#"{"job_id":"0:10","state":"pending","runtime":{}}"#,
+        r#"{"job_id":"job-0000000000000006","state":"pending","runtime":"vm"}"#,
+        r#"{"job_id":"job-0000000000000007","state":"pending","runtime":""}"#,
+        r#"{"job_id":"job-0000000000000008","state":"pending","runtime":123}"#,
+        r#"{"job_id":"job-0000000000000009","state":"pending","runtime":true}"#,
+        r#"{"job_id":"job-000000000000000a","state":"pending","runtime":{}}"#,
     ] {
         let bad_json = parse_json(bad_payload).unwrap();
         assert!(
@@ -205,6 +237,17 @@ fn with_runtime_does_not_clobber_preemption_outcome() {
     let mut direct = CreateSandboxRequest::new();
     direct.runtime = Some(JobRuntime::Bare);
     assert_eq!(direct.preemption_outcome, None);
+}
+
+#[test]
+fn create_sandbox_request_serializes_vivid_runtime() {
+    let req = CreateSandboxRequest::new().with_runtime(JobRuntime::Vivid);
+    assert_eq!(req.runtime, Some(JobRuntime::Vivid));
+    let json = req.to_json_value([0x11; 16]).unwrap().to_json_string();
+    assert!(
+        json.contains(r#""runtime":"vivid""#),
+        "expected runtime=vivid in payload: {json}"
+    );
 }
 
 #[test]

@@ -5,6 +5,11 @@
 
 #![allow(dead_code)]
 
+use core::cell::Cell;
+use core::ffi::c_int;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Once;
+
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::time::Timespec;
 
@@ -21,11 +26,16 @@ pub use x86_64::*;
 // Common Linux constants (`uapi/linux/*.h`, identical on aarch64 and x86_64).
 pub const AT_FDCWD: isize = -100;
 pub const O_RDONLY: usize = 0;
+pub const O_RDWR: usize = 2;
+pub const O_NONBLOCK: usize = 0o4000;
 pub const O_CLOEXEC: usize = 0o200_0000;
 pub const O_ACCMODE: usize = 3;
 pub const F_GETFL: usize = 3;
 pub const F_DUPFD_CLOEXEC: usize = 1030;
 pub const MFD_CLOEXEC: usize = 0x0001;
+pub const MFD_HUGETLB: usize = 0x0004;
+pub const HUGETLBFS_MAGIC: i64 = 0x9584_58f6;
+pub const POLLIN: i16 = 0x0001;
 pub const MADV_DONTNEED: usize = 4;
 pub const MADV_NOHUGEPAGE: usize = 15;
 pub const MADV_PAGEOUT: usize = 21;
@@ -96,9 +106,20 @@ pub struct Cachestat {
     pub nr_recently_evicted: u64,
 }
 
+/// Linux `struct pollfd` for `ppoll(2)`.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<CachestatRange>() == 16);
     assert!(core::mem::size_of::<Cachestat>() == 40);
+    assert!(core::mem::size_of::<PollFd>() == 8);
+    assert!(core::mem::align_of::<PollFd>() == 4);
 };
 
 /// Decode a raw Linux syscall return value using Linux's `IS_ERR_VALUE` range `[-4095, -1]`.
@@ -117,10 +138,46 @@ pub fn getpid() -> i32 {
     unsafe { syscall0(SYS_GETPID) as i32 }
 }
 
+static GETTID_FORK_GEN: AtomicU64 = AtomicU64::new(1);
+static GETTID_ATFORK_ONCE: Once = Once::new();
+
+extern "C" fn bump_gettid_fork_gen() {
+    GETTID_FORK_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+unsafe extern "C" {
+    fn pthread_atfork(
+        prepare: Option<extern "C" fn()>,
+        parent: Option<extern "C" fn()>,
+        child: Option<extern "C" fn()>,
+    ) -> c_int;
+}
+
+/// Returns the calling thread's Linux kernel TID (`SYS_gettid`), cached per OS thread
+/// and invalidated in child processes after `fork(2)` via `pthread_atfork`.
 #[inline]
 pub fn gettid() -> i32 {
-    // SAFETY: `gettid` takes no arguments and never fails.
-    unsafe { syscall0(SYS_GETTID) as i32 }
+    thread_local! {
+        static CACHED_TID: Cell<(u64, i32)> = const { Cell::new((0, 0)) };
+    }
+    let fork_gen = GETTID_FORK_GEN.load(Ordering::Relaxed);
+    CACHED_TID.with(|cell| {
+        let (cached_gen, cached_tid) = cell.get();
+        if cached_gen == fork_gen && cached_tid > 0 {
+            return cached_tid;
+        }
+        GETTID_ATFORK_ONCE.call_once(|| {
+            // SAFETY: `bump_gettid_fork_gen` performs only an async-signal-safe atomic increment.
+            unsafe {
+                let _ = pthread_atfork(None, None, Some(bump_gettid_fork_gen));
+            }
+        });
+        let fork_gen = GETTID_FORK_GEN.load(Ordering::Relaxed);
+        // SAFETY: `gettid` takes no arguments and never fails.
+        let tid = unsafe { syscall0(SYS_GETTID) as i32 };
+        cell.set((fork_gen, tid));
+        tid
+    })
 }
 
 #[inline]
@@ -187,6 +244,30 @@ pub unsafe fn mmap(
 /// Caller must ensure `[addr, addr + len)` is no longer referenced by any Rust code.
 pub unsafe fn munmap(addr: usize, len: usize) -> Result<(), i32> {
     decode_ret(unsafe { syscall2(SYS_MUNMAP, addr, len) }).map(|_| ())
+}
+
+/// Move the `len`-byte mapping at `old_addr` onto `new_addr` via `mremap(2)`
+/// (`MREMAP_MAYMOVE | MREMAP_FIXED`), replacing whatever is mapped there.
+///
+/// # Safety
+/// Caller must own both ranges, hold no Rust reference into `old_addr..old_addr + len`,
+/// and hold no non-atomic Rust reference into `new_addr..new_addr + len` (concurrent
+/// atomic references matching the target's single-access guarantees, such as
+/// `GuestRam`'s accessors, are permitted in the destination).
+pub unsafe fn mremap_fixed(old_addr: usize, len: usize, new_addr: usize) -> Result<usize, i32> {
+    const MREMAP_MAYMOVE: usize = 1;
+    const MREMAP_FIXED: usize = 2;
+    decode_ret(unsafe {
+        syscall6(
+            SYS_MREMAP,
+            old_addr,
+            len,
+            len,
+            MREMAP_MAYMOVE | MREMAP_FIXED,
+            new_addr,
+            0,
+        )
+    })
 }
 
 /// Change memory protection via `mprotect(2)`.
@@ -313,6 +394,45 @@ pub fn pread64(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, i32> {
                 buf.as_mut_ptr() as usize,
                 buf.len(),
                 offset as usize,
+            )
+        });
+        match res {
+            Err(e) if e == Errno::EINTR.raw() => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Return the filesystem magic (`statfs.f_type`) for `fd` via `fstatfs(2)`.
+pub fn fstatfs_type(fd: i32) -> Result<i64, i32> {
+    // 64-bit Linux `struct statfs` (`uapi/asm-generic/statfs.h`) is 120 bytes with `f_type` first.
+    let mut buf = [0i64; 15];
+    const _: () = assert!(core::mem::size_of::<[i64; 15]>() == 120);
+    // SAFETY: `buf` is 120 bytes, 8-byte aligned, matching 64-bit Linux `struct statfs`.
+    decode_ret(unsafe { syscall2(SYS_FSTATFS, fd as isize as usize, buf.as_mut_ptr() as usize) })?;
+    Ok(buf[0])
+}
+
+/// Create a `userfaultfd(2)` descriptor with `flags`.
+pub fn userfaultfd(flags: usize) -> Result<i32, i32> {
+    // SAFETY: `userfaultfd(2)` takes an integer flags bitmask only.
+    decode_ret(unsafe { syscall1(SYS_USERFAULTFD, flags) }).map(|fd| fd as i32)
+}
+
+/// Wait for events on `fds` via `ppoll(2)` without timeout, retrying on `EINTR`.
+pub fn ppoll(fds: &mut [PollFd]) -> Result<usize, i32> {
+    loop {
+        // SAFETY: `fds` points to `fds.len()` writable `struct pollfd` entries; NULL
+        // timeout and sigmask leave the signal mask unchanged and wait until ready.
+        let res = decode_ret(unsafe {
+            syscall6(
+                SYS_PPOLL,
+                fds.as_mut_ptr() as usize,
+                fds.len(),
+                0,
+                0,
+                rvisor_kernel_abi::signal::SIGSET_SIZE,
+                0,
             )
         });
         match res {
@@ -596,4 +716,81 @@ pub fn host_page_size() -> usize {
         let _ = close(fd);
         found
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn fork() -> c_int;
+        fn _exit(status: c_int) -> !;
+        fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+        fn pipe(fds: *mut c_int) -> c_int;
+        fn read(fd: c_int, buf: *mut core::ffi::c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const core::ffi::c_void, count: usize) -> isize;
+    }
+
+    fn raw_gettid() -> i32 {
+        // SAFETY: `SYS_GETTID` takes no arguments and cannot fail.
+        unsafe { syscall0(SYS_GETTID) as i32 }
+    }
+
+    #[test]
+    fn gettid_matches_raw_syscall_across_threads_and_fork() {
+        let main_raw = raw_gettid();
+        assert_eq!(gettid(), main_raw);
+        assert_eq!(gettid(), main_raw);
+
+        let worker_match = std::thread::spawn(|| {
+            let raw = raw_gettid();
+            let first = gettid();
+            let second = gettid();
+            assert_eq!(first, raw);
+            assert_eq!(second, raw);
+            raw
+        })
+        .join()
+        .expect("worker thread");
+        assert_ne!(worker_match, main_raw);
+        assert_eq!(gettid(), main_raw);
+
+        // Prime TLS cache on this thread, then verify a `fork()` child invalidates it.
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array.
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: Child only uses async-signal-safe `gettid` (atomic load + raw syscall), `write`, and `_exit`.
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let _ = close(fds[0]);
+            let cached = gettid();
+            let raw = raw_gettid();
+            let mut payload = [0u8; 8];
+            payload[0..4].copy_from_slice(&cached.to_le_bytes());
+            payload[4..8].copy_from_slice(&raw.to_le_bytes());
+            let _ = unsafe { write(fds[1], payload.as_ptr().cast(), payload.len()) };
+            let _ = close(fds[1]);
+            unsafe { _exit(0) };
+        }
+        let _ = close(fds[1]);
+        let mut buf = [0u8; 8];
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = unsafe { read(fds[0], buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+            assert!(n > 0, "short read from fork child");
+            got += n as usize;
+        }
+        let _ = close(fds[0]);
+        let mut status: c_int = 0;
+        let waited = unsafe { waitpid(pid, &raw mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(wifexited(status) && ((status >> 8) & 0xff) == 0);
+
+        let child_cached = i32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let child_raw = i32::from_le_bytes(buf[4..8].try_into().unwrap());
+        assert_eq!(child_cached, child_raw);
+        assert_ne!(child_cached, main_raw);
+        assert_eq!(gettid(), main_raw);
+    }
 }

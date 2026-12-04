@@ -18,7 +18,7 @@ use std::sync::{Mutex, RwLock};
 use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{DeferredActions, MsgFlags, Readiness, SandboxEpoch, SnapshotError, net_errno};
-use crate::addr::{SandboxId, SandboxNetworkIdentity};
+use crate::addr::{JobId, SandboxNetworkIdentity};
 use crate::icmp::{IcmpEngine, IcmpIngressAction, IcmpRxMessage, IcmpSocketId};
 use crate::iface::{ETH0_IFINDEX, InterfaceTable, LO_IFINDEX, RT_TABLE_LOCAL, RT_TABLE_MAIN};
 use crate::nat::{
@@ -170,9 +170,9 @@ impl NetStack {
         }
     }
 
-    pub fn new_default(sandbox_id: SandboxId) -> Self {
+    pub fn new_default(job_id: JobId) -> Self {
         Self::new(
-            SandboxNetworkIdentity::new_default(sandbox_id),
+            SandboxNetworkIdentity::new_default(job_id),
             DEFAULT_TCP_SHARDS,
             TcpConfig::default(),
         )
@@ -280,6 +280,10 @@ impl NetStack {
 
     pub fn tcp_socket(&self, domain: u16) -> Result<TcpSocketId, Errno> {
         self.tcp.socket(domain)
+    }
+
+    pub fn tcp_set_inode(&self, sock: TcpSocketId, inode: u64) {
+        self.tcp.set_inode(sock, inode);
     }
 
     pub fn tcp_bind(&self, sock: TcpSocketId, addr: SocketAddr) -> Result<SocketAddr, Errno> {
@@ -469,6 +473,10 @@ impl NetStack {
 
     pub fn udp_socket(&self, domain: u16) -> Result<UdpSocketId, Errno> {
         self.udp.lock().unwrap().socket(domain)
+    }
+
+    pub fn udp_set_inode(&self, id: UdpSocketId, inode: u64) {
+        self.udp.lock().unwrap().set_inode(id, inode);
     }
 
     pub fn udp_bind(&self, id: UdpSocketId, addr: SocketAddr) -> Result<SocketAddr, Errno> {
@@ -1509,15 +1517,15 @@ impl NetStack {
     }
 
     /// Clone a restored sandbox (Hazard B:F5.4):
-    /// 1. Renumbers `eth0` IPv6 & MAC via `InterfaceTable::renumber_for_clone(new_sandbox_id)`.
+    /// 1. Renumbers `eth0` IPv6 & MAC via `InterfaceTable::renumber_for_clone(new_job_id)`.
     /// 2. Bumps `sandbox_epoch`.
     /// 3. Eagerly resets all inherited active/connecting/closing TCP connections with `ECONNRESET`
     ///    and emits `EPOLLERR | EPOLLHUP` wake events.
     /// 4. Keeps all **listening TCP sockets**, **UDP sockets**, and **ICMP sockets** intact!
-    pub fn on_clone(&self, new_sandbox_id: SandboxId) -> (usize, DeferredActions) {
+    pub fn on_clone(&self, new_job_id: JobId) -> (usize, DeferredActions) {
         let new_epoch = {
             let mut tbl = self.iface.write().unwrap();
-            tbl.renumber_for_clone(new_sandbox_id);
+            tbl.renumber_for_clone(new_job_id);
             let cur = self.sandbox_epoch.load(Ordering::Acquire);
             let next = cur.max(tbl.identity().epoch.raw()).saturating_add(1);
             self.sandbox_epoch.store(next, Ordering::Release);

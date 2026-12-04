@@ -27,6 +27,22 @@ pub struct ProbeOptions {
 
 /// Probe host capabilities rapidly without blocking on network or storage I/O.
 pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
+    let gpu_classes = detect_gpu_classes();
+    let gpu_count = if !gpu_classes.is_empty() {
+        gpu_classes
+            .iter()
+            .fold(0u16, |acc, c| acc.saturating_add(c.count))
+    } else {
+        detect_gpu_count()
+    };
+    probe_with_gpus(opts, gpu_count, gpu_classes)
+}
+
+pub(crate) fn probe_with_gpus(
+    opts: &ProbeOptions,
+    gpu_count: u16,
+    gpu_classes: Vec<GpuSlotClass>,
+) -> HostProbe {
     let arch = detect_arch();
     let total_cpu_millis = detect_cpu_millis();
     let total_memory_mib = detect_memory_mib();
@@ -57,14 +73,6 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
     );
     let user_va_bits = detect_user_va_bits(arch);
     let has_kvm = detect_kvm_available();
-    let gpu_classes = detect_gpu_classes();
-    let gpu_count = if !gpu_classes.is_empty() {
-        gpu_classes
-            .iter()
-            .fold(0u16, |acc, c| acc.saturating_add(c.count))
-    } else {
-        detect_gpu_count()
-    };
     let warden_build_digest = compute_warden_build_fingerprint(&opts.warden_bin);
 
     HostProbe {
@@ -73,6 +81,8 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
         total_memory_mib,
         total_cpu_millis,
         has_kvm,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable: opts.reclaimable,
         reclaim_notice_ms: opts.reclaim_notice_ms,
         gpu_count,

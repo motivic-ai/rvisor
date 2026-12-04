@@ -6,7 +6,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,21 @@ enum Mode {
     Status(ConsoleStatus),
     CloseWithoutReply,
     SendThenEnd,
+    ExecFail(i32),
+    HangExec,
+    GateExec,
+}
+
+#[derive(Default)]
+struct ExecGateState {
+    arrived: usize,
+    released: usize,
+}
+
+#[derive(Default)]
+struct ExecGate {
+    state: Mutex<ExecGateState>,
+    changed: Condvar,
 }
 
 #[derive(Default)]
@@ -46,6 +61,7 @@ struct MockWorker {
     addr: SocketAddr,
     mode: Arc<Mutex<Mode>>,
     seen: Arc<Mutex<Seen>>,
+    exec_gate: Arc<ExecGate>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -53,7 +69,7 @@ struct MockWorker {
 fn read_frame(stream: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
     let mut hdr = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr).ok()?;
-    let h = FrameHeader::decode(&hdr).ok()?;
+    let h = FrameHeader::decode_worker(&hdr).ok()?;
     let mut full = hdr.to_vec();
     full.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
     stream.read_exact(&mut full[FrameHeader::WIRE_LEN..]).ok()?;
@@ -61,7 +77,13 @@ fn read_frame(stream: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
     Some((h.correlation_id, msg))
 }
 
-fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &AtomicBool) {
+fn serve_peer(
+    mut stream: TcpStream,
+    mode: Mode,
+    seen: &Mutex<Seen>,
+    exec_gate: &ExecGate,
+    stop: &AtomicBool,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let deadline = Instant::now() + WAIT;
     let frame = loop {
@@ -91,6 +113,58 @@ fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &Atom
         _ => ConsoleStatus::Ok,
     };
     let reply = match msg {
+        WorkerMessage::ExecRequest(req) => {
+            assert_ne!(req.request_id, [0; 16]);
+            assert!(req.issued_unix_ms > 0);
+            if mode == Mode::HangExec {
+                let mut g = exec_gate.state.lock().unwrap();
+                g.arrived += 1;
+                exec_gate.changed.notify_all();
+                while !stop.load(Ordering::Acquire) {
+                    let (ng, _) = exec_gate
+                        .changed
+                        .wait_timeout(g, Duration::from_millis(50))
+                        .unwrap();
+                    g = ng;
+                }
+                return;
+            }
+            if mode == Mode::GateExec {
+                let mut g = exec_gate.state.lock().unwrap();
+                g.arrived += 1;
+                let ticket = g.arrived;
+                exec_gate.changed.notify_all();
+                while !stop.load(Ordering::Acquire) && g.released < ticket {
+                    let (ng, _) = exec_gate
+                        .changed
+                        .wait_timeout(g, Duration::from_millis(50))
+                        .unwrap();
+                    g = ng;
+                }
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+            if let Mode::ExecFail(code) = mode {
+                WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
+                    job_id: req.job_id,
+                    result: rvisor_protocol::WardenExecResult::Failed {
+                        code,
+                        message: format!("mock fail {code}"),
+                    },
+                })
+            } else {
+                WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
+                    job_id: req.job_id,
+                    result: rvisor_protocol::WardenExecResult::Exited {
+                        exit_code: 7,
+                        stdout: format!("{}:{}", req.exec.argv.join(" "), req.exec.timeout_ms)
+                            .into_bytes(),
+                        stderr: b"stderr\n".to_vec(),
+                    },
+                })
+            }
+        }
         WorkerMessage::ConsoleAttachRequest(req) => {
             seen.lock().unwrap().attaches.push(req);
             WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
@@ -122,7 +196,11 @@ fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &Atom
     };
     let is_attach = matches!(reply, WorkerMessage::ConsoleAttachResponse(_));
     if stream
-        .write_all(&reply.encode_frame_with_version(3, corr).unwrap())
+        .write_all(
+            &reply
+                .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
+                .unwrap(),
+        )
         .is_err()
         || !is_attach
         || status != ConsoleStatus::Ok
@@ -160,8 +238,14 @@ impl MockWorker {
         listener.set_nonblocking(true).unwrap();
         let mode = Arc::new(Mutex::new(mode));
         let seen = Arc::new(Mutex::new(Seen::default()));
+        let exec_gate = Arc::new(ExecGate::default());
         let stop = Arc::new(AtomicBool::new(false));
-        let (mode_c, seen_c, stop_c) = (Arc::clone(&mode), Arc::clone(&seen), Arc::clone(&stop));
+        let (mode_c, seen_c, gate_c, stop_c) = (
+            Arc::clone(&mode),
+            Arc::clone(&seen),
+            Arc::clone(&exec_gate),
+            Arc::clone(&stop),
+        );
         let handle = thread::spawn(move || {
             let mut peers = Vec::new();
             while !stop_c.load(Ordering::Acquire) {
@@ -169,9 +253,13 @@ impl MockWorker {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let mode = *mode_c.lock().unwrap();
-                        let (seen, stop) = (Arc::clone(&seen_c), Arc::clone(&stop_c));
+                        let (seen, gate, stop) = (
+                            Arc::clone(&seen_c),
+                            Arc::clone(&gate_c),
+                            Arc::clone(&stop_c),
+                        );
                         peers.push(thread::spawn(move || {
-                            serve_peer(stream, mode, &seen, &stop)
+                            serve_peer(stream, mode, &seen, &gate, &stop)
                         }));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -188,9 +276,31 @@ impl MockWorker {
             addr,
             mode,
             seen,
+            exec_gate,
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn wait_exec_arrived(&self, count: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.exec_gate.state.lock().unwrap();
+        while g.arrived < count {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for {count} execs (saw {})",
+                g.arrived
+            );
+            let (ng, _) = self.exec_gate.changed.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+    }
+
+    fn release_execs(&self, count: usize) {
+        let mut g = self.exec_gate.state.lock().unwrap();
+        g.released += count;
+        self.exec_gate.changed.notify_all();
     }
 
     fn set_mode(&self, mode: Mode) {
@@ -205,6 +315,7 @@ impl MockWorker {
 impl Drop for MockWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.exec_gate.changed.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -232,6 +343,7 @@ impl Stack {
             worker_id: 42,
             identity: "worker-42".into(),
             listen_addr: worker.addr.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LEASE,
             total_cpu_millis: 8000,
@@ -259,18 +371,17 @@ impl Stack {
         let headers: Vec<(&str, &str)> = auth.map(|a| ("Authorization", a)).into_iter().collect();
         let c = http(self.addr(), "POST", "/v1/sandboxes", &headers);
         assert_eq!(c.status, 201, "{}", c.body_text());
-        let seq: u64 = c
+        let job_id: JobId = c
             .body_text()
             .lines()
-            .find_map(|l| l.strip_prefix("job_id=0:"))
+            .find_map(|l| l.strip_prefix("job_id="))
             .expect("job_id")
             .parse()
             .unwrap();
-        let job_id = JobId::new(0, seq);
         self.log
             .append_placement(
                 LEADER,
-                PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0),
+                PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0, 1_000),
             )
             .unwrap();
         job_id
@@ -368,7 +479,7 @@ fn attach(
 ) -> (TcpStream, u16, Vec<(String, String)>) {
     let mut s = connect(addr);
     let mut req = format!(
-        "GET /v1/sandboxes/0:1/attach{query} HTTP/1.1\r\nHost: test\r\n\
+        "GET /v1/sandboxes/job-0000000000000001/attach{query} HTTP/1.1\r\nHost: test\r\n\
          Connection: Upgrade\r\nUpgrade: rvisor-console/1\r\n"
     )
     .into_bytes();
@@ -411,7 +522,7 @@ fn create_upgrades_in_place_and_returns_a_plain_id_when_the_upgrade_is_stripped(
     let stack = Stack::start(Mode::Echo, None);
     let first = http(stack.addr(), "POST", "/v1/sandboxes?stream_shell=1", &[]);
     assert_eq!(first.status, 201);
-    assert!(first.body_text().contains("job_id=0:1"));
+    assert!(first.body_text().contains("job_id=job-0000000000000001"));
 
     let addr = stack.addr();
     let client = thread::spawn(move || {
@@ -422,7 +533,8 @@ fn create_upgrades_in_place_and_returns_a_plain_id_when_the_upgrade_is_stripped(
         assert!(
             headers
                 .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case("x-rvisor-job-id") && v == "0:2")
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-rvisor-job-id")
+                    && v == "job-0000000000000002")
         );
         let mut buf = [0; 5];
         s.read_exact(&mut buf).unwrap();
@@ -434,7 +546,7 @@ fn create_upgrades_in_place_and_returns_a_plain_id_when_the_upgrade_is_stripped(
         .log
         .append_placement(
             LEADER,
-            PlacementRecord::assigned(id, 42, Attempt(1), EPOCH, 0, 0),
+            PlacementRecord::assigned(id, 42, Attempt(1), EPOCH, 0, 0, 1_000),
         )
         .unwrap();
     stack.log.report_ready(ReadyReport {
@@ -490,7 +602,11 @@ fn attach_upgrades_and_relays_bytes_unchanged_both_ways() {
 fn attach_without_upgrade_headers_is_rejected() {
     let stack = Stack::start(Mode::Echo, None);
     stack.create_placed(None);
-    let r = get(stack.addr(), "/v1/sandboxes/0:1/attach", &[]);
+    let r = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/attach",
+        &[],
+    );
     assert_eq!(r.status, 400);
     assert_eq!(r.header("upgrade"), Some("rvisor-console/1"));
     assert!(
@@ -500,11 +616,16 @@ fn attach_without_upgrade_headers_is_rejected() {
     );
     let r = get(
         stack.addr(),
-        "/v1/sandboxes/0:1/attach",
+        "/v1/sandboxes/job-0000000000000001/attach",
         &[("Upgrade", "websocket"), ("Connection", "Upgrade")],
     );
     assert_eq!(r.status, 400);
-    let post = http(stack.addr(), "POST", "/v1/sandboxes/0:1/output", &[]);
+    let post = http(
+        stack.addr(),
+        "POST",
+        "/v1/sandboxes/job-0000000000000001/output",
+        &[],
+    );
     assert_eq!(post.status, 405);
     assert!(stack.worker.seen.lock().unwrap().attaches.is_empty());
 }
@@ -513,7 +634,11 @@ fn attach_without_upgrade_headers_is_rejected() {
 fn output_returns_bytes_and_offsets() {
     let stack = Stack::start(Mode::Echo, None);
     stack.create_placed(None);
-    let r = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=10", &[]);
+    let r = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output?offset=10",
+        &[],
+    );
     assert_eq!(r.status, 200, "{}", r.body_text());
     assert_eq!(r.header("content-type"), Some("application/octet-stream"));
     assert_eq!(r.body, b"\x00out\xff");
@@ -530,7 +655,11 @@ fn output_returns_bytes_and_offsets() {
         ),
         (LEADER, LEASE, EPOCH, 10, 1 << 20)
     );
-    let bad = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=-1", &[]);
+    let bad = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output?offset=-1",
+        &[],
+    );
     assert_eq!(bad.status, 400);
 }
 
@@ -550,7 +679,11 @@ fn worker_answers_map_to_http_statuses() {
     ];
     for (mode, status, code) in cases {
         stack.worker.set_mode(mode);
-        let out = get(stack.addr(), "/v1/sandboxes/0:1/output", &[]);
+        let out = get(
+            stack.addr(),
+            "/v1/sandboxes/job-0000000000000001/output",
+            &[],
+        );
         assert_eq!(out.status, status, "{}", out.body_text());
         assert!(out.body_text().contains(code), "{}", out.body_text());
         let (mut s, got, headers) = attach(stack.addr(), "", None, b"");
@@ -560,7 +693,11 @@ fn worker_answers_map_to_http_statuses() {
 
     let unplaced = http(stack.addr(), "POST", "/v1/sandboxes", &[]);
     assert_eq!(unplaced.status, 201);
-    let r = get(stack.addr(), "/v1/sandboxes/0:2/output", &[]);
+    let r = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000002/output",
+        &[],
+    );
     assert_eq!(r.status, 409);
     assert!(r.body_text().contains("job_not_placed"));
 }
@@ -588,7 +725,7 @@ fn another_tenant_gets_the_unknown_id_404_on_both_routes() {
 
     let own = get(
         stack.addr(),
-        "/v1/sandboxes/0:1/output",
+        "/v1/sandboxes/job-0000000000000001/output",
         &[("Authorization", &k1)],
     );
     assert_eq!(own.status, 200);
@@ -602,20 +739,25 @@ fn another_tenant_gets_the_unknown_id_404_on_both_routes() {
         ];
         let other = get(
             stack.addr(),
-            &format!("/v1/sandboxes/0:1/{route}"),
+            &format!("/v1/sandboxes/job-0000000000000001/{route}"),
             &headers,
         );
         let unknown = get(
             stack.addr(),
-            &format!("/v1/sandboxes/0:9/{route}"),
+            &format!("/v1/sandboxes/job-0000000000000009/{route}"),
             &headers,
         );
         assert_eq!(other.status, 404);
         assert_eq!(unknown.status, 404);
-        assert_eq!(other.body_text().replace("0:1", "0:9"), unknown.body_text());
+        assert_eq!(
+            other
+                .body_text()
+                .replace("job-0000000000000001", "job-0000000000000009"),
+            unknown.body_text()
+        );
         let unauth = get(
             stack.addr(),
-            &format!("/v1/sandboxes/0:1/{route}"),
+            &format!("/v1/sandboxes/job-0000000000000001/{route}"),
             &headers[1..],
         );
         assert_eq!(unauth.status, 401);
@@ -653,6 +795,7 @@ fn kill_on_close_does_not_terminate_a_job_that_moved() {
         worker_id: 43,
         identity: "worker-43".into(),
         listen_addr: moved_worker.addr.to_string(),
+        tunnel_addr: String::new(),
         arch: HostArch::X86_64,
         lease_term: LEASE,
         total_cpu_millis: 8000,
@@ -674,7 +817,15 @@ fn kill_on_close_does_not_terminate_a_job_that_moved() {
         .log
         .append_placement(
             LEADER,
-            PlacementRecord::assigned(job_id, 43, Attempt(1), PlacementEpoch(EPOCH.0 + 1), 0, 0),
+            PlacementRecord::assigned(
+                job_id,
+                43,
+                Attempt(1),
+                PlacementEpoch(EPOCH.0 + 1),
+                0,
+                0,
+                1_000,
+            ),
         )
         .unwrap();
 
@@ -751,6 +902,8 @@ fn output_and_attach_work_after_job_exits() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
@@ -759,7 +912,11 @@ fn output_and_attach_work_after_job_exits() {
     assert!(status.placement.is_none());
     assert!(status.exit.is_some());
 
-    let out = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=10", &[]);
+    let out = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output?offset=10",
+        &[],
+    );
     assert_eq!(out.status, 200, "{}", out.body_text());
     assert_eq!(out.header("content-type"), Some("application/octet-stream"));
     assert_eq!(out.body, b"\x00out\xff");
@@ -793,7 +950,7 @@ fn output_returns_retained_bytes_when_job_exits_during_placement_wait() {
         thread::sleep(Duration::from_millis(50));
         log.append_placement(
             LEADER,
-            PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0),
+            PlacementRecord::assigned(job_id, 42, Attempt(1), EPOCH, 0, 0, 1_000),
         )
         .unwrap();
         log.append_exit(
@@ -807,12 +964,18 @@ fn output_returns_retained_bytes_when_job_exits_during_placement_wait() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
     });
 
-    let out = get(stack.addr(), "/v1/sandboxes/0:1/output?offset=4", &[]);
+    let out = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output?offset=4",
+        &[],
+    );
     placer.join().unwrap();
     assert_eq!(out.status, 200, "{}", out.body_text());
     assert_eq!(out.body, b"\x00out\xff");
@@ -831,7 +994,7 @@ fn pre_placement_exit_returns_job_not_placed() {
         .log
         .append_placement(
             LEADER,
-            PlacementRecord::assigned(job_id, 0, Attempt(1), EPOCH, 0, 0),
+            PlacementRecord::assigned(job_id, 0, Attempt(1), EPOCH, 0, 0, 1_000),
         )
         .unwrap();
     stack
@@ -847,11 +1010,17 @@ fn pre_placement_exit_returns_job_not_placed() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap();
 
-    let out = get(stack.addr(), "/v1/sandboxes/0:1/output", &[]);
+    let out = get(
+        stack.addr(),
+        "/v1/sandboxes/job-0000000000000001/output",
+        &[],
+    );
     assert_eq!(out.status, 409, "{}", out.body_text());
     assert!(
         out.body_text().contains("job_not_placed"),
@@ -867,4 +1036,189 @@ fn pre_placement_exit_returns_job_not_placed() {
     let seen = stack.worker.seen.lock().unwrap();
     assert!(seen.reads.is_empty());
     assert!(seen.attaches.is_empty());
+}
+
+#[test]
+fn exec_returns_the_status_and_separate_output_from_the_placed_worker() {
+    let stack = Stack::start(Mode::Echo, None);
+    let id = stack.create_placed(None);
+    let log = stack.log.clone();
+    let ready = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        log.report_ready(rvisor_infra_log::ReadyReport {
+            job_id: id,
+            attempt: Attempt(1),
+            epoch: EPOCH,
+            ready: true,
+            control_endpoint: "local".into(),
+            error_code: 0,
+            error_message: String::new(),
+        });
+    });
+    let mut stream = connect(stack.addr());
+    let body = r#"{"cmd":["/bin/echo","two words"],"env":{"FLAG":"x=y"},"workdir":"/tmp","timeout_ms":100}"#;
+    write!(stream,"POST /v1/sandboxes/job-0000000000000001/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+    let (status, headers) = read_head(&mut stream);
+    let result = read_body(&mut stream, &headers);
+    ready.join().unwrap();
+    assert_eq!(status, 200, "{result}");
+    assert!(
+        result.contains(r#""stdout":"/bin/echo two words:100""#),
+        "{result}"
+    );
+    assert!(result.contains(r#""stderr":"stderr\n""#));
+    assert!(result.contains(r#""exit_code":7"#));
+    assert!(result.contains(r#""timeout_ms":100"#), "{result}");
+}
+
+#[test]
+fn exec_defaults_timeout_maps_worker_errors_and_unblocks_on_shutdown() {
+    use rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS;
+
+    let stack = Stack::start(Mode::Echo, None);
+    let id = stack.create_placed(None);
+    stack.log.report_ready(ReadyReport {
+        job_id: id,
+        attempt: Attempt(1),
+        epoch: EPOCH,
+        ready: true,
+        control_endpoint: "local".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+
+    let post_exec = |addr: SocketAddr, body: &str| {
+        let mut stream = connect(addr);
+        write!(
+            stream,
+            "POST /v1/sandboxes/job-0000000000000001/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let (status, headers) = read_head(&mut stream);
+        let text = read_body(&mut stream, &headers);
+        (status, text)
+    };
+
+    // Omitted and null timeout_ms both resolve to DEFAULT_EXEC_TIMEOUT_MS and return it.
+    for body in [
+        r#"{"cmd":["/bin/true"]}"#,
+        r#"{"cmd":["/bin/true"],"timeout_ms":null}"#,
+    ] {
+        let (status, text) = post_exec(stack.addr(), body);
+        assert_eq!(status, 200, "{text}");
+        assert!(
+            text.contains(&format!(r#""timeout_ms":{DEFAULT_EXEC_TIMEOUT_MS}"#)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("/bin/true:{DEFAULT_EXEC_TIMEOUT_MS}")),
+            "{text}"
+        );
+    }
+
+    // Worker -3 -> 409 worker_job_not_found; -74 -> 409 exec_request_refused; -95 -> 501; -110 -> 408.
+    *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-3);
+    let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 409, "{text}");
+    assert!(text.contains(r#""error":"worker_job_not_found""#), "{text}");
+
+    *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-74);
+    let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 409, "{text}");
+    assert!(text.contains(r#""error":"exec_request_refused""#), "{text}");
+
+    *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-95);
+    let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 501, "{text}");
+    assert!(text.contains(r#""error":"not_implemented""#), "{text}");
+
+    *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-110);
+    let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"],"timeout_ms":450}"#);
+    assert_eq!(status, 408, "{text}");
+    assert!(text.contains(r#""error":"exec_timeout""#), "{text}");
+    assert!(text.contains(r#""timeout_ms":450"#), "{text}");
+
+    // Server shutdown must not wait for a long exec timeout.
+    *stack.worker.mode.lock().unwrap() = Mode::HangExec;
+    let addr = stack.addr();
+    let req_thread =
+        thread::spawn(move || post_exec(addr, r#"{"cmd":["/bin/sleep","60"],"timeout_ms":60000}"#));
+    stack.worker.wait_exec_arrived(1, WAIT);
+    let drop_start = Instant::now();
+    drop(stack);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(3),
+        "shutdown stalled on in-flight exec for {:?}",
+        drop_start.elapsed()
+    );
+    let _ = req_thread.join();
+}
+
+#[test]
+fn exec_slot_cap_returns_503_with_retry_after_keeps_healthz_200_and_releases_on_finish() {
+    let stack = Stack::start_with(Mode::GateExec, |c| c.with_max_connections(4));
+    let id = stack.create_placed(None);
+    stack.log.report_ready(ReadyReport {
+        job_id: id,
+        attempt: Attempt(1),
+        epoch: EPOCH,
+        ready: true,
+        control_endpoint: "local".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+
+    let post_exec = |addr: SocketAddr, body: &str| {
+        let mut stream = connect(addr);
+        write!(
+            stream,
+            "POST /v1/sandboxes/job-0000000000000001/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let (status, headers) = read_head(&mut stream);
+        let text = read_body(&mut stream, &headers);
+        (status, headers, text)
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let mut blocked = Vec::new();
+    for _ in 0..2 {
+        let addr = stack.addr();
+        let tx = tx.clone();
+        blocked.push(thread::spawn(move || {
+            let (status, _, text) = post_exec(addr, r#"{"cmd":["/bin/true"]}"#);
+            let _ = tx.send((status, text));
+        }));
+    }
+    stack.worker.wait_exec_arrived(2, WAIT);
+
+    let (status, headers, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 503, "{text}");
+    assert!(text.contains(r#""error":"exec_busy""#), "{text}");
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("retry-after") && !v.is_empty()),
+        "missing Retry-After header: {headers:?}"
+    );
+
+    let health = http(stack.addr(), "GET", "/healthz", &[]);
+    assert_eq!(health.status, 200, "{}", health.body_text());
+
+    stack.worker.release_execs(1);
+    let (done_status, done_text) = rx.recv_timeout(WAIT).expect("one blocked exec finishes");
+    assert_eq!(done_status, 200, "{done_text}");
+
+    stack.worker.set_mode(Mode::Echo);
+    let (status, _, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 200, "{text}");
+
+    stack.worker.release_execs(1);
+    let (done_status, done_text) = rx.recv_timeout(WAIT).expect("second blocked exec finishes");
+    assert_eq!(done_status, 200, "{done_text}");
+    for h in blocked {
+        h.join().unwrap();
+    }
 }

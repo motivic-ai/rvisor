@@ -61,13 +61,17 @@ impl JobKind {
 ///   committed record with an item error while the others create the job, so job tables and
 ///   sequence counters differ between replicas, and an older leader later hands out a `JobId`
 ///   that is already taken.
+/// - **Then every scheduler**, which decodes create records too: one that does not know the
+///   value refuses the record and never places the job.
 /// - **Then the API** that admits the value, which is what writes the first such record.
-/// - **Workers in any order.** The runtime reaches a worker as a spawn source that exists only
-///   from a wire version ([`crate::SPAWN_BARE_PROTOCOL_VERSION`] for `Bare`), and the scheduler
-///   places such a job only on a worker whose session negotiated that version. Until one with
-///   room has joined, the job stays pending.
+/// - **Workers in any order.** The runtime reaches a worker as [`crate::SpawnItem::runtime`],
+///   and a worker says what it runs in its [`crate::HostProbe`]; the scheduler places a job
+///   only on a worker that runs its runtime. Until one with room has joined, the job stays
+///   pending.
 ///
-/// `Bare` (value 1) is the first value added this way.
+/// `Bare` (value 1) is the first value added this way. `Vivid` (value 2) is reserved the same
+/// way: every build from this one decodes it and carries it to a worker, and nothing admits,
+/// places or runs one yet.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum JobRuntime {
@@ -80,6 +84,10 @@ pub enum JobRuntime {
     /// snapshot, so it never names a manifest, is never resumed, and its preemption outcome
     /// must be [`PreemptionOutcome::Terminate`].
     Bare = 1,
+    /// One virtual machine under one monitor process, with a guest kernel of its own. Reserved:
+    /// the API refuses it as unsupported and the scheduler refuses to place it, until a worker
+    /// starts the monitor.
+    Vivid = 2,
 }
 
 impl JobRuntime {
@@ -87,6 +95,7 @@ impl JobRuntime {
         match value {
             0 => Ok(Self::Rvisor),
             1 => Ok(Self::Bare),
+            2 => Ok(Self::Vivid),
             _ => Err(WireError::InvalidDiscriminant {
                 field: "create_record.runtime",
                 value: value as u64,
@@ -99,6 +108,7 @@ impl JobRuntime {
         match self {
             Self::Rvisor => "rvisor",
             Self::Bare => "bare",
+            Self::Vivid => "vivid",
         }
     }
 }
@@ -159,9 +169,14 @@ pub enum PreemptionOutcome {
 /// - bit `0`: mode (`0` = [`CreateMode::Create`], `1` = [`CreateMode::Resume`])
 /// - bit `1`: region pin (`1` = pinned to affinity region)
 /// - bit `2`: sensitive (`1` = non-bursting isolated NUMA-pool sandbox)
-/// - bit `3`: resume require stopped (`1` = resume precondition requiring the job's last exit to be
-///   a clean stop; only valid when mode is [`CreateMode::Resume`])
-/// - bits `4..=7`: reserved (must be `0`)
+/// - bit `3`: reserved. Older records may have this bit set.
+/// - bit `4`: claims manifest (`1` on a [`CreateMode::Create`] = `manifest_digest`, which must be
+///   non-zero, becomes the tenant's with this record: the log adds it to the tenant's owned
+///   manifests in the step that applies the create, and touches no other job. On a
+///   [`CreateMode::Resume`] it claims nothing: the log sets it as it applies the resume, from the
+///   record the resume replaces, whatever the request carried, so the job's latest record still
+///   says how the job was made)
+/// - bits `5..=7`: reserved (must be `0`)
 /// - bits `8..=15`: [`JobTier`] (1-byte field)
 /// - bits `16..=19`: [`PreemptionOutcome`] (4-bit field)
 /// - bits `20..=31`: reserved (must be `0`)
@@ -173,7 +188,7 @@ impl CreateFlags {
     const MODE_BIT: u32 = 1 << 0;
     const REGION_PIN_BIT: u32 = 1 << 1;
     const SENSITIVE_BIT: u32 = 1 << 2;
-    const RESUME_REQUIRE_STOPPED_BIT: u32 = 1 << 3;
+    const CLAIMS_MANIFEST_BIT: u32 = 1 << 4;
     const TIER_SHIFT: u32 = 8;
     const TIER_MASK: u32 = 0xFF << Self::TIER_SHIFT;
     const OUTCOME_SHIFT: u32 = 16;
@@ -181,7 +196,7 @@ impl CreateFlags {
     const RESERVED_MASK: u32 = !(Self::MODE_BIT
         | Self::REGION_PIN_BIT
         | Self::SENSITIVE_BIT
-        | Self::RESUME_REQUIRE_STOPPED_BIT
+        | Self::CLAIMS_MANIFEST_BIT
         | Self::TIER_MASK
         | Self::OUTCOME_MASK);
 
@@ -238,19 +253,23 @@ impl CreateFlags {
         self.0 & Self::SENSITIVE_BIT != 0
     }
 
-    /// Return whether a resume request requires the target job's last exit to be a clean stop
-    /// ([`crate::ExitReason::Moved`]).
-    pub const fn resume_require_stopped(self) -> bool {
-        self.0 & Self::RESUME_REQUIRE_STOPPED_BIT != 0
+    /// Carry the previous record's flags into a new resume.
+    pub const fn for_resume(self) -> Self {
+        Self(self.0 | Self::MODE_BIT)
     }
 
-    /// Return a copy of these flags with the `resume_require_stopped` precondition bit set or
-    /// cleared.
-    pub const fn with_resume_require_stopped(self, enabled: bool) -> Self {
+    /// Return whether the job's create made its `manifest_digest` the tenant's. On a resume the
+    /// log carries the bit over and claims nothing.
+    pub const fn claims_manifest(self) -> bool {
+        self.0 & Self::CLAIMS_MANIFEST_BIT != 0
+    }
+
+    /// Return a copy of these flags with the `claims manifest` bit set or cleared.
+    pub const fn with_claims_manifest(self, enabled: bool) -> Self {
         if enabled {
-            Self(self.0 | Self::RESUME_REQUIRE_STOPPED_BIT)
+            Self(self.0 | Self::CLAIMS_MANIFEST_BIT)
         } else {
-            Self(self.0 & !Self::RESUME_REQUIRE_STOPPED_BIT)
+            Self(self.0 & !Self::CLAIMS_MANIFEST_BIT)
         }
     }
 
@@ -280,15 +299,10 @@ impl CreateFlags {
         }
     }
 
-    /// Validate that no reserved bits are set and all enum fields are recognized.
+    /// Validate the reserved bits and enum fields.
     pub const fn validate(self) -> Result<(), WireError> {
         if self.0 & Self::RESERVED_MASK != 0 {
             return Err(WireError::NonZeroReserved("create_flags"));
-        }
-        if self.resume_require_stopped() && !matches!(self.mode(), CreateMode::Resume) {
-            return Err(WireError::InvalidField(
-                "create_flags.resume_require_stopped requires CreateMode::Resume",
-            ));
         }
         if let Err(e) = self.tier() {
             return Err(e);
@@ -331,7 +345,74 @@ impl AffinityHint {
     }
 }
 
-/// Fixed 192-byte (3 cache-line) request-log record for creating or resuming a job.
+/// Maximum number of mesh memberships carried on a [`JobCreateRequest`] and [`crate::SpawnItem`].
+pub const MAX_MESH_MEMBERSHIPS: usize = 4;
+
+/// High bit (`1 << 63`) set on every valid mesh identifier (distinguishing meshes from home network IDs).
+pub const MESH_ID_BIT: u64 = 1 << 63;
+
+/// Build a canonical `[u64; MAX_MESH_MEMBERSHIPS]` array from a slice of mesh IDs.
+///
+/// Refuses any ID without bit 63 ([`MESH_ID_BIT`]) set (including `0`) and refuses more than
+/// [`MAX_MESH_MEMBERSHIPS`] distinct IDs. The returned array holds the unique IDs in strictly
+/// ascending order followed by zeros in unused slots.
+pub fn canonical_mesh_ids(ids: &[u64]) -> Result<[u64; MAX_MESH_MEMBERSHIPS], WireError> {
+    let mut out = [0u64; MAX_MESH_MEMBERSHIPS];
+    let mut len = 0usize;
+    for &id in ids {
+        if (id & MESH_ID_BIT) == 0 {
+            return Err(WireError::InvalidField(
+                "mesh_ids: mesh id must have bit 63 set",
+            ));
+        }
+        if out[..len].contains(&id) {
+            continue;
+        }
+        if len == MAX_MESH_MEMBERSHIPS {
+            return Err(WireError::InvalidField(
+                "mesh_ids: more than MAX_MESH_MEMBERSHIPS unique mesh ids",
+            ));
+        }
+        out[len] = id;
+        len += 1;
+    }
+    out[..len].sort_unstable();
+    Ok(out)
+}
+
+/// Validate that `mesh_ids` is in canonical form: strictly ascending used IDs (each with
+/// [`MESH_ID_BIT`] set) followed by zeros in all trailing unused slots.
+pub fn validate_mesh_ids(mesh_ids: &[u64; MAX_MESH_MEMBERSHIPS]) -> Result<(), WireError> {
+    let mut seen_zero = false;
+    let mut prev: Option<u64> = None;
+    for &id in mesh_ids {
+        if id == 0 {
+            seen_zero = true;
+            continue;
+        }
+        if seen_zero {
+            return Err(WireError::InvalidField(
+                "mesh_ids: non-zero id after unused zero slot",
+            ));
+        }
+        if (id & MESH_ID_BIT) == 0 {
+            return Err(WireError::InvalidField(
+                "mesh_ids: mesh id must have bit 63 set",
+            ));
+        }
+        if let Some(p) = prev
+            && id <= p
+        {
+            return Err(WireError::InvalidField(
+                "mesh_ids: ids must be strictly ascending without duplicates",
+            ));
+        }
+        prev = Some(id);
+    }
+    Ok(())
+}
+
+/// Fixed 256-byte (4 cache-line) request-log record for creating or resuming a job.
 ///
 /// Wire layout (little-endian, naturally aligned, zero implicit padding):
 /// - `0..2`: `record_version: u16`
@@ -350,17 +431,27 @@ impl AffinityHint {
 /// - `120..136`: `affinity_hint: [u8; 16]` ([`AffinityHint`])
 /// - `136..146`: `job_id: [u8; 10]` (zero for Create; existing target ID for Resume)
 /// - `146..147`: `runtime: u8` ([`JobRuntime`])
-/// - `147..152`: `reserved: [u8; 5]` (must be zero)
+/// - `147..149`: `gpu_count: u16`
+/// - `149..152`: `reserved: [u8; 3]` (must be zero)
 /// - `152..160`: `batch_start_deadline_unix_ms: u64` (non-zero iff the tier is [`JobTier::Batch`])
 /// - `160..168`: `expected_incarnation: u64` (resume precondition: `0` = unconstrained legacy
 ///   resume; non-zero requires [`CreateMode::Resume`] and must match the job's current incarnation)
-/// - `168..192`: `reserved: [u8; 24]` (must be zero)
+/// - `168..172`: `environment_id: u32` (environment inside the project; `0` = project default)
+/// - `172..176`: `reserved: [u8; 4]` (must be zero)
+/// - `176..208`: `mesh_ids: [u64; 4]` (canonical: strictly ascending used IDs with bit 63 set,
+///   followed by zeros in unused slots)
+/// - `208..224`: `attribution_id: [u8; 16]` (usage attribution record; all zero is "none")
+/// - `224..240`: `origin_request_id: [u8; 16]` (zero for Create; on the record a job holds after a
+///   Resume, the `request_id` of the Create that made the job)
+/// - `240..256`: zero-padded lowercase GPU kind (all zero accepts any kind)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct JobCreateRequest {
     pub record_version: u16,
     pub blob_tag: BlobTag,
     pub kind: JobKind,
     pub runtime: JobRuntime,
+    pub gpu_count: u16,
+    pub gpu_kind: crate::GpuKind,
     pub shape_class: ShapeClassId,
     pub tenant_id: TenantId,
     pub request_id: RequestId,
@@ -381,11 +472,34 @@ pub struct JobCreateRequest {
     /// Resume precondition: expected job incarnation (`0` = unconstrained legacy resume).
     /// Must be `0` when `flags.mode() == CreateMode::Create`.
     pub expected_incarnation: u64,
+    /// Environment inside the project; `0` is the project's default environment.
+    pub environment_id: u32,
+    /// Mesh memberships in canonical form: strictly ascending used IDs (bit 63 set) followed by
+    /// zeros in unused slots.
+    pub mesh_ids: [u64; MAX_MESH_MEMBERSHIPS],
+    /// Usage attribution record identifier; all zero means "none".
+    pub attribution_id: [u8; 16],
+    /// The `request_id` of the create that made the job, on the record a job holds after a
+    /// resume. The log sets it as it applies the resume, from the record the resume replaces,
+    /// whatever the request carried. Zero on a create, whose own `request_id` it is: see
+    /// [`Self::creating_request_id`].
+    pub origin_request_id: RequestId,
 }
 
+const _: () = assert!(JobCreateRequest::WIRE_LEN == 256);
+
 impl JobCreateRequest {
-    /// Fixed wire size: 192 bytes (three 64-byte cache lines).
-    pub const WIRE_LEN: usize = 192;
+    /// Fixed wire size: 256 bytes (four 64-byte cache lines).
+    pub const WIRE_LEN: usize = 256;
+
+    /// The `request_id` of the create that made the job this record belongs to: this record's
+    /// own for a create, and the one the log carried onto it for a resume.
+    pub const fn creating_request_id(&self) -> RequestId {
+        match self.flags.mode() {
+            CreateMode::Create => self.request_id,
+            CreateMode::Resume => self.origin_request_id,
+        }
+    }
 
     /// Validate all record invariants without encoding.
     pub fn validate(&self) -> Result<(), WireError> {
@@ -393,9 +507,17 @@ impl JobCreateRequest {
             return Err(WireError::UnsupportedVersion(self.record_version));
         }
         validate_create_blob_tag(self.blob_tag, &self.manifest_digest, &self.spec_digest)?;
+        self.gpu_kind.validate(self.gpu_count)?;
         self.flags.validate()?;
         validate_batch_start_deadline(self.flags, self.batch_start_deadline_unix_ms)?;
         match self.flags.mode() {
+            CreateMode::Create
+                if self.flags.claims_manifest() && self.manifest_digest == [0u8; 32] =>
+            {
+                return Err(WireError::InvalidField(
+                    "create_flags.claims_manifest on a create requires a non-zero manifest_digest",
+                ));
+            }
             CreateMode::Create if !self.job_id.is_zero() => {
                 return Err(WireError::InvalidField(
                     "job_id must be zero for CreateMode::Create",
@@ -404,6 +526,11 @@ impl JobCreateRequest {
             CreateMode::Create if self.expected_incarnation != 0 => {
                 return Err(WireError::InvalidField(
                     "expected_incarnation must be zero for CreateMode::Create",
+                ));
+            }
+            CreateMode::Create if self.origin_request_id != [0u8; 16] => {
+                return Err(WireError::InvalidField(
+                    "origin_request_id must be zero for CreateMode::Create",
                 ));
             }
             CreateMode::Resume if self.job_id.is_zero() => {
@@ -419,10 +546,11 @@ impl JobCreateRequest {
             self.flags.preemption_outcome()?,
             &self.manifest_digest,
         )?;
+        validate_mesh_ids(&self.mesh_ids)?;
         Ok(())
     }
 
-    /// Encode this record into a fixed 192-byte little-endian array.
+    /// Encode this record into a fixed 256-byte little-endian array.
     pub fn encode(&self) -> Result<[u8; Self::WIRE_LEN], WireError> {
         self.validate()?;
 
@@ -443,18 +571,31 @@ impl JobCreateRequest {
         buf[120..136].copy_from_slice(&self.affinity_hint.to_le_bytes());
         buf[136..146].copy_from_slice(&self.job_id.to_le_bytes());
         buf[146] = self.runtime as u8;
+        buf[147..149].copy_from_slice(&self.gpu_count.to_le_bytes());
         buf[152..160].copy_from_slice(&self.batch_start_deadline_unix_ms.to_le_bytes());
         buf[160..168].copy_from_slice(&self.expected_incarnation.to_le_bytes());
+        buf[168..172].copy_from_slice(&self.environment_id.to_le_bytes());
+        // buf[172..176] reserved zero
+        for (i, mesh_id) in self.mesh_ids.iter().enumerate() {
+            let start = 176 + i * 8;
+            buf[start..start + 8].copy_from_slice(&mesh_id.to_le_bytes());
+        }
+        buf[208..224].copy_from_slice(&self.attribution_id);
+        buf[224..240].copy_from_slice(&self.origin_request_id);
+        buf[240..256].copy_from_slice(&self.gpu_kind.0);
         Ok(buf)
     }
 
-    /// Decode a fixed 192-byte record from `bytes`.
+    /// Decode a fixed 256-byte record from `bytes`.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(WireError::BufferTooShort {
                 expected: Self::WIRE_LEN,
                 actual: bytes.len(),
             });
+        }
+        if bytes.len() > Self::WIRE_LEN {
+            return Err(WireError::TrailingBytes(bytes.len() - Self::WIRE_LEN));
         }
         let record_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
         if !is_supported_record_version(record_version) {
@@ -463,9 +604,9 @@ impl JobCreateRequest {
         let blob_tag = BlobTag(bytes[2]);
         let kind = JobKind::from_u8(bytes[3])?;
         let runtime = JobRuntime::from_u8(bytes[146])?;
-        if bytes[147..152]
+        if bytes[149..152]
             .iter()
-            .chain(&bytes[168..192])
+            .chain(&bytes[172..176])
             .any(|&b| b != 0)
         {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
@@ -476,6 +617,13 @@ impl JobCreateRequest {
         let flags = CreateFlags(u32::from_le_bytes(bytes[112..116].try_into().unwrap()));
         let batch_start_deadline_unix_ms = u64::from_le_bytes(bytes[152..160].try_into().unwrap());
         let expected_incarnation = u64::from_le_bytes(bytes[160..168].try_into().unwrap());
+        let environment_id = u32::from_le_bytes(bytes[168..172].try_into().unwrap());
+        let mut mesh_ids = [0u64; MAX_MESH_MEMBERSHIPS];
+        for (i, slot) in mesh_ids.iter_mut().enumerate() {
+            let start = 176 + i * 8;
+            *slot = u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap());
+        }
+        let attribution_id: [u8; 16] = bytes[208..224].try_into().unwrap();
         let job_id = JobId::from_le_bytes(bytes[136..146].try_into().unwrap());
 
         let req = Self {
@@ -483,6 +631,8 @@ impl JobCreateRequest {
             blob_tag,
             kind,
             runtime,
+            gpu_count: u16::from_le_bytes(bytes[147..149].try_into().unwrap()),
+            gpu_kind: crate::GpuKind(bytes[240..256].try_into().unwrap()),
             shape_class: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             tenant_id: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
             request_id: bytes[16..32].try_into().unwrap(),
@@ -497,6 +647,10 @@ impl JobCreateRequest {
             job_id,
             batch_start_deadline_unix_ms,
             expected_incarnation,
+            environment_id,
+            mesh_ids,
+            attribution_id,
+            origin_request_id: bytes[224..240].try_into().unwrap(),
         };
         req.validate()?;
         Ok(req)
@@ -540,7 +694,7 @@ fn validate_runtime(
     manifest_digest: &Digest,
 ) -> Result<(), WireError> {
     match runtime {
-        JobRuntime::Rvisor => Ok(()),
+        JobRuntime::Rvisor | JobRuntime::Vivid => Ok(()),
         JobRuntime::Bare => {
             match mode {
                 CreateMode::Create => {}
@@ -582,6 +736,20 @@ pub enum PlacementKind {
 ///
 /// Maps `job_id -> (worker_id, attempt, epoch, network_id, egress_block)` and
 /// routes `terminate`, `snapshot`, and edge lookups.
+///
+/// Wire layout (little-endian, zero implicit padding):
+/// - `0..2`: `record_version: u16`
+/// - `2..4`: `job_id.shard: u16`
+/// - `4..5`: `kind: u8` ([`PlacementKind`])
+/// - `5..8`: `reserved: [u8; 3]` (must be zero)
+/// - `8..16`: `job_id.sequence: u64`
+/// - `16..24`: `worker_id: u64`
+/// - `24..32`: `epoch: u64`
+/// - `32..40`: `network_id: u64`
+/// - `40..48`: `egress_block: u64`
+/// - `48..52`: `attempt: u32`
+/// - `52..60`: `placed_at_unix_ms: u64` (scheduler wall clock when the record was written)
+/// - `60..64`: `reserved: [u8; 4]` (must be zero)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PlacementRecord {
     pub record_version: u16,
@@ -592,13 +760,18 @@ pub struct PlacementRecord {
     pub network_id: u64,
     pub egress_block: u64,
     pub attempt: Attempt,
+    /// Scheduler's wall clock (Unix milliseconds) when this record was written.
+    pub placed_at_unix_ms: u64,
 }
+
+const _: () = assert!(PlacementRecord::WIRE_LEN == 64);
 
 impl PlacementRecord {
     /// Fixed wire size: 64 bytes (one cache line).
     pub const WIRE_LEN: usize = 64;
 
     /// Construct a new `Assigned` placement record at the current record version.
+    #[allow(clippy::too_many_arguments)]
     pub const fn assigned(
         job_id: JobId,
         worker_id: WorkerId,
@@ -606,6 +779,7 @@ impl PlacementRecord {
         epoch: PlacementEpoch,
         network_id: u64,
         egress_block: u64,
+        placed_at_unix_ms: u64,
     ) -> Self {
         Self {
             record_version: RECORD_VERSION,
@@ -616,6 +790,7 @@ impl PlacementRecord {
             network_id,
             egress_block,
             attempt,
+            placed_at_unix_ms,
         }
     }
 
@@ -634,7 +809,8 @@ impl PlacementRecord {
         buf[32..40].copy_from_slice(&self.network_id.to_le_bytes());
         buf[40..48].copy_from_slice(&self.egress_block.to_le_bytes());
         buf[48..52].copy_from_slice(&self.attempt.0.to_le_bytes());
-        // buf[52..64] reserved zero
+        buf[52..60].copy_from_slice(&self.placed_at_unix_ms.to_le_bytes());
+        // buf[60..64] reserved zero
         Ok(buf)
     }
 
@@ -645,11 +821,14 @@ impl PlacementRecord {
                 actual: bytes.len(),
             });
         }
+        if bytes.len() > Self::WIRE_LEN {
+            return Err(WireError::TrailingBytes(bytes.len() - Self::WIRE_LEN));
+        }
         let record_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
         if !is_supported_record_version(record_version) {
             return Err(WireError::UnsupportedVersion(record_version));
         }
-        if bytes[5..8].iter().any(|&b| b != 0) || bytes[52..64].iter().any(|&b| b != 0) {
+        if bytes[5..8].iter().any(|&b| b != 0) || bytes[60..64].iter().any(|&b| b != 0) {
             return Err(WireError::NonZeroReserved("placement_record.reserved"));
         }
         let kind = match bytes[4] {
@@ -674,6 +853,7 @@ impl PlacementRecord {
             network_id: u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
             egress_block: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
             attempt: Attempt(u32::from_le_bytes(bytes[48..52].try_into().unwrap())),
+            placed_at_unix_ms: u64::from_le_bytes(bytes[52..60].try_into().unwrap()),
         })
     }
 }
@@ -701,6 +881,20 @@ pub enum ExitReason {
 ///
 /// Deduplicated in the shard log by [`JobId`] and accepted only when
 /// `(worker_id, attempt, epoch)` matches the job's current placement.
+///
+/// Wire layout (little-endian, naturally aligned, zero implicit padding):
+/// - `0..2`: `record_version: u16`
+/// - `2..4`: `job_id.shard: u16`
+/// - `4..5`: `reason: u8` ([`ExitReason`])
+/// - `5..8`: `reserved: [u8; 3]` (must be zero)
+/// - `8..16`: `job_id.sequence: u64`
+/// - `16..24`: `worker_id: u64`
+/// - `24..32`: `epoch: u64`
+/// - `32..36`: `attempt: u32`
+/// - `36..40`: `exit_code: i32`
+/// - `40..48`: `exited_at_unix_ms: u64`
+/// - `48..56`: `cpu_usec_total: u64` (reserved for usage accounting; nothing fills it yet; `0` = not recorded)
+/// - `56..64`: `mem_byte_ms_total: u64` (reserved for usage accounting; nothing fills it yet; `0` = not recorded)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ExitRecord {
     pub record_version: u16,
@@ -711,7 +905,15 @@ pub struct ExitRecord {
     pub attempt: Attempt,
     pub exit_code: i32,
     pub exited_at_unix_ms: u64,
+    /// Cumulative CPU time consumed in microseconds; reserved for usage accounting, nothing fills
+    /// it yet, and `0` means not recorded.
+    pub cpu_usec_total: u64,
+    /// Cumulative memory-time integral in byte-milliseconds; reserved for usage accounting,
+    /// nothing fills it yet, and `0` means not recorded.
+    pub mem_byte_ms_total: u64,
 }
+
+const _: () = assert!(ExitRecord::WIRE_LEN == 64);
 
 impl ExitRecord {
     /// Fixed wire size: 64 bytes (one cache line).
@@ -732,7 +934,8 @@ impl ExitRecord {
         buf[32..36].copy_from_slice(&self.attempt.0.to_le_bytes());
         buf[36..40].copy_from_slice(&self.exit_code.to_le_bytes());
         buf[40..48].copy_from_slice(&self.exited_at_unix_ms.to_le_bytes());
-        // buf[48..64] reserved zero
+        buf[48..56].copy_from_slice(&self.cpu_usec_total.to_le_bytes());
+        buf[56..64].copy_from_slice(&self.mem_byte_ms_total.to_le_bytes());
         Ok(buf)
     }
 
@@ -743,11 +946,14 @@ impl ExitRecord {
                 actual: bytes.len(),
             });
         }
+        if bytes.len() > Self::WIRE_LEN {
+            return Err(WireError::TrailingBytes(bytes.len() - Self::WIRE_LEN));
+        }
         let record_version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
         if !is_supported_record_version(record_version) {
             return Err(WireError::UnsupportedVersion(record_version));
         }
-        if bytes[5..8].iter().any(|&b| b != 0) || bytes[48..64].iter().any(|&b| b != 0) {
+        if bytes[5..8].iter().any(|&b| b != 0) {
             return Err(WireError::NonZeroReserved("exit_record.reserved"));
         }
         let reason = match bytes[4] {
@@ -774,6 +980,8 @@ impl ExitRecord {
             attempt: Attempt(u32::from_le_bytes(bytes[32..36].try_into().unwrap())),
             exit_code: i32::from_le_bytes(bytes[36..40].try_into().unwrap()),
             exited_at_unix_ms: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+            cpu_usec_total: u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            mem_byte_ms_total: u64::from_le_bytes(bytes[56..64].try_into().unwrap()),
         })
     }
 }

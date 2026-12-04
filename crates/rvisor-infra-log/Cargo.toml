@@ -11,5 +11,12 @@ readme.workspace = true
 rvisor-infra-svid = { workspace = true }
 rvisor-protocol = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true }
+
+[[bench]]
+name = "wal_growth"
+harness = false
+
 [lints]
 workspace = true

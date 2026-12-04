@@ -16,7 +16,7 @@ use crate::reservations::{ReservationTracker, ShardReservation};
 use crate::table::{WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable};
 
 const REPLAY_MAGIC: [u8; 4] = *b"RVRP";
-const REPLAY_VERSION: u32 = 1;
+const REPLAY_VERSION: u32 = 3;
 
 /// Error decoding a [`RecordedBatch`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,6 +100,8 @@ pub struct RecordedWorker {
     pub arch: HostArch,
     pub page_size_bytes: u32,
     pub user_va_bits: u8,
+    pub vivid: bool,
+    pub vivid_partial_restore: bool,
     pub connected: bool,
     pub lease_expired: bool,
 }
@@ -139,6 +141,8 @@ impl RecordedBatch {
                 arch: meta.arch,
                 page_size_bytes: meta.page_size_bytes,
                 user_va_bits: meta.user_va_bits,
+                vivid: meta.vivid,
+                vivid_partial_restore: meta.vivid_partial_restore,
                 connected: meta.connected,
                 lease_expired: now >= meta.lease_expires_at,
             });
@@ -182,6 +186,8 @@ impl RecordedBatch {
                 arch: w.arch,
                 page_size_bytes: w.page_size_bytes,
                 user_va_bits: w.user_va_bits,
+                vivid: w.vivid,
+                vivid_partial_restore: w.vivid_partial_restore,
                 connected: w.connected,
                 lease_expires_at: if w.lease_expired { now } else { valid_exp },
             };
@@ -206,7 +212,7 @@ impl RecordedBatch {
     /// Encode into a deterministic binary envelope for persistence and offline replay.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            64 + self.workers.len() * 72 + self.requests.len() * 224 + self.reservations.len() * 36,
+            64 + self.workers.len() * 74 + self.requests.len() * 224 + self.reservations.len() * 36,
         );
         out.extend_from_slice(&REPLAY_MAGIC);
         out.extend_from_slice(&REPLAY_VERSION.to_le_bytes());
@@ -222,6 +228,8 @@ impl RecordedBatch {
             out.push(w.arch as u8);
             out.extend_from_slice(&w.page_size_bytes.to_le_bytes());
             out.push(w.user_va_bits);
+            out.push(u8::from(w.vivid));
+            out.push(u8::from(w.vivid_partial_restore));
             out.push(u8::from(w.connected));
             out.push(u8::from(w.lease_expired));
         }
@@ -311,6 +319,8 @@ impl RecordedBatch {
             };
             let page_size_bytes = cur.read_u32()?;
             let user_va_bits = cur.read_u8()?;
+            let vivid = cur.read_u8()? != 0;
+            let vivid_partial_restore = cur.read_u8()? != 0;
             let connected = cur.read_u8()? != 0;
             let lease_expired = cur.read_u8()? != 0;
             workers.push(RecordedWorker {
@@ -318,6 +328,8 @@ impl RecordedBatch {
                 arch,
                 page_size_bytes,
                 user_va_bits,
+                vivid,
+                vivid_partial_restore,
                 connected,
                 lease_expired,
             });
@@ -627,5 +639,29 @@ mod tests {
             RecordedBatch::decode(&bad_aff),
             Err(ReplayDecodeError::InvalidDiscriminant("affinity_tier", 5))
         );
+    }
+
+    #[test]
+    fn replay_decode_rejects_v1_and_v2_formats() {
+        let batch = RecordedBatch {
+            batch_id: 1,
+            shard_id: 0,
+            seed: 9,
+            sample_k: 0,
+            workers: Vec::new(),
+            remembered_localities: Vec::new(),
+            requests: Vec::new(),
+            reservations: Vec::new(),
+            live_outcomes: Vec::new(),
+        };
+        let mut bin = batch.encode();
+        assert_eq!(bin[4..8], REPLAY_VERSION.to_le_bytes());
+        for version in [1u32, 2] {
+            bin[4..8].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(
+                RecordedBatch::decode(&bin),
+                Err(ReplayDecodeError::UnsupportedVersion(version))
+            );
+        }
     }
 }

@@ -224,6 +224,8 @@ fn pager_fake_warden_helper() {
                     attempt,
                     exit_code: -15,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 }),
                 2,
             );
@@ -312,6 +314,8 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
     request_id[..8].copy_from_slice(&job_id.sequence.to_le_bytes());
     request_id[8..].copy_from_slice(&epoch.to_le_bytes());
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id,
         job_id,
         attempt: Attempt(1),
@@ -323,12 +327,15 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 1000,
             memory_mib: 128,
         },
         deadline_unix_ms: now_unix_ms() + 60_000,
         tenant_id,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 

@@ -1,7 +1,7 @@
 //! Direct worker TCP RPC (`RVSP` frames): `TerminateRequest`, `SnapshotRequest`, and the console
 //! attach and read requests.
 //!
-//! On `POST /v1/sandboxes/<shard>:<sequence>/terminate`, `rvisor-infra-api`
+//! On `POST /v1/sandboxes/<job_id>/terminate`, `rvisor-infra-api`
 //! resolves the job's current placement and worker endpoint from the request log
 //! and delivers [`WorkerMessage::TerminateRequest`] directly to the worker's
 //! `--listen` TCP address without hopping through the scheduler.
@@ -9,20 +9,65 @@
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use ring::hmac;
+use rvisor_infra_svid::{MtlsClientStream, MtlsTransportError};
 use rvisor_protocol::{
-    AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, CONSOLE_PROTOCOL_VERSION,
-    ConsoleAttachRequest, ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus,
-    DEFAULT_FRAME_VERSION, FrameHeader, JobId, MAX_FRAME_PAYLOAD_LEN, SnapshotRequest,
-    SnapshotResponse, TerminateRequest, TerminateResponse, WorkerMessage,
+    AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, ConsoleAttachRequest,
+    ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, FrameHeader, JobId,
+    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, SnapshotRequest, SnapshotResponse, TerminateRequest,
+    TerminateResponse, WorkerMessage,
 };
+
+use crate::mtls::{ApiMtlsConnector, ApiMtlsError};
+
+/// Transport stream to a worker's `--listen` port (plaintext TCP or SPIFFE mTLS 1.3).
+#[derive(Debug)]
+pub(crate) enum WorkerStream {
+    Plain(TcpStream),
+    Mtls(Box<MtlsClientStream>),
+}
+
+impl WorkerStream {
+    pub(crate) fn tcp_ref(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            Self::Mtls(s) => s.get_ref(),
+        }
+    }
+}
+
+impl Read for WorkerStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Mtls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for WorkerStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Mtls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Mtls(s) => s.flush(),
+        }
+    }
+}
 
 const INITIAL_FRAME_CAPACITY: usize = 256;
 const READ_CHUNK_SIZE: usize = 4096;
 const NO_REPLY_RETRY: Duration = Duration::from_millis(50);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Error returned while delivering a direct RPC frame to a worker.
 #[derive(Debug)]
@@ -35,6 +80,8 @@ pub(crate) enum WorkerRpcError {
     /// The worker reset the connection before any byte of a reply: it is busy (its inbound
     /// listener is full) or going away. Worth a retry.
     Refused,
+    /// The API server's shutdown flag was set while waiting for a reply.
+    Shutdown,
 }
 
 impl fmt::Display for WorkerRpcError {
@@ -44,6 +91,7 @@ impl fmt::Display for WorkerRpcError {
             Self::Protocol(msg) => write!(f, "worker protocol error: {msg}"),
             Self::NoReply => f.write_str("worker closed the connection without replying"),
             Self::Refused => f.write_str("worker reset the connection without replying"),
+            Self::Shutdown => f.write_str("server shutting down"),
         }
     }
 }
@@ -52,7 +100,7 @@ impl std::error::Error for WorkerRpcError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Protocol(_) | Self::NoReply | Self::Refused => None,
+            Self::Protocol(_) | Self::NoReply | Self::Refused | Self::Shutdown => None,
         }
     }
 }
@@ -71,6 +119,7 @@ pub(crate) fn send_terminate_request(
     req: TerminateRequest,
     timeout: Duration,
     peer_key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
 ) -> Result<TerminateResponse, WorkerRpcError> {
     let msg = if peer_key.is_some() {
         WorkerMessage::AuthenticatedTerminateRequest(AuthenticatedTerminateRequest {
@@ -80,7 +129,7 @@ pub(crate) fn send_terminate_request(
     } else {
         WorkerMessage::TerminateRequest(req)
     };
-    match call(listen_addr, msg, timeout, peer_key)?.1 {
+    match call(listen_addr, msg, timeout, peer_key, worker_mtls)?.1 {
         WorkerMessage::TerminateResponse(resp) if resp.job_id == req.job_id => Ok(resp),
         other => Err(unexpected_reply("TerminateRequest", req.job_id, &other)),
     }
@@ -96,6 +145,7 @@ pub(crate) fn send_snapshot_request(
     req: SnapshotRequest,
     timeout: Duration,
     peer_key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
 ) -> Result<SnapshotResponse, WorkerRpcError> {
     let msg = if peer_key.is_some() {
         WorkerMessage::AuthenticatedSnapshotRequest(AuthenticatedSnapshotRequest {
@@ -105,7 +155,7 @@ pub(crate) fn send_snapshot_request(
     } else {
         WorkerMessage::SnapshotRequest(req)
     };
-    match call(listen_addr, msg, timeout, peer_key)?.1 {
+    match call(listen_addr, msg, timeout, peer_key, worker_mtls)?.1 {
         WorkerMessage::SnapshotResponse(resp)
             if resp.job_id == req.job_id && resp.epoch == req.epoch =>
         {
@@ -117,8 +167,8 @@ pub(crate) fn send_snapshot_request(
 
 fn unexpected_reply(what: &str, job_id: JobId, reply: &WorkerMessage) -> WorkerRpcError {
     WorkerRpcError::Protocol(format!(
-        "unexpected worker reply to {what} for {}:{}: {reply:?}",
-        job_id.shard, job_id.sequence
+        "unexpected worker reply to {what} for {}: {reply:?}",
+        job_id
     ))
 }
 
@@ -129,12 +179,14 @@ pub(crate) fn open_console(
     req: ConsoleAttachRequest,
     timeout: Duration,
     key: Option<&hmac::Key>,
-) -> Result<(ConsoleStatus, TcpStream), WorkerRpcError> {
+    worker_mtls: Option<&ApiMtlsConnector>,
+) -> Result<(ConsoleStatus, WorkerStream), WorkerRpcError> {
     match call_console(
         listen_addr,
         WorkerMessage::ConsoleAttachRequest(req),
         timeout,
         key,
+        worker_mtls,
     )? {
         (stream, WorkerMessage::ConsoleAttachResponse(resp)) if resp.job_id == req.job_id => {
             Ok((resp.status, stream))
@@ -151,12 +203,14 @@ pub(crate) fn read_console(
     req: ConsoleReadRequest,
     timeout: Duration,
     key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
 ) -> Result<ConsoleReadResponse, WorkerRpcError> {
     match call_console(
         listen_addr,
         WorkerMessage::ConsoleReadRequest(req),
         timeout,
         key,
+        worker_mtls,
     )?
     .1
     {
@@ -174,11 +228,12 @@ fn call_console(
     msg: WorkerMessage,
     timeout: Duration,
     key: Option<&hmac::Key>,
-) -> Result<(TcpStream, WorkerMessage), WorkerRpcError> {
-    match call(listen_addr, msg.clone(), timeout, key) {
+    worker_mtls: Option<&ApiMtlsConnector>,
+) -> Result<(WorkerStream, WorkerMessage), WorkerRpcError> {
+    match call(listen_addr, msg.clone(), timeout, key, worker_mtls) {
         Err(WorkerRpcError::NoReply) => {
             std::thread::sleep(NO_REPLY_RETRY);
-            call(listen_addr, msg, timeout, key)
+            call(listen_addr, msg, timeout, key, worker_mtls)
         }
         other => other,
     }
@@ -197,30 +252,81 @@ fn sign(msg: &mut WorkerMessage, key: Option<&hmac::Key>) {
     }
 }
 
+/// Exec is non-idempotent. Never replay it after a disconnect.
+pub(crate) fn exec_on_worker(
+    addr: &str,
+    req: rvisor_protocol::WorkerExecRequest,
+    connect_timeout: Duration,
+    completion_timeout: Duration,
+    key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
+    stop: &AtomicBool,
+) -> Result<rvisor_protocol::WardenExecResult, WorkerRpcError> {
+    let job_id = req.job_id;
+    let (_, response) = call_with_read_timeout(
+        addr,
+        WorkerMessage::ExecRequest(req),
+        connect_timeout,
+        completion_timeout,
+        key,
+        worker_mtls,
+        Some(stop),
+    )?;
+    match response {
+        WorkerMessage::ExecResponse(r) if r.job_id == job_id => Ok(r.result),
+        _ => Err(WorkerRpcError::Protocol("unexpected exec response".into())),
+    }
+}
+
 /// One request and its correlated reply on a fresh connection, which is returned too.
 fn call(
     listen_addr: &str,
-    mut msg: WorkerMessage,
+    msg: WorkerMessage,
     timeout: Duration,
     key: Option<&hmac::Key>,
-) -> Result<(TcpStream, WorkerMessage), WorkerRpcError> {
+    worker_mtls: Option<&ApiMtlsConnector>,
+) -> Result<(WorkerStream, WorkerMessage), WorkerRpcError> {
+    call_with_read_timeout(listen_addr, msg, timeout, timeout, key, worker_mtls, None)
+}
+
+fn set_slice_timeout(
+    stream: &WorkerStream,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> io::Result<()> {
+    let rem = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    let slice = if stop.is_some() {
+        rem.min(SHUTDOWN_POLL_INTERVAL)
+    } else {
+        rem
+    };
+    stream.tcp_ref().set_read_timeout(Some(slice))
+}
+
+fn call_with_read_timeout(
+    listen_addr: &str,
+    mut msg: WorkerMessage,
+    timeout: Duration,
+    read_timeout: Duration,
+    key: Option<&hmac::Key>,
+    worker_mtls: Option<&ApiMtlsConnector>,
+    stop: Option<&AtomicBool>,
+) -> Result<(WorkerStream, WorkerMessage), WorkerRpcError> {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Err(WorkerRpcError::Shutdown);
+    }
     sign(&mut msg, key);
     static CORR_ID: AtomicU64 = AtomicU64::new(1);
     let correlation_id = CORR_ID.fetch_add(1, Ordering::Relaxed).max(1);
 
-    let mut stream = connect_with_timeout(listen_addr, timeout)?;
-    let _ = stream.set_nodelay(true);
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let mut stream = connect_worker_stream(listen_addr, timeout, worker_mtls)?;
+    let _ = stream.tcp_ref().set_nodelay(true);
+    stream.tcp_ref().set_write_timeout(Some(timeout))?;
 
-    let version = match msg {
-        WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_) => {
-            CONSOLE_PROTOCOL_VERSION
-        }
-        _ => DEFAULT_FRAME_VERSION,
-    };
     let frame = msg
-        .encode_frame_with_version(version, correlation_id)
+        .encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
         .map_err(|e| WorkerRpcError::Protocol(format!("failed to encode worker request: {e}")))?;
     if let Err(err) = write_all_retry(&mut stream, &frame) {
         return Err(if is_reset(&err) {
@@ -230,17 +336,37 @@ fn call(
         });
     }
 
+    let deadline = Instant::now() + read_timeout;
+    set_slice_timeout(&stream, deadline, stop)?;
     let mut first = [0u8; 1];
     loop {
-        match stream.peek(&mut first) {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err(WorkerRpcError::Shutdown);
+        }
+        match stream.read(&mut first) {
             Ok(0) => return Err(WorkerRpcError::NoReply),
             Ok(_) => break,
+            Err(e)
+                if e.kind() == ErrorKind::UnexpectedEof
+                    && matches!(stream, WorkerStream::Mtls(_)) =>
+            {
+                return Err(WorkerRpcError::NoReply);
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err(WorkerRpcError::Shutdown);
+                }
+                if Instant::now() >= deadline {
+                    return Err(WorkerRpcError::Io(e));
+                }
+                set_slice_timeout(&stream, deadline, stop)?;
+            }
             Err(e) if is_reset(&e) => return Err(WorkerRpcError::Refused),
             Err(e) => return Err(WorkerRpcError::Io(e)),
         }
     }
-    let (hdr, reply) = read_worker_frame(&mut stream)?;
+    let (hdr, reply) = read_worker_frame(&mut stream, first[0], deadline, stop)?;
     if hdr.correlation_id != correlation_id {
         return Err(WorkerRpcError::Protocol(format!(
             "correlation_id mismatch: expected {correlation_id}, got {}",
@@ -257,12 +383,30 @@ fn is_reset(err: &io::Error) -> bool {
     )
 }
 
-fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+fn mtls_err_to_io(err: ApiMtlsError) -> io::Error {
+    match err {
+        ApiMtlsError::Io(io_err) => io_err,
+        ApiMtlsError::Transport(MtlsTransportError::Io(io_err)) => io_err,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+fn connect_worker_stream(
+    addr: &str,
+    timeout: Duration,
+    worker_mtls: Option<&ApiMtlsConnector>,
+) -> io::Result<WorkerStream> {
     let mut last_err = None;
     for sa in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&sa, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
+        match worker_mtls {
+            Some(connector) => match connector.connect_worker(sa, connector.trust_domain()) {
+                Ok((stream, _peer)) => return Ok(WorkerStream::Mtls(Box::new(stream))),
+                Err(err) => last_err = Some(mtls_err_to_io(err)),
+            },
+            None => match TcpStream::connect_timeout(&sa, timeout) {
+                Ok(stream) => return Ok(WorkerStream::Plain(stream)),
+                Err(err) => last_err = Some(err),
+            },
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -273,12 +417,16 @@ fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> 
     }))
 }
 
-fn read_worker_frame<R: Read>(
-    reader: &mut R,
+fn read_worker_frame(
+    stream: &mut WorkerStream,
+    first_byte: u8,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<(FrameHeader, WorkerMessage), WorkerRpcError> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
-    read_exact_retry(reader, &mut hdr_buf)?;
-    let hdr = FrameHeader::decode(&hdr_buf)
+    hdr_buf[0] = first_byte;
+    read_exact_with_stop(stream, &mut hdr_buf[1..], deadline, stop)?;
+    let hdr = FrameHeader::decode_worker(&hdr_buf)
         .map_err(|e| WorkerRpcError::Protocol(format!("invalid worker frame header: {e}")))?;
     let payload_len = hdr.payload_len as usize;
     if payload_len > MAX_FRAME_PAYLOAD_LEN as usize {
@@ -294,8 +442,11 @@ fn read_worker_frame<R: Read>(
     let mut remaining = payload_len;
     let mut chunk = [0u8; READ_CHUNK_SIZE];
     while remaining > 0 {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err(WorkerRpcError::Shutdown);
+        }
         let to_read = remaining.min(chunk.len());
-        match reader.read(&mut chunk[..to_read]) {
+        match stream.read(&mut chunk[..to_read]) {
             Ok(0) => {
                 return Err(WorkerRpcError::Io(io::Error::new(
                     ErrorKind::UnexpectedEof,
@@ -307,6 +458,15 @@ fn read_worker_frame<R: Read>(
                 remaining -= n;
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err(WorkerRpcError::Shutdown);
+                }
+                if Instant::now() >= deadline {
+                    return Err(WorkerRpcError::Io(e));
+                }
+                set_slice_timeout(stream, deadline, stop)?;
+            }
             Err(e) => return Err(WorkerRpcError::Io(e)),
         }
     }
@@ -315,21 +475,38 @@ fn read_worker_frame<R: Read>(
         .map_err(|e| WorkerRpcError::Protocol(format!("failed to decode worker frame: {e}")))
 }
 
-fn read_exact_retry<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> io::Result<()> {
+fn read_exact_with_stop(
+    stream: &mut WorkerStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<(), WorkerRpcError> {
     while !buf.is_empty() {
-        match reader.read(buf) {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err(WorkerRpcError::Shutdown);
+        }
+        match stream.read(buf) {
             Ok(0) => {
-                return Err(io::Error::new(
+                return Err(WorkerRpcError::Io(io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "unexpected EOF reading worker frame header",
-                ));
+                )));
             }
             Ok(n) => {
                 let tmp = buf;
                 buf = &mut tmp[n..];
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err(WorkerRpcError::Shutdown);
+                }
+                if Instant::now() >= deadline {
+                    return Err(WorkerRpcError::Io(e));
+                }
+                set_slice_timeout(stream, deadline, stop)?;
+            }
+            Err(e) => return Err(WorkerRpcError::Io(e)),
         }
     }
     Ok(())
@@ -349,5 +526,11 @@ fn write_all_retry<W: Write>(writer: &mut W, mut buf: &[u8]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    loop {
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }

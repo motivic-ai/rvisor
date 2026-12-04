@@ -36,6 +36,27 @@ pub const MAX_BLOB_ROOTS_PAGE: usize = 65_536;
 /// Default cap on the ids one [`crate::DataClient::blob_roots`] walk accepts (about 550 MiB of ids).
 pub const DEFAULT_MAX_BLOB_ROOTS_TOTAL: usize = 1 << 24;
 
+/// Maximum entries returned by a single `DictScan` response (`limit == 0` uses this value; larger
+/// values are clamped to it).
+pub const MAX_DICT_SCAN_LIMIT: u32 = 200;
+
+/// Maximum value preview bytes returned per entry by `DictScan` (larger values are clamped to it).
+pub const MAX_DICT_SCAN_PREVIEW_BYTES: u32 = 4096;
+
+/// Maximum number of objects returned by one `ObjectScan` page (`limit == 0` uses this value;
+/// larger limits are clamped to it).
+pub const MAX_OBJECT_SCAN_LIMIT: u32 = 200;
+
+/// Maximum number of names examined during one hold of the `ObjectScan` catalog lock.
+pub const MAX_OBJECT_SCAN_EXAMINED: usize = 4096;
+
+/// Maximum messages returned by a single `QueuePeek` response (`limit == 0` uses this value; larger
+/// values are clamped to it).
+pub const MAX_QUEUE_PEEK_LIMIT: u32 = 200;
+
+/// Maximum body preview bytes returned per message by `QueuePeek` (larger values are clamped to it).
+pub const MAX_QUEUE_PEEK_PREVIEW_BYTES: u32 = 4096;
+
 /// Header flag: `0` = request, `1` = response.
 pub const FLAG_RESPONSE: u16 = 0x0001;
 /// Header flag: `1` = wait for WAL/quorum before ack.
@@ -46,9 +67,14 @@ pub const FLAG_STALE_OK: u16 = 0x0004;
 pub const FLAG_STREAM_END: u16 = 0x0008;
 /// Header flag: `1` = cancel in-flight `stream_id`.
 pub const FLAG_CANCEL: u16 = 0x0010;
+/// Header flag: `1` = the request runs under a job's grant; its payload ends with the
+/// `grant_handle: u32` that `GrantPresent` answered on this connection.
+pub const FLAG_GRANT: u16 = 0x0020;
 /// Bitmask of all defined `RVDT` v2 header flags.
 pub const KNOWN_FLAGS_MASK: u16 =
-    FLAG_RESPONSE | FLAG_DURABLE | FLAG_STALE_OK | FLAG_STREAM_END | FLAG_CANCEL;
+    FLAG_RESPONSE | FLAG_DURABLE | FLAG_STALE_OK | FLAG_STREAM_END | FLAG_CANCEL | FLAG_GRANT;
+/// Byte length of the grant handle that ends the payload of a [`FLAG_GRANT`] request.
+pub const GRANT_HANDLE_LEN: usize = 4;
 
 /// `CreateOrOpenObject::obj_flags` bit 0: single-reader fast path for Queue.
 pub const OBJ_FLAG_SINGLE_READER: u32 = 0x0000_0001;
@@ -169,6 +195,9 @@ pub enum Opcode {
     CancelStream = 0x0009,
     BlobRoots = 0x000A,
     SessionOpenFenced = 0x000B,
+    OpenObject = 0x000C,
+    ObjectScan = 0x000D,
+    GrantPresent = 0x000E,
 
     // Ring (0x01xx)
     RingAppend = 0x0101,
@@ -181,7 +210,8 @@ pub enum Opcode {
     QueueGet = 0x0202,
     QueueAck = 0x0203,
     QueueNack = 0x0204,
-    QueueStatsV2 = 0x0206,
+    QueueStats = 0x0206,
+    QueuePeek = 0x0207,
 
     // Dict (0x03xx)
     DictGet = 0x0301,
@@ -192,6 +222,7 @@ pub enum Opcode {
     DictTx = 0x0306,
     DictLen = 0x0307,
     DictClear = 0x0308,
+    DictScan = 0x0309,
 
     // Counter (0x04xx)
     CounterAdd = 0x0401,
@@ -230,6 +261,9 @@ impl Opcode {
             0x0009 => Some(Self::CancelStream),
             0x000A => Some(Self::BlobRoots),
             0x000B => Some(Self::SessionOpenFenced),
+            0x000C => Some(Self::OpenObject),
+            0x000D => Some(Self::ObjectScan),
+            0x000E => Some(Self::GrantPresent),
 
             0x0101 => Some(Self::RingAppend),
             0x0102 => Some(Self::RingFetch),
@@ -240,7 +274,8 @@ impl Opcode {
             0x0202 => Some(Self::QueueGet),
             0x0203 => Some(Self::QueueAck),
             0x0204 => Some(Self::QueueNack),
-            0x0206 => Some(Self::QueueStatsV2),
+            0x0206 => Some(Self::QueueStats),
+            0x0207 => Some(Self::QueuePeek),
 
             0x0301 => Some(Self::DictGet),
             0x0302 => Some(Self::DictPut),
@@ -250,6 +285,7 @@ impl Opcode {
             0x0306 => Some(Self::DictTx),
             0x0307 => Some(Self::DictLen),
             0x0308 => Some(Self::DictClear),
+            0x0309 => Some(Self::DictScan),
 
             0x0401 => Some(Self::CounterAdd),
             0x0402 => Some(Self::CounterGet),
@@ -368,6 +404,11 @@ impl RawFrameHeader {
         let opcode = Opcode::from_u16(self.opcode).ok_or_else(|| {
             DataError::InvalidFrame(format!("unknown opcode 0x{:04x}", self.opcode))
         })?;
+        if !expect_response && opcode == Opcode::GrantPresent && self.flags & FLAG_GRANT != 0 {
+            return Err(DataError::InvalidFrame(
+                "GrantPresent cannot carry FLAG_GRANT".into(),
+            ));
+        }
         Ok(FrameHeader {
             version: self.version,
             flags: self.flags,
@@ -638,6 +679,17 @@ impl BinWriter {
     }
 
     #[inline]
+    pub fn write_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            None => self.write_u8(0),
+            Some(v) => {
+                self.write_u8(1);
+                self.write_str(v);
+            }
+        }
+    }
+
+    #[inline]
     pub fn write_opt_i64(&mut self, v: Option<i64>) {
         match v {
             None => self.write_u8(0),
@@ -792,12 +844,28 @@ impl<'a> BinReader<'a> {
     }
 
     #[inline]
-    pub fn read_opt_bytes(&mut self) -> Result<Option<Vec<u8>>, DataError> {
+    pub fn read_opt_bytes_slice(&mut self) -> Result<Option<&'a [u8]>, DataError> {
         match self.read_u8()? {
             0 => Ok(None),
-            1 => Ok(Some(self.read_bytes_vec()?)),
+            1 => Ok(Some(self.read_bytes_slice()?)),
             other => Err(DataError::InvalidFrame(format!(
                 "invalid opt_bytes tag {other}"
+            ))),
+        }
+    }
+
+    #[inline]
+    pub fn read_opt_bytes(&mut self) -> Result<Option<Vec<u8>>, DataError> {
+        Ok(self.read_opt_bytes_slice()?.map(<[u8]>::to_vec))
+    }
+
+    #[inline]
+    pub fn read_opt_str_slice(&mut self) -> Result<Option<&'a str>, DataError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_str_slice()?)),
+            other => Err(DataError::InvalidFrame(format!(
+                "invalid opt_str tag {other}"
             ))),
         }
     }
@@ -1218,6 +1286,22 @@ pub struct ObjectSummary {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectScanEntry {
+    pub object_id: u64,
+    pub kind: ObjectKind,
+    pub consistency: Consistency,
+    pub name: String,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectScanResp {
+    pub done: bool,
+    pub cursor: String,
+    pub entries: Vec<ObjectScanEntry>,
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct RingAppendResp {
     pub first_seq: u64,
@@ -1283,6 +1367,47 @@ pub struct QueueStatsResp {
     pub total_expired: u64,
 }
 
+/// Message visibility state reported by `QueuePeek`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum QueuePeekState {
+    Waiting = 1,
+    InFlight = 2,
+}
+
+impl QueuePeekState {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Waiting),
+            2 => Some(Self::InFlight),
+            _ => None,
+        }
+    }
+}
+
+/// One message entry returned by `QueuePeek`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuePeekEntry {
+    pub seq: u64,
+    pub state: QueuePeekState,
+    pub attempts: u32,
+    pub age_ms: Option<u64>,
+    pub expire_at_ms: u64,
+    pub visible_at_ms: u64,
+    pub consumer_id: String,
+    pub body_len: u64,
+    pub preview: Vec<u8>,
+}
+
+/// One page returned by `QueuePeek`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuePeekResp {
+    pub done: bool,
+    pub queued: u64,
+    pub in_flight: u64,
+    pub entries: Vec<QueuePeekEntry>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DictGetItem {
     pub version: u64,
@@ -1302,6 +1427,22 @@ pub struct DictKeysResp {
     pub done: bool,
     pub total_len: u64,
     pub keys: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DictScanEntry {
+    pub key: Vec<u8>,
+    pub version: u64,
+    pub value_len: u64,
+    pub preview: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DictScanResp {
+    pub done: bool,
+    pub dict_version: u64,
+    pub live_len: u64,
+    pub entries: Vec<DictScanEntry>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1388,4 +1529,62 @@ pub fn write_all_retry<W: Write>(w: &mut W, mut buf: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rvisor_protocol::{
+        DATA_GRANT_EPHEMERAL_KINDS_MASK, DATA_GRANT_KIND_RANGE, is_valid_data_object_kind,
+    };
+
+    use super::ObjectKind;
+
+    #[test]
+    fn data_grant_kind_range_matches_object_kind() {
+        let all_kinds = [
+            ObjectKind::Ring,
+            ObjectKind::Queue,
+            ObjectKind::Dict,
+            ObjectKind::Counter,
+            ObjectKind::Lock,
+            ObjectKind::RLock,
+            ObjectKind::RWLock,
+            ObjectKind::Future,
+        ];
+        for kind in all_kinds {
+            let wire = match kind {
+                ObjectKind::Ring => 1,
+                ObjectKind::Queue => 2,
+                ObjectKind::Dict => 3,
+                ObjectKind::Counter => 4,
+                ObjectKind::Lock => 5,
+                ObjectKind::RLock => 6,
+                ObjectKind::RWLock => 7,
+                ObjectKind::Future => 8,
+            };
+            assert_eq!(kind as u8, wire);
+            assert!(DATA_GRANT_KIND_RANGE.contains(&wire));
+        }
+
+        for raw in 0u8..=u8::MAX {
+            let in_proto = ObjectKind::from_u8(raw).is_some();
+            assert_eq!(
+                DATA_GRANT_KIND_RANGE.contains(&raw),
+                in_proto,
+                "DATA_GRANT_KIND_RANGE out of sync with ObjectKind for wire value {raw}"
+            );
+            assert_eq!(
+                is_valid_data_object_kind(raw),
+                in_proto,
+                "is_valid_data_object_kind out of sync with ObjectKind for wire value {raw}"
+            );
+            if raw < 16 {
+                let in_mask = (DATA_GRANT_EPHEMERAL_KINDS_MASK & (1u16 << raw)) != 0;
+                assert_eq!(
+                    in_mask, in_proto,
+                    "DATA_GRANT_EPHEMERAL_KINDS_MASK out of sync with ObjectKind for wire value {raw}"
+                );
+            }
+        }
+    }
 }

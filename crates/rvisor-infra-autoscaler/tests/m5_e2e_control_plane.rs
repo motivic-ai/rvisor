@@ -47,6 +47,7 @@ use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, HashAlgorithm,
     HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobTier, JoinRequest, LeaseTerm,
     PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, RECORD_VERSION, ShardId, WorkerId,
+    format_worker_id,
 };
 
 // ============================================================================
@@ -647,6 +648,7 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                     exit: e.last_exit,
                     exit_count: e.exit_count,
                     last_snapshot: e.last_snapshot,
+                    last_snapshot_incarnation: e.last_snapshot_incarnation,
                     incarnation: e.incarnation,
                     result: e.result,
                 },
@@ -663,6 +665,7 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                     exit: None,
                     exit_count: 0,
                     last_snapshot: None,
+                    last_snapshot_incarnation: 0,
                     incarnation: 0,
                     result: None,
                 },
@@ -685,6 +688,18 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                             job_id: entry.job_id,
                             tenant_id: entry.create_request.tenant_id,
                             runtime: entry.create_request.runtime,
+                            tier: entry
+                                .create_request
+                                .flags
+                                .tier()
+                                .unwrap_or(rvisor_protocol::JobTier::OnDemand),
+                            preemption_outcome: entry
+                                .create_request
+                                .flags
+                                .preemption_outcome()
+                                .unwrap_or(rvisor_protocol::PreemptionOutcome::Move),
+                            cpu_millis: entry.create_request.cpu_millis,
+                            memory_mib: entry.create_request.memory_mib,
                             state: entry.state,
                             worker_id,
                             attempt,
@@ -952,6 +967,8 @@ fn make_probe(reclaimable: bool, cpu_millis: u32, mem_mib: u32, build_byte: u8) 
         total_memory_mib: mem_mib,
         total_cpu_millis: cpu_millis,
         has_kvm: true,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
         gpu_count: 0,
@@ -976,6 +993,7 @@ fn make_join_request(
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: format!("127.0.0.1:{port}"),
+        tunnel_addr: String::new(),
         probe: make_probe(reclaimable, cpu_millis, mem_mib, 0x42),
     }
 }
@@ -984,6 +1002,8 @@ fn make_placement_req(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> BatchPlace
     let mut request_id = [0u8; 16];
     request_id[0..8].copy_from_slice(&seq.to_le_bytes());
     let req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -1002,6 +1022,10 @@ fn make_placement_req(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> BatchPlace
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     BatchPlacementRequest::new(JobId::new(0, seq), req)
 }
@@ -1018,6 +1042,8 @@ fn find_request_id_for_shard(
         rid[0..8].copy_from_slice(&tenant_id.to_le_bytes());
         rid[8..16].copy_from_slice(&nonce.to_le_bytes());
         let probe_req = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag(0),
             kind: JobKind::Sandbox,
@@ -1041,6 +1067,10 @@ fn find_request_id_for_shard(
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         if route_shard(&probe_req, 2) == target_shard {
             let hex: String = rid.iter().map(|b| format!("{b:02x}")).collect();
@@ -1186,7 +1216,7 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
         assert!(
             admin_workers
                 .body
-                .contains(&format!(r#""worker_id":{wid}"#)),
+                .contains(&format!(r#""worker_id":"{}""#, format_worker_id(*wid))),
             "missing worker {wid} in {}",
             admin_workers.body
         );
@@ -1251,7 +1281,8 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
         );
         let jid = extract_json_str(&resp.body, "job_id").expect("job_id");
         assert!(
-            jid.starts_with(&format!("{target_shard}:")),
+            jid.parse::<JobId>()
+                .is_ok_and(|id| id.shard == target_shard),
             "expected shard {target_shard} job_id, got {jid}"
         );
         expected_ta_jobs.insert(rid_hex, jid);
@@ -1279,7 +1310,10 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
             resp.body
         );
         let jid = extract_json_str(&resp.body, "job_id").expect("job_id");
-        assert!(jid.starts_with(&format!("{target_shard}:")));
+        assert!(
+            jid.parse::<JobId>()
+                .is_ok_and(|id| id.shard == target_shard)
+        );
         expected_tb_jobs.insert(rid_hex, jid);
     }
 
@@ -1444,7 +1478,10 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
             r1.body
         );
         let jid1 = extract_json_str(&r1.body, "job_id").expect("post-failover job_id");
-        assert!(jid1.starts_with(&format!("{target_shard}:")));
+        assert!(
+            jid1.parse::<JobId>()
+                .is_ok_and(|id| id.shard == target_shard)
+        );
 
         // Immediate retry with identical request_id -> must deduplicate to exact same JobId!
         let r2 = http_send(

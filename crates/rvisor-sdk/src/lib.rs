@@ -62,8 +62,9 @@ pub use rvisor_protocol::constraints::{
     VERSION_ENDPOINT_PATH, X_RVISOR_BINARY_VERSION_HEADER,
 };
 pub use rvisor_protocol::{
-    Attempt, BINARY_VERSION, BINARY_VERSION_TAG, Digest, ExitReason, JobId, JobRuntime, JobTier,
-    PlacementEpoch, PreemptionOutcome, RequestId, ShapeClassId, WorkerId,
+    Attempt, BINARY_VERSION, BINARY_VERSION_TAG, DEFAULT_EXEC_TIMEOUT_MS, Digest, ExitReason,
+    JobId, JobRuntime, JobTier, MAX_EXEC_TIMEOUT_MS, PlacementEpoch, PreemptionOutcome, RequestId,
+    ShapeClassId, WorkerId, WorkerIdText, format_worker_id, parse_worker_id,
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 pub use tunnels::{
@@ -84,16 +85,17 @@ pub use types::{
     TenantRecord, TerminateOutcome, TerminateResponse, TierQuotaConfig, TierQuotaUsage,
     UpsertIngressRouteRequest, WaitOptions, WorkerInfo, attach_ticket_request_to_json,
     attach_ticket_response_from_json, create_mode_str, decode_hex, encode_hex, exit_reason_str,
-    format_job_id, generate_request_id, job_runtime_str, job_tier_str, parse_create_mode,
-    parse_digest, parse_exit_reason, parse_job_id, parse_job_runtime, parse_job_tier,
-    parse_kv_lines, parse_preemption_outcome, parse_request_id, preemption_outcome_str,
-    validate_path_segment, validate_snapshot_manifest_digest,
+    generate_request_id, job_runtime_str, job_tier_str, parse_create_mode, parse_digest,
+    parse_exit_reason, parse_job_id, parse_job_runtime, parse_job_tier, parse_kv_lines,
+    parse_preemption_outcome, parse_request_id, preemption_outcome_str, validate_path_segment,
+    validate_snapshot_manifest_digest,
 };
 pub use workflows::{
-    CreateWorkflowRequest, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
-    DeleteWorkflowResponse, MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN,
-    MAX_RUN_ID_LEN, MAX_STEP_ERROR_LEN, MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN,
-    MAX_WORKFLOW_RETRIES, MAX_WORKFLOW_TIMEOUT_MS, OUTPUT_DIGEST_HEX_LEN, PatchWorkflowRequest,
+    ClaimWorkflowRunnerRequest, CreateWorkflowRequest, DEFAULT_WORKFLOW_MAX_RETRIES,
+    DEFAULT_WORKFLOW_TIMEOUT_MS, DeleteWorkflowResponse, MAX_DESCRIPTION_LEN,
+    MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN, MAX_STEP_ERROR_LEN,
+    MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES,
+    MAX_WORKFLOW_TIMEOUT_MS, OUTPUT_DIGEST_HEX_LEN, PatchWorkflowRequest,
     RecordWorkflowStepRequest, StartWorkflowRunRequest, WorkflowDefinition, WorkflowListResponse,
     WorkflowRun, WorkflowRunListResponse, WorkflowRunStatus, WorkflowStepCheckpointResponse,
     WorkflowStepRecord, WorkflowStepStatus, validate_description, validate_entry_function,

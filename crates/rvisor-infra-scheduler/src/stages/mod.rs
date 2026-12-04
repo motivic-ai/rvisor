@@ -5,10 +5,9 @@
 //! `STAGE_NAME` values at compile time, and emits the priority-ordered
 //! [`BUILTIN_STAGES`] dispatch table.
 //!
-//! Built-in stages ALWAYS run before any WebAssembly plugin and again during
-//! authoritative host post-validation; no plugin can bypass or swap them.
+//! Native selection and authoritative validation of WebAssembly choices run the same stages.
 
-use rvisor_protocol::{HostArch, HostProbe, JobCreateRequest, JobKind, JobTier};
+use rvisor_protocol::{HostArch, HostProbe, JobCreateRequest, JobKind, JobRuntime, JobTier};
 
 use crate::table::WorkerRow;
 
@@ -36,6 +35,10 @@ pub enum FilterReject {
     RegionPinnedMismatch,
     InsufficientCapacity,
     UnsupportedJobKind,
+    UnsupportedRuntime,
+    VividUnavailable,
+    VividLazyMemoryUnavailable,
+    InsufficientGpus,
 }
 
 impl FilterReject {
@@ -54,6 +57,10 @@ impl FilterReject {
             Self::RegionPinnedMismatch => 10,
             Self::InsufficientCapacity => 11,
             Self::UnsupportedJobKind => 12,
+            Self::UnsupportedRuntime => 13,
+            Self::VividUnavailable => 14,
+            Self::VividLazyMemoryUnavailable => 15,
+            Self::InsufficientGpus => 16,
         }
     }
 
@@ -72,6 +79,10 @@ impl FilterReject {
             10 => Some(Self::RegionPinnedMismatch),
             11 => Some(Self::InsufficientCapacity),
             12 => Some(Self::UnsupportedJobKind),
+            13 => Some(Self::UnsupportedRuntime),
+            14 => Some(Self::VividUnavailable),
+            15 => Some(Self::VividLazyMemoryUnavailable),
+            16 => Some(Self::InsufficientGpus),
             _ => None,
         }
     }
@@ -91,6 +102,10 @@ impl FilterReject {
             Self::RegionPinnedMismatch => "region_pinned_mismatch",
             Self::InsufficientCapacity => "insufficient_capacity",
             Self::UnsupportedJobKind => "unsupported_job_kind",
+            Self::UnsupportedRuntime => "unsupported_runtime",
+            Self::VividUnavailable => "vivid_unavailable",
+            Self::VividLazyMemoryUnavailable => "vivid_lazy_memory_unavailable",
+            Self::InsufficientGpus => "insufficient_gpus",
         }
     }
 }
@@ -102,8 +117,12 @@ pub struct StageContext<'a> {
     pub arch: HostArch,
     pub page_size_bytes: u32,
     pub user_va_bits: u8,
+    pub vivid: bool,
+    pub vivid_partial_restore: bool,
     pub connected: bool,
     pub lease_expired: bool,
+    /// Free slots whose model matches this request.
+    pub free_gpus: u16,
     /// Effective free CPU after subtracting this shard's unreflected reservations.
     pub effective_free_cpu_millis: u32,
     /// Effective free memory after subtracting this shard's unreflected reservations.
@@ -146,6 +165,29 @@ pub fn check_host_guardrails(probe: &HostProbe) -> Result<(), FilterReject> {
 
 include!(concat!(env!("OUT_DIR"), "/stages_generated.rs"));
 
+pub(crate) use vivid::check_runtime;
+
+pub(crate) const fn supports_runtime(request: &JobCreateRequest) -> bool {
+    match request.runtime {
+        JobRuntime::Rvisor | JobRuntime::Bare => true,
+        JobRuntime::Vivid => matches!(request.kind, JobKind::Sandbox),
+    }
+}
+
+/// Why no worker may take `request`, whatever the worker's state: a kind or a runtime that
+/// nothing places. Exhaustive matches, so a new variant fails to compile until it is handled.
+pub const fn unplaceable(request: &JobCreateRequest) -> Option<FilterReject> {
+    match request.kind {
+        JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {}
+        JobKind::Workflow => return Some(FilterReject::UnsupportedJobKind),
+    }
+    if supports_runtime(request) {
+        None
+    } else {
+        Some(FilterReject::UnsupportedRuntime)
+    }
+}
+
 /// Run every generated non-bypassable built-in stage in priority order plus
 /// refusal-exclusion and region-pin invariants.
 ///
@@ -154,13 +196,8 @@ pub fn run_builtin_stages(ctx: &StageContext<'_>) -> Result<(), FilterReject> {
     if ctx.excluded {
         return Err(FilterReject::ExcludedWorker);
     }
-    // Exhaustive match on `JobKind` (no wildcard) so future variants fail to compile
-    // until explicitly handled by placement guardrails.
-    match ctx.request.kind {
-        JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {}
-        JobKind::Workflow => {
-            return Err(FilterReject::UnsupportedJobKind);
-        }
+    if let Some(reject) = unplaceable(ctx.request) {
+        return Err(reject);
     }
     for stage in &BUILTIN_STAGES {
         (stage.check)(ctx)?;
@@ -180,7 +217,7 @@ mod tests {
 
     #[test]
     fn generated_builtin_stages_are_strictly_ordered_and_complete() {
-        assert_eq!(BUILTIN_STAGES.len(), 6);
+        assert_eq!(BUILTIN_STAGES.len(), 8);
         let names: Vec<&str> = BUILTIN_STAGES.iter().map(|s| s.name).collect();
         assert_eq!(
             names,
@@ -191,6 +228,8 @@ mod tests {
                 "shape_class",
                 "job_tier",
                 "capacity",
+                "vivid",
+                "gpu",
             ]
         );
         for pair in BUILTIN_STAGES.windows(2) {

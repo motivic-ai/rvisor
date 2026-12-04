@@ -26,6 +26,7 @@ use rvisor_kernel_mm::MmError;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
     DefaultSignalAction, RESTART_FLAG_ACTIVE, RestartRecord, SignalDisposition, TaskTables,
+    group_exit_wstatus, wcoredump, wexitstatus, wifsignaled, wtermsig,
 };
 
 use crate::arch_regs::{load_x86_64_general_regs, load_x86_64_regs, store_x86_64_regs};
@@ -35,33 +36,25 @@ use crate::{GuestMm, RestartKind, SyscallCtx, SyscallOutcome, TaskExit};
 /// during `rt_sigreturn` to prevent DoS allocations from a hostile sigframe.
 const MAX_X86_64_FPSTATE_SIZE: usize = 16 * 1024;
 
-/// High-bit tag in `TaskTables::initiate_group_exit`'s `i32` status distinguishing
-/// fatal-signal group termination from normal `exit_group(0..=255)`.
-const GROUP_EXIT_SIGNAL_FLAG: i32 = 1 << 16;
-const GROUP_EXIT_COREDUMP_FLAG: i32 = 1 << 17;
+pub(crate) use rvisor_kernel_task::group_exit_signaled as encode_signal_exit_status;
 
-/// Encode a fatal-signal termination into `TaskTables::initiate_group_exit`'s
-/// `i32` status without colliding with normal `exit_group(0..=255)`.
+/// The [`TaskExit`] a dead group's Linux `wstatus` stands for.
 #[inline]
-pub(crate) const fn encode_signal_exit_status(signo: i32, core_dump: bool) -> i32 {
-    let mut raw = GROUP_EXIT_SIGNAL_FLAG | (signo & 0xFF);
-    if core_dump {
-        raw |= GROUP_EXIT_COREDUMP_FLAG;
+pub(crate) const fn decode_wait_status(wstatus: i32) -> TaskExit {
+    if wifsignaled(wstatus) {
+        TaskExit::Signaled {
+            signo: wtermsig(wstatus),
+            core_dump: wcoredump(wstatus),
+        }
+    } else {
+        TaskExit::GroupExited(wexitstatus(wstatus))
     }
-    raw
 }
 
 /// Decode a stored `TaskTables::thread_group_exit_status` value back into [`TaskExit`].
 #[inline]
 pub(crate) const fn decode_group_exit_status(raw: i32) -> TaskExit {
-    if (raw & GROUP_EXIT_SIGNAL_FLAG) != 0 {
-        TaskExit::Signaled {
-            signo: raw & 0xFF,
-            core_dump: (raw & GROUP_EXIT_COREDUMP_FLAG) != 0,
-        }
-    } else {
-        TaskExit::GroupExited(raw & 0xFF)
-    }
+    decode_wait_status(group_exit_wstatus(raw))
 }
 
 /// Returns `true` if `rec` is active and matches both the syscall number and
@@ -467,6 +460,7 @@ fn deliver_caught_x86_64(
     let _ = restart.take();
     commit_restart_record(tasks, owner, restart_commit);
     store_x86_64_regs(tasks, owner, built.handler_regs, built.handler_fp);
+    tasks.clear_fp_ext_state(owner);
     finish_handler_mask_update(tasks, owner, sig, had_saved_sigmask);
 
     Some(SignalDeliveryResult::DeliveredHandler {
@@ -850,12 +844,21 @@ fn handle_rt_sigreturn_x86_64(ctx: &mut SyscallCtx<'_>) -> SyscallOutcome {
     store_x86_64_regs(ctx.tasks, ctx.owner, restored.regs, restored.fp);
     ctx.fp_restored = true;
     let fp_layout = ctx.mm.fp_layout();
-    if fp_layout.size as usize > X86_64FpState::FXSAVE_SIZE {
-        ctx.fp_xstate = Some(xsave_image_from_sigframe(
-            fp_buf.as_deref(),
-            &restored.fp,
-            fp_layout,
-        ));
+    if fp_layout.size as usize
+        >= X86_64FpState::FXSAVE_SIZE + rvisor_kernel_task::MIN_FP_EXT_TAIL_BYTES
+        && fp_layout.feature_mask != 0
+    {
+        let img = xsave_image_from_sigframe(fp_buf.as_deref(), &restored.fp, fp_layout);
+        ctx.tasks.set_fp_ext_state(
+            ctx.owner,
+            Some(rvisor_kernel_task::FpExtState {
+                feature_mask: fp_layout.feature_mask,
+                tail: img[X86_64FpState::FXSAVE_SIZE..].to_vec(),
+            }),
+        );
+        ctx.fp_xstate = Some(img);
+    } else {
+        ctx.tasks.clear_fp_ext_state(ctx.owner);
     }
     ctx.tasks.set_blocked_mask(ctx.owner, restored.sigmask);
 

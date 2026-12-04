@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, FrameHeader, HashAlgorithm, JobId,
-    JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, SpawnBatch, SpawnItem,
-    SpawnMode, SpawnSource, WorkerMessage, negotiate_protocol_version,
+    JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PlacementEpoch, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, WorkerMessage, negotiate_protocol_version,
 };
 
 use crate::drain::{ChildGuard, escape_json, extract_json_f64, extract_json_object, write_atomic};
@@ -538,18 +538,23 @@ fn run_mock_join_cp(listener: TcpListener, stop: &AtomicBool) -> Result<LiveJoin
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
         items: vec![SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [0x77; 16],
             job_id: JobId::new(0, 1),
             attempt: Attempt(1),
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_blob },
             mode: SpawnMode::Resume,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 250,
                 memory_mib: 128,
             },
             deadline_unix_ms: 0,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }],
     });
     let spawn_frame = spawn

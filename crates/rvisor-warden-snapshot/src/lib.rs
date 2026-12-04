@@ -27,8 +27,8 @@ pub use capture::{
 };
 pub use cpu_compat::{
     ARM64_CPU_FEATURES_WIRE_LEN, GUEST_CPU_TAG_ARM64, GUEST_CPU_TAG_X86_64, GuestCpuFeatures,
-    X86_64_CPU_FEATURES_WIRE_LEN, validate_capture_pac_policy, validate_pac_capture_allowed,
-    validate_restore_cpu_compat,
+    X86_64_CPU_FEATURES_WIRE_LEN, validate_capture_pac_policy, validate_fp_ext_compat,
+    validate_pac_capture_allowed, validate_restore_cpu_compat,
 };
 pub use error::SnapshotError;
 pub use extent_tree::{
@@ -54,7 +54,7 @@ pub use manifest::{
     MAX_TABLE_IMAGE_SLICES, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc, RVIM_FS_KIND,
     SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest,
     SnapshotMode, SnapshotParts, TABLE_IMAGE_INDEX_MAGIC, TABLE_IMAGE_INDEX_VERSION,
-    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
+    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc, VolumeMountManifestEntry,
 };
 pub use migration::{
     CommitEpochGuard, DirtySource, GuestPageRange, InMemoryMigrationTransport,

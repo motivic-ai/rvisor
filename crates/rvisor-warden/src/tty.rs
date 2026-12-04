@@ -8,7 +8,7 @@
 //! life of the sandbox and its window size is copied into the guest pty.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use rvisor_kernel_fs::{
     FdTable, OpenFlags, PollEvents, PtyIoctl, PtyIoctlResult, ReadinessListener, Vfs, Winsize,
 };
 use rvisor_kernel_table::RegisteredThread;
+use rvisor_warden_snapshot::SnapshotError;
 
 use crate::error::WardenError;
 use crate::fs_mount::{SandboxFs, StdinWake, stdin_read, stdin_subscribe};
@@ -101,8 +102,9 @@ impl PumpWake {
         self.cv.notify_one();
     }
 
-    /// Block until poked or `timeout`; returns `(stop, attached, pending resize)`.
-    fn wait(&self, timeout: Option<Duration>) -> (bool, bool, Option<TtySize>) {
+    /// Block until poked or `timeout`; returns `(stop, attached)`.
+    /// Pending resizes stay queued in `PumpState` until taken under `io_lock`.
+    fn wait(&self, timeout: Option<Duration>) -> (bool, bool) {
         let mut st = self.lock();
         if !st.dirty {
             st = match timeout {
@@ -116,7 +118,11 @@ impl PumpWake {
             };
         }
         st.dirty = false;
-        (st.stop, st.attached, st.resize.take())
+        (st.stop, st.attached)
+    }
+
+    fn take_resize(&self) -> Option<TtySize> {
+        self.lock().resize.take()
     }
 }
 
@@ -143,11 +149,55 @@ impl TtyHandle {
     }
 }
 
+/// Snapshot-side handle that quiesces the console pump under `io_lock` and
+/// applies any queued resize before task and VFS snapshot capture.
+#[derive(Clone)]
+pub(crate) struct TtySnapshotQuiesce {
+    io_lock: Arc<Mutex<()>>,
+    wake: Arc<PumpWake>,
+    master: Weak<FdTable>,
+}
+
+impl TtySnapshotQuiesce {
+    pub(crate) fn lock_and_flush_resize(
+        &self,
+        vfs: Option<&Vfs>,
+        thread: &RegisteredThread,
+    ) -> MutexGuard<'_, ()> {
+        let guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(size) = self.wake.take_resize()
+            && let Some(vfs) = vfs
+            && let Some(master) = self.master.upgrade()
+        {
+            let _ = vfs.pty_ioctl(
+                thread,
+                &master,
+                MASTER,
+                PtyIoctl::TiocSWinsz(size.winsize()),
+            );
+        }
+        guard
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(master: &Arc<FdTable>) -> (Self, TtyHandle, Arc<Mutex<()>>) {
+        let wake = Arc::new(PumpWake::default());
+        let io_lock = Arc::new(Mutex::new(()));
+        let quiesce = Self {
+            io_lock: Arc::clone(&io_lock),
+            wake: Arc::clone(&wake),
+            master: Arc::downgrade(master),
+        };
+        (quiesce, TtyHandle(wake), io_lock)
+    }
+}
+
 /// The guest pty of one sandbox and the thread pumping its master.
 pub(crate) struct TtyConsole {
-    pty_id: u64,
+    pty_id: Option<u64>,
     master: Arc<FdTable>,
     wake: Arc<PumpWake>,
+    io_lock: Arc<Mutex<()>>,
     pump: Option<JoinHandle<()>>,
 }
 
@@ -167,6 +217,7 @@ impl TtyConsole {
         let vfs = fs.vfs();
         let master = FdTable::new(4);
         let wake = Arc::new(PumpWake::default());
+        let io_lock = Arc::new(Mutex::new(()));
         let flags = OpenFlags::RDWR | OpenFlags::NONBLOCK;
         vfs.open(thread, fs.fs_ctx(), &master, b"/dev/ptmx", flags, 0)
             .map_err(err("open /dev/ptmx"))?;
@@ -201,18 +252,24 @@ impl TtyConsole {
             .and_then(|pty_id| {
                 stdin_subscribe(Arc::downgrade(&wake) as _);
                 wake.poke(|_| {});
-                let (vfs, master, wake) = (Arc::clone(vfs), Arc::clone(&master), Arc::clone(&wake));
+                let (vfs, master, wake, io_lock) = (
+                    Arc::clone(vfs),
+                    Arc::clone(&master),
+                    Arc::clone(&wake),
+                    Arc::clone(&io_lock),
+                );
                 thread::Builder::new()
                     .name("warden-tty".into())
-                    .spawn(move || pump(&vfs, &master, &wake))
+                    .spawn(move || pump(&vfs, &master, &wake, &io_lock))
                     .map(|pump| (pty_id, pump))
                     .map_err(WardenError::ThreadSpawn)
             });
         match pump {
             Ok((pty_id, pump)) => Ok(Self {
-                pty_id,
+                pty_id: Some(pty_id),
                 master,
                 wake,
+                io_lock,
                 pump: Some(pump),
             }),
             Err(e) => {
@@ -222,11 +279,102 @@ impl TtyConsole {
         }
     }
 
+    /// Rebuild a `TtyConsole` over a restored console PTY without altering its
+    /// snapshotted termios, window size, session, or foreground process group.
+    pub(crate) fn restore(
+        vfs: &Arc<Vfs>,
+        thread: &RegisteredThread,
+        pty_id: u64,
+    ) -> Result<Self, WardenError> {
+        let Some((_, true)) = vfs.pty_registry().pty_console_state(pty_id) else {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                format!("console pty {pty_id} missing or closed in VFS snapshot"),
+            )));
+        };
+        let master = FdTable::new(4);
+        let wake = Arc::new(PumpWake::default());
+        let io_lock = Arc::new(Mutex::new(()));
+        let flags = OpenFlags::RDWR | OpenFlags::NONBLOCK;
+        let master_fd = vfs
+            .open_restored_pty_master(thread, &master, pty_id, flags)
+            .map_err(|errno| WardenError::Fs {
+                context: "restore console pty master".to_owned(),
+                errno,
+            })?;
+        debug_assert_eq!(master_fd, MASTER);
+        let listener = Arc::clone(&wake) as Arc<dyn ReadinessListener>;
+        if let Err(errno) = vfs
+            .pty_registry()
+            .set_master_listener(pty_id, Some(listener))
+        {
+            vfs.close_all_fds(thread, &master);
+            return Err(WardenError::Fs {
+                context: "attach restored console pty listener".to_owned(),
+                errno,
+            });
+        }
+        stdin_subscribe(Arc::downgrade(&wake) as _);
+        wake.poke(|_| {});
+        let (vfs_t, master_t, wake_t, io_lock_t) = (
+            Arc::clone(vfs),
+            Arc::clone(&master),
+            Arc::clone(&wake),
+            Arc::clone(&io_lock),
+        );
+        match thread::Builder::new()
+            .name("warden-tty".into())
+            .spawn(move || pump(&vfs_t, &master_t, &wake_t, &io_lock_t))
+        {
+            Ok(pump) => Ok(Self {
+                pty_id: Some(pty_id),
+                master,
+                wake,
+                io_lock,
+                pump: Some(pump),
+            }),
+            Err(e) => {
+                let _ = vfs.pty_registry().set_master_listener(pty_id, None);
+                vfs.close_all_fds(thread, &master);
+                Err(WardenError::ThreadSpawn(e))
+            }
+        }
+    }
+
+    /// Rebuild a closed `TtyConsole` when the snapshotted `--tty` sandbox had
+    /// already closed and destroyed its console PTY before the snapshot.
+    pub(crate) fn restore_closed() -> Self {
+        Self {
+            pty_id: None,
+            master: FdTable::new(4),
+            wake: Arc::new(PumpWake::default()),
+            io_lock: Arc::new(Mutex::new(())),
+            pump: None,
+        }
+    }
+
+    pub(crate) fn pty_id(&self) -> Option<u64> {
+        self.pty_id
+    }
+
+    pub(crate) fn snapshot_quiesce(&self) -> TtySnapshotQuiesce {
+        TtySnapshotQuiesce {
+            io_lock: Arc::clone(&self.io_lock),
+            wake: Arc::clone(&self.wake),
+            master: Arc::downgrade(&self.master),
+        }
+    }
+
     /// Init (`tgid`) is the session leader that owns the terminal.
     pub(crate) fn attach_init(&self, vfs: &Vfs, tgid: u32) {
-        let _ = vfs
-            .pty_registry()
-            .set_session(self.pty_id, tgid, tgid as i32);
+        if let Some(pty_id) = self.pty_id {
+            let _ = vfs.pty_registry().set_session(pty_id, tgid, tgid as i32);
+        }
+        self.wake.poke(|st| st.attached = true);
+    }
+
+    /// Mark a restored terminal attached without overwriting its snapshotted
+    /// session or foreground process group.
+    pub(crate) fn attach_restored(&self) {
         self.wake.poke(|st| st.attached = true);
     }
 
@@ -252,6 +400,9 @@ impl TtyConsole {
                 );
             }
         }
+        if let Some(pty_id) = self.pty_id {
+            let _ = vfs.pty_registry().set_master_listener(pty_id, None);
+        }
         vfs.close_all_fds(thread, &self.master);
     }
 }
@@ -261,7 +412,7 @@ impl TtyConsole {
 /// while it waits or writes to the host. When the warden's stdin ends it hangs
 /// up the terminal, as a closed terminal does (`SIGHUP`/`SIGCONT` to the
 /// session), once init owns it and the guest has read and answered the input.
-fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
+fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake, io_lock: &Mutex<()>) {
     let mut thread = vfs.quiescence().register();
     let mut chunk = vec![0u8; 4096];
     let mut input: Vec<u8> = Vec::new();
@@ -270,42 +421,48 @@ fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
     let mut quiet_since = Instant::now();
     loop {
         let timeout = (eof.is_some() && !hung_up).then_some(HANGUP_QUIET / 4);
-        let (stop, attached, resize) = thread.while_offline(|| wake.wait(timeout));
-        if let Some(size) = resize {
-            let _ = vfs.pty_ioctl(
-                &thread,
-                master,
-                MASTER,
-                PtyIoctl::TiocSWinsz(size.winsize()),
-            );
-        }
-        loop {
-            if input.is_empty() && eof.is_none() {
-                match stdin_read(&mut chunk) {
-                    Ok(0) => eof = Some(Instant::now()),
-                    Ok(n) => input.extend_from_slice(&chunk[..n]),
-                    Err(_) => {}
+        let (stop, attached) = thread.while_offline(|| wake.wait(timeout));
+        {
+            let _io = io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(size) = wake.take_resize() {
+                let _ = vfs.pty_ioctl(
+                    &thread,
+                    master,
+                    MASTER,
+                    PtyIoctl::TiocSWinsz(size.winsize()),
+                );
+            }
+            loop {
+                if input.is_empty() && eof.is_none() {
+                    match stdin_read(&mut chunk) {
+                        Ok(0) => eof = Some(Instant::now()),
+                        Ok(n) => input.extend_from_slice(&chunk[..n]),
+                        Err(_) => {}
+                    }
                 }
-            }
-            if input.is_empty() {
-                break;
-            }
-            match vfs.write(&thread, master, MASTER, &input) {
-                Ok(n) => drop(input.drain(..n)),
-                Err(Errno::EAGAIN) => break,
-                Err(_) => input.clear(),
+                if input.is_empty() {
+                    break;
+                }
+                match vfs.write(&thread, master, MASTER, &input) {
+                    Ok(n) => drop(input.drain(..n)),
+                    Err(Errno::EAGAIN) => break,
+                    Err(_) => input.clear(),
+                }
             }
         }
         let burst = if stop { usize::MAX } else { OUTPUT_BURST };
         let mut moved = 0;
         while moved < burst {
-            match vfs.read(&thread, master, MASTER, &mut chunk) {
-                Ok(n @ 1..) => {
-                    thread.while_offline(|| host().write_console(&chunk[..n]));
-                    moved += n;
-                }
-                _ => break,
+            let n = {
+                let _io = io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                vfs.read(&thread, master, MASTER, &mut chunk)
+                    .unwrap_or_default()
+            };
+            if n == 0 {
+                break;
             }
+            thread.while_offline(|| host().write_console(&chunk[..n]));
+            moved += n;
         }
         if stop {
             return;
@@ -316,6 +473,7 @@ fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake) {
         if let Some(ended) = eof
             && !hung_up
         {
+            let _io = io_lock.lock().unwrap_or_else(PoisonError::into_inner);
             let unread = matches!(
                 vfs.pty_ioctl(&thread, master, MASTER, PtyIoctl::TiocOutq),
                 Ok(PtyIoctlResult::U32(1..))

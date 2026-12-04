@@ -28,7 +28,7 @@ use rvisor_protocol::console::{
 };
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, HashAlgorithm,
-    HostArch, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
+    HostArch, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
     PlacementEpoch, PlacementRecord, RECORD_VERSION, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     WardenControlMessage, WorkerMessage,
 };
@@ -286,6 +286,8 @@ fn warden() {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     let tmp = journal.with_extension("tmp");
     fs::write(&tmp, rec.encode().unwrap()).unwrap();
@@ -374,6 +376,7 @@ impl Stack {
             worker_id: 11,
             identity: "bench".into(),
             listen_addr: listen.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LEASE,
             total_cpu_millis: 8000,
@@ -428,6 +431,8 @@ impl Stack {
         let mut request_id = [0u8; 16];
         request_id[..8].copy_from_slice(&seq.to_le_bytes());
         let item = SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id,
             job_id: job,
             attempt: Attempt(1),
@@ -439,12 +444,15 @@ impl Stack {
                 ),
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 10,
                 memory_mib: 1,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         self.cp
             .lock()
@@ -467,7 +475,7 @@ impl Stack {
         self.log
             .append_placement(
                 LEADER,
-                PlacementRecord::assigned(job, 11, Attempt(1), EPOCH, 0, 0),
+                PlacementRecord::assigned(job, 11, Attempt(1), EPOCH, 0, 0, 1_000),
             )
             .unwrap();
         job
@@ -479,8 +487,7 @@ impl Stack {
         s.set_read_timeout(Some(WAIT)).unwrap();
         write!(
             s,
-            "GET /v1/sandboxes/0:{}/attach HTTP/1.1\r\nHost: b\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\n\r\n",
-            job.sequence
+            "GET /v1/sandboxes/{job}/attach HTTP/1.1\r\nHost: b\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\n\r\n"
         )
         .unwrap();
         let mut head = Vec::new();
@@ -505,8 +512,7 @@ impl Stack {
         let mut s = TcpStream::connect(self.api.local_addr()).unwrap();
         write!(
             s,
-            "POST /v1/sandboxes/0:{}/terminate HTTP/1.1\r\nHost: b\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            job.sequence
+            "POST /v1/sandboxes/{job}/terminate HTTP/1.1\r\nHost: b\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
         )
         .unwrap();
         let mut body = String::new();

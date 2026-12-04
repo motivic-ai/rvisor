@@ -35,6 +35,10 @@ Tiers:
   - `perf`:     Create + terminate latency scoreboard (`p50`/`p95`/`p99`/`req/s`) with `--save`/`--compare`
                 regression tracking, plus optional 3-column (`native | runsc | rvisor`) runtime comparison
                 (`--runtime-bench`) per `AGENTS.md` Benchmarks policy.
+  - `fn`:       A deployed Python Function on a real stack (named only): deployed with no replica,
+                then a cold call and a warm call from fresh processes answered by the same guest
+                job, and a call that outlives its deadline. Needs the `ubuntu` image to hold Python
+                and the SDK (`e2e/python_image.py`); clean SKIP without it unless `--strict`.
   - `remote`:   Only when named (not in `all`). Against a stack this run did not start (`--client-env`,
                 the file `rvisor local up --client-env` writes, or `--api-url`, `--api-key-file`, `--spec-digest`):
                 unauthenticated GET -> 401, boot the seeded fixture, SIGTERM it, read exit status,
@@ -54,8 +58,10 @@ import argparse
 import asyncio
 from dataclasses import asdict, dataclass
 import http.client
+import importlib.util
 import json
 import os
+from pathlib import Path
 import platform
 import secrets
 import shutil
@@ -77,6 +83,7 @@ if _SDK_SRC not in sys.path and os.path.isdir(_SDK_SRC):
     sys.path.insert(0, _SDK_SRC)
 
 from rvisor import resolve_api_key, resolve_api_url, resolve_data_url, rvisor  # noqa: E402
+from rvisor.deploy import deploy_function  # noqa: E402
 
 # Monotonic binary version tag matching `rvisor_protocol::BINARY_VERSION_TAG`.
 _BINARY_VERSION = "v1"
@@ -315,12 +322,12 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
 
     def case_missing_sandbox_404() -> str:
         try:
-            rvisor.Sandbox.from_id("0:999999999")
+            rvisor.Sandbox.from_id("job-0000000000xsnjfz")
         except rvisor.NotFoundError as exc:
             if exc.status != 404:
                 raise AssertionError(f"expected 404, got {exc.status}")
             return "404 NotFoundError verified"
-        raise AssertionError("expected NotFoundError for nonexistent sandbox 0:999999999")
+        raise AssertionError("expected NotFoundError for a sandbox that does not exist")
 
     def case_app_lifecycle() -> str:
         app = rvisor.App("e2e-g1-app")
@@ -469,7 +476,7 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
         if again.status != rvisor.TerminateOutcome.ALREADY_EXITED:
             raise AssertionError(f"second RVRP terminate expected already_exited, got {again.status}")
         try:
-            c.get_sandbox("0:999999999")
+            c.get_sandbox("job-0000000000xsnjfz")
         except rvisor.NotFoundError as exc:
             if exc.status != 404:
                 raise AssertionError(f"expected 404 mapping, got {exc.status}") from exc
@@ -1224,11 +1231,16 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
-def run_m2_tier(*, strict: bool) -> list[CaseResult]:
+def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
     results: list[CaseResult] = []
 
+    def start() -> rvisor.Sandbox:
+        if ubuntu:
+            return rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "120"], env={"BASE": "inherited"})
+        return rvisor.Sandbox()
+
     def case_exec_basic() -> str:
-        with rvisor.Sandbox() as sb:
+        with start() as sb:
             res = sb.exec("echo", "rvisor-m2-ok", env={"E2E_ENV": "1"}, workdir="/tmp")
             if res.exit_code != 0:
                 raise AssertionError(f"exec failed with exit_code={res.exit_code}: {res.stderr}")
@@ -1237,13 +1249,68 @@ def run_m2_tier(*, strict: bool) -> list[CaseResult]:
             return f"stdout={res.stdout.strip()!r}"
 
     def case_exec_with_snapshot() -> str:
-        with rvisor.Sandbox() as sb:
-            res = sb.exec("echo", "snap-step", snapshot=True)
+        with start() as sb:
+            if ubuntu:
+                res = sb.exec("/bin/sh", "-c", "echo saved > /tmp/checkpoint", snapshot=True)
+            else:
+                res = sb.exec("echo", "snap-step", snapshot=True)
             if res.exit_code != 0:
                 raise AssertionError(f"exec snapshot failed: {res}")
             if not res.snapshot_id:
                 raise AssertionError("exec(..., snapshot=True) returned empty snapshot_id")
+            if ubuntu:
+                with rvisor.Sandbox(image=rvisor.Image.from_snapshot(res.snapshot_id), wait_ready=True) as clone:
+                    restored = clone.exec("/bin/sh", "-c", 'printf "%s:" "$BASE"; cat /tmp/checkpoint', timeout=10)
+                    if (restored.exit_code, restored.stdout) != (0, "inherited:saved\n"):
+                        raise AssertionError(f"restored exec lost environment or checkpointed file: {restored}")
             return f"snapshot_id={res.snapshot_id}"
+
+    def case_guest_exec() -> str:
+        with start() as sb:
+            result = sb.exec(
+                "/bin/sh", "-c",
+                'printf "%s|%s|%s" "$BASE" "$KEY" "$PWD" > marker; cat marker; echo error >&2; exit 23',
+                env={"KEY": "two words"}, workdir="/tmp", timeout=10,
+            )
+            expected = "inherited|two words|/tmp"
+            if (result.exit_code, result.stdout, result.stderr) != (23, expected, "error\n"):
+                raise AssertionError(f"unexpected guest result: {result}")
+            read = sb.exec("cat", "/tmp/marker", timeout=10)
+            if read.exit_code != 0 or read.stdout != expected:
+                raise AssertionError(f"second exec lost sandbox state: {read}")
+            return f"exit=23, separate streams, shared state on {sb.id}"
+
+    def case_exec_timeout() -> str:
+        with start() as sb:
+            short_timeout_ms = 300
+            try:
+                sb.exec("/bin/sleep", "10", timeout_ms=short_timeout_ms)
+            except rvisor.ExecTimeoutError as exc:
+                if not isinstance(exc, rvisor.ApiError) or not isinstance(exc, rvisor.TimeoutError):
+                    raise AssertionError(f"ExecTimeoutError has wrong base classes: {type(exc).__mro__}")
+                if exc.status != 408 or exc.code != "exec_timeout":
+                    raise AssertionError(
+                        f"unexpected ExecTimeoutError status/code: status={exc.status} code={exc.code!r}"
+                    )
+                if exc.timeout_ms != short_timeout_ms:
+                    raise AssertionError(
+                        f"expected echoed timeout_ms={short_timeout_ms}, got {exc.timeout_ms!r}"
+                    )
+            else:
+                raise AssertionError("expected ExecTimeoutError for sleep past timeout_ms")
+
+            followup = sb.exec("/bin/echo", "after-timeout", timeout_ms=10_000)
+            if followup.exit_code != 0 or followup.stdout != "after-timeout\n":
+                raise AssertionError(f"follow-up exec after timeout failed: {followup}")
+            if followup.timeout_ms != 10_000:
+                raise AssertionError(
+                    f"expected follow-up timeout_ms=10000, got {followup.timeout_ms!r}"
+                )
+            return f"timed out at {short_timeout_ms}ms and follow-up exec succeeded on {sb.id}"
+
+    if ubuntu:
+        results.append(_run_case("m2", "exec_guest_process", case_guest_exec, strict=strict))
+        results.append(_run_case("m2", "exec_timeout_and_recovery", case_exec_timeout, strict=strict))
 
     for name, fn in [
         ("exec_basic", case_exec_basic),
@@ -1253,17 +1320,21 @@ def run_m2_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
-def run_m3_tier(*, strict: bool) -> list[CaseResult]:
+def run_m3_tier(
+    *, strict: bool, guest: rvisor.Image | None = None, ubuntu: bool = False
+) -> list[CaseResult]:
+    """`ubuntu`: the stack has the Ubuntu image, whose shell lets the fork case read the guest."""
     results: list[CaseResult] = []
+    wait_ready = True if guest is not None else None
 
     def case_snapshot_and_create_from_snapshot() -> str:
-        with rvisor.Sandbox() as sb:
+        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
             snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
             if not snap.snapshot_id or not snap.manifest_digest:
                 raise AssertionError(f"invalid snapshot: {snap}")
             if snap.captured_parts is None:
                 raise AssertionError(f"snapshot missing captured_parts: {snap}")
-            with rvisor.Sandbox(image=snap) as clone:
+            with rvisor.Sandbox(image=snap, wait_ready=wait_ready) as clone:
                 if clone.id == sb.id:
                     raise AssertionError(f"clone returned identical job_id: {clone.id}")
                 return (
@@ -1272,23 +1343,61 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                 )
 
     def case_fork_sandbox() -> str:
-        with rvisor.Sandbox() as parent:
-            child = parent.fork(tier=rvisor.JobTier.SPOT)
+        def marker(sb: rvisor.Sandbox, write: str | None = None) -> str:
+            script = "cat /tmp/marker" if write is None else f"printf {write} > /tmp/marker"
+            res = sb.exec("/bin/sh", "-c", script, timeout=10)
+            if res.exit_code != 0:
+                raise AssertionError(f"marker in {sb.id}: {res}")
+            return res.stdout
+
+        if ubuntu:
+            start = rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "120"], wait_ready=True)
+        else:
+            start = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+        with start as parent:
+            if ubuntu:
+                marker(parent, "before-fork")
+            request_id = rvisor.generate_request_id()
+            child = parent.fork(
+                tier=rvisor.JobTier.SPOT, request_id=request_id, wait_ready=True if ubuntu else wait_ready
+            )
             try:
                 if child.id == parent.id:
                     raise AssertionError("fork returned identical job_id")
-                return f"parent={parent.id} -> fork={child.id}"
+                if child.info.tier != rvisor.JobTier.SPOT:
+                    raise AssertionError(f"fork asked for spot, child is {child.info.tier}")
+                retried = parent.fork(tier=rvisor.JobTier.SPOT, request_id=request_id)
+                if retried.id != child.id:
+                    raise AssertionError(f"retried fork made {retried.id}, the first made {child.id}")
+                if not ubuntu:
+                    return f"parent={parent.id} -> fork={child.id} (tier and retry checked)"
+                # The child starts with the parent's files, and neither sees the other's writes.
+                if (seen := marker(child)) != "before-fork":
+                    raise AssertionError(f"child does not have the parent's file: {seen!r}")
+                marker(child, "child")
+                if (seen := marker(parent)) != "before-fork":
+                    raise AssertionError(f"the child's write reached the parent: {seen!r}")
+                marker(parent, "parent-later")
+                if (seen := marker(child)) != "child":
+                    raise AssertionError(f"the parent's write reached the child: {seen!r}")
+                return f"parent={parent.id} -> fork={child.id} (tier, retry, contents, isolation)"
             finally:
                 child.terminate()
 
     def case_stop_snapshot_and_resume() -> str:
-        sb = rvisor.Sandbox()
-        resumed: rvisor.Sandbox | None = None
+        sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
+        job_id = sb.id
+
+        def same_job(what: str, got: str) -> None:
+            if got != job_id:
+                raise AssertionError(f"{what} changed job_id: {got} != {job_id}")
+
         try:
-            snap = sb.snapshot(mode=rvisor.SnapshotMode.STOP)
+            snap = sb.pause()
             if not snap.snapshot_id or not snap.manifest_digest:
                 raise AssertionError(f"invalid stop snapshot: {snap}")
             status = sb.status()
+            same_job("status", sb.id)
             if status.state != "stopped":
                 raise AssertionError(
                     f"expected state='stopped' after stop snapshot, got {status.state!r}"
@@ -1297,24 +1406,155 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
                 raise AssertionError(
                     f"expected last_snapshot={snap.manifest_digest!r}, got {status.last_snapshot!r}"
                 )
-            resumed = rvisor.Sandbox.resume(sb.id)
-            if resumed.id != sb.id:
-                raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
-            return (
-                f"stopped={sb.id} (last_snapshot={snap.manifest_digest[:12]}...) "
-                f"-> resumed={resumed.id} (state={resumed.state})"
-            )
+            if sb.resume(wait_ready=True) is not sb or sb.state == "stopped":
+                raise AssertionError(f"handle failed to resume in place: {sb!r}")
+            same_job("resume by handle", sb.id)
+            sb.pause()
+            with rvisor.Client(os.environ.get("RVISOR_RPC_URL") or None) as client:
+                resumed = rvisor.Sandbox.resume(job_id, client=client, wait_ready=True)
+                same_job("resume by id", resumed.id)
+                if resumed.state != "running":
+                    raise AssertionError(f"resumed sandbox {resumed.id} is {resumed.state}")
+                return (
+                    f"stopped={job_id} (last_snapshot={snap.manifest_digest[:12]}...) "
+                    f"-> resumed={resumed.id} (state={resumed.state})"
+                )
         finally:
-            if resumed is not None:
-                resumed.terminate()
-            else:
+            with rvisor.Client() as cleanup:
+                cleanup.terminate_sandbox(job_id)
+
+    def case_terminate_is_final() -> str:
+        """A terminated job is not started again under its id, by id or by handle (#2122),
+        whether or not it was snapshotted while it ran. Such a snapshot starts a new job."""
+        # Ids as create returned them: a handle's own id follows whatever a later read answers.
+        started: list[str] = []
+        client = rvisor.Client()
+        expected_over = "rvrp" if os.environ.get("RVISOR_RPC_URL", "").strip() else "http"
+
+        def create(image: rvisor.Image | rvisor.Snapshot | None, ready: bool | None) -> rvisor.Sandbox:
+            request_id = rvisor.generate_request_id()
+            try:
+                sb = rvisor.Sandbox(image=image, request_id=request_id, wait_ready=ready)
+            except Exception as create_error:
                 try:
-                    sb.terminate()
-                except Exception:
-                    pass
+                    started.append(rvisor.Sandbox(image=image, request_id=request_id, wait_ready=False).id)
+                except Exception as recovery_error:
+                    raise AssertionError(
+                        f"create {request_id} failed: {create_error}; recovery failed: {recovery_error}"
+                    ) from recovery_error
+                raise
+            started.append(sb.id)
+            return sb
+
+        def terminate(job_id: str) -> rvisor.SandboxInfo:
+            try:
+                client.terminate_sandbox(job_id, grace_ms=0)
+                final = client.wait_for_exit(job_id, timeout=10.0)
+            except Exception as exc:
+                raise AssertionError(f"could not terminate {job_id}: {exc}") from exc
+            if final.job_id != job_id or final.state != "exited" or final.exit is None:
+                raise AssertionError(f"expected {job_id} to have exited, got {final}")
+            return final
+
+        def lifecycle(info: rvisor.SandboxInfo) -> dict[str, object]:
+            return {
+                "job_id": info.job_id,
+                "state": info.state,
+                "exit": info.exit,
+                "worker_id": info.worker_id,
+                "attempt": info.attempt,
+                "epoch": info.epoch,
+                "last_snapshot": info.last_snapshot,
+            }
+
+        def refused(sb: rvisor.Sandbox, snapshotted: bool) -> list[str]:
+            job_id = sb.id
+            final = terminate(job_id)
+            before = lifecycle(final)
+            if (final.last_snapshot is not None) != snapshotted:
+                raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
+            ways = [
+                ("by id", lambda: rvisor.Sandbox.resume(job_id, wait_ready=wait_ready)),
+                ("by handle", lambda: sb.resume(wait_ready=wait_ready)),
+            ]
+            if snapshotted:
+                ways.append((
+                    "with its snapshot",
+                    lambda: rvisor.Sandbox.resume(
+                        job_id, manifest_digest=final.last_snapshot, wait_ready=wait_ready
+                    ),
+                ))
+            refusals = []
+            for how, resume in ways:
+                try:
+                    resumed = resume()
+                except rvisor.ApiError as exc:
+                    over = "rvrp" if exc.message.startswith("rvrp:") else "http"
+                    code = "failed_precondition" if expected_over == "rvrp" else "resume_conflict"
+                    if (over, exc.status, exc.code) != (expected_over, 409, code):
+                        raise AssertionError(
+                            f"resume {how} of {job_id}: expected 409/{code} over {expected_over}, "
+                            f"got {exc.status}/{exc.code} over {over}"
+                        ) from exc
+                    refusals.append(f"{exc.status}/{exc.code} {over}")
+                else:
+                    started.append(resumed.id)
+                    raise AssertionError(
+                        f"a terminated job (snapshotted={snapshotted}) was resumed {how}: "
+                        f"asked for {job_id}, got {resumed.id} in state {resumed.state}"
+                    )
+                after = lifecycle(client.get_sandbox(job_id))
+                for field, value in before.items():
+                    if after[field] != value:
+                        raise AssertionError(
+                            f"refused resume {how} changed {job_id} {field}: {value!r} -> {after[field]!r}"
+                        )
+            if len(refusals) != (3 if snapshotted else 2):
+                raise AssertionError(f"incomplete resume coverage for {job_id}: {refusals}")
+            return refusals
+
+        case_error = None
+        try:
+            plain = create(guest, wait_ready)
+            refusals = refused(plain, snapshotted=False)
+
+            kept = create(guest, wait_ready)
+            snap = kept.snapshot(mode=rvisor.SnapshotMode.FORK)
+            refusals += refused(kept, snapshotted=True)
+            clone = create(snap, True)
+            if clone.id in (plain.id, kept.id):
+                raise AssertionError(f"a clone of a terminated job's snapshot took its id: {clone.id}")
+            if clone.state != "running":
+                raise AssertionError(f"expected clone {clone.id} to be running, got {clone.state}")
+
+            # Terminating a paused sandbox ends it too: what was resumable no longer is.
+            paused = create(guest, wait_ready)
+            paused.pause()
+            refusals += refused(paused, snapshotted=True)
+            return (
+                f"terminated={plain.id},{kept.id},{paused.id}: {len(refusals)} resumes refused "
+                f"({', '.join(sorted(set(refusals)))}); "
+                f"the snapshot of {kept.id} starts {clone.id}"
+            )
+        except Exception as exc:
+            case_error = exc
+            raise
+        finally:
+            errors = []
+            for job_id in dict.fromkeys(started):
+                try:
+                    terminate(job_id)
+                except Exception as exc:
+                    errors.append(str(exc))
+            client.close()
+            if errors:
+                message = "cleanup failed: " + "; ".join(errors)
+                if case_error is not None:
+                    message = f"{type(case_error).__name__}: {case_error}; {message}"
+                raise AssertionError(message)
 
     def case_delete_snapshot_lifecycle() -> str:
-        with rvisor.Sandbox() as sb:
+        with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
             snap = sb.snapshot(mode=rvisor.SnapshotMode.FORK)
             with rvisor.Client.from_env() as client:
                 deleted = client.delete_snapshot(snap.manifest_digest)
@@ -1335,6 +1575,7 @@ def run_m3_tier(*, strict: bool) -> list[CaseResult]:
         ("snapshot_and_create_from_snapshot", case_snapshot_and_create_from_snapshot),
         ("fork_sandbox", case_fork_sandbox),
         ("stop_snapshot_and_resume", case_stop_snapshot_and_resume),
+        ("terminate_is_final", case_terminate_is_final),
         ("delete_snapshot_lifecycle", case_delete_snapshot_lifecycle),
     ]:
         results.append(_run_case("m3", name, fn, strict=strict))
@@ -1574,6 +1815,110 @@ class _ManagedDataServer:
                     self._proc.wait(timeout=2.0)
             self._proc = None
         self._tmpdir.cleanup()
+
+
+_FN_MODULE = """import time
+
+
+def work(x, nap=0.0):
+    time.sleep(nap)
+    return x * 2
+"""
+_FN_CALLER = """import json, sys, time, rvisor
+fn = rvisor.DeployedFunction(sys.argv[1], tenant_id=int(sys.argv[2]))
+start = time.monotonic()
+try:
+    r = fn.call(*json.loads(sys.argv[3]), _deadline=float(sys.argv[4]))
+    out = {"value": r.value, "job_id": r.job_id, "attempts": r.attempts}
+except rvisor.FunctionDeadlineError as exc:
+    out = {"deadline": str(exc)}
+out["seconds"] = time.monotonic() - start
+print(json.dumps(out))
+"""
+_FN_TENANT = 1
+
+
+def run_fn_tier(*, strict: bool, python_image: bool) -> list[CaseResult]:
+    """A deployed Python Function on a real stack: deployed by this process, called from fresh
+    ones. Needs the image alias `ubuntu` to hold Python and the SDK (`e2e/python_image.py`)."""
+    why = None
+    if not python_image:
+        why = "needs a stack whose `ubuntu` image holds Python and the SDK (e2e/python_image.py)"
+    elif not _safe_data_url():
+        why = "needs RVISOR_DATA_URL, the data service the stack's guests use"
+    if why:
+        return [CaseResult("fn", "deployed_function", "fail" if strict else "skip", 0.0, why)]
+
+    def call(name: str, args: list, deadline: float) -> dict:
+        """One call from a new Python process, as another program would make it."""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", _FN_CALLER, name, str(_FN_TENANT), json.dumps(args), str(deadline)],
+            capture_output=True, text=True, timeout=deadline + 60,
+            env={**os.environ, "PYTHONPATH": _SDK_SRC},
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"caller process exited {proc.returncode}: {proc.stderr[-400:]}")
+        return json.loads(proc.stdout)
+
+    def case_deployed_function() -> str:
+        client = rvisor.Client()
+        name = f"e2e-fn-{secrets.token_hex(4)}"
+        with rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "60"]) as probe:
+            res = probe.exec("/usr/bin/python3", "-c", "import rvisor.replica", env={"PYTHONPATH": "/app"})
+            if res.exit_code != 0:
+                raise AssertionError(f"the `ubuntu` image cannot import the SDK: {res.stderr[-200:]}")
+        with tempfile.TemporaryDirectory(prefix="rvisor-e2e-fn-") as tmp:
+            path = Path(tmp) / "e2e_fn_app.py"
+            path.write_text(_FN_MODULE, encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("e2e_fn_app", path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["e2e_fn_app"] = module
+            try:
+                spec.loader.exec_module(module)
+                pool = deploy_function(
+                    module.work, name=name, image="ubuntu", python="/usr/bin/python3", env={"PYTHONPATH": "/app"},
+                    tenant_id=_FN_TENANT, min_replicas=0, max_replicas=1,
+                )
+            finally:
+                sys.modules.pop("e2e_fn_app", None)
+        try:
+            status = client.get_function_status(name, tenant_id=_FN_TENANT)
+            before = sum(r.starting + r.ready for r in status.revisions)
+            if before != 0 or not pool.spec_digest:
+                raise AssertionError(f"expected no replica and a composed spec after deploy: {before}, {pool.spec_digest!r}")
+
+            cold = call(name, [21], 120.0)
+            if cold.get("value") != 42 or not cold.get("job_id"):
+                raise AssertionError(f"cold call: {cold}")
+            job = client.get_sandbox(cold["job_id"])
+            if job.state != "running":
+                raise AssertionError(f"the job that answered, {cold['job_id']}, is {job.state}")
+
+            warm = call(name, [4], 30.0)
+            if (warm.get("value"), warm.get("job_id")) != (8, cold["job_id"]):
+                raise AssertionError(f"warm call did not reuse the replica: {warm} after {cold}")
+            status = client.get_function_status(name, tenant_id=_FN_TENANT)
+            replicas = sum(r.starting + r.ready for r in status.revisions)
+            if replicas != 1:
+                raise AssertionError(f"expected one replica, the status says {replicas}")
+
+            late = call(name, [1, 30.0], 2.0)
+            if "deadline" not in late or not 1.9 <= late["seconds"] < 8.0:
+                raise AssertionError(f"a 30 s call with a 2 s deadline: {late}")
+            after = call(name, [5], 20.0)
+            if (after.get("value"), after.get("job_id")) != (10, cold["job_id"]) or after["seconds"] > 15.0:
+                raise AssertionError(f"the replica was not free after the deadline: {after}")
+            return (
+                f"job={cold['job_id']} cold={cold['seconds']:.2f}s warm={warm['seconds']:.3f}s "
+                f"deadline(2s)={late['seconds']:.2f}s next={after['seconds']:.3f}s"
+            )
+        finally:
+            try:
+                client.delete_function(name, tenant_id=_FN_TENANT)
+            finally:
+                client.close()
+
+    return [_run_case("fn", "deployed_function_cold_warm_deadline", case_deployed_function, strict=strict)]
 
 
 def run_data_tier(*, strict: bool) -> list[CaseResult]:
@@ -2956,6 +3301,8 @@ _CLIENT_ENV_KEYS = (
     "RVISOR_RPC_URL",
     "RVISOR_SPEC_DIGEST",
     "RVISOR_SHELL_SPEC_DIGEST",
+    "RVISOR_UBUNTU_IMAGE_ID",
+    "RVISOR_DATA_URL",
 )
 
 
@@ -3784,7 +4131,7 @@ def _format_runtime_table(rc: dict[str, Any]) -> str:
 
 
 _ALL_TIERS = ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "data", "compute", "perf")
-_NAMED_ONLY_TIERS = ("remote", "shell")
+_NAMED_ONLY_TIERS = ("remote", "shell", "fn")
 
 
 def _positive_int(raw: str) -> int:
@@ -3982,7 +4329,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "`--tier shell` / `--shell` with `--local-stack` requires `--worker real` or `--local-mode sim`"
         )
-    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "perf", "remote", "shell"))
+    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "perf", "remote", "shell", "fn"))
     needs_data = any(t in tiers for t in ("data", "compute"))
 
     mock_srv = None
@@ -4048,10 +4395,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             local_api_key = (
                 f"rvk_e2e_{secrets.token_hex(12)}"
-                if ("m5" in tiers or "net" in tiers or "rpc" in tiers or "remote" in tiers or "compute" in tiers)
+                if ("m5" in tiers or "net" in tiers or "rpc" in tiers or "remote" in tiers or "compute" in tiers or "fn" in tiers)
                 else None
             )
-            want_local_shell = bool(args.shell or args.ubuntu_tarball or ("shell" in tiers and args.local_mode != "sim"))
+            needs_guest_root = "shell" in tiers or ("m2" in tiers and args.worker != "null")
+            want_local_shell = bool(args.shell or args.ubuntu_tarball or (needs_guest_root and args.local_mode != "sim"))
             local_stack = _ManagedLocalStack(
                 rvisor_bin,
                 mode=args.local_mode,
@@ -4098,10 +4446,23 @@ def main(argv: list[str] | None = None) -> int:
             all_results.extend(run_rpc_tier(strict=args.strict, require_rpc=direct_real))
         if "frontend" in tiers:
             all_results.extend(run_frontend_tier(strict=args.strict))
+        ubuntu = bool(
+            (local_stack.ubuntu_image_id if local_stack else None)
+            or client_env.get("RVISOR_UBUNTU_IMAGE_ID")
+            or (not args.self_test and os.environ.get("RVISOR_UBUNTU_IMAGE_ID"))
+        )
         if "m2" in tiers:
-            all_results.extend(run_m2_tier(strict=args.strict))
+            all_results.extend(run_m2_tier(strict=args.strict, ubuntu=ubuntu))
         if "m3" in tiers:
-            all_results.extend(run_m3_tier(strict=args.strict))
+            all_results.extend(run_m3_tier(strict=args.strict, guest=guest, ubuntu=ubuntu))
+        if "fn" in tiers:
+            # The callers are other processes; they find the stack's data service as this one does.
+            data_url = (local_stack.data_url if local_stack else None) or client_env.get("RVISOR_DATA_URL")
+            if data_url and not args.self_test:
+                os.environ["RVISOR_DATA_URL"] = data_url
+            all_results.extend(
+                run_fn_tier(strict=args.strict, python_image=ubuntu and not args.self_test)
+            )
         if "m5" in tiers:
             all_results.extend(run_m5_tier(strict=args.strict))
         if "net" in tiers:

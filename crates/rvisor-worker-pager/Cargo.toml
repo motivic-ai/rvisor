@@ -13,6 +13,7 @@ rvisor-blob = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-infra-svid = { workspace = true }
 libc = { workspace = true }
+rustix = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 
@@ -21,6 +22,18 @@ signal-hook = { workspace = true }
 
 [dev-dependencies]
 rvisor-warden-volume = { workspace = true }
+
+[[bench]]
+name = "job_disk"
+harness = false
+
+[[bench]]
+name = "fill_unit"
+harness = false
+
+[[bench]]
+name = "lazy_disk"
+harness = false
 
 [lints]
 workspace = true

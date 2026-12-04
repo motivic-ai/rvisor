@@ -5,8 +5,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::panic::Location;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -15,30 +16,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{CONTROL_FRAME_MAGIC, WorkerSummary};
 use rvisor_infra_log::{
-    ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream,
-    stage_trace,
+    LogMtlsConnector, ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode,
+    handle_control_stream, handle_control_stream_mtls, stage_trace, validate_exit_result_for,
 };
+use rvisor_infra_membership::MembershipMtlsConnector;
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
-    DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, HostProbe,
-    JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinResponse, LeaderTerm,
-    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, PlacementRecord,
+    DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, FrameHeader,
+    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinResponse,
+    LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, PlacementRecord,
     RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
     ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
-    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
+    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage, format_worker_id,
     negotiate_protocol_version,
 };
 
 use crate::batch::{
     BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT, DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL,
     DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom, batch_promote_at,
-    discover_membership_shard_count, effective_batch_room_shards,
+    discover_membership_shard_count_with_mtls, effective_batch_room_shards,
 };
-use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
+use crate::diagnostics::{Diagnostics, write_lines};
+use crate::log_handle::{
+    ExitAppendResult, ExitWrite, LogHandle, PlacementAppendResult, RemoteLogHandle,
+};
 use crate::membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipWorkerBridge,
     MembershipWorkerSink,
 };
+use crate::mtls::{SchedulerMtlsConfig, SchedulerMtlsListener};
 use crate::plugin::{
     BatchDecisionTrace, BatchPlacementRequest, BatchPlacementResult, PluginError, PluginHost,
     PluginHostConfig, RecordedBatch, ShadowDiffReport, ShadowMetrics,
@@ -51,9 +57,11 @@ use crate::table::{
     DEFAULT_JOIN_SHAPE_CLASS, WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable,
 };
 use crate::wire::{
-    ACTIVE_FRAME_DEADLINE, HANDSHAKE_TIMEOUT, WorkerOutbound, read_leading_magic,
-    read_worker_frame_after_magic_deadline, read_worker_frame_polling, write_worker_frame_sync,
+    ACTIVE_FRAME_DEADLINE, HANDSHAKE_TIMEOUT, WorkerIo, WorkerOutbound, decode_worker_payload,
+    read_leading_magic, read_worker_frame_after_magic_deadline, read_worker_payload_polling,
+    write_worker_frame_sync,
 };
+use rvisor_infra_svid::SvidRoleKind;
 
 /// Default monotonic worker lease duration (30 seconds).
 pub const DEFAULT_LEASE_DURATION_MS: u64 = 30_000;
@@ -74,13 +82,28 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Maximum number of [`SpawnItem`]s packed into a single [`SpawnBatch`] frame
 /// so large backlogs never exceed [`rvisor_protocol::MAX_FRAME_PAYLOAD_LEN`].
 pub const MAX_SPAWN_BATCH_ITEMS: usize = 1024;
+/// Maximum outstanding exits and terminate replies per session.
+const MAX_EXIT_BATCH: usize = if cfg!(test) { 8 } else { 1024 };
+/// The frame types a session reads past without finishing its submitted exits. `WorkerMessage`
+/// keeps its wire numbers private; a test compares these with encoded frames.
+const EXIT_REPORT: u16 = 12;
+const TERMINATE_RESPONSE: u16 = 9;
 
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const EMBEDDED_POLL_WAIT_MS: u64 = 500;
 const REMOTE_POLL_WAIT_MS: u64 = 50;
 const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
-const SESSION_BACKLOG_FRAMES: usize = 4_096;
+/// The bytes of worker frames that may wait for session threads, over every connection the
+/// scheduler accepts: a connection's share is this over `max_connections`, 16 MiB at the
+/// default. While a worker's queued frames fit its share its reader goes on reading, so a
+/// renewal does not wait for the session thread through a burst of reports that long. An empty
+/// queue takes one frame larger than the share, so a connection holds at most the larger of
+/// its share and one frame.
+const SESSION_BACKLOG_TOTAL_BYTES: usize = 4 << 30;
+/// A wait this long on the path of a lease renewal is logged. A worker renews half way through
+/// its lease, so a few of these in a row are a worker that fences itself.
+const SLOW_RENEWAL_PATH: Duration = Duration::from_secs(1);
 /// Maximum number of refused job entries retained for [`SchedulerServer::refused_job_reason`]
 /// lookups so long-lived schedulers never grow memory unboundedly on repeated invalid creates.
 pub const MAX_REFUSED_JOBS_HISTORY: usize = 16_384;
@@ -182,6 +205,13 @@ pub struct SchedulerConfig {
     /// Cluster dataplane tunnel key issued to every joining worker (`None` draws a fresh
     /// 32-byte key from `/dev/urandom` at startup; must not be all zeros).
     pub tunnel_key: Option<[u8; 32]>,
+    /// Optional server-side SPIFFE X.509-SVID mTLS 1.3 configuration for `--listen`.
+    /// When `Some`, all inbound worker connections must authenticate via mTLS 1.3.
+    pub mtls: Option<SchedulerMtlsConfig>,
+    /// Optional outbound mTLS 1.3 connector for `LogMode::Remote` (`--log`).
+    pub log_mtls: Option<LogMtlsConnector>,
+    /// Optional outbound mTLS 1.3 connector for `--membership-addr` shard discovery.
+    pub membership_mtls: Option<MembershipMtlsConnector>,
 }
 
 impl fmt::Debug for SchedulerConfig {
@@ -205,6 +235,9 @@ impl fmt::Debug for SchedulerConfig {
                 "tunnel_key",
                 &self.tunnel_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("mtls", &self.mtls.is_some())
+            .field("log_mtls", &self.log_mtls.is_some())
+            .field("membership_mtls", &self.membership_mtls.is_some())
             .finish()
     }
 }
@@ -230,6 +263,9 @@ impl SchedulerConfig {
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
             tunnel_key: None,
+            mtls: None,
+            log_mtls: None,
+            membership_mtls: None,
         }
     }
 
@@ -251,6 +287,9 @@ impl SchedulerConfig {
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
             tunnel_key: None,
+            mtls: None,
+            log_mtls: None,
+            membership_mtls: None,
         }
     }
 
@@ -271,6 +310,9 @@ impl SchedulerConfig {
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
             tunnel_key: None,
+            mtls: None,
+            log_mtls: None,
+            membership_mtls: None,
         }
     }
 
@@ -389,6 +431,8 @@ pub enum SpawnBuildError {
     ImageBuildNonFreshMode(CreateMode),
     /// `JobKind::ImageBuild` create record carried a non-zero `manifest_digest`.
     ImageBuildManifestNotAllowed,
+    /// Job carried a [`JobRuntime`] unsupported for its job kind.
+    UnsupportedRuntime(JobRuntime),
 }
 
 impl fmt::Display for SpawnBuildError {
@@ -408,6 +452,11 @@ impl fmt::Display for SpawnBuildError {
                     "JobKind::ImageBuild cannot carry a manifest_digest (builds are never resumed or moved)"
                 )
             }
+            Self::UnsupportedRuntime(runtime) => write!(
+                f,
+                "unsupported runtime `{}` for this job kind",
+                runtime.as_str()
+            ),
         }
     }
 }
@@ -456,6 +505,9 @@ pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJ
 /// Validate that `req` can be scheduled and converted into a worker [`SpawnItem`].
 fn validate_create_request_for_placement(req: &JobCreateRequest) -> Result<(), SpawnBuildError> {
     validate_schedulable_kind(req.kind).map_err(SpawnBuildError::UnsupportedJobKind)?;
+    if !crate::stages::supports_runtime(req) {
+        return Err(SpawnBuildError::UnsupportedRuntime(req.runtime));
+    }
     if req.kind == JobKind::ImageBuild {
         if req.spec_digest == [0u8; 32] {
             return Err(SpawnBuildError::ImageBuildMissingSpec);
@@ -561,12 +613,16 @@ struct WorkerEntry {
     worker_id: WorkerId,
     identity: String,
     listen_addr: String,
+    tunnel_addr: String,
     probe: HostProbe,
     shape_class: ShapeClassId,
     locality: WorkerLocality,
     lease_term: LeaseTerm,
     lease_expires_at: Instant,
     draining: bool,
+    /// Per-connection wire frame sequence number of the latest accepted `LeaseRenewRequest`.
+    /// A `TelemetryBatch` read from the wire before that sequence must not overwrite `draining`.
+    last_renew_frame_seq: u64,
     outbound: Arc<WorkerOutbound>,
 }
 
@@ -594,6 +650,7 @@ impl WorkerEntry {
             worker_id: self.worker_id,
             identity: self.identity.clone(),
             listen_addr: self.listen_addr.clone(),
+            tunnel_addr: self.tunnel_addr.clone(),
             arch: self.probe.arch,
             lease_term: self.lease_term,
             total_cpu_millis: self.probe.total_cpu_millis,
@@ -719,7 +776,15 @@ impl DisconnectedRpcs {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+enum PlacementEvent {
+    Pass,
+    WaitReturned((Instant, &'static Location<'static>), bool),
+}
+
 struct SchedulerState {
+    diagnostics: Diagnostics,
     leader_term: LeaderTerm,
     shutdown: bool,
     workers: HashMap<WorkerId, WorkerEntry>,
@@ -733,6 +798,12 @@ struct SchedulerState {
     refused_jobs: HashMap<JobId, (u64, RefusalKind)>,
     refused_job_order: VecDeque<JobId>,
     pending_queue: VecDeque<JobId>,
+    #[cfg(test)]
+    pause_dispatches: Option<mpsc::Receiver<()>>,
+    #[cfg(test)]
+    placement_events: Option<mpsc::Sender<PlacementEvent>>,
+    /// When and where this state was last locked, for a lease renewal that had to wait for it.
+    taken: (Instant, &'static Location<'static>),
     batch_backlog: BatchBacklog,
     batch_room_shards: u16,
     batch_fill_after: Option<Instant>,
@@ -743,13 +814,15 @@ struct SchedulerState {
     exclusion_initial_backoff_ms: u64,
     exclusion_max_backoff_ms: u64,
     all_excluded_timeout_ms: u64,
+    exits_in_flight: HashSet<JobId>,
     pending_exits: HashMap<(JobId, PlacementEpoch), PendingExit>,
     pending_exit_order: VecDeque<(JobId, PlacementEpoch)>,
 }
 
 impl SchedulerState {
-    fn new(shard_id: ShardId, initial_leader_term: LeaderTerm) -> Self {
+    fn new(shard_id: ShardId, initial_leader_term: LeaderTerm, diagnostics: Diagnostics) -> Self {
         Self {
+            diagnostics,
             leader_term: initial_leader_term,
             shutdown: false,
             workers: HashMap::new(),
@@ -762,6 +835,11 @@ impl SchedulerState {
             refused_jobs: HashMap::new(),
             refused_job_order: VecDeque::new(),
             pending_queue: VecDeque::new(),
+            #[cfg(test)]
+            pause_dispatches: None,
+            #[cfg(test)]
+            placement_events: None,
+            taken: (Instant::now(), Location::caller()),
             batch_backlog: BatchBacklog::new(),
             batch_room_shards: 1,
             batch_fill_after: None,
@@ -772,6 +850,7 @@ impl SchedulerState {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            exits_in_flight: HashSet::new(),
             pending_exits: HashMap::new(),
             pending_exit_order: VecDeque::new(),
         }
@@ -876,7 +955,11 @@ impl SchedulerState {
     }
 
     fn earliest_pending_exit_retry(&self) -> Option<Instant> {
-        self.pending_exits.values().map(|e| e.retry_after).min()
+        self.pending_exits
+            .values()
+            .filter(|e| !self.exits_in_flight.contains(&e.record.job_id))
+            .map(|e| e.retry_after)
+            .min()
     }
 
     /// When the lease of session `(worker_id, lease_term)` ends; `None` once it has.
@@ -1010,6 +1093,9 @@ impl SchedulerState {
         }
         let mut out = Vec::new();
         for (at, job_id) in self.batch_backlog.window(MAX_SPAWN_BATCH_ITEMS) {
+            if self.exits_in_flight.contains(&job_id) {
+                continue;
+            }
             let Some(job) = self.jobs.get(&job_id) else {
                 self.batch_backlog.remove(at, job_id);
                 continue;
@@ -1122,6 +1208,14 @@ impl SchedulerState {
         Option<Instant>,
         Vec<(ExitRecord, String)>,
     ) {
+        #[cfg(test)]
+        if let Some(events) = &self.placement_events {
+            let _ = events.send(PlacementEvent::Pass);
+        }
+        #[cfg(test)]
+        if let Some(pause) = self.pause_dispatches.take() {
+            let _ = pause.recv_timeout(SLOW_RENEWAL_PATH);
+        }
         self.promote_due_batch_jobs(now);
         let queue_len = self.pending_queue.len();
         if (queue_len == 0 && self.batch_backlog.is_empty()) || self.workers.is_empty() {
@@ -1137,6 +1231,10 @@ impl SchedulerState {
             let Some(job_id) = self.pending_queue.pop_front() else {
                 break;
             };
+            if self.exits_in_flight.contains(&job_id) {
+                self.pending_queue.push_back(job_id);
+                continue;
+            }
             let Some(job) = self
                 .jobs
                 .get(&job_id)
@@ -1164,10 +1262,10 @@ impl SchedulerState {
                     } else {
                         unsupported_kind_refusals.load(Ordering::Relaxed)
                     };
-                    eprintln!(
-                        "rvisor-infra-scheduler: refusing job {}:{} in placement queue: {err} (total_unsupported_kind_refusals={count})",
-                        job_id.shard, job_id.sequence
-                    );
+                    self.diagnostics.send(format!(
+                        "rvisor-infra-scheduler: refusing job {} in placement queue: {err} (total_unsupported_kind_refusals={count})",
+                        job_id
+                    ));
                 }
                 continue;
             }
@@ -1212,6 +1310,8 @@ impl SchedulerState {
                                     attempt,
                                     exit_code: -1,
                                     exited_at_unix_ms: unix_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 },
                                 format!(
                                     "all live workers remained excluded for {}ms",
@@ -1268,6 +1368,7 @@ impl SchedulerState {
         self.worker_table.sync_soa_bytes();
 
         let mut dispatches = Vec::new();
+        let refreshed_gpus = self.refresh_gpu_jobs(&ready_jobs);
         for chunk in ready_jobs.chunks(MAX_SPAWN_BATCH_ITEMS) {
             self.place_candidates(
                 chunk,
@@ -1281,6 +1382,9 @@ impl SchedulerState {
         // pass dispatched nothing, so it takes nothing a waiting job could have used this pass.
         if dispatches.is_empty() && self.batch_fill_due(now) {
             let fill = self.batch_fill_candidates(membership_shards, now);
+            if !refreshed_gpus {
+                self.refresh_gpu_jobs(&fill);
+            }
             self.place_candidates(
                 &fill,
                 plugin_host,
@@ -1297,6 +1401,25 @@ impl SchedulerState {
         }
 
         (dispatches, earliest_retry, timed_out_exits)
+    }
+
+    fn refresh_gpu_jobs(&mut self, candidates: &[CandidateJob]) -> bool {
+        if !candidates.iter().any(|c| c.request.gpu_count > 0) {
+            return false;
+        }
+        self.worker_table.gpu_jobs.clear();
+        for job in self.jobs.values() {
+            if job.request.gpu_count > 0
+                && let Some(active) = &job.active_placement
+            {
+                self.worker_table
+                    .gpu_jobs
+                    .entry(active.worker_id)
+                    .or_default()
+                    .push((job.request.gpu_kind, job.request.gpu_count));
+            }
+        }
+        true
     }
 
     fn place_candidates(
@@ -1323,9 +1446,24 @@ impl SchedulerState {
 
         for (cand, decision) in chunk.iter().zip(result.decisions) {
             let target = decision.worker_id.and_then(|worker_id| {
-                self.workers
-                    .get(&worker_id)
-                    .map(|w| (worker_id, w.lease_term, Arc::clone(&w.outbound)))
+                let worker = self.workers.get(&worker_id)?;
+                // Membership can advertise a replacement before its spawn session connects.
+                if crate::stages::check_runtime(
+                    cand.request.runtime,
+                    worker.probe.vivid,
+                    worker.probe.vivid_partial_restore,
+                )
+                .is_err()
+                {
+                    self.exclude_worker_for_job(
+                        cand.job_id,
+                        worker_id,
+                        ExclusionKind::Transient,
+                        now,
+                    );
+                    return None;
+                }
+                Some((worker_id, worker.lease_term, Arc::clone(&worker.outbound)))
             });
             let Some((worker_id, lease_term, outbound)) = target else {
                 // Keep in queue for future worker joins or capacity releases without
@@ -1361,10 +1499,10 @@ impl SchedulerState {
                         } else {
                             unsupported_kind_refusals.load(Ordering::Relaxed)
                         };
-                        eprintln!(
-                            "rvisor-infra-scheduler: refusing job {}:{} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
-                            cand.job_id.shard, cand.job_id.sequence
-                        );
+                        self.diagnostics.send(format!(
+                            "rvisor-infra-scheduler: refusing job {} in dispatch build: {err} (total_unsupported_kind_refusals={count})",
+                            cand.job_id
+                        ));
                     }
                     continue;
                 }
@@ -1374,6 +1512,13 @@ impl SchedulerState {
                 cpu_millis: cand.request.cpu_millis,
                 memory_mib: cand.request.memory_mib,
             };
+            if cand.request.gpu_count > 0 {
+                self.worker_table
+                    .gpu_jobs
+                    .entry(worker_id)
+                    .or_default()
+                    .push((cand.request.gpu_kind, cand.request.gpu_count));
+            }
             let res_seq = self.reservations.record(
                 worker_id,
                 cand.job_id,
@@ -1404,8 +1549,16 @@ impl SchedulerState {
                 control_endpoint: None,
             });
 
-            let placement_record =
-                PlacementRecord::assigned(cand.job_id, worker_id, attempt, epoch, 0, 0);
+            let placement_record = PlacementRecord::assigned(
+                cand.job_id,
+                worker_id,
+                attempt,
+                epoch,
+                // Keep the unset marker for an invalid id from outside log admission.
+                cand.job_id.private_network_id().unwrap_or(0),
+                0,
+                unix_now_ms(),
+            );
 
             dispatches.push(DispatchItem {
                 job_id: cand.job_id,
@@ -1445,10 +1598,23 @@ impl CandidateJob {
 }
 
 struct SchedulerShared {
+    diagnostics: Diagnostics,
+    #[cfg(test)]
+    stall_started: Option<mpsc::Sender<Instant>>,
+    #[cfg(test)]
+    before_session_decode: Option<Box<dyn Fn(u64) + Send + Sync>>,
+    #[cfg(test)]
+    cancel_wait_deadline: Option<Box<dyn Fn(Instant) -> Instant + Send + Sync>>,
+    #[cfg(test)]
+    pipeline_event: Option<Box<dyn Fn(PipelineEvent) + Send + Sync>>,
+    #[cfg(test)]
+    fail_finisher_start: bool,
+    serial_exits: AtomicBool,
     lease_duration_ms: u64,
     fence_margin_ms: u64,
     telemetry_interval_ms: u32,
     max_connections: usize,
+    session_backlog_bytes: usize,
     tunnel_key: [u8; 32],
     log: LogHandle,
     plugin_host: PluginHost,
@@ -1467,8 +1633,61 @@ struct SchedulerShared {
 }
 
 impl SchedulerShared {
+    #[track_caller]
     fn lock_state(&self) -> MutexGuard<'_, SchedulerState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.taken = (Instant::now(), Location::caller());
+        state
+    }
+
+    #[track_caller]
+    fn after_exits<'a>(
+        &self,
+        mut state: MutexGuard<'a, SchedulerState>,
+        blocked: impl Fn(&SchedulerState) -> Option<JobId>,
+    ) -> MutexGuard<'a, SchedulerState> {
+        while !state.shutdown
+            && !state.exits_in_flight.is_empty()
+            && let Some(_id) = blocked(&state)
+        {
+            #[cfg(test)]
+            self.pipeline_event(PipelineEvent::Fenced(_id));
+            state = self
+                .commit_cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+            state.taken = (Instant::now(), Location::caller());
+        }
+        state
+    }
+
+    fn after_exit<'a>(
+        &self,
+        state: MutexGuard<'a, SchedulerState>,
+        job: JobId,
+    ) -> MutexGuard<'a, SchedulerState> {
+        self.after_exits(state, |s| s.exits_in_flight.contains(&job).then_some(job))
+    }
+
+    fn after_worker_exits(
+        &self,
+        worker: WorkerId,
+        lease_matches: impl Fn(LeaseTerm) -> bool,
+    ) -> MutexGuard<'_, SchedulerState> {
+        self.after_exits(self.lock_state(), |s| {
+            s.exits_in_flight.iter().copied().find(|id| {
+                s.jobs
+                    .get(id)
+                    .and_then(|j| j.active_placement.as_ref())
+                    .is_some_and(|a| a.worker_id == worker && lease_matches(a.lease_term))
+            })
+        })
+    }
+
+    fn report_slow_placement(&self, (held, dispatches, pending): (Duration, usize, usize)) {
+        self.diagnostics.send(format!(
+            "rvisor-infra-scheduler: a placement pass held the scheduler's state for {held:?} ({dispatches} dispatches, {pending} jobs pending)"
+        ));
     }
 
     fn next_correlation_id(&self) -> u64 {
@@ -1493,15 +1712,20 @@ impl SchedulerShared {
         let mut batches: Vec<WorkerBatch> = Vec::new();
         let mut updated_workers: HashSet<WorkerId> = HashSet::new();
 
-        for dispatch in dispatches {
-            let attempt = dispatch.placement_record.attempt;
-            let epoch = dispatch.placement_record.epoch;
-
-            // Pre-commit re-validation: verify under state mutex that this dispatch is
-            // still the active committing placement and the target worker's lease is live.
-            let pre_valid = {
-                let mut state = self.lock_state();
-                let now = Instant::now();
+        // Pre-commit re-validation: verify under one state lock pass that each dispatch is
+        // still the active committing placement and the target worker's lease is live.
+        let mut valid_dispatches: Vec<DispatchItem> = Vec::with_capacity(dispatches.len());
+        let mut rollback_summaries: Vec<WorkerSummary> = Vec::new();
+        {
+            let mut state = self.lock_state();
+            if state.shutdown {
+                return;
+            }
+            let now = Instant::now();
+            let mut any_rolled_back = false;
+            for dispatch in dispatches {
+                let attempt = dispatch.placement_record.attempt;
+                let epoch = dispatch.placement_record.epoch;
                 let ok = !state.shutdown
                     && state.jobs.get(&dispatch.job_id).is_some_and(|j| {
                         j.active_placement.as_ref().is_some_and(|a| {
@@ -1517,8 +1741,10 @@ impl SchedulerShared {
                             && !w.draining
                             && now < w.lease_expires_at
                     });
-                if !ok {
-                    let summary = rollback_failed_commit_locked(
+                if ok {
+                    valid_dispatches.push(dispatch);
+                } else {
+                    if let Some(s) = rollback_failed_commit_locked(
                         &mut state,
                         dispatch.job_id,
                         dispatch.worker_id,
@@ -1526,32 +1752,47 @@ impl SchedulerShared {
                         attempt,
                         epoch,
                         RollbackAction::RestoreWithoutBackoff,
-                    );
-                    self.commit_cv.notify_all();
-                    if !state.shutdown {
-                        self.placement_cv.notify_all();
+                    ) {
+                        rollback_summaries.push(s);
                     }
-                    drop(state);
-                    if let Some(s) = summary {
-                        let _ = self.log.register_worker(s);
-                    }
-                    false
-                } else {
-                    true
+                    any_rolled_back = true;
                 }
-            };
-            if !pre_valid {
-                continue;
             }
+            if any_rolled_back {
+                self.commit_cv.notify_all();
+                if !state.shutdown {
+                    self.placement_cv.notify_all();
+                }
+            }
+        }
+        for s in rollback_summaries {
+            let _ = self.log.register_worker(s);
+        }
+        if valid_dispatches.is_empty() {
+            return;
+        }
 
-            match self
-                .log
-                .append_placement(dispatch.leader_term, dispatch.placement_record)
-            {
+        let placement_inputs: Vec<(LeaderTerm, PlacementRecord)> = valid_dispatches
+            .iter()
+            .map(|d| (d.leader_term, d.placement_record))
+            .collect();
+        let mut placement_results = self.log.append_placements(placement_inputs).into_iter();
+
+        for dispatch in valid_dispatches {
+            let append_res = placement_results.next().unwrap_or_else(|| {
+                PlacementAppendResult::Error("missing placement append result".into())
+            });
+            let attempt = dispatch.placement_record.attempt;
+            let epoch = dispatch.placement_record.epoch;
+
+            match append_res {
                 PlacementAppendResult::Committed(outcome) => {
                     stage_trace::emit("placed", dispatch.job_id);
                     let should_send = {
                         let mut state = self.lock_state();
+                        if state.shutdown {
+                            return;
+                        }
                         let now = Instant::now();
                         let mut send = false;
                         if let Some(job) = state.jobs.get_mut(&dispatch.job_id)
@@ -1730,6 +1971,9 @@ impl SchedulerShared {
         action: RollbackAction,
     ) -> Option<WorkerSummary> {
         let mut state = self.lock_state();
+        if state.shutdown {
+            return None;
+        }
         let summary = rollback_failed_commit_locked(
             &mut state, job_id, worker_id, lease_term, attempt, epoch, action,
         );
@@ -1879,6 +2123,7 @@ impl Drop for SocketRegistryGuard {
 pub struct SchedulerServer {
     addr: SocketAddr,
     shared: Arc<SchedulerShared>,
+    diagnostic_thread: Option<JoinHandle<()>>,
     accept_thread: Option<JoinHandle<()>>,
     poller_thread: Option<JoinHandle<()>>,
     placer_thread: Option<JoinHandle<()>>,
@@ -1986,7 +2231,7 @@ impl SchedulerServer {
                     .map_err(|e| io::Error::other(format!("failed to open shard log: {e}")))?;
                 let shared_log = SharedShardLog::new(shard_log);
                 let (sid, term, _) = shared_log.ping();
-                (LogHandle::Embedded(shared_log), sid, term)
+                (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::EmbeddedInMemory {
                 shard_id,
@@ -1995,15 +2240,19 @@ impl SchedulerServer {
                 let shard_log = ShardLog::in_memory(shard_id, leader_term);
                 let shared_log = SharedShardLog::new(shard_log);
                 let (sid, term, _) = shared_log.ping();
-                (LogHandle::Embedded(shared_log), sid, term)
+                (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::EmbeddedShared(shared_log) => {
                 let (sid, term, _) = shared_log.ping();
-                (LogHandle::Embedded(shared_log), sid, term)
+                (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::Remote { addr } => {
-                let (remote, (sid, term, _)) = RemoteLogHandle::connect(&addr)?;
-                (LogHandle::Remote(remote), sid, term)
+                let (remote, (sid, term, _)) = if let Some(log_mtls) = config.log_mtls {
+                    RemoteLogHandle::connect_with_mtls(&addr, log_mtls)?
+                } else {
+                    RemoteLogHandle::connect(&addr)?
+                };
+                (LogHandle::remote(remote), sid, term)
             }
         };
 
@@ -2013,28 +2262,41 @@ impl SchedulerServer {
         let listener = bind_tcp_fast(&config.listen)?;
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
+        let accept_listener = if let Some(mtls_cfg) = config.mtls {
+            let mtls_listener =
+                SchedulerMtlsListener::from_listener(listener, mtls_cfg).map_err(|e| {
+                    io::Error::other(format!("failed to initialize scheduler mTLS listener: {e}"))
+                })?;
+            AcceptListener::Mtls(Arc::new(mtls_listener))
+        } else {
+            AcceptListener::Plain(listener)
+        };
 
         let membership_addrs = config.membership_addrs;
+        let membership_mtls = config.membership_mtls;
         let probe_limit = DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT.max(shard_id.saturating_add(1));
         let mut preferred_leader = 0usize;
         let initial_membership_shards = if membership_addrs.is_empty() {
             0
         } else {
-            discover_membership_shard_count(
+            discover_membership_shard_count_with_mtls(
                 &membership_addrs,
                 &mut preferred_leader,
                 DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
                 probe_limit,
+                membership_mtls.as_ref(),
             )
             .unwrap_or(0)
         };
 
+        let (diagnostics, lines) = Diagnostics::channel();
+        let log_handle = log_handle.with_diagnostics(diagnostics.clone());
         let mut initial_state = SchedulerState {
             batch_room_shards: config.batch_room_shards.max(1),
             exclusion_initial_backoff_ms: config.exclusion_initial_backoff_ms,
             exclusion_max_backoff_ms: config.exclusion_max_backoff_ms,
             all_excluded_timeout_ms: config.all_excluded_timeout_ms,
-            ..SchedulerState::new(shard_id, initial_leader_term)
+            ..SchedulerState::new(shard_id, initial_leader_term, diagnostics.clone())
         };
 
         // Reload worker identities and currently `Placed`/`Running` jobs from the log so a
@@ -2100,11 +2362,25 @@ impl SchedulerServer {
             }
         }
 
+        let dropped = Arc::clone(&diagnostics.dropped);
         let shared = Arc::new(SchedulerShared {
+            diagnostics,
+            #[cfg(test)]
+            stall_started: None,
+            #[cfg(test)]
+            before_session_decode: None,
+            #[cfg(test)]
+            cancel_wait_deadline: None,
+            #[cfg(test)]
+            pipeline_event: None,
+            #[cfg(test)]
+            fail_finisher_start: false,
+            serial_exits: AtomicBool::new(false),
             lease_duration_ms: config.lease_duration_ms,
             fence_margin_ms: config.fence_margin_ms,
             telemetry_interval_ms: config.telemetry_interval_ms,
             max_connections: config.max_connections,
+            session_backlog_bytes: SESSION_BACKLOG_TOTAL_BYTES / config.max_connections,
             tunnel_key,
             log: log_handle,
             plugin_host,
@@ -2149,7 +2425,7 @@ impl SchedulerServer {
         let accept_shared = Arc::clone(&shared);
         let accept_thread = match thread::Builder::new()
             .name("rvisor-sched-accept".into())
-            .spawn(move || run_accept_loop(listener, accept_shared))
+            .spawn(move || run_accept_loop(accept_listener, accept_shared))
         {
             Ok(h) => h,
             Err(err) => {
@@ -2170,6 +2446,7 @@ impl SchedulerServer {
                     run_membership_shard_discovery(
                         discovery_shared,
                         membership_addrs,
+                        membership_mtls,
                         preferred_leader,
                         probe_limit,
                     )
@@ -2185,7 +2462,8 @@ impl SchedulerServer {
             }
         };
 
-        Ok(Self {
+        let mut server = Self {
+            diagnostic_thread: None,
             addr: local_addr,
             shared,
             accept_thread: Some(accept_thread),
@@ -2193,12 +2471,24 @@ impl SchedulerServer {
             placer_thread: Some(placer_thread),
             shard_discovery_thread,
             membership_bridge: Mutex::new(None),
-        })
+        };
+        server.diagnostic_thread = Some(
+            thread::Builder::new()
+                .name("rvisor-sched-diagnostics".into())
+                .spawn(move || write_lines(lines, &dropped, |line| io::stderr().write_fmt(line)))?,
+        );
+        Ok(server)
     }
 
     /// Return the bound TCP listener address (resolved when bound to port `0`).
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Select serial exit handling for benchmark sessions started after this call.
+    #[doc(hidden)]
+    pub fn set_serial_exits(&self, serial: bool) {
+        self.shared.serial_exits.store(serial, Ordering::Release);
     }
 
     /// Access the colocated [`SharedShardLog`] when running in embedded log mode.
@@ -2397,7 +2687,7 @@ impl SchedulerServer {
     /// `NoCapacity` exclusions when capacity frees up (`Issue #521`), and reconciling
     /// stale prior-term placements when a rejoined worker reports zero active jobs (`Issue #520`).
     pub fn apply_telemetry(&self, batch: WorkerTelemetryBatch) -> TelemetryReconcileOutcome {
-        apply_telemetry_internal(&self.shared, batch, 0)
+        apply_telemetry_internal(&self.shared, batch, 0, None)
     }
 
     /// Reconcile a live worker's reported active `(job_id, epoch)` set against this
@@ -2416,12 +2706,15 @@ impl SchedulerServer {
         active_jobs: &[(JobId, PlacementEpoch)],
     ) -> usize {
         let active_set: HashSet<(JobId, PlacementEpoch)> = active_jobs.iter().copied().collect();
-        let stale_exits: Vec<(ExitRecord, Option<String>)> = {
-            let mut state = self.shared.lock_state();
-            if !state
-                .workers
-                .get(&worker_id)
-                .is_some_and(|w| w.lease_term == lease_term)
+        let stale_exits = {
+            let mut state = self
+                .shared
+                .after_worker_exits(worker_id, |term| term < lease_term);
+            if state.shutdown
+                || !state
+                    .workers
+                    .get(&worker_id)
+                    .is_some_and(|w| w.lease_term == lease_term)
             {
                 return 0;
             }
@@ -2447,20 +2740,22 @@ impl SchedulerServer {
                     let rec = placement_exit(job_id, a, reason);
                     let msg = (reason == ExitReason::Failed).then(|| {
                         format!(
-                            "worker {worker_id} rejoined under lease {} without job {}:{}",
-                            lease_term.0, job_id.shard, job_id.sequence
+                            "worker {} rejoined under lease {} without job {}",
+                            format_worker_id(worker_id),
+                            lease_term.0,
+                            job_id
                         )
                     });
                     job.exiting = true;
                     exits.push((rec, msg));
                 }
             }
-            exits
+            claim_scheduler_exits(&self.shared, &mut state, exits)
         };
 
         let count = stale_exits.len();
-        for (rec, msg) in stale_exits {
-            submit_scheduler_exit(&self.shared, rec, msg);
+        for (flight, rec, msg) in stale_exits {
+            commit_exit(flight, rec, msg, false);
         }
         count
     }
@@ -2596,6 +2891,7 @@ impl SchedulerServer {
             // Gate behind any in-flight `append_placement` so we never race between
             // `prepare_dispatches` and `execute_dispatches`.
             loop {
+                state = self.shared.after_exit(state, job_id);
                 if state.shutdown {
                     return Ok(CancelPlacementOutcome::TimedOutLeaseLive);
                 }
@@ -2617,6 +2913,7 @@ impl SchedulerServer {
                     .wait_timeout(state, call_deadline.saturating_duration_since(now))
                     .unwrap_or_else(|e| e.into_inner());
                 state = next;
+                state.taken = (Instant::now(), Location::caller());
             }
 
             let now = Instant::now();
@@ -2736,6 +3033,13 @@ impl SchedulerServer {
                     .enqueue(&WorkerMessage::CancelRequest(req), corr)
                     .is_ok();
 
+                #[cfg(test)]
+                let lease_expires_at =
+                    if send_ok && let Some(hook) = &self.shared.cancel_wait_deadline {
+                        hook(lease_expires_at)
+                    } else {
+                        lease_expires_at
+                    };
                 let wait_deadline = call_deadline.min(lease_expires_at);
                 let status = if send_ok {
                     slot.wait_until(wait_deadline, &self.shared.stop)
@@ -2795,7 +3099,10 @@ impl SchedulerServer {
         outcome: CancelPlacementOutcome,
     ) -> CancelPlacementOutcome {
         let (requeued, summary) = {
-            let mut state = self.shared.lock_state();
+            let mut state = self.shared.after_exit(self.shared.lock_state(), job_id);
+            if state.shutdown {
+                return CancelPlacementOutcome::TimedOutLeaseLive;
+            }
             if outcome == CancelPlacementOutcome::LeaseExpiredAndRequeued
                 && state
                     .session_lease_expires_at(worker_id, lease_term)
@@ -2907,7 +3214,10 @@ impl SchedulerServer {
     ) -> Result<Option<TerminateResponse>, String> {
         let corr = self.shared.next_correlation_id();
         let (worker_id, worker_lease_term, outbound, req, slot) = {
-            let mut state = self.shared.lock_state();
+            let mut state = self.shared.after_exit(self.shared.lock_state(), job_id);
+            if state.shutdown {
+                return Ok(None);
+            }
             let leader_term = state.leader_term;
             let Some(active) = state
                 .jobs
@@ -3005,6 +3315,11 @@ impl SchedulerServer {
                 break;
             }
         }
+        drop(count);
+        if let Some(handle) = self.diagnostic_thread.take() {
+            self.shared.diagnostics.stop();
+            let _ = handle.join();
+        }
     }
 }
 
@@ -3031,6 +3346,7 @@ fn wait_until_deadline_or_stop(deadline: Instant, stop: &AtomicBool) {
 fn run_membership_shard_discovery(
     shared: Arc<SchedulerShared>,
     addrs: Vec<SocketAddr>,
+    membership_mtls: Option<MembershipMtlsConnector>,
     mut preferred_leader: usize,
     probe_limit: u16,
 ) {
@@ -3042,11 +3358,12 @@ fn run_membership_shard_discovery(
         if shared.is_shutdown() {
             break;
         }
-        if let Some(count) = discover_membership_shard_count(
+        if let Some(count) = discover_membership_shard_count_with_mtls(
             &addrs,
             &mut preferred_leader,
             DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
             probe_limit,
+            membership_mtls.as_ref(),
         ) {
             let prev = shared.membership_shard_count.swap(count, Ordering::AcqRel);
             if prev != count {
@@ -3109,9 +3426,30 @@ fn stop_shared(shared: &SchedulerShared) {
     rpcs.notify_all();
 }
 
-fn run_accept_loop(listener: TcpListener, shared: Arc<SchedulerShared>) {
+enum AcceptListener {
+    Plain(TcpListener),
+    Mtls(Arc<SchedulerMtlsListener>),
+}
+
+impl AcceptListener {
+    fn tcp_listener(&self) -> &TcpListener {
+        match self {
+            Self::Plain(listener) => listener,
+            Self::Mtls(mtls) => mtls.listener(),
+        }
+    }
+
+    fn mtls(&self) -> Option<Arc<SchedulerMtlsListener>> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Mtls(mtls) => Some(Arc::clone(mtls)),
+        }
+    }
+}
+
+fn run_accept_loop(listener: AcceptListener, shared: Arc<SchedulerShared>) {
     while !shared.is_shutdown() {
-        match listener.accept() {
+        match listener.tcp_listener().accept() {
             Ok((stream, _peer)) => {
                 if shared.is_shutdown() {
                     break;
@@ -3128,13 +3466,14 @@ fn run_accept_loop(listener: TcpListener, shared: Arc<SchedulerShared>) {
 
                 let conn_shared = Arc::clone(&shared);
                 let conn_slots = Arc::clone(&shared.active_connections);
+                let conn_mtls = listener.mtls();
                 let spawn_res = thread::Builder::new()
                     .name("rvisor-sched-conn".into())
                     .spawn(move || {
                         let _slot = ConnSlotGuard {
                             active_connections: conn_slots,
                         };
-                        handle_accepted_stream(stream, conn_shared);
+                        handle_accepted_stream_with_mtls(stream, conn_mtls, conn_shared);
                     });
                 if spawn_res.is_err() {
                     let (lock, cv) = &*shared.active_connections;
@@ -3157,17 +3496,26 @@ fn run_accept_loop(listener: TcpListener, shared: Arc<SchedulerShared>) {
     }
 }
 
-fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
-    if stream.set_nonblocking(false).is_err() {
+#[cfg(test)]
+fn handle_accepted_stream(tcp: TcpStream, shared: Arc<SchedulerShared>) {
+    handle_accepted_stream_with_mtls(tcp, None, shared);
+}
+
+fn handle_accepted_stream_with_mtls(
+    tcp: TcpStream,
+    mtls: Option<Arc<SchedulerMtlsListener>>,
+    shared: Arc<SchedulerShared>,
+) {
+    if tcp.set_nonblocking(false).is_err() {
         return;
     }
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(ACTIVE_FRAME_DEADLINE));
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_write_timeout(Some(ACTIVE_FRAME_DEADLINE));
 
     // Register socket immediately so `stop_shared()` can shut down silent or stalled
-    // pre-handshake and RVSC peers cleanly.
+    // pre-handshake (including TLS 1.3 handshake) and RVSC peers cleanly.
     let sock_id = shared.next_sock_id.fetch_add(1, Ordering::Relaxed);
-    let Ok(reg_clone) = stream.try_clone() else {
+    let Ok(reg_clone) = tcp.try_clone() else {
         return;
     };
     {
@@ -3186,6 +3534,18 @@ fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
         return;
     }
 
+    let (mut stream, verified_peer) = match mtls {
+        Some(ref mtls_listener) => match mtls_listener.accept_stream(tcp) {
+            Ok((tls_stream, peer)) => (WorkerIo::Mtls(Box::new(tls_stream)), Some(peer)),
+            Err(_) => return,
+        },
+        None => (WorkerIo::Plain(tcp), None),
+    };
+
+    if shared.is_shutdown() {
+        return;
+    }
+
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let Ok(Some(magic)) = read_leading_magic(&mut stream, &shared.stop, Some(handshake_deadline))
     else {
@@ -3193,17 +3553,136 @@ fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
     };
 
     if magic == FRAME_MAGIC {
+        if let Some(peer) = &verified_peer
+            && peer.role != SvidRoleKind::Worker
+        {
+            return;
+        }
         handle_worker_connection(stream, shared, handshake_deadline);
     } else if magic == CONTROL_FRAME_MAGIC
         && let Some(shared_log) = shared.log.embedded()
     {
-        let _ = handle_control_stream(stream, true, shared_log);
+        if let Some(peer) = &verified_peer
+            && !matches!(
+                peer.role,
+                SvidRoleKind::Api
+                    | SvidRoleKind::Scheduler
+                    | SvidRoleKind::Autoscaler
+                    | SvidRoleKind::Log
+            )
+        {
+            return;
+        }
+        match stream {
+            WorkerIo::Plain(plain_tcp) => {
+                let _ = handle_control_stream(plain_tcp, true, shared_log);
+            }
+            WorkerIo::Mtls(tls_stream) => {
+                let _ = handle_control_stream_mtls(*tls_stream, true, shared_log);
+            }
+        }
     }
     // In standalone `--log` mode or on unrecognized magic, drop stream cleanly.
 }
 
+/// A worker frame as it waits for its session thread: its per-connection wire sequence number
+/// paired with undecoded wire bytes, so that what it holds is its wire bytes and not whatever
+/// those decode to.
+type QueuedFrame = (u64, FrameHeader, Vec<u8>);
+
+fn queued_bytes(payload: &Vec<u8>) -> usize {
+    size_of::<QueuedFrame>() + payload.capacity()
+}
+
+/// The bytes of one worker's frames that wait for its session thread. The frames are in an
+/// unbounded channel, which allocates as it fills; `budget` is its bound, but for one frame
+/// larger than it in an empty queue.
+struct SessionBacklog {
+    budget: usize,
+    bytes: Mutex<usize>,
+    room: Condvar,
+}
+
+impl SessionBacklog {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            bytes: Mutex::new(0),
+            room: Condvar::new(),
+        }
+    }
+
+    /// Counts a frame that fits the budget, or that is alone in the queue.
+    fn count(&self, bytes: &mut usize, frame: usize) -> bool {
+        let room = *bytes == 0 || bytes.saturating_add(frame) <= self.budget;
+        if room {
+            *bytes += frame;
+        }
+        room
+    }
+
+    fn try_add(&self, frame: usize) -> bool {
+        self.count(
+            &mut self.bytes.lock().unwrap_or_else(|e| e.into_inner()),
+            frame,
+        )
+    }
+
+    /// Waits for room and counts the frame; false, with nothing counted, once `go_on` is.
+    fn add(&self, frame: usize, go_on: impl Fn() -> bool) -> bool {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.count(&mut bytes, frame) {
+            if !go_on() {
+                return false;
+            }
+            bytes = self
+                .room
+                .wait_timeout(bytes, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    fn remove(&self, frame: usize) {
+        *self.bytes.lock().unwrap_or_else(|e| e.into_inner()) -= frame;
+        self.room.notify_one();
+    }
+}
+
+fn next_session_frame(
+    rx: &mpsc::Receiver<QueuedFrame>,
+    backlog: &SessionBacklog,
+) -> Option<QueuedFrame> {
+    let (frame_seq, hdr, payload) = rx.recv().ok()?;
+    backlog.remove(queued_bytes(&payload));
+    Some((frame_seq, hdr, payload))
+}
+
+/// What one worker's reader has waited for room in a full session backlog since the last
+/// renewal it read: a steadily full backlog slows the reader to the session thread's pace
+/// without any one hand-off being slow.
+#[derive(Default)]
+struct BacklogWait {
+    waited: Duration,
+    frames: u64,
+}
+
+impl BacklogWait {
+    fn add(&mut self, waited: Duration) {
+        self.waited += waited;
+        self.frames += 1;
+    }
+
+    /// At a renewal: the frames and the wait to report, if any. The sum starts again.
+    fn take(&mut self) -> Option<(u64, Duration)> {
+        let Self { waited, frames } = std::mem::take(self);
+        (waited >= SLOW_RENEWAL_PATH).then_some((frames, waited))
+    }
+}
+
 fn handle_worker_connection(
-    mut stream: TcpStream,
+    mut stream: WorkerIo,
     shared: Arc<SchedulerShared>,
     handshake_deadline: Instant,
 ) {
@@ -3223,6 +3702,16 @@ fn handle_worker_connection(
     else {
         return;
     };
+
+    // 2b. Validate tunnel_addr before registering: non-empty values must parse as a socket
+    //     address with a non-unspecified IP and a non-zero port so peers can send traffic to it.
+    if let Err(msg) = rvisor_infra_membership::validate_tunnel_addr(&join_req.tunnel_addr) {
+        shared.diagnostics.send(format!(
+            "rvisor-infra-scheduler: refusing worker join (identity={:?}): {msg}",
+            join_req.identity
+        ));
+        return;
+    }
 
     // 3. Check shutdown & assign unique non-zero WorkerId + strictly monotonic LeaseTerm
     //    WITHOUT publishing to `state.workers` or evicting any older connection yet.
@@ -3279,11 +3768,14 @@ fn handle_worker_connection(
         return;
     }
 
-    let Ok(write_half) = stream.try_clone() else {
+    let Ok((mut read_half, write_half)) = stream.into_split() else {
         return;
     };
-    let Ok((outbound, writer_handle)) = WorkerOutbound::spawn(write_half, negotiated_version)
-    else {
+    let Ok((outbound, writer_handle)) = WorkerOutbound::spawn_io_with_diagnostics(
+        write_half,
+        negotiated_version,
+        Some(shared.diagnostics.clone()),
+    ) else {
         return;
     };
 
@@ -3333,12 +3825,14 @@ fn handle_worker_connection(
                 worker_id,
                 identity: join_req.identity,
                 listen_addr: join_req.listen_addr,
+                tunnel_addr: join_req.tunnel_addr,
                 probe: join_req.probe,
                 shape_class,
                 locality,
                 lease_term,
                 lease_expires_at,
                 draining: false,
+                last_renew_frame_seq: 0,
                 outbound: Arc::clone(&outbound),
             };
             let summary = entry.to_summary(&state.worker_table, &state.reservations);
@@ -3375,29 +3869,171 @@ fn handle_worker_connection(
 
     // 7. Persistent reader loop: renewals are answered here, every other frame goes in order to a
     //    session thread, so a renewal never waits behind the log appends those frames cause.
-    let (tx, rx) = mpsc::sync_channel::<(u64, WorkerMessage)>(SESSION_BACKLOG_FRAMES);
+    let (tx, rx) = mpsc::channel::<QueuedFrame>();
+    let backlog = Arc::new(SessionBacklog::new(shared.session_backlog_bytes));
     let session = {
         let shared = Arc::clone(&shared);
         let outbound = Arc::clone(&outbound);
+        let backlog = Arc::clone(&backlog);
         thread::Builder::new()
             .name("rvisor-sched-session".into())
             .spawn(move || {
-                for (corr, msg) in rx {
-                    handle_worker_message(&shared, worker_id, lease_term, &outbound, corr, msg);
-                }
+                let pipeline = ExitPipeline::default();
+                let serial = shared.serial_exits.load(Ordering::Acquire);
+                thread::scope(|scope| {
+                    let finish = || {
+                        let _close = ClosePipeline(&pipeline);
+                        // Wake an idle reader too if waiting or finishing panics.
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            pipeline.finish(&shared, &outbound, worker_id, lease_term);
+                        }));
+                        if let Err(panic) = result {
+                            outbound.shutdown();
+                            let queued = {
+                                let mut state = pipeline.state.lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                state.closed = true;
+                                std::mem::take(&mut state.queued)
+                            };
+                            drop(queued);
+                            std::panic::resume_unwind(panic);
+                        }
+                    };
+                    let start = || {
+                        thread::Builder::new()
+                            .name("rvisor-sched-exit".into())
+                            .spawn_scoped(scope, finish)
+                    };
+                    #[cfg(test)]
+                    let start = || {
+                        if shared.fail_finisher_start {
+                            Err(io::Error::other("injected thread creation failure"))
+                        } else {
+                            start()
+                        }
+                    };
+                    if let Err(err) = start() {
+                        shared.diagnostics.send(format!(
+                            "rvisor-infra-scheduler: cannot start exit finisher for worker {worker_id}: {err}"
+                        ));
+                        outbound.shutdown();
+                        return;
+                    }
+                    let _close = ClosePipeline(&pipeline);
+                    while pipeline.until(&shared, |s| s.outstanding < MAX_EXIT_BATCH)
+                        && let Some((frame_seq, hdr, payload)) = next_session_frame(&rx, &backlog)
+                    {
+                        if !matches!(hdr.msg_type, EXIT_REPORT | TERMINATE_RESPONSE)
+                            && !pipeline.until(&shared, |s| s.outstanding == 0)
+                        {
+                            break;
+                        }
+                        let corr = hdr.correlation_id;
+                        #[cfg(test)]
+                        if let Some(hook) = &shared.before_session_decode {
+                            hook(corr);
+                        }
+                        let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
+                            continue;
+                        };
+                        drop(payload);
+                        match msg {
+                            WorkerMessage::ExitReport(report) => {
+                                if report.record.worker_id != worker_id {
+                                    continue;
+                                }
+                                let id = report.record.job_id;
+                                let mut state = shared.after_exit(shared.lock_state(), id);
+                                if state.exits_in_flight.contains(&id) {
+                                    break;
+                                }
+                                let flight = submit_exit(&shared, &mut state, id);
+                                drop(state);
+                                if let Some((rec, result)) = exit_to_commit(&flight, report) {
+                                    let write = flight.write(rec, result);
+                                    if !pipeline.push(SessionItem::Exit(corr, rec, write, flight)) {
+                                        break;
+                                    }
+                                    if (rec.reason == ExitReason::Moved || serial)
+                                        && !pipeline.until(&shared, |s| s.outstanding == 0)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            WorkerMessage::TerminateResponse(resp) => {
+                                if !pipeline.push(SessionItem::Reply(corr, resp)) {
+                                    handle_terminate_response(
+                                        &shared, worker_id, lease_term, corr, resp,
+                                    );
+                                }
+                            }
+                            msg => handle_worker_message(
+                                &shared,
+                                worker_id,
+                                lease_term,
+                                corr,
+                                frame_seq,
+                                msg,
+                            ),
+                        }
+                    }
+                });
             })
     };
     let session = session.ok();
-    while session.is_some() && !shared.is_shutdown() {
-        let Ok(Some((frame_hdr, msg))) = read_worker_frame_polling(&mut stream, &shared.stop)
+    let budget = backlog.budget;
+    let mut backlog_wait = BacklogWait::default();
+    let mut frame_seq: u64 = 0;
+    while let Some(session) = &session
+        && !shared.is_shutdown()
+    {
+        let Ok(Some((hdr, payload))) = read_worker_payload_polling(&mut read_half, &shared.stop)
         else {
             break;
         };
-        let corr = frame_hdr.correlation_id;
-        if let WorkerMessage::LeaseRenewRequest(req) = msg {
-            handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
-        } else if tx.send((corr, msg)).is_err() {
+        // Decoded here too, so a frame that does not decode ends the connection as it arrives.
+        let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
             break;
+        };
+        frame_seq = frame_seq.saturating_add(1);
+        if let WorkerMessage::LeaseRenewRequest(req) = msg {
+            let corr = hdr.correlation_id;
+            handle_lease_renew_request(
+                &shared, worker_id, lease_term, frame_seq, &outbound, corr, req,
+            );
+            if let Some((frames, waited)) = backlog_wait.take() {
+                shared.diagnostics.send(format!(
+                    "rvisor-infra-scheduler: worker {worker_id}: a lease renewal was read after {frames} frames ahead of it waited {waited:?} in all for room in its full session backlog of {budget} bytes"
+                ));
+            }
+            continue;
+        }
+        drop(msg);
+        // A full backlog stops this thread, and no other reads this worker's renewals.
+        let frame = queued_bytes(&payload);
+        let full_since = (!backlog.try_add(frame)).then(Instant::now);
+        if full_since.is_some() {
+            #[cfg(test)]
+            if let (Some(started), Some(full_since)) = (&shared.stall_started, full_since) {
+                let _ = started.send(full_since);
+            }
+            let session_runs = || !shared.is_shutdown() && !session.is_finished();
+            if !backlog.add(frame, session_runs) {
+                break;
+            }
+        }
+        if tx.send((frame_seq, hdr, payload)).is_err() {
+            break;
+        }
+        if let Some(full_since) = full_since {
+            let waited = full_since.elapsed();
+            backlog_wait.add(waited);
+            if waited >= SLOW_RENEWAL_PATH {
+                shared.diagnostics.send(format!(
+                    "rvisor-infra-scheduler: worker {worker_id}: handing a frame to its full session backlog of {budget} bytes took {waited:?}; no lease renewal was read meanwhile"
+                ));
+            }
         }
     }
 
@@ -3408,9 +4044,7 @@ fn handle_worker_connection(
     }
     outbound.shutdown();
     drop(tx);
-    if let Some(session) = session {
-        let _ = session.join();
-    }
+    let session = session.map(JoinHandle::join);
     let _ = writer_handle.join();
     cleanup_worker_disconnect(&shared, worker_id, lease_term);
     // Armed at the lease as last renewed, once the queued frames (exit reports among them) have
@@ -3419,6 +4053,9 @@ fn handle_worker_connection(
         && !shared.is_shutdown()
     {
         arm_departure_sweep(&shared, worker_id, lease_term, lease_expires_at);
+    }
+    if let Some(Err(panic)) = session {
+        std::panic::resume_unwind(panic);
     }
 }
 
@@ -3450,25 +4087,26 @@ fn arm_departure_sweep(
     lease_term: LeaseTerm,
     lease_expires_at: Instant,
 ) {
-    let shared = Arc::clone(shared);
+    let scheduler = Arc::clone(shared);
     let sweep = move || {
-        wait_until_deadline_or_stop(lease_expires_at, &shared.stop);
-        let later_session = shared
+        wait_until_deadline_or_stop(lease_expires_at, &scheduler.stop);
+        let later_session = scheduler
             .lock_state()
             .latest_session
             .get(&worker_id)
             .is_some_and(|&t| t > lease_term);
-        if !later_session && !shared.is_shutdown() {
-            finish_departed_placements(&shared, worker_id, lease_term);
+        if !later_session && !scheduler.is_shutdown() {
+            finish_departed_placements(&scheduler, worker_id, lease_term);
         }
     };
     if let Err(err) = thread::Builder::new()
         .name("departure-sweep".into())
         .spawn(sweep)
     {
-        eprintln!(
-            "rvisor-infra-scheduler: cannot arm departure sweep for worker {worker_id}: {err}"
-        );
+        shared.diagnostics.send(format!(
+            "rvisor-infra-scheduler: cannot arm departure sweep for worker {}: {err}",
+            format_worker_id(worker_id)
+        ));
     }
 }
 
@@ -3476,8 +4114,8 @@ fn handle_worker_message(
     shared: &SchedulerShared,
     worker_id: WorkerId,
     lease_term: LeaseTerm,
-    outbound: &WorkerOutbound,
     corr: u64,
+    frame_seq: u64,
     msg: WorkerMessage,
 ) {
     match msg {
@@ -3486,9 +4124,6 @@ fn handle_worker_message(
         }
         WorkerMessage::SpawnReadyEvent(ev) => {
             handle_spawn_ready_event(shared, worker_id, lease_term, ev);
-        }
-        WorkerMessage::ExitReport(report) => {
-            handle_exit_report(shared, worker_id, outbound, corr, report);
         }
         WorkerMessage::CancelResponse(resp) => {
             handle_cancel_response(shared, worker_id, lease_term, corr, resp);
@@ -3525,7 +4160,7 @@ fn handle_worker_message(
                     })
                     .collect(),
             };
-            let _ = apply_telemetry_internal(shared, batch, tb.pending_exits);
+            let _ = apply_telemetry_internal(shared, batch, tb.pending_exits, Some(frame_seq));
         }
         _ => {
             // Ignore unexpected message directions on an established worker session.
@@ -3537,30 +4172,46 @@ fn apply_telemetry_internal(
     shared: &SchedulerShared,
     batch: WorkerTelemetryBatch,
     pending_exits_count: u32,
+    frame_seq: Option<u64>,
 ) -> TelemetryReconcileOutcome {
     let (outcome, updated_summary, stale_exits) = {
-        let mut state = shared.lock_state();
+        let reconcile_prior = batch.active_jobs == 0 && pending_exits_count == 0;
+        let mut state = if reconcile_prior {
+            shared.after_worker_exits(batch.worker_id, |term| term < batch.lease_term)
+        } else {
+            shared.lock_state()
+        };
+        if state.shutdown {
+            return TelemetryReconcileOutcome::IgnoredStaleLease;
+        }
         let Some(current_lt) = state.workers.get(&batch.worker_id).map(|w| w.lease_term) else {
             return TelemetryReconcileOutcome::IgnoredStaleLease;
         };
         let outcome = state.reservations.reconcile_telemetry(&batch, current_lt);
         if matches!(outcome, TelemetryReconcileOutcome::Applied { .. }) {
-            if let Some(w) = state.workers.get_mut(&batch.worker_id) {
-                w.draining = batch.draining;
-            }
+            let effective_draining = if let Some(w) = state.workers.get_mut(&batch.worker_id) {
+                if frame_seq.is_some_and(|seq| seq < w.last_renew_frame_seq) {
+                    w.draining
+                } else {
+                    w.draining = batch.draining;
+                    batch.draining
+                }
+            } else {
+                batch.draining
+            };
             state.worker_table.apply_telemetry_snapshot(
                 batch.worker_id,
                 batch.observed_at_ms,
                 batch.free_cpu_millis,
                 batch.free_memory_mib,
                 batch.active_jobs,
-                batch.draining,
+                effective_draining,
                 batch.reclaim_notice_ms,
             );
 
             // Clear transient `NoCapacity` exclusions early when fresh telemetry shows
             // sufficient free capacity for the job (`Issue #521`). Never clear `InvalidSpec`.
-            if !batch.draining {
+            if !effective_draining {
                 let (free_cpu, free_mem, _) = state.reservations.apply_to_capacity(
                     batch.worker_id,
                     batch.free_cpu_millis,
@@ -3587,7 +4238,7 @@ fn apply_telemetry_internal(
             // Reconcile prior-term placements when a rejoined worker reports zero active jobs
             // and zero pending exits (e.g. lost journal after restart, `Issue #520`).
             let mut exits = Vec::new();
-            if batch.active_jobs == 0 && pending_exits_count == 0 {
+            if reconcile_prior {
                 for (&job_id, job) in state.jobs.iter_mut() {
                     if job.exiting {
                         continue;
@@ -3608,7 +4259,8 @@ fn apply_telemetry_internal(
                         let msg = (reason == ExitReason::Failed).then(|| {
                             format!(
                                 "worker {} rejoined under lease {} with zero active jobs",
-                                batch.worker_id, batch.lease_term.0
+                                format_worker_id(batch.worker_id),
+                                batch.lease_term.0
                             )
                         });
                         job.exiting = true;
@@ -3619,7 +4271,11 @@ fn apply_telemetry_internal(
 
             let summary = state.worker_summary(batch.worker_id);
             shared.placement_cv.notify_all();
-            (outcome, summary, exits)
+            (
+                outcome,
+                summary,
+                claim_scheduler_exits(shared, &mut state, exits),
+            )
         } else {
             (outcome, None, Vec::new())
         }
@@ -3629,8 +4285,8 @@ fn apply_telemetry_internal(
     {
         let _ = shared.log.register_worker(summary);
     }
-    for (rec, msg) in stale_exits {
-        submit_scheduler_exit(shared, rec, msg);
+    for (flight, rec, msg) in stale_exits {
+        commit_exit(flight, rec, msg, false);
     }
     outcome
 }
@@ -3645,13 +4301,26 @@ fn handle_lease_renew_request(
     shared: &SchedulerShared,
     worker_id: WorkerId,
     lease_term: LeaseTerm,
+    frame_seq: u64,
     outbound: &WorkerOutbound,
     correlation_id: u64,
     req: LeaseRenewRequest,
 ) {
+    let asked = Instant::now();
+    #[cfg(test)]
+    if let Some(started) = &shared.stall_started {
+        let _ = started.send(asked);
+    }
+    let slow_wait;
     let renewed = {
-        let mut state = shared.lock_state();
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
+        let waited = now.duration_since(asked);
+        slow_wait = (waited >= SLOW_RENEWAL_PATH).then(|| {
+            let (since, site) = state.taken;
+            (waited, now.duration_since(since), site)
+        });
+        state.taken = (now, Location::caller());
         let expires_at = now.checked_add(Duration::from_millis(shared.lease_duration_ms));
         let worker = state.workers.get_mut(&worker_id).filter(|w| {
             req.worker_id == worker_id
@@ -3662,17 +4331,21 @@ fn handle_lease_renew_request(
         match (worker, expires_at) {
             (Some(worker), Some(expires_at)) => {
                 worker.lease_expires_at = expires_at;
-                let newly_draining = req.draining && !worker.draining;
-                worker.draining |= req.draining;
+                worker.last_renew_frame_seq = frame_seq;
+                let draining_changed = worker.draining != req.draining;
+                worker.draining = req.draining;
                 state
                     .worker_table
                     .set_lease_expires_at(worker_id, expires_at);
                 state.extend_session_lease(worker_id, lease_term, expires_at);
-                if newly_draining {
-                    state.worker_table.set_draining(worker_id, true);
+                if draining_changed {
+                    state.worker_table.set_draining(worker_id, req.draining);
+                    if !req.draining {
+                        shared.placement_cv.notify_all();
+                    }
                 }
                 Some(
-                    newly_draining
+                    draining_changed
                         .then(|| state.worker_summary(worker_id))
                         .flatten(),
                 )
@@ -3688,6 +4361,11 @@ fn handle_lease_renew_request(
         accepted: renewed.is_some(),
     });
     let _ = outbound.enqueue_urgent(&reply, correlation_id);
+    if let Some((waited, age, site)) = slow_wait {
+        shared.diagnostics.send(format!(
+            "rvisor-infra-scheduler: worker {worker_id}: a lease renewal waited {waited:?} for the scheduler's state; its last recorded acquisition was {age:?} earlier at {site}"
+        ));
+    }
     if let Some(Some(summary)) = renewed {
         let _ = shared.log.register_worker(summary);
     }
@@ -3710,10 +4388,13 @@ fn handle_spawn_admit_reply(
 ) {
     let mut updated_summary: Option<WorkerSummary> = None;
     let mut stale_leader_ctx: Option<(LeaderTerm, u64)> = None;
-    let mut refused_for_good: Option<(ExitRecord, RefusalReason)> = None;
+    let mut refused_for_good = None;
 
     {
-        let mut state = shared.lock_state();
+        let mut state = shared.after_exit(shared.lock_state(), reply.job_id);
+        if state.shutdown {
+            return;
+        }
         let others: Vec<WorkerId> = match reply.decision {
             AdmitDecision::Refused(RefusalReason::InvalidSpec) => state
                 .workers
@@ -3774,7 +4455,8 @@ fn handle_spawn_admit_reply(
                     };
                     let rec = placement_exit(reply.job_id, a, exit_reason);
                     job.exiting = true;
-                    refused_for_good = Some((rec, reason));
+                    refused_for_good =
+                        Some((submit_exit(shared, &mut state, rec.job_id), rec, reason));
                 }
             }
             AdmitDecision::Refused(reason) => {
@@ -3861,15 +4543,21 @@ fn handle_spawn_admit_reply(
         }
     }
 
-    if let Some((rec, reason)) = refused_for_good {
-        let msg = format!("worker {worker_id} refused the spawn: {reason:?}");
-        fail_placement(shared, rec, msg);
+    if let Some((flight, rec, reason)) = refused_for_good {
+        let msg = format!(
+            "worker {} refused the spawn: {reason:?}",
+            format_worker_id(worker_id)
+        );
+        commit_exit(flight, rec, Some(msg), false);
         return;
     }
 
     if let Some((refused_leader_term, create_log_index)) = stale_leader_ctx {
         let ping_res = shared.log.ping();
         let mut state = shared.lock_state();
+        if state.shutdown {
+            return;
+        }
         let mut advanced_term = false;
         if let Ok((_, log_term, _)) = ping_res {
             state.leader_term = log_term;
@@ -3913,6 +4601,9 @@ fn handle_spawn_ready_event(
 ) {
     let (report, updated_summary) = {
         let mut state = shared.lock_state();
+        if state.shutdown {
+            return;
+        }
         let Some(job) = state.jobs.get_mut(&ev.job_id) else {
             return;
         };
@@ -3995,63 +4686,276 @@ fn handle_spawn_ready_event(
     }
 }
 
-fn handle_exit_report(
-    shared: &SchedulerShared,
-    session_worker_id: WorkerId,
-    outbound: &WorkerOutbound,
-    correlation_id: u64,
-    report: ExitReport,
-) {
-    let mut rec = report.record;
+enum SessionItem<'a> {
+    Exit(u64, ExitRecord, ExitWrite<'a>, ExitFlight<'a>),
+    Reply(u64, TerminateResponse),
+}
 
-    // Authenticate `ExitReport.record.worker_id` against the authenticated session
-    // `worker_id` to prevent cross-worker exit spoofing.
-    if rec.worker_id != session_worker_id {
-        return;
+#[derive(Default)]
+struct PipelineState<'a> {
+    queued: Vec<SessionItem<'a>>,
+    // Includes the finisher's take until its last ack has been enqueued.
+    outstanding: usize,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct ExitPipeline<'a> {
+    state: Mutex<PipelineState<'a>>,
+    changed: Condvar,
+}
+
+struct ClosePipeline<'p, 'a>(&'p ExitPipeline<'a>);
+
+impl Drop for ClosePipeline<'_, '_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+        self.0.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PipelineEvent {
+    Blocked(usize),
+    Fenced(JobId),
+    Skipped(JobId),
+    BeforeWait(u64),
+    BeforeAcks(u64),
+}
+
+#[cfg(test)]
+impl SchedulerShared {
+    fn pipeline_event(&self, event: PipelineEvent) {
+        if let Some(hook) = &self.pipeline_event {
+            hook(event);
+        }
+    }
+}
+
+impl<'a> ExitPipeline<'a> {
+    fn until(&self, _shared: &SchedulerShared, ready: impl Fn(&PipelineState<'a>) -> bool) -> bool {
+        let state = self.state.lock().unwrap();
+        let state = self
+            .changed
+            .wait_while(state, |s| {
+                let blocked = !s.closed && !ready(s);
+                #[cfg(test)]
+                if blocked {
+                    _shared.pipeline_event(PipelineEvent::Blocked(s.outstanding));
+                }
+                blocked
+            })
+            .unwrap();
+        !state.closed
     }
 
+    fn push(&self, item: SessionItem<'a>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || (matches!(&item, SessionItem::Reply(..)) && state.outstanding == 0) {
+            return false;
+        }
+        state.outstanding += 1;
+        state.queued.push(item);
+        self.changed.notify_one();
+        true
+    }
+
+    fn finish(
+        &self,
+        shared: &SchedulerShared,
+        outbound: &WorkerOutbound,
+        worker: WorkerId,
+        lease: LeaseTerm,
+    ) {
+        let mut items = Vec::new();
+        loop {
+            let state = self.state.lock().unwrap();
+            let mut state = self
+                .changed
+                .wait_while(state, |s| s.queued.is_empty() && !s.closed)
+                .unwrap();
+            if state.queued.is_empty() {
+                return;
+            }
+            std::mem::swap(&mut items, &mut state.queued);
+            drop(state);
+            let n = items.len();
+            finish_session_items(shared, outbound, worker, lease, &mut items);
+            self.state.lock().unwrap().outstanding -= n;
+            self.changed.notify_all();
+        }
+    }
+}
+
+fn finish_session_items(
+    shared: &SchedulerShared,
+    outbound: &WorkerOutbound,
+    worker: WorkerId,
+    lease: LeaseTerm,
+    items: &mut Vec<SessionItem<'_>>,
+) {
+    let exits = items
+        .iter()
+        .filter(|item| matches!(item, SessionItem::Exit(..)))
+        .count();
+    let mut wait = ExitWrite::waiter(exits);
+    let mut acks = Vec::new();
+    let enqueue = |acks: &mut Vec<(WorkerMessage, u64)>| {
+        #[cfg(test)]
+        if let Some((_, corr)) = acks.first() {
+            shared.pipeline_event(PipelineEvent::BeforeAcks(*corr));
+        }
+        let _ = outbound.enqueue_all(acks);
+        acks.clear();
+    };
+    for item in items.drain(..) {
+        match item {
+            SessionItem::Exit(corr, rec, write, flight) => {
+                #[cfg(test)]
+                shared.pipeline_event(PipelineEvent::BeforeWait(corr));
+                if finish_exit(flight, rec, wait(write), None) {
+                    acks.push((
+                        WorkerMessage::ExitAck {
+                            job_id: rec.job_id,
+                            attempt: rec.attempt,
+                            epoch: rec.epoch,
+                        },
+                        corr,
+                    ));
+                }
+            }
+            SessionItem::Reply(corr, resp) => {
+                enqueue(&mut acks);
+                handle_terminate_response(shared, worker, lease, corr, resp);
+            }
+        }
+    }
+    enqueue(&mut acks);
+}
+
+/// The record and result to commit for a worker's exit report, if any.
+fn exit_to_commit(
+    flight: &ExitFlight<'_>,
+    report: ExitReport,
+) -> Option<(ExitRecord, Option<BlobId>)> {
+    let shared = flight.shared;
+    let mut rec = report.record;
     let mut result = (!report.result.is_zero()).then_some(report.result);
 
-    // Image builds are never moved; record a `Moved` report for one as `Failed`
-    // with exit code `-1` and no result so it commits, releases capacity, and acks.
+    // An image build and a Vivid job are never moved; record a `Moved` report for one as
+    // `Failed` with exit code `-1` and no result so it commits, releases capacity, and acks.
     if rec.reason == ExitReason::Moved {
-        let is_image_build = shared
-            .lock_state()
-            .jobs
-            .get(&rec.job_id)
-            .is_some_and(|j| j.request.kind == JobKind::ImageBuild);
-        if is_image_build {
-            eprintln!(
-                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {}:{} from worker {}",
-                rec.job_id.shard, rec.job_id.sequence, session_worker_id
-            );
+        let (kind, runtime) = match flight.tracked {
+            Some(pair) => pair,
+            None => match shared.log.query_job(rec.job_id) {
+                Ok(status) => {
+                    let request = status.create_request?;
+                    (request.kind, request.runtime)
+                }
+                Err(err) => {
+                    shared.diagnostics.send(format!(
+                        "rvisor-infra-scheduler: failed to look up moved job {}: {err}",
+                        rec.job_id
+                    ));
+                    return None;
+                }
+            },
+        };
+        if kind == JobKind::ImageBuild || runtime == JobRuntime::Vivid {
+            shared.diagnostics.send(format!(
+                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for non-checkpointable job {} from worker {}",
+                rec.job_id,
+                format_worker_id(rec.worker_id)
+            ));
             rec.reason = ExitReason::Failed;
             rec.exit_code = -1;
             result = None;
         }
     }
 
-    if commit_exit(shared, rec, result) {
-        let ack = WorkerMessage::ExitAck {
-            job_id: rec.job_id,
-            attempt: rec.attempt,
-            epoch: rec.epoch,
-        };
-        let _ = outbound.enqueue(&ack, correlation_id);
+    Some((rec, result))
+}
+
+struct ExitFlight<'a> {
+    shared: &'a SchedulerShared,
+    job: JobId,
+    term: LeaderTerm,
+    tracked: Option<(JobKind, JobRuntime)>,
+}
+
+impl Drop for ExitFlight<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock_state();
+        state.exits_in_flight.remove(&self.job);
+        self.shared.commit_cv.notify_all();
+        if !state.shutdown
+            && state
+                .jobs
+                .get(&self.job)
+                .is_some_and(|j| j.phase == JobPhase::Pending)
+        {
+            self.shared.placement_cv.notify_all();
+        }
     }
 }
 
-/// Append `rec` (and optional `result`) to the log and stop tracking the job once its exit is
-/// recorded. Returns whether the worker may retire the exit from its outbox.
-fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>) -> bool {
-    let leader_term = shared.lock_state().leader_term;
+fn submit_exit<'a>(
+    shared: &'a SchedulerShared,
+    state: &mut SchedulerState,
+    job: JobId,
+) -> ExitFlight<'a> {
+    let inserted = state.exits_in_flight.insert(job);
+    debug_assert!(inserted, "duplicate exit in flight for {job}");
+    ExitFlight {
+        shared,
+        job,
+        term: state.leader_term,
+        tracked: state
+            .jobs
+            .get(&job)
+            .map(|j| (j.request.kind, j.request.runtime)),
+    }
+}
 
-    let append_res = match result {
-        Some(blob) => shared
-            .log
-            .append_exit_with_result(leader_term, rec, Some(blob)),
-        None => shared.log.append_exit(leader_term, rec),
-    };
+impl<'a> ExitFlight<'a> {
+    fn write(&self, rec: ExitRecord, result: Option<BlobId>) -> ExitWrite<'a> {
+        let shared = self.shared;
+        let kind = self.tracked.map(|(kind, _)| kind);
+        let result = if let Some(kind) = kind
+            && kind != JobKind::ImageBuild
+        {
+            match validate_exit_result_for(kind, rec.reason, result) {
+                Ok(()) => result,
+                Err(reason) => {
+                    shared.diagnostics.send(format!(
+                        "rvisor-infra-scheduler: dropping unusable exit result for {} ({}): appending exit without result",
+                        rec.job_id, reason
+                    ));
+                    None
+                }
+            }
+        } else {
+            result
+        };
+
+        shared.log.submit_exit(self.term, rec, result)
+    }
+}
+
+/// Applies the log's answer to one exit to the scheduler's state. Returns whether the worker
+/// may retire the exit from its outbox.
+fn finish_exit(
+    flight: ExitFlight<'_>,
+    rec: ExitRecord,
+    append_res: ExitAppendResult,
+    retry: Option<(Option<String>, bool)>,
+) -> bool {
+    let shared = flight.shared;
     let (should_ack, updated_summary) = match append_res {
         ExitAppendResult::Recorded { log_index, .. } => {
             stage_trace::emit("exit_committed", rec.job_id);
@@ -4200,17 +5104,32 @@ fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>
     {
         let _ = shared.log.register_worker(summary);
     }
+    if !should_ack
+        && !shared.is_shutdown()
+        && let Some((message, reported)) = retry
+    {
+        shared
+            .lock_state()
+            .enqueue_pending_exit(rec, message, reported, Instant::now());
+    }
+    drop(flight);
     should_ack
 }
 
-/// Submit a scheduler-written exit record (with optional readiness failure report), queuing it
-/// into the bounded retry map if the log transiently rejects it (`Issue #523`).
-fn submit_scheduler_exit(
-    shared: &SchedulerShared,
-    rec: ExitRecord,
-    ready_failure_message: Option<String>,
-) {
-    let ready_reported = if let Some(ref message) = ready_failure_message {
+fn claim_scheduler_exits<'a>(
+    shared: &'a SchedulerShared,
+    state: &mut SchedulerState,
+    exits: impl IntoIterator<Item = (ExitRecord, Option<String>)>,
+) -> Vec<(ExitFlight<'a>, ExitRecord, Option<String>)> {
+    exits
+        .into_iter()
+        .map(|(rec, msg)| (submit_exit(shared, state, rec.job_id), rec, msg))
+        .collect()
+}
+
+fn commit_exit(flight: ExitFlight<'_>, rec: ExitRecord, message: Option<String>, reported: bool) {
+    let shared = flight.shared;
+    let ready_reported = if !reported && let Some(ref message) = message {
         let report = ReadyReport {
             job_id: rec.job_id,
             attempt: rec.attempt,
@@ -4225,82 +5144,52 @@ fn submit_scheduler_exit(
         true
     };
 
-    if !commit_exit(shared, rec, None) && !shared.is_shutdown() {
-        let mut state = shared.lock_state();
-        state.enqueue_pending_exit(rec, ready_failure_message, ready_reported, Instant::now());
-    }
+    let answer = flight.write(rec, None).wait();
+    finish_exit(flight, rec, answer, Some((message, ready_reported)));
 }
 
-/// Retry due scheduler-written exits queued after transient log failures (`Issue #523`).
 fn retry_pending_exits(shared: &SchedulerShared) {
-    let due: Vec<PendingExit> = {
-        let mut state = shared.lock_state();
-        if state.pending_exits.is_empty() {
-            return;
-        }
-        // Drop any pending exit already superseded by a newer epoch in local tracking.
-        let superseded: Vec<(JobId, PlacementEpoch)> = state
-            .pending_exits
-            .keys()
-            .copied()
-            .filter(|&(job_id, epoch)| {
-                state.jobs.get(&job_id).is_some_and(|job| {
-                    job.active_placement
-                        .as_ref()
-                        .is_some_and(|a| a.epoch > epoch)
-                        || job
-                            .last_committed_placement
-                            .is_some_and(|(_, _, e)| e > epoch)
-                })
-            })
-            .collect();
-        for (job_id, epoch) in superseded {
-            state.remove_pending_exit(job_id, epoch);
-        }
-        let now = Instant::now();
-        state
-            .pending_exits
-            .values()
-            .filter(|entry| now >= entry.retry_after)
-            .cloned()
-            .collect()
-    };
-
-    for mut entry in due {
-        if shared.is_shutdown() {
-            break;
-        }
-        if !entry.ready_reported
-            && let Some(ref message) = entry.ready_failure_message
-        {
-            let report = ReadyReport {
-                job_id: entry.record.job_id,
-                attempt: entry.record.attempt,
-                epoch: entry.record.epoch,
-                ready: false,
-                control_endpoint: String::new(),
-                error_code: entry.record.exit_code,
-                error_message: message.clone(),
-            };
-            if shared.log.report_ready(report).is_ok() {
-                entry.ready_reported = true;
-            }
-        }
-        if !commit_exit(shared, entry.record, None) && !shared.is_shutdown() {
+    let keys: Vec<_> = shared.lock_state().pending_exits.keys().copied().collect();
+    let now = Instant::now();
+    for key @ (job_id, epoch) in keys {
+        let (flight, entry) = {
             let mut state = shared.lock_state();
-            state.enqueue_pending_exit(
-                entry.record,
-                entry.ready_failure_message,
-                entry.ready_reported,
-                Instant::now(),
-            );
-        }
+            if state.shutdown {
+                return;
+            }
+            if state.exits_in_flight.contains(&job_id) {
+                #[cfg(test)]
+                shared.pipeline_event(PipelineEvent::Skipped(job_id));
+                continue;
+            }
+            if state.jobs.get(&job_id).is_some_and(|job| {
+                job.active_placement
+                    .as_ref()
+                    .is_some_and(|a| a.epoch > epoch)
+                    || job
+                        .last_committed_placement
+                        .is_some_and(|(_, _, e)| e > epoch)
+            }) {
+                state.remove_pending_exit(job_id, epoch);
+                continue;
+            }
+            let Some(entry) = state
+                .pending_exits
+                .get(&key)
+                .filter(|e| e.retry_after <= now)
+                .cloned()
+            else {
+                continue;
+            };
+            (submit_exit(shared, &mut state, job_id), entry)
+        };
+        commit_exit(
+            flight,
+            entry.record,
+            entry.ready_failure_message,
+            entry.ready_reported,
+        );
     }
-}
-
-/// Finish a placement that will never start: record why in its ready report, then its exit.
-fn fail_placement(shared: &SchedulerShared, rec: ExitRecord, message: String) {
-    submit_scheduler_exit(shared, rec, Some(message));
 }
 
 fn placement_exit(job_id: JobId, a: &ActivePlacement, reason: ExitReason) -> ExitRecord {
@@ -4313,6 +5202,8 @@ fn placement_exit(job_id: JobId, a: &ActivePlacement, reason: ExitReason) -> Exi
         attempt: a.attempt,
         exit_code: -1,
         exited_at_unix_ms: unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 
@@ -4329,8 +5220,16 @@ fn finish_departed_placements(
     worker_id: WorkerId,
     lease_term: LeaseTerm,
 ) {
-    let exits: Vec<ExitRecord> = {
-        let mut state = shared.lock_state();
+    let exits = {
+        let mut state = shared.after_worker_exits(worker_id, |term| term <= lease_term);
+        if state.shutdown
+            || state
+                .latest_session
+                .get(&worker_id)
+                .is_some_and(|&term| term > lease_term)
+        {
+            return;
+        }
         let mut out = Vec::new();
         for (&job_id, job) in state.jobs.iter_mut() {
             if job.exiting {
@@ -4345,19 +5244,20 @@ fn finish_departed_placements(
                 } else {
                     ExitReason::Failed
                 };
-                out.push(placement_exit(job_id, a, reason));
+                let msg = (reason == ExitReason::Failed).then(|| {
+                    format!(
+                        "worker {} departed before the spawn finished",
+                        format_worker_id(worker_id)
+                    )
+                });
+                out.push((placement_exit(job_id, a, reason), msg));
                 job.exiting = true;
             }
         }
-        out
+        claim_scheduler_exits(shared, &mut state, out)
     };
-    for rec in exits {
-        if rec.reason == ExitReason::Killed {
-            submit_scheduler_exit(shared, rec, None);
-        } else {
-            let msg = format!("worker {worker_id} departed before the spawn finished");
-            fail_placement(shared, rec, msg);
-        }
+    for (flight, rec, msg) in exits {
+        commit_exit(flight, rec, msg, false);
     }
 }
 
@@ -4462,6 +5362,9 @@ fn handle_terminate_response(
 
 fn run_log_poller(shared: Arc<SchedulerShared>) {
     let mut after_log_index: u64 = 0;
+    // Re-read skipped creates from the log once their exits finish. A later poll may
+    // already have consumed unrelated creates, or the skipped job may no longer be pending.
+    let mut deferred_creates = HashMap::<JobId, u64>::new();
     let poll_wait_ms = if shared.log.is_embedded() {
         EMBEDDED_POLL_WAIT_MS
     } else {
@@ -4471,6 +5374,14 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
     while !shared.is_shutdown() {
         let effective_wait_ms = {
             let state = shared.lock_state();
+            deferred_creates.retain(|job, index| {
+                if state.exits_in_flight.contains(job) {
+                    true
+                } else {
+                    after_log_index = after_log_index.min(index.saturating_sub(1));
+                    false
+                }
+            });
             match state.earliest_pending_exit_retry() {
                 Some(at) => {
                     let now = Instant::now();
@@ -4505,6 +5416,13 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                     }
                     let (now, now_unix_ms) = (Instant::now(), unix_now_ms());
                     for item in batch.items {
+                        if state.exits_in_flight.contains(&item.job_id) {
+                            deferred_creates
+                                .entry(item.job_id)
+                                .and_modify(|i| *i = (*i).min(item.log_index))
+                                .or_insert(item.log_index);
+                            continue;
+                        }
                         let should_insert = match state.jobs.get(&item.job_id) {
                             Some(existing) => item.log_index > existing.create_log_index,
                             None => match state.refused_jobs.get(&item.job_id) {
@@ -4545,10 +5463,10 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         item.log_index,
                                         RefusalKind::from_spawn_error(err),
                                     ) {
-                                        eprintln!(
-                                            "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err}",
-                                            item.job_id.shard, item.job_id.sequence, item.log_index
-                                        );
+                                        shared.diagnostics.send(format!(
+                                            "rvisor-infra-scheduler: refusing job {} at log_index {}: {err}",
+                                            item.job_id, item.log_index
+                                        ));
                                     }
                                 } else {
                                     stage_trace::emit("sched_seen", item.job_id);
@@ -4595,10 +5513,10 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                         .unsupported_kind_refusals
                                         .fetch_add(1, Ordering::Relaxed)
                                         .saturating_add(1);
-                                    eprintln!(
-                                        "rvisor-infra-scheduler: refusing job {}:{} at log_index {}: {err} (total_refusals={count})",
-                                        item.job_id.shard, item.job_id.sequence, item.log_index
-                                    );
+                                    shared.diagnostics.send(format!(
+                                        "rvisor-infra-scheduler: refusing job {} at log_index {}: {err} (total_refusals={count})",
+                                        item.job_id, item.log_index
+                                    ));
                                 }
                             }
                         }
@@ -4630,7 +5548,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
 
 fn run_placement_loop(shared: Arc<SchedulerShared>) {
     loop {
-        let (dispatches, timed_out_exits) = {
+        let (dispatches, timed_out_exits, slow) = {
             let mut state = shared.lock_state();
             loop {
                 if state.shutdown {
@@ -4644,8 +5562,18 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
                     membership_shards,
                     now,
                 );
+                let held = now.elapsed();
+                let slow = (held >= SLOW_RENEWAL_PATH)
+                    .then(|| (held, dispatches.len(), state.pending_queue.len()));
                 if !dispatches.is_empty() || !timed_out_exits.is_empty() {
-                    break (dispatches, timed_out_exits);
+                    let exits = timed_out_exits
+                        .into_iter()
+                        .map(|(rec, message)| (rec, Some(message)));
+                    break (
+                        dispatches,
+                        claim_scheduler_exits(&shared, &mut state, exits),
+                        slow,
+                    );
                 }
                 let mut wait = if let Some(retry_at) = earliest_retry {
                     retry_at
@@ -4662,16 +5590,29 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
                             .max(Duration::from_millis(1)),
                     );
                 }
-                let (next, _) = shared
+                let (next, _timeout) = shared
                     .placement_cv
                     .wait_timeout(state, wait)
                     .unwrap_or_else(|e| e.into_inner());
                 state = next;
+                let acquired = (Instant::now(), Location::caller());
+                state.taken = acquired;
+                #[cfg(test)]
+                if let Some(events) = &state.placement_events {
+                    let _ =
+                        events.send(PlacementEvent::WaitReturned(acquired, _timeout.timed_out()));
+                }
+                if slow.is_some() {
+                    break (dispatches, Vec::new(), slow);
+                }
             }
         };
+        if let Some(slow) = slow {
+            shared.report_slow_placement(slow);
+        }
 
-        for (rec, msg) in timed_out_exits {
-            fail_placement(&shared, rec, msg);
+        for (flight, rec, msg) in timed_out_exits {
+            commit_exit(flight, rec, msg, false);
         }
         if !dispatches.is_empty() {
             shared.execute_dispatches(dispatches);
@@ -4704,11 +5645,13 @@ pub fn build_spawn_item(
             };
             let source = match req.runtime {
                 JobRuntime::Bare => SpawnSource::Bare { spec: spec_blob },
-                JobRuntime::Rvisor if req.manifest_digest != [0u8; 32] => SpawnSource::Manifest {
-                    manifest: BlobId::new(req.blob_tag, req.manifest_digest),
-                    spec: spec_blob,
-                },
-                JobRuntime::Rvisor => SpawnSource::ColdBoot { spec: spec_blob },
+                JobRuntime::Rvisor | JobRuntime::Vivid if req.manifest_digest != [0u8; 32] => {
+                    SpawnSource::Manifest {
+                        manifest: BlobId::new(req.blob_tag, req.manifest_digest),
+                        spec: spec_blob,
+                    }
+                }
+                JobRuntime::Rvisor | JobRuntime::Vivid => SpawnSource::ColdBoot { spec: spec_blob },
             };
             let mode = match req.flags.mode() {
                 CreateMode::Create => SpawnMode::Clone,
@@ -4724,18 +5667,23 @@ pub fn build_spawn_item(
     };
 
     Ok(SpawnItem {
+        gpu_count: req.gpu_count,
+        gpu_kind: req.gpu_kind,
         request_id: req.request_id,
         job_id,
         attempt,
         epoch,
         source,
         mode,
+        runtime: req.runtime,
         limits: JobLimits {
             cpu_millis: req.cpu_millis,
             memory_mib: req.memory_mib,
         },
         deadline_unix_ms: req.deadline_unix_ms,
         tenant_id: req.tenant_id,
+        environment_id: req.environment_id,
+        mesh_ids: req.mesh_ids,
     })
 }
 
@@ -4777,6 +5725,8 @@ mod tests {
 
     fn sample_create_request(kind: JobKind) -> JobCreateRequest {
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind,
@@ -4800,6 +5750,52 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
+        }
+    }
+
+    #[test]
+    fn vivid_spawn_preserves_runtime_mode_and_snapshot_source() {
+        let mut req = JobCreateRequest {
+            runtime: JobRuntime::Vivid,
+            ..sample_create_request(JobKind::Sandbox)
+        };
+        let spec = BlobId::new(req.blob_tag, req.spec_digest);
+        let build = |req: &JobCreateRequest| {
+            build_spawn_item(JobId::new(0, 8), req, Attempt(1), PlacementEpoch(1))
+        };
+        for (mode, expected_mode) in [
+            (CreateMode::Create, SpawnMode::Clone),
+            (CreateMode::Resume, SpawnMode::Resume),
+        ] {
+            req.flags =
+                CreateFlags::new(mode, JobTier::OnDemand, PreemptionOutcome::Terminate, false);
+            for digest in [[0; 32], [0x98; 32]] {
+                req.manifest_digest = digest;
+                let item = build(&req).unwrap();
+                assert_eq!(item.runtime, JobRuntime::Vivid);
+                assert_eq!(item.mode, expected_mode);
+                assert_eq!(
+                    item.source,
+                    if digest == [0; 32] {
+                        SpawnSource::ColdBoot { spec }
+                    } else {
+                        SpawnSource::Manifest {
+                            manifest: BlobId::new(req.blob_tag, digest),
+                            spec,
+                        }
+                    }
+                );
+            }
+        }
+        for kind in [JobKind::Function, JobKind::ImageBuild] {
+            assert_eq!(
+                build(&JobCreateRequest { kind, ..req }),
+                Err(SpawnBuildError::UnsupportedRuntime(JobRuntime::Vivid))
+            );
         }
     }
 
@@ -4820,7 +5816,9 @@ mod tests {
         assert_eq!(validate_schedulable_kind(JobKind::Function), Ok(()));
         assert_eq!(validate_schedulable_kind(JobKind::ImageBuild), Ok(()));
 
-        let sandbox_req = sample_create_request(JobKind::Sandbox);
+        let mut sandbox_req = sample_create_request(JobKind::Sandbox);
+        sandbox_req.environment_id = 42;
+        sandbox_req.mesh_ids = [1u64 << 63 | 10, 1u64 << 63 | 20, 0, 0];
         let item = build_spawn_item(
             JobId::new(0, 1),
             &sandbox_req,
@@ -4829,6 +5827,9 @@ mod tests {
         )
         .expect("JobKind::Sandbox should build SpawnItem");
         assert_eq!(item.job_id, JobId::new(0, 1));
+        assert_eq!(item.runtime, JobRuntime::Rvisor);
+        assert_eq!(item.environment_id, 42);
+        assert_eq!(item.mesh_ids, [1u64 << 63 | 10, 1u64 << 63 | 20, 0, 0]);
 
         let fn_req = JobCreateRequest {
             tenant_id: 99,
@@ -4858,6 +5859,7 @@ mod tests {
             }
         );
         assert_eq!(build_item.mode, SpawnMode::Clone);
+        assert_eq!(build_item.runtime, build_req.runtime);
 
         // Missing spec_digest fails closed with a named error.
         let missing_spec = JobCreateRequest {
@@ -4912,6 +5914,19 @@ mod tests {
         assert_eq!(err, SpawnBuildError::ImageBuildManifestNotAllowed);
         assert!(err.to_string().contains("manifest_digest"));
 
+        let vivid_req = JobCreateRequest {
+            runtime: JobRuntime::Vivid,
+            ..sample_create_request(JobKind::Function)
+        };
+        let err = build_spawn_item(JobId::new(0, 8), &vivid_req, Attempt(1), PlacementEpoch(1))
+            .unwrap_err();
+        assert_eq!(err, SpawnBuildError::UnsupportedRuntime(JobRuntime::Vivid));
+        assert!(err.to_string().contains("`vivid`"));
+        assert_eq!(
+            RefusalKind::from_spawn_error(err),
+            RefusalKind::InvalidJobRequest(err)
+        );
+
         let wf_err = validate_schedulable_kind(JobKind::Workflow).unwrap_err();
         assert_eq!(wf_err.kind_name(), "JobKind::Workflow");
         assert!(wf_err.to_string().contains("JobKind::Workflow"));
@@ -4926,7 +5941,7 @@ mod tests {
 
     #[test]
     fn scheduler_state_refused_jobs_history_is_bounded_and_deduplicates() {
-        let mut state = SchedulerState::new(0, LeaderTerm(1));
+        let mut state = SchedulerState::new(0, LeaderTerm(1), Diagnostics::channel().0);
         let reason = RefusalKind::UnsupportedJobKind(JobKind::Workflow);
 
         // First refusal recorded; duplicate at same or lower log_index deduplicated.
@@ -4975,5 +5990,396 @@ mod tests {
         cfg.tunnel_key = Some([0u8; 32]);
         let err = cfg.validate().expect_err("all-zero tunnel_key must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    fn test_probe() -> HostProbe {
+        HostProbe {
+            arch: rvisor_protocol::HostArch::Arm64,
+            total_cpu_millis: 4000,
+            total_memory_mib: 4096,
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            gpu_count: 0,
+            has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
+            kernel_major: 6,
+            kernel_minor: 10,
+            page_size_bytes: 4096,
+            user_va_bits: 48,
+            cpu_feature_fingerprint: [0x22; 32],
+            warden_build_digest: [0x11; 32],
+            gpu_classes: Vec::new(),
+        }
+    }
+
+    fn test_shared(state: SchedulerState, log: LogHandle) -> SchedulerShared {
+        let plugin_host =
+            PluginHost::with_builtin_spread(PluginHostConfig::default()).expect("plugin host");
+        SchedulerShared {
+            diagnostics: state.diagnostics.clone(),
+            stall_started: None,
+            #[cfg(test)]
+            before_session_decode: None,
+            #[cfg(test)]
+            cancel_wait_deadline: None,
+            #[cfg(test)]
+            pipeline_event: None,
+            #[cfg(test)]
+            fail_finisher_start: false,
+            serial_exits: AtomicBool::new(false),
+            lease_duration_ms: 60_000,
+            fence_margin_ms: 5_000,
+            telemetry_interval_ms: 1_000,
+            max_connections: 16,
+            session_backlog_bytes: SESSION_BACKLOG_TOTAL_BYTES / DEFAULT_MAX_CONNECTIONS,
+            tunnel_key: [0x55; 32],
+            log,
+            plugin_host,
+            state: Mutex::new(state),
+            placement_cv: Condvar::new(),
+            commit_cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+            next_worker_id: AtomicU64::new(2),
+            next_lease_term: AtomicU64::new(2),
+            next_corr_id: AtomicU64::new(1),
+            next_sock_id: AtomicU64::new(1),
+            unsupported_kind_refusals: AtomicU64::new(0),
+            membership_shard_count: AtomicU16::new(1),
+            open_sockets: Mutex::new(HashMap::new()),
+            active_connections: Arc::new((Mutex::new(0usize), Condvar::new())),
+        }
+    }
+
+    mod renewal_stall;
+
+    #[test]
+    fn execute_dispatches_rolls_back_missing_tail_results() {
+        use rvisor_protocol::PROTOCOL_VERSION;
+
+        let run_case = |max_results: usize| {
+            let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+            let mut job_ids = Vec::new();
+            for i in 1u8..=3 {
+                let req = JobCreateRequest {
+                    request_id: [i; 16],
+                    cpu_millis: 500,
+                    memory_mib: 256,
+                    ..sample_create_request(JobKind::Sandbox)
+                };
+                let outcome = log
+                    .append_create(Some(LeaderTerm(1)), req, 100)
+                    .expect("append_create");
+                job_ids.push((outcome.job_id, outcome.log_index, req));
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+            let addr = listener.local_addr().expect("local_addr");
+            let client = TcpStream::connect(addr).expect("connect loopback");
+            let (_server, _) = listener.accept().expect("accept loopback");
+            let (outbound, writer_handle) =
+                WorkerOutbound::spawn(client, PROTOCOL_VERSION).expect("spawn outbound");
+
+            let worker_id: WorkerId = 1;
+            let lease_term = LeaseTerm(1);
+            let now = Instant::now();
+            let lease_expires_at = now + Duration::from_secs(60);
+            let probe = test_probe();
+
+            let mut state = SchedulerState::new(0, LeaderTerm(1), Diagnostics::channel().0);
+            let row = WorkerRow::from_probe(
+                worker_id,
+                lease_term,
+                DEFAULT_JOIN_SHAPE_CLASS,
+                WorkerLocality::default(),
+                &probe,
+            );
+            state
+                .worker_table
+                .upsert(row, WorkerHostMeta::from_probe(&probe, lease_expires_at));
+            state.reservations.advance_lease_term(worker_id, lease_term);
+            state.extend_session_lease(worker_id, lease_term, lease_expires_at);
+            state.workers.insert(
+                worker_id,
+                WorkerEntry {
+                    worker_id,
+                    identity: "w1".into(),
+                    listen_addr: addr.to_string(),
+                    tunnel_addr: String::new(),
+                    probe,
+                    shape_class: DEFAULT_JOIN_SHAPE_CLASS,
+                    locality: WorkerLocality::default(),
+                    lease_term,
+                    lease_expires_at,
+                    draining: false,
+                    last_renew_frame_seq: 0,
+                    outbound: Arc::clone(&outbound),
+                },
+            );
+
+            for &(job_id, create_log_index, request) in &job_ids {
+                state.jobs.insert(
+                    job_id,
+                    TrackedJob {
+                        create_log_index,
+                        request,
+                        next_attempt: 1,
+                        next_epoch: PlacementEpoch(1),
+                        excluded_workers: HashMap::new(),
+                        all_excluded_since: None,
+                        last_committed_placement: None,
+                        phase: JobPhase::Pending,
+                        queued: false,
+                        exiting: false,
+                        retry_after: None,
+                        consecutive_failures: 0,
+                        active_placement: None,
+                        batch_promote_at: None,
+                    },
+                );
+                state.enqueue_pending_back(job_id);
+            }
+
+            let shared = test_shared(state, LogHandle::short_placement_batch(log, max_results));
+
+            let (dispatches, _, _) = {
+                let mut guard = shared.lock_state();
+                guard.prepare_dispatches(
+                    &shared.plugin_host,
+                    &shared.unsupported_kind_refusals,
+                    1,
+                    now,
+                )
+            };
+            assert_eq!(dispatches.len(), 3);
+            let ordered_ids: Vec<JobId> = dispatches.iter().map(|d| d.job_id).collect();
+
+            // Pre-check: all 3 dispatches reserved capacity and are committing.
+            {
+                let guard = shared.lock_state();
+                assert_eq!(
+                    guard
+                        .reservations
+                        .apply_to_capacity(worker_id, 4000, 4096, 0),
+                    (2500, 3328, 3)
+                );
+                for &jid in &ordered_ids {
+                    let active = guard.jobs[&jid].active_placement.as_ref().unwrap();
+                    assert!(active.committing);
+                }
+            }
+
+            shared.execute_dispatches(dispatches);
+
+            {
+                let guard = shared.lock_state();
+                let committed = max_results.min(ordered_ids.len());
+                let expected_cpu = 4000 - (committed as u32) * 500;
+                let expected_mem = 4096 - (committed as u32) * 256;
+                assert_eq!(
+                    guard
+                        .reservations
+                        .apply_to_capacity(worker_id, 4000, 4096, 0),
+                    (expected_cpu, expected_mem, committed as u32),
+                    "missing results must release reserved worker capacity (max_results={max_results})"
+                );
+
+                for (idx, &jid) in ordered_ids.iter().enumerate() {
+                    let job = &guard.jobs[&jid];
+                    if idx < committed {
+                        assert_eq!(job.phase, JobPhase::Placed);
+                        let active = job
+                            .active_placement
+                            .as_ref()
+                            .expect("committed job keeps active placement");
+                        assert!(!active.committing);
+                    } else {
+                        assert_eq!(job.phase, JobPhase::Pending);
+                        assert!(
+                            job.active_placement.is_none(),
+                            "rolled-back job {jid:?} must not remain committing"
+                        );
+                        assert!(job.queued);
+                        assert_eq!(job.consecutive_failures, 1);
+                        assert!(job.retry_after.is_some());
+                    }
+                }
+            }
+
+            outbound.shutdown();
+            writer_handle.join().expect("join outbound writer");
+        };
+
+        // Empty result vector (0 of 3) and truncated result vector (1 of 3).
+        run_case(0);
+        run_case(1);
+    }
+
+    #[test]
+    fn validate_tunnel_addr_rejects_unusable_addresses_naming_field() {
+        for good in ["", "127.0.0.1:45000", "10.0.0.7:45000", "[fd00::7]:45000"] {
+            assert!(
+                rvisor_infra_membership::validate_tunnel_addr(good).is_ok(),
+                "expected {good:?} to be valid"
+            );
+        }
+        for bad in [
+            "not-an-addr",
+            "worker.internal:45000",
+            "10.0.0.7",
+            "0.0.0.0:45000",
+            "[::]:45000",
+            "[::ffff:0.0.0.0]:45000",
+            "10.0.0.7:0",
+            "[fd00::7]:0",
+        ] {
+            let err = rvisor_infra_membership::validate_tunnel_addr(bad)
+                .expect_err("unusable tunnel_addr must be refused");
+            assert!(
+                err.contains("tunnel_addr"),
+                "error for {bad:?} must name tunnel_addr, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn untracked_image_build_exit_report_preserves_receipt_embedded() {
+        use rvisor_protocol::{
+            BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, ExitReport, FrameHeader,
+            HashAlgorithm, HostArch, JoinRequest, PROTOCOL_VERSION,
+        };
+        use std::io::{Read as _, Write as _};
+
+        let read_msg = |stream: &mut TcpStream| -> WorkerMessage {
+            let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+            stream.read_exact(&mut hdr_buf).expect("read header");
+            let hdr = FrameHeader::decode(&hdr_buf).expect("decode header");
+            let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+            full.extend_from_slice(&hdr_buf);
+            let mut payload = vec![0u8; hdr.payload_len as usize];
+            stream.read_exact(&mut payload).expect("read payload");
+            full.extend_from_slice(&payload);
+            WorkerMessage::decode_frame(&full)
+                .expect("decode WorkerMessage")
+                .1
+        };
+
+        let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+            .expect("start embedded scheduler");
+        let shared_log = sched.shared_log().expect("embedded log").clone();
+
+        let mut worker = TcpStream::connect(sched.local_addr()).expect("connect worker");
+        worker
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        worker
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("set write timeout");
+
+        let join_req = JoinRequest {
+            min_protocol_version: PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+            identity: "embedded-untracked-build".to_string(),
+            listen_addr: "127.0.0.1:0".to_string(),
+            probe: HostProbe {
+                arch: HostArch::Arm64,
+                total_cpu_millis: 4000,
+                total_memory_mib: 4096,
+                reclaimable: false,
+                reclaim_notice_ms: 0,
+                gpu_count: 0,
+                has_kvm: false,
+                vivid: false,
+                vivid_partial_restore: false,
+                kernel_major: 6,
+                kernel_minor: 10,
+                page_size_bytes: 4096,
+                user_va_bits: 48,
+                cpu_feature_fingerprint: [0x22; 32],
+                warden_build_digest: [0x11; 32],
+                gpu_classes: Vec::new(),
+            },
+            tunnel_addr: String::new(),
+        };
+        worker
+            .write_all(
+                &WorkerMessage::JoinRequest(join_req)
+                    .encode_frame(1)
+                    .expect("encode join"),
+            )
+            .expect("write join");
+        let join = match read_msg(&mut worker) {
+            WorkerMessage::JoinResponse(r) => r,
+            other => panic!("expected JoinResponse, got {other:?}"),
+        };
+
+        let now = unix_now_ms();
+        let req = JobCreateRequest {
+            request_id: [0xC8; 16],
+            deadline_unix_ms: now + 60_000,
+            manifest_digest: [0u8; 32],
+            spec_digest: [0x42; 32],
+            ..sample_create_request(JobKind::ImageBuild)
+        };
+        let job_id = shared_log
+            .append_create(None, req, now)
+            .expect("create image build")
+            .job_id;
+
+        let item = match read_msg(&mut worker) {
+            WorkerMessage::SpawnBatch(b) => b.items[0],
+            other => panic!("expected SpawnBatch, got {other:?}"),
+        };
+        assert_eq!(item.job_id, job_id);
+
+        // Simulate the scheduler no longer tracking the live job in its table.
+        assert!(sched.shared.lock_state().jobs.remove(&job_id).is_some());
+
+        let receipt = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0xC8; 32],
+        );
+        worker
+            .write_all(
+                &WorkerMessage::ExitReport(ExitReport {
+                    record: ExitRecord {
+                        record_version: RECORD_VERSION,
+                        job_id,
+                        worker_id: join.worker_id,
+                        epoch: item.epoch,
+                        attempt: item.attempt,
+                        exit_code: 0,
+                        reason: ExitReason::Exited,
+                        exited_at_unix_ms: now + 100,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
+                    },
+                    lease_term: join.lease_term,
+                    result: receipt,
+                })
+                .encode_frame(2)
+                .expect("encode exit report"),
+            )
+            .expect("write exit report");
+
+        assert_eq!(
+            read_msg(&mut worker),
+            WorkerMessage::ExitAck {
+                job_id,
+                attempt: item.attempt,
+                epoch: item.epoch,
+            }
+        );
+
+        let q = shared_log.query_job(job_id);
+        assert_eq!(q.state, rvisor_infra_log::JobState::Exited);
+        assert_eq!(
+            q.result,
+            Some(receipt),
+            "embedded untracked image-build exit must preserve its receipt"
+        );
+
+        drop(worker);
+        drop(sched);
     }
 }

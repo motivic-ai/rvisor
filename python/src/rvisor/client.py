@@ -13,8 +13,13 @@ from .console import CONSOLE_PROTOCOL, ConsoleSession, SandboxOutput
 from .errors import (
     ApiError,
     ConfigurationError,
+    ExecBusyError,
+    ExecFailedError,
+    ExecLimitError,
+    ExecTimeoutError,
     NotFoundError,
     RevisionConflictError,
+    SandboxNotRunningError,
     TimeoutError as RvisorTimeoutError,
     TransportError,
     TunnelConflictError,
@@ -42,12 +47,14 @@ from .types import (
     DeleteCronTriggerResponse,
     DeleteFunctionPoolResponse,
     DeleteIngressRouteResponse,
+    DEFAULT_EXEC_TIMEOUT_MS,
     DeleteTunnelResponse,
     ExecResult,
     FrontendQuotasResponse,
     FrontendSandboxResponse,
     FrontendSandboxesResponse,
     FrontendWorkersResponse,
+    FunctionAdmission,
     FunctionPool,
     FunctionPoolList,
     FunctionQueueSample,
@@ -64,6 +71,7 @@ from .types import (
     JobTier,
     MAX_CRON_EXPR_LEN,
     MAX_CRON_TARGET_LEN,
+    MAX_EXEC_TIMEOUT_MS,
     MAX_SCALE_WINDOW_MS,
     MIN_DISK_MIB,
     MIN_RAM_MIB,
@@ -102,9 +110,47 @@ from .types import (
     validate_tunnel_id,
     validate_tunnel_port,
 )
+from .ids import format_job_id
 from .workflows import WorkflowsMixin
 
 _UNSET: Any = object()
+# Covers API overhead around exec, by the names in `crates/rvisor-infra-api/src`: locate_worker
+# wait (`DEFAULT_WAIT_TIMEOUT_MS` = 10 s, `routes.rs`) + worker connect/write
+# (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s each, `lib.rs`) + `worker_read_timeout` margin
+# (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s + `WORKER_EXEC_BUDGET_MARGIN` = 10 s, `exec.rs`) = 35 s;
+# plus `SNAPSHOT_RPC_TIMEOUT` (45 s, `routes.rs`) = 80 s when `snapshot` is set.
+_EXEC_READ_TIMEOUT_MARGIN_S = 40.0
+_EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN_S = 60.0
+_SANDBOX_NOT_RUNNING_CODES = frozenset(
+    {
+        "sandbox_exited",
+        "sandbox_not_ready",
+        "job_not_placed",
+        "worker_job_not_found",
+        "stale_placement",
+        "not_running",
+    }
+)
+
+
+def _exec_read_timeout(
+    client_timeout: float,
+    timeout_ms: int | None,
+    snapshot: bool,
+) -> float:
+    effective_ms = DEFAULT_EXEC_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    margin = _EXEC_READ_TIMEOUT_MARGIN_S + (
+        _EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN_S if snapshot else 0.0
+    )
+    return max(client_timeout, effective_ms / 1000.0 + margin)
+
+
+def _parse_ascii_uint(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    if raw and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return None
 
 
 ENV_API_URL_KEYS = (
@@ -304,6 +350,7 @@ class Client(WorkflowsMixin):
         timeout: float | None = None,
         idempotent: bool | None = None,
         retry_on_fresh: bool = False,
+        is_exec: bool = False,
     ) -> RawHttpResponse:
         if self._transport is None:
             raise ConfigurationError(
@@ -326,7 +373,7 @@ class Client(WorkflowsMixin):
             retry_on_fresh=retry_on_fresh,
         )
         if not (200 <= resp.status < 300):
-            self._raise_api_error(resp, path=path)
+            self._raise_api_error(resp, path=path, is_exec=is_exec)
         return resp
 
     @staticmethod
@@ -374,10 +421,13 @@ class Client(WorkflowsMixin):
         return None
 
     @classmethod
-    def _raise_api_error(cls, resp: RawHttpResponse, *, path: str = "") -> None:
+    def _raise_api_error(
+        cls, resp: RawHttpResponse, *, path: str = "", is_exec: bool = False
+    ) -> None:
         raw_text = cls._decode_text(resp).strip()
         code: str | None = None
         message = raw_text or resp.reason
+        timeout_ms: int | None = None
         payload_dict: dict[str, Any] | None = None
         if raw_text.startswith("{"):
             try:
@@ -394,12 +444,50 @@ class Client(WorkflowsMixin):
                         message = payload["detail"]
                     elif code:
                         message = code
+                    raw_timeout = payload.get("timeout_ms")
+                    if (
+                        isinstance(raw_timeout, int)
+                        and not isinstance(raw_timeout, bool)
+                        and raw_timeout >= 0
+                    ):
+                        timeout_ms = raw_timeout
             except json.JSONDecodeError:
                 pass
         elif "=" in raw_text:
             kv = parse_kv_lines(raw_text)
             code = kv.get("error")
             message = kv.get("message", raw_text)
+            timeout_ms = _parse_ascii_uint(kv.get("timeout_ms"))
+
+        # Match by structured `error.code` first, then fall back to HTTP status.
+        if code == "exec_timeout":
+            raise ExecTimeoutError(
+                resp.status,
+                message,
+                code=code,
+                body=raw_text,
+                timeout_ms=timeout_ms,
+            )
+        if code in _SANDBOX_NOT_RUNNING_CODES:
+            raise SandboxNotRunningError(resp.status, message, code=code, body=raw_text)
+        if code == "exec_limit" or (is_exec and code == "payload_too_large"):
+            raise ExecLimitError(resp.status, message, code=code, body=raw_text)
+        # The API reuses `exec_failed` on HTTP 500 for unexpected errnos; only 422 means
+        # the guest could not start the command.
+        if code == "exec_failed" and resp.status == 422:
+            raise ExecFailedError(resp.status, message, code=code, body=raw_text)
+        raw_retry_after = resp.header("retry-after")
+        retry_after_s = _parse_ascii_uint(
+            raw_retry_after.strip() if raw_retry_after is not None else None
+        )
+        if code == "exec_busy":
+            raise ExecBusyError(
+                resp.status,
+                message,
+                code=code,
+                body=raw_text,
+                retry_after_s=retry_after_s,
+            )
 
         if resp.status == 404:
             raise NotFoundError(resp.status, message, code=code, body=raw_text)
@@ -426,9 +514,11 @@ class Client(WorkflowsMixin):
             )
         if resp.status == 409 and code == "too_many_tunnels":
             raise TunnelLimitError(resp.status, message, code=code, body=raw_text)
+        if is_exec and resp.status == 413:
+            raise ExecLimitError(resp.status, message, code=code, body=raw_text)
         if resp.status == 501:
             raise UnsupportedOperationError(resp.status, message, code=code, body=raw_text)
-        raise ApiError(resp.status, message, code=code, body=raw_text)
+        raise ApiError(resp.status, message, code=code, body=raw_text, retry_after_s=retry_after_s)
 
     def health(self) -> HealthStatus:
         """Call `GET /healthz` (an RVRP `PING` when the client has no HTTP endpoint)."""
@@ -531,17 +621,24 @@ class Client(WorkflowsMixin):
         disk_mib: int | None = None,
         sensitive: bool | None = None,
     ) -> SandboxInfo:
-        """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`."""
+        """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`.
+
+        If a resume or clone over RVRP is accepted and the API then cannot read the sandbox, the
+        returned info holds what the readiness wait observed (pending without a wait) and its
+        `last_snapshot` is `None` even if one exists; `get_sandbox` gives the current value.
+        """
         req_id = validate_request_id(request_id) if request_id else generate_request_id()
         mode_enum = CreateMode.coerce(mode)
         runtime_enum: JobRuntime | None = None
         if runtime is not None:
             if not isinstance(runtime, (str, JobRuntime)):
-                raise ValueError(f"invalid runtime {runtime!r} (expected 'rvisor' or 'bare')")
-            runtime_enum = JobRuntime.coerce(runtime)
-            if runtime_enum not in (JobRuntime.RVISOR, JobRuntime.BARE):
                 raise ValueError(
-                    f"unsupported sandbox runtime {runtime_enum.value!r} (expected 'rvisor' or 'bare')"
+                    f"invalid runtime {runtime!r} (expected 'rvisor', 'vivid', or 'bare')"
+                )
+            runtime_enum = JobRuntime.coerce(runtime)
+            if runtime_enum not in (JobRuntime.RVISOR, JobRuntime.BARE, JobRuntime.VIVID):
+                raise ValueError(
+                    f"unsupported sandbox runtime {runtime_enum.value!r} (expected 'rvisor', 'vivid', or 'bare')"
                 )
         tier_enum = JobTier.coerce(tier)
         po_enum: PreemptionOutcome | None = (
@@ -658,12 +755,10 @@ class Client(WorkflowsMixin):
                 name=name,
             )
 
-        # RVRP RestoreSandbox handles clone and resume when manifest_digest is set and no HTTP-only fields are present.
         if (
             self._rpc is not None
             and mode_enum in (CreateMode.CLONE, CreateMode.RESUME)
             and runtime_enum in (None, JobRuntime.RVISOR)
-            and manifest_digest is not None
             and spec_digest is None
             and image_digest is None
             and image is None
@@ -678,10 +773,12 @@ class Client(WorkflowsMixin):
             )
         ):
             validated_jid = validate_job_id(job_id) if job_id is not None else None
-            if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != "0:0"):
+            if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != format_job_id(0, 0)):
                 return self._rpc.restore_sandbox(
                     request_id=req_id,
-                    manifest_digest=validate_digest(manifest_digest, "manifest_digest"),
+                    manifest_digest=(
+                        validate_digest(manifest_digest, "manifest_digest") if manifest_digest is not None else None
+                    ),
                     mode=mode_enum,
                     job_id=validated_jid,
                     tier=tier_enum,
@@ -778,7 +875,7 @@ class Client(WorkflowsMixin):
         )
 
     def get_sandbox(self, job_id: str) -> SandboxInfo:
-        """Inspect a sandbox via `GET /v1/sandboxes/<shard>:<sequence>`."""
+        """Inspect a sandbox via `GET /v1/sandboxes/<job_id>`."""
         jid = validate_job_id(job_id)
         if self._rpc is not None:
             return self._rpc.get_sandbox(jid)
@@ -938,29 +1035,49 @@ class Client(WorkflowsMixin):
         timeout_ms: int | None = None,
         snapshot: bool = False,
     ) -> ExecResult:
-        """Run a command inside a sandbox via `POST /v1/sandboxes/<id>/exec` (M2+)."""
+        """Run a command inside a sandbox via `POST /v1/sandboxes/<id>/exec` (M2+, never retried).
+
+        `timeout_ms`, when set, must be an `int` in `1..=3_600_000` (defaults server-side to
+        60 s). The HTTP read timeout for this call is `max(client_timeout, resolved_timeout + 40 s)`
+        (`+ 60 s` more when `snapshot=True`). Raises `ExecTimeoutError` (`408 exec_timeout`),
+        `SandboxNotRunningError` (`409` not-running/placement codes), `ExecLimitError`
+        (`exec_limit`, `payload_too_large`, or `413`), `ExecFailedError` (`422 exec_failed`),
+        `ExecBusyError` (`503 exec_busy`, exposing `retry_after_s`), or
+        `UnsupportedOperationError` (`501`).
+        """
         jid = validate_job_id(job_id)
         if isinstance(cmd, (str, bytes)):
             raise TypeError("exec cmd must be a sequence of argv strings, not a bare string/bytes")
         cmd_list = [str(part) for part in cmd]
         if not cmd_list:
             raise ValueError("exec cmd must not be empty")
-        if timeout_ms is not None and (isinstance(timeout_ms, bool) or int(timeout_ms) <= 0):
-            raise ValueError(f"timeout_ms must be positive, got {timeout_ms!r}")
+        if timeout_ms is not None:
+            if (
+                not isinstance(timeout_ms, int)
+                or isinstance(timeout_ms, bool)
+                or timeout_ms < 1
+                or timeout_ms > MAX_EXEC_TIMEOUT_MS
+            ):
+                raise ValueError(
+                    f"timeout_ms must be an integer between 1 and {MAX_EXEC_TIMEOUT_MS}, got {timeout_ms!r}"
+                )
+        use_snapshot = bool(snapshot)
         payload: dict[str, Any] = {
             "cmd": cmd_list,
             "env": {str(k): str(v) for k, v in (env or {}).items()},
             "workdir": workdir,
-            "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
-            "snapshot": bool(snapshot),
+            "timeout_ms": timeout_ms,
+            "snapshot": use_snapshot,
         }
-        req_timeout = (int(timeout_ms) / 1000.0 + 5.0) if timeout_ms is not None else None
+        client_timeout = self._transport.timeout if self._transport is not None else 30.0
+        req_timeout = _exec_read_timeout(client_timeout, timeout_ms, use_snapshot)
         resp = self._request(
             "POST",
             f"/v1/sandboxes/{jid}/exec",
             json_body=payload,
             timeout=req_timeout,
             idempotent=False,
+            is_exec=True,
         )
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
@@ -1644,6 +1761,8 @@ class Client(WorkflowsMixin):
         *,
         image: str | None = None,
         spec_digest: str | None = None,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
         tenant_id: int | None = None,
         shape_class: int | None = None,
         cpu_millis: int | None = None,
@@ -1660,7 +1779,12 @@ class Client(WorkflowsMixin):
         stale_after_ms: int | None = None,
         queue_age_target_ms: int | None = None,
     ) -> FunctionPool:
-        """Create a tenant-scoped function pool (`POST /v1/functions`)."""
+        """Create a tenant-scoped function pool (`POST /v1/functions`).
+
+        With `argv` (and optionally `env`, a mapping of names to values) the API composes the
+        replica's cold-boot spec from `image` and records its digest; `spec_digest` names a
+        stored spec.
+        """
         validated_name = validate_function_name(name)
         qid = self._validate_u64(queue_object_id, "queue_object_id", non_zero=True)
         if image is None and spec_digest is None:
@@ -1669,6 +1793,7 @@ class Client(WorkflowsMixin):
         payload: dict[str, Any] = {
             "name": validated_name,
             "queue_object_id": qid,
+            **self._inline_function_spec(image, spec_digest, argv, env),
         }
         if image is not None:
             payload["image"] = self._validate_non_empty_no_ctrl(image, "image")
@@ -1741,6 +1866,22 @@ class Client(WorkflowsMixin):
         return self._require_public_function_pool(FunctionPool.from_dict(parsed))
 
     @staticmethod
+    def _inline_function_spec(image: Any, spec_digest: Any, argv: Any, env: Any) -> dict[str, Any]:
+        """`argv` and `env` of a function create or update, checked as the API checks them."""
+        if argv is None and env is None:
+            return {}
+        if not isinstance(image, str) or isinstance(spec_digest, str):
+            raise ValueError("`argv` and `env` go with `image` and without `spec_digest`")
+        if argv is None or isinstance(argv, (str, bytes)) or not argv or not all(isinstance(a, str) for a in argv):
+            raise ValueError("`argv` must be the command the replica runs, as a sequence of strings")
+        out: dict[str, Any] = {"argv": list(argv)}
+        if env is not None:
+            if not isinstance(env, Mapping) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+                raise ValueError("`env` must map names to string values")
+            out["env"] = dict(env)
+        return out
+
+    @staticmethod
     def _require_public_function_pool(pool: FunctionPool) -> FunctionPool:
         if pool.next_revision is None or pool.revisions is None:
             raise ValueError("public function pool response missing 'next_revision' or 'revisions'")
@@ -1803,6 +1944,8 @@ class Client(WorkflowsMixin):
         *,
         image: str | None = _UNSET,
         spec_digest: str | None = _UNSET,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
         queue_object_id: int | None = None,
         expected_revision: int | None = None,
         shape_class: int | None = None,
@@ -1829,7 +1972,9 @@ class Client(WorkflowsMixin):
         seg = validate_path_segment(name, "name")
         path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id, allow_zero=True)
 
-        payload: dict[str, Any] = {}
+        payload: dict[str, Any] = self._inline_function_spec(
+            None if image is _UNSET else image, None if spec_digest is _UNSET else spec_digest, argv, env
+        )
         if image is not _UNSET:
             payload["image"] = (
                 None if image is None else self._validate_non_empty_no_ctrl(image, "image")
@@ -1908,6 +2053,22 @@ class Client(WorkflowsMixin):
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from PATCH /v1/functions/<name>")
         return self._require_public_function_pool(FunctionPool.from_dict(parsed))
+
+    def admit_function(self, name: str, *, count: int = 1, tenant_id: int | None = None) -> FunctionAdmission:
+        """Ask to send `count` calls to a function (`POST /v1/functions/<name>/admissions`).
+
+        The answer names the revision and the queue to push to. With no replica ready or
+        starting, the API starts the first one. `429 queue_full` and
+        `503 replica_spawn_exhausted` are raised as `ApiError` with `retry_after_s`.
+        """
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}/admissions", tenant_id, allow_zero=True)
+        payload = {"count": self._validate_u32(count, "count", non_zero=True)}
+        resp = self._request("POST", path, json_body=payload, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/functions/<name>/admissions")
+        return FunctionAdmission.from_dict(parsed)
 
     def rollback_function(
         self,

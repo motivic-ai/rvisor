@@ -1049,6 +1049,7 @@ dependencies = [
 name = "rvisor-blob"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "lz4_flex",
  "ring",
  "rotary-sha256",
@@ -1077,6 +1078,7 @@ dependencies = [
 name = "rvisor-guest"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-protocol",
 ]
 
@@ -1084,7 +1086,10 @@ dependencies = [
 name = "rvisor-image"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
  "flate2",
+ "rotary-sha256",
+ "rustix",
  "rustls",
  "rvisor-blob",
  "rvisor-protocol",
@@ -1092,6 +1097,7 @@ dependencies = [
  "sha2 0.11.2",
  "tar",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]
@@ -1107,13 +1113,17 @@ dependencies = [
 name = "rvisor-infra-api"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "ring",
  "rvisor-blob",
+ "rvisor-image",
+ "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-svid",
  "rvisor-protocol",
  "rvisor-rpc",
+ "signal-hook",
  "socket2",
 ]
 
@@ -1194,6 +1204,7 @@ version = "0.1.0"
 dependencies = [
  "rvisor-infra-svid",
  "rvisor-protocol",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1231,6 +1242,7 @@ dependencies = [
  "rvisor-infra-svid",
  "rvisor-protocol",
  "sha2 0.11.2",
+ "signal-hook",
  "wasmtime",
 ]
 
@@ -1254,6 +1266,9 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-infra-svid",
+ "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-table",
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-ring",
@@ -1423,8 +1438,15 @@ dependencies = [
 name = "rvisor-vivid"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
+ "rvisor-guest",
+ "rvisor-image",
  "rvisor-kernel-core",
  "rvisor-kernel-platform",
+ "rvisor-protocol",
+ "rvisor-warden-control",
+ "rvisor-worker-pager",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -1438,6 +1460,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-image",
  "rvisor-infra-data",
+ "rvisor-infra-volume",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
@@ -1457,6 +1480,7 @@ dependencies = [
  "rvisor-warden-gpuio",
  "rvisor-warden-guestfs",
  "rvisor-warden-snapshot",
+ "rvisor-warden-volume",
  "rvisor-worker",
  "rvisor-worker-data",
  "rvisor-worker-pager",
@@ -1495,6 +1519,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-lease",
+ "rvisor-protocol",
  "rvisor-ring",
  "rvisor-worker-data",
 ]
@@ -1594,6 +1619,7 @@ dependencies = [
  "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+ "signal-hook",
  "socket2",
 ]
 
@@ -1602,6 +1628,7 @@ name = "rvisor-worker-data"
 version = "0.1.0"
 dependencies = [
  "mio",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",
@@ -1614,6 +1641,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-lease",
+ "rvisor-protocol",
  "rvisor-ring",
 ]
 
@@ -1622,6 +1650,7 @@ name = "rvisor-worker-pager"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",
@@ -1639,6 +1668,7 @@ dependencies = [
  "mio",
  "nix",
  "ring",
+ "rustix",
  "rvisor-kernel-net",
  "rvisor-protocol",
  "rvisor-ring",

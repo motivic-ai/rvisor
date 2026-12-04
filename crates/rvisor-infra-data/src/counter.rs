@@ -6,6 +6,7 @@ use std::sync::RwLock;
 
 use crate::error::DataError;
 use crate::proto::{BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot};
+use crate::service::MutationCheck;
 
 /// Result of validating a `CounterCas` precondition without mutating the counter.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -13,6 +14,8 @@ pub enum CounterCasPreview {
     Match(i64),
     Mismatch(i64),
 }
+
+pub(crate) const MAX_PIPELINED_DELTA: i64 = 1 << 36;
 
 struct CounterInner {
     consistency: Consistency,
@@ -190,20 +193,30 @@ impl CounterObject {
     }
 
     /// Returns `true` when the counter is unbounded and far from `i64`/`u64` overflow limits so
-    /// concurrent durable `CounterAdd`s can safely coalesce via the ordered post-fsync apply queue.
+    /// concurrent durable `CounterAdd`s can safely coalesce via the ordered post-sync apply queue.
     pub fn is_safe_to_pipeline_add(&self, delta: i64) -> bool {
+        self.is_safe_to_pipeline_add_with_pending(delta, 0)
+    }
+
+    /// Stronger variant checked under `durable_gate` against the number of in-flight pending
+    /// applies so concurrent pipelined adds (or a racing `CounterSet`) can never overflow `i64`
+    /// or `u64` after commit.
+    pub fn is_safe_to_pipeline_add_with_pending(&self, delta: i64, pending_count: usize) -> bool {
+        if pending_count >= 65_536 {
+            return false;
+        }
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if g.min_val.is_some() || g.max_val.is_some() {
             return false;
         }
         let cur = g.current_value();
-        let half_i64 = i64::MAX / 2;
-        if cur.saturating_abs() > half_i64 || delta.saturating_abs() > half_i64 / 2 {
+        let max_cur = i64::MAX / 4;
+        if cur.saturating_abs() > max_cur || delta.saturating_abs() > MAX_PIPELINED_DELTA {
             return false;
         }
         if g.consistency == Consistency::Regional {
             let (pos, neg) = g.slots.get(&g.region_id).copied().unwrap_or((0, 0));
-            let limit = u64::MAX / 2;
+            let limit = u64::MAX / 4;
             if pos > limit || neg > limit {
                 return false;
             }
@@ -261,7 +274,15 @@ impl CounterObject {
     }
 
     pub fn add(&self, delta: i64) -> Result<i64, DataError> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.add_checked(MutationCheck::default(), delta)
+    }
+
+    pub(crate) fn add_checked(
+        &self,
+        check: MutationCheck<'_>,
+        delta: i64,
+    ) -> Result<i64, DataError> {
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
         let cur = g.current_value();
         let next = g.check_bounds(cur, i128::from(cur) + i128::from(delta))?;
         match g.consistency {
@@ -276,7 +297,15 @@ impl CounterObject {
     }
 
     pub fn set(&self, value: i64) -> Result<(i64, i64), DataError> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.set_checked(MutationCheck::default(), value)
+    }
+
+    pub(crate) fn set_checked(
+        &self,
+        check: MutationCheck<'_>,
+        value: i64,
+    ) -> Result<(i64, i64), DataError> {
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
         let prev = g.current_value();
         let checked = g.check_bounds(prev, i128::from(value))?;
         match g.consistency {
@@ -292,7 +321,16 @@ impl CounterObject {
     }
 
     pub fn cas(&self, expected: i64, new_value: i64) -> Result<CounterCasResp, DataError> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.cas_checked(MutationCheck::default(), expected, new_value)
+    }
+
+    pub(crate) fn cas_checked(
+        &self,
+        check: MutationCheck<'_>,
+        expected: i64,
+        new_value: i64,
+    ) -> Result<CounterCasResp, DataError> {
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
         let cur = g.current_value();
         if cur != expected {
             return Ok(CounterCasResp {

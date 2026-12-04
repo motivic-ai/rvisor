@@ -13,7 +13,7 @@ pub trait Interrupt {
 }
 
 /// Device-specific behaviour plugged into a [`crate::MmioTransport`].
-pub trait VirtioDevice {
+pub trait VirtioDevice: Send {
     /// Virtio device type identifier reported in `DeviceID` (e.g. 2 for block, 3 for console).
     fn device_type(&self) -> u32;
 
@@ -42,24 +42,45 @@ pub trait VirtioDevice {
     /// At least one queue is validated and ready if [`Self::queue_max_sizes`] is non-empty.
     fn activate(&mut self, features: u64) -> Result<(), Error>;
 
-    /// Called when the driver writes `QueueNotify` for `queue` while the device is active.
+    /// Called when the driver notifies `queue` while the device is active.
+    ///
+    /// Returns `Ok(true)` if the device stopped due to a per-call work budget while more ready
+    /// work remains (so a device thread should re-schedule another pass after releasing its lock),
+    /// and `Ok(false)` otherwise.
     fn queue_notify(
         &mut self,
         queue: usize,
         queues: &mut [Queue],
         mem: &GuestMemory,
         irq: &dyn Interrupt,
-    ) -> Result<(), Error>;
+    ) -> Result<bool, Error>;
 
     /// Called when host-side activity may allow an active device to make progress without a
     /// guest queue notification.
+    ///
+    /// Returns `Ok(true)` if more budgeted work remains after this call.
     fn host_event(
         &mut self,
         _queues: &mut [Queue],
         _mem: &GuestMemory,
         _irq: &dyn Interrupt,
-    ) -> Result<(), Error> {
-        Ok(())
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Advances any in-flight chain without popping new ones; returns `Ok(true)` if one remains.
+    fn finish_pending(
+        &mut self,
+        _queues: &mut [Queue],
+        _mem: &GuestMemory,
+        _irq: &dyn Interrupt,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Returns `true` if the device holds an in-flight descriptor chain beyond its virtqueues.
+    fn has_in_flight(&self) -> bool {
+        false
     }
 
     /// Resets device-internal state after the driver writes `0` to `Status`.

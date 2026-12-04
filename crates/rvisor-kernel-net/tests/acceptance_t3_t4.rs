@@ -22,8 +22,8 @@ use rvisor_kernel_net::abi::{
     WakeEvent, net_errno,
 };
 use rvisor_kernel_net::addr::{
-    DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, Ipv6Prefix48,
-    LOOPBACK_IPV4, LOOPBACK_IPV6, SandboxId, SandboxNetworkIdentity,
+    DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, Ipv6Prefix48, JobId,
+    LOOPBACK_IPV4, LOOPBACK_IPV6, SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::iface::{
     ARPHRD_ETHER, ARPHRD_LOOPBACK, DEFAULT_ETH0_MTU, DEFAULT_LO_MTU, DEFAULT_TXQLEN, ETH0_IFINDEX,
@@ -780,6 +780,168 @@ fn t3_scm_rights_cap_stream_boundary_and_ctrunc() {
 }
 
 #[test]
+fn t3_a_refused_received_right_is_dropped_and_the_others_are_taken() {
+    let table = UnixTable::new();
+    let releaser = RecordingReleaser::default();
+    let mut deferred = DeferredActions::new();
+    let creds = PeerCredentials::new(10, 1000, 1000);
+    let (a, b) = table.socketpair(UnixSockType::Dgram, creds).unwrap();
+
+    let x = table.socket(UnixSockType::Dgram, creds).unwrap();
+    let y = table.socket(UnixSockType::Dgram, creds).unwrap();
+    let z = table.socket(UnixSockType::Dgram, creds).unwrap();
+    let foreign = FdHandle::foreign(41, 1);
+    table
+        .sendmsg(
+            a,
+            b"four",
+            None,
+            SendControl {
+                rights: vec![
+                    FdHandle::unix(x),
+                    FdHandle::unix(y),
+                    foreign,
+                    FdHandle::unix(z),
+                ],
+                creds: None,
+            },
+            MsgFlags::EMPTY,
+            creds,
+            &mut deferred,
+        )
+        .unwrap();
+    for id in [x, y, z] {
+        assert!(!table.close(id, &mut deferred).unwrap());
+    }
+
+    // A refused peek leaves the message and its references as they were.
+    let mut buf = [0u8; 8];
+    let limit = RecvControlLimit { max_rights: 8 };
+    let peeked = table
+        .recvmsg_taking_rights(b, &mut buf, MsgFlags::PEEK, limit, &mut deferred, |_, _| {
+            false
+        })
+        .unwrap();
+    assert!(peeked.rights.is_empty());
+    assert!(peeked.flags.contains(MsgFlags::CTRUNC));
+    for id in [x, y, z] {
+        let refs = table.ref_counts(id).unwrap();
+        assert_eq!((refs.fd_refs, refs.inflight_refs), (0, 1));
+    }
+    assert!(deferred.released_fds.is_empty());
+
+    // A receive that refuses the second and third right takes the other two, and drops
+    // the message's reference to each refused one.
+    let out = table
+        .recvmsg_taking_rights(
+            b,
+            &mut buf,
+            MsgFlags::EMPTY,
+            limit,
+            &mut deferred,
+            |fd, peek| {
+                assert!(!peek);
+                fd != FdHandle::unix(y) && fd != foreign
+            },
+        )
+        .unwrap();
+    assert_eq!(&buf[..out.bytes], b"four");
+    assert_eq!(out.rights, vec![FdHandle::unix(x), FdHandle::unix(z)]);
+    assert!(out.flags.contains(MsgFlags::CTRUNC));
+    for id in [x, z] {
+        let refs = table.ref_counts(id).unwrap();
+        assert_eq!((refs.fd_refs, refs.inflight_refs), (1, 0));
+    }
+    assert!(!table.is_live(y));
+    deferred.execute(None, Some(&releaser));
+    assert_eq!(releaser.take(), vec![foreign]);
+
+    for id in [x, z, a, b] {
+        table.close(id, &mut deferred).unwrap();
+    }
+    assert_eq!(table.live_count(), 0);
+}
+
+#[test]
+fn t3_a_peeked_right_is_taken_before_another_receive_can_remove_the_message() {
+    let table = UnixTable::new();
+    let mut deferred = DeferredActions::new();
+    let creds = PeerCredentials::new(10, 1000, 1000);
+    let limit = RecvControlLimit { max_rights: 4 };
+
+    for sock_type in [UnixSockType::Dgram, UnixSockType::Stream] {
+        let (a, b) = table.socketpair(sock_type, creds).unwrap();
+        let right = FdHandle::foreign(7, 3);
+        table
+            .sendmsg(
+                a,
+                b"pk",
+                None,
+                SendControl {
+                    rights: vec![right],
+                    creds: None,
+                },
+                MsgFlags::EMPTY,
+                creds,
+                &mut deferred,
+            )
+            .unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut done_tx = Some(done_tx);
+        let mut buf = [0u8; 8];
+        thread::scope(|scope| {
+            let table = &table;
+            let done_rx = &done_rx;
+            let peeked = table
+                .recvmsg_taking_rights(
+                    b,
+                    &mut buf,
+                    MsgFlags::PEEK,
+                    limit,
+                    &mut deferred,
+                    |fd, peek| {
+                        assert!(peek);
+                        assert_eq!(fd, right);
+                        // A receive with no room for the right would drop it; it cannot
+                        // have the message while the peek is taking its reference.
+                        let done_tx = done_tx.take().expect("one right");
+                        scope.spawn(move || {
+                            let mut other = DeferredActions::new();
+                            let mut other_buf = [0u8; 8];
+                            let out = table.recvmsg(
+                                b,
+                                &mut other_buf,
+                                MsgFlags::EMPTY,
+                                RecvControlLimit { max_rights: 0 },
+                                &mut other,
+                            );
+                            done_tx
+                                .send((out.map(|o| o.bytes), other.released_fds))
+                                .unwrap();
+                        });
+                        assert!(
+                            done_rx
+                                .recv_timeout(std::time::Duration::from_millis(200))
+                                .is_err()
+                        );
+                        true
+                    },
+                )
+                .unwrap();
+            assert_eq!(&buf[..peeked.bytes], b"pk");
+            assert_eq!(peeked.rights, vec![right]);
+            assert!(!peeked.flags.contains(MsgFlags::CTRUNC));
+        });
+        assert_eq!(done_rx.recv().unwrap(), (Ok(2), vec![right]));
+
+        table.close(a, &mut deferred).unwrap();
+        table.close(b, &mut deferred).unwrap();
+    }
+    assert_eq!(table.live_count(), 0);
+}
+
+#[test]
 fn t3_cycle_collector_self_multi_hop_accept_queue_and_partial_rescue() {
     let table = UnixTable::new();
     let releaser = RecordingReleaser::default();
@@ -1445,8 +1607,8 @@ fn t3_t4_snapshot_restore_and_clone_roundtrip() {
     assert_eq!(&buf[..r_acc.bytes], b"clone-ok");
 
     // --- InterfaceTable snapshot/restore/clone with eth0 IPv6 + MAC renumbering ---
-    let id1 = SandboxId::new(0x0012, 0x0000_0000_0000_abcd);
-    let id2 = SandboxId::new(0x0099, 0x1234_5678_9abc_def0);
+    let id1 = JobId::new(0x0012, 0x0000_0000_0000_abcd);
+    let id2 = JobId::new(0x0099, 0x1234_5678_9abc_def0);
     let ident1 = SandboxNetworkIdentity::new_default(id1);
     let ifaces = InterfaceTable::new_sandbox_default(ident1, DEFAULT_ETH0_MTU);
 
@@ -1465,12 +1627,12 @@ fn t3_t4_snapshot_restore_and_clone_roundtrip() {
 
     // Clone renumbers eth0 IPv6, control IPv6, MAC, and route prefsrc/dst while keeping IPv4 & lo!
     let if_cloned = InterfaceTable::restore_clone(&if_decoded, id2);
-    assert_eq!(if_cloned.identity().sandbox_id, id2);
+    assert_eq!(if_cloned.identity().job_id, id2);
     assert_eq!(if_cloned.identity().epoch, SandboxEpoch(1));
     assert_ne!(if_cloned.identity().ipv6_addr, ident1.ipv6_addr);
     assert_ne!(if_cloned.identity().mac, ident1.mac);
     assert_eq!(
-        DEFAULT_PRIVATE_PREFIX.extract_sandbox_id(if_cloned.identity().ipv6_addr),
+        DEFAULT_PRIVATE_PREFIX.extract_job_id(if_cloned.identity().ipv6_addr),
         Some(id2)
     );
 
@@ -1524,32 +1686,29 @@ fn t4_sandbox_ipv6_bijection_control_prefix_and_mac() {
     assert_ne!(DEFAULT_PRIVATE_PREFIX, DEFAULT_CONTROL_PREFIX);
 
     let ids = [
-        SandboxId::new(0, 0),
-        SandboxId::new(1, 1),
-        SandboxId::new(0x1234, 0xdead_beef_cafe_babe),
-        SandboxId::new(u16::MAX, u64::MAX),
+        JobId::new(0, 0),
+        JobId::new(1, 1),
+        JobId::new(0x1234, 0xdead_beef_cafe_babe),
+        JobId::new(u16::MAX, u64::MAX),
     ];
 
     for id in ids {
-        assert_eq!(SandboxId::from_be_bytes(id.to_be_bytes()), id);
+        assert_eq!(JobId::from_be_bytes(id.to_be_bytes()), id);
 
         let v6 = custom_priv.derive_ipv6(id);
         let ctrl_v6 = custom_ctrl.derive_ipv6(id);
-        assert_eq!(custom_priv.extract_sandbox_id(v6), Some(id));
-        assert_eq!(custom_ctrl.extract_sandbox_id(ctrl_v6), Some(id));
+        assert_eq!(custom_priv.extract_job_id(v6), Some(id));
+        assert_eq!(custom_ctrl.extract_job_id(ctrl_v6), Some(id));
         // Strictly disjoint namespaces!
-        assert_eq!(custom_ctrl.extract_sandbox_id(v6), None);
-        assert_eq!(custom_priv.extract_sandbox_id(ctrl_v6), None);
+        assert_eq!(custom_ctrl.extract_job_id(v6), None);
+        assert_eq!(custom_priv.extract_job_id(ctrl_v6), None);
 
         let mac = id.derive_mac();
         assert_eq!(mac[0] & 0x01, 0, "MAC must be unicast");
         assert_eq!(mac[0] & 0x02, 0x02, "MAC must be locally administered");
     }
 
-    assert_ne!(
-        SandboxId::new(0, 1).derive_mac(),
-        SandboxId::new(0, 2).derive_mac()
-    );
+    assert_ne!(JobId::new(0, 1).derive_mac(), JobId::new(0, 2).derive_mac());
 }
 
 #[test]
@@ -1567,7 +1726,7 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
     assert_eq!(nla_align(9), 12);
     assert_eq!(nlmsg_align(17), 20);
 
-    let sid = SandboxId::new(0x0007, 0x0000_0000_0000_0042);
+    let sid = JobId::new(0x0007, 0x0000_0000_0000_0042);
     let ident = SandboxNetworkIdentity::new_default(sid);
     let mut ifaces = InterfaceTable::new_sandbox_default(ident, DEFAULT_ETH0_MTU);
     // Add an explicit gateway route to verify RTA_GATEWAY encoding.
@@ -2350,7 +2509,7 @@ fn bench_t3_t4_throughput_gc_pause_and_netlink_dump_latency() {
     }
 
     // 3) Netlink dump latency (RTM_GETLINK + RTM_GETADDR + RTM_GETROUTE).
-    let ident = SandboxNetworkIdentity::new_default(SandboxId::new(1, 100));
+    let ident = SandboxNetworkIdentity::new_default(JobId::new(1, 100));
     let ifaces = InterfaceTable::new_sandbox_default(ident, DEFAULT_ETH0_MTU);
     let mut ports = NetlinkPortTable::new();
     let mut nl = NetlinkSocket::new(SOCK_RAW, NETLINK_ROUTE, WaitToken(1)).unwrap();

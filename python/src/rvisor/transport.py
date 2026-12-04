@@ -153,6 +153,10 @@ class HttpTransport:
         self._closed = False
         self._ssl_context: object | None = None
 
+    @property
+    def timeout(self) -> float:
+        return self._timeout
+
     def _get_ssl_context(self) -> object:
         with self._lock:
             if self._ssl_context is None:
@@ -166,20 +170,20 @@ class HttpTransport:
             if self._closed:
                 raise TransportError("HTTP transport is closed")
 
-    def _open_connection(self, timeout: float) -> http.client.HTTPConnection:
+    def _open_connection(self) -> http.client.HTTPConnection:
         self._ensure_open()
         if self._scheme == "https":
             conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                 self._host,
                 self._port,
-                timeout=timeout,
+                timeout=self._timeout,
                 context=self._get_ssl_context(),  # type: ignore[arg-type]
             )
         else:
             conn = http.client.HTTPConnection(
                 self._host,
                 self._port,
-                timeout=timeout,
+                timeout=self._timeout,
             )
         conn.connect()
         if conn.sock is not None:
@@ -192,12 +196,11 @@ class HttpTransport:
     def _acquire(
         self,
         *,
-        timeout: float,
         probe_stale: bool,
         force_fresh: bool = False,
     ) -> tuple[http.client.HTTPConnection, bool]:
         if force_fresh or not self._keep_alive:
-            return self._open_connection(timeout), False
+            return self._open_connection(), False
 
         while True:
             with self._lock:
@@ -205,7 +208,7 @@ class HttpTransport:
                     raise TransportError("HTTP transport is closed")
                 conn = self._pool.pop() if self._pool else None
             if conn is None:
-                return self._open_connection(timeout), False
+                return self._open_connection(), False
             if conn.sock is None:
                 conn.close()
                 continue
@@ -218,6 +221,13 @@ class HttpTransport:
         if not self._keep_alive or conn.sock is None:
             conn.close()
             return
+        if conn.timeout != self._timeout or conn.sock.gettimeout() != self._timeout:
+            try:
+                conn.sock.settimeout(self._timeout)
+                conn.timeout = self._timeout
+            except OSError:
+                conn.close()
+                return
         with self._lock:
             if self._closed or len(self._pool) >= self._pool_size:
                 close_now = True
@@ -283,7 +293,6 @@ class HttpTransport:
         for attempt in range(max_attempts):
             try:
                 conn, reused = self._acquire(
-                    timeout=req_timeout,
                     probe_stale=not can_retry,
                     force_fresh=(attempt > 0),
                 )
@@ -296,7 +305,9 @@ class HttpTransport:
             # Retry once on a fresh socket for reused+idempotent requests, or on any lost
             # response when `retry_on_fresh=True` (end-to-end idempotent routes like tunnels).
             try:
-                if conn.sock is not None:
+                if conn.timeout != req_timeout:
+                    conn.timeout = req_timeout
+                if conn.sock is not None and conn.sock.gettimeout() != req_timeout:
                     conn.sock.settimeout(req_timeout)
                 conn.request(method_up, target, body=body, headers=req_headers)
                 resp = conn.getresponse()
@@ -332,8 +343,6 @@ class HttpTransport:
                 status = resp.status
                 reason = resp.reason
                 will_close = resp.will_close
-                if conn.sock is not None and req_timeout != self._timeout:
-                    conn.sock.settimeout(self._timeout)
                 if will_close or not self._keep_alive:
                     conn.close()
                 else:

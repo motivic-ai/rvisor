@@ -23,7 +23,7 @@ use crate::reader::ImageReader;
 use crate::registry::TargetPlatform;
 
 /// Domain separation prefix for [`compute_step_cache_key`].
-pub const STEP_CACHE_KEY_DOMAIN: &[u8] = b"rvisor-build-step-v1\0";
+pub const STEP_CACHE_KEY_DOMAIN: &[u8] = b"rvisor-build-step-v2\0";
 
 /// Binary magic header identifying a [`BuildIndex`] payload (`"RVBI"`).
 pub const BUILD_INDEX_MAGIC: [u8; 4] = *b"RVBI";
@@ -957,9 +957,16 @@ pub struct CopySourceFs<'a, S: BlobStore + ?Sized> {
 /// 2. Target platform (`os`, `arch`, `variant`)
 /// 3. Active `WORKDIR`, `USER`, `SHELL`, and in-scope `ENV` + `ARG` bindings
 /// 4. Canonical step instruction & normalized flags (independent of Dockerfile whitespace/comments)
-/// 5. For `COPY`/`ADD`: exact resolved `(dest_path, kind, mode, uid, gid, content_blob_ids /
-///    symlink_target)` of every matched source file (immune to unrelated context files and
-///    pack-offset shifts!)
+/// 5. For `COPY`/`ADD`: exact resolved `(dest_path, kind, mode, uid, gid, size, rdev,
+///    hardlink_target, content_blob_ids / symlink_target)` of every matched source entry,
+///    ignoring source `mtime` (immune to unrelated context files, pack-offset shifts, and
+///    fresh-checkout timestamps). A regular file contributes its extent count and each
+///    extent's file offset, length and content ID for those bytes. With default options,
+///    digest commits reference uploads above 64 KiB as one extent. Files up to and including
+///    the 8 MiB tar chunk cap key identically across transports. Above the cap, tar ingest
+///    writes multiple extents, so a `COPY` of the same file through the other transport can
+///    populate a second step-cache entry. An unchanged repeat on either transport hits its
+///    populated entry.
 pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
     parent: &StepParent,
     platform: &TargetPlatform,
@@ -1381,9 +1388,8 @@ fn hash_copy_or_add_inputs<S: BlobStore + ?Sized>(
                 h.update(inode.size.to_le_bytes());
                 h.update(inode.rdev_major.to_le_bytes());
                 h.update(inode.rdev_minor.to_le_bytes());
-                // COPY keeps source mtimes, so a cache hit must have the same ones.
-                h.update(inode.mtime_sec.to_le_bytes());
-                h.update(inode.mtime_nsec.to_le_bytes());
+                // Source mtimes are intentionally excluded so fresh checkouts hit the cache:
+                // a hit reuses the cached layer's timestamps, while a miss preserves incoming mtimes.
                 match inode.kind {
                     InodeKind::Regular => {
                         let extents = src_fs.reader.file_extents(*ino)?;

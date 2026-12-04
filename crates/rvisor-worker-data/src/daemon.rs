@@ -19,24 +19,24 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rvisor_protocol::JobId;
 use rvisor_ring::{
-    PeerCred, RingConfig, RingEndpoint, RingError, RingPair, RingPairConfig, peer_cred,
+    PeerCred, RingConfig, RingEndpoint, RingError, RingPair, RingPairConfig, SpinPolicy, peer_cred,
 };
 
 use crate::error::{StatusCode, WorkerDataError};
 use crate::mtls::{
     DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, DEFAULT_SVID_RELOAD_INTERVAL_MS,
-    build_data_upstream_client_tls, fingerprint_pem_files, map_pem_svid_error, parse_server_name,
-    spawn_tls_reloader,
+    build_data_upstream_client_tls, map_pem_svid_error, parse_server_name, spawn_tls_reloader,
 };
 use crate::proto::{
-    DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS, RVDR_HEADER_LEN,
-    RequestView, WORKER_DATA_PROTO_VERSION, decode_request_view, default_data_ring_pair_config,
-    encode_error_into, encode_hello_ack_into, encode_pong_into, encode_queue_acked_into,
-    encode_queue_deliveries_into, encode_queue_nacked_into, encode_queue_opened_into,
-    encode_queue_put_ack_into, encode_ring_appended_into, encode_ring_lagged_into,
-    encode_ring_opened_into, encode_ring_seeked_into, encode_upstream_reply_into,
-    negotiate_version, truncate_utf8,
+    DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_BUDGET,
+    DEFAULT_DATA_SPIN_ITERS, RVDR_HEADER_LEN, RequestView, WORKER_DATA_PROTO_VERSION,
+    decode_request_view, default_data_ring_pair_config, encode_error_into, encode_hello_ack_into,
+    encode_pong_into, encode_queue_acked_into, encode_queue_deliveries_into,
+    encode_queue_nacked_into, encode_queue_opened_into, encode_queue_put_ack_into,
+    encode_ring_appended_into, encode_ring_lagged_into, encode_ring_opened_into,
+    encode_ring_seeked_into, encode_upstream_reply_into, negotiate_version, truncate_utf8,
 };
 use crate::shm_queue::{
     LocalMultiReaderQueue, LocalQueueSnapshot, MAX_VISIBILITY_TIMEOUT, MAX_VISIBILITY_TIMEOUT_MS,
@@ -66,7 +66,7 @@ pub const DEFAULT_MAX_QUEUES: usize = 1024;
 /// Default maximum number of concurrent client sessions per daemon.
 pub const DEFAULT_MAX_SESSIONS: usize = 1024;
 
-/// Default maximum number of distinct `(sandbox_id, reader_id)` cursors tracked per Ring.
+/// Default maximum number of distinct `(job_id, reader_id)` cursors tracked per Ring.
 pub const DEFAULT_MAX_READERS_PER_RING: usize = 1024;
 
 /// Default maximum time a newly attached session has to send its initial `Hello` frame.
@@ -75,10 +75,10 @@ pub const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Optional upstream forwarding hook installed on [`WorkerDataDaemon`] for remote data objects
 /// (e.g. forwarding `RVDT` payloads to `rvisor-infra-data` across the cluster).
 pub trait UpstreamDataRelay: Send + Sync {
-    /// Forward an opaque binary payload for `object_id` on behalf of `sandbox_id`.
+    /// Forward an opaque binary payload for `object_id` on behalf of `job_id`.
     fn forward(
         &self,
-        sandbox_id: u64,
+        job_id: JobId,
         object_id: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, WorkerDataError>;
@@ -92,6 +92,8 @@ pub type PeerCredValidator = Arc<dyn Fn(PeerCred) -> Result<(), String> + Send +
 pub struct WorkerDataConfig {
     /// Shared-memory ring configuration handed to connecting wardens/clients.
     pub ring_config: RingPairConfig,
+    /// Pre-sleep spin policy applied to daemon-side ring halves accepted on Unix connections.
+    pub ring_spin_policy: SpinPolicy,
     /// Default bounded entry retention for newly created local Rings when caller passes `0`.
     pub default_ring_capacity: u32,
     /// Hard upper bound on client-requested local Ring capacity (defends against remote OOM).
@@ -106,7 +108,7 @@ pub struct WorkerDataConfig {
     pub max_queues: usize,
     /// Maximum number of concurrent client sessions accepted by the daemon.
     pub max_sessions: usize,
-    /// Maximum number of distinct `(sandbox_id, reader_id)` cursors tracked per Ring.
+    /// Maximum number of distinct `(job_id, reader_id)` cursors tracked per Ring.
     pub max_readers_per_ring: usize,
     /// Default visibility timeout for newly created local Queues when caller passes `0`.
     pub default_visibility_timeout: Duration,
@@ -123,6 +125,7 @@ impl Default for WorkerDataConfig {
     fn default() -> Self {
         Self {
             ring_config: default_data_ring_pair_config(),
+            ring_spin_policy: SpinPolicy::Duration(DEFAULT_DATA_SPIN_BUDGET),
             default_ring_capacity: 65_536,
             max_ring_capacity: DEFAULT_MAX_RING_CAPACITY,
             default_queue_capacity: 65_536,
@@ -143,6 +146,7 @@ impl fmt::Debug for WorkerDataConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkerDataConfig")
             .field("ring_config", &self.ring_config)
+            .field("ring_spin_policy", &self.ring_spin_policy)
             .field("default_ring_capacity", &self.default_ring_capacity)
             .field("max_ring_capacity", &self.max_ring_capacity)
             .field("default_queue_capacity", &self.default_queue_capacity)
@@ -1063,9 +1067,10 @@ fn accept_unix_loop(
 
                         // Daemon creates the sealed `RingPair` with daemon-enforced size quotas
                         // and passes the client half's 6 fds over `SCM_RIGHTS`.
-                        let Ok(endpoint) =
-                            RingPair::send_to_peer(&stream, conn_shared.config.ring_config)
-                        else {
+                        let mut ring_config = conn_shared.config.ring_config;
+                        ring_config.req.spin = conn_shared.config.ring_spin_policy;
+                        ring_config.resp.spin = conn_shared.config.ring_spin_policy;
+                        let Ok(endpoint) = RingPair::send_to_peer(&stream, ring_config) else {
                             return;
                         };
                         // Clear handshake timeouts and immediately drop the duplicate Unix socket
@@ -1135,7 +1140,7 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
 
     // Phase 1: Version-negotiating `Hello` handshake (bounded by `hello_timeout`).
     let hello_deadline = Instant::now().checked_add(shared.config.hello_timeout);
-    let (sandbox_id, negotiated_version) = loop {
+    let (job_id, negotiated_version) = loop {
         if shared.shutdown.load(Ordering::Acquire) {
             endpoint.close();
             return;
@@ -1191,7 +1196,7 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
         let RequestView::Hello {
             min_version,
             max_version,
-            sandbox_id,
+            job_id,
         } = frame.request
         else {
             if encode_error_fitting_frame(
@@ -1216,31 +1221,10 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
             return;
         };
 
-        let negotiated = match negotiate_version(min_version, max_version) {
-            Ok(v) => v,
-            Err(err) => {
-                let (code, msg) = err.to_wire();
-                if encode_error_fitting_frame(
-                    &mut tx_buf,
-                    WORKER_DATA_PROTO_VERSION,
-                    frame.header.req_id,
-                    code,
-                    &msg,
-                    max_frame_bytes,
-                )
-                .is_ok()
-                {
-                    let _ = send_with_shutdown(
-                        &mut endpoint,
-                        &tx_buf,
-                        &shared.shutdown,
-                        poll_interval,
-                        Duration::from_secs(5),
-                    );
-                }
-                endpoint.close();
-                return;
-            }
+        // decode_request_view has already refused a range without a common version.
+        let Ok(negotiated) = negotiate_version(min_version, max_version) else {
+            endpoint.close();
+            return;
         };
 
         if encode_hello_ack_into(
@@ -1263,7 +1247,7 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
             endpoint.close();
             return;
         }
-        break (sandbox_id, negotiated);
+        break (job_id, negotiated);
     };
 
     // Phase 2: Main shared-memory request/response loop.
@@ -1335,9 +1319,16 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
             break;
         }
 
-        let encode_res = handle_request(
+        let pure_read = match &frame.request {
+            RequestView::Ping | RequestView::Hello { .. } => true,
+            RequestView::UpstreamRelay { payload, .. } => payload.get(8..10).is_some_and(|op| {
+                crate::upstream::is_pure_read_opcode(u16::from_le_bytes([op[0], op[1]]))
+            }),
+            _ => false,
+        };
+        let result = handle_request(
             &shared,
-            sandbox_id,
+            job_id,
             negotiated_version,
             req_id,
             frame.request,
@@ -1346,27 +1337,18 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
             &mut delivery_id_scratch,
         );
 
-        if let Err(err) = encode_res {
-            let (code, msg) = err.to_wire();
-            if encode_error_fitting_frame(
-                &mut tx_buf,
-                negotiated_version,
-                req_id,
-                code,
-                &msg,
-                max_frame_bytes,
-            )
-            .is_err()
-            {
-                break;
-            }
-        }
-
-        if tx_buf.len() > max_frame_bytes {
-            let err = WorkerDataError::MessageTooLarge {
-                len: tx_buf.len(),
+        let error = match result {
+            Err(err) => Some(err),
+            Ok(len) if len <= max_frame_bytes => None,
+            Ok(len) if pure_read => Some(WorkerDataError::MessageTooLarge {
+                len,
                 max: max_frame_bytes,
-            };
+            }),
+            Ok(len) => Some(WorkerDataError::UpstreamOutcomeUnknown(format!(
+                "executed request's {len}-byte reply exceeds frame limit {max_frame_bytes}"
+            ))),
+        };
+        if let Some(err) = error {
             let (code, msg) = err.to_wire();
             if encode_error_fitting_frame(
                 &mut tx_buf,
@@ -1439,14 +1421,14 @@ fn send_with_shutdown(
 #[allow(clippy::too_many_arguments)]
 fn handle_request(
     shared: &DaemonShared,
-    sandbox_id: u64,
+    job_id: JobId,
     version: u16,
     req_id: u64,
     req: RequestView<'_>,
     max_frame_bytes: usize,
     tx_buf: &mut Vec<u8>,
     delivery_id_scratch: &mut Vec<u64>,
-) -> Result<(), WorkerDataError> {
+) -> Result<usize, WorkerDataError> {
     match req {
         RequestView::Hello { .. } => Err(WorkerDataError::Protocol(
             "unexpected duplicate Hello request".into(),
@@ -1467,22 +1449,27 @@ fn handle_request(
         }
         RequestView::RingAppendBatch { ring_id, items } => {
             let ring = shared.get_ring(ring_id)?;
+            for item in items {
+                crate::shm_ring::check_append_size(item.len(), max_frame_bytes)?;
+            }
             let (first_seq, last_seq, tail_seq) = ring.append_batch_slices(items);
             encode_ring_appended_into(tx_buf, version, req_id, first_seq, last_seq, tail_seq)
         }
         RequestView::RingFetch {
             ring_id,
             reader_id,
+            from_seq,
             max_items,
             max_bytes,
         } => {
             let ring = shared.get_ring(ring_id)?;
-            ring.fetch_into_rvdr_frame_scoped(
+            ring.fetch_from_into_rvdr_frame(
                 tx_buf,
                 version,
                 req_id,
-                sandbox_id,
+                job_id,
                 reader_id,
+                from_seq,
                 max_items,
                 max_bytes,
                 max_frame_bytes,
@@ -1494,7 +1481,7 @@ fn handle_request(
             target,
         } => {
             let ring = shared.get_ring(ring_id)?;
-            match ring.seek_scoped(sandbox_id, reader_id, target) {
+            match ring.seek_scoped(job_id, reader_id, target) {
                 Ok((cursor, earliest_seq, tail_seq)) => {
                     encode_ring_seeked_into(tx_buf, version, req_id, cursor, earliest_seq, tail_seq)
                 }
@@ -1547,7 +1534,7 @@ fn handle_request(
             let items = queue.get_capped_at(
                 consumer_id,
                 max_items as usize,
-                max_frame_bytes,
+                max_frame_bytes.min(crate::upstream::MAX_RVDT_FRAME_LEN + RVDR_HEADER_LEN),
                 vis,
                 Instant::now(),
             )?;
@@ -1580,10 +1567,16 @@ fn handle_request(
                     "no upstream data relay backend is configured".into(),
                 )
             })?;
-            let reply = relay.forward(sandbox_id, object_id, payload)?;
+            let reply = relay.forward(job_id, object_id, payload)?;
+            let len = RVDR_HEADER_LEN + 4 + reply.len();
+            if len > max_frame_bytes {
+                // Report the required length without copying an undeliverable service reply.
+                return Ok(len);
+            }
             encode_upstream_reply_into(tx_buf, version, req_id, &reply)
         }
-    }
+    }?;
+    Ok(tx_buf.len())
 }
 
 #[inline]
@@ -1626,6 +1619,7 @@ pub struct DataRelayCliArgs {
     pub ring_capacity: u32,
     pub max_msg_len: u32,
     pub spin_iters: u32,
+    pub spin_policy: SpinPolicy,
     pub default_ring_capacity: u32,
     pub default_queue_capacity: u32,
     pub visibility_timeout_ms: u64,
@@ -1650,6 +1644,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
     let mut ring_capacity: u32 = DEFAULT_DATA_RING_CAPACITY;
     let mut max_msg_len: u32 = DEFAULT_DATA_MAX_MSG_LEN;
     let mut spin_iters: u32 = DEFAULT_DATA_SPIN_ITERS;
+    let mut spin_policy: SpinPolicy = SpinPolicy::Duration(DEFAULT_DATA_SPIN_BUDGET);
     let mut default_ring_capacity: u32 = 65_536;
     let mut default_queue_capacity: u32 = 65_536;
     let mut visibility_timeout_ms: u64 = 30_000;
@@ -1711,6 +1706,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
                 spin_iters = raw.parse().map_err(|e| {
                     WorkerDataError::InvalidConfig(format!("invalid --spin-iters {raw:?}: {e}"))
                 })?;
+                spin_policy = SpinPolicy::Iters(spin_iters);
             }
             "--default-ring-entries" => {
                 let raw = take_flag_value(args, &mut i, flag, inline_val)?;
@@ -1901,6 +1897,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
         ring_capacity,
         max_msg_len,
         spin_iters,
+        spin_policy,
         default_ring_capacity,
         default_queue_capacity,
         visibility_timeout_ms,
@@ -1944,6 +1941,7 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
     let defaults = WorkerDataConfig::default();
     let cfg = WorkerDataConfig {
         ring_config: RingPairConfig::symmetric(ring_cfg),
+        ring_spin_policy: cli.spin_policy,
         default_ring_capacity: cli.default_ring_capacity,
         max_ring_capacity: defaults.max_ring_capacity.max(cli.default_ring_capacity),
         default_queue_capacity: cli.default_queue_capacity,
@@ -1963,7 +1961,6 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
                 &tls.trust_bundle_path,
                 &tls.trust_domain,
             );
-            let initial_fp = fingerprint_pem_files(&paths).ok();
             let loaded =
                 load_svid_from_pem_files(&paths).map_err(|e| map_pem_svid_error(&paths, e))?;
             let reloader = PemSvidReloader::from_loaded(paths, &loaded);
@@ -1980,7 +1977,6 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
             _tls_reloader = Some(spawn_tls_reloader(
                 reloader,
                 Arc::clone(&relay),
-                initial_fp,
                 tls.reload_interval_ms,
             )?);
             daemon = daemon.with_upstream_relay(relay);

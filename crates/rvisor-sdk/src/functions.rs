@@ -33,19 +33,25 @@ pub fn validate_function_name(name: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-/// Format a [`JobRuntime`] as its canonical API string (`"rvisor"` or `"bare"`).
+/// Format a [`JobRuntime`] as its canonical API string (`"rvisor"`, `"bare"` or `"vivid"`).
 pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
         JobRuntime::Bare => "bare",
+        JobRuntime::Vivid => "vivid",
     }
 }
 
-/// Parse a [`JobRuntime`] from its canonical API string (`"rvisor"` or `"bare"`).
+/// Parse a [`JobRuntime`] from its canonical API string (`"rvisor"` or `"bare"`; `"vivid"` is
+/// sandboxes-only and refused by name).
 pub fn parse_job_runtime(raw: &str) -> Result<JobRuntime> {
-    match raw.trim() {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
+        "vivid" => Err(Error::InvalidInput(
+            "runtime `vivid` is not supported for functions: expected `rvisor` or `bare`"
+                .to_owned(),
+        )),
         other => Err(Error::InvalidInput(format!(
             "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
         ))),

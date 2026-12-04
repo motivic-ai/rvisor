@@ -52,7 +52,7 @@ class _SequenceHandler(http.server.BaseHTTPRequestHandler):
                 self.__class__.terminate_calls += 1
                 status = self.__class__.terminate_status
             if status == 200:
-                self._send_json(200, {"job_id": "0:1", "status": "delivered"})
+                self._send_json(200, {"job_id": "job-0000000000000001", "status": "delivered"})
             else:
                 self._send_json(
                     status,
@@ -87,7 +87,7 @@ class TestBlackoutStates(unittest.TestCase):
     def test_sandbox_info_properties_and_region_parsing(self) -> None:
         blackout = SandboxInfo.from_dict(
             {
-                "job_id": "0:42",
+                "job_id": "job-000000000000001a",
                 "state": "region_blackout",
                 "region": "us-east-1",
                 "tier": "on-demand",
@@ -101,7 +101,7 @@ class TestBlackoutStates(unittest.TestCase):
         self.assertFalse(blackout.is_terminal)
         self.assertEqual(blackout.to_dict().get("region"), "us-east-1")
 
-        missing = SandboxInfo.from_kv_text("job_id=1:9\nstate=missing\nregion=eu-west-1\n")
+        missing = SandboxInfo.from_kv_text("job_id=job-000g000000000009\nstate=missing\nregion=eu-west-1\n")
         self.assertEqual(missing.region, "eu-west-1")
         self.assertFalse(missing.is_exited)
         self.assertFalse(missing.is_region_blackout)
@@ -109,7 +109,7 @@ class TestBlackoutStates(unittest.TestCase):
         self.assertTrue(missing.is_unavailable)
         self.assertTrue(missing.is_terminal)
 
-        running = SandboxInfo.from_dict({"job_id": "0:1", "state": "running"})
+        running = SandboxInfo.from_dict({"job_id": "job-0000000000000001", "state": "running"})
         self.assertIsNone(running.region)
         self.assertNotIn("region", running.to_dict())
         self.assertFalse(running.is_exited)
@@ -118,7 +118,7 @@ class TestBlackoutStates(unittest.TestCase):
 
         exited = SandboxInfo.from_dict(
             {
-                "job_id": "0:2",
+                "job_id": "job-0000000000000002",
                 "state": "exited",
                 "exit": {
                     "reason": "exited",
@@ -158,11 +158,11 @@ class TestBlackoutStates(unittest.TestCase):
 
     def test_wait_for_exit_returns_immediately_on_blackout_by_default(self) -> None:
         srv, url, handler = _start_sequence_server(
-            [(200, {"job_id": "0:1", "state": "region_blackout", "region": "us-east-1"})]
+            [(200, {"job_id": "job-0000000000000001", "state": "region_blackout", "region": "us-east-1"})]
         )
         try:
             with Client(url=url) as client:
-                info = client.wait_for_exit("0:1", timeout=2.0, poll_interval=0.01)
+                info = client.wait_for_exit("job-0000000000000001", timeout=2.0, poll_interval=0.01)
                 self.assertTrue(info.is_region_blackout)
                 self.assertFalse(info.is_exited)
                 self.assertEqual(handler.get_calls, 1)
@@ -172,12 +172,12 @@ class TestBlackoutStates(unittest.TestCase):
 
     def test_wait_for_exit_returns_immediately_on_missing_even_with_wait_through(self) -> None:
         srv, url, handler = _start_sequence_server(
-            [(200, {"job_id": "0:1", "state": "missing", "region": "us-west-2"})]
+            [(200, {"job_id": "job-0000000000000001", "state": "missing", "region": "us-west-2"})]
         )
         try:
             with Client(url=url) as client:
                 info = client.wait_for_exit(
-                    "0:1",
+                    "job-0000000000000001",
                     timeout=2.0,
                     poll_interval=0.01,
                     wait_through_blackout=True,
@@ -192,12 +192,12 @@ class TestBlackoutStates(unittest.TestCase):
     def test_wait_through_blackout_polls_until_exit_via_sandbox_wait(self) -> None:
         srv, url, handler = _start_sequence_server(
             [
-                (200, {"job_id": "0:1", "state": "region_blackout", "region": "us-east-1"}),
-                (200, {"job_id": "0:1", "state": "region_blackout", "region": "us-east-1"}),
+                (200, {"job_id": "job-0000000000000001", "state": "region_blackout", "region": "us-east-1"}),
+                (200, {"job_id": "job-0000000000000001", "state": "region_blackout", "region": "us-east-1"}),
                 (
                     200,
                     {
-                        "job_id": "0:1",
+                        "job_id": "job-0000000000000001",
                         "state": "exited",
                         "region": "us-east-1",
                         "exit": {
@@ -212,7 +212,7 @@ class TestBlackoutStates(unittest.TestCase):
         )
         try:
             with Client(url=url) as client:
-                sb = Sandbox.from_id("0:1", client=client)
+                sb = Sandbox.from_id("job-0000000000000001", client=client)
                 self.assertTrue(sb.info.is_region_blackout)
                 final = sb.wait(timeout=2.0, poll_interval=0.01, wait_through_blackout=True)
                 self.assertTrue(final.is_exited)
@@ -225,11 +225,11 @@ class TestBlackoutStates(unittest.TestCase):
     def test_sandbox_context_manager_handles_missing_and_blackout_cleanly(self) -> None:
         # 1. Missing sandbox: __exit__ skips terminate cleanly without calling server.
         srv1, url1, handler1 = _start_sequence_server(
-            [(200, {"job_id": "0:1", "state": "missing"})]
+            [(200, {"job_id": "job-0000000000000001", "state": "missing"})]
         )
         try:
             with Client(url=url1) as client:
-                with Sandbox.from_id("0:1", client=client) as sb:
+                with Sandbox.from_id("job-0000000000000001", client=client) as sb:
                     self.assertTrue(sb.info.is_missing)
                 self.assertEqual(handler1.terminate_calls, 0)
         finally:
@@ -238,12 +238,12 @@ class TestBlackoutStates(unittest.TestCase):
 
         # 2. Region blackout sandbox: __exit__ does not crash if terminate returns 503.
         srv2, url2, handler2 = _start_sequence_server(
-            [(200, {"job_id": "0:1", "state": "region_blackout"})],
+            [(200, {"job_id": "job-0000000000000001", "state": "region_blackout"})],
             terminate_status=503,
         )
         try:
             with Client(url=url2) as client:
-                with Sandbox.from_id("0:1", client=client) as sb:
+                with Sandbox.from_id("job-0000000000000001", client=client) as sb:
                     self.assertTrue(sb.info.is_region_blackout)
                 self.assertEqual(handler2.terminate_calls, 1)
         finally:
@@ -252,13 +252,13 @@ class TestBlackoutStates(unittest.TestCase):
 
         # 3. Running sandbox: __exit__ still surfaces terminate errors normally.
         srv3, url3, _ = _start_sequence_server(
-            [(200, {"job_id": "0:1", "state": "running"})],
+            [(200, {"job_id": "job-0000000000000001", "state": "running"})],
             terminate_status=503,
         )
         try:
             with Client(url=url3) as client:
                 with self.assertRaises(ApiError):
-                    with Sandbox.from_id("0:1", client=client):
+                    with Sandbox.from_id("job-0000000000000001", client=client):
                         pass
         finally:
             srv3.shutdown()

@@ -13,13 +13,14 @@
 //! dropping a parent snapshot immediately makes parent-only blobs collectable
 //! (Issue #100).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rvisor_blob::{BlobId, BlobMeta, BlobSlice, BlobStore, IndexEnvelope, IndexKind, split_fixed};
 use rvisor_kernel_table::Handle;
 use rvisor_kernel_task::{
-    PlainSigAction, ProcessSnapshotState, QueuedSigInfo, RLIM_NLIMITS, RLimit, RestartRecord,
-    SnapshotClocks, TASK_COMM_LEN, TaskFpState, TaskGeneralRegs, TaskPrivateState,
+    FpExtState, MAX_FP_EXT_TAIL_BYTES, MIN_FP_EXT_TAIL_BYTES, PlainSigAction, ProcessSnapshotState,
+    QueuedSigInfo, RLIM_NLIMITS, RLimit, RestartRecord, SnapshotClocks, TASK_COMM_LEN, TaskFpState,
+    TaskGeneralRegs, TaskPrivateState,
 };
 use rvisor_protocol::{HostArch, JobId};
 
@@ -32,7 +33,9 @@ pub const SNAPSHOT_MANIFEST_MAGIC: [u8; 4] = *b"RVSM";
 /// Current wire version for [`SnapshotManifest`] payloads. Version 2 added
 /// [`CapturedTaskState::process`] to every live task record. Version 3 marks
 /// image-root snapshots, preventing older restorers from treating image files as anonymous memory.
-pub const SNAPSHOT_MANIFEST_VERSION: u16 = 3;
+/// Version 4 adds the volume-mounts section (written only when non-empty).
+pub const SNAPSHOT_MANIFEST_VERSION: u16 = 4;
+pub(crate) const LAST_VERSION_WITHOUT_VOLUME_MOUNTS: u16 = 3;
 pub(crate) const LAST_VERSION_WITHOUT_IMAGE_FILES: u16 = 2;
 /// Filesystem root whose blob is a complete RVIM image index.
 pub const RVIM_FS_KIND: &str = "image_rvim";
@@ -57,10 +60,14 @@ const MANIFEST_FLAG_HAS_GUEST_CPU: u16 = 1 << 2;
 /// blob (`GuestFsSnapshotState`) for carrying open `/run/rvisor/*` FDs, signal
 /// registrations, holds, and pending transactions across restore/clone (Issue #659).
 const MANIFEST_FLAG_HAS_GUESTFS_STATE: u16 = 1 << 3;
+/// Manifest header flag: every [`CapturedTaskState`] record in `live_tasks` carries
+/// an optional extended FP/XSAVE state tail (`FpExtState`, Issue #1382).
+const MANIFEST_FLAG_HAS_FP_EXT: u16 = 1 << 4;
 const MANIFEST_KNOWN_FLAGS: u16 = MANIFEST_FLAG_INLINE_PARENT
     | MANIFEST_FLAG_HAS_LIVE_TASKS
     | MANIFEST_FLAG_HAS_GUEST_CPU
-    | MANIFEST_FLAG_HAS_GUESTFS_STATE;
+    | MANIFEST_FLAG_HAS_GUESTFS_STATE
+    | MANIFEST_FLAG_HAS_FP_EXT;
 
 /// Binary magic header for a [`TableImageIndex`] payload (`"RVTI"`).
 pub const TABLE_IMAGE_INDEX_MAGIC: [u8; 4] = *b"RVTI";
@@ -304,10 +311,22 @@ pub struct CapturedTaskState {
     pub address_space_object_id: u64,
     pub general_regs: TaskGeneralRegs,
     pub fp_state: TaskFpState,
+    /// Optional extended FP/XSAVE state beyond the 528-byte `TaskFpState`
+    /// (`None` on arm64, FXSAVE-only hosts, or tasks with no extended state).
+    pub fp_ext: Option<FpExtState>,
     pub restart_record: RestartRecord,
     pub private_state: TaskPrivateState,
     /// Signal dispositions, pending signals, limits and identity of the task's process.
     pub process: ProcessSnapshotState,
+}
+
+/// A mounted shared volume recorded in a version 4 [`SnapshotManifest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeMountManifestEntry {
+    pub volume_id: u64,
+    pub mount_path: String,
+    pub read_only: bool,
+    pub state_blob: Option<BlobId>,
 }
 
 /// Complete snapshot manifest persisted as [`IndexEnvelope`] of kind
@@ -357,6 +376,8 @@ pub struct SnapshotManifest {
     /// transactions across snapshot/restore (Issue #659). `None` for legacy manifests or
     /// snapshots with no guestfs state to carry.
     pub guestfs_state: Option<Vec<u8>>,
+    /// Mounted shared volumes (present iff `format_version >= 4`).
+    pub volume_mounts: Vec<VolumeMountManifestEntry>,
 }
 
 impl SnapshotManifest {
@@ -372,6 +393,28 @@ impl SnapshotManifest {
         }
         if self.format_version < FIRST_VERSION_WITH_PROCESS_STATE && !self.live_tasks.is_empty() {
             return Err(v1_live_tasks_refused());
+        }
+        for task in &self.live_tasks {
+            if let Some(ref ext) = task.fp_ext {
+                if ext.feature_mask == 0 {
+                    return Err(SnapshotError::InvalidManifest(
+                        "CapturedTaskState fp_ext feature_mask must be non-zero when present"
+                            .into(),
+                    ));
+                }
+                if ext.tail.len() < MIN_FP_EXT_TAIL_BYTES {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "CapturedTaskState fp_ext tail length {} is smaller than the {MIN_FP_EXT_TAIL_BYTES}-byte XSAVE header",
+                        ext.tail.len()
+                    )));
+                }
+                if ext.tail.len() > MAX_FP_EXT_TAIL_BYTES {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "CapturedTaskState fp_ext tail length {} exceeds max {MAX_FP_EXT_TAIL_BYTES}",
+                        ext.tail.len()
+                    )));
+                }
+            }
         }
         self.parts.validate()?;
 
@@ -433,6 +476,38 @@ impl SnapshotManifest {
             )));
         }
 
+        if self.format_version > LAST_VERSION_WITHOUT_VOLUME_MOUNTS {
+            if self.volume_mounts.is_empty() {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "manifest version {} requires a non-empty volume_mounts section",
+                    self.format_version
+                )));
+            }
+        } else if !self.volume_mounts.is_empty() {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "volume_mounts needs manifest version {} or later, got {}",
+                LAST_VERSION_WITHOUT_VOLUME_MOUNTS + 1,
+                self.format_version
+            )));
+        }
+
+        let mut seen_mount_paths = HashSet::with_capacity(self.volume_mounts.len());
+        for vm in &self.volume_mounts {
+            validate_volume_mount_path(&vm.mount_path)?;
+            if !seen_mount_paths.insert(vm.mount_path.as_str()) {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "duplicate volume mount path {:?}",
+                    vm.mount_path
+                )));
+            }
+            if vm.state_blob == Some(BlobId::ZERO) {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "volume mount {:?} has zero state_blob",
+                    vm.mount_path
+                )));
+            }
+        }
+
         Ok(())
     }
 
@@ -445,8 +520,12 @@ impl SnapshotManifest {
         let mut refs = RefTable::new();
         let mut p = Vec::new();
         let mut flags = MANIFEST_FLAG_INLINE_PARENT;
+        let has_fp_ext = self.live_tasks.iter().any(|t| t.fp_ext.is_some());
         if !self.live_tasks.is_empty() {
             flags |= MANIFEST_FLAG_HAS_LIVE_TASKS;
+        }
+        if has_fp_ext {
+            flags |= MANIFEST_FLAG_HAS_FP_EXT;
         }
         if self.guest_cpu.is_some() {
             flags |= MANIFEST_FLAG_HAS_GUEST_CPU;
@@ -574,7 +653,7 @@ impl SnapshotManifest {
         if !self.live_tasks.is_empty() {
             write_len_u32(&mut p, self.live_tasks.len(), "live_tasks")?;
             for task in &self.live_tasks {
-                encode_captured_task_state(&mut p, task);
+                encode_captured_task_state(&mut p, task, has_fp_ext);
             }
         }
 
@@ -589,6 +668,18 @@ impl SnapshotManifest {
         if let Some(ref guestfs_state) = self.guestfs_state {
             write_len_u32(&mut p, guestfs_state.len(), "guestfs_state")?;
             p.extend_from_slice(guestfs_state);
+        }
+
+        // Mounted shared volumes (present iff format_version >= 4)
+        if self.format_version > LAST_VERSION_WITHOUT_VOLUME_MOUNTS {
+            write_len_u32(&mut p, self.volume_mounts.len(), "volume_mounts")?;
+            for vm in &self.volume_mounts {
+                p.extend_from_slice(&vm.volume_id.to_le_bytes());
+                write_str(&mut p, &vm.mount_path, "volume_mount.mount_path")?;
+                p.push(u8::from(vm.read_only));
+                let state_ref = refs.intern_opt(vm.state_blob)?;
+                p.extend_from_slice(&state_ref.to_le_bytes());
+            }
         }
 
         Ok(IndexEnvelope::new(IndexKind::Manifest, refs.into_vec(), p))
@@ -785,6 +876,13 @@ impl SnapshotManifest {
             None
         };
 
+        let has_fp_ext = (flags & MANIFEST_FLAG_HAS_FP_EXT) != 0;
+        if has_fp_ext && (flags & MANIFEST_FLAG_HAS_LIVE_TASKS) == 0 {
+            return Err(SnapshotError::InvalidManifest(
+                "MANIFEST_FLAG_HAS_FP_EXT set without MANIFEST_FLAG_HAS_LIVE_TASKS".into(),
+            ));
+        }
+
         let live_tasks = if (flags & MANIFEST_FLAG_HAS_LIVE_TASKS) != 0 {
             if format_version < FIRST_VERSION_WITH_PROCESS_STATE {
                 return Err(v1_live_tasks_refused());
@@ -792,7 +890,7 @@ impl SnapshotManifest {
             let count = r.read_u32()? as usize;
             let mut tasks = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
-                tasks.push(decode_captured_task_state(&mut r)?);
+                tasks.push(decode_captured_task_state(&mut r, has_fp_ext)?);
             }
             tasks
         } else {
@@ -813,6 +911,37 @@ impl SnapshotManifest {
             Some(bytes)
         } else {
             None
+        };
+
+        let volume_mounts = if format_version > LAST_VERSION_WITHOUT_VOLUME_MOUNTS {
+            let count = r.read_u32()? as usize;
+            if count == 0 {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "manifest version {format_version} has empty volume_mounts section"
+                )));
+            }
+            if count > r.remaining() / 17 {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "volume_mounts count {count} exceeds payload size"
+                )));
+            }
+            let mut mounts = Vec::with_capacity(count);
+            for _ in 0..count {
+                let volume_id = r.read_u64()?;
+                let mount_path = r.read_str()?;
+                let read_only = read_bool(&mut r, "volume_mount.read_only")?;
+                let state_blob =
+                    resolve_opt_ref(&env.refs, r.read_u32()?, "volume_mount.state_blob")?;
+                mounts.push(VolumeMountManifestEntry {
+                    volume_id,
+                    mount_path,
+                    read_only,
+                    state_blob,
+                });
+            }
+            mounts
+        } else {
+            Vec::new()
         };
 
         if r.remaining() != 0 {
@@ -845,6 +974,7 @@ impl SnapshotManifest {
             live_tasks,
             guest_cpu,
             guestfs_state,
+            volume_mounts,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -1393,7 +1523,7 @@ fn read_bool(r: &mut PayloadReader<'_>, field: &'static str) -> Result<bool, Sna
     }
 }
 
-fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState) {
+fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState, include_fp_ext: bool) {
     out.extend_from_slice(&task.tid.to_le_bytes());
     out.extend_from_slice(&task.tgid.to_le_bytes());
     out.extend_from_slice(&task.address_space_object_id.to_le_bytes());
@@ -1475,6 +1605,18 @@ fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState) {
     out.extend_from_slice(&ps.pdeathsig.to_le_bytes());
     out.push(u8::from(ps.child_subreaper));
     out.extend_from_slice(&ps.next_tid.to_le_bytes());
+
+    if include_fp_ext {
+        match &task.fp_ext {
+            None => out.push(0u8),
+            Some(ext) => {
+                out.push(1u8);
+                out.extend_from_slice(&ext.feature_mask.to_le_bytes());
+                out.extend_from_slice(&(ext.tail.len() as u32).to_le_bytes());
+                out.extend_from_slice(&ext.tail);
+            }
+        }
+    }
 }
 
 fn v1_live_tasks_refused() -> SnapshotError {
@@ -1544,6 +1686,7 @@ fn decode_process_state(r: &mut PayloadReader<'_>) -> Result<ProcessSnapshotStat
 
 fn decode_captured_task_state(
     r: &mut PayloadReader<'_>,
+    include_fp_ext: bool,
 ) -> Result<CapturedTaskState, SnapshotError> {
     let tid = r.read_u32()?;
     let tgid = r.read_u32()?;
@@ -1614,14 +1757,59 @@ fn decode_captured_task_state(
     private_state.sigaltstack_flags = r.read_u32()?;
     private_state.has_saved_sigmask = r.read_u32()?;
 
+    let process = decode_process_state(r)?;
+    let fp_ext = if include_fp_ext {
+        if read_bool(r, "captured_task.has_fp_ext")? {
+            let feature_mask = r.read_u64()?;
+            if feature_mask == 0 {
+                return Err(SnapshotError::InvalidManifest(
+                    "CapturedTaskState fp_ext feature_mask must be non-zero when present".into(),
+                ));
+            }
+            let tail_len = r.read_u32()? as usize;
+            if tail_len < MIN_FP_EXT_TAIL_BYTES {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "CapturedTaskState fp_ext tail length {tail_len} is smaller than the {MIN_FP_EXT_TAIL_BYTES}-byte XSAVE header"
+                )));
+            }
+            if tail_len > MAX_FP_EXT_TAIL_BYTES {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "CapturedTaskState fp_ext tail length {tail_len} exceeds max {MAX_FP_EXT_TAIL_BYTES}"
+                )));
+            }
+            let tail = r.read_bytes(tail_len)?.to_vec();
+            Some(FpExtState { feature_mask, tail })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(CapturedTaskState {
         tid,
         tgid,
         address_space_object_id,
         general_regs,
         fp_state,
+        fp_ext,
         restart_record,
         private_state,
-        process: decode_process_state(r)?,
+        process,
     })
+}
+
+fn validate_volume_mount_path(path: &str) -> Result<(), SnapshotError> {
+    if !path.starts_with('/')
+        || path.ends_with('/')
+        || path.as_bytes().contains(&0)
+        || path[1..]
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "volume mount path {path:?} must be absolute and normalised"
+        )));
+    }
+    Ok(())
 }

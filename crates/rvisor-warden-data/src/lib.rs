@@ -39,12 +39,13 @@ pub use guest_file::{
     MAX_CONNS, RX_BUF,
 };
 pub use proto::{
-    DEFAULT_WARDEN_SPIN_ITERS, FrameHeader, MAX_BATCH_ITEMS, MAX_NAME_LEN,
-    MIN_WORKER_DATA_PROTO_VERSION, QueueDelivery, RVDR_HEADER_LEN, RingEntry, SeekTarget,
-    WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION, is_supported_proto_version,
+    DEFAULT_WARDEN_SPIN_BUDGET, DEFAULT_WARDEN_SPIN_ITERS, FrameHeader, MAX_BATCH_ITEMS,
+    MAX_NAME_LEN, MIN_WORKER_DATA_PROTO_VERSION, QueueDelivery, RVDR_HEADER_LEN, RingEntry,
+    SeekTarget, WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION, is_supported_proto_version,
 };
 pub use relay_file::WorkerRelayDataFile;
 pub use rvisor_lease::FencingToken;
+pub use rvisor_protocol::JobId;
 pub use rvisor_ring::RingConfig;
 pub use scope::DataScope;
 pub use snapshot::{

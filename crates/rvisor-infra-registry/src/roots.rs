@@ -10,7 +10,7 @@ use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use rvisor_blob::{BlobClass, BlobId};
 use rvisor_infra_data::{DEFAULT_MAX_BLOB_ROOTS_TOTAL, DataClient};
-use rvisor_infra_log::{LiveJobRoot, LogClient, SharedShardLog};
+use rvisor_infra_log::{LiveJobRoot, LogClient, LogMtlsConnector, SharedShardLog};
 use rvisor_infra_volume::{
     DEFAULT_MAX_VOLUME_GC_ROOTS, MAX_GC_ROOTS_PAGE, VolumeClient, VolumeError,
 };
@@ -18,14 +18,15 @@ use rvisor_protocol::JobId;
 
 use crate::error::RegistryError;
 
-/// Source of live job root blobs (manifests and cold-boot specs) read from
-/// log shards' placement tables at mark time (`A:F18.1`).
+/// Source of live job root blobs (manifests, cold-boot specs, and recorded job
+/// results) read from log shards' placement tables at mark time (`A:F18.1`).
 ///
 /// Nothing is written per job to the registry; the collector pulls live roots
 /// directly from shard placement tables during mark. Any error returned here
 /// causes GC to abort fail-closed and delete zero blobs.
 pub trait LiveRootSource: Send + Sync {
-    /// Return every manifest and spec [`BlobId`] referenced by currently live jobs.
+    /// Return every manifest, spec, and result [`BlobId`] referenced by live or
+    /// result-retaining jobs.
     fn live_job_roots(&self) -> Result<Vec<BlobId>, RegistryError>;
 }
 
@@ -91,7 +92,7 @@ impl InMemoryLiveRootSource {
         Self::default()
     }
 
-    /// Record or replace the live root blobs (manifest / spec) for `job_id`.
+    /// Record or replace the live root blobs (manifest / spec / result) for `job_id`.
     pub fn set_job_roots(&self, job_id: JobId, roots: Vec<BlobId>) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.jobs.insert(job_id, roots);
@@ -254,6 +255,11 @@ fn collect_live_job_root_blobs(entries: &[LiveJobRoot], out: &mut Vec<BlobId>) {
         {
             out.push(id);
         }
+        if let Some(id) = entry.result_blob
+            && id.digest != [0u8; 32]
+        {
+            out.push(id);
+        }
     }
 }
 
@@ -301,14 +307,23 @@ struct ShardClientSlot {
     client: Mutex<Option<LogClient>>,
 }
 
+struct LogClientMtls {
+    server_name: String,
+    connector: LogMtlsConnector,
+}
+
 /// RPC-backed [`LiveRootSource`] querying one or more remote `rvisor-infra-log` servers
 /// (`ControlMessage::LiveJobRoots`) at GC mark time (`A:F18.1`).
 ///
 /// Fails closed with [`RegistryError::RootSource`] if ANY configured log shard is unreachable
 /// or returns an RPC error, ensuring GC deletes zero blobs during partial log outages.
+///
+/// When [`Self::with_mtls`] is configured, all shard connections use TLS 1.3 mTLS
+/// (`rvisor-infra-svid`) and `unix://` shard addresses fail closed.
 pub struct LogClientLiveRootSource {
     shards: Vec<ShardClientSlot>,
     timeout: Duration,
+    mtls: Option<LogClientMtls>,
 }
 
 impl std::fmt::Debug for LogClientLiveRootSource {
@@ -317,6 +332,7 @@ impl std::fmt::Debug for LogClientLiveRootSource {
         f.debug_struct("LogClientLiveRootSource")
             .field("addrs", &addrs)
             .field("timeout", &self.timeout)
+            .field("tls", &self.is_tls())
             .finish()
     }
 }
@@ -339,7 +355,83 @@ impl LogClientLiveRootSource {
                 client: Mutex::new(None),
             })
             .collect();
-        Self { shards, timeout }
+        Self {
+            shards,
+            timeout,
+            mtls: None,
+        }
+    }
+
+    /// Enable TLS 1.3 mTLS (`rvisor-infra-svid`) for outbound `rvisor-infra-log`
+    /// `LiveJobRoots` connections.
+    ///
+    /// When set, `unix://` / `unix:` shard addresses fail closed during root collection.
+    pub fn with_mtls(
+        mut self,
+        server_name: impl Into<String>,
+        connector: LogMtlsConnector,
+    ) -> Self {
+        self.mtls = Some(LogClientMtls {
+            server_name: server_name.into(),
+            connector,
+        });
+        self
+    }
+
+    /// Returns `true` if TLS 1.3 mTLS is enabled for outbound log-shard connections.
+    pub fn is_tls(&self) -> bool {
+        self.mtls.is_some()
+    }
+
+    fn connect_shard(&self, addr: &str) -> Result<LogClient, RegistryError> {
+        match &self.mtls {
+            None => {
+                LogClient::connect(addr, self.timeout).map_err(|err| RegistryError::RootSource {
+                    source: "live_jobs",
+                    message: format!("failed to connect to log shard {addr}: {err}"),
+                })
+            }
+            Some(mtls) => {
+                if addr.starts_with("unix://") || addr.starts_with("unix:") {
+                    return Err(RegistryError::RootSource {
+                        source: "live_jobs",
+                        message: format!(
+                            "unix:// log endpoint {addr:?} is incompatible with TLS 1.3 mTLS"
+                        ),
+                    });
+                }
+                let resolved: Vec<SocketAddr> = addr
+                    .to_socket_addrs()
+                    .map_err(|err| RegistryError::RootSource {
+                        source: "live_jobs",
+                        message: format!("failed to resolve log shard {addr}: {err}"),
+                    })?
+                    .collect();
+                if resolved.is_empty() {
+                    return Err(RegistryError::RootSource {
+                        source: "live_jobs",
+                        message: format!("log shard {addr} resolved to zero socket addresses"),
+                    });
+                }
+                let mut last_err = None;
+                for sa in resolved {
+                    match LogClient::connect_with_mtls(
+                        sa,
+                        self.timeout,
+                        &mtls.connector,
+                        &mtls.server_name,
+                    ) {
+                        Ok(client) => return Ok(client),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                let err = last_err.expect("resolved is non-empty");
+                Err(RegistryError::RootSource {
+                    source: "live_jobs",
+                    message: format!("failed to connect to log shard {addr} over mTLS: {err}"),
+                })
+            }
+        }
     }
 
     fn query_shard(&self, slot: &ShardClientSlot) -> Result<Vec<LiveJobRoot>, RegistryError> {
@@ -355,12 +447,7 @@ impl LogClientLiveRootSource {
             }
         }
 
-        let mut client = LogClient::connect(&slot.addr, self.timeout).map_err(|err| {
-            RegistryError::RootSource {
-                source: "live_jobs",
-                message: format!("failed to connect to log shard {}: {err}", slot.addr),
-            }
-        })?;
+        let mut client = self.connect_shard(&slot.addr)?;
         let roots = client
             .live_job_roots()
             .map_err(|err| RegistryError::RootSource {

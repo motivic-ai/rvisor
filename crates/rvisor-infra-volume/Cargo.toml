@@ -19,6 +19,9 @@ rustls-pki-types = { workspace = true }
 signal-hook = { workspace = true }
 
 [dev-dependencies]
+rvisor-kernel-core = { workspace = true }
+rvisor-kernel-fs = { workspace = true }
+rvisor-kernel-table = { workspace = true }
 rvisor-lease = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-warden-volume = { workspace = true }
@@ -29,4 +32,8 @@ workspace = true
 
 [[bench]]
 name = "extent_compaction"
+harness = false
+
+[[bench]]
+name = "volume_saturation"
 harness = false

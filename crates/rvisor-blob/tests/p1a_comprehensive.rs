@@ -749,6 +749,7 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
         argv: vec![],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     assert!(bad_spec_zero.encode().is_err());
 
@@ -757,6 +758,7 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
         argv: vec![],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     assert!(bad_spec_tag.encode().is_err());
 
@@ -767,6 +769,7 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
         argv: vec!["/init".into(), "arg1".into()],
         env: vec!["K=V".into()],
         tty: false,
+        options: Default::default(),
     };
     let env = spec.to_envelope().unwrap();
     let encoded = env.encode().unwrap();
@@ -781,10 +784,10 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
 
     // Unsupported spec_version rejected.
     let mut bad_ver = env.clone();
-    bad_ver.payload[0..2].copy_from_slice(&3u16.to_le_bytes());
+    bad_ver.payload[0..2].copy_from_slice(&4u16.to_le_bytes());
     assert!(matches!(
         ColdBootSpec::from_envelope(&bad_ver),
-        Err(BlobError::UnsupportedVersion { version: 3, .. })
+        Err(BlobError::UnsupportedVersion { version: 4, .. })
     ));
 
     // Out-of-bounds image_ref_index rejected.
@@ -935,4 +938,46 @@ fn gc_conditional_delete_vs_rewrite_serialization() {
     // Regardless of scheduling order across 50 races, the blob survived every single iteration.
     let _ = mismatch_count;
     assert_eq!(store.get_verified(&id).unwrap(), payload);
+}
+
+#[test]
+fn a_short_framed_header_prefix_names_a_length_that_gets_further() {
+    // 256 leaves of 4 KiB: the embedded manifest alone is 8,216 bytes.
+    let raw: Vec<u8> = (0..256 * 4096).map(|i| (i / 4096) as u8).collect();
+    let (_, _, framed) = encode_framed(BlobClass::Data, &raw, 4096, Codec::Lz4).unwrap();
+    let whole = decode_framed_header(&framed).unwrap();
+    let manifest_end = 8 + 24 + 256 * 32;
+    assert_eq!(whole.header_len, manifest_end + 256 * 20);
+
+    for (cut, rounds) in [
+        (0, 4),
+        (4, 4),
+        (8, 3),
+        (20, 3),
+        (32, 2),
+        (8192, 2),
+        (manifest_end, 1),
+        (whole.header_len - 1, 1),
+        (whole.header_len, 0),
+    ] {
+        let mut len = cut;
+        let mut taken = 0;
+        let header = loop {
+            match decode_framed_header(&framed[..len]) {
+                Ok(header) => break header,
+                Err(BlobError::BufferTooShort { expected, actual }) => {
+                    assert_eq!(actual, len);
+                    assert!(expected > len && expected <= whole.header_len, "cut {cut}");
+                    len = expected;
+                    taken += 1;
+                }
+                Err(err) => panic!("cut {cut}: {err:?}"),
+            }
+        };
+        assert_eq!(
+            (header.header_len, taken),
+            (whole.header_len, rounds),
+            "cut {cut}"
+        );
+    }
 }

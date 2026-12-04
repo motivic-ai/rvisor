@@ -88,33 +88,7 @@ pub fn is_gpu_slot_checkpointable(class: &GpuClass) -> bool {
     class.mig_profile.is_empty()
 }
 
-/// Token-based case-insensitive GPU model matcher.
-///
-/// Splits both `advertised_model` and `requested_kind` on non-alphanumeric separators
-/// (`' '`, `'-'`, `'_'`, `'/'`, etc.) and checks that every requested token appears as an
-/// exact token in `advertised_model`. This matches `"H100"` or `"H100-80GB"` against
-/// `"NVIDIA H100 80GB HBM3"` while preventing false positives such as `"A10"` matching
-/// `"NVIDIA A100-SXM4-80GB"` or `"L4"` matching `"NVIDIA L40S"`.
-pub fn gpu_model_matches(advertised_model: &str, requested_kind: &str) -> bool {
-    let req_tokens: Vec<String> = split_model_tokens(requested_kind);
-    if req_tokens.is_empty() {
-        return false;
-    }
-    let adv_tokens: Vec<String> = split_model_tokens(advertised_model);
-    if adv_tokens.is_empty() {
-        return false;
-    }
-    req_tokens
-        .iter()
-        .all(|rt| adv_tokens.iter().any(|at| at == rt))
-}
-
-fn split_model_tokens(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| tok.to_ascii_lowercase())
-        .collect()
-}
+pub use rvisor_protocol::gpu_model_matches;
 
 /// Scheduler GPU placement requirement matched against a worker's [`HostProbe::gpu_classes`]
 /// (or legacy [`HostProbe::gpu_count`] when no class-specific constraint is requested).
@@ -318,18 +292,6 @@ mod tests {
     }
 
     #[test]
-    fn gpu_model_token_matching_avoids_false_positives() {
-        assert!(gpu_model_matches("NVIDIA H100 80GB HBM3", "H100"));
-        assert!(gpu_model_matches("NVIDIA H100 80GB HBM3", "h100-80gb"));
-        assert!(gpu_model_matches("NVIDIA H100 80GB HBM3", "nvidia-h100"));
-        assert!(gpu_model_matches("NVIDIA L4", "L4"));
-        assert!(!gpu_model_matches("NVIDIA L40S", "L4"));
-        assert!(!gpu_model_matches("NVIDIA A100-SXM4-80GB", "A10"));
-        assert!(gpu_model_matches("NVIDIA A100-SXM4-80GB", "A100"));
-        assert!(!gpu_model_matches("NVIDIA H100 80GB HBM3", ""));
-    }
-
-    #[test]
     fn requirement_matching_handles_whole_card_mig_vram_checkpoint_and_legacy_count() {
         let slots = vec![h100_mig_1g10gb(7), h100_whole(2)];
 
@@ -380,5 +342,30 @@ mod tests {
         assert!(!req_l4.matches_inventory(4, &[]));
         // - non-GPU requirement always matches
         assert!(GpuClassRequirement::count_only(0).matches_inventory(0, &[]));
+    }
+
+    #[test]
+    fn exact_class_requirement_matches_only_identical_class_and_rejects_legacy() {
+        let mut h100_old_driver = h100_whole(4);
+        h100_old_driver.class.driver_version = "570.124.06".into();
+        let mut h100_half_vram = h100_whole(4);
+        h100_half_vram.class.memory_mib = 40_960;
+
+        let target = h100_whole(4).class;
+        let req = GpuClassRequirement::exact(target.clone(), 2);
+        assert!(!req.is_count_only());
+        assert!(!req.require_checkpointable);
+
+        assert!(req.matches_inventory(4, &[h100_whole(2)]));
+        assert!(!req.matches_inventory(4, &[h100_whole(1), h100_whole(1)]));
+        assert!(!req.matches_inventory(4, &[h100_whole(1), h100_mig_1g10gb(7)]));
+        assert!(!req.matches_inventory(4, &[h100_old_driver]));
+        assert!(!req.matches_inventory(4, &[h100_half_vram]));
+        assert!(!req.matches_inventory(4, &[h100_mig_1g10gb(7)]));
+        assert!(!req.matches_inventory(4, &[]));
+
+        let mig_req = GpuClassRequirement::exact(h100_mig_1g10gb(1).class, 4);
+        assert!(mig_req.matches_inventory(1, &[h100_mig_1g10gb(7)]));
+        assert!(!mig_req.matches_inventory(4, &[h100_whole(4)]));
     }
 }

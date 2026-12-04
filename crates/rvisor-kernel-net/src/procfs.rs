@@ -241,8 +241,10 @@ fn fmt_ipv4_hex_le(ip: &IpAddrBytes) -> String {
 fn fmt_ipv6_hex_le(ip: &IpAddrBytes) -> String {
     let b = if ip.version == 6 {
         ip.bytes
-    } else {
+    } else if ip.version == 4 {
         IpAddrBytes::to_ipv6_mapped(Ipv4Addr::from(ip.v4_octets())).bytes
+    } else {
+        [0u8; 16]
     };
     let w0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     let w1 = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
@@ -264,7 +266,11 @@ pub fn format_proc_net_tcp(entries: &[TcpProcEntry]) -> String {
         let l_hex = fmt_ipv4_hex_le(&e.local_ip);
         let r_hex = fmt_ipv4_hex_le(&e.remote_ip);
         let st = e.state.to_linux_state();
-        let inode = ((e.handle.shard as u64) << 32) | ((e.handle.index as u64) + 1000);
+        let inode = if e.inode != 0 {
+            e.inode
+        } else {
+            ((e.handle.shard as u64) << 32) | ((e.handle.index as u64) + 1000)
+        };
         let _ = writeln!(
             out,
             "{sl:4}: {l_hex}:{lp:04X} {r_hex}:{rp:04X} {st:02X} {tx:08X}:{rx:08X} 00:00000000 {ret:08X}     0        0 {inode} 1 0000000000000000 {rto} 4 0 10 -1",
@@ -293,7 +299,11 @@ pub fn format_proc_net_tcp6(entries: &[TcpProcEntry]) -> String {
         let l_hex = fmt_ipv6_hex_le(&e.local_ip);
         let r_hex = fmt_ipv6_hex_le(&e.remote_ip);
         let st = e.state.to_linux_state();
-        let inode = ((e.handle.shard as u64) << 32) | ((e.handle.index as u64) + 2000);
+        let inode = if e.inode != 0 {
+            e.inode
+        } else {
+            ((e.handle.shard as u64) << 32) | ((e.handle.index as u64) + 2000)
+        };
         let _ = writeln!(
             out,
             "{sl:4}: {l_hex}:{lp:04X} {r_hex}:{rp:04X} {st:02X} {tx:08X}:{rx:08X} 00:00000000 {ret:08X}     0        0 {inode} 1 0000000000000000 {rto} 4 0 10 -1",
@@ -312,7 +322,7 @@ pub fn format_proc_net_tcp6(entries: &[TcpProcEntry]) -> String {
 /// Format `/proc/net/udp` (IPv4 UDP sockets).
 pub fn format_proc_net_udp(entries: &[UdpProcEntry]) -> String {
     let mut out = String::from(
-        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n",
+        "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops            \n",
     );
     let mut sl = 0usize;
     for e in entries {
@@ -322,7 +332,11 @@ pub fn format_proc_net_udp(entries: &[UdpProcEntry]) -> String {
         let l_hex = fmt_ipv4_hex_le(&e.local_ip);
         let r_hex = fmt_ipv4_hex_le(&e.remote_ip);
         let st: u8 = if e.connected { 1 } else { 7 };
-        let inode = (e.id.index as u64) + 3000;
+        let inode = if e.inode != 0 {
+            e.inode
+        } else {
+            (e.id.index as u64) + 3000
+        };
         let _ = writeln!(
             out,
             "{sl:4}: {l_hex}:{lp:04X} {r_hex}:{rp:04X} {st:02X} 00000000:{rx:08X} 00:00000000 00000000     0        0 {inode} 2 0000000000000000 0",
@@ -348,7 +362,11 @@ pub fn format_proc_net_udp6(entries: &[UdpProcEntry]) -> String {
         let l_hex = fmt_ipv6_hex_le(&e.local_ip);
         let r_hex = fmt_ipv6_hex_le(&e.remote_ip);
         let st: u8 = if e.connected { 1 } else { 7 };
-        let inode = (e.id.index as u64) + 4000;
+        let inode = if e.inode != 0 {
+            e.inode
+        } else {
+            (e.id.index as u64) + 4000
+        };
         let _ = writeln!(
             out,
             "{sl:4}: {l_hex}:{lp:04X} {r_hex}:{rp:04X} {st:02X} 00000000:{rx:08X} 00:00000000 00000000     0        0 {inode} 2 0000000000000000 0",

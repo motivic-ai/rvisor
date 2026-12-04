@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use rvisor_kernel_abi::epoll::{EPOLLHUP, EPOLLIN, EPOLLRDNORM};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     KernelSigAction, SA_RESETHAND, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGCHLD,
@@ -20,10 +21,10 @@ use rvisor_kernel_core::kind::{
 use rvisor_kernel_core::{HostError, LockLevel};
 use rvisor_kernel_table::{
     AtomicColumn, AtomicHandle, CachePadded, ClaimedPrivateGuard, ContainerGuardedColumn,
-    DeferredList, DeferredPool, FrozenColumn, GlobalLock, GuardedColumn, Handle, ListHead,
-    ListLinks, LockColumn, OwnerColumn, OwnershipColumn, OwnershipState, ParkedOwner, Plain,
-    PrivateColumn, PrivateOwner, QuiescenceDomain, RegisteredThread, RowWriteGuard, Table,
-    TableConfig, TableSet, define_atomic_row, define_plain,
+    DeferredList, DeferredPool, DraftSlot, FrozenColumn, GlobalLock, GuardedColumn, Handle,
+    ListHead, ListLinks, LockColumn, OwnerColumn, OwnershipColumn, OwnershipState, ParkedOwner,
+    Plain, PrivateColumn, PrivateOwner, QuiescenceDomain, RegisteredThread, RowWriteGuard, Table,
+    TableConfig, TableSet, define_atomic_row, define_plain, held_lock_count,
 };
 
 use crate::caps::{CapSets, TaskCaps};
@@ -32,7 +33,7 @@ use crate::cputime::{GroupCpuTime, TaskCpuTime};
 use crate::futex::FutexTable;
 use crate::itimer::GroupItimers;
 use crate::process::{ExitStatus, PROC_STATE_ALIVE, ProcessLifecycleState};
-use crate::regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
+use crate::regs::{FpExtState, TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 use crate::resources::{GroupResources, TaskIdentity};
 use crate::restart::{RESTART_FLAG_ACTIVE, RestartKind, RestartRecord};
 use crate::signal::{
@@ -97,10 +98,11 @@ define_atomic_row! {
         pub pending_summary: AtomicU64,
         /// Lock-free mirror of the task's blocked `SigSet` (uncatchables always 0).
         pub blocked_mask: AtomicU64,
-        /// Signals a `rt_sigtimedwait` caller is waiting for (Linux `real_blocked`):
-        /// they count as blocked for the "drop ignored signal" checks while the
-        /// waiter has them unblocked.
-        pub sigwait_mask: AtomicU64,
+        /// `blocked_mask` plus what an `rt_sigtimedwait` caller waits for and has unblocked:
+        /// the signals a sender must not drop as ignored (for a signal blocked before the
+        /// wait, Linux `blocked | real_blocked`). One word, so one load answers; two could
+        /// straddle the gap between two waits.
+        pub held_mask: AtomicU64,
         /// `TASK_FLAG_*` bitmask.
         pub state_flags: AtomicU32,
         /// Recorded task exit code.
@@ -203,11 +205,12 @@ const _: () = {
 
 define_plain! {
     /// Thread-group signal and exit state guarded by `LockLevel::ThreadGroupSignal`
-    /// (72 bytes, zero padding).
+    /// (80 bytes, zero padding).
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
     pub struct GroupSignalState {
         pub pending: PendingSignalQueue,
         pub signal_handlers: Handle<SignalHandlers>,
+        pub exec_task: Handle<Task>,
         pub exiting: u32,
         pub exit_status: i32,
         pub stopped: u32,
@@ -216,7 +219,7 @@ define_plain! {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<GroupSignalState>() == 72);
+    assert!(core::mem::size_of::<GroupSignalState>() == 80);
 };
 
 /// [`GroupSignalState::stopped`]: the group is in a job-control stop.
@@ -227,6 +230,18 @@ pub const GROUP_STOP_DEQUEUED: u32 = 2;
 /// [`GroupSignalState::stopped`] above this shift: threads of a stopped group that
 /// have not stopped yet; the parent is told when it reaches zero.
 pub const GROUP_STOP_COUNT_SHIFT: u32 = 8;
+
+/// Per-task job-control stop participation flags (`TaskTables::task_stop_pending`,
+/// guarded exclusively by `tg_signal_lock`).
+///
+/// `TASK_STOP_PENDING`: this thread is counted in `GroupSignalState::stopped`'s
+/// remaining-participant counter and has not yet joined the stop or exited.
+pub(crate) const TASK_STOP_PENDING: u8 = 1 << 0;
+/// `TASK_STOP_SYNTH_SIGSTOP`: `stop_other_threads_locked` set a synthetic bare
+/// `SIGSTOP` bit in this task's private pending queue to pull it into the stop.
+/// Cleared when the task dequeues `SIGSTOP`, when a real task-directed `SIGSTOP`
+/// arrives, or when the stop ends.
+pub(crate) const TASK_STOP_SYNTH_SIGSTOP: u8 = 1 << 1;
 
 define_atomic_row! {
     /// Hot per-thread-group atomic summary state (stored cache-line-padded).
@@ -240,6 +255,8 @@ define_atomic_row! {
         pub group_exiting: AtomicU32,
         /// Number of currently live tasks in this thread group.
         pub live_tasks: AtomicU32,
+        /// Counts the stop signals generated for the group; written under `tg_signal_lock`.
+        pub stop_generation: AtomicU64,
     }
 }
 
@@ -267,8 +284,7 @@ struct StwGateState {
 }
 
 /// Callback invoked strictly outside `LockLevel::ThreadGroupSignal` whenever a
-/// signal is queued to a task or thread group, allowing `signalfd` instances in
-/// `rvisor-kernel-fs` to wake `read`/`poll`/`epoll` waiters.
+/// signal is queued to a task or thread group (optional observation hook).
 pub trait SignalFdNotifier: Send + Sync {
     fn on_signal_queued(
         &self,
@@ -277,6 +293,13 @@ pub trait SignalFdNotifier: Send + Sync {
         signo: i32,
         thread: &RegisteredThread,
     );
+}
+
+/// Callback invoked strictly with `held_lock_count() == 0` to drain deferred
+/// epoll wakeups produced by task-tier wait-queue notifications (such as
+/// per-[`SignalHandlers`] signalfd wakes and teardown `wake_up_pollfree`).
+pub trait EpollWakeDrainer: Send + Sync {
+    fn drain_deferred(&self, thread: &RegisteredThread, deferred: &mut DeferredList);
 }
 
 /// Complete columnar task, thread-group, signal, wait-table, and futex subsystem.
@@ -297,6 +320,7 @@ pub struct TaskTables {
     pub(crate) task_tg_owner: OwnerColumn<Task, ThreadGroup>,
     pub(crate) task_tg_links: ContainerGuardedColumn<ThreadGroup, Task, ListLinks<Task>>,
     pub(crate) task_pending: ContainerGuardedColumn<ThreadGroup, Task, PendingSignalQueue>,
+    pub(crate) task_stop_pending: ContainerGuardedColumn<ThreadGroup, Task, u8>,
     pub(crate) task_identity: AtomicColumn<Task, TaskIdentity>,
     pub(crate) task_caps: AtomicColumn<Task, TaskCaps>,
     pub(crate) task_cpu: AtomicColumn<Task, TaskCpuTime>,
@@ -319,6 +343,7 @@ pub struct TaskTables {
     pub(crate) sh_lock: LockColumn<SignalHandlers>,
     sh_refcount: AtomicColumn<SignalHandlers, CachePadded<AtomicU32>>,
     sh_ignored: AtomicColumn<SignalHandlers, CachePadded<AtomicU64>>,
+    sh_signalfd_wq: AtomicColumn<SignalHandlers, AtomicHandle<WaitQueue>>,
     pub(crate) sh_actions: GuardedColumn<SignalHandlers, SignalActionTable>,
 
     // Table-backed pending signal items (`SigInfo`)
@@ -339,17 +364,24 @@ pub struct TaskTables {
     pub(crate) init_tg: AtomicHandle<ThreadGroup>,
     pub(crate) pid_index: RwLock<PidIndex>,
     pub(crate) ptrace: RwLock<HashMap<Handle<ThreadGroup>, crate::process::PtraceState>>,
+    /// Per-task extended FP/XSAVE state beyond the 528-byte `TaskFpState` column
+    /// (0 bytes on arm64 and FXSAVE-only hosts). Leaf lock: never held across any
+    /// other kernel lock or platform call.
+    pub(crate) task_fp_ext: RwLock<HashMap<Handle<Task>, FpExtState>>,
     stw_active_fast: AtomicBool,
     /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
     pub(crate) coarse_clock: AtomicU64,
     stw_progress_seq_fast: AtomicU64,
+    tasks_created: AtomicU64,
     pub(crate) exiting_in_flight: AtomicUsize,
     stw_gate: Mutex<StwGateState>,
     stw_cv: Condvar,
 
     pub(crate) next_tid: AtomicU32,
     max_rt_pending: AtomicU32,
+    has_signalfd_notifier: AtomicBool,
     signalfd_notifier: RwLock<Option<Weak<dyn SignalFdNotifier>>>,
+    epoll_drainer: RwLock<Option<Weak<dyn EpollWakeDrainer>>>,
 }
 
 impl TaskTables {
@@ -399,6 +431,8 @@ impl TaskTables {
             tasks.add_container_guarded_column::<ThreadGroup, ListLinks<Task>>(&tg_signal_lock)?;
         let task_pending = tasks
             .add_container_guarded_column::<ThreadGroup, PendingSignalQueue>(&tg_signal_lock)?;
+        let task_stop_pending =
+            tasks.add_container_guarded_column::<ThreadGroup, u8>(&tg_signal_lock)?;
         let task_identity = tasks.add_atomic_column::<TaskIdentity>()?;
         let task_caps = tasks.add_atomic_column::<TaskCaps>()?;
         let task_cpu = tasks.add_atomic_column::<TaskCpuTime>()?;
@@ -408,6 +442,7 @@ impl TaskTables {
         let sh_lock = signal_handlers.add_padded_lock_column(LockLevel::SignalHandlers)?;
         let sh_refcount = signal_handlers.add_atomic_column::<CachePadded<AtomicU32>>()?;
         let sh_ignored = signal_handlers.add_atomic_column::<CachePadded<AtomicU64>>()?;
+        let sh_signalfd_wq = signal_handlers.add_atomic_column::<AtomicHandle<WaitQueue>>()?;
         let sh_actions =
             signal_handlers.add_guarded_column::<SignalActionTable>(sh_lock.domain())?;
 
@@ -445,6 +480,7 @@ impl TaskTables {
             task_tg_owner,
             task_tg_links,
             task_pending,
+            task_stop_pending,
             task_identity,
             task_caps,
             task_cpu,
@@ -463,6 +499,7 @@ impl TaskTables {
             sh_lock,
             sh_refcount,
             sh_ignored,
+            sh_signalfd_wq,
             sh_actions,
             signal_items,
             si_owner,
@@ -476,15 +513,19 @@ impl TaskTables {
             init_tg: AtomicHandle::invalid(),
             pid_index: RwLock::new(PidIndex::default()),
             ptrace: RwLock::new(HashMap::new()),
+            task_fp_ext: RwLock::new(HashMap::new()),
             stw_active_fast: AtomicBool::new(false),
             coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
+            tasks_created: AtomicU64::new(0),
             exiting_in_flight: AtomicUsize::new(0),
             stw_gate: Mutex::new(StwGateState::default()),
             stw_cv: Condvar::new(),
             next_tid: AtomicU32::new(1),
             max_rt_pending: AtomicU32::new(DEFAULT_MAX_RT_PENDING),
+            has_signalfd_notifier: AtomicBool::new(false),
             signalfd_notifier: RwLock::new(None),
+            epoll_drainer: RwLock::new(None),
         })
     }
 
@@ -700,6 +741,11 @@ impl TaskTables {
     }
 
     #[inline]
+    pub(crate) fn tasks_created(&self) -> u64 {
+        self.tasks_created.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub(crate) fn exiting_in_flight(&self) -> usize {
         self.exiting_in_flight.load(Ordering::SeqCst)
     }
@@ -782,6 +828,21 @@ impl TaskTables {
             );
         }
         Ok(spawned)
+    }
+
+    /// Start a fresh program requested by the sandbox supervisor. PID 1 supplies
+    /// resource limits and parentage; the caller supplies fresh files, MM and registers.
+    pub fn spawn_exec_process(
+        &self,
+        thread: &RegisteredThread,
+        handles: TaskHandleSet,
+    ) -> Result<SpawnedTask, HostError> {
+        let parent = self.init_thread_group();
+        if !parent.is_valid() || self.is_group_exiting(parent) {
+            return Err(HostError::NotFound);
+        }
+        let handlers = self.alloc_signal_handlers(SignalActionTable::default(), thread)?;
+        self.spawn_process_inner(parent, handlers, 0, thread, handles, SigSet::EMPTY)
     }
 
     /// Spawn a new child process (`ThreadGroup`) under `parent_tg`.
@@ -905,6 +966,7 @@ impl TaskTables {
                 return Err(HostError::NotFound);
             }
             let task = task_draft.publish();
+            self.tasks_created.fetch_add(1, Ordering::Release);
             self.waiters.bind_task(task);
             let mut list = *tg_guard.read(&self.tg_tasks);
             list.push_back_container(
@@ -1016,6 +1078,7 @@ impl TaskTables {
             GroupSignalState {
                 pending: PendingSignalQueue::zeroed(),
                 signal_handlers: sh,
+                exec_task: Handle::INVALID,
                 exiting: 0,
                 exit_status: 0,
                 stopped: 0,
@@ -1084,6 +1147,7 @@ impl TaskTables {
 
             let tg = tg_draft.publish();
             let task = task_draft.publish();
+            self.tasks_created.fetch_add(1, Ordering::Release);
             debug_assert_eq!(tg, tg_preview);
             debug_assert_eq!(task, task_preview);
 
@@ -1161,7 +1225,7 @@ impl TaskTables {
         self.task_atomics.init(draft, |a| {
             a.pending_summary.store(0, Ordering::Relaxed);
             a.blocked_mask.store(blocked.0, Ordering::Relaxed);
-            a.sigwait_mask.store(0, Ordering::Relaxed);
+            a.held_mask.store(blocked.0, Ordering::Relaxed);
             a.state_flags.store(TASK_FLAG_ALIVE, Ordering::Relaxed);
             a.exit_code.store(0, Ordering::Relaxed);
             a.robust_list_head.store(0, Ordering::Relaxed);
@@ -1176,6 +1240,7 @@ impl TaskTables {
         self.task_private.init(draft, priv_state);
         self.task_tg_links.init(draft, ListLinks::unlinked());
         self.task_pending.init(draft, PendingSignalQueue::zeroed());
+        self.task_stop_pending.init(draft, 0);
         self.task_identity.init(draft, |id| {
             id.comm_lo.store(0, Ordering::Relaxed);
             id.comm_hi.store(0, Ordering::Relaxed);
@@ -1240,9 +1305,80 @@ impl TaskTables {
                 .task_tg_links
                 .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
                 .map_or(Handle::INVALID, |l| l.next);
+            if self
+                .task_stop_pending
+                .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .is_ok_and(|&f| f != 0)
+            {
+                *self.task_stop_pending.write(
+                    &mut tg_guard,
+                    &self.task_tg_owner,
+                    &self.tasks,
+                    cur,
+                ) = 0;
+            }
             let _ = self.waiters.wake_signal(cur);
             cur = next;
         }
+    }
+
+    /// Claim `tg` for a multi-threaded `execve` by `task` under `tg_signal_lock`
+    /// (Linux `signal_struct::group_exec_task`). Returns `false` if another thread
+    /// already claimed `tg` or the group is already exiting.
+    pub fn begin_group_exec(&self, tg: Handle<ThreadGroup>, task: Handle<Task>) -> bool {
+        let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
+            return false;
+        };
+        let st = tg_guard.write(&self.tg_sig_state);
+        if st.exiting != 0 || st.exec_task.is_valid() {
+            return false;
+        }
+        st.exec_task = task;
+        true
+    }
+
+    /// Release the `execve` claim on `tg` once de-threading completes or aborts.
+    /// Returns `true` if a claim was active and cleared.
+    pub fn end_group_exec(&self, tg: Handle<ThreadGroup>) -> bool {
+        let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
+            return false;
+        };
+        let st = tg_guard.write(&self.tg_sig_state);
+        if !st.exec_task.is_valid() {
+            return false;
+        }
+        st.exec_task = Handle::INVALID;
+        // If a stop started before de-threading, recompute the remaining count from
+        // the live threads still marked `TASK_STOP_PENDING` so the surviving exec
+        // owner completes the stop once it stops.
+        if st.stopped & GROUP_STOPPED != 0 {
+            let mut remaining_pending = 0u32;
+            let mut cur = tg_guard.read(&self.tg_tasks).head;
+            while cur.is_valid() {
+                if self
+                    .task_stop_pending
+                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                    .is_ok_and(|&f| (f & TASK_STOP_PENDING) != 0)
+                {
+                    remaining_pending += 1;
+                }
+                cur = self
+                    .task_tg_links
+                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                    .map_or(Handle::INVALID, |l| l.next);
+            }
+            let st = tg_guard.write(&self.tg_sig_state);
+            let low = st.stopped & ((1 << GROUP_STOP_COUNT_SHIFT) - 1);
+            st.stopped = low | (remaining_pending << GROUP_STOP_COUNT_SHIFT);
+        }
+        true
+    }
+
+    /// The task currently claiming `tg` for `execve`, if any.
+    pub fn group_exec_task(&self, tg: Handle<ThreadGroup>) -> Option<Handle<Task>> {
+        let tg_guard = self.tg_signal_lock.read(&self.thread_groups, tg)?;
+        let task = tg_guard.read(&self.tg_sig_state).exec_task;
+        task.is_valid().then_some(task)
     }
 
     /// Reap an exited [`ThreadGroup`], unlinking it from the process tree,
@@ -1563,6 +1699,62 @@ impl TaskTables {
         *self.task_fp_state.get_mut(owner) = TaskFpState::from_arch(fp);
     }
 
+    /// Read a task's extended FP/XSAVE state (bytes `512..size` + `feature_mask`),
+    /// returning `None` on arm64, FXSAVE-only hosts, or freshly initialized tasks.
+    #[inline]
+    pub fn fp_ext_state(&self, owner: &PrivateOwner<Task>) -> Option<FpExtState> {
+        let map = self.task_fp_ext.read().unwrap();
+        map.get(&owner.handle()).cloned()
+    }
+
+    /// Read a claimed task's extended FP/XSAVE state (used by snapshot capture).
+    #[inline]
+    pub fn fp_ext_state_claimed(
+        &self,
+        claim: &ClaimedPrivateGuard<'_, Task>,
+    ) -> Option<FpExtState> {
+        let map = self.task_fp_ext.read().unwrap();
+        map.get(&claim.handle()).cloned()
+    }
+
+    /// Install or clear a task's extended FP/XSAVE state. Passing `None` or an
+    /// empty `tail` removes the entry so tasks without extended state occupy 0 bytes.
+    #[inline]
+    pub fn set_fp_ext_state(&self, owner: &mut PrivateOwner<Task>, ext: Option<FpExtState>) {
+        let task = owner.handle();
+        match ext {
+            Some(ext) if !ext.tail.is_empty() => {
+                self.task_fp_ext.write().unwrap().insert(task, ext);
+            }
+            _ => {
+                self.remove_fp_ext_state_by_handle(task);
+            }
+        }
+    }
+
+    /// Clear a task's extended FP/XSAVE state (e.g. on `execve` or signal handler entry).
+    #[inline]
+    pub fn clear_fp_ext_state(&self, owner: &mut PrivateOwner<Task>) {
+        self.remove_fp_ext_state_by_handle(owner.handle());
+    }
+
+    /// Remove any extended FP/XSAVE entry for `task` (called on task teardown/free).
+    #[inline]
+    pub(crate) fn remove_fp_ext_state_by_handle(&self, task: Handle<Task>) {
+        // Fast path: avoid taking the write lock when the map has no entry for `task`
+        // (always true on arm64 and FXSAVE-only hosts).
+        if !self.task_fp_ext.read().unwrap().contains_key(&task) {
+            return;
+        }
+        self.task_fp_ext.write().unwrap().remove(&task);
+    }
+
+    /// Number of tasks currently storing out-of-line extended FP/XSAVE state.
+    #[inline]
+    pub fn fp_ext_entry_count(&self) -> usize {
+        self.task_fp_ext.read().unwrap().len()
+    }
+
     #[inline]
     pub fn restart_record<'a>(&'a self, owner: &'a PrivateOwner<Task>) -> &'a RestartRecord {
         self.task_restart.get(owner)
@@ -1655,20 +1847,6 @@ impl TaskTables {
         self.task_private.get_claimed_mut(claim)
     }
 
-    /// Update a claimed task's blocked signal mask (keeps private and atomic
-    /// mirror synchronized and strips `SIGKILL`/`SIGSTOP`).
-    pub fn set_blocked_mask_claimed(
-        &self,
-        claim: &mut ClaimedPrivateGuard<'_, Task>,
-        mask: SigSet,
-    ) {
-        let clean = mask.without_uncatchable();
-        self.task_private.get_claimed_mut(claim).blocked_mask = clean.0;
-        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, claim.handle()) {
-            a.blocked_mask.store(clean.0, Ordering::Release);
-        }
-    }
-
     /// Drain the task's private table-backed [`DeferredList`] with zero kernel
     /// locks held (`held_lock_count() == 0`).
     ///
@@ -1698,7 +1876,7 @@ impl TaskTables {
         self.wait_table
             .drain_deferred(deferred, thread, |action| match action {
                 DeferredAction::ReleaseSignalHandlers(sh) => {
-                    let _ = self.signal_handlers.free(thread, sh);
+                    self.teardown_signal_handlers(sh, thread, &mut on_action);
                 }
                 other => on_action(other),
             })
@@ -1793,6 +1971,73 @@ impl TaskTables {
         kind: WaitKind,
         deadline: Option<Deadline>,
     ) -> WaitResult {
+        self.wait_inner(owner, thread, Some(ticket), kind, deadline)
+    }
+
+    /// Wait for `deadline` alone: no wake-up ends this wait, only what interrupts `kind`.
+    /// Past the deadline it is the stop and signal check of [`Self::wait_with_ticket`].
+    pub fn wait_for_deadline(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        kind: WaitKind,
+        deadline: Deadline,
+    ) -> WaitResult {
+        self.wait_inner(owner, thread, None, kind, Some(deadline))
+    }
+
+    /// Wait while stopped (job-control or ptrace stop) until woken by an explicit
+    /// event (`SIGCONT` ending the group stop, `PTRACE_CONT`, `PTRACE_DETACH`),
+    /// a stop-the-world / task-stop request, `SIGKILL`, or thread-group exit
+    /// (or an optional `deadline`).
+    ///
+    /// Unlike [`Self::wait_with_ticket`] with [`WaitKind::Interruptible`], ordinary
+    /// catchable signals (including a pending caught, unblocked `SIGCONT`) and
+    /// redundant `SIGSTOP` do **not** interrupt this wait. The caller can therefore
+    /// leave the task's real `blocked_mask` untouched for the entire stop.
+    pub fn wait_while_stopped_with_ticket(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        ticket: WaitTicket,
+        deadline: Option<Deadline>,
+    ) -> WaitResult {
+        let task = owner.handle();
+        let meta = self
+            .task_meta(thread, task)
+            .expect("wait_while_stopped_with_ticket called on stale task");
+        let tg = meta.thread_group;
+        let domain = Arc::clone(thread.domain());
+
+        self.off_cpu(task, || {
+            self.waiters.block_wait(
+                owner,
+                thread,
+                Some(ticket),
+                WaitKind::Interruptible,
+                deadline,
+                &self.clock_rebase,
+                || {
+                    domain.is_park_requested()
+                        || self.is_stw_active()
+                        || self.is_task_stop_requested(task)
+                },
+                || {
+                    self.pending_signals_for_handles(task, tg).contains(SIGKILL)
+                        || self.is_group_exiting(tg)
+                },
+            )
+        })
+    }
+
+    fn wait_inner(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        ticket: Option<WaitTicket>,
+        kind: WaitKind,
+        deadline: Option<Deadline>,
+    ) -> WaitResult {
         let task = owner.handle();
         let meta = self
             .task_meta(thread, task)
@@ -1805,7 +2050,7 @@ impl TaskTables {
             self.waiters.block_wait(
                 owner,
                 thread,
-                Some(ticket),
+                ticket,
                 kind,
                 deadline,
                 &self.clock_rebase,
@@ -1978,21 +2223,85 @@ impl TaskTables {
     }
 
     /// Set a task's blocked signal mask directly (always strips `SIGKILL`/`SIGSTOP`).
+    /// A group signal that the task blocks from now on is offered to the group's other
+    /// threads (Linux `retarget_shared_pending`).
     #[inline]
     pub fn set_blocked_mask(&self, owner: &mut PrivateOwner<Task>, mask: SigSet) {
+        self.set_signal_masks(owner, mask, SigSet::EMPTY);
+    }
+
+    /// Enter `rt_sigtimedwait` for `set`: unblock it so that its signals wake the caller,
+    /// and keep it held against senders. Returns the mask to give [`Self::end_sigwait`].
+    pub fn begin_sigwait(&self, owner: &mut PrivateOwner<Task>, set: SigSet) -> SigSet {
+        let old = self.blocked_mask(owner);
+        self.set_signal_masks(owner, SigSet(old.0 & !set.0), set);
+        old
+    }
+
+    /// Leave `rt_sigtimedwait`: block `old` again and hold nothing more.
+    pub fn end_sigwait(&self, owner: &mut PrivateOwner<Task>, old: SigSet) {
+        self.set_signal_masks(owner, old, SigSet::EMPTY);
+    }
+
+    fn set_signal_masks(&self, owner: &mut PrivateOwner<Task>, mask: SigSet, waited: SigSet) {
         let clean = mask.without_uncatchable();
-        self.task_private.get_mut(owner).blocked_mask = clean.0;
+        let st = self.task_private.get_mut(owner);
+        let newly_blocked = clean.0 & !st.blocked_mask;
+        st.blocked_mask = clean.0;
         if let Some(a) = self.task_atomics.get_guarded(&self.tasks, owner.handle()) {
+            // Held first: a signal blocked before a wait and waited for in it is in
+            // `held_mask` before `blocked_mask` drops it, and stays there on the way out.
+            a.held_mask
+                .store(clean.0 | waited.without_uncatchable().0, Ordering::Release);
             a.blocked_mask.store(clean.0, Ordering::Release);
+        }
+        if newly_blocked != 0 {
+            self.retarget_group_pending(owner.handle(), newly_blocked);
         }
     }
 
-    /// Record the set a `rt_sigtimedwait` caller is waiting for (empty when done),
-    /// so senders never discard a default-ignored signal from it.
-    #[inline]
-    pub fn set_sigwait_set(&self, owner: &PrivateOwner<Task>, set: SigSet) {
-        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, owner.handle()) {
-            a.sigwait_mask.store(set.0, Ordering::Release);
+    /// `queue_group_signal` may have chosen `task` as the thread to take a signal from a
+    /// mask it read before `task` blocked that signal. Wake the sleepers that still take it.
+    fn retarget_group_pending(&self, task: Handle<Task>, newly_blocked: u64) {
+        // Pairs with `queue_group_signal`: it publishes pending, fences, then reads masks.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let Some(tg) = self.task_tg_owner.owner_of(&self.tasks, task) else {
+            return;
+        };
+        let pending = self
+            .tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map_or(0, |a| a.pending_summary.load(Ordering::Acquire));
+        let stranded = pending & newly_blocked;
+        if stranded == 0 {
+            return;
+        }
+        if let Some(tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
+            self.offer_group_pending(&tg_guard, task, stranded);
+        }
+    }
+
+    /// Wake the group's other sleepers that take `stranded`, group signals `task` declines.
+    pub(crate) fn offer_group_pending(
+        &self,
+        tg_guard: &RowWriteGuard<'_, ThreadGroup>,
+        task: Handle<Task>,
+        mut stranded: u64,
+    ) {
+        let mut cur = tg_guard.read(&self.tg_tasks).head;
+        while cur.is_valid() && stranded != 0 {
+            let next = self
+                .task_tg_links
+                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+            let takes = self
+                .task_atomics
+                .get_guarded(&self.tasks, cur)
+                .map_or(0, |a| stranded & !a.blocked_mask.load(Ordering::Acquire));
+            if cur != task && takes != 0 && self.waiters.wake_signal(cur) {
+                stranded &= !takes;
+            }
+            cur = next;
         }
     }
 
@@ -2186,6 +2495,18 @@ impl TaskTables {
         Some(tg_guard.read(&self.tg_sig_state).signal_handlers)
     }
 
+    /// The signal-handler table `task`'s thread group uses, read without a lock.
+    pub fn task_signal_handlers(
+        &self,
+        thread: &RegisteredThread,
+        task: Handle<Task>,
+    ) -> Option<Handle<SignalHandlers>> {
+        let tg = self.task_meta(thread, task)?.thread_group;
+        self.tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map(|a| a.signal_handlers_hint.load(Ordering::Acquire))
+    }
+
     /// Read the current reference count of a [`SignalHandlers`] row.
     pub fn signal_handlers_refcount(&self, sh: Handle<SignalHandlers>) -> Option<u32> {
         self.sh_refcount
@@ -2230,6 +2551,8 @@ impl TaskTables {
                 .init(&sh_draft, |rc| rc.store(1, Ordering::Relaxed));
             self.sh_ignored
                 .init(&sh_draft, |ign| ign.store(ignored_mask, Ordering::Relaxed));
+            self.sh_signalfd_wq
+                .init(&sh_draft, |wq| wq.store(Handle::INVALID, Ordering::Relaxed));
             let new_sh = sh_draft.publish();
 
             tg_guard.write(&self.tg_sig_state).signal_handlers = new_sh;
@@ -2252,7 +2575,8 @@ impl TaskTables {
     ///   private queue (returns `Ok(false)` when coalesced or ignored).
     /// - Real-time signals (`32..=64`) are appended FIFO preserving `info`,
     ///   returning `Err(Errno::EAGAIN)` if the RT queue limit is reached.
-    /// - Wakes `task` if the signal is currently unblocked (or `SIGKILL`/`SIGSTOP`).
+    /// - Wakes `task` from an interruptible wait; the waiter goes back to sleep if it
+    ///   blocks the signal.
     pub fn queue_task_signal(
         &self,
         task: Handle<Task>,
@@ -2260,7 +2584,8 @@ impl TaskTables {
         mut info: SigInfo,
         thread: &RegisteredThread,
     ) -> Result<bool, Errno> {
-        self.queue_task_signal_inner(task, signo, &mut info, false, false, thread)
+        info.signo = signo;
+        self.queue_task_signal_inner(task, info, None, thread)
     }
 
     /// Queue a forced synchronous fault signal (e.g. `SIGSEGV`, `SIGBUS`,
@@ -2284,82 +2609,184 @@ impl TaskTables {
             let unblocked = self.blocked_mask(owner).difference(SigSet::of(signo));
             self.set_blocked_mask(owner, unblocked);
         }
-        self.queue_task_signal_inner(owner.handle(), signo, &mut info, true, was_blocked, thread)
+        info.signo = signo;
+        self.queue_task_signal_inner(owner.handle(), info, Some(was_blocked), thread)
     }
 
     fn queue_task_signal_inner(
         &self,
         task: Handle<Task>,
+        info: SigInfo,
+        force_was_blocked: Option<bool>,
+        thread: &RegisteredThread,
+    ) -> Result<bool, Errno> {
+        if !is_valid_signal(info.signo) {
+            return Err(Errno::EINVAL);
+        }
+        let tg = self
+            .task_meta(thread, task)
+            .ok_or(Errno::ESRCH)?
+            .thread_group;
+        self.send_signal(tg, Some(task), info, force_was_blocked, false, thread)
+    }
+
+    /// Queue a process-directed (thread-group-wide) signal (`kill` / `SIGTERM` /
+    /// `SIGKILL`).
+    ///
+    /// - Standard signals (`1..=31`) coalesce if already pending in `tg`'s queue.
+    /// - Real-time signals (`32..=64`) are appended FIFO preserving `info`,
+    ///   bounded by `max_rt_pending` (`Err(Errno::EAGAIN)` when full).
+    /// - Wakes an eligible task in `tg` whose blocked mask does not block `signo`
+    ///   (and wakes **all** tasks in `tg` for `SIGKILL` / `SIGSTOP`).
+    pub fn queue_group_signal(
+        &self,
+        tg: Handle<ThreadGroup>,
         signo: i32,
-        info: &mut SigInfo,
-        force: bool,
-        force_was_blocked: bool,
+        mut info: SigInfo,
         thread: &RegisteredThread,
     ) -> Result<bool, Errno> {
         if !is_valid_signal(signo) {
             return Err(Errno::EINVAL);
         }
         info.signo = signo;
+        self.send_signal(tg, None, info, None, false, thread)
+    }
 
-        let Some(meta) = self.task_meta(thread, task) else {
-            return Err(Errno::ESRCH);
+    /// The signal a tracer supplies when it resumes `tg`: sent as any group signal, but
+    /// a stop signal is not counted as generated for the group, and a `SIGCONT` is queued
+    /// whatever stop signal was generated while its continue was reported.
+    pub(crate) fn queue_tracer_signal(
+        &self,
+        tg: Handle<ThreadGroup>,
+        signo: i32,
+        thread: &RegisteredThread,
+    ) -> Result<bool, Errno> {
+        let info = SigInfo {
+            signo,
+            ..SigInfo::default()
         };
-        let tg = meta.thread_group;
-        if !force && is_job_control_signal(signo) {
-            self.prepare_job_control_signal(tg, signo, thread);
-        }
+        self.send_signal(tg, None, info, None, true, thread)
+    }
 
-        // Pre-allocate SignalQueueItem draft outside locks ONLY for RT signals or
-        // standard signals carrying non-default SigInfo (avoids slot alloc/free on
-        // the common standard-signal bitset fast path).
-        let needs_item = is_rt_signal(signo) || !is_default_siginfo(info);
-        let item_draft = if needs_item {
-            let mut draft = self
-                .signal_items
-                .alloc_draft(thread)
-                .map_err(|_| Errno::ENOMEM)?;
-            self.si_info
-                .init(&mut draft, QueuedSigInfo::from_abi(*info));
-            self.si_links.init(&mut draft, ListLinks::unlinked());
-            Some(draft)
+    fn send_signal(
+        &self,
+        tg: Handle<ThreadGroup>,
+        task: Option<Handle<Task>>,
+        info: SigInfo,
+        force_was_blocked: Option<bool>,
+        from_tracer: bool,
+        thread: &RegisteredThread,
+    ) -> Result<bool, Errno> {
+        let signo = info.signo;
+        let item_draft = if is_rt_signal(signo) || !is_default_siginfo(&info) {
+            self.signal_items.alloc_draft(thread).map(|mut draft| {
+                self.si_info.init(&mut draft, QueuedSigInfo::from_abi(info));
+                self.si_links.init(&mut draft, ListLinks::unlinked());
+                Some(draft)
+            })
         } else {
-            None
+            Ok(None)
         };
 
-        let max_rt = self.max_rt_pending();
-        let mut tg_guard = self
+        let mut discarded = Vec::new();
+        let mut tg_guard = self.signal_guard(tg, task)?;
+        let job_control = force_was_blocked.is_none() && is_job_control_signal(signo);
+        let mut discarded_since = false;
+        if job_control
+            && self.prepare_job_control_signal(
+                &mut tg_guard,
+                signo,
+                !from_tracer,
+                thread,
+                &mut discarded,
+            )
+        {
+            // This sender ended a stop: the parent learns of it before a thread can take the signal.
+            let stops_before = self.stop_generation(tg);
+            drop(tg_guard);
+            for item in discarded.drain(..) {
+                let _ = self.signal_items.free(thread, item);
+            }
+            self.report_group_continued(tg, thread);
+            tg_guard = self.signal_guard(tg, task)?;
+            // A stop signal generated since the stop ended has discarded this `SIGCONT`,
+            // unless a tracer supplied it.
+            discarded_since = !from_tracer && self.stop_generation(tg) != stops_before;
+        }
+        let target_sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
+        let queued = if discarded_since {
+            drop(tg_guard);
+            Ok(false)
+        } else {
+            item_draft
+                .map_err(|_| Errno::ENOMEM)
+                .and_then(|draft| match task {
+                    Some(task) => self.queue_task_signal_locked(
+                        tg_guard,
+                        task,
+                        signo,
+                        draft,
+                        force_was_blocked,
+                    ),
+                    None => self.queue_group_signal_locked(tg_guard, signo, draft),
+                })
+        };
+        for item in discarded {
+            let _ = self.signal_items.free(thread, item);
+        }
+        if queued == Ok(true) {
+            self.notify_signalfd_wq(target_sh, thread);
+            self.notify_signalfd(tg, task, signo, thread);
+        }
+        queued
+    }
+
+    fn signal_guard(
+        &self,
+        tg: Handle<ThreadGroup>,
+        task: Option<Handle<Task>>,
+    ) -> Result<RowWriteGuard<'_, ThreadGroup>, Errno> {
+        let tg_guard = self
             .tg_signal_lock
             .write(&self.thread_groups, tg)
             .ok_or(Errno::ESRCH)?;
-
-        // Verify task still belongs to this ThreadGroup.
-        if self.task_tg_owner.owner_of(&self.tasks, task) != Some(tg) {
+        if let Some(task) = task
+            && self.task_tg_owner.owner_of(&self.tasks, task) != Some(tg)
+        {
             return Err(Errno::ESRCH);
         }
+        Ok(tg_guard)
+    }
 
-        let blocked = self
+    fn stop_generation(&self, tg: Handle<ThreadGroup>) -> u64 {
+        self.tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map_or(0, |a| a.stop_generation.load(Ordering::Relaxed))
+    }
+
+    fn queue_task_signal_locked(
+        &self,
+        mut tg_guard: RowWriteGuard<'_, ThreadGroup>,
+        task: Handle<Task>,
+        signo: i32,
+        item_draft: Option<DraftSlot<'_, SignalQueueItem>>,
+        force_was_blocked: Option<bool>,
+    ) -> Result<bool, Errno> {
+        let held = self
             .task_atomics
             .get_guarded(&self.tasks, task)
             .map_or(SigSet::EMPTY, |a| {
-                SigSet(a.blocked_mask.load(Ordering::Acquire)).without_uncatchable()
+                SigSet(a.held_mask.load(Ordering::Acquire))
             });
-        // Load `blocked_mask` again after `sigwait_mask`: a waiter ending
-        // `rt_sigtimedwait` restores `blocked_mask` before clearing `sigwait_mask`,
-        // so seeing the cleared sigwait set orders the second load after the restore.
-        let (sigwait, blocked_after) = self.task_atomics.get_guarded(&self.tasks, task).map_or(
-            (SigSet::EMPTY, SigSet::EMPTY),
-            |a| {
-                let sigwait = SigSet(a.sigwait_mask.load(Ordering::Acquire));
-                (sigwait, SigSet(a.blocked_mask.load(Ordering::Acquire)))
-            },
-        );
 
-        if force && !is_uncatchable(signo) {
+        if let Some(was_blocked) = force_was_blocked
+            && !is_uncatchable(signo)
+        {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
             if let Some(mut sh_guard) = self.sh_lock.write(&self.signal_handlers, sh) {
                 let table = sh_guard.write(&self.sh_actions);
                 let act = table.get(signo);
-                if act.handler == SIG_IGN || force_was_blocked {
+                if act.handler == SIG_IGN || was_blocked {
                     let dfl = KernelSigAction {
                         handler: SIG_DFL,
                         flags: 0,
@@ -2377,12 +2804,7 @@ impl TaskTables {
                     }
                 }
             }
-        } else if !force
-            && !is_uncatchable(signo)
-            && !blocked.contains(signo)
-            && !sigwait.contains(signo)
-            && !blocked_after.contains(signo)
-        {
+        } else if force_was_blocked.is_none() && !is_uncatchable(signo) && !held.contains(signo) {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
             let bit = SigSet::of(signo).0;
             if self
@@ -2400,6 +2822,22 @@ impl TaskTables {
             .map_err(|_| Errno::ESRCH)?;
 
         let bit = SigSet::of(signo).0;
+        if signo == SIGSTOP
+            && let Ok(&flags) = self.task_stop_pending.try_read_from_write(
+                &tg_guard,
+                &self.task_tg_owner,
+                &self.tasks,
+                task,
+            )
+            && (flags & TASK_STOP_SYNTH_SIGSTOP) != 0
+        {
+            // A real task-directed `SIGSTOP` promotes any synthetic fan-out bit so
+            // a ptrace resume will not discard it.
+            *self
+                .task_stop_pending
+                .write(&mut tg_guard, &self.task_tg_owner, &self.tasks, task) =
+                flags & !TASK_STOP_SYNTH_SIGSTOP;
+        }
         if is_std_signal(signo) {
             if (pending.pending_std & bit) != 0 {
                 // Coalesce duplicate standard signal; optional draft auto-aborts on drop.
@@ -2419,7 +2857,7 @@ impl TaskTables {
             pending.pending_std |= bit;
         } else {
             debug_assert!(is_rt_signal(signo));
-            if pending.rt_count >= max_rt {
+            if pending.rt_count >= self.max_rt_pending() {
                 return Err(Errno::EAGAIN);
             }
             let item = item_draft
@@ -2445,58 +2883,20 @@ impl TaskTables {
                 .store(pending.pending_mask().0, Ordering::Release);
         }
 
-        if is_uncatchable(signo) || !blocked.contains(signo) {
-            let _ = self.waiters.wake_signal(task);
-        }
-
-        drop(tg_guard);
-        self.notify_signalfd(tg, Some(task), signo, thread);
+        // Not gated on the task's mask: a waiter can unblock `signo` before the store
+        // above is visible to it and see nothing pending.
+        let _ = self.waiters.wake_signal(task);
 
         Ok(true)
     }
 
-    /// Queue a process-directed (thread-group-wide) signal (`kill` / `SIGTERM` /
-    /// `SIGKILL`).
-    ///
-    /// - Standard signals (`1..=31`) coalesce if already pending in `tg`'s queue.
-    /// - Real-time signals (`32..=64`) are appended FIFO preserving `info`,
-    ///   bounded by `max_rt_pending` (`Err(Errno::EAGAIN)` when full).
-    /// - Wakes an eligible task in `tg` whose blocked mask does not block `signo`
-    ///   (and wakes **all** tasks in `tg` for `SIGKILL` / `SIGSTOP`).
-    pub fn queue_group_signal(
+    fn queue_group_signal_locked(
         &self,
-        tg: Handle<ThreadGroup>,
+        mut tg_guard: RowWriteGuard<'_, ThreadGroup>,
         signo: i32,
-        mut info: SigInfo,
-        thread: &RegisteredThread,
+        item_draft: Option<DraftSlot<'_, SignalQueueItem>>,
     ) -> Result<bool, Errno> {
-        if !is_valid_signal(signo) {
-            return Err(Errno::EINVAL);
-        }
-        info.signo = signo;
-        if is_job_control_signal(signo) {
-            self.prepare_job_control_signal(tg, signo, thread);
-        }
-
-        let needs_item = is_rt_signal(signo) || !is_default_siginfo(&info);
-        let item_draft = if needs_item {
-            let mut draft = self
-                .signal_items
-                .alloc_draft(thread)
-                .map_err(|_| Errno::ENOMEM)?;
-            self.si_info.init(&mut draft, QueuedSigInfo::from_abi(info));
-            self.si_links.init(&mut draft, ListLinks::unlinked());
-            Some(draft)
-        } else {
-            None
-        };
-
-        let max_rt = self.max_rt_pending();
-        let mut tg_guard = self
-            .tg_signal_lock
-            .write(&self.thread_groups, tg)
-            .ok_or(Errno::ESRCH)?;
-
+        let tg = tg_guard.handle();
         let tasks_head = tg_guard.read(&self.tg_tasks).head;
 
         // Check ignore disposition: on Linux, if handler is SIG_IGN (or default
@@ -2518,12 +2918,7 @@ impl TaskTables {
                         .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
                         .map_or(Handle::INVALID, |l| l.next);
                     if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur)
-                        && SigSet(
-                            a.blocked_mask.load(Ordering::Acquire)
-                                | a.sigwait_mask.load(Ordering::Acquire)
-                                | a.blocked_mask.load(Ordering::Acquire),
-                        )
-                        .contains(signo)
+                        && SigSet(a.held_mask.load(Ordering::Acquire)).contains(signo)
                     {
                         any_blocks = true;
                         break;
@@ -2556,7 +2951,7 @@ impl TaskTables {
             pending.pending_std |= bit;
         } else {
             debug_assert!(is_rt_signal(signo));
-            if pending.rt_count >= max_rt {
+            if pending.rt_count >= self.max_rt_pending() {
                 return Err(Errno::EAGAIN);
             }
             let item = item_draft
@@ -2621,108 +3016,98 @@ impl TaskTables {
             let _ = self.waiters.wake_signal(fallback_target);
         }
 
-        drop(tg_guard);
-        self.notify_signalfd(tg, None, signo, thread);
-
         Ok(true)
     }
 
-    /// Linux `prepare_signal` for job-control signals. Generating a stop signal
-    /// discards pending `SIGCONT`; generating `SIGCONT` discards pending stop
-    /// signals of the group and of each thread, ends a group stop, wakes every
-    /// thread and reports the continue to the parent.
+    /// Linux `prepare_signal` for a job-control signal, on the guard that then queues it:
+    /// discards the opposite pending signals of the group and of every thread. `SIGCONT`
+    /// also ends a group stop and wakes every thread; `true` then, and the caller reports
+    /// the continue before it queues the signal, unless a stop signal was generated meanwhile.
     fn prepare_job_control_signal(
         &self,
-        tg: Handle<ThreadGroup>,
+        tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
         signo: i32,
+        generated: bool,
         thread: &RegisteredThread,
-    ) {
-        let cancels: &[i32] = if signo == SIGCONT {
-            &[SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU]
-        } else {
-            &[SIGCONT]
-        };
-        let mut freed = Vec::new();
-        let mut threads = Vec::new();
-        let was_stopped = {
-            let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
-                return;
-            };
-            let state = *tg_guard.read(&self.tg_sig_state);
-            let mut pending = state.pending;
-            for &s in cancels {
-                if pending.pending_std & SigSet::of(s).0 != 0 {
-                    let (_, item) = self.dequeue_signo_from_queue_locked(
-                        &mut tg_guard,
-                        &mut pending,
-                        s,
-                        thread,
-                    );
-                    freed.extend(item);
-                }
+        discarded: &mut Vec<Handle<SignalQueueItem>>,
+    ) -> bool {
+        let tg = tg_guard.handle();
+        if signo != SIGCONT {
+            self.discard_signal_in_group_locked(tg_guard, tg, SIGCONT, thread, discarded);
+            if generated && let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
+                a.stop_generation.fetch_add(1, Ordering::Relaxed);
             }
-            if pending != state.pending {
-                tg_guard.write(&self.tg_sig_state).pending = pending;
-                if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
-                    a.pending_summary
-                        .store(pending.pending_mask().0, Ordering::Release);
-                }
-            }
+            return false;
+        }
+        for stop in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+            self.discard_signal_in_group_locked(tg_guard, tg, stop, thread, discarded);
+        }
+        let st = tg_guard.write(&self.tg_sig_state);
+        let was_stopped = st.stopped & GROUP_STOPPED != 0;
+        st.stopped = 0;
+        st.stop_signal = 0;
+        self.clear_group_stop_pending_locked(tg_guard, false);
+        if was_stopped {
             let mut cur = tg_guard.read(&self.tg_tasks).head;
             while cur.is_valid() {
-                let next = self
+                let _ = self.waiters.wake_event(cur);
+                cur = self
                     .task_tg_links
-                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                    .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
                     .map_or(Handle::INVALID, |l| l.next);
-                if let Ok(&before) = self.task_pending.try_read_from_write(
-                    &tg_guard,
-                    &self.task_tg_owner,
-                    &self.tasks,
-                    cur,
-                ) {
+            }
+        }
+        was_stopped
+    }
+
+    /// Clear `task_stop_pending` on every thread in `tg_tasks` under `tg_signal_lock`.
+    /// When `discard_synth_sigstop` is true, also remove any synthetic bare `SIGSTOP`
+    /// queued by [`Self::stop_other_threads_locked`] while preserving real signals.
+    pub(crate) fn clear_group_stop_pending_locked(
+        &self,
+        tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
+        discard_synth_sigstop: bool,
+    ) {
+        let stop_bit = SigSet::of(SIGSTOP).0;
+        let mut cur = tg_guard.read(&self.tg_tasks).head;
+        while cur.is_valid() {
+            let next = self
+                .task_tg_links
+                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+            if let Ok(&flags) = self.task_stop_pending.try_read_from_write(
+                tg_guard,
+                &self.task_tg_owner,
+                &self.tasks,
+                cur,
+            ) && flags != 0
+            {
+                if discard_synth_sigstop
+                    && (flags & TASK_STOP_SYNTH_SIGSTOP) != 0
+                    && let Ok(&before) = self.task_pending.try_read_from_write(
+                        tg_guard,
+                        &self.task_tg_owner,
+                        &self.tasks,
+                        cur,
+                    )
+                    && (before.pending_std & stop_bit) != 0
+                    && (before.std_info_mask & (stop_bit as u32)) == 0
+                {
                     let mut queue = before;
-                    for &s in cancels {
-                        if queue.pending_std & SigSet::of(s).0 != 0 {
-                            let (_, item) = self.dequeue_signo_from_queue_locked(
-                                &mut tg_guard,
-                                &mut queue,
-                                s,
-                                thread,
-                            );
-                            freed.extend(item);
-                        }
-                    }
-                    if queue != before {
-                        *self.task_pending.write(
-                            &mut tg_guard,
-                            &self.task_tg_owner,
-                            &self.tasks,
-                            cur,
-                        ) = queue;
-                        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur) {
-                            a.pending_summary
-                                .store(queue.pending_mask().0, Ordering::Release);
-                        }
+                    queue.pending_std &= !stop_bit;
+                    *self
+                        .task_pending
+                        .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = queue;
+                    if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur) {
+                        a.pending_summary
+                            .store(queue.pending_mask().0, Ordering::Release);
                     }
                 }
-                threads.push(cur);
-                cur = next;
+                *self
+                    .task_stop_pending
+                    .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = 0;
             }
-            if signo == SIGCONT && state.stopped != 0 {
-                let st = tg_guard.write(&self.tg_sig_state);
-                st.stopped = 0;
-                st.stop_signal = 0;
-            }
-            signo == SIGCONT && (state.stopped & GROUP_STOPPED) != 0
-        };
-        for item in freed {
-            let _ = self.signal_items.free(thread, item);
-        }
-        if was_stopped {
-            for task in threads {
-                let _ = self.waiters.wake_event(task);
-            }
-            self.report_group_continued(tg, thread);
+            cur = next;
         }
     }
 
@@ -2733,50 +3118,56 @@ impl TaskTables {
             .is_some_and(|g| (g.read(&self.tg_sig_state).stopped & GROUP_STOPPED) != 0)
     }
 
-    /// The group stop of `tg` has begun: every thread but `except` gets a
-    /// task-directed `SIGSTOP` so it stops too (Linux `do_signal_stop`).
-    pub fn stop_other_threads(&self, tg: Handle<ThreadGroup>, except: Handle<Task>) {
+    /// The group stop has begun: mark every thread but `except` with
+    /// `TASK_STOP_PENDING` (and `except` with `0`), queue a synthetic task-directed
+    /// `SIGSTOP` on each sibling that does not already have one pending, and return
+    /// the exact number of siblings marked (Linux `do_signal_stop`).
+    pub(crate) fn stop_other_threads_locked(
+        &self,
+        tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
+        except: Handle<Task>,
+    ) -> u32 {
         let bit = SigSet::of(SIGSTOP).0;
-        let mut woken = Vec::new();
-        {
-            let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
-                return;
-            };
-            let mut cur = tg_guard.read(&self.tg_tasks).head;
-            while cur.is_valid() {
-                let next = self
-                    .task_tg_links
-                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
-                    .map_or(Handle::INVALID, |l| l.next);
-                if cur != except
-                    && let Ok(&before) = self.task_pending.try_read_from_write(
-                        &tg_guard,
-                        &self.task_tg_owner,
-                        &self.tasks,
-                        cur,
-                    )
-                    && before.pending_std & bit == 0
+        let mut marked = 0u32;
+        let mut cur = tg_guard.read(&self.tg_tasks).head;
+        while cur.is_valid() {
+            let next = self
+                .task_tg_links
+                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+            if cur == except {
+                *self
+                    .task_stop_pending
+                    .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = 0;
+            } else {
+                marked += 1;
+                let mut flags = TASK_STOP_PENDING;
+                if let Ok(&before) = self.task_pending.try_read_from_write(
+                    tg_guard,
+                    &self.task_tg_owner,
+                    &self.tasks,
+                    cur,
+                ) && before.pending_std & bit == 0
                 {
                     let mut queue = before;
                     queue.pending_std |= bit;
-                    *self.task_pending.write(
-                        &mut tg_guard,
-                        &self.task_tg_owner,
-                        &self.tasks,
-                        cur,
-                    ) = queue;
+                    *self
+                        .task_pending
+                        .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = queue;
                     if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur) {
                         a.pending_summary
                             .store(queue.pending_mask().0, Ordering::Release);
                     }
-                    woken.push(cur);
+                    flags |= TASK_STOP_SYNTH_SIGSTOP;
+                    let _ = self.waiters.wake_signal(cur);
                 }
-                cur = next;
+                *self
+                    .task_stop_pending
+                    .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = flags;
             }
+            cur = next;
         }
-        for task in woken {
-            let _ = self.waiters.wake_signal(task);
-        }
+        marked
     }
 
     /// Lock-free fast check: returns `true` if `task` currently has any
@@ -2814,9 +3205,117 @@ impl TaskTables {
         ((task_pend | tg_pend) & !eff_blocked) != 0
     }
 
-    /// Install the `signalfd` wake notifier (wired once by `rvisor-kernel-fs::Vfs`).
+    /// Install an optional signal-queued observation hook.
     pub fn set_signalfd_notifier(&self, notifier: Weak<dyn SignalFdNotifier>) {
         *self.signalfd_notifier.write().unwrap() = Some(notifier);
+        self.has_signalfd_notifier.store(true, Ordering::Release);
+    }
+
+    /// Install the epoll deferred-wake drainer (wired once by `rvisor-kernel-fs::Vfs`).
+    pub fn set_epoll_wake_drainer(&self, drainer: Weak<dyn EpollWakeDrainer>) {
+        *self.epoll_drainer.write().unwrap() = Some(drainer);
+    }
+
+    /// Return the per-[`SignalHandlers`] signalfd [`WaitQueue`] if one has been lazily allocated.
+    #[inline]
+    pub fn signalfd_wait_queue_if_present(
+        &self,
+        sh: Handle<SignalHandlers>,
+    ) -> Option<Handle<WaitQueue>> {
+        let wq = self
+            .sh_signalfd_wq
+            .get_guarded(&self.signal_handlers, sh)?
+            .load(Ordering::Acquire);
+        wq.is_valid().then_some(wq)
+    }
+
+    /// Sentinel stored in `sh_signalfd_wq` during [`Self::teardown_signal_handlers`].
+    ///
+    /// Live `WaitQueue` handles carry odd generations and unallocated cells hold
+    /// [`Handle::INVALID`] (`generation == 0`), so an even non-zero generation
+    /// (`!is_valid() && != Handle::INVALID`) permanently blocks a racing
+    /// [`Self::ensure_signalfd_wait_queue`] from publishing a newly allocated queue
+    /// onto a torn-down `SignalHandlers` row.
+    const SIGNALFD_WQ_CLOSED: Handle<WaitQueue> = Handle::from_raw_parts(0, 2);
+
+    /// Return the per-[`SignalHandlers`] signalfd [`WaitQueue`], lazily allocating it on first use.
+    pub fn ensure_signalfd_wait_queue(
+        &self,
+        sh: Handle<SignalHandlers>,
+        thread: &RegisteredThread,
+    ) -> Result<Handle<WaitQueue>, HostError> {
+        let cell = self
+            .sh_signalfd_wq
+            .get_guarded(&self.signal_handlers, sh)
+            .ok_or(HostError::NotFound)?;
+        let existing = cell.load(Ordering::Acquire);
+        if existing.is_valid() {
+            return Ok(existing);
+        }
+        if existing == Self::SIGNALFD_WQ_CLOSED {
+            return Err(HostError::NotFound);
+        }
+        let new_wq = self.wait_table.create_queue(thread)?;
+        match cell.compare_exchange(Handle::INVALID, new_wq, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(new_wq),
+            Err(winner) => {
+                let _ = self.wait_table.destroy_queue(new_wq, thread);
+                if winner.is_valid() {
+                    Ok(winner)
+                } else {
+                    Err(HostError::NotFound)
+                }
+            }
+        }
+    }
+
+    /// Return the per-[`SignalHandlers`] signalfd [`WaitQueue`] for `task`'s current
+    /// signal-handler table, lazily allocating it on first use.
+    pub fn ensure_task_signalfd_wait_queue(
+        &self,
+        task: Handle<Task>,
+        thread: &RegisteredThread,
+    ) -> Result<Handle<WaitQueue>, HostError> {
+        let sh = self
+            .task_signal_handlers(thread, task)
+            .ok_or(HostError::NotFound)?;
+        self.ensure_signalfd_wait_queue(sh, thread)
+    }
+
+    #[inline]
+    fn notify_signalfd_wq(&self, sh: Handle<SignalHandlers>, thread: &RegisteredThread) {
+        let Some(wq) = self.signalfd_wait_queue_if_present(sh) else {
+            return;
+        };
+        let mut deferred = DeferredList::new();
+        let _ = self
+            .wait_table
+            .notify(wq, EPOLLIN | EPOLLRDNORM, thread, &mut deferred);
+        if !deferred.is_empty() {
+            self.drain_epoll_deferred(thread, &mut deferred);
+        }
+    }
+
+    fn drain_epoll_deferred(&self, thread: &RegisteredThread, deferred: &mut DeferredList) {
+        if deferred.is_empty() {
+            return;
+        }
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "epoll deferred wakes must be drained with zero kernel locks held"
+        );
+        let drainer = self
+            .epoll_drainer
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(d) = drainer {
+            d.drain_deferred(thread, deferred);
+        } else {
+            let _ = self.wait_table.drain_deferred(deferred, thread, |_| {});
+        }
     }
 
     #[inline]
@@ -2827,6 +3326,9 @@ impl TaskTables {
         signo: i32,
         thread: &RegisteredThread,
     ) {
+        if !self.has_signalfd_notifier.load(Ordering::Acquire) {
+            return;
+        }
         let notifier = self
             .signalfd_notifier
             .read()
@@ -2911,6 +3413,23 @@ impl TaskTables {
                     } else {
                         extra_freed.push(item);
                     }
+                }
+                if signo == SIGSTOP
+                    && !from_group_queue
+                    && let Ok(&flags) = self.task_stop_pending.try_read_from_write(
+                        &tg_guard,
+                        &self.task_tg_owner,
+                        &self.tasks,
+                        task,
+                    )
+                    && (flags & TASK_STOP_SYNTH_SIGSTOP) != 0
+                {
+                    *self.task_stop_pending.write(
+                        &mut tg_guard,
+                        &self.task_tg_owner,
+                        &self.tasks,
+                        task,
+                    ) = flags & !TASK_STOP_SYNTH_SIGSTOP;
                 }
 
                 // Look up disposition under LockLevel::SignalHandlers (nested inside ThreadGroupSignal).
@@ -3294,6 +3813,8 @@ impl TaskTables {
             .init(&draft, |rc| rc.store(1, Ordering::Relaxed));
         self.sh_ignored
             .init(&draft, |ign| ign.store(ignored_mask, Ordering::Relaxed));
+        self.sh_signalfd_wq
+            .init(&draft, |wq| wq.store(Handle::INVALID, Ordering::Relaxed));
         Ok(draft.publish())
     }
 
@@ -3302,6 +3823,49 @@ impl TaskTables {
         let prev = rc.fetch_add(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "inc_signal_handlers_ref on zero refcount");
         Some(prev + 1)
+    }
+
+    fn teardown_signal_handlers(
+        &self,
+        sh: Handle<SignalHandlers>,
+        thread: &RegisteredThread,
+        on_action: &mut impl FnMut(DeferredAction),
+    ) {
+        let wq = self
+            .sh_signalfd_wq
+            .get_guarded(&self.signal_handlers, sh)
+            .map_or(Handle::INVALID, |cell| {
+                cell.swap(Self::SIGNALFD_WQ_CLOSED, Ordering::AcqRel)
+            });
+        if wq.is_valid() {
+            let mut wake_def = DeferredList::new();
+            // Linux `wake_up_pollfree` (`EPOLLHUP | POLLFREE`): `EPOLLHUP`
+            // unconditionally matches every epoll interest and wakes all task
+            // sleepers before the queue is destroyed.
+            let _ = self.wait_table.notify(wq, EPOLLHUP, thread, &mut wake_def);
+            let _ = self.wait_table.destroy_queue(wq, thread);
+            if !wake_def.is_empty() {
+                debug_assert_eq!(
+                    held_lock_count(),
+                    0,
+                    "signalfd pollfree wakes must be drained with zero kernel locks held"
+                );
+                let drainer = self
+                    .epoll_drainer
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade);
+                if let Some(d) = drainer {
+                    d.drain_deferred(thread, &mut wake_def);
+                } else {
+                    let _ = self
+                        .wait_table
+                        .drain_deferred(&mut wake_def, thread, on_action);
+                }
+            }
+        }
+        let _ = self.signal_handlers.free(thread, sh);
     }
 
     pub(crate) fn release_signal_handlers_direct(
@@ -3313,7 +3877,7 @@ impl TaskTables {
             let prev = rc.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "SignalHandlers refcount underflow");
             if prev == 1 {
-                let _ = self.signal_handlers.free(thread, sh);
+                self.teardown_signal_handlers(sh, thread, &mut |_| {});
             }
         }
     }
@@ -3366,12 +3930,12 @@ mod tests {
         SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
     };
     use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, with_scoped_host};
-    use rvisor_kernel_table::QuiescenceDomain;
+    use rvisor_kernel_table::{Handle, QuiescenceDomain};
 
     use super::{TaskHandleSet, TaskTables};
     use crate::process::ForkOptions;
     use crate::resources::{RLIMIT_NOFILE, RLimit};
-    use crate::signal::MINSIGSTKSZ_ARM64;
+    use crate::signal::{MINSIGSTKSZ_ARM64, SignalActionTable};
 
     #[repr(C, align(4096))]
     struct TestPage([AtomicU8; 4096]);
@@ -3689,6 +4253,82 @@ mod tests {
             assert_eq!(
                 tasks.capture_process_snapshot_state(&thread, init.task),
                 Err("the process has child processes it has not reaped")
+            );
+        });
+    }
+
+    #[test]
+    fn signalfd_wq_teardown_tombstone_prevents_concurrent_alloc_leak() {
+        assert!(!TaskTables::SIGNALFD_WQ_CLOSED.is_valid());
+        assert_ne!(TaskTables::SIGNALFD_WQ_CLOSED, Handle::INVALID);
+
+        static HOST: OnceLock<ScopedUnitHost> = OnceLock::new();
+        let host = HOST.get_or_init(ScopedUnitHost::new);
+        with_scoped_host(host, || {
+            let domain = QuiescenceDomain::new();
+            let thread = domain.register();
+            let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+            let baseline_queues = tasks.wait_table().queues_table().stats().live_rows;
+
+            // Deterministic check: once `teardown_signal_handlers` swaps the cell, a
+            // concurrent caller holding the cell (or re-entering before row reclamation)
+            // observes `SIGNALFD_WQ_CLOSED`, fails its `Handle::INVALID` CAS, and
+            // cannot publish a leaked `WaitQueue`.
+            let sh = tasks
+                .alloc_signal_handlers(SignalActionTable::default(), &thread)
+                .unwrap();
+            let cell = tasks
+                .sh_signalfd_wq
+                .get_guarded(&tasks.signal_handlers, sh)
+                .expect("fresh SignalHandlers cell");
+            tasks.teardown_signal_handlers(sh, &thread, &mut |_| {});
+            assert_eq!(cell.load(Ordering::Acquire), TaskTables::SIGNALFD_WQ_CLOSED);
+            let leaked_wq = tasks.wait_table().create_queue(&thread).unwrap();
+            assert_eq!(
+                cell.compare_exchange(
+                    Handle::INVALID,
+                    leaked_wq,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                ),
+                Err(TaskTables::SIGNALFD_WQ_CLOSED)
+            );
+            assert!(tasks.wait_table().destroy_queue(leaked_wq, &thread));
+            assert_eq!(
+                tasks.ensure_signalfd_wait_queue(sh, &thread),
+                Err(HostError::NotFound)
+            );
+            assert_eq!(
+                tasks.wait_table().queues_table().stats().live_rows,
+                baseline_queues
+            );
+
+            // Multi-threaded race: hammer `ensure_signalfd_wait_queue` concurrently with
+            // `teardown_signal_handlers` across many rows and verify zero leaked queues.
+            for _ in 0..200 {
+                let sh = tasks
+                    .alloc_signal_handlers(SignalActionTable::default(), &thread)
+                    .unwrap();
+                let barrier = std::sync::Barrier::new(2);
+                std::thread::scope(|s| {
+                    let tasks_ref = &tasks;
+                    let domain_ref = &domain;
+                    let barrier_ref = &barrier;
+                    s.spawn(move || {
+                        with_scoped_host(host, || {
+                            let t2 = domain_ref.register();
+                            barrier_ref.wait();
+                            let _ = tasks_ref.ensure_signalfd_wait_queue(sh, &t2);
+                        });
+                    });
+                    barrier.wait();
+                    tasks.teardown_signal_handlers(sh, &thread, &mut |_| {});
+                });
+            }
+            assert_eq!(
+                tasks.wait_table().queues_table().stats().live_rows,
+                baseline_queues,
+                "concurrent ensure_signalfd_wait_queue vs teardown must never leak a WaitQueue"
             );
         });
     }

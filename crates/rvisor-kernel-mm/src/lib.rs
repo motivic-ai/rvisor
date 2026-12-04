@@ -48,12 +48,15 @@ mod vma;
 
 pub use device::{DeviceIo, DeviceMapping, DeviceRunInfo};
 pub use error::{FaultError, FaultResolution, MmError};
-pub use file_content::{FileBacking, FileContentInfo, FileExtentInit, PageInExtent, RmapEntry};
+pub use file_content::{
+    FileBacking, FileContentInfo, FileExtentInit, PageInExtent, PageInOutcome, RmapEntry,
+};
 pub use guest_word::{ResolvedGuestWord, SharedFutexBacking};
 pub use pinned::PinnedGuestBacking;
 pub use space::{MmConfig, MmManager, VdsoConfig};
 pub use trampoline::{ARM64_SIGRETURN_TRAMPOLINE, TrampolineConfig, X86_64_SIGRETURN_TRAMPOLINE};
 pub use types::{
     AddressSpaceActiveMeta, AddressSpaceMappingMeta, FileContentMeta, Madvise, MappingFlags,
-    MappingKind, MappingRow, VmaInfo, align_down, align_up, prot_from_abi, prot_to_abi,
+    MappingKind, MappingRow, NamedVmaInfo, VmaInfo, VmaOrigin, align_down, align_up, prot_from_abi,
+    prot_to_abi,
 };

@@ -9,6 +9,7 @@
 //! Every header field is untrusted and bounds-checked.
 
 use core::fmt;
+use std::sync::Arc;
 
 use rvisor_kernel_abi::elf::{
     AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_FLAGS, AT_GID, AT_HWCAP, AT_HWCAP2,
@@ -26,7 +27,7 @@ use rvisor_kernel_arch::x86_64::{FpState as X86_64FpState, Regs as X86_64Regs, X
 use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, FpStateLayout};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task};
 use rvisor_kernel_core::{GuestRange, Platform, Prot};
-use rvisor_kernel_mm::{MappingKind, MmError, MmManager, VmaInfo, align_down, align_up};
+use rvisor_kernel_mm::{MappingKind, MmError, MmManager, VmaInfo, VmaOrigin, align_down, align_up};
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 
@@ -227,6 +228,8 @@ pub struct ElfLoadSpec<'a> {
     pub hwcap2: u64,
     /// Guest address of a vDSO the caller already mapped, emitted as `AT_SYSINFO_EHDR`.
     pub vdso_base: Option<u64>,
+    /// Optional `/proc/<pid>/maps` [`VmaOrigin`] for the executable's `PT_LOAD` segments.
+    pub exe_origin: Option<Arc<VmaOrigin>>,
 }
 
 impl Default for ElfLoadSpec<'static> {
@@ -252,6 +255,7 @@ impl<'a> ElfLoadSpec<'a> {
             hwcap: 0,
             hwcap2: 0,
             vdso_base: None,
+            exe_origin: None,
         }
     }
 }
@@ -303,6 +307,7 @@ impl LoadedElf {
     /// Install the loaded image's initial general registers and architectural
     /// default FP/SIMD state into `owner`.
     pub fn install_into_task(&self, tasks: &TaskTables, owner: &mut PrivateOwner<Task>) {
+        tasks.clear_fp_ext_state(owner);
         match self.arch {
             ArchKind::Arm64 => {
                 tasks.store_regs(owner, self.initial_regs, Arm64FpState::default());
@@ -330,6 +335,14 @@ pub enum ElfImage<'a> {
 pub trait InterpResolver {
     /// Return the interpreter at `path` (the `PT_INTERP` string without its NUL).
     fn open_interp(&mut self, path: &[u8]) -> Result<ElfImage<'_>, Errno>;
+
+    /// Like [`Self::open_interp`], also returning `/proc/<pid>/maps` [`VmaOrigin`] metadata.
+    fn open_interp_with_origin(
+        &mut self,
+        path: &[u8],
+    ) -> Result<(ElfImage<'_>, Option<Arc<VmaOrigin>>), Errno> {
+        Ok((self.open_interp(path)?, None))
+    }
 }
 
 /// Resolver for callers without a filesystem: every interpreter is `ENOENT`.
@@ -364,6 +377,8 @@ pub trait ElfMm {
         init_offset: usize,
         init_bytes: &[u8],
         eager_map: bool,
+        file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<GuestRange, MmError>;
     #[allow(clippy::too_many_arguments)]
     fn mmap_file(
@@ -376,6 +391,7 @@ pub trait ElfMm {
         flags: u32,
         file_content: Handle<FileContent>,
         file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError>;
     fn mmap_anonymous(
         &self,
@@ -457,8 +473,10 @@ impl<P: Platform> ElfMm for MmManager<P> {
         init_offset: usize,
         init_bytes: &[u8],
         eager_map: bool,
+        file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<GuestRange, MmError> {
-        MmManager::map_initial_segment(
+        MmManager::map_initial_segment_with_origin(
             self,
             thread,
             as_handle,
@@ -468,6 +486,8 @@ impl<P: Platform> ElfMm for MmManager<P> {
             init_offset,
             init_bytes,
             eager_map,
+            file_offset,
+            origin,
         )
     }
     fn mmap_file(
@@ -480,8 +500,9 @@ impl<P: Platform> ElfMm for MmManager<P> {
         flags: u32,
         file_content: Handle<FileContent>,
         file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
-        MmManager::mmap_file(
+        MmManager::mmap_file_ext_with_origin(
             self,
             thread,
             as_handle,
@@ -491,6 +512,8 @@ impl<P: Platform> ElfMm for MmManager<P> {
             flags,
             file_content,
             file_offset,
+            rvisor_kernel_mm::MappingFlags::default(),
+            origin,
         )
     }
     fn mmap_anonymous(
@@ -666,16 +689,36 @@ fn load_inner<A: Arch>(
     } else {
         0
     };
-    let brk_start = exe.map_segments(mm, thread, as_handle, &exe_segs, load_bias, spec)?;
+    let exe_origin = spec.exe_origin.clone().or_else(|| {
+        spec.execfn
+            .and_then(|p| core::str::from_utf8(p).ok())
+            .filter(|p| !p.is_empty())
+            .map(|p| Arc::new(VmaOrigin::path_only(p)))
+    });
+    let brk_start = exe.map_segments(
+        mm,
+        thread,
+        as_handle,
+        &exe_segs,
+        load_bias,
+        spec,
+        exe_origin.as_ref(),
+    )?;
     mm.init_brk(as_handle, brk_start)?;
     let exe_entry = checked_entry(&layout, load_bias, exe.parsed.ehdr.e_entry)?;
 
     let mut interp_base = None;
     let mut entry_point = exe_entry;
     if let (Some(path), Some(resolver)) = (interp_path, interp) {
-        let img = resolver
-            .open_interp(&path)
+        let (img, interp_origin) = resolver
+            .open_interp_with_origin(&path)
             .map_err(ElfLoadError::InterpOpen)?;
+        let interp_origin = interp_origin.or_else(|| {
+            core::str::from_utf8(&path)
+                .ok()
+                .filter(|p| !p.is_empty())
+                .map(|p| Arc::new(VmaOrigin::path_only(p)))
+        });
         let ld = ElfFile::open::<A>(mm, img).map_err(|e| match e {
             ElfLoadError::Elf(e) => ElfLoadError::InterpInvalid(e),
             other => other,
@@ -689,7 +732,15 @@ fn load_inner<A: Arch>(
         } else {
             0
         };
-        ld.map_segments(mm, thread, as_handle, &segs, bias, spec)?;
+        ld.map_segments(
+            mm,
+            thread,
+            as_handle,
+            &segs,
+            bias,
+            spec,
+            interp_origin.as_ref(),
+        )?;
         entry_point = checked_entry(&layout, bias, ld.parsed.ehdr.e_entry)?;
         interp_base = Some(bias);
     }
@@ -878,6 +929,7 @@ impl<'a> ElfFile<'a> {
     }
 
     /// Map `segs` at `bias`; returns the page-aligned end of the highest segment.
+    #[allow(clippy::too_many_arguments)]
     fn map_segments(
         &self,
         mm: &dyn ElfMm,
@@ -886,6 +938,7 @@ impl<'a> ElfFile<'a> {
         segs: &[Elf64Phdr],
         bias: u64,
         spec: &ElfLoadSpec<'_>,
+        origin: Option<&Arc<VmaOrigin>>,
     ) -> Result<u64, ElfLoadError> {
         let layout = mm.layout();
         let page = layout.page_size;
@@ -925,6 +978,8 @@ impl<'a> ElfFile<'a> {
                             0,
                             bytes,
                             spec.eager_map,
+                            file_off,
+                            origin.cloned(),
                         )?;
                     }
                     ElfImage::Content(fc) => {
@@ -939,6 +994,7 @@ impl<'a> ElfFile<'a> {
                             MAP_PRIVATE | MAP_FIXED_NOREPLACE,
                             fc,
                             file_off,
+                            origin.cloned(),
                         )?;
                         if zero {
                             mm.zero_user(

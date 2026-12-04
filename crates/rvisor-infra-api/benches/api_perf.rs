@@ -372,13 +372,7 @@ fn extract_json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn parse_job_id(s: &str) -> JobId {
-    let (sh, sq) = s
-        .split_once(':')
-        .unwrap_or_else(|| panic!("invalid job_id string: {s:?}"));
-    JobId::new(
-        sh.parse().expect("parse shard id"),
-        sq.parse().expect("parse job sequence"),
-    )
+    s.parse::<JobId>().expect("job id text")
 }
 
 #[inline]
@@ -830,7 +824,7 @@ fn run_arm3_alias_directory() {
 
     let mut seq = 1u64;
     for tid in 1..=ALIAS_TENANTS {
-        let net_id = 10_000 + tid;
+        let net_id = rvisor_protocol::MESH_ID_BIT | tid;
         for j in 0..per_tenant {
             let alias = format!("svc-{j:03}");
             let job_id = JobId::new((tid % 4) as u16, seq);

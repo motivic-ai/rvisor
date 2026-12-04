@@ -19,7 +19,7 @@
 //!   errors.
 
 use std::collections::BTreeMap;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -30,15 +30,19 @@ use rvisor_infra_log::rpc::{
     ControlMessage, JobSummary, RpcError, WorkerSummary, read_control_frame,
 };
 use rvisor_infra_log::{
-    CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
-    MAX_LONG_POLL_WAIT_MS, SharedShardLog,
+    CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobQueryStatus, JobReadyStatus,
+    JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
+use rvisor_infra_svid::MtlsClientStream;
 use rvisor_protocol::{
-    CreateMode, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId, ShardId,
-    TenantId, WorkerId,
+    BlobId, CreateMode, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId,
+    ShardId, TenantId, WorkerId,
 };
 
-use crate::backend::BackendError;
+use crate::backend::{
+    BackendError, JobAndWorkers, check_shard, embedded_job_and_workers, read_job_and_workers,
+    read_workers_for_shard,
+};
 
 /// Default maximum pooled idle [`LogClient`] connections per shard replica.
 pub const MAX_POOLED_SHARD_CLIENTS: usize = 32;
@@ -209,7 +213,7 @@ impl ShardEndpoint {
 }
 
 /// Configuration for [`MultiShardBackend`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct MultiShardConfig {
     /// Configured shards and their replica addresses.
     pub shards: Vec<ShardEndpoint>,
@@ -223,6 +227,10 @@ pub struct MultiShardConfig {
     pub max_leader_retries: usize,
     /// Base backoff between retries when rotating or re-probing a shard leader.
     pub retry_backoff: Duration,
+    /// Optional base mTLS 1.3 connector for remote log shards. When `Some`, each shard `id`
+    /// derives a per-shard [`LogMtlsConnector`] sharing the same rotating leaf and trust-bundle
+    /// stores while enforcing `expected_shard = Some(format!("shard-{id}"))`.
+    pub log_mtls: Option<Arc<LogMtlsConnector>>,
 }
 
 impl MultiShardConfig {
@@ -235,7 +243,15 @@ impl MultiShardConfig {
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
             max_leader_retries: DEFAULT_MAX_LEADER_RETRIES,
             retry_backoff: DEFAULT_LEADER_RETRY_BACKOFF,
+            log_mtls: None,
         }
+    }
+
+    /// Enable SPIFFE X.509-SVID mTLS 1.3 on all remote shard connections using `connector`'s
+    /// trust domain, region, rotating leaf store, and trust bundle store.
+    pub fn with_log_mtls(mut self, connector: Arc<LogMtlsConnector>) -> Self {
+        self.log_mtls = Some(connector);
+        self
     }
 
     /// Override the per-RPC timeout.
@@ -317,14 +333,16 @@ pub fn extract_redirect_addr(msg: &str) -> Option<SocketAddr> {
 struct ReplicaPool {
     addr: SocketAddr,
     timeout: Duration,
+    mtls: Option<Arc<LogMtlsConnector>>,
     idle: Mutex<Vec<LogClient>>,
 }
 
 impl ReplicaPool {
-    fn new(addr: SocketAddr, timeout: Duration) -> Self {
+    fn new(addr: SocketAddr, timeout: Duration, mtls: Option<Arc<LogMtlsConnector>>) -> Self {
         Self {
             addr,
             timeout,
+            mtls,
             idle: Mutex::new(Vec::new()),
         }
     }
@@ -363,7 +381,16 @@ impl ReplicaPool {
             }
         }
 
-        let mut fresh = LogClient::connect(self.addr, self.timeout).map_err(|err| {
+        let mut fresh = match &self.mtls {
+            Some(connector) => LogClient::connect_with_mtls(
+                self.addr,
+                self.timeout,
+                connector,
+                DEFAULT_LOG_TLS_SERVER_NAME,
+            ),
+            None => LogClient::connect(self.addr, self.timeout),
+        }
+        .map_err(|err| {
             BackendError::new(format!("failed to connect to log at {}: {err}", self.addr))
         })?;
         match op(&mut fresh) {
@@ -401,6 +428,7 @@ struct ShardReplicas {
     active_leader: AtomicUsize,
     rpc_timeout: Duration,
     max_retries: usize,
+    mtls: Option<Arc<LogMtlsConnector>>,
 }
 
 impl ShardReplicas {
@@ -409,11 +437,12 @@ impl ShardReplicas {
         addrs: Vec<SocketAddr>,
         rpc_timeout: Duration,
         max_retries: usize,
+        mtls: Option<Arc<LogMtlsConnector>>,
     ) -> Self {
         let static_len = addrs.len();
         let pools = addrs
             .into_iter()
-            .map(|a| Arc::new(ReplicaPool::new(a, rpc_timeout)))
+            .map(|a| Arc::new(ReplicaPool::new(a, rpc_timeout, mtls.clone())))
             .collect();
         Self {
             shard_id,
@@ -422,6 +451,7 @@ impl ShardReplicas {
             active_leader: AtomicUsize::new(0),
             rpc_timeout,
             max_retries,
+            mtls,
         }
     }
 
@@ -434,6 +464,24 @@ impl ShardReplicas {
 
     fn replica_count(&self) -> usize {
         self.pools.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// A read from the first endpoint, refused unless it is still the only one afterwards: every
+    /// endpoint answers from its own state, so with several, configured or learned from a
+    /// redirect during the read, the answer can be older than one given before.
+    fn read_sole_endpoint<T>(
+        &self,
+        read: impl FnMut(&mut LogClient) -> Result<T, RpcError>,
+    ) -> Result<T, BackendError> {
+        let first = Arc::clone(&self.pools.lock().unwrap_or_else(|e| e.into_inner())[0]);
+        let out = first.execute(read)?;
+        if self.replica_count() > 1 {
+            return Err(BackendError::new(format!(
+                "shard {} has several log endpoints and none serves a linearizable read",
+                self.shard_id
+            )));
+        }
+        Ok(out)
     }
 
     fn rotate_leader(&self, failed_idx: usize) -> SocketAddr {
@@ -456,7 +504,11 @@ impl ShardReplicas {
             guard.remove(self.static_len);
         }
         let pos = guard.len();
-        guard.push(Arc::new(ReplicaPool::new(addr, self.rpc_timeout)));
+        guard.push(Arc::new(ReplicaPool::new(
+            addr,
+            self.rpc_timeout,
+            self.mtls.clone(),
+        )));
         self.active_leader.store(pos, Ordering::Release);
         pos
     }
@@ -543,19 +595,70 @@ impl BatchMetricsAtomic {
     }
 }
 
-/// Persistent pipelined TCP connection used exclusively by one shard's flusher thread.
+enum PipelinedStream {
+    Plain(TcpStream),
+    Mtls(Box<MtlsClientStream>),
+}
+
+impl Read for PipelinedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Mtls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PipelinedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Mtls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Mtls(s) => s.flush(),
+        }
+    }
+}
+
+/// Persistent pipelined TCP/mTLS connection used exclusively by one shard's flusher thread.
 struct PipelinedLeaderConn {
     addr: SocketAddr,
-    stream: TcpStream,
+    stream: PipelinedStream,
     next_corr_id: u64,
 }
 
 impl PipelinedLeaderConn {
-    fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<Self> {
-        let stream = TcpStream::connect_timeout(&addr, timeout)?;
-        let _ = stream.set_nodelay(true);
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+    fn connect(
+        addr: SocketAddr,
+        timeout: Duration,
+        mtls: Option<&LogMtlsConnector>,
+    ) -> io::Result<Self> {
+        let stream = match mtls {
+            Some(connector) => {
+                let (tls, _peer) = connector
+                    .clone()
+                    .with_connect_timeout(timeout)
+                    .with_handshake_timeout(timeout)
+                    .connect_with_server_name(addr, DEFAULT_LOG_TLS_SERVER_NAME)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let _ = tls.get_ref().set_nodelay(true);
+                tls.get_ref().set_read_timeout(Some(timeout))?;
+                tls.get_ref().set_write_timeout(Some(timeout))?;
+                PipelinedStream::Mtls(Box::new(tls))
+            }
+            None => {
+                let tcp = TcpStream::connect_timeout(&addr, timeout)?;
+                let _ = tcp.set_nodelay(true);
+                tcp.set_read_timeout(Some(timeout))?;
+                tcp.set_write_timeout(Some(timeout))?;
+                PipelinedStream::Plain(tcp)
+            }
+        };
         Ok(Self {
             addr,
             stream,
@@ -843,7 +946,11 @@ fn flush_remote_batch(
         let reused_conn = !need_reconnect;
         if need_reconnect {
             *conn_slot = None;
-            match PipelinedLeaderConn::connect(target_addr, replicas.rpc_timeout) {
+            match PipelinedLeaderConn::connect(
+                target_addr,
+                replicas.rpc_timeout,
+                replicas.mtls.as_deref(),
+            ) {
                 Ok(c) => *conn_slot = Some(c),
                 Err(io_err) => {
                     if attempt < max_leader_retries && !is_queue_stopped(queue) {
@@ -1067,7 +1174,13 @@ fn write_all_retry<W: Write>(writer: &mut W, mut buf: &[u8]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    loop {
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 enum ShardClientKind {
@@ -1095,16 +1208,19 @@ impl ShardHandle {
         }
     }
 
-    fn append_exit(
+    fn append_exit_with_result(
         &self,
         term: LeaderTerm,
         record: ExitRecord,
+        result: Option<BlobId>,
     ) -> Result<Result<ExitOutcome, String>, BackendError> {
         match &self.client {
-            ShardClientKind::Remote(r) => r.execute_with_failover(|c| c.append_exit(term, record)),
-            ShardClientKind::Embedded(s) => {
-                Ok(s.append_exit(term, record).map_err(|e| e.to_string()))
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| c.append_exit_with_result(term, record, result))
             }
+            ShardClientKind::Embedded(s) => Ok(s
+                .append_exit_with_result(term, record, result)
+                .map_err(|e| e.to_string())),
         }
     }
 
@@ -1112,13 +1228,14 @@ impl ShardHandle {
         &self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, BackendError> {
         match &self.client {
-            ShardClientKind::Remote(r) => {
-                r.execute_with_failover(|c| c.record_manifest_owner(job_id, manifest))
-            }
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| {
+                c.record_manifest_owner(job_id, manifest, capture_incarnation)
+            }),
             ShardClientKind::Embedded(s) => Ok(s
-                .record_manifest_owner(job_id, manifest)
+                .record_manifest_owner(job_id, manifest, capture_incarnation)
                 .map_err(|e| e.to_string())),
         }
     }
@@ -1172,7 +1289,19 @@ impl ShardHandle {
         }
     }
 
-    fn list_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
+    fn list_workers(&self, shard_id: ShardId) -> Result<Vec<WorkerSummary>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| read_workers_for_shard(c, shard_id))
+            }
+            ShardClientKind::Embedded(s) => {
+                check_shard(s.ping().0, shard_id).map_err(|e| BackendError::new(e.to_string()))?;
+                Ok(s.list_workers())
+            }
+        }
+    }
+
+    fn all_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => r.execute_with_failover(LogClient::list_workers),
             ShardClientKind::Embedded(s) => Ok(s.list_workers()),
@@ -1210,11 +1339,32 @@ impl MultiShardBackend {
                     ep.shard_id
                 )));
             }
+            let shard_mtls = match &config.log_mtls {
+                Some(base) => {
+                    let expected_shard = format!("shard-{}", ep.shard_id);
+                    let conn = LogMtlsConnector::from_rotating_stores(
+                        base.trust_domain(),
+                        base.region(),
+                        Some(expected_shard),
+                        Arc::clone(base.resolver()),
+                        base.trust_bundle().clone(),
+                    )
+                    .map_err(|e| {
+                        BackendError::new(format!(
+                            "failed to configure mTLS for shard {}: {e}",
+                            ep.shard_id
+                        ))
+                    })?;
+                    Some(Arc::new(conn))
+                }
+                None => None,
+            };
             let replicas = Arc::new(ShardReplicas::new(
                 ep.shard_id,
                 ep.addrs,
                 config.rpc_timeout,
                 config.max_leader_retries,
+                shard_mtls,
             ));
             let batcher = ShardBatcher::start(
                 ep.shard_id,
@@ -1327,8 +1477,8 @@ impl MultiShardBackend {
     ) -> CreateReply {
         let Some(handle) = self.shards.get(&shard_id) else {
             return Ok(Err(format!(
-                "job {}:{} not found",
-                shard_id, request.job_id.sequence
+                "job {} not found",
+                JobId::new(shard_id, request.job_id.sequence)
             )));
         };
         handle.batcher.submit(request, now_unix_ms)
@@ -1367,17 +1517,44 @@ impl MultiShardBackend {
         handle.query_job(job_id)
     }
 
+    /// The job and its shard's workers for the locations route, from the shard's one log.
+    /// Refused for a shard with several log endpoints until the log serves linearizable reads,
+    /// and for a shard that is not configured.
+    pub(crate) fn job_and_workers(&self, job_id: JobId) -> Result<JobAndWorkers, BackendError> {
+        let shard = job_id.shard;
+        let handle = self
+            .shards
+            .get(&shard)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard}")))?;
+        match &handle.client {
+            ShardClientKind::Embedded(log) => embedded_job_and_workers(log, job_id),
+            ShardClientKind::Remote(replicas) => {
+                replicas.read_sole_endpoint(|c| read_job_and_workers(c, job_id))
+            }
+        }
+    }
+
     /// Commit an exit on `record.job_id.shard` under `term`.
     pub fn append_exit(
         &self,
         term: LeaderTerm,
         record: ExitRecord,
     ) -> Result<Result<ExitOutcome, String>, BackendError> {
+        self.append_exit_with_result(term, record, None)
+    }
+
+    /// Commit an exit together with an optional result blob on `record.job_id.shard` under `term`.
+    pub fn append_exit_with_result(
+        &self,
+        term: LeaderTerm,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<Result<ExitOutcome, String>, BackendError> {
         let handle = self
             .shards
             .get(&record.job_id.shard)
             .ok_or_else(|| BackendError::new(format!("unknown shard {}", record.job_id.shard)))?;
-        handle.append_exit(term, record)
+        handle.append_exit_with_result(term, record, result)
     }
 
     /// Record `manifest` as a snapshot of `job_id` on the job's shard.
@@ -1385,12 +1562,13 @@ impl MultiShardBackend {
         &self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, BackendError> {
         let handle = self
             .shards
             .get(&job_id.shard)
             .ok_or_else(|| BackendError::new(format!("unknown shard {}", job_id.shard)))?;
-        handle.record_manifest_owner(job_id, manifest)
+        handle.record_manifest_owner(job_id, manifest, capture_incarnation)
     }
 
     /// Whether any shard records `manifest` as a snapshot of one of `tenant_id`'s jobs.
@@ -1529,7 +1707,7 @@ impl MultiShardBackend {
             .shards
             .get(&shard_id)
             .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
-        handle.list_workers()
+        handle.list_workers(shard_id)
     }
 
     /// Aggregate and deduplicate workers across all configured shards, preferring the
@@ -1537,7 +1715,7 @@ impl MultiShardBackend {
     pub fn list_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
         let mut by_id: BTreeMap<WorkerId, WorkerSummary> = BTreeMap::new();
         for handle in self.shards.values() {
-            for w in handle.list_workers()? {
+            for w in handle.all_workers()? {
                 match by_id.get(&w.worker_id) {
                     Some(existing) if existing.lease_term > w.lease_term => {}
                     _ => {
@@ -1594,6 +1772,7 @@ fn not_found_query_status(job_id: JobId) -> JobQueryStatus {
         exit: None,
         exit_count: 0,
         last_snapshot: None,
+        last_snapshot_incarnation: 0,
         incarnation: 0,
         result: None,
     }
@@ -1629,6 +1808,8 @@ mod tests {
         req_id[0] = req_byte;
         req_id[15] = req_byte.wrapping_mul(17);
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
@@ -1652,6 +1833,10 @@ mod tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         }
     }
 
@@ -1727,7 +1912,9 @@ mod tests {
         assert!(is_transient_leader_error(
             "NotLeader: redirect=127.0.0.1:41234"
         ));
-        assert!(!is_transient_leader_error("job 0:1 not found"));
+        assert!(!is_transient_leader_error(
+            "job job-0000000000000001 not found"
+        ));
         assert!(!is_transient_leader_error(
             "request expired: now=2 > deadline=1"
         ));
@@ -1913,9 +2100,46 @@ mod tests {
     }
 
     #[test]
+    fn job_and_workers_is_refused_when_a_redirect_adds_an_endpoint_during_the_read() {
+        let shard: ShardId = 5;
+        let serve = || {
+            let log = SharedShardLog::new(ShardLog::in_memory(shard, LeaderTerm(1)));
+            LogServer::bind("127.0.0.1:0", log).unwrap()
+        };
+        let (first, second) = (serve(), serve());
+        let backend =
+            MultiShardBackend::from_remote(MultiShardConfig::new(vec![ShardEndpoint::single(
+                shard,
+                first.local_addr(),
+            )]))
+            .unwrap();
+        let job = JobId::new(shard, 1);
+        assert!(!backend.job_and_workers(job).unwrap().0.found);
+
+        let ShardClientKind::Remote(replicas) = &backend.shards[&shard].client else {
+            panic!("a remote shard");
+        };
+        let err = replicas
+            .read_sole_endpoint(|c| {
+                let read = read_job_and_workers(c, job);
+                replicas.redirect_to(second.local_addr());
+                read
+            })
+            .unwrap_err();
+        assert!(err.message.contains("several log endpoints"), "{err}");
+        let err = backend.job_and_workers(job).unwrap_err();
+        assert!(err.message.contains("several log endpoints"), "{err}");
+
+        // A redirect back to the first endpoint leaves both known.
+        replicas.redirect_to(first.local_addr());
+        let err = backend.job_and_workers(job).unwrap_err();
+        assert!(err.message.contains("several log endpoints"), "{err}");
+    }
+
+    #[test]
     fn dynamic_redirect_pools_are_bounded() {
         let base: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-        let replicas = ShardReplicas::new(0, vec![base], Duration::from_secs(1), 1);
+        let replicas = ShardReplicas::new(0, vec![base], Duration::from_secs(1), 1, None);
         for port in 40001u16..40100u16 {
             let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
             replicas.redirect_to(addr);

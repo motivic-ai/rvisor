@@ -25,7 +25,7 @@ use crate::state_machine::{
 use crate::types::{
     DepartureReason, GroupId, JoinOutcome, Locality, MembershipConfig, RegionState,
     RegionStatusRecord, RenewLeaseOutcome, ReplicaEndpoint, WorkerRecord, validate_region_id,
-    validate_region_reason,
+    validate_region_reason, validate_tunnel_addr,
 };
 
 /// Replicated worker membership service replica backed by Multi-Raft.
@@ -244,11 +244,15 @@ impl MembershipNode {
                 max: request.max_protocol_version,
             });
         };
+        if let Err(msg) = validate_tunnel_addr(&request.tunnel_addr) {
+            return Err(MembershipError::InvalidRequest(msg.into()));
+        }
         let tunnel_key = generate_tunnel_key()?;
         MembershipCommand::Join {
             negotiated_protocol_version,
             identity: request.identity,
             listen_addr: request.listen_addr,
+            tunnel_addr: request.tunnel_addr,
             probe: request.probe,
             locality,
             lease_duration_ms: self.config.lease_duration_ms,

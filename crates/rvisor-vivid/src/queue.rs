@@ -86,6 +86,18 @@ pub struct Queue {
     next_used: u16,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct QueueState {
+    pub configured_size: u32,
+    pub ready: bool,
+    pub faulted: bool,
+    pub desc_table: GuestAddress,
+    pub avail_ring: GuestAddress,
+    pub used_ring: GuestAddress,
+    pub next_avail: u16,
+    pub next_used: u16,
+}
+
 impl Queue {
     /// Creates a new unconfigured virtqueue with the given maximum size.
     ///
@@ -131,6 +143,112 @@ impl Queue {
     #[inline]
     pub fn is_faulted(&self) -> bool {
         self.faulted
+    }
+
+    pub(crate) fn in_flight(&self) -> u16 {
+        self.next_avail.wrapping_sub(self.next_used)
+    }
+
+    pub(crate) fn snapshot(&self) -> QueueState {
+        QueueState {
+            configured_size: self.configured_size,
+            ready: self.ready,
+            faulted: self.faulted,
+            desc_table: self.desc_table,
+            avail_ring: self.avail_ring,
+            used_ring: self.used_ring,
+            next_avail: self.next_avail,
+            next_used: self.next_used,
+        }
+    }
+
+    /// Checks a saved queue against `check_range` and returns its negotiated size (0 if not ready).
+    fn checked_state_size<F>(
+        max_size: u16,
+        state: QueueState,
+        check_range: F,
+        transport_halted: bool,
+        transport_needs_reset: bool,
+    ) -> Result<u16, Error>
+    where
+        F: FnMut(GuestAddress, u64) -> Result<(), Error>,
+    {
+        if !state.ready {
+            if state.faulted {
+                return Err(Error::SnapshotMalformed("unready virtqueue is faulted"));
+            }
+            if state.next_avail != 0 || state.next_used != 0 {
+                return Err(Error::SnapshotMalformed(
+                    "unready virtqueue has non-zero ring indices",
+                ));
+            }
+            return Ok(0);
+        }
+        if state.faulted && !transport_needs_reset {
+            return Err(Error::SnapshotMalformed(
+                "faulted virtqueue without DEVICE_NEEDS_RESET",
+            ));
+        }
+        let mut candidate = Queue::new(max_size)?;
+        candidate.configured_size = state.configured_size;
+        candidate.desc_table = state.desc_table;
+        candidate.avail_ring = state.avail_ring;
+        candidate.used_ring = state.used_ring;
+        let size = candidate.validate_areas(check_range)?;
+        let in_flight = state.next_avail.wrapping_sub(state.next_used);
+        if !transport_halted && in_flight != 0 {
+            return Err(Error::SnapshotMalformed(
+                "non-halted virtqueue has in-flight chains",
+            ));
+        }
+        if in_flight > size {
+            return Err(Error::SnapshotMalformed(
+                "virtqueue in-flight count exceeds queue size",
+            ));
+        }
+        Ok(size)
+    }
+
+    pub(crate) fn validate_state_against_regions(
+        max_size: u16,
+        state: QueueState,
+        regions: &[(GuestAddress, u64)],
+        transport_halted: bool,
+        transport_needs_reset: bool,
+    ) -> Result<u16, Error> {
+        Self::checked_state_size(
+            max_size,
+            state,
+            |addr, len| check_range_in_regions(regions, addr, len),
+            transport_halted,
+            transport_needs_reset,
+        )
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        state: QueueState,
+        mem: &GuestMemory,
+        transport_halted: bool,
+        transport_needs_reset: bool,
+    ) -> Result<(), Error> {
+        let size = Self::checked_state_size(
+            self.max_size,
+            state,
+            |addr, len| mem.check_range(addr, len),
+            transport_halted,
+            transport_needs_reset,
+        )?;
+        self.configured_size = state.configured_size;
+        self.size = size;
+        self.ready = state.ready;
+        self.faulted = state.faulted;
+        self.desc_table = state.desc_table;
+        self.avail_ring = state.avail_ring;
+        self.used_ring = state.used_ring;
+        self.next_avail = state.next_avail;
+        self.next_used = state.next_used;
+        Ok(())
     }
 
     /// Returns the configured descriptor table guest physical address.
@@ -234,6 +352,14 @@ impl Queue {
     /// Validates the configured size, area alignments, guest RAM containment, and non-overlap of
     /// the descriptor, available, and used areas.
     pub fn validate(&self, mem: &GuestMemory) -> Result<(), Error> {
+        self.validate_areas(|addr, len| mem.check_range(addr, len))
+            .map(|_| ())
+    }
+
+    fn validate_areas<F>(&self, mut check_range: F) -> Result<u16, Error>
+    where
+        F: FnMut(GuestAddress, u64) -> Result<(), Error>,
+    {
         let size = self.validated_size()?;
         let size_u64 = u64::from(size);
 
@@ -271,9 +397,9 @@ impl Queue {
             .and_then(|v| v.checked_add(USED_HEADER_AND_EVENT_BYTES))
             .ok_or(Error::InvalidQueueSize(self.configured_size))?;
 
-        mem.check_range(self.desc_table, desc_len)?;
-        mem.check_range(self.avail_ring, avail_len)?;
-        mem.check_range(self.used_ring, used_len)?;
+        check_range(self.desc_table, desc_len)?;
+        check_range(self.avail_ring, avail_len)?;
+        check_range(self.used_ring, used_len)?;
 
         let desc_end = self
             .desc_table
@@ -307,7 +433,7 @@ impl Queue {
             return Err(Error::OverlappingQueueAreas);
         }
 
-        Ok(())
+        Ok(size)
     }
 
     /// Validates this queue against `mem` and marks it ready on success.
@@ -594,6 +720,28 @@ impl Queue {
         Ok(())
     }
 
+    /// Returns `true` if `avail.idx` differs from the device's `next_avail` index.
+    ///
+    /// Performs a single `Acquire` load of `avail.idx` without faulting the queue or advancing
+    /// queue indices. Callers must still validate any subsequent [`Self::pop`].
+    pub fn has_available(&self, mem: &GuestMemory) -> Result<bool, Error> {
+        if self.faulted {
+            return Err(Error::QueueFaulted);
+        }
+        if !self.ready {
+            return Err(Error::QueueNotReady);
+        }
+        let avail_idx_addr =
+            self.avail_ring
+                .checked_add(AVAIL_IDX_OFFSET)
+                .ok_or(Error::AddressOverflow {
+                    addr: self.avail_ring.0,
+                    len: AVAIL_IDX_OFFSET,
+                })?;
+        let avail_idx = mem.load_u16(avail_idx_addr, Ordering::Acquire)?;
+        Ok(avail_idx != self.next_avail)
+    }
+
     /// Returns `true` if the driver wants a used-buffer interrupt (`VIRTQ_AVAIL_F_NO_INTERRUPT`
     /// clear in `avail.flags`).
     pub fn needs_notification(&self, mem: &GuestMemory) -> Result<bool, Error> {
@@ -608,6 +756,26 @@ impl Queue {
         let flags = mem.load_u16(self.avail_ring, Ordering::Acquire)?;
         Ok((flags & VIRTQ_AVAIL_F_NO_INTERRUPT) == 0)
     }
+}
+
+fn check_range_in_regions(
+    regions: &[(GuestAddress, u64)],
+    addr: GuestAddress,
+    len: u64,
+) -> Result<(), Error> {
+    let end = addr
+        .0
+        .checked_add(len)
+        .ok_or(Error::AddressOverflow { addr: addr.0, len })?;
+    for &(base, region_len) in regions {
+        let Some(region_end) = base.0.checked_add(region_len) else {
+            continue;
+        };
+        if addr.0 >= base.0 && addr.0 < region_end && end <= region_end {
+            return Ok(());
+        }
+    }
+    Err(Error::OutOfRange { addr: addr.0, len })
 }
 
 #[inline]
@@ -967,5 +1135,36 @@ mod tests {
             mem.load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire),
             Ok(2)
         );
+    }
+
+    #[test]
+    fn has_available_tracks_avail_idx_and_queue_state() {
+        let mem = make_mem();
+        let mut q = Queue::new(4).expect("Queue::new");
+        assert_eq!(q.has_available(&mem), Err(Error::QueueNotReady));
+
+        q.set_size(4);
+        q.set_desc_table(GuestAddress(DESC_ADDR));
+        q.set_avail_ring(GuestAddress(AVAIL_ADDR));
+        q.set_used_ring(GuestAddress(USED_ADDR));
+        q.try_set_ready(&mem).expect("ready");
+        assert_eq!(q.has_available(&mem), Ok(false));
+
+        write_desc(&mem, 0, DATA_ADDR, 64, 0, 0);
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 4), 0, Ordering::Relaxed)
+            .expect("avail ring");
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 1, Ordering::Release)
+            .expect("avail.idx = 1");
+        assert_eq!(q.has_available(&mem), Ok(true));
+
+        let chain = q.pop(&mem, 1024, 1024).expect("pop").expect("chain");
+        q.push_used(&mem, chain.head, 0).expect("push_used");
+        assert_eq!(q.has_available(&mem), Ok(false));
+
+        // Faulting the queue makes has_available report QueueFaulted.
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 10, Ordering::Release)
+            .expect("avail.idx = 10");
+        assert!(q.pop(&mem, 1024, 1024).is_err());
+        assert_eq!(q.has_available(&mem), Err(Error::QueueFaulted));
     }
 }

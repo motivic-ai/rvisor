@@ -21,6 +21,7 @@ from .ports import (
     CAP_COUNTER,
     CAP_DICT,
     CAP_DICT_CAS,
+    CAP_FUTURE,
     CAP_LOCK,
     CAP_QUEUE,
     CAP_RING,
@@ -32,23 +33,6 @@ T = TypeVar("T")
 
 _SHUN_DRAINING_S = 1.0
 _SHUN_DISCONNECT_S = 0.5
-
-# Exact server message format from `crates/rvisor-infra-data/src/lock.rs`:
-#   "timed out waiting {clamped_wait}ms to acquire lock for '{holder_id}'"
-_LOCK_WAIT_TIMEOUT_PREFIX = "timed out waiting "
-_LOCK_WAIT_TIMEOUT_MARKER = "ms to acquire lock for '"
-
-
-def _is_lock_wait_timeout(exc: Exception) -> bool:
-    """Return True iff `exc` is a definite `LockAcquire` wait-deadline expiry.
-
-    `RVDT` returns status 16 (`Timeout`) for both lock-wait expiry (definite
-    non-grant) and Raft proposal / WAL commit timeouts (ambiguous). Neither the
-    wire protocol nor `rvisor.errors` exposes a distinct code for wait-deadline
-    expiry, so the exact server message match is isolated here.
-    """
-    msg = str(getattr(exc, "message", ""))
-    return msg.startswith(_LOCK_WAIT_TIMEOUT_PREFIX) and _LOCK_WAIT_TIMEOUT_MARKER in msg
 
 
 def _seconds_to_ms(value: float, *, allow_zero: bool = False) -> int:
@@ -104,11 +88,16 @@ class RvisorAdapter:
         timeout: float = 10.0,
         open_timeout: float = 30.0,
         queue_visibility_timeout: float = 15.0,
+        queue_ack: str = "explicit",
         ring_capacity: int = 65536,
         sdk: Any = None,
     ) -> None:
         if sdk is None:
             import rvisor as sdk  # type: ignore[import-not-found]
+
+        norm_queue_ack = str(queue_ack).strip().lower()
+        if norm_queue_ack not in ("explicit", "auto"):
+            raise ValueError(f"queue_ack must be 'explicit' or 'auto', got {queue_ack!r}")
 
         self._rvisor = sdk
         self.name = name
@@ -118,6 +107,7 @@ class RvisorAdapter:
         self._stale_ok = bool(stale_ok)
         self._open_timeout = float(open_timeout)
         self._queue_visibility_timeout = float(queue_visibility_timeout)
+        self._queue_ack = norm_queue_ack
         self._ring_capacity = int(ring_capacity)
 
         parts = urls.split(",") if isinstance(urls, str) else urls
@@ -145,7 +135,7 @@ class RvisorAdapter:
         self._sdk_cache: dict[tuple[str, str, int], Any] = {}
 
     def capabilities(self) -> frozenset[str]:
-        return frozenset({CAP_DICT, CAP_DICT_CAS, CAP_QUEUE, CAP_COUNTER, CAP_LOCK, CAP_RING})
+        return frozenset({CAP_DICT, CAP_DICT_CAS, CAP_QUEUE, CAP_COUNTER, CAP_LOCK, CAP_RING, CAP_FUTURE})
 
     def labels(self) -> dict[str, str]:
         return {
@@ -153,6 +143,7 @@ class RvisorAdapter:
             "consistency": "stale_ok" if self._stale_ok else "linearizable",
             "durability": self._durability_label,
             "rvisor_consistency": self._consistency,
+            "queue_removal": "one_call" if self._queue_ack == "auto" else "claim_ack",
         }
 
     def close(self) -> None:
@@ -333,6 +324,16 @@ class RvisorAdapter:
             _RvisorCounter,
         )
 
+    def create_future(self) -> tuple[bytes, _RvisorFutureControl]:
+        idx, client = self._current_target()
+        handle, control = self._call_translated(idx, lambda: self._rvisor.Future(
+            namespace=self._namespace, consistency=self._consistency, codec="bytes", data_client=client,
+        ))
+        return handle.serialize(), _RvisorFutureControl(self, idx, control)
+
+    def open_future(self, handle: bytes) -> _RvisorFutureWait:
+        return _RvisorFutureWait(self, handle)
+
     def open_lock(self, name: str) -> _RvisorLock:
         rv = self._rvisor
         holder_id = f"rvisor-holder-{os.getpid()}-{secrets.token_hex(8)}"
@@ -383,6 +384,40 @@ class _RvisorPort:
         )
 
 
+class _RvisorFutureControl:
+    def __init__(self, adapter: RvisorAdapter, idx: int, control: Any) -> None:
+        self._adapter = adapter
+        self._idx = idx
+        self._control = control
+
+    def resolve(self, value: bytes) -> None:
+        self._adapter._call_translated(self._idx, lambda: self._control.result(value))
+
+
+class _RvisorFutureWait:
+    def __init__(self, adapter: RvisorAdapter, handle: bytes) -> None:
+        self._adapter = adapter
+        self._handle = handle
+
+    def wait(self, timeout: float) -> bytes | None:
+        idx, client = self._adapter._current_target()
+        rv = self._adapter._rvisor
+        try:
+            reader = rv.FutureHandle.deserialize(self._handle, data_client=client)
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
+
+        def get() -> bytes | None:
+            try:
+                return reader.get(timeout=timeout)
+            except rv.DataTimeoutError:
+                raise  # RPC failure, including an I/O timeout.
+            except rv.TimeoutError:
+                return None  # A positive SDK deadline can expire before the first await.
+
+        return self._adapter._call_translated(idx, get, idempotent=True)
+
+
 class _RvisorDict(_RvisorPort):
     def put(self, key: str, value: bytes) -> None:
         raw = bytes(value)
@@ -420,6 +455,8 @@ class _RvisorQueue(_RvisorPort):
 
     @property
     def visibility_timeout_s(self) -> float:
+        if self._adapter._queue_ack == "auto":
+            return 0.0
         return self._adapter._queue_visibility_timeout
 
     def put(self, item: bytes) -> None:
@@ -439,6 +476,19 @@ class _RvisorQueue(_RvisorPort):
         if n <= 0:
             return []
         idx, obj = self._sdk()
+        if self._adapter._queue_ack == "auto":
+            # One-call removal (`auto_ack=True`): server pops and commits removal before
+            # replying. A post-send timeout or disconnect may have removed up to `n` unknown
+            # items, so map to `Ambiguous(..., items=None)`.
+            msgs = self._adapter._call_translated(
+                idx,
+                lambda: obj.get_many(
+                    int(n), timeout=max(0.0, float(timeout)), auto_ack=True, consumer=self._consumer_id
+                ),
+                idempotent=False,
+                ambig_items=None,
+            )
+            return [bytes(m.raw) for m in msgs]
         # Claim (`auto_ack=False`) stays in leader memory; failure before ack removes nothing,
         # though a still-alive leader may hold the claim until `visibility_timeout_s` expires.
         msgs = self._adapter._call_translated(
@@ -514,14 +564,6 @@ class _RvisorLock:
                 if deadline is None or time.monotonic() >= deadline:
                     return None
                 time.sleep(0.005)
-            except rv.DataTimeoutError as exc:
-                if _is_lock_wait_timeout(exc):
-                    if deadline is None or time.monotonic() >= deadline:
-                        return None
-                    continue
-                raise self._adapter._translate_error(
-                    exc, used_idx=idx, sdk_may_retry_on_reused=False
-                ) from exc
             except Exception as exc:
                 raise self._adapter._translate_error(
                     exc, used_idx=idx, sdk_may_retry_on_reused=False

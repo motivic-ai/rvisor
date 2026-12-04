@@ -8,11 +8,13 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-protocol = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-lease = { workspace = true }
 rvisor-infra-svid = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+rustix = { workspace = true }
 
 [dev-dependencies]
 # tests include rvisor-warden-data's source via #[path]; these are its guest-file deps.
@@ -29,3 +31,7 @@ rvisor-blob = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "ring_spin"
+harness = false

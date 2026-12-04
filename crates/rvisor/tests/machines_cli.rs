@@ -1162,3 +1162,102 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
         );
     }
 }
+
+#[test]
+fn machines_hillclimb_reads_manifest_host_features() {
+    let fx = TempFixtureDir::new("hillclimb-host-features");
+    let reg_digest = hex_digest(&MachineRegistry::builtin().registry_digest());
+    let rootfs_digest = "11".repeat(32);
+    let stage = r#"{"p50_ms": 100, "p95_ms": 100, "max_ms": 100}"#;
+    let file = |name: &str, ami_id: &str, host_features: Option<&str>| {
+        let host_features_line = match host_features {
+            Some(v) => format!(",\n                \"host_features\": {v}"),
+            None => String::new(),
+        };
+        let json = format!(
+            r#"{{
+              "manifest": {{
+                "ami_id": "{ami_id}",
+                "region": "us-west",
+                "arch": "x86_64",
+                "kernel_version": "6.12.18-rvisor",
+                "worker_version": "v12",
+                "warden_version": "v12",
+                "rootfs_sha256": "{rootfs_digest}",
+                "sysctl_profile": {{"vm.unprivileged_userfaultfd": "0"}},
+                "registry_digest": "{reg_digest}"{host_features_line}
+              }},
+              "summary": {{
+                "sample_count": 20,
+                "instance_launch": {stage},
+                "kernel_boot": {stage},
+                "init_to_worker": {stage},
+                "svid_attest": {stage},
+                "hello_join": {stage},
+                "first_job_ready": {stage},
+                "total": {{"p50_ms": 600, "p95_ms": 600, "max_ms": 600}}
+              }}
+            }}"#
+        );
+        fx.write(name, &json).to_str().unwrap().to_owned()
+    };
+    let hillclimb = |baseline: &str, candidate: &str| {
+        run_rvisor(&[
+            "machines",
+            "hillclimb",
+            "--baseline",
+            baseline,
+            "--candidate",
+            candidate,
+            "--json",
+        ])
+    };
+    let candidate_digest = |baseline: &str, candidate: &str| -> String {
+        let out = hillclimb(baseline, candidate);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
+        val.as_object()
+            .unwrap()
+            .get("candidate_digest")
+            .and_then(JsonValue::as_str)
+            .expect("candidate_digest in hillclimb --json")
+            .to_owned()
+    };
+
+    let plain = file("plain.json", "ami-same", Some("[]"));
+    let null_field = file("null.json", "ami-same", Some("null"));
+    let absent = file("absent.json", "ami-same", None);
+    let vivid = file("vivid.json", "ami-same", Some(r#"["vivid-userfaultfd"]"#));
+
+    let plain_digest = candidate_digest(&plain, &plain);
+    let null_digest = candidate_digest(&plain, &null_field);
+    let absent_digest = candidate_digest(&plain, &absent);
+    let vivid_digest = candidate_digest(&plain, &vivid);
+
+    assert_eq!(
+        null_digest, plain_digest,
+        "null host_features must hash the same as []"
+    );
+    assert_eq!(
+        absent_digest, plain_digest,
+        "absent host_features must hash the same as []"
+    );
+    assert_ne!(
+        vivid_digest, plain_digest,
+        "vivid-userfaultfd must change candidate_digest for an otherwise identical manifest"
+    );
+
+    for bad in [r#"["no-such-feature"]"#, r#""vivid-userfaultfd""#, "[1]"] {
+        let unknown = file("bad.json", "ami-bad", Some(bad));
+        let out = hillclimb(&plain, &unknown);
+        assert_eq!(out.status.code(), Some(2), "{bad}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("host_features"),
+            "{bad}"
+        );
+    }
+}

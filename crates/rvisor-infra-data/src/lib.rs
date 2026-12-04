@@ -3,6 +3,7 @@
 //! Data primitives service (`rvisor-infra-data`): `Ring`, `Queue`, `Dict`, `Counter`,
 //! `Lock`, `RLock`, `RWLock`, and `Future`, speaking the binary `RVDT` v2 wire protocol.
 
+pub mod auth;
 pub mod catalog;
 pub mod client;
 pub mod counter;
@@ -21,6 +22,8 @@ pub mod ring;
 pub mod rpc;
 pub mod server;
 pub mod service;
+#[cfg(test)]
+mod test_support;
 pub mod tls;
 pub mod util;
 
@@ -28,37 +31,48 @@ pub use rvisor_blob::BlobId;
 pub use rvisor_lease::FencingToken;
 pub use rvisor_protocol::{JobId, PlacementEpoch, WireError};
 
+pub use auth::{
+    Caller, FenceCell, GrantRule, JobGrant, RESERVED_NAMESPACE_PREFIX, RESERVED_ROLE_RULES,
+    ReservedAccess, authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
+    can_read_reserved, grant_rule, is_read_opcode, is_reserved_namespace, role_name,
+};
 pub use catalog::{
-    BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredValue, parse_session_holder_id,
-    session_holder_id,
+    BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, JobFence, ObjectMeta, StoredValue,
+    parse_session_holder_id, session_holder_id,
 };
 pub use client::DataClient;
-pub use dict::PreparedDictTxWrite;
+pub use dict::{DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DictScanIndexStats, PreparedDictTxWrite};
 pub use error::{DataError, StatusCode};
 pub use log::{
-    CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD,
+    BatchEnqueueError, CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog,
+    MAX_WAL_RECORD_PAYLOAD, UnresolvedSync,
 };
 pub use proto::{
     BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq,
     CreateOrOpenResp, DATA_FRAME_MAGIC, DATA_PROTO_VERSION, DEFAULT_MAX_BLOB_ROOTS_TOTAL,
-    DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictTxWrite, FLAG_CANCEL, FLAG_DURABLE,
-    FLAG_RESPONSE, FLAG_STALE_OK, FLAG_STREAM_END, FRAME_HEADER_LEN, FrameHeader, FutureAwaitResp,
-    FutureSubscribeResp, HelloResp, KNOWN_FLAGS_MASK, LockAcquireResp, LockCheckResp, LockMode,
-    LockRenewResp, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN,
-    MIN_DATA_PROTO_VERSION, OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectSummary, Opcode,
-    QueueDelivery, QueuePutResp, QueueStatsResp, RawFrameHeader, RingAppendResp, RingFetchItem,
-    RingFetchResp, RingSeekResp, RingStatsResp, is_supported_data_version, negotiate_data_version,
+    DictCasResp, DictDeltaEntry, DictGetItem, DictKeysResp, DictScanEntry, DictScanResp,
+    DictTxWrite, FLAG_CANCEL, FLAG_DURABLE, FLAG_GRANT, FLAG_RESPONSE, FLAG_STALE_OK,
+    FLAG_STREAM_END, FRAME_HEADER_LEN, FrameHeader, FutureAwaitResp, FutureSubscribeResp,
+    GRANT_HANDLE_LEN, HelloResp, KNOWN_FLAGS_MASK, LockAcquireResp, LockCheckResp, LockMode,
+    LockRenewResp, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT,
+    MAX_DICT_SCAN_PREVIEW_BYTES, MAX_OBJECT_SCAN_EXAMINED, MAX_OBJECT_SCAN_LIMIT,
+    MAX_QUEUE_PEEK_LIMIT, MAX_QUEUE_PEEK_PREVIEW_BYTES, MAX_SINGLE_ITEM_PAYLOAD_LEN,
+    MIN_DATA_PROTO_VERSION, OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectScanEntry, ObjectScanResp,
+    ObjectSummary, Opcode, QueueDelivery, QueuePeekEntry, QueuePeekResp, QueuePeekState,
+    QueuePutResp, QueueStatsResp, RawFrameHeader, RingAppendResp, RingFetchItem, RingFetchResp,
+    RingSeekResp, RingStatsResp, is_supported_data_version, negotiate_data_version,
 };
 pub use raft_log::{DataRaftStateMachine, RaftDataLog};
 pub use replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth};
 pub use rpc::{DataRpcHandler, DataRpcServer};
 pub use server::{
     BoundAddress, DEFAULT_MAX_CONNECTIONS, DataServer, DataServerHandle, ListenEndpoint,
-    write_addr_file,
+    MAX_GRANTS_PER_CONNECTION, write_addr_file,
 };
 pub use service::{
     DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_RAFT_COMPACT_ENTRIES,
-    DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig, FrozenDataSnapshot,
+    DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig, DurableTiming,
+    FrozenDataSnapshot, GrantRefusals, ReaperCoverageReport,
 };
 pub use tls::{
     DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD, DEFAULT_SVID_RELOAD_INTERVAL_MS,

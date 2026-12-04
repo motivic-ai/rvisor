@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 
 use rvisor_infra_log::raft::{NodeId, RaftError};
-use rvisor_protocol::{LeaderTerm, LeaseTerm, WireError, WorkerId};
+use rvisor_protocol::{LeaderTerm, LeaseTerm, WireError, WorkerId, format_worker_id};
 
 use crate::mtls::MembershipMtlsError;
 use crate::types::{DepartureReason, RegionState};
@@ -222,17 +222,20 @@ impl fmt::Display for MembershipError {
                 actual,
             } => write!(
                 f,
-                "stale lease term for worker {worker_id}: expected={}, actual={}",
-                expected.0, actual.0
+                "stale lease term for worker {}: expected={}, actual={}",
+                format_worker_id(*worker_id),
+                expected.0,
+                actual.0
             ),
-            Self::WorkerNotFound(id) => write!(f, "worker {id} not found"),
+            Self::WorkerNotFound(id) => write!(f, "worker {} not found", format_worker_id(*id)),
             Self::WorkerDeparted {
                 worker_id,
                 lease_term,
                 reason,
             } => write!(
                 f,
-                "worker {worker_id} (lease_term={}) has already departed ({reason:?})",
+                "worker {} (lease_term={}) has already departed ({reason:?})",
+                format_worker_id(*worker_id),
                 lease_term.0
             ),
             Self::IncompatibleProtocolVersion { min, max } => {
@@ -331,6 +334,40 @@ impl From<RaftError> for MembershipError {
             RaftError::Timeout | RaftError::OutcomeUnknown { .. } => Self::Timeout,
             RaftError::NodeStopped => Self::Stopped,
             other => Self::Raft(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_that_name_a_worker_print_its_text_form() {
+        let cases = [
+            (
+                MembershipError::StaleLeaseTerm {
+                    worker_id: 400,
+                    expected: LeaseTerm(3),
+                    actual: LeaseTerm(2),
+                },
+                "stale lease term for worker worker-00000000000cg: expected=3, actual=2",
+            ),
+            (
+                MembershipError::WorkerNotFound(u64::MAX),
+                "worker worker-fzzzzzzzzzzzz not found",
+            ),
+            (
+                MembershipError::WorkerDeparted {
+                    worker_id: 400,
+                    lease_term: LeaseTerm(3),
+                    reason: DepartureReason::LeaseExpired,
+                },
+                "worker worker-00000000000cg (lease_term=3) has already departed (LeaseExpired)",
+            ),
+        ];
+        for (err, text) in cases {
+            assert_eq!(err.to_string(), text);
         }
     }
 }

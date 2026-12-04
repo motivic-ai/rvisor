@@ -65,6 +65,8 @@ fn sample_probe(reclaimable: bool, idx: u8) -> HostProbe {
         total_memory_mib: 65_536,
         total_cpu_millis: 16_000,
         has_kvm: true,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
         gpu_count: u16::from(idx % 4),
@@ -83,6 +85,7 @@ fn make_join_request(identity: &str, port: u16, reclaimable: bool, idx: u8) -> J
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.to_owned(),
         listen_addr: format!("127.0.0.1:{port}"),
+        tunnel_addr: String::new(),
         probe: sample_probe(reclaimable, idx),
     }
 }
@@ -2283,6 +2286,85 @@ fn gpu_classes_replicate_across_raft_wire_events_and_snapshots() {
     let learner_workers = learner.list_workers_local(false).expect("learner workers");
     assert_eq!(learner_workers.len(), 1);
     assert_eq!(learner_workers[0].probe.gpu_classes, gpu_classes);
+
+    events.close();
+}
+
+#[test]
+fn tunnel_addr_replicates_over_rvmb_and_invalid_values_are_refused() {
+    let cluster = MembershipCluster::start_3node(
+        "tunnel_addr_rvmb",
+        WalDurability::WriteOnly,
+        MembershipConfig::default(),
+    );
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let leader_id = leader.node_id();
+    let rpc_addr = cluster.rpc_addr(leader_id);
+    let mut client = MembershipClient::connect(rpc_addr).expect("connect to leader");
+
+    // Invalid tunnel_addr values are refused over RVMB with a message naming `tunnel_addr`.
+    for bad in [
+        "not-a-socket",
+        "0.0.0.0:45000",
+        "[::]:45000",
+        "[::ffff:0.0.0.0]:45000",
+        "10.0.0.1:0",
+        "[fd00::1]:0",
+    ] {
+        let mut req = make_join_request("bad-tunnel-worker", 41000, false, 1);
+        req.tunnel_addr = bad.into();
+        let err = client
+            .join(req)
+            .expect_err("invalid tunnel_addr must be refused");
+        match err {
+            MembershipError::Remote {
+                code: RpcErrorCode::InvalidRequest,
+                message,
+                ..
+            } => {
+                assert!(
+                    message.contains("tunnel_addr"),
+                    "error for {bad:?} must name tunnel_addr, got {message:?}"
+                );
+            }
+            other => panic!("expected Remote InvalidRequest for {bad:?}, got {other:?}"),
+        }
+    }
+
+    // Valid tunnel_addr commits, replicates, and is returned by ListWorkers and WorkerJoined events.
+    let mut events = MembershipClient::connect(rpc_addr)
+        .expect("connect subscriber")
+        .subscribe_events(false)
+        .expect("subscribe events");
+    let mut req = make_join_request("good-tunnel-worker", 41001, false, 2);
+    req.tunnel_addr = "10.0.0.9:45000".into();
+    let joined = client.join(req).expect("valid tunnel_addr joins");
+    assert_eq!(joined.record.tunnel_addr, "10.0.0.9:45000");
+
+    let ev = events.next_event().expect("recv WorkerJoined");
+    match ev {
+        MembershipEvent::WorkerJoined(rec) => {
+            assert_eq!(rec.worker_id, joined.record.worker_id);
+            assert_eq!(rec.tunnel_addr, "10.0.0.9:45000");
+        }
+        other => panic!("expected WorkerJoined, got {other:?}"),
+    }
+
+    cluster.wait_all_applied(&[1, 2, 3], joined.raft_index, Duration::from_secs(5));
+    for nid in [1u64, 2, 3] {
+        let workers = cluster.nodes[&nid]
+            .list_workers_local(false)
+            .expect("list_workers_local");
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].worker_id, joined.record.worker_id);
+        assert_eq!(workers[0].tunnel_addr, "10.0.0.9:45000");
+    }
+
+    let listed = client.list_workers(false).expect("list_workers");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].tunnel_addr, "10.0.0.9:45000");
 
     events.close();
 }

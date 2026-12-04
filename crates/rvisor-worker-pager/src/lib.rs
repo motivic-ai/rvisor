@@ -9,14 +9,19 @@ pub mod client;
 pub mod daemon;
 pub mod error;
 pub mod external;
+pub mod job_disk;
+pub mod lazy_disk;
 pub mod mtls;
 pub mod peer;
 pub mod presence;
 pub mod profile;
 pub mod proto;
+pub mod ram_capture;
+pub mod ram_restore;
 pub mod relay;
 pub mod store_adapter;
 pub mod upload;
+pub mod vivid_snapshot;
 pub mod workingset;
 
 pub use build_fetch::{
@@ -24,16 +29,21 @@ pub use build_fetch::{
     parse_build_version,
 };
 pub use cache::{
-    CacheAccountingMode, CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore,
-    PagerCache, PlainBlobStore, ResolvedBlobRange, VerifyMode, file_charge,
+    CacheAccountingMode, CacheConfig, CacheStats, JOB_CHARGE_UNIT, LazyVerifyFailureHook,
+    PagerBlobStore, PagerCache, PlainBlobStore, ResolvedBlobRange, VerifyMode, file_charge,
 };
-pub use client::{PagerClient, ResolvedRange, default_pager_ring_config};
+pub use client::{PAGER_CLIENT_SPIN_BUDGET, PagerClient, ResolvedRange, default_pager_ring_config};
 pub use daemon::{PagerAdminClient, PagerConfig, PagerDaemon, run_pager_main};
 pub use error::{ErrorCode, PagerError};
 pub use external::{
     ExternalCache, ExternalCacheStats, ExternalFetcher, ExternalRangeStoreFetcher,
     ResolvedExternalRange, SandboxRegistration, external_object_hash,
 };
+pub use job_disk::{
+    BaseDiskCache, DEFAULT_DISK_WINDOW_BYTES, DiskTreeWriteOptions, DiskTreeWriteStats, JobDisk,
+    MaterializeStats, materialize, write_disk_tree,
+};
+pub use lazy_disk::{LazyDiskStats, LazyJobDisk, SPAN_CACHE_BLOBS};
 #[cfg(unix)]
 pub use mtls::SvidSighupReloader;
 pub use mtls::{
@@ -55,7 +65,12 @@ pub use proto::{
     DEFAULT_PAGER_MAX_MSG_LEN, DEFAULT_PAGER_RING_CAPACITY, MIN_PAGER_PROTO_VERSION,
     PAGER_FRAME_HEADER_LEN, PAGER_PROTO_MAGIC, PAGER_PROTO_VERSION, PagerRequest, PagerResponse,
     PrefetchRange, RequestFrame, ResponseFrame, decode_request, decode_response, encode_request,
-    encode_response, is_supported_proto_version, negotiate_version, negotiate_version_range,
+    encode_response, is_supported_proto_version, negotiate_version,
+};
+pub use ram_restore::{
+    ApplyStats, BlobRangeSource, DEFAULT_RESOLVE_MAX_RETRY_DELAY, DEFAULT_RESOLVE_RETRY_DELAY,
+    DEFAULT_RESOLVE_RETRY_TIMEOUT, FetchedImageRanges, RamPiece, RamRegion, RamRestoreCounters,
+    RamRestorePlan, RamRestoreResolver, RamRestoreRetryPolicy, fetch_image_ranges,
 };
 pub use relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend, VolumeRelayEndpoint};
 pub use store_adapter::{

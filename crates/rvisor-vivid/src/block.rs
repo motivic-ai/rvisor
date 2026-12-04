@@ -1,9 +1,10 @@
 //! Virtio block device (virtio 1.2, section 5.2; device ID 2).
 //!
-//! All I/O is synchronous inside [`VirtioDevice::queue_notify`] in this slice; a dedicated device
-//! thread comes with the machine loop. Requests are treated as two byte streams (device-readable
-//! header plus optional write payload, device-writable read payload plus trailing status byte)
-//! independent of descriptor boundaries, copied through a fixed 64 KiB scratch buffer.
+//! Each notification processes a bounded number of requests and data bytes before yielding so a
+//! dedicated device thread does not hold the transport lock indefinitely. Requests are treated as
+//! two byte streams (device-readable header plus optional write payload, device-writable read
+//! payload plus trailing status byte) independent of descriptor boundaries, copied through a fixed
+//! 64 KiB scratch buffer.
 
 use std::fs::File;
 use std::io;
@@ -77,6 +78,18 @@ pub const MAX_WRITABLE_BYTES: u64 = MAX_DATA_BYTES + STATUS_LEN;
 
 /// Size of the fixed scratch buffer used for block I/O copies (64 KiB).
 pub const SCRATCH_SIZE: usize = 64 * 1024;
+
+/// Maximum number of descriptor chains processed in one [`VirtioDevice::queue_notify`] call.
+pub const MAX_REQUESTS_PER_NOTIFY: usize = 16;
+
+/// Soft host I/O byte budget per [`VirtioDevice::queue_notify`] call (1 MiB).
+///
+/// Once the cumulative data bytes transferred by completed requests in one call reach or exceed
+/// this limit, no further chains are popped until the next pass. Any chain already popped is
+/// always completed in full, so a single call transfers at most
+/// `(MAX_BYTES_PER_NOTIFY - SECTOR_SIZE) + MAX_DATA_BYTES` data bytes across at most
+/// [`MAX_REQUESTS_PER_NOTIFY`] requests.
+pub const MAX_BYTES_PER_NOTIFY: u64 = 1024 * 1024;
 
 /// Storage backend for a virtio [`Block`] device.
 pub trait BlockBackend: Send {
@@ -208,6 +221,21 @@ impl<B: BlockBackend> Block<B> {
             scratch: vec![0u8; SCRATCH_SIZE].into_boxed_slice(),
         })
     }
+
+    #[inline]
+    pub(crate) fn capacity_sectors(&self) -> u64 {
+        self.disk_bytes / SECTOR_SIZE
+    }
+
+    #[inline]
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    #[inline]
+    pub(crate) fn queue_size(&self) -> u16 {
+        self.queue_max_sizes[0]
+    }
 }
 
 impl<B: BlockBackend> VirtioDevice for Block<B> {
@@ -244,31 +272,38 @@ impl<B: BlockBackend> VirtioDevice for Block<B> {
         Ok(())
     }
 
-    /// Pops at most `q.size()` chains; without `VIRTIO_RING_F_EVENT_IDX` or
-    /// `VIRTQ_USED_F_NO_NOTIFY`, later chains notify and `size` pops cover earlier ones.
+    /// Pops at most `min(q.size(), MAX_REQUESTS_PER_NOTIFY)` chains and stops popping once
+    /// cumulative transferred data bytes reach `MAX_BYTES_PER_NOTIFY`.
     fn queue_notify(
         &mut self,
         queue: usize,
         queues: &mut [Queue],
         mem: &GuestMemory,
         irq: &dyn Interrupt,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         if queue != 0 {
-            return Ok(());
+            return Ok(false);
         }
         let Some(q) = queues.get_mut(0) else {
-            return Ok(());
+            return Ok(false);
         };
         if !q.is_ready() {
-            return Ok(());
+            return Ok(false);
         }
         let mut pushed = false;
-        let max_pops = usize::from(q.size());
-        for _ in 0..max_pops {
+        let max_requests = usize::from(q.size()).min(MAX_REQUESTS_PER_NOTIFY);
+        let mut requests = 0usize;
+        let mut io_bytes = 0u64;
+        let mut hit_budget = false;
+        loop {
+            if requests >= max_requests || io_bytes >= MAX_BYTES_PER_NOTIFY {
+                hit_budget = true;
+                break;
+            }
             let Some(chain) = q.pop(mem, MAX_READABLE_BYTES, MAX_WRITABLE_BYTES)? else {
                 break;
             };
-            let used_len = handle_request(
+            let (used_len, transferred) = handle_request(
                 &self.backend,
                 self.disk_bytes,
                 self.read_only,
@@ -278,11 +313,14 @@ impl<B: BlockBackend> VirtioDevice for Block<B> {
             )?;
             q.push_used(mem, chain.head, used_len)?;
             pushed = true;
+            requests += 1;
+            io_bytes = io_bytes.saturating_add(transferred);
         }
         if pushed && q.needs_notification(mem)? {
             irq.signal_used_queue();
         }
-        Ok(())
+        let more = hit_budget && q.has_available(mem)?;
+        Ok(more)
     }
 
     fn reset(&mut self) {}
@@ -477,7 +515,7 @@ fn handle_request<B: BlockBackend>(
     chain: &DescriptorChain,
     mem: &GuestMemory,
     scratch: &mut [u8],
-) -> Result<u32, Error> {
+) -> Result<(u32, u64), Error> {
     let mut reader = ReadStream::new(&chain.readable)?;
     if reader.remaining() < REQUEST_HEADER_LEN {
         return Err(Error::Device("block request header shorter than 16 bytes"));
@@ -493,46 +531,49 @@ fn handle_request<B: BlockBackend>(
         hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
     ]);
 
-    let (status, data_written) = match req_type {
+    let (status, data_written, io_bytes) = match req_type {
         VIRTIO_BLK_T_IN => {
             let data_len = writer.data_remaining();
             if reader.remaining() != 0 {
-                (VIRTIO_BLK_S_IOERR, 0)
+                (VIRTIO_BLK_S_IOERR, 0, 0)
             } else if let Some(start_offset) = validate_range(disk_bytes, sector, data_len) {
-                execute_read(backend, start_offset, data_len, &mut writer, mem, scratch)?
+                let (st, done) =
+                    execute_read(backend, start_offset, data_len, &mut writer, mem, scratch)?;
+                (st, done, done)
             } else {
-                (VIRTIO_BLK_S_IOERR, 0)
+                (VIRTIO_BLK_S_IOERR, 0, 0)
             }
         }
         VIRTIO_BLK_T_OUT => {
             let data_len = reader.remaining();
             if read_only || writer.data_remaining() != 0 {
-                (VIRTIO_BLK_S_IOERR, 0)
+                (VIRTIO_BLK_S_IOERR, 0, 0)
             } else if let Some(start_offset) = validate_range(disk_bytes, sector, data_len) {
-                let st = execute_write(backend, start_offset, data_len, &mut reader, mem, scratch)?;
-                (st, 0)
+                let (st, done) =
+                    execute_write(backend, start_offset, data_len, &mut reader, mem, scratch)?;
+                (st, 0, done)
             } else {
-                (VIRTIO_BLK_S_IOERR, 0)
+                (VIRTIO_BLK_S_IOERR, 0, 0)
             }
         }
         VIRTIO_BLK_T_FLUSH => {
             if reader.remaining() != 0 || writer.data_remaining() != 0 {
-                (VIRTIO_BLK_S_IOERR, 0)
+                (VIRTIO_BLK_S_IOERR, 0, 0)
             } else if read_only || backend.flush().is_ok() {
-                (VIRTIO_BLK_S_OK, 0)
+                (VIRTIO_BLK_S_OK, 0, 0)
             } else {
-                (VIRTIO_BLK_S_IOERR, 0)
+                (VIRTIO_BLK_S_IOERR, 0, 0)
             }
         }
         VIRTIO_BLK_T_GET_ID => {
             if reader.remaining() != 0 || writer.data_remaining() != VIRTIO_BLK_ID_BYTES as u64 {
-                (VIRTIO_BLK_S_IOERR, 0)
+                (VIRTIO_BLK_S_IOERR, 0, 0)
             } else {
                 writer.write_all(mem, &BLOCK_DEVICE_ID)?;
-                (VIRTIO_BLK_S_OK, VIRTIO_BLK_ID_BYTES as u64)
+                (VIRTIO_BLK_S_OK, VIRTIO_BLK_ID_BYTES as u64, 0)
             }
         }
-        _ => (VIRTIO_BLK_S_UNSUPP, 0),
+        _ => (VIRTIO_BLK_S_UNSUPP, 0, 0),
     };
 
     writer.write_status(mem, status)?;
@@ -540,7 +581,7 @@ fn handle_request<B: BlockBackend>(
         .checked_add(STATUS_LEN)
         .and_then(|v| u32::try_from(v).ok())
         .ok_or(Error::Device("block response length overflow"))?;
-    Ok(total_written)
+    Ok((total_written, io_bytes))
 }
 
 fn execute_read<B: BlockBackend>(
@@ -581,7 +622,7 @@ fn execute_write<B: BlockBackend>(
     reader: &mut ReadStream<'_>,
     mem: &GuestMemory,
     scratch: &mut [u8],
-) -> Result<u8, Error> {
+) -> Result<(u8, u64), Error> {
     let mut done: u64 = 0;
     while done < data_len {
         let remaining = data_len - done;
@@ -596,13 +637,13 @@ fn execute_write<B: BlockBackend>(
             .checked_add(done)
             .ok_or(Error::Device("block write offset overflow"))?;
         if backend.write_at(disk_offset, chunk).is_err() {
-            return Ok(VIRTIO_BLK_S_IOERR);
+            return Ok((VIRTIO_BLK_S_IOERR, done));
         }
         done = done
             .checked_add(chunk_len as u64)
             .ok_or(Error::Device("block write count overflow"))?;
     }
-    Ok(VIRTIO_BLK_S_OK)
+    Ok((VIRTIO_BLK_S_OK, done))
 }
 
 #[cfg(test)]
@@ -611,10 +652,10 @@ mod tests {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use rvisor_kernel_core::Host;
-    use rvisor_kernel_platform::{BackingRegistry, GuestRam, LinuxHost};
+    use rvisor_kernel_platform::{BackingRegistry, EventFd, GuestRam, LinuxHost};
 
     use crate::mmio::{
         MmioTransport, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_QUEUE_DESC_HIGH,
@@ -905,9 +946,10 @@ mod tests {
                 },
             ],
         };
-        let used = handle_request(&backend, 1024, false, &chain, &mem, &mut scratch)
+        let (used, io_bytes) = handle_request(&backend, 1024, false, &chain, &mem, &mut scratch)
             .expect("handle_request");
         assert_eq!(used, 513);
+        assert_eq!(io_bytes, 512);
         let mut out = [0u8; 513];
         mem.read(GuestAddress(RAM_BASE + 0x1000), &mut out[..300])
             .expect("r1");
@@ -919,7 +961,7 @@ mod tests {
         // Backend read error completes with VIRTIO_BLK_S_IOERR and used_len == 1.
         let mut err_backend = MemBackend::new(disk_data.clone());
         err_backend.fail_read = true;
-        let used = handle_request(&err_backend, 1024, false, &chain, &mem, &mut scratch)
+        let (used, _) = handle_request(&err_backend, 1024, false, &chain, &mem, &mut scratch)
             .expect("read ioerr");
         assert_eq!(used, 1);
         let mut st = [0u8; 1];
@@ -952,7 +994,7 @@ mod tests {
                 len: 1,
             }],
         };
-        let used = handle_request(&err_backend, 1024, false, &write_chain, &mem, &mut scratch)
+        let (used, _) = handle_request(&err_backend, 1024, false, &write_chain, &mem, &mut scratch)
             .expect("write ioerr");
         assert_eq!(used, 1);
         mem.read(GuestAddress(RAM_BASE + 0x5000), &mut st)
@@ -974,7 +1016,7 @@ mod tests {
                 len: 1,
             }],
         };
-        let used = handle_request(&err_backend, 1024, false, &flush_chain, &mem, &mut scratch)
+        let (used, _) = handle_request(&err_backend, 1024, false, &flush_chain, &mem, &mut scratch)
             .expect("flush ioerr");
         assert_eq!(used, 1);
         mem.read(GuestAddress(RAM_BASE + 0x5000), &mut st)
@@ -1053,7 +1095,8 @@ mod tests {
         }
 
         const Q_SIZE: u16 = 256;
-        const SECTORS: usize = 65_536 / (Q_SIZE as usize);
+        const BATCH: u16 = MAX_REQUESTS_PER_NOTIFY as u16;
+        const SECTORS: usize = 65_536 / (BATCH as usize);
         const DESC_ADDR: u64 = RAM_BASE + 0x1000;
         const AVAIL_ADDR: u64 = RAM_BASE + 0x2000;
         const USED_ADDR: u64 = RAM_BASE + 0x3000;
@@ -1065,7 +1108,7 @@ mod tests {
         let mut disk = vec![0u8; SECTORS * (SECTOR_SIZE as usize)];
         for k in 0..SECTORS {
             let sec = &mut disk[k * 512..(k + 1) * 512];
-            let next_avail_idx = ((k + 2) * usize::from(Q_SIZE)) as u16;
+            let next_avail_idx = ((k + 2) * usize::from(BATCH)) as u16;
             let next_sector = ((k + 1) % SECTORS) as u64;
             sec[0..2].copy_from_slice(&next_avail_idx.to_le_bytes());
             sec[2..6].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
@@ -1095,7 +1138,7 @@ mod tests {
         write_desc(2, HDR_ADDR, 16, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT, 3);
         write_desc(3, SINK_ADDR, 495, VIRTQ_DESC_F_WRITE, 0);
 
-        // Chain 4: fast UNSUPP request used for slots 0..Q_SIZE-1.
+        // Chain 4: fast UNSUPP request used for all non-aliasing slots.
         write_desc(4, UNSUPP_HDR_ADDR, 16, VIRTQ_DESC_F_NEXT, 5);
         write_desc(5, UNSUPP_STATUS_ADDR, 1, VIRTQ_DESC_F_WRITE, 0);
 
@@ -1107,21 +1150,16 @@ mod tests {
         mem.write(GuestAddress(UNSUPP_HDR_ADDR), &unsupp_hdr)
             .expect("unsupp hdr");
 
-        for slot in 0..u64::from(Q_SIZE - 1) {
+        for slot in 0..Q_SIZE {
+            let head = if slot % BATCH == BATCH - 1 { 0 } else { 4 };
             mem.store_u16(
-                GuestAddress(AVAIL_ADDR + 4 + slot * 2),
-                4,
+                GuestAddress(AVAIL_ADDR + 4 + u64::from(slot) * 2),
+                head,
                 Ordering::Relaxed,
             )
             .expect("avail ring");
         }
-        mem.store_u16(
-            GuestAddress(AVAIL_ADDR + 4 + u64::from(Q_SIZE - 1) * 2),
-            0,
-            Ordering::Relaxed,
-        )
-        .expect("avail ring last");
-        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), Q_SIZE, Ordering::Release)
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), BATCH, Ordering::Release)
             .expect("avail idx");
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1217,15 +1255,15 @@ mod tests {
             )) => {
                 drop(guard);
                 assert!(active_after_first, "device should remain active");
-                assert_eq!(used_after_first, Q_SIZE, "expected at most Q_SIZE pops");
+                assert_eq!(used_after_first, BATCH, "expected at most BATCH pops");
                 assert_eq!(
                     avail_after_first,
-                    Q_SIZE.wrapping_mul(2),
+                    BATCH.wrapping_mul(2),
                     "aliasing read must have advanced avail.idx"
                 );
                 assert_eq!(irq_after_first, 1);
                 assert!(active_after_second, "device should stay active");
-                assert_eq!(used_after_second, Q_SIZE.wrapping_mul(2));
+                assert_eq!(used_after_second, BATCH.wrapping_mul(2));
                 assert_eq!(reads.load(Ordering::Acquire), 2);
                 assert_eq!(irq_after_second, 2);
             }
@@ -1278,7 +1316,7 @@ mod tests {
         };
 
         // Flush on read-only device completes OK without invoking backend.flush().
-        let used = handle_request(
+        let (used, _) = handle_request(
             &ro_blk.backend,
             1024,
             true,
@@ -1301,7 +1339,7 @@ mod tests {
         assert_ne!(rw_blk.features() & VIRTIO_BLK_F_FLUSH, 0);
         mem.write(GuestAddress(RAM_BASE + 0x2000), &[0xff])
             .expect("status");
-        let used = handle_request(
+        let (used, _) = handle_request(
             &rw_blk.backend,
             1024,
             false,
@@ -1351,7 +1389,7 @@ mod tests {
                     },
                 ],
             };
-            let used = handle_request(&backend, 1024, false, &chain, &mem, &mut scratch)
+            let (used, _) = handle_request(&backend, 1024, false, &chain, &mem, &mut scratch)
                 .expect("get_id bad_len");
             assert_eq!(used, 1, "bad_len={bad_len}: used_len");
             let mut st = [0u8; 1];
@@ -1384,7 +1422,7 @@ mod tests {
                 },
             ],
         };
-        let used = handle_request(&backend, 1024, false, &good_chain, &mem, &mut scratch)
+        let (used, _) = handle_request(&backend, 1024, false, &good_chain, &mem, &mut scratch)
             .expect("get_id 20");
         assert_eq!(used, (VIRTIO_BLK_ID_BYTES + 1) as u32);
         let mut st = [0u8; 1];
@@ -1394,5 +1432,454 @@ mod tests {
         mem.read(GuestAddress(data_addr), &mut got_id)
             .expect("read id");
         assert_eq!(got_id, BLOCK_DEVICE_ID);
+    }
+
+    fn make_large_mem(size: usize) -> GuestMemory {
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region = host.alloc_backing(size).expect("alloc_backing");
+        let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
+        host.release_region(region.id).expect("release_region");
+        GuestMemory::new([(GuestAddress(RAM_BASE), Arc::new(ram))]).expect("GuestMemory::new")
+    }
+
+    fn bring_up_block(
+        t: &mut MmioTransport,
+        mem: &GuestMemory,
+        irq: &dyn Interrupt,
+        q_size: u16,
+        desc: u64,
+        avail: u64,
+        used: u64,
+    ) {
+        let write_u32 = |t: &mut MmioTransport, off: u64, v: u32| {
+            t.write(off, &v.to_le_bytes(), mem, irq);
+        };
+        write_u32(t, REG_STATUS, STATUS_ACKNOWLEDGE);
+        write_u32(t, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        write_u32(t, REG_DRIVER_FEATURES_SEL, 1);
+        write_u32(t, REG_DRIVER_FEATURES, 1);
+        write_u32(
+            t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
+        write_u32(t, REG_QUEUE_SEL, 0);
+        write_u32(t, REG_QUEUE_NUM, u32::from(q_size));
+        write_u32(t, REG_QUEUE_DESC_LOW, desc as u32);
+        write_u32(t, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32);
+        write_u32(t, REG_QUEUE_DRIVER_LOW, avail as u32);
+        write_u32(t, REG_QUEUE_DRIVER_HIGH, (avail >> 32) as u32);
+        write_u32(t, REG_QUEUE_DEVICE_LOW, used as u32);
+        write_u32(t, REG_QUEUE_DEVICE_HIGH, (used >> 32) as u32);
+        write_u32(t, REG_QUEUE_READY, 1);
+        write_u32(
+            t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        );
+    }
+
+    #[test]
+    fn block_notify_enforces_request_and_byte_budgets() {
+        struct CountIrq(AtomicUsize);
+        impl Interrupt for CountIrq {
+            fn signal_used_queue(&self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+            fn signal_config_change(&self) {}
+        }
+
+        // Part 1: request-count budget (queue filled past MAX_REQUESTS_PER_NOTIFY with 512 B reads).
+        {
+            const Q_SIZE: u16 = 128;
+            const TOTAL_REQS: usize = MAX_REQUESTS_PER_NOTIFY + 10;
+            const DESC_ADDR: u64 = RAM_BASE + 0x1000;
+            const AVAIL_ADDR: u64 = RAM_BASE + 0x2000;
+            const USED_ADDR: u64 = RAM_BASE + 0x3000;
+            const HDR_BASE: u64 = RAM_BASE + 0x4000;
+            const DATA_BASE: u64 = RAM_BASE + 0x8000;
+            const STATUS_BASE: u64 = RAM_BASE + 0x2_0000;
+
+            let mem = make_large_mem(256 * 1024);
+            let mut disk = vec![0u8; TOTAL_REQS * 512];
+            for sec in 0..TOTAL_REQS {
+                disk[sec * 512..(sec + 1) * 512].fill((sec as u8).wrapping_mul(7).wrapping_add(1));
+            }
+            let irq = CountIrq(AtomicUsize::new(0));
+            let blk = Block::new(MemBackend::new(disk.clone()), true, Q_SIZE).expect("block");
+            let mut t = MmioTransport::new(Box::new(blk)).expect("transport");
+            bring_up_block(&mut t, &mem, &irq, Q_SIZE, DESC_ADDR, AVAIL_ADDR, USED_ADDR);
+
+            let write_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&addr.to_le_bytes());
+                raw[8..12].copy_from_slice(&len.to_le_bytes());
+                raw[12..14].copy_from_slice(&flags.to_le_bytes());
+                raw[14..16].copy_from_slice(&next.to_le_bytes());
+                mem.write(GuestAddress(DESC_ADDR + u64::from(idx) * 16), &raw)
+                    .expect("desc");
+            };
+
+            for i in 0..TOTAL_REQS {
+                let base_d = (i as u16) * 3;
+                let hdr_addr = HDR_BASE + (i as u64) * 16;
+                let data_addr = DATA_BASE + (i as u64) * 512;
+                let st_addr = STATUS_BASE + (i as u64);
+                let mut hdr = [0u8; 16];
+                hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+                hdr[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+                mem.write(GuestAddress(hdr_addr), &hdr).expect("hdr");
+                mem.write(GuestAddress(st_addr), &[0xff]).expect("st");
+                write_desc(base_d, hdr_addr, 16, VIRTQ_DESC_F_NEXT, base_d + 1);
+                write_desc(
+                    base_d + 1,
+                    data_addr,
+                    512,
+                    VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+                    base_d + 2,
+                );
+                write_desc(base_d + 2, st_addr, 1, VIRTQ_DESC_F_WRITE, 0);
+                mem.store_u16(
+                    GuestAddress(AVAIL_ADDR + 4 + (i as u64) * 2),
+                    base_d,
+                    Ordering::Relaxed,
+                )
+                .expect("avail ring");
+            }
+            mem.store_u16(
+                GuestAddress(AVAIL_ADDR + 2),
+                TOTAL_REQS as u16,
+                Ordering::Release,
+            )
+            .expect("avail idx");
+
+            // One notify must stop at MAX_REQUESTS_PER_NOTIFY and report more work remaining.
+            assert!(
+                t.notify_queue(0, &mem, &irq),
+                "expected more work remaining after hitting request budget"
+            );
+            let used1 = mem
+                .load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire)
+                .expect("used1");
+            assert_eq!(
+                usize::from(used1),
+                MAX_REQUESTS_PER_NOTIFY,
+                "single notify must stop at MAX_REQUESTS_PER_NOTIFY"
+            );
+            assert_eq!(irq.0.load(Ordering::Acquire), 1);
+
+            // Second notify completes the remaining 10 requests and reports no more work.
+            assert!(!t.notify_queue(0, &mem, &irq));
+            let used2 = mem
+                .load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire)
+                .expect("used2");
+            assert_eq!(usize::from(used2), TOTAL_REQS);
+            assert_eq!(irq.0.load(Ordering::Acquire), 2);
+            for i in 0..TOTAL_REQS {
+                let mut st = [0u8; 1];
+                mem.read(GuestAddress(STATUS_BASE + (i as u64)), &mut st)
+                    .expect("st");
+                assert_eq!(st[0], VIRTIO_BLK_S_OK);
+                let mut got = [0u8; 512];
+                mem.read(GuestAddress(DATA_BASE + (i as u64) * 512), &mut got)
+                    .expect("data");
+                assert_eq!(got.as_slice(), &disk[i * 512..(i + 1) * 512]);
+            }
+        }
+
+        // Part 2: byte budget (few requests whose data exceeds MAX_BYTES_PER_NOTIFY; a popped
+        // chain that crosses the byte limit is completed in full before yielding).
+        {
+            const Q_SIZE: u16 = 16;
+            const DESC_ADDR: u64 = RAM_BASE + 0x1000;
+            const AVAIL_ADDR: u64 = RAM_BASE + 0x2000;
+            const USED_ADDR: u64 = RAM_BASE + 0x3000;
+            const HDR_BASE: u64 = RAM_BASE + 0x4000;
+            const STATUS_BASE: u64 = RAM_BASE + 0x5000;
+            const DATA_BASE: u64 = RAM_BASE + 0x1_0000;
+            const REQ0_LEN: usize = 512 * 1024;
+            const REQ1_LEN: usize = 768 * 1024;
+            const REQ2_LEN: usize = 512;
+
+            let mem = make_large_mem(2 * 1024 * 1024);
+            let disk_len = REQ0_LEN + REQ1_LEN + REQ2_LEN;
+            let disk: Vec<u8> = (0..disk_len).map(|i| ((i * 13) ^ 0x3a) as u8).collect();
+            let irq = CountIrq(AtomicUsize::new(0));
+            let blk = Block::new(MemBackend::new(disk.clone()), true, Q_SIZE).expect("block");
+            let mut t = MmioTransport::new(Box::new(blk)).expect("transport");
+            bring_up_block(&mut t, &mem, &irq, Q_SIZE, DESC_ADDR, AVAIL_ADDR, USED_ADDR);
+
+            let write_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&addr.to_le_bytes());
+                raw[8..12].copy_from_slice(&len.to_le_bytes());
+                raw[12..14].copy_from_slice(&flags.to_le_bytes());
+                raw[14..16].copy_from_slice(&next.to_le_bytes());
+                mem.write(GuestAddress(DESC_ADDR + u64::from(idx) * 16), &raw)
+                    .expect("desc");
+            };
+
+            let specs = [
+                (0u64, REQ0_LEN, DATA_BASE),
+                (
+                    (REQ0_LEN / 512) as u64,
+                    REQ1_LEN,
+                    DATA_BASE + REQ0_LEN as u64,
+                ),
+                (
+                    ((REQ0_LEN + REQ1_LEN) / 512) as u64,
+                    REQ2_LEN,
+                    DATA_BASE + (REQ0_LEN + REQ1_LEN) as u64,
+                ),
+            ];
+            for (i, &(sector, len, data_addr)) in specs.iter().enumerate() {
+                let base_d = (i as u16) * 3;
+                let hdr_addr = HDR_BASE + (i as u64) * 16;
+                let st_addr = STATUS_BASE + (i as u64);
+                let mut hdr = [0u8; 16];
+                hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+                hdr[8..16].copy_from_slice(&sector.to_le_bytes());
+                mem.write(GuestAddress(hdr_addr), &hdr).expect("hdr");
+                mem.write(GuestAddress(st_addr), &[0xff]).expect("st");
+                write_desc(base_d, hdr_addr, 16, VIRTQ_DESC_F_NEXT, base_d + 1);
+                write_desc(
+                    base_d + 1,
+                    data_addr,
+                    len as u32,
+                    VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+                    base_d + 2,
+                );
+                write_desc(base_d + 2, st_addr, 1, VIRTQ_DESC_F_WRITE, 0);
+                mem.store_u16(
+                    GuestAddress(AVAIL_ADDR + 4 + (i as u64) * 2),
+                    base_d,
+                    Ordering::Relaxed,
+                )
+                .expect("avail ring");
+            }
+            mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 3, Ordering::Release)
+                .expect("avail idx");
+
+            // Request 0 (512 KiB < 1 MiB) + Request 1 (768 KiB -> cumulative 1.25 MiB >= 1 MiB)
+            // must complete in full, then stop before Request 2 and report more work.
+            assert!(
+                t.notify_queue(0, &mem, &irq),
+                "expected more work remaining after hitting byte budget"
+            );
+            assert_eq!(
+                mem.load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire)
+                    .expect("used1"),
+                2,
+                "single notify must stop once cumulative bytes reach MAX_BYTES_PER_NOTIFY"
+            );
+            // Request 1 was completed in full, never half-done.
+            let mut st1 = [0u8; 1];
+            mem.read(GuestAddress(STATUS_BASE + 1), &mut st1)
+                .expect("st1");
+            assert_eq!(st1[0], VIRTIO_BLK_S_OK);
+            let mut got1 = vec![0u8; REQ1_LEN];
+            mem.read(GuestAddress(DATA_BASE + REQ0_LEN as u64), &mut got1)
+                .expect("got1");
+            assert_eq!(got1.as_slice(), &disk[REQ0_LEN..REQ0_LEN + REQ1_LEN]);
+
+            // Request 2 has not started yet, then finishes on the next pass.
+            let mut st2 = [0u8; 1];
+            mem.read(GuestAddress(STATUS_BASE + 2), &mut st2)
+                .expect("st2 before");
+            assert_eq!(st2[0], 0xff);
+            assert!(!t.notify_queue(0, &mem, &irq));
+            assert_eq!(
+                mem.load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire)
+                    .expect("used2"),
+                3
+            );
+            mem.read(GuestAddress(STATUS_BASE + 2), &mut st2)
+                .expect("st2 after");
+            assert_eq!(st2[0], VIRTIO_BLK_S_OK);
+            let mut got2 = [0u8; REQ2_LEN];
+            mem.read(
+                GuestAddress(DATA_BASE + (REQ0_LEN + REQ1_LEN) as u64),
+                &mut got2,
+            )
+            .expect("got2");
+            assert_eq!(got2.as_slice(), &disk[REQ0_LEN + REQ1_LEN..]);
+        }
+    }
+
+    #[test]
+    fn block_device_loop_completes_all_queued_requests_from_one_notify_without_stranding() {
+        struct CountIrq(AtomicUsize);
+        impl Interrupt for CountIrq {
+            fn signal_used_queue(&self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+            fn signal_config_change(&self) {}
+        }
+
+        struct WorkerGuard {
+            stop: Arc<AtomicBool>,
+            notify: Arc<EventFd>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                let _ = self.notify.signal();
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        const Q_SIZE: u16 = 256;
+        const TOTAL_REQS: usize = MAX_REQUESTS_PER_NOTIFY * 3 + 5; // 53 requests (> 3 budgets)
+        const DESC_ADDR: u64 = RAM_BASE + 0x1000;
+        const AVAIL_ADDR: u64 = RAM_BASE + 0x3000;
+        const USED_ADDR: u64 = RAM_BASE + 0x4000;
+        const HDR_BASE: u64 = RAM_BASE + 0x6000;
+        const STATUS_BASE: u64 = RAM_BASE + 0x8000;
+        const DATA_BASE: u64 = RAM_BASE + 0x1_0000;
+
+        let mem = Arc::new(make_large_mem(256 * 1024));
+        let mut disk = vec![0u8; TOTAL_REQS * 512];
+        for sec in 0..TOTAL_REQS {
+            for b in 0..512 {
+                disk[sec * 512 + b] = ((sec * 17 + b) & 0xff) as u8;
+            }
+        }
+        let irq = Arc::new(CountIrq(AtomicUsize::new(0)));
+        let blk = Block::new(MemBackend::new(disk.clone()), true, Q_SIZE).expect("block");
+        let mut transport = MmioTransport::new(Box::new(blk)).expect("transport");
+        bring_up_block(
+            &mut transport,
+            &mem,
+            irq.as_ref(),
+            Q_SIZE,
+            DESC_ADDR,
+            AVAIL_ADDR,
+            USED_ADDR,
+        );
+
+        let write_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&len.to_le_bytes());
+            raw[12..14].copy_from_slice(&flags.to_le_bytes());
+            raw[14..16].copy_from_slice(&next.to_le_bytes());
+            mem.write(GuestAddress(DESC_ADDR + u64::from(idx) * 16), &raw)
+                .expect("desc");
+        };
+
+        for i in 0..TOTAL_REQS {
+            let base_d = (i as u16) * 3;
+            let hdr_addr = HDR_BASE + (i as u64) * 16;
+            let data_addr = DATA_BASE + (i as u64) * 512;
+            let st_addr = STATUS_BASE + (i as u64);
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+            hdr[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+            mem.write(GuestAddress(hdr_addr), &hdr).expect("hdr");
+            mem.write(GuestAddress(st_addr), &[0xff]).expect("st");
+            write_desc(base_d, hdr_addr, 16, VIRTQ_DESC_F_NEXT, base_d + 1);
+            write_desc(
+                base_d + 1,
+                data_addr,
+                512,
+                VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+                base_d + 2,
+            );
+            write_desc(base_d + 2, st_addr, 1, VIRTQ_DESC_F_WRITE, 0);
+            mem.store_u16(
+                GuestAddress(AVAIL_ADDR + 4 + (i as u64) * 2),
+                base_d,
+                Ordering::Relaxed,
+            )
+            .expect("avail ring");
+        }
+        mem.store_u16(
+            GuestAddress(AVAIL_ADDR + 2),
+            TOTAL_REQS as u16,
+            Ordering::Release,
+        )
+        .expect("avail idx");
+
+        let transport = Arc::new(Mutex::new(transport));
+        let notify = Arc::new(EventFd::new().expect("EventFd::new"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let passes = Arc::new(AtomicUsize::new(0));
+
+        let t_worker = Arc::clone(&transport);
+        let mem_worker = Arc::clone(&mem);
+        let irq_worker = Arc::clone(&irq);
+        let notify_worker = Arc::clone(&notify);
+        let stop_worker = Arc::clone(&stop);
+        let passes_worker = Arc::clone(&passes);
+        let handle = thread::spawn(move || {
+            while !stop_worker.load(Ordering::SeqCst) {
+                if notify_worker.wait().is_err() {
+                    break;
+                }
+                if stop_worker.load(Ordering::SeqCst) {
+                    break;
+                }
+                let more = {
+                    let mut guard = t_worker.lock().expect("transport lock");
+                    guard.notify_queue(0, &mem_worker, irq_worker.as_ref())
+                };
+                passes_worker.fetch_add(1, Ordering::AcqRel);
+                if more && !stop_worker.load(Ordering::SeqCst) {
+                    let _ = notify_worker.signal();
+                }
+            }
+        });
+        let guard = WorkerGuard {
+            stop: Arc::clone(&stop),
+            notify: Arc::clone(&notify),
+            handle: Some(handle),
+        };
+
+        // Single notification must drain all 53 requests across multiple budgeted passes.
+        notify.signal().expect("single notify");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mem
+            .load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire)
+            .expect("used idx")
+            < TOTAL_REQS as u16
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for all {TOTAL_REQS} completions"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Wait briefly to confirm the worker thread stays idle and does not spin.
+        let passes_at_done = passes.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(20));
+        let passes_after_idle = passes.load(Ordering::Acquire);
+        assert_eq!(
+            passes_at_done, passes_after_idle,
+            "device thread spun after draining queue"
+        );
+        assert_eq!(
+            passes_at_done,
+            TOTAL_REQS.div_ceil(MAX_REQUESTS_PER_NOTIFY),
+            "expected exact number of budgeted passes"
+        );
+        assert_eq!(irq.0.load(Ordering::Acquire), passes_at_done);
+
+        drop(guard);
+
+        for i in 0..TOTAL_REQS {
+            let mut st = [0u8; 1];
+            mem.read(GuestAddress(STATUS_BASE + (i as u64)), &mut st)
+                .expect("st");
+            assert_eq!(st[0], VIRTIO_BLK_S_OK);
+            let mut got = [0u8; 512];
+            mem.read(GuestAddress(DATA_BASE + (i as u64) * 512), &mut got)
+                .expect("data");
+            assert_eq!(got.as_slice(), &disk[i * 512..(i + 1) * 512]);
+        }
     }
 }

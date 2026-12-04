@@ -338,15 +338,16 @@ fn parse_router_token_id(token: &str) -> Option<&str> {
 }
 
 /// Uniform `403 Forbidden` response for out-of-scope router credential calls.
-pub(crate) fn router_scope_forbidden(directory_version: Option<u64>) -> HttpResponse {
+pub(crate) fn router_scope_forbidden(directory_state: Option<(u64, &str)>) -> HttpResponse {
     let mut obj = JsonObject::new();
     obj.insert("error".into(), JsonValue::from("forbidden"));
     obj.insert(
         "message".into(),
         JsonValue::from("router credential is not authorized for this resource"),
     );
-    if let Some(ver) = directory_version {
+    if let Some((ver, epoch)) = directory_state {
         obj.insert("directory_version".into(), JsonValue::from(ver));
+        obj.insert("directory_epoch".into(), JsonValue::from(epoch));
     }
     HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
 }
@@ -442,6 +443,15 @@ fn handle_issue_router_token(
     req: &HttpRequest,
     state: &ApiState,
 ) -> HttpResponse {
+    if state.ingress.is_job_owned_service(service_id) {
+        return HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "route_owned_by_sandbox",
+            &format!("service `{service_id}` is owned by a sandbox tunnel"),
+        );
+    }
     let obj = if req.body.is_empty() {
         JsonObject::new()
     } else {
@@ -564,6 +574,15 @@ fn handle_list_router_tokens(
 }
 
 fn handle_revoke_router_token(service_id: &str, token_id: &str, state: &ApiState) -> HttpResponse {
+    if state.ingress.is_job_owned_service(service_id) {
+        return HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "route_owned_by_sandbox",
+            &format!("service `{service_id}` is owned by a sandbox tunnel"),
+        );
+    }
     if !state.router_tokens.revoke(service_id, token_id) {
         return HttpResponse::error(
             true,

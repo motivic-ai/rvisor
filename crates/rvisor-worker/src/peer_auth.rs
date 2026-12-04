@@ -15,6 +15,7 @@ use rvisor_protocol::WorkerMessage;
 use rvisor_protocol::peer_auth::parse_peer_key;
 
 /// The key shared with the API.
+#[derive(Clone)]
 pub struct PeerKey(hmac::Key);
 
 impl PeerKey {

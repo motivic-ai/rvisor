@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
-    HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
-    PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts, SnapshotRequest,
-    SnapshotResponse, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    TerminateRequest, WardenControlMessage, WardenSnapshot, WardenStartColdBoot,
+    HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse,
+    LeaseTerm, PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, TerminateRequest, WardenControlMessage, WardenSnapshot, WardenStartColdBoot,
     WardenStartFromManifest, WardenStatus, WardenTerminate, WorkerMessage,
 };
 use rvisor_warden_snapshot::SnapshotManifest;
@@ -95,6 +95,7 @@ fn put_spinloop_spec(blob_dir: &Path) -> BlobId {
             argv: vec!["spinloop".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .expect("store cold boot spec");
     spec
@@ -124,6 +125,7 @@ fn assert_sigterm_exit(rec: &ExitRecord, job_id: JobId, epoch: PlacementEpoch) {
 struct Warden {
     child: Option<Child>,
     conn: UnixStream,
+    sock: PathBuf,
     stdout: PathBuf,
 }
 
@@ -174,8 +176,16 @@ impl Warden {
         Self {
             child,
             conn,
+            sock,
             stdout,
         }
+    }
+
+    fn reconnect(&mut self) {
+        self.conn = UnixStream::connect(&self.sock).expect("reconnect to the warden");
+        self.conn
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
     }
 
     /// Wait until the cold-booted spinloop printed `ready` (its SIGTERM handler is
@@ -198,7 +208,14 @@ impl Warden {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         match self.conn.read_exact(&mut hdr) {
             Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return None,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+                ) =>
+            {
+                return None;
+            }
             Err(e) => panic!("read warden header: {e}"),
         }
         let h = FrameHeader::decode(&hdr).expect("decode warden header");
@@ -587,6 +604,11 @@ fn warden_refuses_bad_manifest_starts_and_stays_idle() {
     v1[4..6].copy_from_slice(&1u16.to_le_bytes());
     d.conn.write_all(&v1).unwrap();
     d.expect_error(15);
+    assert!(
+        d.try_recv().is_none(),
+        "a frame at a retired version ends the connection"
+    );
+    d.reconnect();
     d.send(&WardenControlMessage::QueryStatus, 16);
     assert_eq!(
         d.recv(),
@@ -802,18 +824,23 @@ fn item(
     mode: SpawnMode,
 ) -> SpawnItem {
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [request_byte; 16],
         job_id,
         attempt: Attempt(1),
         epoch,
         source,
         mode,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -866,9 +893,14 @@ fn worker_config(
         gpu_broker_gid: None,
         nvidia_driver_layer: None,
         net: None,
+        vivid: None,
+        tls: None,
+        upgrade_handover_sock: None,
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
+        gpu_scrub_command: None,
+        gpu_scrub_timeout_ms: 60_000,
     }
 }
 
@@ -885,7 +917,7 @@ fn worker_snapshots_then_resumes_and_clones_through_real_warden() {
         Some(Arc::clone(&hook) as Arc<dyn SnapshotCommittedHook>),
     );
     let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
-    let mut cp = ControlPlane::accept(&listener, 2);
+    let mut cp = ControlPlane::accept(&listener, rvisor_protocol::PROTOCOL_VERSION);
     let lease = cp.lease_term;
 
     let job = JobId::new(3, 1);
@@ -1034,45 +1066,6 @@ fn worker_snapshots_then_resumes_and_clones_through_real_warden() {
         .expect("worker exit");
 }
 
-#[test]
-fn v1_worker_session_refuses_manifest_spawn() {
-    let tmp = TempDir::new("rvisor-s6-v1");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let cfg = worker_config(listener.local_addr().unwrap(), &tmp.0, None);
-    let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
-    let mut cp = ControlPlane::accept(&listener, 1);
-
-    let job = JobId::new(4, 1);
-    let manifest = BlobId::new(
-        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-        [0x11; 32],
-    );
-    cp.spawn(
-        cp.lease_term,
-        vec![item(
-            0xE1,
-            job,
-            PlacementEpoch(1),
-            SpawnSource::Manifest {
-                manifest,
-                spec: BlobId::ZERO,
-            },
-            SpawnMode::Resume,
-        )],
-        200,
-    );
-    assert_eq!(
-        cp.admit(job, 0xE1),
-        AdmitDecision::Refused(RefusalReason::UnsupportedBuild)
-    );
-
-    drop(cp);
-    worker
-        .join()
-        .expect("worker thread panicked")
-        .expect("worker exit");
-}
-
 fn percentile_ms(sorted: &[Duration], pct: usize) -> f64 {
     let rank = (sorted.len() * pct).div_ceil(100).max(1);
     sorted[rank - 1].as_secs_f64() * 1e3
@@ -1090,7 +1083,7 @@ fn bench_worker_spawn_to_ready_cold_boot_vs_clone() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let cfg = worker_config(listener.local_addr().unwrap(), &tmp.0, None);
     let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
-    let mut cp = ControlPlane::accept(&listener, 2);
+    let mut cp = ControlPlane::accept(&listener, rvisor_protocol::PROTOCOL_VERSION);
     let lease = cp.lease_term;
     let e1 = PlacementEpoch(1);
 

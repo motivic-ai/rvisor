@@ -16,6 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_edge::control_stream::{DEFAULT_CONTROL_PREFIX_48, derive_control_ipv6};
+use rvisor_infra_edge::crypto::{
+    CryptoError, aead_seal_in_place, derive_relay_subkey, hmac_sha256, hmac_sha256_parts,
+};
 use rvisor_infra_edge::packet::{
     ICMP_CODE_FRAG_NEEDED, ICMP_DEST_UNREACHABLE, build_ipv4_icmp_error,
     build_ipv4_tcp_packet as edge_build_ipv4_tcp, build_ipv4_udp_packet as edge_build_ipv4_udp,
@@ -27,21 +30,21 @@ use rvisor_infra_edge::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, InMemoryDirectory, LookupResult, SandboxLocation,
 };
 use rvisor_infra_edge::tunnel::{
-    AeadEnvelopePrefix as EdgeAeadPrefix, MovedPayload as EdgeMovedPayload,
+    HairpinError, MovedPayload as EdgeMovedPayload, RelayEnvelopePrefix,
     TunnelFlags as EdgeTunnelFlags, TunnelHeader as EdgeTunnelHeader,
     TunnelMessageType as EdgeTunnelMessageType, decode_intra_region_frame,
     encode_intra_region_frame_into, open_hairpin_frame, seal_hairpin_frame,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
-    DedicatedIngressIp, EgressBlock, EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock, MeshSet, MockUpstreamResolver,
-    MovedPayload as SwitchMovedPayload, NicFrame, NicFrameFlags, NonceGenerator, RateLimits,
-    SandboxRegistration, Switch, SwitchConfig, TransportMeta, TunnelCrypto,
-    TunnelFlags as SwitchTunnelFlags, TunnelHeader as SwitchTunnelHeader,
-    TunnelMessageType as SwitchTunnelMessageType, UdpTunnelTransport, build_ipv4_tcp_packet,
-    build_ipv6_tcp_packet, decode_tunnel_datagram, encode_tunnel_datagram, parse_ip_packet,
-    tcp_flags,
+    AeadEnvelopePrefix as SwitchAeadPrefix, DedicatedIngressIp, EgressBlock, EgressPolicy,
+    ImportedSandboxState, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
+    IpCidr, ManualClock, MeshSet, MockUpstreamResolver, MovedPayload as SwitchMovedPayload,
+    NicFrame, NicFrameFlags, NonceGenerator, RateLimits, SandboxRegistration, Switch, SwitchConfig,
+    TransportMeta, TunnelCrypto, TunnelError, TunnelFlags as SwitchTunnelFlags,
+    TunnelHeader as SwitchTunnelHeader, TunnelMessageType as SwitchTunnelMessageType,
+    UdpTunnelTransport, build_ipv4_tcp_packet, build_ipv6_tcp_packet, decode_tunnel_datagram,
+    encode_tunnel_datagram, parse_ip_packet, tcp_flags,
 };
 
 fn bind_udp_loopback() -> UdpSocket {
@@ -143,12 +146,12 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     let remote_ip = Ipv4Addr::new(203, 0, 113, 50);
     let router_ip = Ipv4Addr::new(203, 0, 113, 1);
 
-    let sandbox_id = JobId::new(1, 1001);
+    let job_id = JobId::new(1, 1001);
     let sibling_id = JobId::new(1, 1002);
     let tenant_id = 7u64;
     let network_id = 42u64;
 
-    // Allocate a real T10 egress port block for `sandbox_id`.
+    // Allocate a real T10 egress port block for `job_id`.
     let allocator = Arc::new(RwLock::new(
         PortBlockAllocator::new(PoolConfig::default()).unwrap(),
     ));
@@ -157,14 +160,12 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
         alloc
             .register_address(PoolId::Shared, shared_ip, region_id)
             .unwrap();
-        alloc
-            .allocate_block(PoolId::Shared, sandbox_id, 1_000)
-            .unwrap()
+        alloc.allocate_block(PoolId::Shared, job_id, 1_000).unwrap()
     };
     let egress_sport = grant.first_port() + 5;
 
     let edge_dir = Arc::new(InMemoryDirectory::new(1024, 64));
-    edge_dir.set_dedicated_ip(IpAddr::V4(dedicated_ip), LookupResult::Found(sandbox_id));
+    edge_dir.set_dedicated_ip(IpAddr::V4(dedicated_ip), LookupResult::Found(job_id));
 
     let mut shared_ips = HashSet::new();
     shared_ips.insert(shared_ip);
@@ -224,11 +225,11 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     };
     let egress_policy = EgressPolicy::allow_cidrs([IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24)]);
 
-    // Register `sandbox_id` on worker 1 at epoch 1.
+    // Register `job_id` on worker 1 at epoch 1.
     let (port1, warden1) = InMemoryNicPort::pair(2048);
     let _sb_v6 = sw1
         .register_sandbox(SandboxRegistration {
-            job_id: sandbox_id,
+            job_id,
             tenant_id,
             network_id,
             epoch: PlacementEpoch(1),
@@ -243,9 +244,9 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
         .expect("register sandbox on sw1");
 
     edge_dir.set_location(
-        sandbox_id,
+        job_id,
         LookupResult::Found(SandboxLocation {
-            job_id: sandbox_id,
+            job_id,
             worker_id: 1,
             worker_addr: sw1.local_tunnel_addr(),
             epoch: PlacementEpoch(1),
@@ -347,9 +348,10 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
 
     // Target worker 2 prepares move-in for epoch 2.
     sw2.prepare_move_in(
-        sandbox_id,
+        job_id,
         PlacementEpoch(2),
         network_id,
+        0,
         MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
@@ -358,7 +360,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     // Source worker 1 executes begin_move_out -> drains ONLY unconsumed [2, 3, 4] to Switch 2!
     let move_out = sw1
         .begin_move_out(
-            sandbox_id,
+            job_id,
             warden1.rx_consumer_idx(),
             2,
             sw2.local_tunnel_addr(),
@@ -389,7 +391,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
 
     // Confirm Edge's location cache updated purely from Switch 1's canonical `Moved` frame!
     let cached_after_moved = edge
-        .cached_location(sandbox_id)
+        .cached_location(job_id)
         .expect("edge must hold updated location in cache");
     assert_eq!(cached_after_moved.worker_id, 2);
     assert_eq!(cached_after_moved.worker_addr, sw2.local_tunnel_addr());
@@ -399,7 +401,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     let (port2, warden2) = InMemoryNicPort::pair(2048);
     let move_in = sw2
         .attach_moved_sandbox(SandboxRegistration {
-            job_id: sandbox_id,
+            job_id,
             tenant_id,
             network_id,
             epoch: PlacementEpoch(2),
@@ -560,11 +562,8 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
         })
         .expect("register sibling sandbox");
 
-    let target_ctrl_v6 = derive_control_ipv6(DEFAULT_CONTROL_PREFIX_48, sandbox_id);
-    assert_eq!(
-        target_ctrl_v6,
-        sw2.address_config().control_ipv6(sandbox_id)
-    );
+    let target_ctrl_v6 = derive_control_ipv6(DEFAULT_CONTROL_PREFIX_48, job_id);
+    assert_eq!(target_ctrl_v6, sw2.address_config().control_ipv6(job_id));
 
     let edge_ctrl_src = Ipv6Addr::new(0xfd00, 0x7276, 0x0001, 0, 0, 0, 0, 1);
     let ctrl_pkt = build_ipv6_tcp_packet(
@@ -580,7 +579,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     );
 
     // (a) Authenticated edge sends canonical `CONTROL_ENDPOINT` frame -> delivered to sandbox control RX!
-    edge.send_control_packet(sandbox_id, &ctrl_pkt)
+    edge.send_control_packet(job_id, &ctrl_pkt)
         .expect("authenticated edge must send control packet");
 
     rx2.clear();
@@ -602,7 +601,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
     let unauth_peer = bind_udp_loopback();
     let mut forged_ctrl = Vec::new();
     let forged_hdr = EdgeTunnelHeader::data(
-        sandbox_id,
+        job_id,
         network_id,
         PlacementEpoch(2),
         region_id,
@@ -814,7 +813,7 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
     assert!(dec_sw_hdr.flags.contains(SwitchTunnelFlags::EGRESS_RETURN));
     assert_eq!(dec_sw_body, payload);
 
-    // 5. Inter-region ChaCha20-Poly1305 AEAD interoperability (Edge HairpinEncap <-> Switch AEAD)
+    // 5. The edge relay and switch inter-region envelopes reject each other.
     let hairpin_hdr = EdgeTunnelHeader::data(
         job_id,
         network_id,
@@ -824,22 +823,30 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
         EdgeTunnelFlags::HAIRPIN_RETURN.union(EdgeTunnelFlags::DEDICATED_INGRESS),
         0,
     );
-    let edge_prefix = EdgeAeadPrefix {
+    let edge_prefix = RelayEnvelopePrefix {
         key_id: 7,
-        nonce_salt: 0xA1B2_C3D4,
+        sender: [0xa1; 16],
         seq: 12345,
     };
-    let edge_aead_wire = seal_hairpin_frame(&hairpin_hdr, &aead_key, edge_prefix, payload).unwrap();
-    assert_eq!(&edge_aead_wire[48..64], &edge_prefix.encode());
-    let (sw_aead_hdr, sw_aead_pt) = decode_tunnel_datagram(&edge_aead_wire, 2, &crypto).unwrap();
-    assert_eq!(sw_aead_hdr.msg_type, SwitchTunnelMessageType::HairpinEncap);
-    assert!(sw_aead_hdr.flags.contains(SwitchTunnelFlags::ENCRYPTED));
-    assert!(
-        sw_aead_hdr
-            .flags
-            .contains(SwitchTunnelFlags::HAIRPIN_RETURN)
+    let subkey = derive_relay_subkey(&aead_key, 1, 2, 7, &edge_prefix.sender);
+    let edge_aead_wire = seal_hairpin_frame(&hairpin_hdr, &subkey, edge_prefix, payload).unwrap();
+    assert_eq!(&edge_aead_wire[48..74], &edge_prefix.encode());
+    let (edge_meta, edge_body) = open_hairpin_frame(&edge_aead_wire, &subkey).unwrap();
+    assert_eq!(edge_meta.header.job_id, job_id);
+    assert_eq!(
+        edge_meta.header.msg_type,
+        EdgeTunnelMessageType::HairpinEncap
     );
-    assert_eq!(sw_aead_pt, payload);
+    assert!(edge_meta.header.flags.contains(EdgeTunnelFlags::ENCRYPTED));
+    assert!(
+        edge_meta
+            .header
+            .flags
+            .contains(EdgeTunnelFlags::HAIRPIN_RETURN)
+    );
+    assert_eq!(edge_meta.prefix(), edge_prefix);
+    assert_eq!(edge_body, payload);
+    assert!(decode_tunnel_datagram(&edge_aead_wire, 2, &crypto).is_err());
 
     let mut sw_hairpin_hdr = SwitchTunnelHeader::data(
         job_id,
@@ -853,9 +860,55 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
     sw_hairpin_hdr.msg_type = SwitchTunnelMessageType::HairpinEncap;
     let sw_aead_wire =
         encode_tunnel_datagram(sw_hairpin_hdr, payload, &crypto, &nonce_gen).unwrap();
-    let (edge_meta, edge_aead_pt) = open_hairpin_frame(&sw_aead_wire, &aead_key).unwrap();
-    assert_eq!(edge_meta.header.job_id, job_id);
-    assert_eq!(edge_meta.key_id, 7);
-    assert_eq!(edge_meta.prefix().encode(), sw_aead_wire[48..64]);
-    assert_eq!(edge_aead_pt, payload);
+    let (sw_header, sw_body) = decode_tunnel_datagram(&sw_aead_wire, 2, &crypto).unwrap();
+    assert_eq!(sw_header.job_id, job_id);
+    assert_eq!(sw_header.msg_type, SwitchTunnelMessageType::HairpinEncap);
+    assert!(sw_header.flags.contains(SwitchTunnelFlags::ENCRYPTED));
+    assert!(
+        sw_header
+            .flags
+            .contains(SwitchTunnelFlags::HAIRPIN_OUTBOUND)
+    );
+    let sw_prefix = SwitchAeadPrefix::decode(&sw_aead_wire[48..64], sw_header.version).unwrap();
+    assert_eq!(sw_prefix.key_id, crypto.inter_region_key_id);
+    assert_eq!(sw_prefix.encode(), sw_aead_wire[48..64]);
+    assert_eq!(sw_body, payload);
+    assert!(open_hairpin_frame(&sw_aead_wire, &subkey).is_err());
+
+    let seal_edge_layout = |key: &[u8; 32]| {
+        let mut frame = edge_aead_wire[..74].to_vec();
+        let mut body = payload.to_vec();
+        let tag = aead_seal_in_place(key, &edge_prefix.nonce(), &frame, &mut body);
+        frame.extend(body);
+        frame.extend(tag);
+        frame
+    };
+    assert_eq!(
+        open_hairpin_frame(&seal_edge_layout(&aead_key), &subkey),
+        Err(HairpinError::Crypto(CryptoError::AuthenticationFailed))
+    );
+
+    let prk = hmac_sha256(b"rvisor edge relay v1", &aead_key);
+    let raw_subkey = hmac_sha256_parts(
+        &prk,
+        &[
+            b"sender subkey",
+            &hairpin_hdr.src_region_id.to_le_bytes(),
+            &hairpin_hdr.dst_region_id.to_le_bytes(),
+            &edge_prefix.key_id.to_le_bytes(),
+            &edge_prefix.sender,
+            &[1],
+        ],
+    );
+    assert_eq!(seal_edge_layout(&raw_subkey), edge_aead_wire);
+    let subkey_crypto = TunnelCrypto {
+        inter_region_key: raw_subkey,
+        ..crypto
+    };
+    let sw_subkey_wire =
+        encode_tunnel_datagram(sw_hairpin_hdr, payload, &subkey_crypto, &nonce_gen).unwrap();
+    assert!(matches!(
+        decode_tunnel_datagram(&sw_subkey_wire, 2, &crypto),
+        Err(TunnelError::AuthenticationFailed)
+    ));
 }

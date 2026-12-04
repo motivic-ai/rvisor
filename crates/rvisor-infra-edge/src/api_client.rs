@@ -8,9 +8,10 @@
 //!    `GET /v1/internal/aliases?network_id=<u64>&alias=<name>`, with monotonic `directory_version`
 //!    tracking, negative fail-closed caching, and in-place live [`ServicePool`] reconciliation
 //!    that preserves active [`crate::proxy_tier::InFlightLease`] counters.
-//! 2. [`ApiReplicaWakeup`]: [`ReplicaWakeup`] client calling `POST /v1/internal/ingress/wakeup`,
-//!    invalidating and refreshing the paired [`ApiIngressDirectory`] so held TLS ClientHellos
-//!    replay seamlessly onto newly ready replicas.
+//! 2. [`DirectoryVersionWatcher`] & [`ApiReplicaWakeup`]: non-blocking [`ReplicaWakeup`] client
+//!    posting `POST /v1/internal/ingress/wakeup` (`"wait": false`) and a single per-process
+//!    long-poller on `GET /v1/internal/ingress/version` that invalidates and refreshes the paired
+//!    [`ApiIngressDirectory`] when the directory version rises.
 //! 3. [`AsyncRemoteSignerPool`] & [`HttpRemoteSignBackend`]: dedicated bounded worker-thread
 //!    remote signing pool enforcing RFC 8446 §4.4.3 98-byte server `CertificateVerify` prefix
 //!    validation before queueing, per-tenant token-bucket rate limiting (Hazard B:F4.3),
@@ -19,21 +20,24 @@
 //! 4. [`HttpCertFetchClient`]: internal certificate fetch client for
 //!    `POST /v1/internal/ingress/certs/fetch` with private key material redacted in [`fmt::Debug`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{JobId, TenantId};
 
+use crate::blackout::{DEFAULT_DATA_PREFIX_48, derive_sandbox_ipv6};
 use crate::proxy_tier::{
     AcmeChallengeLookup, BalancingPolicy, ExposureMode, HashKeySource, IngressDirectory,
     IngressResolveError, ReplicaHealth, ReplicaWakeup, ResolvedService, ScaleFromZeroCoordinator,
     ServicePool, WakeDemand, WakeupError, is_valid_acme_token, normalize_hostname,
 };
+use crate::router::SandboxLocation;
 use crate::service_router::{
     HashedServiceAuth, HashedServiceToken, ServiceAuthConfig, ServiceAuthSnapshot,
 };
@@ -144,11 +148,12 @@ pub enum ApiClientError {
     Io(String),
     /// Server returned a malformed HTTP, JSON, or base64 payload.
     InvalidResponse(String),
-    /// Server returned a non-success HTTP status code (carrying parsed `error` and
-    /// `directory_version` when present in the JSON body).
+    /// Server returned a non-success HTTP status code (carrying parsed `error`,
+    /// `directory_epoch`, and `directory_version` when present in the JSON body).
     ApiError {
         status: u16,
         code: String,
+        directory_epoch: Option<u64>,
         directory_version: Option<u64>,
     },
 }
@@ -162,14 +167,18 @@ impl fmt::Display for ApiClientError {
             Self::ApiError {
                 status,
                 code,
+                directory_epoch,
                 directory_version,
-            } => match directory_version {
-                Some(ver) => write!(
-                    f,
-                    "api error status={status} code={code} directory_version={ver}"
-                ),
-                None => write!(f, "api error status={status} code={code}"),
-            },
+            } => {
+                write!(f, "api error status={status} code={code}")?;
+                if let Some(epoch) = directory_epoch {
+                    write!(f, " directory_epoch={epoch:016x}")?;
+                }
+                if let Some(ver) = directory_version {
+                    write!(f, " directory_version={ver}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -224,7 +233,6 @@ pub struct ApiReplicaEntry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApiSingleJobTarget {
     pub job_id: JobId,
-    pub network_id: u64,
     pub port: u16,
     pub tls_mode: ApiTlsMode,
     /// Optional direct backend `SocketAddr` when supplied by the API or test fixture.
@@ -236,7 +244,6 @@ pub struct ApiSingleJobTarget {
 pub struct ApiReplicaPoolTarget {
     pub service_id: String,
     pub tenant_id: TenantId,
-    pub network_id: u64,
     pub balancing_policy: BalancingPolicy,
     pub scale_from_zero: bool,
     pub drain_timeout_ms: u64,
@@ -252,11 +259,21 @@ pub enum ApiIngressTarget {
     ReplicaPool(ApiReplicaPoolTarget),
 }
 
+impl ApiIngressTarget {
+    fn service_id(&self) -> Cow<'_, str> {
+        match self {
+            Self::ReplicaPool(target) => Cow::Borrowed(&target.service_id),
+            Self::SingleJob(target) => Cow::Owned(format!("job:{}", target.job_id)),
+        }
+    }
+}
+
 /// Parsed `200 OK` response from `GET /v1/ingress/lookup?host=<normalized_sni>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApiIngressLookup {
     pub routable: bool,
     pub hostname: String,
+    pub directory_epoch: u64,
     pub directory_version: u64,
     pub tenant_id: TenantId,
     pub domain_kind: ApiDomainKind,
@@ -283,6 +300,15 @@ pub struct ApiIngressDirectoryConfig {
     pub default_reported_load_max_staleness_ms: u64,
     /// Fallback `drain_timeout_ms` when omitted on the wire (default: 30s).
     pub default_drain_timeout_ms: u64,
+    /// `/48` IPv6 data-plane prefix used to derive a sandbox member's address from its `job_id`
+    /// when a `replica_pool` lookup member carries `"port"` instead of `"endpoint"` (default:
+    /// [`DEFAULT_DATA_PREFIX_48`], `fd00:7276:0000::/48`).
+    ///
+    /// The L7 proxy connects to the derived `[<sandbox address>]:<port>` with plain kernel
+    /// `TcpStream::connect`. The edge host must route this prefix into the edge's TUN device
+    /// with the edge-ingress address as source:
+    /// `ip -6 route add fd00:7276::/48 dev <tun> src <edge-ingress-addr>`.
+    pub data_prefix_48: [u8; 6],
 }
 
 impl ApiIngressDirectoryConfig {
@@ -293,12 +319,19 @@ impl ApiIngressDirectoryConfig {
             negative_ttl: Duration::from_secs(2),
             default_reported_load_max_staleness_ms: 30_000,
             default_drain_timeout_ms: 30_000,
+            data_prefix_48: DEFAULT_DATA_PREFIX_48,
         }
     }
 
     pub fn with_ttls(mut self, positive_ttl: Duration, negative_ttl: Duration) -> Self {
         self.positive_ttl = positive_ttl;
         self.negative_ttl = negative_ttl;
+        self
+    }
+
+    /// Override the `/48` IPv6 prefix used to derive addresses for `{"job_id", "port"}` members.
+    pub fn with_data_prefix_48(mut self, data_prefix_48: [u8; 6]) -> Self {
+        self.data_prefix_48 = data_prefix_48;
         self
     }
 
@@ -333,6 +366,17 @@ impl CachedLookupEntry {
             Self::Positive { expires_at, .. } | Self::Negative { expires_at, .. } => *expires_at,
         }
     }
+
+    fn directory_version(&self) -> Option<u64> {
+        match self {
+            Self::Positive {
+                directory_version, ..
+            } => Some(*directory_version),
+            Self::Negative {
+                directory_version, ..
+            } => *directory_version,
+        }
+    }
 }
 
 /// Make room for `key`: sweep expired entries once the map is at [`MAX_CACHED_HOSTS`].
@@ -350,10 +394,78 @@ struct DirectoryCacheState {
     /// Persistent live pools keyed by `service_id` so refreshes reconcile in-place
     /// without resetting active `InFlightLease` counters.
     pools_by_service: HashMap<String, Arc<ServicePool>>,
+    /// Keys of `pools_by_service` whose pool is a `SingleJob` route's, not a replica pool's.
+    single_job_services: HashSet<String>,
+    /// Highest `directory_version` applied to each service's live pool (`ReplicaPool` keyed by
+    /// `service_id`, `SingleJob` keyed by `job:<job_id>`). Cleared when `directory_epoch`
+    /// changes.
+    applied_version_by_service: HashMap<String, u64>,
     /// Reverse index `service_id -> known normalized hostnames` for targeted invalidation.
     hostnames_by_service: HashMap<String, HashSet<String>>,
-    /// Highest observed `directory_version` across lookup, error, ACME, and wakeup calls.
+    /// Current `directory_epoch` observed from `rvisor-infra-api` (`None` before any stamped
+    /// answer has been observed).
+    directory_epoch: Option<u64>,
+    /// Highest observed `directory_version` within `directory_epoch` across lookup, error, ACME,
+    /// alias, wakeup, and version-poll calls.
     directory_version: u64,
+    /// Number of `directory_epoch` changes observed after the initial epoch was learned.
+    directory_restarts_observed: u64,
+    /// Weak handles to paired [`DirectoryVersionWatcher`] instances notified outside `state` when
+    /// `directory_epoch` changes.
+    restart_listeners: Vec<Weak<WatcherShared>>,
+}
+
+/// Apply the single epoch-scoped version rule to `st` under its write lock.
+///
+/// Known and accepted: an answer from an old epoch that arrives after a new epoch was adopted
+/// flips the view back, and the next new-epoch answer flips it forward again; this is bounded by
+/// the answers in flight when the API restarted, and each flip is counted.
+fn record_epoch_version(
+    st: &mut DirectoryCacheState,
+    epoch: u64,
+    version: u64,
+) -> Option<(u64, Vec<Arc<WatcherShared>>)> {
+    match st.directory_epoch {
+        None => {
+            st.directory_epoch = Some(epoch);
+            st.directory_version = version;
+            None
+        }
+        Some(current) if current == epoch => {
+            if version > st.directory_version {
+                st.directory_version = version;
+            }
+            None
+        }
+        Some(_) => {
+            st.directory_epoch = Some(epoch);
+            st.directory_version = version;
+            st.applied_version_by_service.clear();
+            st.by_host.clear();
+            st.directory_restarts_observed += 1;
+            let new_gen = st.directory_restarts_observed;
+            let mut listeners = Vec::new();
+            st.restart_listeners.retain(|weak| {
+                if let Some(shared) = weak.upgrade() {
+                    listeners.push(shared);
+                    true
+                } else {
+                    false
+                }
+            });
+            Some((new_gen, listeners))
+        }
+    }
+}
+
+fn notify_directory_restart(restart: Option<(u64, Vec<Arc<WatcherShared>>)>) -> bool {
+    let Some((new_gen, listeners)) = restart else {
+        return false;
+    };
+    for listener in listeners {
+        on_directory_restart(&listener, new_gen);
+    }
+    true
 }
 
 /// HTTP-backed [`IngressDirectory`] and [`AcmeChallengeLookup`] talking to `rvisor-infra-api`.
@@ -372,10 +484,46 @@ impl ApiIngressDirectory {
             state: RwLock::new(DirectoryCacheState {
                 by_host: HashMap::new(),
                 pools_by_service: HashMap::new(),
+                single_job_services: HashSet::new(),
+                applied_version_by_service: HashMap::new(),
                 hostnames_by_service: HashMap::new(),
+                directory_epoch: None,
                 directory_version: 0,
+                directory_restarts_observed: 0,
+                restart_listeners: Vec::new(),
             }),
         }
+    }
+
+    /// Register a caller-owned [`ServicePool`] for `pool.service_id()` so every subsequent
+    /// applied lookup for that service reconciles this same `Arc<ServicePool>` in place.
+    ///
+    /// Returns [`ApiClientError::InvalidInput`] if `pool.service_id()` is empty or a pool is
+    /// already present for that service (whether adopted earlier or created by a prior lookup).
+    ///
+    /// Every lookup targeting `pool.service_id()` must match `pool.tenant_id()`. A mismatched
+    /// lookup fails closed with [`IngressResolveError::NotFound`] without mutating the adopted
+    /// pool.
+    pub fn adopt_service_pool(&self, pool: Arc<ServicePool>) -> Result<(), ApiClientError> {
+        let service_id = pool.service_id();
+        if service_id.trim().is_empty() {
+            return Err(ApiClientError::InvalidInput(
+                "cannot adopt service pool with empty service_id".into(),
+            ));
+        }
+        let mut st = self.state.write().unwrap();
+        if st.pools_by_service.contains_key(service_id) {
+            return Err(ApiClientError::InvalidInput(format!(
+                "service pool already registered for `{service_id}`"
+            )));
+        }
+        st.pools_by_service.insert(service_id.to_owned(), pool);
+        Ok(())
+    }
+
+    /// Return the current observed `directory_epoch` from `rvisor-infra-api`, if any.
+    pub fn directory_epoch(&self) -> Option<u64> {
+        self.state.read().unwrap().directory_epoch
     }
 
     /// Return the latest observed `directory_version` from `rvisor-infra-api`.
@@ -383,12 +531,56 @@ impl ApiIngressDirectory {
         self.state.read().unwrap().directory_version
     }
 
-    /// Record an externally observed `directory_version` (e.g., from a wakeup or watch event).
-    pub fn observe_directory_version(&self, version: u64) {
-        let mut st = self.state.write().unwrap();
-        if version > st.directory_version {
-            st.directory_version = version;
+    /// Return the number of `directory_epoch` changes observed by this directory client.
+    pub fn directory_restarts_observed(&self) -> u64 {
+        self.state.read().unwrap().directory_restarts_observed
+    }
+
+    /// Record an observed `(directory_epoch, directory_version)` pair, returning `true` if the
+    /// epoch changed and reset directory state.
+    pub fn observe_directory_version(&self, epoch: u64, version: u64) -> bool {
+        let restart = {
+            let mut st = self.state.write().unwrap();
+            record_epoch_version(&mut st, epoch, version)
+        };
+        notify_directory_restart(restart)
+    }
+
+    fn observe_stamp(&self, stamp: Option<(u64, u64)>) {
+        if let Some((epoch, ver)) = stamp {
+            self.observe_directory_version(epoch, ver);
         }
+    }
+
+    fn directory_state_snapshot(&self) -> (u64, Option<u64>, u64) {
+        let st = self.state.read().unwrap();
+        (
+            st.directory_restarts_observed,
+            st.directory_epoch,
+            st.directory_version,
+        )
+    }
+
+    fn register_restart_listener(&self, listener: Weak<WatcherShared>) -> u64 {
+        let mut st = self.state.write().unwrap();
+        st.restart_listeners.retain(|w| w.strong_count() > 0);
+        st.restart_listeners.push(listener);
+        st.directory_restarts_observed
+    }
+
+    /// Return the sorted `service_id`s of the replica pools in `pools_by_service`. The pools of
+    /// single-job routes are left out: the wake route knows no such service.
+    pub fn replica_pool_service_ids(&self) -> Vec<String> {
+        let st = self.state.read().unwrap();
+        let mut ids: Vec<String> = st
+            .pools_by_service
+            .keys()
+            .filter(|id| !st.single_job_services.contains(*id))
+            .cloned()
+            .collect();
+        drop(st);
+        ids.sort();
+        ids
     }
 
     /// Return the number of currently cached hostname entries (positive + negative).
@@ -435,35 +627,15 @@ impl ApiIngressDirectory {
         hosts
     }
 
-    /// Invalidate all cached entries whose recorded `directory_version` is strictly older
-    /// than `min_version`, advancing the tracked `directory_version` as well.
-    pub fn invalidate_if_stale(&self, min_version: u64) {
-        let mut st = self.state.write().unwrap();
-        if min_version > st.directory_version {
-            st.directory_version = min_version;
-        }
-        st.by_host.retain(|_, entry| match entry {
-            CachedLookupEntry::Positive {
-                directory_version, ..
-            } => *directory_version >= min_version,
-            CachedLookupEntry::Negative {
-                directory_version, ..
-            } => directory_version.is_some_and(|v| v >= min_version),
-        });
-    }
-
     /// Invalidate every cached hostname entry while preserving live [`ServicePool`] instances.
     pub fn invalidate_all(&self) {
         self.state.write().unwrap().by_host.clear();
     }
 
-    /// Query `GET /v1/ingress/lookup?host=<normalized_sni>` directly without consulting the cache.
-    ///
-    /// Updates the tracked `directory_version` on both `200 OK` and deterministic `4xx` responses.
-    pub fn lookup_raw(&self, hostname: &str) -> Result<ApiIngressLookup, ApiClientError> {
-        let key = normalize_cache_key(hostname)
-            .ok_or_else(|| ApiClientError::InvalidInput("empty hostname".into()))?;
-        let path = format!("/v1/ingress/lookup?host={}", percent_encode_query(&key));
+    /// Query `GET /v1/ingress/lookup?host=<key>` without observing the version yet so callers can
+    /// atomically reset (on epoch change) and apply the response in one write-lock section.
+    fn fetch_lookup_raw(&self, key: &str) -> Result<ApiIngressLookup, ApiClientError> {
+        let path = format!("/v1/ingress/lookup?host={}", percent_encode_query(key));
         let resp = self.client.request(
             "GET",
             &path,
@@ -473,24 +645,38 @@ impl ApiIngressDirectory {
         )?;
 
         if resp.status == 200 {
-            let lookup = parse_ingress_lookup(
+            return parse_ingress_lookup(
                 &resp.body,
                 self.config.default_reported_load_max_staleness_ms,
                 self.config.default_drain_timeout_ms,
-            )?;
-            self.observe_directory_version(lookup.directory_version);
-            return Ok(lookup);
+                self.config.data_prefix_48,
+            );
         }
 
-        let (code, dir_ver) = parse_error_envelope(&resp.body);
-        if let Some(ver) = dir_ver {
-            self.observe_directory_version(ver);
+        let (code, stamp) = parse_error_envelope(&resp.body)?;
+        Err(api_error(resp.status, code, stamp))
+    }
+
+    /// Query `GET /v1/ingress/lookup?host=<normalized_sni>` directly without consulting the cache.
+    ///
+    /// Updates the tracked `(directory_epoch, directory_version)` on both `200 OK` and
+    /// deterministic `4xx` responses.
+    pub fn lookup_raw(&self, hostname: &str) -> Result<ApiIngressLookup, ApiClientError> {
+        let key = normalize_cache_key(hostname)
+            .ok_or_else(|| ApiClientError::InvalidInput("empty hostname".into()))?;
+        let result = self.fetch_lookup_raw(&key);
+        match &result {
+            Ok(lookup) => {
+                self.observe_directory_version(lookup.directory_epoch, lookup.directory_version);
+            }
+            Err(ApiClientError::ApiError {
+                directory_epoch,
+                directory_version,
+                ..
+            }) => self.observe_stamp(directory_epoch.zip(*directory_version)),
+            Err(_) => {}
         }
-        Err(ApiClientError::ApiError {
-            status: resp.status,
-            code,
-            directory_version: dir_ver,
-        })
+        result
     }
 
     /// Query `GET /v1/ingress/acme/{host}/{token}` for an active ACME HTTP-01 challenge response.
@@ -519,41 +705,29 @@ impl ApiIngressDirectory {
         )?;
 
         if resp.status == 404 {
-            let (_, dir_ver) = parse_error_envelope(&resp.body);
-            if let Some(ver) = dir_ver {
-                self.observe_directory_version(ver);
-            }
+            let (_, stamp) = parse_error_envelope(&resp.body)?;
+            self.observe_stamp(stamp);
             return Ok(None);
         }
 
         if resp.status != 200 {
-            let (code, dir_ver) = parse_error_envelope(&resp.body);
-            if let Some(ver) = dir_ver {
-                self.observe_directory_version(ver);
-            }
-            return Err(ApiClientError::ApiError {
-                status: resp.status,
-                code,
-                directory_version: dir_ver,
-            });
+            let (code, stamp) = parse_error_envelope(&resp.body)?;
+            self.observe_stamp(stamp);
+            return Err(api_error(resp.status, code, stamp));
         }
 
         let val = json::parse_bytes(&resp.body)?;
         let obj = val.as_object().ok_or_else(|| {
             ApiClientError::InvalidResponse("acme response is not a JSON object".into())
         })?;
-        if let Some(ver) = obj
-            .get("directory_version")
-            .and_then(json::JsonValue::as_u64)
-        {
-            self.observe_directory_version(ver);
-        }
+        let stamp = optional_directory_stamp(obj)?;
         let key_auth = required_str(obj, "key_authorization")?;
         if key_auth.is_empty() {
             return Err(ApiClientError::InvalidResponse(
                 "acme `key_authorization` is empty".into(),
             ));
         }
+        self.observe_stamp(stamp);
         Ok(Some(key_auth.to_owned()))
     }
 
@@ -604,25 +778,51 @@ impl ApiIngressDirectory {
         )?;
 
         if resp.status == 404 {
+            let (_, stamp) = parse_error_envelope(&resp.body)?;
+            self.observe_stamp(stamp);
             return Ok(None);
         }
         if resp.status != 200 {
-            let (code, dir_ver) = parse_error_envelope(&resp.body);
-            return Err(ApiClientError::ApiError {
-                status: resp.status,
-                code,
-                directory_version: dir_ver,
-            });
+            let (code, stamp) = parse_error_envelope(&resp.body)?;
+            self.observe_stamp(stamp);
+            return Err(api_error(resp.status, code, stamp));
         }
 
         let val = json::parse_bytes(&resp.body)?;
         let obj = val.as_object().ok_or_else(|| {
             ApiClientError::InvalidResponse("alias response is not a JSON object".into())
         })?;
+        let stamp = optional_directory_stamp(obj)?;
         let owner_tenant_id = optional_u64(obj, "tenant_id")?;
         let job_id_str = required_str(obj, "job_id")?;
         let job_id = parse_job_id(job_id_str)?;
+        self.observe_stamp(stamp);
         Ok(Some((owner_tenant_id, job_id)))
+    }
+
+    /// Return a snapshot of all known normalized hostnames registered for `service_id`.
+    fn hostnames_for_service(&self, service_id: &str) -> Vec<String> {
+        self.state
+            .read()
+            .unwrap()
+            .hostnames_by_service
+            .get(service_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Query `GET /v1/ingress/lookup` for `hostname` without consulting the cache, applying the
+    /// result to the cache and live pool under the monotonic version rule.
+    ///
+    /// Returns `Ok(resolved)` or a definitive negative error (`NotFound`,
+    /// `ReservedPlatformDomain`, `CustomDomainUnverified`, `CustomDomainRevoked`) when the API
+    /// returned a definitive answer, or `Err(IngressResolveError::Unavailable)` on a transient
+    /// failure (5xx, transport error, or non-scoped auth failure that is not cached).
+    pub fn refresh_hostname(&self, hostname: &str) -> Result<ResolvedService, IngressResolveError> {
+        let Some(key) = normalize_cache_key(hostname) else {
+            return Err(IngressResolveError::NotFound);
+        };
+        self.fetch_and_apply_hostname(&key)
     }
 
     /// Reconcile a fresh [`ApiIngressLookup`] into the cache and live [`ServicePool`] map.
@@ -634,88 +834,136 @@ impl ApiIngressDirectory {
         let now = Instant::now();
 
         // Fail-closed checks even on HTTP 200 if server marks routable=false or custom domain unverified.
-        if !lookup.routable {
-            let err = match lookup.ownership_state {
+        let fail_closed = if !lookup.routable {
+            Some(match lookup.ownership_state {
                 ApiOwnershipState::PendingOwnership => IngressResolveError::CustomDomainUnverified,
                 ApiOwnershipState::Revoked => IngressResolveError::CustomDomainRevoked,
                 _ => IngressResolveError::NotFound,
-            };
-            self.store_negative_cache(cache_key, err.clone(), Some(lookup.directory_version), now);
-            return Err(err);
-        }
-        if lookup.domain_kind == ApiDomainKind::Custom
+            })
+        } else if lookup.domain_kind == ApiDomainKind::Custom
             && lookup.ownership_state != ApiOwnershipState::Verified
         {
-            let err = match lookup.ownership_state {
+            Some(match lookup.ownership_state {
                 ApiOwnershipState::Revoked => IngressResolveError::CustomDomainRevoked,
                 _ => IngressResolveError::CustomDomainUnverified,
-            };
-            self.store_negative_cache(cache_key, err.clone(), Some(lookup.directory_version), now);
+            })
+        } else {
+            None
+        };
+        if let Some(err) = fail_closed {
+            let svc_id = lookup.target.service_id();
+            self.store_negative_cache(
+                cache_key,
+                Some(svc_id.as_ref()),
+                err.clone(),
+                Some((lookup.directory_epoch, lookup.directory_version)),
+                now,
+            );
             return Err(err);
         }
 
         let now_ms = current_unix_ms();
-        let mut st = self.state.write().unwrap();
-        if lookup.directory_version > st.directory_version {
-            st.directory_version = lookup.directory_version;
-        }
+        let (resolved, restart) = {
+            let mut st = self.state.write().unwrap();
+            let restart =
+                record_epoch_version(&mut st, lookup.directory_epoch, lookup.directory_version);
 
-        let resolved = match &lookup.target {
-            ApiIngressTarget::ReplicaPool(target) => {
-                let pool = match st.pools_by_service.get(&target.service_id) {
-                    Some(existing) => {
-                        let pool = Arc::clone(existing);
-                        pool.set_policy(target.balancing_policy.clone());
-                        pool.set_scale_from_zero(target.scale_from_zero);
-                        pool
-                    }
-                    None => {
-                        let pool = Arc::new(ServicePool::new(
-                            target.service_id.clone(),
-                            target.tenant_id,
-                            target.network_id,
-                            target.balancing_policy.clone(),
-                            target.scale_from_zero,
-                        ));
-                        st.pools_by_service
-                            .insert(target.service_id.clone(), Arc::clone(&pool));
-                        pool
+            let host_has_newer = st
+                .by_host
+                .get(cache_key)
+                .and_then(CachedLookupEntry::directory_version)
+                .is_some_and(|v| v > lookup.directory_version);
+
+            let (service_id, tenant_id, policy, scale_from_zero) = match &lookup.target {
+                ApiIngressTarget::ReplicaPool(t) => (
+                    t.service_id.clone(),
+                    t.tenant_id,
+                    t.balancing_policy.clone(),
+                    t.scale_from_zero,
+                ),
+                ApiIngressTarget::SingleJob(_) => (
+                    lookup.target.service_id().into_owned(),
+                    lookup.tenant_id,
+                    BalancingPolicy::RoundRobin,
+                    false,
+                ),
+            };
+
+            if st
+                .pools_by_service
+                .get(&service_id)
+                .is_some_and(|existing| existing.tenant_id() != tenant_id)
+            {
+                // Fail closed without mutating the existing pool, recording `cache_key` under
+                // `hostnames_by_service`, or advancing `applied_version_by_service`.
+                if !host_has_newer && make_room(&mut st.by_host, cache_key, now) {
+                    st.by_host.insert(
+                        cache_key.to_owned(),
+                        CachedLookupEntry::Negative {
+                            error: IngressResolveError::NotFound,
+                            directory_version: Some(lookup.directory_version),
+                            expires_at: now + self.config.negative_ttl,
+                        },
+                    );
+                }
+                drop(st);
+                notify_directory_restart(restart);
+                return Err(IngressResolveError::NotFound);
+            }
+
+            st.hostnames_by_service
+                .entry(service_id.clone())
+                .or_default()
+                .insert(cache_key.to_owned());
+
+            let service_has_newer = st
+                .applied_version_by_service
+                .get(&service_id)
+                .is_some_and(|&v| lookup.directory_version < v);
+
+            let (resolved, should_cache) = if service_has_newer {
+                let resolved = if host_has_newer
+                    && let Some(CachedLookupEntry::Positive { resolved, .. }) =
+                        st.by_host.get(cache_key)
+                {
+                    resolved.clone()
+                } else {
+                    let pool = match st.pools_by_service.get(&service_id) {
+                        Some(existing) => Arc::clone(existing),
+                        None => Arc::new(ServicePool::new(
+                            service_id.clone(),
+                            tenant_id,
+                            policy,
+                            scale_from_zero,
+                        )),
+                    };
+                    ResolvedService {
+                        service_id,
+                        tenant_id,
+                        exposure: lookup.exposure_mode,
+                        matched_hostname: lookup.hostname.clone(),
+                        is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
+                        cert_id: lookup.cert_id,
+                        pool,
                     }
                 };
-                pool.set_hold_settings(
-                    target.hold_timeout_ms.map(Duration::from_millis),
-                    target.max_held.map(|n| n as usize),
-                );
-
-                reconcile_replica_pool(&pool, target, now_ms);
-
-                st.hostnames_by_service
-                    .entry(target.service_id.clone())
-                    .or_default()
-                    .insert(cache_key.to_owned());
-
-                ResolvedService {
-                    service_id: target.service_id.clone(),
-                    tenant_id: target.tenant_id,
-                    network_id: target.network_id,
-                    exposure: lookup.exposure_mode,
-                    matched_hostname: lookup.hostname.clone(),
-                    is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
-                    cert_id: lookup.cert_id,
-                    pool,
-                }
-            }
-            ApiIngressTarget::SingleJob(target) => {
-                let service_id = format!("job:{}:{}", target.job_id.shard, target.job_id.sequence);
+                (resolved, false)
+            } else {
                 let pool = match st.pools_by_service.get(&service_id) {
-                    Some(existing) => Arc::clone(existing),
+                    Some(existing) => {
+                        let pool = Arc::clone(existing);
+                        if matches!(&lookup.target, ApiIngressTarget::ReplicaPool(_)) {
+                            pool.set_policy(policy);
+                            pool.set_scale_from_zero(scale_from_zero);
+                        }
+                        pool
+                    }
                     None => {
                         let pool = Arc::new(ServicePool::new(
                             service_id.clone(),
-                            lookup.tenant_id,
-                            target.network_id,
-                            BalancingPolicy::RoundRobin,
-                            false,
+                            tenant_id,
+                            policy,
+                            scale_from_zero,
                         ));
                         st.pools_by_service
                             .insert(service_id.clone(), Arc::clone(&pool));
@@ -723,38 +971,52 @@ impl ApiIngressDirectory {
                     }
                 };
 
-                reconcile_single_job_pool(&pool, target);
+                match &lookup.target {
+                    ApiIngressTarget::ReplicaPool(target) => {
+                        pool.set_hold_settings(
+                            target.hold_timeout_ms.map(Duration::from_millis),
+                            target.max_held.map(|n| n as usize),
+                        );
+                        reconcile_replica_pool(&pool, target, now_ms);
+                        st.single_job_services.remove(&service_id);
+                    }
+                    ApiIngressTarget::SingleJob(target) => {
+                        reconcile_single_job_pool(&pool, target);
+                        st.single_job_services.insert(service_id.clone());
+                    }
+                }
+                st.applied_version_by_service
+                    .insert(service_id.clone(), lookup.directory_version);
 
-                st.hostnames_by_service
-                    .entry(service_id.clone())
-                    .or_default()
-                    .insert(cache_key.to_owned());
-
-                ResolvedService {
+                let resolved = ResolvedService {
                     service_id,
-                    tenant_id: lookup.tenant_id,
-                    network_id: target.network_id,
+                    tenant_id,
                     exposure: lookup.exposure_mode,
                     matched_hostname: lookup.hostname.clone(),
                     is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
                     cert_id: lookup.cert_id,
                     pool,
-                }
-            }
-        };
+                };
+                (resolved, !host_has_newer)
+            };
 
-        let expires_at = now + self.config.positive_ttl;
-        // A positive entry is a real route, so it is stored even when the sweep frees nothing.
-        make_room(&mut st.by_host, cache_key, now);
-        st.by_host.insert(
-            cache_key.to_owned(),
-            CachedLookupEntry::Positive {
-                resolved: resolved.clone(),
-                directory_version: lookup.directory_version,
-                raw: Box::new(lookup),
-                expires_at,
-            },
-        );
+            if should_cache {
+                let expires_at = now + self.config.positive_ttl;
+                // A positive entry is a real route, so it is stored even when the sweep frees nothing.
+                make_room(&mut st.by_host, cache_key, now);
+                st.by_host.insert(
+                    cache_key.to_owned(),
+                    CachedLookupEntry::Positive {
+                        resolved: resolved.clone(),
+                        directory_version: lookup.directory_version,
+                        raw: Box::new(lookup),
+                        expires_at,
+                    },
+                );
+            }
+            (resolved, restart)
+        };
+        notify_directory_restart(restart);
         Ok(resolved)
     }
 
@@ -778,27 +1040,110 @@ impl ApiIngressDirectory {
     fn store_negative_cache(
         &self,
         cache_key: &str,
+        service_id: Option<&str>,
         error: IngressResolveError,
-        directory_version: Option<u64>,
+        stamp: Option<(u64, u64)>,
         now: Instant,
     ) {
-        let mut st = self.state.write().unwrap();
-        if let Some(ver) = directory_version
-            && ver > st.directory_version
-        {
-            st.directory_version = ver;
-        }
-        if !make_room(&mut st.by_host, cache_key, now) {
-            return;
-        }
-        st.by_host.insert(
-            cache_key.to_owned(),
-            CachedLookupEntry::Negative {
-                error,
+        let restart = {
+            let mut st = self.state.write().unwrap();
+            let restart = stamp.and_then(|(epoch, ver)| record_epoch_version(&mut st, epoch, ver));
+            let stale = stamp.is_some_and(|(_, ver)| {
+                let host_has_newer = st
+                    .by_host
+                    .get(cache_key)
+                    .and_then(CachedLookupEntry::directory_version)
+                    .is_some_and(|existing_ver| existing_ver > ver);
+                let service_has_newer = service_id.is_some_and(|svc| {
+                    st.applied_version_by_service
+                        .get(svc)
+                        .is_some_and(|&applied_ver| ver < applied_ver)
+                });
+                host_has_newer || service_has_newer
+            });
+            if !stale && make_room(&mut st.by_host, cache_key, now) {
+                st.by_host.insert(
+                    cache_key.to_owned(),
+                    CachedLookupEntry::Negative {
+                        error,
+                        directory_version: stamp.map(|(_, ver)| ver),
+                        expires_at: now + self.config.negative_ttl,
+                    },
+                );
+            }
+            restart
+        };
+        notify_directory_restart(restart);
+    }
+
+    /// Query the API directly for normalized `key` outside any cache lock and apply the result.
+    fn fetch_and_apply_hostname(&self, key: &str) -> Result<ResolvedService, IngressResolveError> {
+        match self.fetch_lookup_raw(key) {
+            Ok(lookup) => self.apply_lookup_to_cache(key, lookup),
+            Err(ApiClientError::ApiError {
+                status: 403,
+                ref code,
+                directory_epoch,
                 directory_version,
-                expires_at: now + self.config.negative_ttl,
-            },
-        );
+            }) if code == "forbidden" => {
+                let stamp = directory_epoch.zip(directory_version);
+                if self
+                    .config
+                    .client
+                    .bearer_token
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("rvrt_"))
+                {
+                    // A scoped router token (`rvrt_...`) receives `403 forbidden` for any host
+                    // outside its `(tenant_id, service_id)` scope (unknown, unverified, revoked,
+                    // or another service), while a revoked/invalid token receives `401`.
+                    self.store_negative_cache(
+                        key,
+                        None,
+                        IngressResolveError::NotFound,
+                        stamp,
+                        Instant::now(),
+                    );
+                    Err(IngressResolveError::NotFound)
+                } else {
+                    // Auth/RBAC rejection (e.g., wrong bearer token): fail closed without
+                    // misclassifying as `CustomDomainUnverified` or polluting the negative cache.
+                    if let Some((epoch, ver)) = stamp {
+                        self.observe_directory_version(epoch, ver);
+                    }
+                    Err(IngressResolveError::Unavailable)
+                }
+            }
+            Err(ApiClientError::ApiError {
+                status,
+                code,
+                directory_epoch,
+                directory_version,
+            }) if matches!(status, 400 | 403 | 404) => {
+                let mapped = map_lookup_error(status, &code);
+                self.store_negative_cache(
+                    key,
+                    None,
+                    mapped.clone(),
+                    directory_epoch.zip(directory_version),
+                    Instant::now(),
+                );
+                Err(mapped)
+            }
+            Err(ApiClientError::ApiError {
+                directory_epoch: Some(epoch),
+                directory_version: Some(ver),
+                ..
+            }) => {
+                self.observe_directory_version(epoch, ver);
+                Err(IngressResolveError::Unavailable)
+            }
+            Err(_) => {
+                // Fail closed on transient 5xx / transport / malformed errors without polluting
+                // negative cache.
+                Err(IngressResolveError::Unavailable)
+            }
+        }
     }
 }
 
@@ -812,51 +1157,8 @@ impl IngressDirectory for ApiIngressDirectory {
             return hit;
         }
 
-        // 2. Cache miss / expired: query API outside any cache lock.
-        match self.lookup_raw(&key) {
-            Ok(lookup) => self.apply_lookup_to_cache(&key, lookup),
-            Err(ApiClientError::ApiError {
-                status: 403,
-                ref code,
-                directory_version,
-            }) if code == "forbidden" => {
-                if self
-                    .config
-                    .client
-                    .bearer_token
-                    .as_deref()
-                    .is_some_and(|t| t.starts_with("rvrt_"))
-                {
-                    // A scoped router token (`rvrt_...`) receives `403 forbidden` for any host
-                    // outside its `(tenant_id, service_id)` scope (unknown, unverified, revoked,
-                    // or another service), while a revoked/invalid token receives `401`.
-                    self.store_negative_cache(
-                        &key,
-                        IngressResolveError::NotFound,
-                        directory_version,
-                        Instant::now(),
-                    );
-                    Err(IngressResolveError::NotFound)
-                } else {
-                    // Auth/RBAC rejection (e.g., wrong bearer token): fail closed without
-                    // misclassifying as `CustomDomainUnverified` or polluting the negative cache.
-                    Err(IngressResolveError::Unavailable)
-                }
-            }
-            Err(ApiClientError::ApiError {
-                status,
-                code,
-                directory_version,
-            }) if matches!(status, 400 | 403 | 404) => {
-                let mapped = map_lookup_error(status, &code);
-                self.store_negative_cache(&key, mapped.clone(), directory_version, Instant::now());
-                Err(mapped)
-            }
-            Err(_) => {
-                // Fail closed on transient 5xx / transport errors without polluting negative cache.
-                Err(IngressResolveError::Unavailable)
-            }
-        }
+        // Cache miss / expired: query API outside any cache lock.
+        self.fetch_and_apply_hostname(&key)
     }
 
     fn get_service_pool(&self, service_id: &str) -> Option<Arc<ServicePool>> {
@@ -967,159 +1269,790 @@ fn map_lookup_error(status: u16, code: &str) -> IngressResolveError {
 }
 
 // ===========================================================================
-// 4. `ApiReplicaWakeup`: Scale-From-Zero Wakeup Client
+// 4. `DirectoryVersionWatcher` & `ApiReplicaWakeup`: Non-Blocking Wakeup
 // ===========================================================================
 
-/// Parsed `200 OK` response from `POST /v1/internal/ingress/wakeup`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WakeupResponse {
-    pub ready: bool,
-    pub endpoint: SocketAddr,
-    pub job_id: JobId,
-    pub directory_version: u64,
+/// Path of the control plane's non-blocking wakeup / load-report endpoint.
+pub(crate) const INGRESS_WAKEUP_PATH: &str = "/v1/internal/ingress/wakeup";
+
+/// Upper bound on how long a wake demand entry lives at the control plane
+/// (`rvisor-infra-api` clamps `timeout_ms` on `POST /v1/internal/ingress/wakeup` to 60 s).
+pub const MAX_WAKE_DEMAND_TTL: Duration = Duration::from_secs(60);
+
+/// Path of the control plane's directory version long-poll endpoint.
+pub const INGRESS_VERSION_PATH: &str = "/v1/internal/ingress/version";
+
+/// Upper bound on `timeout_ms` for `GET /v1/internal/ingress/version` (30 s).
+pub const MAX_VERSION_POLL_TIMEOUT: Duration = Duration::from_secs(30);
+
+const DEFAULT_VERSION_RETRY_AFTER: Duration = Duration::from_secs(1);
+const MAX_VERSION_RETRY_AFTER: Duration = Duration::from_secs(5);
+const MIN_VERSION_RETRY_AFTER: Duration = Duration::from_millis(50);
+
+/// Callback invoked with a `service_id` after [`DirectoryVersionWatcher`] refreshes it,
+/// always outside every watcher and directory lock.
+pub type DirectoryRefreshCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct WatchedService {
+    deadline: Instant,
+    refreshed_at: Option<u64>,
+    needs_retry: bool,
 }
 
-/// Upper bound on the blocking wake wait sent to `POST /v1/internal/ingress/wakeup` and used
-/// to derive the HTTP client I/O timeout; matches the control plane's blocking wake limit (#1375).
-pub const MAX_BLOCKING_WAKE_WAIT: Duration = Duration::from_secs(60);
+struct WatcherState {
+    watched: HashMap<String, WatchedService>,
+    stopped: bool,
+    active_stream: Option<TcpStream>,
+    active_poll: Option<(u64, Instant)>,
+    restart_poll: bool,
+    next_retry_at: Option<Instant>,
+    restart_gen: u64,
+    last_restart_at: Option<Instant>,
+    on_refresh: Option<DirectoryRefreshCallback>,
+}
 
-/// [`ReplicaWakeup`] implementation invoking `POST /v1/internal/ingress/wakeup` and
-/// invalidating/refreshing the paired [`ApiIngressDirectory`] so held TLS ClientHellos
-/// replay seamlessly to the newly ready replica.
+impl WatcherState {
+    fn request_poll_restart(&mut self) -> Option<TcpStream> {
+        self.restart_poll = true;
+        self.active_stream.take()
+    }
+
+    fn clear_retry_if_idle(&mut self) {
+        if !self.watched.values().any(|entry| entry.needs_retry) {
+            self.next_retry_at = None;
+        }
+    }
+}
+
+struct WatcherShared {
+    config: ApiClientConfig,
+    directory: Arc<ApiIngressDirectory>,
+    state: Mutex<WatcherState>,
+    cv: Condvar,
+}
+
+fn on_directory_restart(shared: &WatcherShared, new_gen: u64) {
+    let stream_to_abort = {
+        let mut st = shared.state.lock().unwrap();
+        if st.stopped || new_gen <= st.restart_gen {
+            return;
+        }
+        st.restart_gen = new_gen;
+        for entry in st.watched.values_mut() {
+            entry.refreshed_at = None;
+            entry.needs_retry = true;
+        }
+        let now = Instant::now();
+        st.next_retry_at = match st.last_restart_at {
+            Some(prev) if now.saturating_duration_since(prev) < MIN_VERSION_RETRY_AFTER => {
+                Some(prev + MIN_VERSION_RETRY_AFTER)
+            }
+            _ => {
+                st.last_restart_at = Some(now);
+                None
+            }
+        };
+        shared.cv.notify_all();
+        if st.active_poll.is_some() {
+            st.request_poll_restart()
+        } else {
+            None
+        }
+    };
+    if let Some(stream) = stream_to_abort {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// One per-process long-poller on `GET /v1/internal/ingress/version` paired with an
+/// [`ApiIngressDirectory`].
+///
+/// While at least one service is watched, a single background thread long-polls the version
+/// endpoint and refreshes every watched service when the directory version advances (or after a
+/// bounded `Retry-After` delay when the long-poll fails). When no services are watched the thread
+/// stays parked and sends no requests. Dropping the watcher shuts down any in-flight poll and
+/// joins the background thread.
+pub struct DirectoryVersionWatcher {
+    shared: Arc<WatcherShared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DirectoryVersionWatcher {
+    pub fn new(config: ApiClientConfig, directory: Arc<ApiIngressDirectory>) -> Self {
+        let shared = Arc::new(WatcherShared {
+            config,
+            directory,
+            state: Mutex::new(WatcherState {
+                watched: HashMap::new(),
+                stopped: false,
+                active_stream: None,
+                active_poll: None,
+                restart_poll: false,
+                next_retry_at: None,
+                restart_gen: 0,
+                last_restart_at: None,
+                on_refresh: None,
+            }),
+            cv: Condvar::new(),
+        });
+        let restart_gen = shared
+            .directory
+            .register_restart_listener(Arc::downgrade(&shared));
+        {
+            let mut st = shared.state.lock().unwrap();
+            st.restart_gen = st.restart_gen.max(restart_gen);
+        }
+        Self {
+            shared,
+            thread: Mutex::new(None),
+        }
+    }
+
+    pub fn with_on_refresh(self, cb: DirectoryRefreshCallback) -> Self {
+        self.set_on_refresh(cb);
+        self
+    }
+
+    pub fn set_on_refresh(&self, cb: DirectoryRefreshCallback) {
+        self.shared.state.lock().unwrap().on_refresh = Some(cb);
+    }
+
+    /// Register interest in `service_id` until `deadline`. If `service_id` is already actively
+    /// watched, extends its deadline while preserving its recorded `refreshed_at`.
+    ///
+    /// A newly watched service is polled for only after its first [`Self::refresh_service`]
+    /// records a baseline `refreshed_at` (or marks it for retry on transient lookup failure);
+    /// [`ApiReplicaWakeup::ensure_replica`] is the caller that pairs `watch` with
+    /// `refresh_service`.
+    pub fn watch(&self, service_id: &str, deadline: Instant) {
+        let stream_to_abort = {
+            let mut st = self.shared.state.lock().unwrap();
+            if st.stopped {
+                return;
+            }
+            let now = Instant::now();
+            let mut reset_entry = false;
+            st.watched
+                .entry(service_id.to_owned())
+                .and_modify(|entry| {
+                    if entry.deadline <= now {
+                        entry.deadline = deadline;
+                        entry.refreshed_at = None;
+                        entry.needs_retry = false;
+                        reset_entry = true;
+                    } else if deadline > entry.deadline {
+                        entry.deadline = deadline;
+                    }
+                })
+                .or_insert(WatchedService {
+                    deadline,
+                    refreshed_at: None,
+                    needs_retry: false,
+                });
+            if reset_entry {
+                st.clear_retry_if_idle();
+            }
+            self.shared.cv.notify_all();
+            if reset_entry && st.active_poll.is_some() {
+                st.request_poll_restart()
+            } else {
+                None
+            }
+        };
+        if let Some(stream) = stream_to_abort {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        self.ensure_thread_started();
+    }
+
+    /// Number of currently watched services with unexpired deadlines.
+    pub fn watched_count(&self) -> usize {
+        let now = Instant::now();
+        let st = self.shared.state.lock().unwrap();
+        st.watched.values().filter(|e| e.deadline > now).count()
+    }
+
+    /// Return `true` if `service_id` is currently watched and its deadline has not elapsed.
+    pub fn is_watching(&self, service_id: &str) -> bool {
+        let now = Instant::now();
+        let st = self.shared.state.lock().unwrap();
+        st.watched.get(service_id).is_some_and(|e| e.deadline > now)
+    }
+
+    /// Re-resolve known hostnames for `service_id` bypassing the lookup cache, updating its
+    /// per-service `refreshed_at` (or removing it from the watch set if a ready replica is now
+    /// present, or marking it for retry on transient lookup failure), then invoke the refresh
+    /// callback outside every lock.
+    pub fn refresh_service(&self, service_id: &str) {
+        refresh_one_service(&self.shared, service_id);
+    }
+
+    /// Stop the watcher thread, aborting any in-flight long-poll, and join it.
+    pub fn stop(&self) {
+        let active = {
+            let mut st = self.shared.state.lock().unwrap();
+            st.stopped = true;
+            self.shared.cv.notify_all();
+            st.active_stream.take()
+        };
+        if let Some(stream) = active {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let handle = self.thread.lock().unwrap().take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    fn ensure_thread_started(&self) {
+        let mut slot = self.thread.lock().unwrap();
+        if slot.is_some() || self.shared.state.lock().unwrap().stopped {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        if let Ok(handle) = thread::Builder::new()
+            .name("rvisor-dir-version-watch".into())
+            .spawn(move || watcher_loop(shared))
+        {
+            *slot = Some(handle);
+        }
+    }
+}
+
+impl Drop for DirectoryVersionWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+enum VersionPollOutcome {
+    Stamp { epoch: u64, version: u64 },
+    Restart,
+    Stopped,
+    Error { retry_after: Option<u64> },
+}
+
+enum BackoffResult {
+    Ready,
+    Restart,
+    NoWatchesLeft,
+    Stopped,
+}
+
+enum WatcherStep {
+    Stopped,
+    RetryNeedingRefresh(Vec<String>),
+    Poll {
+        after: u64,
+        poll_timeout: Duration,
+        poll_gen: u64,
+    },
+}
+
+struct ActivePollGuard<'a>(&'a WatcherShared);
+
+impl Drop for ActivePollGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap();
+        st.active_stream = None;
+        st.active_poll = None;
+    }
+}
+
+fn watcher_loop(shared: Arc<WatcherShared>) {
+    let client = HttpApiClient::new(shared.config.clone());
+    loop {
+        let step = {
+            let mut st = shared.state.lock().unwrap();
+            loop {
+                if st.stopped {
+                    break WatcherStep::Stopped;
+                }
+                let now = Instant::now();
+                st.watched.retain(|_, entry| entry.deadline > now);
+                let any_needs_retry = st.watched.values().any(|entry| entry.needs_retry);
+                if !any_needs_retry {
+                    st.next_retry_at = None;
+                }
+                if any_needs_retry && st.next_retry_at.is_none_or(|retry_at| now >= retry_at) {
+                    st.next_retry_at = None;
+                    let to_retry: Vec<String> = st
+                        .watched
+                        .iter()
+                        .filter(|(_, entry)| entry.needs_retry)
+                        .map(|(service_id, _)| service_id.clone())
+                        .collect();
+                    break WatcherStep::RetryNeedingRefresh(to_retry);
+                }
+                let mut min_after: Option<u64> = None;
+                let mut max_deadline: Option<Instant> = None;
+                for entry in st.watched.values() {
+                    if !entry.needs_retry
+                        && let Some(ver) = entry.refreshed_at
+                    {
+                        min_after = Some(min_after.map_or(ver, |m| m.min(ver)));
+                        max_deadline =
+                            Some(max_deadline.map_or(entry.deadline, |m| m.max(entry.deadline)));
+                    }
+                }
+                if let (Some(after), Some(latest_deadline)) = (min_after, max_deadline) {
+                    let mut poll_timeout = latest_deadline
+                        .saturating_duration_since(now)
+                        .min(MAX_VERSION_POLL_TIMEOUT);
+                    if let Some(retry_at) = st.next_retry_at {
+                        let until_retry = retry_at
+                            .saturating_duration_since(now)
+                            .max(Duration::from_millis(1));
+                        poll_timeout = poll_timeout.min(until_retry);
+                    }
+                    st.active_poll = Some((after, now + poll_timeout));
+                    st.restart_poll = false;
+                    break WatcherStep::Poll {
+                        after,
+                        poll_timeout,
+                        poll_gen: st.restart_gen,
+                    };
+                }
+                let earliest_deadline = st.watched.values().map(|e| e.deadline).min();
+                let wake_at = match (st.next_retry_at, earliest_deadline) {
+                    (Some(r), Some(d)) => Some(r.min(d)),
+                    (r, d) => r.or(d),
+                };
+                if let Some(wake_at) = wake_at {
+                    let wait_for = wake_at.saturating_duration_since(now);
+                    let (next, _) = shared.cv.wait_timeout(st, wait_for).unwrap();
+                    st = next;
+                } else {
+                    st = shared.cv.wait(st).unwrap();
+                }
+            }
+        };
+
+        match step {
+            WatcherStep::Stopped => return,
+            WatcherStep::RetryNeedingRefresh(to_retry) => {
+                for service_id in to_retry {
+                    if shared.state.lock().unwrap().stopped {
+                        return;
+                    }
+                    refresh_one_service(&shared, &service_id);
+                }
+            }
+            WatcherStep::Poll {
+                after,
+                poll_timeout,
+                poll_gen,
+            } => {
+                let (dir_gen, dir_epoch, _) = shared.directory.directory_state_snapshot();
+                let timeout_ms = duration_to_poll_timeout_ms(poll_timeout);
+                let poll_started = Instant::now();
+                let outcome = {
+                    let _poll_guard = ActivePollGuard(&shared);
+                    if dir_gen != poll_gen {
+                        thread::yield_now();
+                        continue;
+                    }
+                    poll_directory_version(&client, &shared, dir_epoch, after, timeout_ms)
+                };
+
+                match outcome {
+                    VersionPollOutcome::Stamp { epoch, version } => {
+                        let epoch_changed =
+                            shared.directory.observe_directory_version(epoch, version);
+                        if epoch_changed {
+                            refresh_watched(&shared, None);
+                        } else if version > after {
+                            refresh_watched(&shared, Some(version));
+                        }
+                        if epoch_changed || version <= after {
+                            let min_wait = poll_timeout.min(MIN_VERSION_RETRY_AFTER);
+                            let remaining = min_wait.saturating_sub(poll_started.elapsed());
+                            if !remaining.is_zero()
+                                && matches!(
+                                    wait_backoff(&shared, remaining, None),
+                                    BackoffResult::Stopped
+                                )
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    VersionPollOutcome::Restart => continue,
+                    VersionPollOutcome::Stopped => return,
+                    VersionPollOutcome::Error { retry_after } => {
+                        let backoff = clamp_retry_after(retry_after);
+                        match wait_backoff(&shared, backoff, Some(poll_gen)) {
+                            BackoffResult::Stopped => return,
+                            BackoffResult::Restart | BackoffResult::NoWatchesLeft => continue,
+                            BackoffResult::Ready => refresh_watched(&shared, None),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn duration_to_poll_timeout_ms(d: Duration) -> u64 {
+    let max_ms = MAX_VERSION_POLL_TIMEOUT.as_millis() as u64;
+    let ms = d.as_nanos().div_ceil(1_000_000) as u64;
+    ms.clamp(1, max_ms)
+}
+
+fn clamp_retry_after(retry_after_secs: Option<u64>) -> Duration {
+    match retry_after_secs {
+        Some(0) => MIN_VERSION_RETRY_AFTER,
+        Some(secs) => Duration::from_secs(secs).min(MAX_VERSION_RETRY_AFTER),
+        None => DEFAULT_VERSION_RETRY_AFTER,
+    }
+}
+
+fn wait_backoff(
+    shared: &WatcherShared,
+    backoff: Duration,
+    break_on_gen: Option<u64>,
+) -> BackoffResult {
+    let retry_until = Instant::now() + backoff;
+    let mut st = shared.state.lock().unwrap();
+    loop {
+        if st.stopped {
+            return BackoffResult::Stopped;
+        }
+        if break_on_gen.is_some_and(|g| st.restart_gen != g) {
+            return BackoffResult::Restart;
+        }
+        let now = Instant::now();
+        st.watched.retain(|_, entry| entry.deadline > now);
+        let Some(latest_deadline) = st.watched.values().map(|e| e.deadline).max() else {
+            return BackoffResult::NoWatchesLeft;
+        };
+        if now >= retry_until {
+            return BackoffResult::Ready;
+        }
+        let wait_for = retry_until
+            .saturating_duration_since(now)
+            .min(latest_deadline.saturating_duration_since(now));
+        let (next, _) = shared.cv.wait_timeout(st, wait_for).unwrap();
+        st = next;
+    }
+}
+
+fn poll_directory_version(
+    client: &HttpApiClient,
+    shared: &WatcherShared,
+    epoch: Option<u64>,
+    after: u64,
+    timeout_ms: u64,
+) -> VersionPollOutcome {
+    let path = match epoch {
+        Some(e) => {
+            format!("{INGRESS_VERSION_PATH}?after={after}&timeout_ms={timeout_ms}&epoch={e:016x}")
+        }
+        None => format!("{INGRESS_VERSION_PATH}?after={after}&timeout_ms={timeout_ms}"),
+    };
+    let token = shared
+        .config
+        .signer_token
+        .as_deref()
+        .or(shared.config.bearer_token.as_deref());
+    let io_timeout = shared
+        .config
+        .io_timeout
+        .max(Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(2)));
+
+    let outcome = match client.request_cancellable("GET", &path, None, token, io_timeout, shared) {
+        Some(resp) if resp.status == 200 => match parse_directory_version_response(&resp.body) {
+            Ok((epoch, version)) => VersionPollOutcome::Stamp { epoch, version },
+            Err(_) => VersionPollOutcome::Error { retry_after: None },
+        },
+        Some(resp) => VersionPollOutcome::Error {
+            retry_after: resp.retry_after_secs,
+        },
+        None => VersionPollOutcome::Error { retry_after: None },
+    };
+
+    let st = shared.state.lock().unwrap();
+    if st.stopped {
+        VersionPollOutcome::Stopped
+    } else if st.restart_poll {
+        VersionPollOutcome::Restart
+    } else {
+        outcome
+    }
+}
+
+fn parse_directory_version_response(body: &[u8]) -> Result<(u64, u64), ApiClientError> {
+    let val = json::parse_bytes(body)?;
+    let map = val.as_object().ok_or_else(|| {
+        ApiClientError::InvalidResponse("version response is not a JSON object".into())
+    })?;
+    required_directory_stamp(map)
+}
+
+fn refresh_watched(shared: &WatcherShared, older_than: Option<u64>) {
+    let snapshot: Vec<String> = {
+        let mut st = shared.state.lock().unwrap();
+        if st.stopped {
+            return;
+        }
+        let now = Instant::now();
+        st.watched.retain(|_, entry| entry.deadline > now);
+        if older_than.is_none() {
+            st.next_retry_at = None;
+        }
+        st.watched
+            .iter()
+            .filter(|(_, entry)| match older_than {
+                None => true,
+                Some(v) => !entry.needs_retry && entry.refreshed_at.is_none_or(|r| r < v),
+            })
+            .map(|(service_id, _)| service_id.clone())
+            .collect()
+    };
+
+    for service_id in snapshot {
+        if shared.state.lock().unwrap().stopped {
+            return;
+        }
+        refresh_one_service(shared, &service_id);
+    }
+}
+
+fn refresh_one_service(shared: &WatcherShared, service_id: &str) {
+    if shared.state.lock().unwrap().stopped {
+        return;
+    }
+    let (gen_before, _, ver_before) = shared.directory.directory_state_snapshot();
+    let hosts = shared.directory.hostnames_for_service(service_id);
+    let mut all_definitive = true;
+    for host in &hosts {
+        if shared.state.lock().unwrap().stopped {
+            return;
+        }
+        if matches!(
+            shared.directory.refresh_hostname(host),
+            Err(IngressResolveError::Unavailable)
+        ) {
+            all_definitive = false;
+        }
+    }
+    let ready = service_has_ready_replica(&shared.directory, service_id);
+    let (cb, stream_to_abort) = {
+        let mut st = shared.state.lock().unwrap();
+        if st.stopped {
+            return;
+        }
+        let mut stream_to_abort = None;
+        let restarted = st.restart_gen > gen_before;
+        if ready {
+            st.watched.remove(service_id);
+            st.clear_retry_if_idle();
+            shared.cv.notify_all();
+        } else if let Some(entry) = st.watched.get_mut(service_id) {
+            if restarted {
+                // Epoch changed while refreshing and brought no ready replica; discard old-epoch
+                // `ver_before` and schedule a bounded retry in the new epoch.
+                entry.refreshed_at = None;
+                entry.needs_retry = true;
+                let retry_at = Instant::now() + MIN_VERSION_RETRY_AFTER;
+                st.next_retry_at = Some(st.next_retry_at.map_or(retry_at, |cur| cur.min(retry_at)));
+                if st.active_poll.is_some() {
+                    stream_to_abort = st.request_poll_restart();
+                }
+            } else if all_definitive {
+                entry.needs_retry = false;
+                let new_ver = entry
+                    .refreshed_at
+                    .map_or(ver_before, |prev| prev.max(ver_before));
+                entry.refreshed_at = Some(new_ver);
+                st.clear_retry_if_idle();
+                if st.active_poll.is_some_and(|(active, _)| new_ver < active) {
+                    stream_to_abort = st.request_poll_restart();
+                }
+            } else {
+                entry.needs_retry = true;
+                let first_retry = st.next_retry_at.is_none();
+                let retry_at = *st
+                    .next_retry_at
+                    .get_or_insert_with(|| Instant::now() + DEFAULT_VERSION_RETRY_AFTER);
+                if first_retry
+                    && st
+                        .active_poll
+                        .is_some_and(|(_, poll_deadline)| poll_deadline > retry_at)
+                {
+                    stream_to_abort = st.request_poll_restart();
+                }
+            }
+            shared.cv.notify_all();
+        }
+        (st.on_refresh.clone(), stream_to_abort)
+    };
+    if let Some(stream) = stream_to_abort {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    if let Some(cb) = cb {
+        cb(service_id);
+    }
+}
+
+fn service_has_ready_replica(directory: &ApiIngressDirectory, service_id: &str) -> bool {
+    directory
+        .get_service_pool(service_id)
+        .is_some_and(|pool| pool.eligible_replica_count() > 0)
+}
+
+pub(crate) fn duration_to_ms_ceil(d: Duration) -> u64 {
+    if d.is_zero() {
+        0
+    } else {
+        d.as_nanos().div_ceil(1_000_000) as u64
+    }
+}
+
+/// Build the canonical JSON body for `POST /v1/internal/ingress/wakeup` shared by
+/// [`ApiReplicaWakeup::wakeup_service`] and [`crate::load_report::LoadReporter`].
+pub(crate) fn build_wakeup_body(
+    service_id: &str,
+    timeout_ms: u64,
+    queued: u64,
+    in_flight: u64,
+) -> String {
+    let mut obj = BTreeMap::new();
+    obj.insert(
+        "service_id".to_owned(),
+        json::JsonValue::String(service_id.to_owned()),
+    );
+    obj.insert(
+        "timeout_ms".to_owned(),
+        json::JsonValue::Number(json::JsonNumber::Uint(timeout_ms)),
+    );
+    obj.insert(
+        "queued".to_owned(),
+        json::JsonValue::Number(json::JsonNumber::Uint(queued)),
+    );
+    obj.insert(
+        "in_flight".to_owned(),
+        json::JsonValue::Number(json::JsonNumber::Uint(in_flight)),
+    );
+    obj.insert("wait".to_owned(), json::JsonValue::Bool(false));
+    json::JsonValue::Object(obj).to_json_string()
+}
+
+pub(crate) fn parse_wakeup_response(
+    resp: &HttpResponse,
+    directory: &ApiIngressDirectory,
+) -> Result<u64, ApiClientError> {
+    if resp.status != 202 {
+        if (200..300).contains(&resp.status) {
+            return Err(ApiClientError::InvalidResponse(format!(
+                "expected 202 Accepted from wakeup, got HTTP {}",
+                resp.status
+            )));
+        }
+        let (code, stamp) = parse_error_envelope(&resp.body)?;
+        directory.observe_stamp(stamp);
+        return Err(api_error(resp.status, code, stamp));
+    }
+
+    let val = json::parse_bytes(&resp.body)?;
+    let map = val.as_object().ok_or_else(|| {
+        ApiClientError::InvalidResponse("wakeup response is not a JSON object".into())
+    })?;
+    let (directory_epoch, directory_version) = required_directory_stamp(map)?;
+    directory.observe_directory_version(directory_epoch, directory_version);
+    Ok(directory_version)
+}
+
+/// [`ReplicaWakeup`] implementation posting non-blocking `POST /v1/internal/ingress/wakeup`
+/// (`"wait": false`) and watching the paired [`DirectoryVersionWatcher`] so held requests are
+/// woken as soon as a ready replica appears in the directory.
 pub struct ApiReplicaWakeup {
     config: ApiClientConfig,
     client: HttpApiClient,
     directory: Arc<ApiIngressDirectory>,
-    coordinator: Mutex<Option<Arc<ScaleFromZeroCoordinator>>>,
+    watcher: Arc<DirectoryVersionWatcher>,
 }
 
 impl ApiReplicaWakeup {
     pub fn new(config: ApiClientConfig, directory: Arc<ApiIngressDirectory>) -> Self {
+        let watcher = Arc::new(DirectoryVersionWatcher::new(
+            config.clone(),
+            Arc::clone(&directory),
+        ));
+        Self::with_watcher(config, directory, watcher)
+    }
+
+    pub fn with_watcher(
+        config: ApiClientConfig,
+        directory: Arc<ApiIngressDirectory>,
+        watcher: Arc<DirectoryVersionWatcher>,
+    ) -> Self {
         let client = HttpApiClient::new(config.clone());
         Self {
             config,
             client,
             directory,
-            coordinator: Mutex::new(None),
+            watcher,
         }
     }
 
-    /// Optionally attach a [`ScaleFromZeroCoordinator`] to receive immediate wakeup notifications.
-    pub fn attach_coordinator(&self, coordinator: Arc<ScaleFromZeroCoordinator>) {
-        *self.coordinator.lock().unwrap() = Some(coordinator);
+    pub fn watcher(&self) -> &Arc<DirectoryVersionWatcher> {
+        &self.watcher
     }
 
-    /// Call `POST /v1/internal/ingress/wakeup` for `service_id` and parse the raw response.
+    /// Wire the watcher's refresh callback to notify `coordinator` whenever a refreshed service
+    /// has a ready replica. Holds a weak reference to avoid a coordinator -> wakeup -> watcher
+    /// reference cycle.
+    pub fn attach_coordinator(&self, coordinator: Arc<ScaleFromZeroCoordinator>) {
+        let weak = Arc::downgrade(&coordinator);
+        let dir = Arc::clone(&self.directory);
+        self.watcher.set_on_refresh(Arc::new(move |service_id| {
+            if service_has_ready_replica(&dir, service_id)
+                && let Some(coord) = weak.upgrade()
+            {
+                coord.notify_replica_ready(service_id);
+            }
+        }));
+    }
+
+    /// Post a non-blocking `POST /v1/internal/ingress/wakeup` (`"wait": false`) for `service_id`
+    /// and return the `directory_version` carried by the `202 Accepted` response.
     pub fn wakeup_service(
         &self,
         service_id: &str,
         demand: WakeDemand,
-    ) -> Result<WakeupResponse, ApiClientError> {
+    ) -> Result<u64, ApiClientError> {
         if service_id.trim().is_empty() {
             return Err(ApiClientError::InvalidInput("empty service_id".into()));
         }
-        let wait = demand.wait.min(MAX_BLOCKING_WAKE_WAIT);
-        let timeout_ms = wait.as_millis() as u64;
-        let mut obj = BTreeMap::new();
-        obj.insert(
-            "service_id".to_owned(),
-            json::JsonValue::String(service_id.to_owned()),
-        );
-        obj.insert(
-            "timeout_ms".to_owned(),
-            json::JsonValue::Number(json::JsonNumber::Uint(timeout_ms)),
-        );
-        obj.insert(
-            "queued".to_owned(),
-            json::JsonValue::Number(json::JsonNumber::Uint(demand.queued as u64)),
-        );
-        let body = json::JsonValue::Object(obj).to_json_string();
-        let io_timeout = self
-            .config
-            .io_timeout
-            .max(wait.saturating_add(Duration::from_secs(1)));
+        let wait = demand.wait.min(MAX_WAKE_DEMAND_TTL);
+        let timeout_ms = duration_to_ms_ceil(wait);
+        let in_flight = self
+            .directory
+            .get_service_pool(service_id)
+            .map_or(0, |pool| pool.total_in_flight());
+        let body = build_wakeup_body(service_id, timeout_ms, demand.queued as u64, in_flight);
 
         let resp = self.client.request(
             "POST",
-            "/v1/internal/ingress/wakeup",
+            INGRESS_WAKEUP_PATH,
             Some(body.as_bytes()),
             self.config.bearer_token.as_deref(),
-            io_timeout,
+            self.config.io_timeout,
         )?;
 
-        if resp.status != 200 {
-            let (code, dir_ver) = parse_error_envelope(&resp.body);
-            if let Some(ver) = dir_ver {
-                self.directory.observe_directory_version(ver);
-            }
-            return Err(ApiClientError::ApiError {
-                status: resp.status,
-                code,
-                directory_version: dir_ver,
-            });
-        }
-
-        let val = json::parse_bytes(&resp.body)?;
-        let map = val.as_object().ok_or_else(|| {
-            ApiClientError::InvalidResponse("wakeup response is not a JSON object".into())
-        })?;
-        let ready = required_bool(map, "ready")?;
-        let endpoint_str = required_str(map, "endpoint")?;
-        let endpoint: SocketAddr = endpoint_str.parse().map_err(|e| {
-            ApiClientError::InvalidResponse(format!(
-                "invalid wakeup endpoint `{endpoint_str}`: {e}"
-            ))
-        })?;
-        let job_id = parse_job_id(required_str(map, "job_id")?)?;
-        let directory_version = required_u64(map, "directory_version")?;
-
-        if !ready {
-            return Err(ApiClientError::ApiError {
-                status: 200,
-                code: "wakeup_not_ready".to_owned(),
-                directory_version: Some(directory_version),
-            });
-        }
-
-        Ok(WakeupResponse {
-            ready,
-            endpoint,
-            job_id,
-            directory_version,
-        })
+        parse_wakeup_response(&resp, &self.directory)
     }
 }
 
 impl ReplicaWakeup for ApiReplicaWakeup {
     fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
-        let resp = self
+        let _ = self
             .wakeup_service(service_id, demand)
             .map_err(|e| WakeupError(e.to_string()))?;
 
-        // 1. Advance observed directory_version and invalidate cached hostname(s) for this service.
-        self.directory
-            .observe_directory_version(resp.directory_version);
-        let invalidated_hosts = self.directory.invalidate_service(service_id);
-
-        // 2. Refresh invalidated hostnames from the API so the directory cache and live
-        //    ServicePool reconcile cleanly to the new directory_version.
-        for host in &invalidated_hosts {
-            let _ = self.directory.resolve_hostname(host);
-        }
-
-        // 3. Guarantee the newly ready replica is active on the live ServicePool even if
-        //    the lookup endpoint lagged slightly behind the wakeup response or no hostname
-        //    was previously cached.
-        if let Some(pool) = self.directory.get_service_pool(service_id)
-            && pool.eligible_replica_count() == 0
-        {
-            pool.add_replica(resp.job_id, resp.endpoint);
-        }
-
-        if let Some(coord) = self.coordinator.lock().unwrap().as_ref() {
-            coord.notify_replica_ready(service_id);
-        }
-
+        self.watcher.watch(service_id, Instant::now() + demand.wait);
+        self.watcher.refresh_service(service_id);
         Ok(())
     }
 }
@@ -1185,12 +2118,8 @@ pub fn fetch_service_auth_snapshot(
         .or(config.client.bearer_token.as_deref());
     let resp = client.request("GET", &path, None, token, config.client.io_timeout)?;
     if resp.status != 200 {
-        let (code, directory_version) = parse_error_envelope(&resp.body);
-        return Err(ApiClientError::ApiError {
-            status: resp.status,
-            code,
-            directory_version,
-        });
+        let (code, stamp) = parse_error_envelope(&resp.body)?;
+        return Err(api_error(resp.status, code, stamp));
     }
     parse_service_auth_snapshot(&resp.body, config, fetched_at)
 }
@@ -1242,7 +2171,7 @@ fn parse_service_auth_snapshot(
     })
 }
 
-fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
+pub(crate) fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let digits = hex.as_bytes();
     if digits.len() != 2 * N {
         return None;
@@ -1532,7 +2461,8 @@ impl RemoteSignBackend for HttpRemoteSignBackend {
             .map_err(|e| SignPoolError::BackendFailed(e.to_string()))?;
 
         if resp.status != 200 {
-            let (code, _) = parse_error_envelope(&resp.body);
+            let (code, _) = parse_error_envelope(&resp.body)
+                .map_err(|e| SignPoolError::BackendFailed(format!("HTTP {} ({e})", resp.status)))?;
             return Err(SignPoolError::BackendFailed(format!(
                 "HTTP {} ({code})",
                 resp.status
@@ -1981,12 +2911,8 @@ impl HttpCertFetchClient {
         )?;
 
         if resp.status != 200 {
-            let (code, dir_ver) = parse_error_envelope(&resp.body);
-            return Err(ApiClientError::ApiError {
-                status: resp.status,
-                code,
-                directory_version: dir_ver,
-            });
+            let (code, stamp) = parse_error_envelope(&resp.body)?;
+            return Err(api_error(resp.status, code, stamp));
         }
 
         let val = json::parse_bytes(&resp.body)?;
@@ -2035,7 +2961,44 @@ fn normalize_cache_key(raw: &str) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
-fn parse_error_envelope(body: &[u8]) -> (String, Option<u64>) {
+fn api_error(status: u16, code: String, stamp: Option<(u64, u64)>) -> ApiClientError {
+    ApiClientError::ApiError {
+        status,
+        code,
+        directory_epoch: stamp.map(|(e, _)| e),
+        directory_version: stamp.map(|(_, v)| v),
+    }
+}
+
+fn parse_directory_epoch(raw: &str) -> Result<u64, ApiClientError> {
+    (raw.len() == 16 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| u64::from_str_radix(raw, 16).ok())
+        .flatten()
+        .ok_or_else(|| {
+            ApiClientError::InvalidResponse(format!(
+                "invalid `directory_epoch` `{raw}`: expected 16 lower-case hex digits"
+            ))
+        })
+}
+
+fn required_directory_stamp(
+    obj: &BTreeMap<String, json::JsonValue>,
+) -> Result<(u64, u64), ApiClientError> {
+    let version = required_u64(obj, "directory_version")?;
+    let epoch = parse_directory_epoch(required_str(obj, "directory_epoch")?)?;
+    Ok((epoch, version))
+}
+
+fn optional_directory_stamp(
+    obj: &BTreeMap<String, json::JsonValue>,
+) -> Result<Option<(u64, u64)>, ApiClientError> {
+    if !obj.contains_key("directory_version") {
+        return Ok(None);
+    }
+    required_directory_stamp(obj).map(Some)
+}
+
+fn parse_error_envelope(body: &[u8]) -> Result<(String, Option<(u64, u64)>), ApiClientError> {
     if let Ok(val) = json::parse_bytes(body)
         && let Some(obj) = val.as_object()
     {
@@ -2044,18 +3007,17 @@ fn parse_error_envelope(body: &[u8]) -> (String, Option<u64>) {
             .and_then(json::JsonValue::as_str)
             .unwrap_or("unknown_error")
             .to_owned();
-        let dir_ver = obj
-            .get("directory_version")
-            .and_then(json::JsonValue::as_u64);
-        return (code, dir_ver);
+        let stamp = optional_directory_stamp(obj)?;
+        return Ok((code, stamp));
     }
-    ("unknown_error".to_owned(), None)
+    Ok(("unknown_error".to_owned(), None))
 }
 
 fn parse_ingress_lookup(
     body: &[u8],
     default_staleness_ms: u64,
     default_drain_timeout_ms: u64,
+    data_prefix_48: [u8; 6],
 ) -> Result<ApiIngressLookup, ApiClientError> {
     let val = json::parse_bytes(body)?;
     let obj = val.as_object().ok_or_else(|| {
@@ -2064,7 +3026,7 @@ fn parse_ingress_lookup(
 
     let routable = required_bool(obj, "routable")?;
     let hostname = required_str(obj, "hostname")?.to_ascii_lowercase();
-    let directory_version = required_u64(obj, "directory_version")?;
+    let (directory_epoch, directory_version) = required_directory_stamp(obj)?;
     let tenant_id = required_u64(obj, "tenant_id")?;
 
     let domain_kind = match required_str(obj, "domain_kind")? {
@@ -2113,7 +3075,6 @@ fn parse_ingress_lookup(
     let target = match required_str(target_obj, "kind")? {
         "single_job" => {
             let job_id = parse_job_id(required_str(target_obj, "job_id")?)?;
-            let network_id = required_u64(target_obj, "network_id")?;
             let port_u64 = required_u64(target_obj, "port")?;
             let port = u16::try_from(port_u64).map_err(|_| {
                 ApiClientError::InvalidResponse(format!("single_job port out of range: {port_u64}"))
@@ -2137,7 +3098,6 @@ fn parse_ingress_lookup(
             };
             ApiIngressTarget::SingleJob(ApiSingleJobTarget {
                 job_id,
-                network_id,
                 port,
                 tls_mode,
                 endpoint,
@@ -2146,7 +3106,6 @@ fn parse_ingress_lookup(
         "replica_pool" => {
             let service_id = required_str(target_obj, "service_id")?.to_owned();
             let pool_tenant_id = optional_u64(target_obj, "tenant_id")?.unwrap_or(tenant_id);
-            let network_id = required_u64(target_obj, "network_id")?;
             let balancing_policy = parse_balancing_policy(
                 target_obj.get("balancing_policy").ok_or_else(|| {
                     ApiClientError::InvalidResponse("missing `balancing_policy` field".into())
@@ -2188,12 +3147,7 @@ fn parse_ingress_lookup(
                     ApiClientError::InvalidResponse("replica entry is not a JSON object".into())
                 })?;
                 let job_id = parse_job_id(required_str(r_obj, "job_id")?)?;
-                let endpoint_str = required_str(r_obj, "endpoint")?;
-                let endpoint = endpoint_str.parse::<SocketAddr>().map_err(|e| {
-                    ApiClientError::InvalidResponse(format!(
-                        "invalid replica endpoint `{endpoint_str}`: {e}"
-                    ))
-                })?;
+                let endpoint = parse_replica_endpoint(r_obj, job_id, data_prefix_48)?;
                 let state = match required_str(r_obj, "state")? {
                     "ready" | "healthy" => ApiReplicaState::Healthy,
                     "draining" => ApiReplicaState::Draining,
@@ -2223,7 +3177,6 @@ fn parse_ingress_lookup(
             ApiIngressTarget::ReplicaPool(ApiReplicaPoolTarget {
                 service_id,
                 tenant_id: pool_tenant_id,
-                network_id,
                 balancing_policy,
                 scale_from_zero,
                 drain_timeout_ms,
@@ -2242,6 +3195,7 @@ fn parse_ingress_lookup(
     Ok(ApiIngressLookup {
         routable,
         hostname,
+        directory_epoch,
         directory_version,
         tenant_id,
         domain_kind,
@@ -2251,6 +3205,63 @@ fn parse_ingress_lookup(
         ownership_state,
         target,
     })
+}
+
+fn parse_location(job_id: JobId, body: &[u8]) -> Result<SandboxLocation, ApiClientError> {
+    let value = json::parse_bytes(body)?;
+    let obj = value.as_object().ok_or_else(|| {
+        ApiClientError::InvalidResponse("location response must be an object".into())
+    })?;
+    let worker_addr = required_str(obj, "tunnel_addr")?
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| !addr.ip().is_unspecified() && addr.port() != 0)
+        .ok_or_else(|| ApiClientError::InvalidResponse("invalid tunnel_addr".into()))?;
+    Ok(SandboxLocation {
+        job_id,
+        worker_addr,
+        worker_id: required_u64(obj, "worker_id")?,
+        region_id: u16::try_from(required_u64(obj, "region_id")?)
+            .map_err(|_| ApiClientError::InvalidResponse("region_id exceeds u16".into()))?,
+        epoch: rvisor_protocol::PlacementEpoch(required_u64(obj, "epoch")?),
+        network_id: required_u64(obj, "network_id")?,
+    })
+}
+
+fn parse_replica_endpoint(
+    r_obj: &BTreeMap<String, json::JsonValue>,
+    job_id: JobId,
+    data_prefix_48: [u8; 6],
+) -> Result<SocketAddr, ApiClientError> {
+    let endpoint_opt = optional_str(r_obj, "endpoint")?;
+    let port_opt = optional_u64(r_obj, "port")?;
+    match (endpoint_opt, port_opt) {
+        (Some(endpoint_str), None) => endpoint_str.parse::<SocketAddr>().map_err(|e| {
+            ApiClientError::InvalidResponse(format!(
+                "invalid replica endpoint `{endpoint_str}`: {e}"
+            ))
+        }),
+        (None, Some(port_u64)) => {
+            let port = u16::try_from(port_u64)
+                .ok()
+                .filter(|&p| p != 0)
+                .ok_or_else(|| {
+                    ApiClientError::InvalidResponse(format!(
+                        "replica port out of range (expected 1..=65535): {port_u64}"
+                    ))
+                })?;
+            Ok(SocketAddr::from((
+                derive_sandbox_ipv6(data_prefix_48, job_id),
+                port,
+            )))
+        }
+        (Some(_), Some(_)) => Err(ApiClientError::InvalidResponse(
+            "replica entry must specify only one of `endpoint` or `port`, not both".into(),
+        )),
+        (None, None) => Err(ApiClientError::InvalidResponse(
+            "replica entry must specify exactly one of `endpoint` or `port`".into(),
+        )),
+    }
 }
 
 fn parse_balancing_policy(
@@ -2337,25 +3348,11 @@ fn parse_balancing_policy(
     }
 }
 
-/// Parse `"<shard>:<sequence>"` into [`JobId`].
+/// Parse a job id from an API response, with the codec's refusal as
+/// [`ApiClientError::InvalidResponse`].
 pub fn parse_job_id(raw: &str) -> Result<JobId, ApiClientError> {
-    let Some((shard_str, seq_str)) = raw.split_once(':') else {
-        return Err(ApiClientError::InvalidResponse(format!(
-            "invalid job_id `{raw}` (expected `<shard>:<sequence>`)"
-        )));
-    };
-    if seq_str.contains(':') {
-        return Err(ApiClientError::InvalidResponse(format!(
-            "invalid job_id `{raw}` (unexpected extra `:`)"
-        )));
-    }
-    let shard: u16 = shard_str
-        .parse()
-        .map_err(|_| ApiClientError::InvalidResponse(format!("invalid job_id shard `{raw}`")))?;
-    let sequence: u64 = seq_str
-        .parse()
-        .map_err(|_| ApiClientError::InvalidResponse(format!("invalid job_id sequence `{raw}`")))?;
-    Ok(JobId::new(shard, sequence))
+    raw.parse::<JobId>()
+        .map_err(|err| ApiClientError::InvalidResponse(format!("invalid job_id: {err}")))
 }
 
 fn required_str<'a>(
@@ -2430,28 +3427,52 @@ fn current_unix_ms() -> u64 {
 // 8. Pure-Std HTTP/1.1 Transport
 // ===========================================================================
 
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
+    retry_after_secs: Option<u64>,
 }
 
-struct HttpApiClient {
+pub(crate) struct HttpApiClient {
     config: ApiClientConfig,
 }
 
 impl HttpApiClient {
-    fn new(config: ApiClientConfig) -> Self {
+    pub(crate) fn new(config: ApiClientConfig) -> Self {
         Self { config }
     }
 
-    fn request(
+    pub(crate) fn fetch_location(
+        &self,
+        job_id: JobId,
+        register_stream: impl FnOnce(&TcpStream) -> bool,
+    ) -> Result<Option<SandboxLocation>, ApiClientError> {
+        let resp = self.request_abortable(
+            "GET",
+            &format!("/v1/internal/locations/{job_id}"),
+            None,
+            self.config
+                .bearer_token
+                .as_deref()
+                .or(self.config.signer_token.as_deref()),
+            self.config.io_timeout,
+            register_stream,
+            || (),
+        )?;
+        match resp.status {
+            200 => parse_location(job_id, &resp.body).map(Some),
+            404 => Ok(None),
+            status => Err(api_error(status, "location_lookup".into(), None)),
+        }
+    }
+
+    fn build_request_head(
         &self,
         method: &str,
         path_and_query: &str,
         body: Option<&[u8]>,
         auth_token: Option<&str>,
-        io_timeout: Duration,
-    ) -> Result<HttpResponse, ApiClientError> {
+    ) -> Result<String, ApiClientError> {
         if path_and_query
             .bytes()
             .any(|b| b == b'\r' || b == b'\n' || b == 0)
@@ -2485,6 +3506,18 @@ impl HttpApiClient {
             );
         }
         req_head.push_str("\r\n");
+        Ok(req_head)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+        auth_token: Option<&str>,
+        io_timeout: Duration,
+    ) -> Result<HttpResponse, ApiClientError> {
+        let req_head = self.build_request_head(method, path_and_query, body, auth_token)?;
 
         if let Some(mtls) = &self.config.svid_mtls {
             let (mut tls_stream, _peer_svid) = mtls
@@ -2511,6 +3544,104 @@ impl HttpApiClient {
             stream
                 .set_write_timeout(Some(io_timeout))
                 .map_err(|e| ApiClientError::Io(format!("set_write_timeout: {e}")))?;
+            write_http_request(&mut stream, &req_head, body)?;
+            read_http_response(&mut stream)
+        }
+    }
+
+    fn request_cancellable(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+        auth_token: Option<&str>,
+        io_timeout: Duration,
+        shared: &WatcherShared,
+    ) -> Option<HttpResponse> {
+        let req_head = self
+            .build_request_head(method, path_and_query, body, auth_token)
+            .ok()?;
+        {
+            let st = shared.state.lock().unwrap();
+            if st.stopped || st.restart_poll {
+                return None;
+            }
+        }
+
+        let mut stream =
+            TcpStream::connect_timeout(&self.config.base_addr, self.config.connect_timeout).ok()?;
+        let _ = stream.set_nodelay(true);
+        stream.set_read_timeout(Some(io_timeout)).ok()?;
+        stream.set_write_timeout(Some(io_timeout)).ok()?;
+
+        {
+            let mut st = shared.state.lock().unwrap();
+            if st.stopped || st.restart_poll {
+                let _ = stream.shutdown(Shutdown::Both);
+                return None;
+            }
+            st.active_stream = stream.try_clone().ok();
+        }
+
+        if let Some(mtls) = &self.config.svid_mtls {
+            let (mut tls_stream, _peer_svid) = mtls.wrap_stream(stream).ok()?;
+            write_http_request(&mut tls_stream, &req_head, body).ok()?;
+            read_http_response(&mut tls_stream).ok()
+        } else {
+            write_http_request(&mut stream, &req_head, body).ok()?;
+            read_http_response(&mut stream).ok()
+        }
+    }
+
+    /// Execute one HTTP request, letting `register_stream` record a clone of the live socket so
+    /// shutdown can abort it immediately; `clear_stream` always runs on return.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_abortable(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+        auth_token: Option<&str>,
+        io_timeout: Duration,
+        register_stream: impl FnOnce(&TcpStream) -> bool,
+        clear_stream: impl FnOnce(),
+    ) -> Result<HttpResponse, ApiClientError> {
+        let req_head = self.build_request_head(method, path_and_query, body, auth_token)?;
+
+        let mut stream =
+            TcpStream::connect_timeout(&self.config.base_addr, self.config.connect_timeout)
+                .map_err(|e| {
+                    ApiClientError::Io(format!("connect {}: {e}", self.config.base_addr))
+                })?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(io_timeout))
+            .map_err(|e| ApiClientError::Io(format!("set_read_timeout: {e}")))?;
+        stream
+            .set_write_timeout(Some(io_timeout))
+            .map_err(|e| ApiClientError::Io(format!("set_write_timeout: {e}")))?;
+
+        if !register_stream(&stream) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(ApiClientError::Io("request aborted".into()));
+        }
+        struct ClearGuard<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for ClearGuard<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+        let _clear = ClearGuard(Some(clear_stream));
+
+        if let Some(mtls) = &self.config.svid_mtls {
+            let (mut tls_stream, _peer_svid) = mtls.wrap_stream(stream).map_err(|e| {
+                ApiClientError::Io(format!("mTLS handshake {}: {e}", self.config.base_addr))
+            })?;
+            write_http_request(&mut tls_stream, &req_head, body)?;
+            read_http_response(&mut tls_stream)
+        } else {
             write_http_request(&mut stream, &req_head, body)?;
             read_http_response(&mut stream)
         }
@@ -2572,6 +3703,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, ApiClient
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut retry_after_secs: Option<u64> = None;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -2601,6 +3733,10 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, ApiClient
                 .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
         {
             is_chunked = true;
+        } else if name.eq_ignore_ascii_case("retry-after")
+            && let Ok(secs) = value.parse::<u64>()
+        {
+            retry_after_secs = Some(secs);
         }
     }
 
@@ -2660,7 +3796,11 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, ApiClient
         tail
     };
 
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse {
+        status,
+        body,
+        retry_after_secs,
+    })
 }
 
 fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
@@ -2913,6 +4053,7 @@ pub(crate) mod json {
     pub(crate) enum JsonNumber {
         Uint(u64),
         Int(i64),
+        /// Any other literal, an integer outside both ranges included; infinite beyond `f64`.
         Float(f64),
     }
 
@@ -3200,6 +4341,9 @@ pub(crate) mod json {
                 .bytes
                 .get(self.pos..self.pos + 4)
                 .ok_or_else(|| self.err("truncated \\uXXXX escape"))?;
+            if !slice.iter().all(u8::is_ascii_hexdigit) {
+                return Err(self.err("invalid hex in \\uXXXX escape"));
+            }
             let hex =
                 std::str::from_utf8(slice).map_err(|_| self.err("non-ASCII \\uXXXX escape"))?;
             let v = u16::from_str_radix(hex, 16)
@@ -3260,18 +4404,20 @@ pub(crate) mod json {
 
             let raw = std::str::from_utf8(&self.bytes[start..self.pos])
                 .map_err(|_| self.err("invalid UTF-8 in number"))?;
-            if is_float {
-                let f: f64 = raw.parse().map_err(|_| self.err("invalid float"))?;
-                if !f.is_finite() {
-                    return Err(self.err("non-finite JSON float"));
-                }
-                Ok(JsonNumber::Float(f))
+            // Range is the accessor's business, so a number no caller reads cannot fail a body.
+            let exact = if is_float {
+                None
             } else if negative {
-                let i: i64 = raw.parse().map_err(|_| self.err("i64 overflow"))?;
-                Ok(JsonNumber::Int(i))
+                raw.parse().ok().map(JsonNumber::Int)
             } else {
-                let u: u64 = raw.parse().map_err(|_| self.err("u64 overflow"))?;
-                Ok(JsonNumber::Uint(u))
+                raw.parse().ok().map(JsonNumber::Uint)
+            };
+            match exact {
+                Some(number) => Ok(number),
+                None => raw
+                    .parse()
+                    .map(JsonNumber::Float)
+                    .map_err(|_| self.err("invalid float")),
             }
         }
     }
@@ -3340,6 +4486,146 @@ pub(crate) mod json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn location_body(change: &str, replacement: Option<&str>) -> String {
+        let fields = [
+            ("worker_id", "18446744073709551615"),
+            ("tunnel_addr", r#""10.0.0.7:7000""#),
+            ("region_id", "65535"),
+            ("epoch", "18446744073709551615"),
+            ("network_id", "18446744073709551615"),
+        ];
+        let fields = fields
+            .into_iter()
+            .filter_map(|(name, original)| {
+                let value = if name == change {
+                    replacement?
+                } else {
+                    original
+                };
+                Some(format!(r#""{name}":{value}"#))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{{fields}}}")
+    }
+
+    #[test]
+    fn location_requires_each_field_with_its_wire_type_and_range() {
+        let id = JobId::new(3, 4);
+        for key in [
+            "worker_id",
+            "region_id",
+            "epoch",
+            "network_id",
+            "tunnel_addr",
+        ] {
+            for bad in [None, Some("null"), Some("false")] {
+                assert!(
+                    parse_location(id, location_body(key, bad).as_bytes()).is_err(),
+                    "{key}: {bad:?}"
+                );
+            }
+        }
+        for key in ["worker_id", "region_id", "epoch", "network_id"] {
+            for bad in [
+                r#""42""#,
+                "-1",
+                "1.5",
+                "1e1",
+                "18446744073709551616",
+                "1e999",
+            ] {
+                assert!(
+                    parse_location(id, location_body(key, Some(bad)).as_bytes()).is_err(),
+                    "{key}: {bad}"
+                );
+            }
+        }
+        assert!(parse_location(id, location_body("region_id", Some("65536")).as_bytes()).is_err());
+        let loc = parse_location(id, location_body("", None).as_bytes()).unwrap();
+        assert_eq!(loc.worker_id, u64::MAX);
+        assert_eq!(loc.region_id, u16::MAX);
+        assert_eq!(loc.epoch.0, u64::MAX);
+        assert_eq!(loc.network_id, u64::MAX);
+    }
+
+    #[test]
+    fn location_requires_a_concrete_socket_address() {
+        let id = JobId::new(3, 4);
+        for (address, valid) in [
+            ("10.0.0.7:7000", true),
+            ("[2001:db8::7]:65535", true),
+            ("0.0.0.0:1", false),
+            ("[::]:7", false),
+            ("[::1]:0", false),
+            ("10.0.0.1:0", false),
+            ("10.0.0.1:65536", false),
+            ("10.0.0.1", false),
+            ("2001:db8::1:80", false),
+            ("example.org:7000", false),
+        ] {
+            let body = location_body("tunnel_addr", Some(&format!(r#""{address}""#)));
+            assert_eq!(
+                parse_location(id, body.as_bytes()).is_ok(),
+                valid,
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn location_ignores_unused_fields_and_uses_the_requested_id() {
+        let id = JobId::new(3, 4);
+        let base = location_body("", None);
+        let loc = parse_location(id, base.as_bytes()).unwrap();
+        let extra = r#""job_id":18446744073709551616,"mesh_ids":{"x":[1,2,3,4,5]},"tenant_id":"100","environment_id":null,"extra":[1.5,-9223372036854775809,1e999,-1e999]"#;
+        let body = format!("{},{extra}}}", base.trim_end_matches('}'));
+        assert_eq!(parse_location(id, body.as_bytes()).unwrap(), loc);
+        assert_eq!(loc.job_id, id);
+    }
+
+    #[test]
+    fn location_rejects_non_objects_and_unreadable_json() {
+        for body in [
+            b"null".as_slice(),
+            b"42",
+            br#""location""#,
+            b"[]",
+            b"true",
+            b"{",
+            &[0xff],
+        ] {
+            assert!(parse_location(JobId::new(3, 4), body).is_err());
+        }
+        let base = location_body("", None);
+        for unread in [r#""\u+041""#, r#""\u00g1""#, "01", "1e", "+1", "nul"] {
+            let body = format!(r#"{},"unread":{unread}}}"#, base.trim_end_matches('}'));
+            assert!(
+                parse_location(JobId::new(3, 4), body.as_bytes()).is_err(),
+                "{unread}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_envelope_is_read_beside_a_number_out_of_range() {
+        let stamped = br#"{"error":"domain_revoked","extra":1e400,"directory_version":7,"directory_epoch":"0123456789abcdef"}"#;
+        assert_eq!(
+            parse_error_envelope(stamped).unwrap(),
+            (
+                "domain_revoked".to_owned(),
+                Some((0x0123_4567_89ab_cdef, 7))
+            )
+        );
+        assert_eq!(
+            parse_error_envelope(br#"{"error":1e400}"#).unwrap(),
+            ("unknown_error".to_owned(), None)
+        );
+        let bad_stamp =
+            br#"{"error":"x","directory_version":1e400,"directory_epoch":"0123456789abcdef"}"#;
+        assert!(parse_error_envelope(bad_stamp).is_err());
+    }
 
     #[test]
     fn base64_rfc4648_vectors_and_strict_rejection() {
@@ -3417,11 +4703,19 @@ mod tests {
 
     #[test]
     fn job_id_parsing_and_debug_redaction() {
-        assert_eq!(parse_job_id("1:42").unwrap(), JobId::new(1, 42));
-        assert_eq!(parse_job_id("65535:0").unwrap(), JobId::new(65535, 0));
+        assert_eq!(
+            parse_job_id("job-000g00000000001a").unwrap(),
+            JobId::new(1, 42)
+        );
+        assert_eq!(
+            parse_job_id("job-zzzg000000000000").unwrap(),
+            JobId::new(65535, 0)
+        );
         assert!(parse_job_id("1").is_err());
-        assert!(parse_job_id("1:2:3").is_err());
-        assert!(parse_job_id("70000:1").is_err());
+        assert!(matches!(
+            parse_job_id("1:42"),
+            Err(ApiClientError::InvalidResponse(msg)) if msg.starts_with("invalid job_id: ")
+        ));
 
         let cfg = ApiClientConfig::new("127.0.0.1:8080".parse().unwrap())
             .with_bearer_token("super-secret-bearer")
@@ -3443,11 +4737,46 @@ mod tests {
         assert!(cert_dbg.contains("REDACTED"));
     }
 
+    const TEST_EPOCH_HEX: &str = "0123456789abcdef";
+    const TEST_EPOCH: u64 = 0x0123_4567_89ab_cdef;
+    const TEST_EPOCH_2: u64 = 0xfedc_ba98_7654_3210;
+
+    #[test]
+    fn parses_single_job_without_network_id() {
+        let body = br#"{
+            "routable": true,
+            "hostname": "job.apps.rvisor.local",
+            "directory_epoch": "0123456789abcdef",
+            "directory_version": 7,
+            "tenant_id": 42,
+            "domain_kind": "platform_wildcard",
+            "exposure_mode": "shared_proxy",
+            "ownership_state": "platform_wildcard",
+            "target": {
+                "kind": "single_job",
+                "job_id": "job-000g00000000000a",
+                "port": 8080,
+                "tls_mode": "terminate"
+            }
+        }"#;
+        let parsed = parse_ingress_lookup(body, 30_000, 30_000, DEFAULT_DATA_PREFIX_48).unwrap();
+        assert_eq!(
+            parsed.target,
+            ApiIngressTarget::SingleJob(ApiSingleJobTarget {
+                job_id: JobId::new(1, 10),
+                port: 8080,
+                tls_mode: ApiTlsMode::Terminate,
+                endpoint: None,
+            })
+        );
+    }
+
     #[test]
     fn parses_rvisor_infra_api_routes_m5_replica_ready_payload() {
         let body = br#"{
             "routable": true,
             "hostname": "svc.apps.rvisor.local",
+            "directory_epoch": "0123456789abcdef",
             "directory_version": 7,
             "tenant_id": 42,
             "domain_kind": "platform_wildcard",
@@ -3469,13 +4798,13 @@ mod tests {
                 "drain_timeout_ms": 5000,
                 "replicas": [
                     {
-                        "job_id": "1:10",
+                        "job_id": "job-000g00000000000a",
                         "endpoint": "127.0.0.1:8080",
                         "state": "ready",
                         "reported_load_score": 150
                     },
                     {
-                        "job_id": "1:11",
+                        "job_id": "job-000g00000000000b",
                         "endpoint": "127.0.0.1:8081",
                         "state": "draining",
                         "reported_load_score": 900
@@ -3483,8 +4812,9 @@ mod tests {
                 ]
             }
         }"#;
-        let parsed = parse_ingress_lookup(body, 30_000, 30_000).unwrap();
+        let parsed = parse_ingress_lookup(body, 30_000, 30_000, DEFAULT_DATA_PREFIX_48).unwrap();
         assert!(parsed.routable);
+        assert_eq!(parsed.directory_epoch, TEST_EPOCH);
         assert_eq!(parsed.directory_version, 7);
         match parsed.target {
             ApiIngressTarget::ReplicaPool(pool) => {
@@ -3502,6 +4832,7 @@ mod tests {
         let body = br#"{
             "routable": true,
             "hostname": "bch.apps.rvisor.local",
+            "directory_epoch": "0123456789abcdef",
             "directory_version": 8,
             "tenant_id": 10,
             "domain_kind": "platform_wildcard",
@@ -3513,7 +4844,6 @@ mod tests {
                 "kind": "replica_pool",
                 "service_id": "svc-bch",
                 "tenant_id": 10,
-                "network_id": 10,
                 "balancing_policy": {
                     "kind": "bounded_consistent_hash",
                     "key": "default",
@@ -3524,7 +4854,7 @@ mod tests {
                 "replicas": []
             }
         }"#;
-        let parsed = parse_ingress_lookup(body, 30_000, 30_000).unwrap();
+        let parsed = parse_ingress_lookup(body, 30_000, 30_000, DEFAULT_DATA_PREFIX_48).unwrap();
         match parsed.target {
             ApiIngressTarget::ReplicaPool(pool) => {
                 assert_eq!(
@@ -3609,7 +4939,7 @@ mod tests {
         let now = Instant::now();
         for i in 0..MAX_CACHED_HOSTS + 500 {
             let key = format!("h{i}.example");
-            dir.store_negative_cache(&key, IngressResolveError::NotFound, None, now);
+            dir.store_negative_cache(&key, None, IngressResolveError::NotFound, None, now);
         }
         assert_eq!(
             dir.cache_len(),
@@ -3619,7 +4949,13 @@ mod tests {
 
         // Expired entries are swept to make room.
         let later = now + Duration::from_secs(61);
-        dir.store_negative_cache("fresh.example", IngressResolveError::NotFound, None, later);
+        dir.store_negative_cache(
+            "fresh.example",
+            None,
+            IngressResolveError::NotFound,
+            None,
+            later,
+        );
         assert_eq!(dir.cache_len(), 1);
     }
 
@@ -3630,6 +4966,7 @@ mod tests {
                 r#"{{
                     "routable": true,
                     "hostname": "hold.apps.rvisor.local",
+                    "directory_epoch": "{TEST_EPOCH_HEX}",
                     "directory_version": 9,
                     "tenant_id": 10,
                     "domain_kind": "platform_wildcard",
@@ -3641,7 +4978,6 @@ mod tests {
                         "kind": "replica_pool",
                         "service_id": "svc-hold",
                         "tenant_id": 10,
-                        "network_id": 10,
                         "balancing_policy": "least_in_flight",
                         "scale_from_zero": true,
                         "drain_timeout_ms": 5000,
@@ -3653,7 +4989,12 @@ mod tests {
         };
 
         let parse_pool = |extra: &str| -> Result<ApiReplicaPoolTarget, ApiClientError> {
-            let parsed = parse_ingress_lookup(make(extra).as_bytes(), 30_000, 30_000)?;
+            let parsed = parse_ingress_lookup(
+                make(extra).as_bytes(),
+                30_000,
+                30_000,
+                DEFAULT_DATA_PREFIX_48,
+            )?;
             match parsed.target {
                 ApiIngressTarget::ReplicaPool(pool) => Ok(pool),
                 other => panic!("expected replica_pool, got {other:?}"),
@@ -3719,5 +5060,491 @@ mod tests {
             Some(IngressResolveError::Unavailable)
         );
         assert_eq!(dir.cache_len(), 0, "a transient failure is not cached");
+    }
+
+    #[test]
+    fn wakeup_response_parsing_accepts_202_with_u64_and_rejects_200_or_bad_version() {
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            "127.0.0.1:9".parse().unwrap(),
+        )));
+
+        let ok = HttpResponse {
+            status: 202,
+            body: br#"{"directory_epoch":"0123456789abcdef","directory_version":42}"#.to_vec(),
+            retry_after_secs: None,
+        };
+        assert_eq!(parse_wakeup_response(&ok, &dir), Ok(42));
+        assert_eq!(dir.directory_epoch(), Some(TEST_EPOCH));
+        assert_eq!(dir.directory_version(), 42);
+
+        // 200 (the old blocking response) is invalid.
+        let blocking_200 = HttpResponse {
+            status: 200,
+            body: br#"{"ready":true,"endpoint":"127.0.0.1:8080","job_id":"job-000g000000000001","directory_epoch":"0123456789abcdef","directory_version":43}"#
+                .to_vec(),
+            retry_after_secs: None,
+        };
+        assert!(matches!(
+            parse_wakeup_response(&blocking_200, &dir),
+            Err(ApiClientError::InvalidResponse(_))
+        ));
+
+        // 202 without valid `directory_version` + `directory_epoch` is invalid.
+        for bad_body in [
+            b"{}".as_slice(),
+            br#"{"directory_version":42}"#,
+            br#"{"directory_epoch":"0123456789abcde","directory_version":42}"#,
+            br#"{"directory_epoch":"0123456789abcdef0","directory_version":42}"#,
+            br#"{"directory_epoch":1234567890123456,"directory_version":42}"#,
+            br#"{"directory_epoch":"0123456789ABCDEF","directory_version":42}"#,
+            br#"{"directory_epoch":"0123456789abcdeg","directory_version":42}"#,
+            br#"{"directory_epoch":"0123456789abcdef","directory_version":"42"}"#,
+            br#"{"directory_epoch":"0123456789abcdef","directory_version":42.5}"#,
+            br#"{"directory_epoch":"0123456789abcdef","directory_version":-1}"#,
+            br#"{"directory_epoch":"0123456789abcdef","directory_version":null}"#,
+            br#"{"directory_epoch":"0123456789abcdef","directory_version":true}"#,
+            b"[]",
+        ] {
+            let resp = HttpResponse {
+                status: 202,
+                body: bad_body.to_vec(),
+                retry_after_secs: None,
+            };
+            assert!(
+                matches!(
+                    parse_wakeup_response(&resp, &dir),
+                    Err(ApiClientError::InvalidResponse(_))
+                ),
+                "expected InvalidResponse for {}",
+                String::from_utf8_lossy(bad_body)
+            );
+        }
+
+        // Non-2xx returns ApiError with error envelope and updates directory_version.
+        let err_503 = HttpResponse {
+            status: 503,
+            body: br#"{"error":"wakeup_unavailable","directory_epoch":"0123456789abcdef","directory_version":50}"#.to_vec(),
+            retry_after_secs: Some(1),
+        };
+        assert_eq!(
+            parse_wakeup_response(&err_503, &dir),
+            Err(ApiClientError::ApiError {
+                status: 503,
+                code: "wakeup_unavailable".into(),
+                directory_epoch: Some(TEST_EPOCH),
+                directory_version: Some(50),
+            })
+        );
+        assert_eq!(dir.directory_version(), 50);
+    }
+
+    #[test]
+    fn version_response_parsing_and_retry_after_bounds() {
+        assert_eq!(
+            parse_directory_version_response(
+                br#"{"directory_epoch":"0123456789abcdef","directory_version":9}"#
+            ),
+            Ok((TEST_EPOCH, 9))
+        );
+        for bad in [
+            b"{}".as_slice(),
+            br#"{"directory_version":9}"#,
+            br#"{"directory_epoch":"0123456789abcde","directory_version":9}"#,
+            br#"{"directory_epoch":"0123456789ABCDEF","directory_version":9}"#,
+            br#"{"directory_epoch":"0123456789abcdeg","directory_version":9}"#,
+            br#"{"directory_epoch":"0123456789abcdef","directory_version":"9"}"#,
+            br#"{"directory_epoch":"0123456789abcdef","directory_version":1.5}"#,
+            br#"{"directory_epoch":"0123456789abcdef","directory_version":-2}"#,
+        ] {
+            assert!(matches!(
+                parse_directory_version_response(bad),
+                Err(ApiClientError::InvalidResponse(_))
+            ));
+        }
+
+        assert_eq!(clamp_retry_after(None), Duration::from_secs(1));
+        assert_eq!(clamp_retry_after(Some(0)), MIN_VERSION_RETRY_AFTER);
+        assert_eq!(clamp_retry_after(Some(2)), Duration::from_secs(2));
+        assert_eq!(clamp_retry_after(Some(30)), Duration::from_secs(5));
+    }
+
+    struct TestPoolLookup<'a> {
+        hostname: &'a str,
+        directory_epoch: u64,
+        directory_version: u64,
+        service_id: &'a str,
+        tenant_id: u64,
+        policy: BalancingPolicy,
+        scale_from_zero: bool,
+        hold_timeout_ms: Option<u64>,
+        max_held: Option<u32>,
+        replicas: Vec<(JobId, SocketAddr)>,
+    }
+
+    fn make_replica_pool_lookup(spec: TestPoolLookup<'_>) -> ApiIngressLookup {
+        ApiIngressLookup {
+            routable: true,
+            hostname: spec.hostname.to_owned(),
+            directory_epoch: spec.directory_epoch,
+            directory_version: spec.directory_version,
+            tenant_id: spec.tenant_id,
+            domain_kind: ApiDomainKind::PlatformWildcard,
+            exposure_mode: ExposureMode::SharedProxy,
+            cert_id: None,
+            cert_tenant_id: None,
+            ownership_state: ApiOwnershipState::PlatformWildcard,
+            target: ApiIngressTarget::ReplicaPool(ApiReplicaPoolTarget {
+                service_id: spec.service_id.to_owned(),
+                tenant_id: spec.tenant_id,
+                balancing_policy: spec.policy,
+                scale_from_zero: spec.scale_from_zero,
+                drain_timeout_ms: 5_000,
+                hold_timeout_ms: spec.hold_timeout_ms,
+                max_held: spec.max_held,
+                replicas: spec
+                    .replicas
+                    .into_iter()
+                    .map(|(job_id, endpoint)| ApiReplicaEntry {
+                        job_id,
+                        endpoint,
+                        state: ApiReplicaState::Healthy,
+                        reported_load_score: None,
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    #[test]
+    fn replica_pool_service_ids_are_sorted_and_keep_any_adopted_name() {
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            "127.0.0.1:9".parse().unwrap(),
+        )));
+        for id in ["svc-b", "job:runner", "svc-a"] {
+            let pool = Arc::new(ServicePool::new(
+                id.into(),
+                7,
+                BalancingPolicy::RoundRobin,
+                false,
+            ));
+            dir.adopt_service_pool(pool).expect("adopt");
+        }
+        assert_eq!(
+            dir.replica_pool_service_ids(),
+            ["job:runner", "svc-a", "svc-b"]
+        );
+    }
+
+    #[test]
+    fn adopt_service_pool_reconciles_same_arc_and_refuses_duplicate() {
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            "127.0.0.1:9".parse().unwrap(),
+        )));
+
+        // Empty service_id is refused.
+        let empty_pool = Arc::new(ServicePool::new(
+            "   ".into(),
+            7,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        assert!(matches!(
+            dir.adopt_service_pool(empty_pool),
+            Err(ApiClientError::InvalidInput(_))
+        ));
+
+        let pool = Arc::new(ServicePool::new(
+            "svc-adopt".into(),
+            7,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        dir.adopt_service_pool(Arc::clone(&pool))
+            .expect("first adopt succeeds");
+        assert!(Arc::ptr_eq(
+            &pool,
+            &dir.get_service_pool("svc-adopt")
+                .expect("adopted pool present")
+        ));
+
+        // A second adoption for the same service is refused.
+        let dup = Arc::new(ServicePool::new(
+            "svc-adopt".into(),
+            7,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        assert!(matches!(
+            dir.adopt_service_pool(dup),
+            Err(ApiClientError::InvalidInput(_))
+        ));
+
+        let ep1: SocketAddr = "127.0.0.1:18081".parse().unwrap();
+        let ep2: SocketAddr = "127.0.0.1:18082".parse().unwrap();
+        let lookup1 = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "adopt.apps.rvisor.local",
+            directory_epoch: TEST_EPOCH,
+            directory_version: 1,
+            service_id: "svc-adopt",
+            tenant_id: 7,
+            policy: BalancingPolicy::LeastInFlight,
+            scale_from_zero: true,
+            hold_timeout_ms: Some(2_500),
+            max_held: Some(12),
+            replicas: vec![(JobId::new(1, 1), ep1)],
+        });
+        let resolved1 = dir
+            .apply_lookup_to_cache("adopt.apps.rvisor.local", lookup1)
+            .expect("apply lookup 1");
+        assert!(Arc::ptr_eq(&pool, &resolved1.pool));
+        assert!(Arc::ptr_eq(
+            &pool,
+            &dir.get_service_pool("svc-adopt").unwrap()
+        ));
+        assert_eq!(pool.policy(), BalancingPolicy::LeastInFlight);
+        assert!(pool.scale_from_zero());
+        assert_eq!(pool.hold_timeout(), Some(Duration::from_millis(2_500)));
+        assert_eq!(pool.max_held(), Some(12));
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep1)]);
+
+        // A higher-version lookup swaps members on the exact same Arc.
+        let lookup2 = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "adopt.apps.rvisor.local",
+            directory_epoch: TEST_EPOCH,
+            directory_version: 2,
+            service_id: "svc-adopt",
+            tenant_id: 7,
+            policy: BalancingPolicy::RoundRobin,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: vec![(JobId::new(1, 2), ep2)],
+        });
+        let resolved2 = dir
+            .apply_lookup_to_cache("adopt.apps.rvisor.local", lookup2)
+            .expect("apply lookup 2");
+        assert!(Arc::ptr_eq(&pool, &resolved2.pool));
+        assert_eq!(pool.policy(), BalancingPolicy::RoundRobin);
+        assert!(!pool.scale_from_zero());
+        assert_eq!(pool.hold_timeout(), None);
+        assert_eq!(pool.max_held(), None);
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 2), ep2)]);
+
+        // Adopting a pool for a service that already exists via lookup is also refused.
+        let other_lookup = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "other.apps.rvisor.local",
+            directory_epoch: TEST_EPOCH,
+            directory_version: 3,
+            service_id: "svc-other",
+            tenant_id: 7,
+            policy: BalancingPolicy::RoundRobin,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: vec![(JobId::new(1, 3), ep1)],
+        });
+        dir.apply_lookup_to_cache("other.apps.rvisor.local", other_lookup)
+            .expect("apply other lookup");
+        let late_pool = Arc::new(ServicePool::new(
+            "svc-other".into(),
+            7,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        assert!(matches!(
+            dir.adopt_service_pool(late_pool),
+            Err(ApiClientError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn adopt_service_pool_rejects_tenant_mismatch_without_mutating_pool() {
+        let api_cfg = ApiClientConfig::new("127.0.0.1:9".parse().unwrap());
+        let dir = Arc::new(ApiIngressDirectory::new(
+            ApiIngressDirectoryConfig::new(api_cfg.clone())
+                .with_ttls(Duration::from_secs(60), Duration::from_secs(60)),
+        ));
+        let watcher = DirectoryVersionWatcher::new(api_cfg, Arc::clone(&dir));
+
+        let ep_evil: SocketAddr = "127.0.0.1:19999".parse().unwrap();
+        let ep_good: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+
+        let pool = Arc::new(ServicePool::new(
+            "svc-guard".into(),
+            7,
+            BalancingPolicy::RoundRobin,
+            false,
+        ));
+        dir.adopt_service_pool(Arc::clone(&pool)).unwrap();
+
+        // Wrong tenant -> fails closed with NotFound, negative-cached, pool untouched, hostname
+        // not registered.
+        let wrong_tenant = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "evil-tenant.apps.rvisor.local",
+            directory_epoch: TEST_EPOCH,
+            directory_version: 10,
+            service_id: "svc-guard",
+            tenant_id: 99,
+            policy: BalancingPolicy::LeastInFlight,
+            scale_from_zero: true,
+            hold_timeout_ms: Some(1_234),
+            max_held: Some(5),
+            replicas: vec![(JobId::new(9, 1), ep_evil)],
+        });
+        assert_eq!(
+            dir.apply_lookup_to_cache("evil-tenant.apps.rvisor.local", wrong_tenant)
+                .err(),
+            Some(IngressResolveError::NotFound)
+        );
+        assert_eq!(
+            dir.resolve_hostname_cached("evil-tenant.apps.rvisor.local")
+                .and_then(Result::err),
+            Some(IngressResolveError::NotFound)
+        );
+        assert!(pool.eligible_replicas().is_empty());
+        assert_eq!(pool.policy(), BalancingPolicy::RoundRobin);
+        assert!(!pool.scale_from_zero());
+        assert_eq!(pool.hold_timeout(), None);
+        assert_eq!(pool.max_held(), None);
+        assert!(dir.hostnames_for_service("svc-guard").is_empty());
+
+        // Matching tenant in the same epoch at a lower version than the rejected mismatch still
+        // applies cleanly because mismatched lookups never advance applied_version_by_service.
+        let good = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "good.apps.rvisor.local",
+            directory_epoch: TEST_EPOCH,
+            directory_version: 5,
+            service_id: "svc-guard",
+            tenant_id: 7,
+            policy: BalancingPolicy::LeastInFlight,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: vec![(JobId::new(1, 1), ep_good)],
+        });
+        let resolved = dir
+            .apply_lookup_to_cache("good.apps.rvisor.local", good)
+            .expect("matching lookup applies");
+        assert!(Arc::ptr_eq(&pool, &resolved.pool));
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep_good)]);
+        assert_eq!(dir.directory_restarts_observed(), 0);
+
+        let good_v20 = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "good.apps.rvisor.local",
+            directory_epoch: TEST_EPOCH,
+            directory_version: 20,
+            service_id: "svc-guard",
+            tenant_id: 7,
+            policy: BalancingPolicy::LeastInFlight,
+            scale_from_zero: false,
+            hold_timeout_ms: None,
+            max_held: None,
+            replicas: vec![(JobId::new(1, 1), ep_good)],
+        });
+        dir.apply_lookup_to_cache("good.apps.rvisor.local", good_v20)
+            .expect("v20 positive lookup applies");
+        assert_eq!(dir.directory_version(), 20);
+        assert_eq!(dir.directory_restarts_observed(), 0);
+
+        // An older (v15 < v20) mismatching lookup in the same epoch fails closed but must NOT
+        // overwrite the newer v20 positive cache entry (`!host_has_newer` guard) or mutate `pool`.
+        let stale_wrong_tenant = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "good.apps.rvisor.local",
+            directory_epoch: TEST_EPOCH,
+            directory_version: 15,
+            service_id: "svc-guard",
+            tenant_id: 99,
+            policy: BalancingPolicy::RoundRobin,
+            scale_from_zero: true,
+            hold_timeout_ms: Some(999),
+            max_held: Some(3),
+            replicas: vec![(JobId::new(9, 2), ep_evil)],
+        });
+        assert_eq!(
+            dir.apply_lookup_to_cache("good.apps.rvisor.local", stale_wrong_tenant)
+                .err(),
+            Some(IngressResolveError::NotFound)
+        );
+        assert_eq!(dir.directory_restarts_observed(), 0);
+        let cached = dir
+            .resolve_hostname_cached("good.apps.rvisor.local")
+            .expect("positive cache entry preserved")
+            .expect("must remain positive, not overwritten by older negative entry");
+        assert!(Arc::ptr_eq(&pool, &cached.pool));
+        assert_eq!(
+            dir.cached_lookup("good.apps.rvisor.local")
+                .expect("cached raw lookup")
+                .directory_version,
+            20
+        );
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep_good)]);
+        assert_eq!(pool.policy(), BalancingPolicy::LeastInFlight);
+        assert!(!pool.scale_from_zero());
+
+        // Seed a watched service on `watcher` (without spawning its background thread) so we can
+        // directly observe `on_directory_restart` when a mismatching lookup carries a new epoch.
+        {
+            let mut wst = watcher.shared.state.lock().unwrap();
+            assert_eq!(wst.restart_gen, 0);
+            wst.watched.insert(
+                "svc-watched".to_owned(),
+                WatchedService {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    refreshed_at: Some(20),
+                    needs_retry: false,
+                },
+            );
+        }
+
+        // A mismatching lookup with a new epoch still fails closed without mutating `pool`,
+        // resets the directory state, and delivers the restart notification to listeners.
+        let restart_wrong_tenant = make_replica_pool_lookup(TestPoolLookup {
+            hostname: "restart-evil.apps.rvisor.local",
+            directory_epoch: TEST_EPOCH_2,
+            directory_version: 2,
+            service_id: "svc-guard",
+            tenant_id: 99,
+            policy: BalancingPolicy::RoundRobin,
+            scale_from_zero: true,
+            hold_timeout_ms: Some(777),
+            max_held: Some(2),
+            replicas: vec![(JobId::new(9, 3), ep_evil)],
+        });
+        assert_eq!(
+            dir.apply_lookup_to_cache("restart-evil.apps.rvisor.local", restart_wrong_tenant)
+                .err(),
+            Some(IngressResolveError::NotFound)
+        );
+        assert_eq!(dir.directory_restarts_observed(), 1);
+        assert_eq!(dir.directory_epoch(), Some(TEST_EPOCH_2));
+        assert_eq!(dir.directory_version(), 2);
+        assert!(
+            dir.resolve_hostname_cached("good.apps.rvisor.local")
+                .is_none(),
+            "old-epoch positive cache entry must be cleared by the restart"
+        );
+        assert_eq!(
+            dir.resolve_hostname_cached("restart-evil.apps.rvisor.local")
+                .and_then(Result::err),
+            Some(IngressResolveError::NotFound)
+        );
+        assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep_good)]);
+        assert_eq!(pool.policy(), BalancingPolicy::LeastInFlight);
+        assert!(!pool.scale_from_zero());
+        assert_eq!(pool.hold_timeout(), None);
+        assert_eq!(pool.max_held(), None);
+        {
+            let wst = watcher.shared.state.lock().unwrap();
+            assert_eq!(
+                wst.restart_gen, 1,
+                "restart notification must be delivered on tenant-mismatch early return"
+            );
+            let entry = wst
+                .watched
+                .get("svc-watched")
+                .expect("watched entry retained");
+            assert_eq!(entry.refreshed_at, None);
+            assert!(entry.needs_retry);
+        }
     }
 }

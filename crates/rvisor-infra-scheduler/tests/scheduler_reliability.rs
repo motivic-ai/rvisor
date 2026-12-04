@@ -70,6 +70,8 @@ fn default_probe(cpu_millis: u32, mem_mib: u32) -> HostProbe {
         reclaim_notice_ms: 0,
         gpu_count: 0,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         kernel_major: 6,
         kernel_minor: 10,
         page_size_bytes: 4096,
@@ -83,6 +85,8 @@ fn default_probe(cpu_millis: u32, mem_mib: u32) -> HostProbe {
 fn make_create(request_id: [u8; 16], cpu_millis: u32, memory_mib: u32) -> JobCreateRequest {
     let now = now_unix_ms();
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -106,6 +110,10 @@ fn make_create(request_id: [u8; 16], cpu_millis: u32, memory_mib: u32) -> JobCre
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -143,6 +151,7 @@ fn join_worker(addr: SocketAddr, identity: &str, probe: HostProbe) -> (TcpStream
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe,
     });
     send_frame(&mut stream, &join, 1);

@@ -22,6 +22,7 @@ use rvisor_rpc::{
     StatusCode as RpcStatus, UnaryAction, UnaryResponder,
 };
 
+use crate::auth::Caller;
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
     BinWriter, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
@@ -216,6 +217,7 @@ impl AsyncGate {
 }
 
 struct RvrpRingWaiter {
+    log: Arc<dyn crate::DataLog>,
     responder: Option<UnaryResponder>,
     gate: Arc<AsyncGate>,
     gate_left: bool,
@@ -234,6 +236,7 @@ impl RingWaiterHandle for RvrpRingWaiter {
             self.gate.leave();
         }
         if let Some(responder) = self.responder.take() {
+            let res = self.log.check_state().and(res);
             finish(responder, res.as_deref().map_err(to_rpc_error));
             crate::longpoll_probe::mark_reply_dispatched();
         }
@@ -389,8 +392,12 @@ impl ConnWorker {
                         push_burst(next, &mut frames, &mut responders);
                     }
                     let n = frames.len();
-                    self.service
-                        .dispatch_durable_burst(self.conn_id, &mut frames, &mut results);
+                    self.service.dispatch_durable_burst(
+                        self.conn_id,
+                        Caller::None,
+                        &mut frames,
+                        &mut results,
+                    );
                     self.pending.fetch_sub(n, Ordering::AcqRel);
                     for (responder, (_, res)) in responders.drain(..).zip(results.drain(..)) {
                         finish(responder, res.as_deref().map_err(to_rpc_error));
@@ -524,7 +531,12 @@ impl ConnLocal {
             );
             return;
         }
-        service.dispatch_durable_burst(self.conn_id, &mut self.frames, &mut self.results);
+        service.dispatch_durable_burst(
+            self.conn_id,
+            Caller::None,
+            &mut self.frames,
+            &mut self.results,
+        );
         for (responder, (_, res)) in self.responders.drain(..).zip(self.results.drain(..)) {
             finish(responder, res.as_deref().map_err(to_rpc_error));
         }
@@ -549,6 +561,9 @@ thread_local! {
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1 << 32);
 
 /// [`RpcHandler`] exposing a [`DataService`] over `RVRP` v2.
+///
+/// Carries no peer identity (`Caller::None`) and applies no mTLS role rules on reserved
+/// namespaces, so it must not be served on a listener that tenants or workers can reach.
 pub struct DataRpcHandler {
     service: Arc<DataService>,
     durable_on_worker: bool,
@@ -558,17 +573,19 @@ pub struct DataRpcHandler {
 }
 
 impl DataRpcHandler {
-    pub fn new(service: Arc<DataService>) -> Self {
-        Self {
+    /// Finish local recovery on `service` and wrap it in an `RVRP` v2 handler.
+    pub fn new(service: Arc<DataService>) -> Result<Self, DataError> {
+        service.start_serving()?;
+        Ok(Self {
             service,
             durable_on_worker: false,
             inline_ring_fetch: false,
             worker_ring_fetch: false,
             workers: Arc::default(),
-        }
+        })
     }
 
-    // Bench-only knobs for `tests/rvrp_bench.rs`; not for a served handler.
+    // Bench-only knobs for `benches/rvrp.rs`; not for a served handler.
 
     /// Park wire-durable burst writes on the connection worker, as before the flush hook,
     /// instead of committing them in `flush_durable_batch`.
@@ -686,6 +703,7 @@ impl DataRpcHandler {
                 let conn_id = conn.conn_id;
                 let gate = Arc::clone(&conn.async_gate);
                 match self.service.try_ring_fetch_or_park(
+                    Caller::None,
                     flags,
                     body,
                     &mut conn.out,
@@ -703,6 +721,7 @@ impl DataRpcHandler {
                             deadline,
                             spiller,
                             handle: Box::new(RvrpRingWaiter {
+                                log: Arc::clone(self.service.log()),
                                 responder: Some(parked_resp),
                                 gate,
                                 gate_left: false,
@@ -841,6 +860,7 @@ impl DataRpcServer {
         max_connections: usize,
     ) -> Result<Self, DataError> {
         let service = Arc::clone(&handler.service);
+        service.start_serving()?;
         let workers = Arc::clone(&handler.workers);
         let handler: Arc<dyn RpcHandler> = Arc::new(handler);
         let mut cfg = RvrpServerConfig {
@@ -902,6 +922,7 @@ impl DataRpcServer {
         if let Some(h) = self.reaper.take() {
             let _ = h.join();
         }
+        self.service.discard_final_applies();
     }
 }
 

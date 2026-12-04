@@ -191,6 +191,7 @@ impl Stack {
             argv: vec!["spinloop".into()],
             env: Vec::new(),
             tty: false,
+            options: Default::default(),
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("store spec");
 
@@ -243,6 +244,8 @@ impl Stack {
     fn create_running(&mut self, tag: u8) -> JobId {
         let now = now_unix_ms();
         let req = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
@@ -266,6 +269,10 @@ impl Stack {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         let job = self
             .log

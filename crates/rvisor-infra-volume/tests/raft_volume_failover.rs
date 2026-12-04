@@ -449,7 +449,7 @@ fn raft_3node_volume_commit_leader_failover_and_stale_leader_rejection() {
         .expect("create volume on leader 1");
 
     let (sess1, opened_term1, _) = svc1
-        .open_session(vol_id, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(1), PlacementEpoch(1), vec![])
         .expect("open session on leader 1");
     assert_eq!(opened_term1, term1);
 
@@ -618,7 +618,7 @@ fn raft_3node_volume_commit_leader_failover_and_stale_leader_rejection() {
         },
     ];
     let (sess2, opened_term2, revoked) = svc2
-        .open_session(vol_id, job(1), PlacementEpoch(2), held)
+        .open_session(vol_id, 0, job(1), PlacementEpoch(2), held)
         .expect("reopen session on leader 2");
     assert_eq!(opened_term2, term2);
     assert!(
@@ -751,7 +751,7 @@ fn raft_3node_volume_rejoined_node_catches_up_and_can_serve_after_second_failove
     svc1.create_volume(vol_id, VolumeConfig::default())
         .expect("create volume");
     let (sess1, _, _) = svc1
-        .open_session(vol_id, job(10), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(10), PlacementEpoch(1), vec![])
         .expect("open session 1");
 
     let mut seq1 = 0u64;
@@ -775,7 +775,7 @@ fn raft_3node_volume_rejoined_node_catches_up_and_can_serve_after_second_failove
 
     let svc2 = cluster.open_volume_service(Arc::clone(&leader2), Arc::clone(&clock));
     let (sess2, _, _) = svc2
-        .open_session(vol_id, job(10), PlacementEpoch(2), vec![])
+        .open_session(vol_id, 0, job(10), PlacementEpoch(2), vec![])
         .expect("open session 2");
 
     let mut seq2 = 0u64;
@@ -865,7 +865,7 @@ fn raft_3node_volume_rejoined_node_catches_up_and_can_serve_after_second_failove
 
     // Commit a phase-3 write through the post-second-failover quorum (which includes rejoined node 1).
     let (sess3, _, _) = svc3
-        .open_session(vol_id, job(10), PlacementEpoch(3), vec![])
+        .open_session(vol_id, 0, job(10), PlacementEpoch(3), vec![])
         .expect("open session 3");
     let mut seq3 = 0u64;
     let p3_data = aligned_payload(0xD4, EXTENT_ALIGN as usize);
@@ -981,8 +981,10 @@ impl FailoverTcpClient {
                 0,
                 VolumeRequest::OpenSession {
                     volume_id: self.volume_id,
+                    tenant_id: 0,
                     job_id: self.job_id,
                     placement_epoch: PlacementEpoch(self.placement_epoch),
+                    client_instance: 0,
                     held_leases: vec![],
                 },
             ) {
@@ -1304,7 +1306,7 @@ fn run_local_commit_workload(
     svc.create_volume(vol_id, VolumeConfig::default())
         .expect("create bench volume");
     let (sess, _, _) = svc
-        .open_session(vol_id, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(1), PlacementEpoch(1), vec![])
         .expect("open bench session");
 
     let payload = aligned_payload(0x5E, EXTENT_ALIGN as usize);

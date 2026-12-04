@@ -19,11 +19,13 @@ rvisor-infra-api --listen <host:port> --scheduler <host:port> --state-dir <dir>
 
 A sandbox is one kind of job (`JobKind::Sandbox`): these routes are the sandbox front door, and what they return and route by is a `JobId`.
 
+A JSON create may request `gpu: {"kind":"l40s","count":1}` for an rvisor sandbox. The count is positive and the kind is 1 to 16 ASCII graphic bytes, matched case-insensitively.
+
 Minimal HTTP/1.1 endpoints (plain text or JSON, zero heavy framework required):
 
-- `POST /v1/sandboxes` — accepts create payload (`request_id` hex, `spec_digest` hex, `image_digest` hex, optional `mode`/`tier`), returns `200`/`201` with `job_id=<shard>:<sequence>`.
-- `POST /v1/sandboxes/<shard>:<sequence>/terminate` — routes `TerminateRequest` to the placed worker, returns `200` on delivery or `404` if unknown.
-- `GET /v1/sandboxes/<shard>:<sequence>` — returns current state and exit status once exited (`404` if unknown).
+- `POST /v1/sandboxes` — accepts create payload (`request_id` hex, `spec_digest` hex, `image_digest` hex, optional `mode`/`tier`), returns `200`/`201` with `job_id=<job_id>`.
+- `POST /v1/sandboxes/<job_id>/terminate` — routes `TerminateRequest` to the placed worker, returns `200` on delivery or `404` if unknown.
+- `GET /v1/sandboxes/<job_id>` — returns current state and exit status once exited (`404` if unknown).
 - `GET /healthz` — returns `200 ok` once listening.
 - When bound to port `0` (`--listen 127.0.0.1:0`), print `listening=<addr>` to stdout (or write to `--addr-file <path>`) so test harnesses discover the ephemeral address cleanly without fixed ports.
 

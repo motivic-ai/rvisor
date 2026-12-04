@@ -95,7 +95,7 @@ fn build_synthetic_nvidia_sysfs(root: &Path, gpus: &[(u32, &str, &str)]) {
     );
     write_file(
         &root.join("sys/class/nvidia-caps/nvidia-cap1/dev"),
-        "236:1\n",
+        "job-03p0000000000001\n",
     );
     write_file(
         &root.join("sys/dev/char/195:255/uevent"),
@@ -281,8 +281,13 @@ impl GpuScrubAdapter for OrderingScrubAdapter {
         self.inner.on_job_assign(job_id, device_minors)
     }
 
-    fn acquire_clean_slots(&self, job_id: JobId, count: u16) -> Result<Vec<GpuSlotKey>, String> {
-        self.inner.acquire_clean_slots(job_id, count)
+    fn acquire_clean_slots(
+        &self,
+        job_id: JobId,
+        count: u16,
+        eligible: &dyn Fn(&GpuSlotKey) -> bool,
+    ) -> Result<Vec<GpuSlotKey>, String> {
+        self.inner.acquire_clean_slots(job_id, count, eligible)
     }
 
     fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {
@@ -294,10 +299,8 @@ impl GpuScrubAdapter for OrderingScrubAdapter {
     }
 
     fn on_job_cleanup(&self, job_id: JobId, reason: GpuCleanupReason) -> GpuCleanupReport {
-        self.log.record(format!(
-            "adapter.on_job_cleanup:{}:{}",
-            job_id.shard, job_id.sequence
-        ));
+        self.log
+            .record(format!("adapter.on_job_cleanup:{}", job_id));
         self.inner.on_job_cleanup(job_id, reason)
     }
 

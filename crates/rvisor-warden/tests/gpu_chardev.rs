@@ -6,8 +6,7 @@
 //!
 //! - NVIDIA: a stand-in broker, `BrokerServer` from `rvisor-warden-gpuio` with only the
 //!   final `ioctl(2)` replaced by [`standin_driver`] through `FnExecutor`; its nodes are
-//!   FIFOs in a fresh temp dir. It answers `NV_ESC_CARD_INFO` in the driver's layout and
-//!   nothing else; no other driver behaviour is exercised.
+//!   FIFOs in a fresh temp dir. It answers the card table and startup UUID check.
 //! - `/dev/dxg`: the real broker CLI on the live device; skipped with a `SKIP` line on
 //!   stdout when absent, a failure under `RVISOR_REQUIRE_DXG=1`.
 //! - No GPU flags: `/dev` holds no GPU node.
@@ -33,7 +32,7 @@ use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, probe_host_adapters};
 use rvisor_warden_gpu::passthrough::BrokerTransport;
 use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args, run_broker_cli};
 use rvisor_warden_snapshot::{
-    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode as ManifestSnapshotMode,
+    SavedClocks, SnapshotManifest, SnapshotMode as ManifestSnapshotMode,
     SnapshotParts as ManifestSnapshotParts,
 };
 
@@ -115,12 +114,17 @@ fn subproc_gpu_broker() {
     std::process::exit(0);
 }
 
-/// Answers `NV_ESC_CARD_INFO` on the `nvidiactl` node in `nv_ioctl_card_info_t[32]`
-/// (72 B entries) for [`STANDIN_GPUS`]; everything else is `ENOTTY`.
+/// Answers the card table and root-client UUID check on the control node.
 fn standin_driver(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
     let node = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| ENOTTY)?;
     let card_info = (3 << 30) | ((32 * CARD_INFO_SIZE as u64) << 16) | (0x46 << 8) | 0xC8;
-    if !node.ends_with("nvidiactl") || request != card_info || block.len() != 32 * CARD_INFO_SIZE {
+    if !node.ends_with("nvidiactl") {
+        return Err(ENOTTY);
+    }
+    if request != card_info {
+        return rvisor_warden_gpu::sandbox::standin_uuid_check(request, block, 0x300, UUID);
+    }
+    if block.len() != 32 * CARD_INFO_SIZE {
         return Err(ENOTTY);
     }
     block.fill(0);
@@ -541,6 +545,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
             argv: vec!["/gpu_probe".into(), "nvidia-hold".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
     let gpu = nvidia_gpu(3);
@@ -588,23 +593,33 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
         "wire protocol must reject SnapshotParts::GPU without SnapshotParts::MEMORY"
     );
 
+    let snapshot_gpu_no_fs = WardenControlMessage::Snapshot(WardenSnapshot {
+        epoch: PlacementEpoch(1),
+        mode: SnapshotMode::Fork,
+        parts: SnapshotParts(SnapshotParts::MEMORY.0 | SnapshotParts::GPU.0),
+    });
+    assert!(
+        snapshot_gpu_no_fs.encode_frame(3).is_err(),
+        "wire protocol must reject SnapshotParts::GPU without SnapshotParts::FILESYSTEM"
+    );
+
     let snapshot_all = WardenControlMessage::Snapshot(WardenSnapshot {
         epoch: PlacementEpoch(1),
         mode: SnapshotMode::Fork,
         parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
     });
-    conn.write_all(&snapshot_all.encode_frame(3).unwrap())
+    conn.write_all(&snapshot_all.encode_frame(4).unwrap())
         .unwrap();
     match read_frame(&mut conn) {
         WardenControlMessage::Error { message, .. } => assert!(
-            message.contains("live GPU checkpoint driver unavailable on this host"),
+            message.contains("rvisor-gpu-checkpoint") && message.contains("missing"),
             "{message}"
         ),
-        other => panic!("live GPU snapshot without host driver must be refused, got {other:?}"),
+        other => panic!("live GPU snapshot without guest helper must be refused, got {other:?}"),
     }
 
     let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });
-    conn.write_all(&kill.encode_frame(4).unwrap()).unwrap();
+    conn.write_all(&kill.encode_frame(5).unwrap()).unwrap();
     let exit = loop {
         if let WardenControlMessage::Exited(rec) = read_frame(&mut conn) {
             break rec.reason;
@@ -624,7 +639,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
     let tmp = TempDir::new("rvisor-warden-gpu-manifest");
     let store = LocalDirStore::open(tmp.0.join("blobs")).unwrap();
     let non_gpu_manifest = SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 1,
         min_build: 1,
         arch: HostArch::X86_64,
@@ -646,6 +661,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     };
     let (manifest_id, _) = non_gpu_manifest.commit(&store).unwrap();
 

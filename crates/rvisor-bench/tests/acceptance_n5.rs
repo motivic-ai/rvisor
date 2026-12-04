@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
-    FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm,
+    FrameHeader, HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
     PlacementEpoch, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     TerminateRequest, TerminateStatus, WorkerMessage,
 };
@@ -115,6 +115,8 @@ fn n5_null_worker_full_protocol_lifecycle() {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
         items: vec![SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [1; 16],
             job_id,
             attempt: Attempt(1),
@@ -127,12 +129,15 @@ fn n5_null_worker_full_protocol_lifecycle() {
                 spec: BlobId::ZERO,
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 500,
                 memory_mib: 128,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }],
     });
     conn.write_all(&batch.encode_frame(2).unwrap()).unwrap();
@@ -199,6 +204,8 @@ fn n5_null_worker_full_protocol_lifecycle() {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
         items: vec![SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [3; 16],
             job_id: JobId::new(0, 2),
             attempt: Attempt(1),
@@ -208,9 +215,12 @@ fn n5_null_worker_full_protocol_lifecycle() {
                 spec: BlobId::ZERO,
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits::default(),
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }],
     });
     conn.write_all(&refused_batch.encode_frame(6).unwrap())

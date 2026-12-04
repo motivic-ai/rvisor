@@ -89,6 +89,8 @@ fn make_packed_create_batch(
         req_id[2..10].copy_from_slice(&batch_seq.to_le_bytes());
         req_id[10..14].copy_from_slice(&(idx as u32).to_le_bytes());
         let req = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag(0),
             kind: JobKind::Sandbox,
@@ -112,6 +114,10 @@ fn make_packed_create_batch(
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         out.extend_from_slice(&req.encode().expect("encode create"));
     }

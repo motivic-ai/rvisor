@@ -24,10 +24,15 @@ use crate::error::PagerError;
 pub const PRESENCE_MAGIC: [u8; 4] = *b"RVPR";
 
 /// Current binary format version for presence bitmap files.
-pub const PRESENCE_VERSION: u16 = 1;
+///
+/// Version 1 records may describe a file that a trusted-mode cache filled with what a raw
+/// blob's frame-shaped content decoded to, and version 2 records do not bind to the backing
+/// cache file's `(dev, ino)` so a stale `.pres` written after cache-file replacement could
+/// misdescribe the new file; no earlier record is recovered.
+pub const PRESENCE_VERSION: u16 = 3;
 
 /// Fixed header byte size before the presence bitmap payload.
-pub const PRESENCE_HEADER_LEN: usize = 64;
+pub const PRESENCE_HEADER_LEN: usize = 80;
 
 /// Trailing CRC-32 checksum length in bytes.
 pub const PRESENCE_CHECKSUM_LEN: usize = 4;
@@ -40,12 +45,21 @@ pub struct PresenceRecord {
     pub fetch_unit_bytes: u32,
     pub total_len: u64,
     pub unit_count: u32,
+    pub file_dev: u64,
+    pub file_ino: u64,
     bitmap: Vec<u8>,
 }
 
 impl PresenceRecord {
-    /// Construct an empty presence record for `blob_id` with `fetch_unit_bytes` and `total_len`.
-    pub fn new(blob_id: BlobId, fetch_unit_bytes: u32, total_len: u64) -> Result<Self, PagerError> {
+    /// Construct an empty presence record for `blob_id` with `fetch_unit_bytes` and `total_len`,
+    /// bound to the backing sparse cache file's `(file_dev, file_ino)`.
+    pub fn new(
+        blob_id: BlobId,
+        fetch_unit_bytes: u32,
+        total_len: u64,
+        file_dev: u64,
+        file_ino: u64,
+    ) -> Result<Self, PagerError> {
         let _alg = blob_id
             .tag
             .algorithm()
@@ -65,6 +79,8 @@ impl PresenceRecord {
             fetch_unit_bytes,
             total_len,
             unit_count,
+            file_dev,
+            file_ino,
             bitmap: vec![0u8; bitmap_len],
         })
     }
@@ -140,11 +156,15 @@ impl PresenceRecord {
 
     /// Encode this record into its canonical binary representation with trailing CRC-32.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_as(PRESENCE_VERSION)
+    }
+
+    pub(crate) fn encode_as(&self, version: u16) -> Vec<u8> {
         let bitmap_len = self.bitmap.len() as u32;
         let mut out =
             Vec::with_capacity(PRESENCE_HEADER_LEN + self.bitmap.len() + PRESENCE_CHECKSUM_LEN);
         out.extend_from_slice(&PRESENCE_MAGIC);
-        out.extend_from_slice(&PRESENCE_VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // reserved flags
         out.extend_from_slice(&self.blob_id.to_bytes()); // 33 bytes (8..41)
         out.extend_from_slice(&[0u8; 3]); // reserved padding (41..44)
@@ -152,6 +172,8 @@ impl PresenceRecord {
         out.extend_from_slice(&self.total_len.to_le_bytes()); // 48..56
         out.extend_from_slice(&self.unit_count.to_le_bytes()); // 56..60
         out.extend_from_slice(&bitmap_len.to_le_bytes()); // 60..64
+        out.extend_from_slice(&self.file_dev.to_le_bytes()); // 64..72
+        out.extend_from_slice(&self.file_ino.to_le_bytes()); // 72..80
         debug_assert_eq!(out.len(), PRESENCE_HEADER_LEN);
         out.extend_from_slice(&self.bitmap);
         let crc = crc32_ieee(&out);
@@ -220,6 +242,8 @@ impl PresenceRecord {
         let total_len = u64::from_le_bytes(bytes[48..56].try_into().expect("8 bytes"));
         let unit_count = u32::from_le_bytes(bytes[56..60].try_into().expect("4 bytes"));
         let bitmap_len = u32::from_le_bytes(bytes[60..64].try_into().expect("4 bytes")) as usize;
+        let file_dev = u64::from_le_bytes(bytes[64..72].try_into().expect("8 bytes"));
+        let file_ino = u64::from_le_bytes(bytes[72..80].try_into().expect("8 bytes"));
 
         let expected_units = total_len.div_ceil(u64::from(fetch_unit_bytes));
         if u64::from(unit_count) != expected_units {
@@ -258,6 +282,8 @@ impl PresenceRecord {
             fetch_unit_bytes,
             total_len,
             unit_count,
+            file_dev,
+            file_ino,
             bitmap,
         })
     }
@@ -363,10 +389,14 @@ pub(crate) fn cleanup_tmp_files(dir: &Path) -> io::Result<()> {
 /// Atomically write `data` to `final_path` by creating a unique temporary file in `dir` and
 /// renaming it into place.
 pub(crate) fn write_file_atomic(dir: &Path, final_path: &Path, data: &[u8]) -> io::Result<()> {
+    stage_file(dir, data)?.rename_to(final_path)
+}
+
+pub(crate) fn stage_file(dir: &Path, data: &[u8]) -> io::Result<TempFileGuard> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
 
-    let (mut file, tmp_path, mut guard) = loop {
+    let (mut file, guard) = loop {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(".tmp-{pid}-{seq}"));
         match OpenOptions::new()
@@ -374,25 +404,17 @@ pub(crate) fn write_file_atomic(dir: &Path, final_path: &Path, data: &[u8]) -> i
             .create_new(true)
             .open(&tmp_path)
         {
-            Ok(file) => {
-                let guard = TempFileGuard::new(tmp_path.clone());
-                break (file, tmp_path, guard);
-            }
+            Ok(file) => break (file, TempFileGuard::new(tmp_path)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
     };
-
     file.write_all(data)?;
     file.flush()?;
-    drop(file);
-
-    fs::rename(&tmp_path, final_path)?;
-    guard.disarm();
-    Ok(())
+    Ok(guard)
 }
 
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     path: Option<PathBuf>,
 }
 
@@ -401,8 +423,13 @@ impl TempFileGuard {
         Self { path: Some(path) }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn rename_to(mut self, final_path: &Path) -> io::Result<()> {
+        fs::rename(
+            self.path.as_ref().expect("temporary file still armed"),
+            final_path,
+        )?;
         self.path = None;
+        Ok(())
     }
 }
 
@@ -439,8 +466,12 @@ mod tests {
         let unit = 256 * 1024;
         // 3 full units + 1 partial unit (1000 bytes)
         let total = 3 * u64::from(unit) + 1000;
-        let mut rec = PresenceRecord::new(id, unit, total).unwrap();
+        let file_dev = 0x1122_3344_5566_7788;
+        let file_ino = 0x99aa_bbcc_ddee_ff01;
+        let mut rec = PresenceRecord::new(id, unit, total, file_dev, file_ino).unwrap();
         assert_eq!(rec.unit_count, 4);
+        assert_eq!(rec.file_dev, file_dev);
+        assert_eq!(rec.file_ino, file_ino);
         assert_eq!(rec.committed_bytes(), 0);
 
         assert!(rec.set_present(0));
@@ -454,13 +485,48 @@ mod tests {
         assert_eq!(rec.committed_bytes(), u64::from(unit) + 1000);
 
         let encoded = rec.encode();
+        assert_eq!(
+            encoded.len(),
+            PRESENCE_HEADER_LEN + 1 + PRESENCE_CHECKSUM_LEN
+        );
         let decoded = PresenceRecord::decode(&encoded).unwrap();
         assert_eq!(decoded, rec);
+        assert_eq!((decoded.file_dev, decoded.file_ino), (file_dev, file_ino));
 
-        // Corrupt a byte -> checksum failure
-        let mut corrupt = encoded;
+        // Corrupt a bitmap byte -> checksum failure
+        let mut corrupt = encoded.clone();
         corrupt[PRESENCE_HEADER_LEN] ^= 0x01;
         assert!(PresenceRecord::decode(&corrupt).is_err());
+
+        // Corrupt a byte in file_dev / file_ino -> checksum failure
+        let mut corrupt_ino = encoded;
+        corrupt_ino[72] ^= 0x01;
+        assert!(PresenceRecord::decode(&corrupt_ino).is_err());
+    }
+
+    #[test]
+    fn presence_record_rejects_earlier_versions_and_truncated_buffers() {
+        let id = hash_data(b"presence version test");
+        let rec = PresenceRecord::new(id, 256 * 1024, 512 * 1024, 7, 42).unwrap();
+
+        for old_version in [1u16, 2u16] {
+            let err = PresenceRecord::decode(&rec.encode_as(old_version)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    PagerError::UnsupportedVersion {
+                        found,
+                        min: PRESENCE_VERSION,
+                        max: PRESENCE_VERSION,
+                    } if found == old_version
+                ),
+                "expected UnsupportedVersion for v{old_version}, got {err:?}"
+            );
+        }
+
+        // A v2-sized buffer (64-byte header + 1-byte bitmap + 4-byte CRC) is rejected as too short.
+        let truncated = vec![0u8; 64 + 1 + PRESENCE_CHECKSUM_LEN];
+        assert!(PresenceRecord::decode(&truncated).is_err());
     }
 
     #[test]

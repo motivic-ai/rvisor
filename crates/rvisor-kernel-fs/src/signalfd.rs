@@ -1,12 +1,14 @@
 //! Linux `signalfd4(2)` / `signalfd(2)` file descriptions backed by per-FD
-//! signal masks and [`WaitQueue`] wakeups.
+//! signal masks and per-[`SignalHandlers`](rvisor_kernel_core::kind::SignalHandlers)
+//! [`WaitQueue`] wakeups (matching Linux `sighand->signalfd_wqh`).
 //!
 //! # Lock Order & Deferred Wakeups
-//! - `SignalFdStore::on_signal_queued` is invoked strictly outside
-//!   `LockLevel::ThreadGroupSignal` whenever a signal is queued to a task or
-//!   thread group.
-//! - Matching `SignalFd` wait queues are notified at `LockLevel::WaitQueue` (150)
-//!   with epoll wakeups pushed onto a `DeferredList` and drained strictly with
+//! - Each `SignalHandlers` table owns one lazily-allocated `WaitQueue` in
+//!   `rvisor-kernel-task`. Queueing a signal notifies the target's table queue
+//!   strictly outside `LockLevel::ThreadGroupSignal`; updating a signalfd mask
+//!   notifies the updater's table queue; tearing down a `SignalHandlers` table
+//!   delivers a final `EPOLLHUP` wake (`wake_up_pollfree`) before destroying it.
+//! - Epoll wakeups are pushed onto a `DeferredList` and drained strictly with
 //!   `held_lock_count() == 0`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +22,7 @@ use rvisor_kernel_abi::signal::{
 };
 use rvisor_kernel_core::kind::{Task, ThreadGroup, WaitQueue};
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread, held_lock_count};
-use rvisor_kernel_task::{SignalFdNotifier, TaskTables, WaitKind, WaitResult, WakeKind};
+use rvisor_kernel_task::{TaskTables, WaitKind, WaitResult, WakeKind};
 
 use crate::abi::{O_CLOEXEC, O_NONBLOCK, OpenFlags, PollEvents, Stat};
 use crate::epoll::EpollRegistry;
@@ -109,7 +111,6 @@ pub struct SignalFd {
     creator_task: Handle<Task>,
     thread_group: Handle<ThreadGroup>,
     mask: AtomicU64,
-    wq: Handle<WaitQueue>,
 }
 
 impl SignalFd {
@@ -118,14 +119,12 @@ impl SignalFd {
         creator_task: Handle<Task>,
         thread_group: Handle<ThreadGroup>,
         mask: SigSet,
-        wq: Handle<WaitQueue>,
     ) -> Self {
         Self {
             id,
             creator_task,
             thread_group,
             mask: AtomicU64::new(mask.without_uncatchable().0),
-            wq,
         }
     }
 
@@ -137,11 +136,6 @@ impl SignalFd {
     #[inline]
     pub fn mask(&self) -> SigSet {
         SigSet(self.mask.load(Ordering::Acquire))
-    }
-
-    #[inline]
-    pub fn wait_queue(&self) -> Handle<WaitQueue> {
-        self.wq
     }
 
     /// Query non-blocking `POLL*` readiness (`POLLIN | POLLRDNORM` if any pending signal
@@ -168,20 +162,18 @@ impl SignalFd {
         self.poll_readiness_for(tasks, None)
     }
 
-    fn try_read_batch(
+    fn try_read_batch_with(
         &self,
         dst: &mut [u8],
-        owner: &PrivateOwner<Task>,
-        thread: &RegisteredThread,
-        tasks: &TaskTables,
+        mut dequeue: impl FnMut(SigSet) -> Option<SigInfo>,
     ) -> Result<usize, Errno> {
         if dst.len() < SIGNALFD_SIGINFO_SIZE {
             return Err(Errno::EINVAL);
         }
-        let mask = self.mask();
         let mut written = 0usize;
         while written + SIGNALFD_SIGINFO_SIZE <= dst.len() {
-            let Some(info) = tasks.dequeue_signal_in_set(owner, thread, mask) else {
+            let mask = self.mask();
+            let Some(info) = dequeue(mask) else {
                 break;
             };
             let encoded = encode_signalfd_siginfo(&info);
@@ -193,6 +185,16 @@ impl SignalFd {
         } else {
             Err(Errno::EAGAIN)
         }
+    }
+
+    fn try_read_batch(
+        &self,
+        dst: &mut [u8],
+        owner: &PrivateOwner<Task>,
+        thread: &RegisteredThread,
+        tasks: &TaskTables,
+    ) -> Result<usize, Errno> {
+        self.try_read_batch_with(dst, |mask| tasks.dequeue_signal_in_set(owner, thread, mask))
     }
 
     /// Blocking (or `O_NONBLOCK`) `read(2)` on this signalfd.
@@ -213,11 +215,14 @@ impl SignalFd {
         }
 
         let task = owner.handle();
+        let wq = tasks
+            .ensure_task_signalfd_wait_queue(task, thread)
+            .map_err(host_to_errno)?;
         let entry = tasks
             .wait_table()
-            .attach(self.wq, WakeKind::Task { task }, 0, 0, thread)
+            .attach(wq, WakeKind::Task { task }, 0, 0, thread)
             .map_err(host_to_errno)?;
-        let guard = TaskWaitGuard::new(tasks, self.wq, entry);
+        let guard = TaskWaitGuard::new(tasks, wq, entry);
 
         let result = loop {
             let ticket = tasks.prepare_wait(task);
@@ -238,7 +243,7 @@ impl SignalFd {
 }
 
 /// Registry of live `signalfd` instances implementing [`FileOps`] for
-/// [`crate::FileKind::SIGNALFD`] and [`SignalFdNotifier`] for task signal wakes.
+/// [`crate::FileKind::SIGNALFD`].
 pub struct SignalFdStore {
     next_id: AtomicU64,
     items: RwLock<HashMap<u64, Arc<SignalFd>>>,
@@ -268,20 +273,14 @@ impl SignalFdStore {
     /// Allocate a fresh `signalfd` object and return its `backend_id`.
     pub fn create(
         &self,
-        thread: &RegisteredThread,
         creator_task: Handle<Task>,
         thread_group: Handle<ThreadGroup>,
         mask: SigSet,
-    ) -> Result<u64, Errno> {
-        let wq = self
-            .tasks
-            .wait_table()
-            .create_queue(thread)
-            .map_err(host_to_errno)?;
+    ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let sfd = Arc::new(SignalFd::new(id, creator_task, thread_group, mask, wq));
+        let sfd = Arc::new(SignalFd::new(id, creator_task, thread_group, mask));
         self.items.write().unwrap().insert(id, sfd);
-        Ok(id)
+        id
     }
 
     #[inline]
@@ -307,8 +306,34 @@ impl SignalFdStore {
         }
     }
 
-    /// Atomically replace the signal mask of an existing `signalfd`, waking
-    /// waiters if any already-pending signal now matches the updated mask.
+    /// Resolve (lazily allocating if needed) the per-`SignalHandlers` wait queue
+    /// for `caller` (or the signalfd's creator when `caller` is `None`).
+    pub fn wait_queue_for(
+        &self,
+        id: u64,
+        caller: Option<(Handle<Task>, Handle<ThreadGroup>)>,
+        thread: &RegisteredThread,
+    ) -> Result<Option<Handle<WaitQueue>>, Errno> {
+        let Some(sfd) = self.get(id) else {
+            return Ok(None);
+        };
+        let (task, tg) = caller.unwrap_or((sfd.creator_task, sfd.thread_group));
+        let sh = self
+            .tasks
+            .task_signal_handlers(thread, task)
+            .or_else(|| self.tasks.thread_group_signal_handlers(tg));
+        let Some(sh) = sh.filter(|h| h.is_valid()) else {
+            return Ok(None);
+        };
+        match self.tasks.ensure_signalfd_wait_queue(sh, thread) {
+            Ok(wq) => Ok(Some(wq)),
+            Err(rvisor_kernel_core::HostError::NotFound) => Ok(None),
+            Err(e) => Err(host_to_errno(e)),
+        }
+    }
+
+    /// Replace the signal mask of an existing `signalfd` and unconditionally wake
+    /// the updater's `SignalHandlers` wait queue (matching Linux `wake_up(&current->sighand->signalfd_wqh)`).
     pub fn update_mask(
         &self,
         id: u64,
@@ -321,11 +346,16 @@ impl SignalFdStore {
         sfd.mask.store(clean.0, Ordering::Release);
 
         let (task, tg) = caller.unwrap_or((sfd.creator_task, sfd.thread_group));
-        let pending = self.tasks.pending_signals_for_handles(task, tg);
-        if (pending.0 & clean.0) != 0 {
+        let sh = self
+            .tasks
+            .task_signal_handlers(thread, task)
+            .or_else(|| self.tasks.thread_group_signal_handlers(tg));
+        if let Some(sh) = sh
+            && let Some(wq) = self.tasks.signalfd_wait_queue_if_present(sh)
+        {
             let mut deferred = DeferredList::new();
             let _ = self.tasks.wait_table().notify(
-                sfd.wq,
+                wq,
                 (PollEvents::IN | PollEvents::RDNORM).bits(),
                 thread,
                 &mut deferred,
@@ -355,48 +385,8 @@ impl SignalFdStore {
         )
     }
 
-    pub(crate) fn destroy(&self, id: u64, thread: &RegisteredThread) {
-        let Some(sfd) = self.items.write().unwrap().remove(&id) else {
-            return;
-        };
-        self.tasks.wait_table().destroy_queue(sfd.wq, thread);
-    }
-}
-
-impl SignalFdNotifier for SignalFdStore {
-    fn on_signal_queued(
-        &self,
-        _tg: Handle<ThreadGroup>,
-        _task: Option<Handle<Task>>,
-        signo: i32,
-        thread: &RegisteredThread,
-    ) {
-        let bit = SigSet::of(signo).0;
-        if bit == 0 {
-            return;
-        }
-        let matching_wqs: Vec<Handle<WaitQueue>> = {
-            let items = self.items.read().unwrap();
-            items
-                .values()
-                .filter(|sfd| (sfd.mask.load(Ordering::Acquire) & bit) != 0)
-                .map(|sfd| sfd.wq)
-                .collect()
-        };
-        if matching_wqs.is_empty() {
-            return;
-        }
-        let mut deferred = DeferredList::new();
-        let ev = (PollEvents::IN | PollEvents::RDNORM).bits();
-        for wq in matching_wqs {
-            let _ = self
-                .tasks
-                .wait_table()
-                .notify(wq, ev, thread, &mut deferred);
-        }
-        if !deferred.is_empty() && held_lock_count() == 0 {
-            self.epoll.drain_deferred(thread, &mut deferred);
-        }
+    pub(crate) fn destroy(&self, id: u64) {
+        self.items.write().unwrap().remove(&id);
     }
 }
 
@@ -420,7 +410,7 @@ impl FileOps for SignalFdStore {
     }
 
     fn release(&self, ctx: &FileOpContext<'_>) {
-        self.destroy(ctx.backend_id, ctx.thread);
+        self.destroy(ctx.backend_id);
     }
 
     fn stat(&self, ctx: &FileOpContext<'_>) -> Result<Stat, Errno> {
@@ -443,13 +433,63 @@ impl FileOps for SignalFdStore {
     }
 
     fn wait_queues(&self, ctx: &FileOpContext<'_>) -> Vec<Handle<WaitQueue>> {
-        match self.get(ctx.backend_id) {
-            Some(sfd) => vec![sfd.wq],
-            None => Vec::new(),
-        }
+        self.wait_queue_for(ctx.backend_id, None, ctx.thread)
+            .ok()
+            .flatten()
+            .into_iter()
+            .collect()
     }
 
     fn supports_epoll(&self, _ctx: &FileOpContext<'_>) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_kernel_abi::signal::{SIGUSR1, SIGUSR2};
+
+    #[test]
+    fn signalfd_read_rechecks_mask_per_record() {
+        let initial = SigSet::of(SIGUSR1).union(SigSet::of(SIGUSR2));
+        let sfd = SignalFd::new(1, Handle::INVALID, Handle::INVALID, initial);
+        let mut pending = vec![
+            SigInfo {
+                signo: SIGUSR1,
+                ..SigInfo::default()
+            },
+            SigInfo {
+                signo: SIGUSR2,
+                ..SigInfo::default()
+            },
+        ];
+        let mut buf = [0u8; 2 * SIGNALFD_SIGINFO_SIZE];
+        let mut call_idx = 0usize;
+        let n = sfd
+            .try_read_batch_with(&mut buf, |mask| {
+                call_idx += 1;
+                let pos = pending
+                    .iter()
+                    .position(|info| (mask.0 & SigSet::of(info.signo).0) != 0)?;
+                let info = pending.remove(pos);
+                // Narrow the mask after the first record so SIGUSR2 is excluded
+                // before the second record is checked.
+                if call_idx == 1 {
+                    sfd.mask.store(SigSet::of(SIGUSR1).0, Ordering::Release);
+                }
+                Some(info)
+            })
+            .expect("first record must succeed");
+        assert_eq!(
+            n, SIGNALFD_SIGINFO_SIZE,
+            "narrowing mask mid-batch must stop before delivering newly excluded SIGUSR2"
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+            SIGUSR1 as u32
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].signo, SIGUSR2);
     }
 }

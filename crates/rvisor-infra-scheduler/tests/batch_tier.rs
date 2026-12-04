@@ -132,6 +132,8 @@ fn probe(reclaimable: bool) -> HostProbe {
         total_memory_mib: 8192,
         total_cpu_millis: 4000,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 30_000 } else { 0 },
         gpu_count: 0,
@@ -158,6 +160,7 @@ fn join(sched: &SchedulerServer, identity: &str, reclaimable: bool) -> (TcpStrea
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe: probe(reclaimable),
         }),
         1,
@@ -177,6 +180,8 @@ fn create(
 ) -> JobId {
     let now = now_unix_ms();
     let req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -195,6 +200,10 @@ fn create(
         runtime: rvisor_protocol::JobRuntime::Rvisor,
         batch_start_deadline_unix_ms: start_deadline_unix_ms,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     log.append_create(None, req, now).expect("create").job_id
 }
@@ -251,6 +260,8 @@ fn exit(stream: &mut TcpStream, join: &JoinResponse, item: &SpawnItem, corr: u64
                 attempt: item.attempt,
                 exit_code: 0,
                 exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),

@@ -22,5 +22,8 @@ GATE
 chmod 0755 bin/Runner.Worker
 IFS= read -r -t 120 jit
 # Reap orphaned test descendants inside this job, as init does on conventional runners.
+# The listener gives its worker this many seconds to take the job (30 unless set; it accepts 30 to 300),
+# then drops the job without a word to GitHub. It has to outlast the gate above.
 exec /usr/bin/tini -s -- sudo -Hu runner env PATH="/home/runner/.cargo/bin:$PATH" \
+    GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=150 \
     bash -c 'umask 022; exec ./bin/Runner.Listener run --jitconfig "$1"' bash "$jit"

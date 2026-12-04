@@ -35,7 +35,7 @@ use crate::regs::{TaskFpState, TaskGeneralRegs};
 use crate::signal::{PendingSignalQueue, is_valid_signal};
 use crate::tables::{
     GROUP_STOP_COUNT_SHIFT, GROUP_STOP_DEQUEUED, GROUP_STOPPED, SpawnedTask, TASK_FLAG_EXITING,
-    TaskHandleSet, TaskTables,
+    TASK_STOP_PENDING, TaskHandleSet, TaskTables,
 };
 use crate::wait::{WaitKind, WaitResult};
 use crate::wait_queue::WakeKind;
@@ -90,6 +90,32 @@ pub const fn wstatus_exited(code: i32) -> i32 {
 #[inline]
 pub const fn wstatus_signaled(signo: i32, core_dumped: bool) -> i32 {
     (signo & 0x7f) | if core_dumped { 0x80 } else { 0 }
+}
+
+const GROUP_EXIT_SIGNALED: i32 = 1 << 16;
+const GROUP_EXIT_CORE_DUMPED: i32 = 1 << 17;
+
+/// The status `TaskTables::initiate_group_exit` takes for a group killed by a signal.
+/// An `exit_group` passes its code (`0..=255`).
+#[inline]
+pub const fn group_exit_signaled(signo: i32, core_dumped: bool) -> i32 {
+    GROUP_EXIT_SIGNALED
+        | (signo & 0x7f)
+        | if core_dumped {
+            GROUP_EXIT_CORE_DUMPED
+        } else {
+            0
+        }
+}
+
+/// The Linux `wstatus` of a group whose exit was initiated with `status`.
+#[inline]
+pub const fn group_exit_wstatus(status: i32) -> i32 {
+    if status & GROUP_EXIT_SIGNALED != 0 {
+        wstatus_signaled(status, status & GROUP_EXIT_CORE_DUMPED != 0)
+    } else {
+        wstatus_exited(status)
+    }
 }
 
 /// Encode job-control stop as Linux `wstatus`: `((signo & 0xff) << 8) | 0x7f`.
@@ -374,6 +400,8 @@ pub struct ExitTaskResult {
     pub was_last_in_group: bool,
     /// Encoded Linux `wstatus` recorded on the zombie `ThreadGroup` when `was_last_in_group == true`.
     pub wait_status: i32,
+    /// `true` if `wait_status` is a group exit's, recorded before the last thread left.
+    pub group_exited: bool,
     /// `true` if this exit newly orphaned a process group containing stopped members
     /// and sent `SIGHUP` + `SIGCONT` to it (`kill_orphaned_pgrp`).
     pub orphaned_pgrp_signaled: bool,
@@ -471,6 +499,11 @@ impl TaskTables {
         let child_fp = options
             .fp_state
             .unwrap_or_else(|| *self.fp_state(parent_owner));
+        let child_fp_ext = if options.fp_state.is_none() {
+            self.fp_ext_state(parent_owner)
+        } else {
+            None
+        };
 
         let mut spawned = self.clone_thread(tg, blocked, thread, handles)?;
         self.set_comm(spawned.task, &self.comm(parent_task));
@@ -478,6 +511,7 @@ impl TaskTables {
         let _ = self.set_caps(spawned.task, self.caps(parent_task));
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
+        self.set_fp_ext_state(&mut spawned.owner, child_fp_ext);
         {
             let priv_st = self.private_state_mut(&mut spawned.owner);
             priv_st.clear_child_tid = options.clear_child_tid;
@@ -534,6 +568,7 @@ impl TaskTables {
             child_regs.sp = sp;
         }
         let child_fp = *self.fp_state(parent_owner);
+        let child_fp_ext = self.fp_ext_state(parent_owner);
         let parent_altstack = self.private_state(parent_owner).signal_stack();
 
         if options.clone_parent {
@@ -608,6 +643,7 @@ impl TaskTables {
 
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
+        self.set_fp_ext_state(&mut spawned.owner, child_fp_ext);
         {
             let priv_st = self.private_state_mut(&mut spawned.owner);
             priv_st.clear_child_tid = options.clear_child_tid;
@@ -702,6 +738,7 @@ impl TaskTables {
                 robust_list_len,
                 was_last_in_group: false,
                 wait_status: status.to_wstatus(),
+                group_exited: false,
                 orphaned_pgrp_signaled: false,
                 exitkill_signaled: Vec::new(),
             };
@@ -709,6 +746,8 @@ impl TaskTables {
         let tg = meta.thread_group;
         let tid = meta.tid;
         let tgid = meta.tgid;
+
+        let unblocked = !self.blocked_mask(&owner).0;
 
         if let Some(a) = self.task_atomics.get_guarded(&self.tasks, task) {
             let code_val = match status {
@@ -726,9 +765,11 @@ impl TaskTables {
 
         let mut items_to_free = Vec::new();
         let mut parent_sig_notify: Option<(Handle<ThreadGroup>, i32, SigInfo)> = None;
+        let mut parent_stop_notify: Option<(Handle<ThreadGroup>, u32, i32)> = None;
         let mut reparent_sig_notify: Option<(Handle<ThreadGroup>, i32, SigInfo)> = None;
         let mut orphaned_pgrps_to_kill: Vec<u32> = Vec::new();
         let mut final_wstatus = status.to_wstatus();
+        let mut group_exited = false;
         let mut auto_reap_wqs = (Handle::INVALID, Handle::INVALID);
         let mut auto_reap_sh = Handle::INVALID;
         let mut auto_reaped = false;
@@ -737,9 +778,10 @@ impl TaskTables {
         let last_in_group = {
             let mut pt_guard = self.process_tree_lock.write();
 
-            // Step 1: Drain task-directed signals and unlink task from ThreadGroup under
-            // ProcessTree (70) -> ThreadGroupSignal (80), then drop ThreadGroupSignal!
-            let (remaining, group_exiting_status) =
+            // Step 1: Drain task-directed signals, decide group-stop participation, and
+            // unlink task from ThreadGroup under ProcessTree (70) -> ThreadGroupSignal (80),
+            // then drop ThreadGroupSignal!
+            let (remaining, group_exiting_status, stop_completed_sig) =
                 if let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
                     if let Ok(mut pending) = self
                         .task_pending
@@ -766,6 +808,23 @@ impl TaskTables {
                         ) = pending;
                     }
 
+                    let was_stop_pending = if let Ok(&flags) = self
+                        .task_stop_pending
+                        .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, task)
+                    {
+                        if flags != 0 {
+                            *self.task_stop_pending.write(
+                                &mut tg_guard,
+                                &self.task_tg_owner,
+                                &self.tasks,
+                                task,
+                            ) = 0;
+                        }
+                        (flags & TASK_STOP_PENDING) != 0
+                    } else {
+                        false
+                    };
+
                     let mut list = *tg_guard.read(&self.tg_tasks);
                     if self.task_tg_owner.owner_of(&self.tasks, task) == Some(tg) {
                         self.retire_task_cpu(task, tg);
@@ -783,15 +842,35 @@ impl TaskTables {
                     if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
                         a.live_tasks.store(remaining, Ordering::Release);
                     }
+                    let mut stop_completed_sig = None;
+                    if remaining > 0 && was_stop_pending {
+                        let st = tg_guard.write(&self.tg_sig_state);
+                        if st.stopped & GROUP_STOPPED != 0
+                            && st.exiting == 0
+                            && !st.exec_task.is_valid()
+                        {
+                            let left = st.stopped >> GROUP_STOP_COUNT_SHIFT;
+                            if left > 0 {
+                                st.stopped -= 1 << GROUP_STOP_COUNT_SHIFT;
+                                if left == 1 {
+                                    stop_completed_sig = Some(st.stop_signal);
+                                }
+                            }
+                        }
+                    }
                     let sig_st = *tg_guard.read(&self.tg_sig_state);
                     let group_st = if sig_st.exiting != 0 {
                         Some(sig_st.exit_status)
                     } else {
+                        // Linux `exit_signals`: a group signal this thread was offered and has
+                        // not taken goes to another sleeper. A sender holds the same lock.
+                        let stranded = sig_st.pending.pending_mask().0 & unblocked;
+                        self.offer_group_pending(&tg_guard, task, stranded);
                         None
                     };
-                    (remaining, group_st)
+                    (remaining, group_st, stop_completed_sig)
                 } else {
-                    (0, None)
+                    (0, None, None)
                 };
             // Note: `tg_guard` (LockLevel::ThreadGroupSignal) is now DROPPED.
             // We hold ONLY LockLevel::ProcessTree (70).
@@ -852,16 +931,13 @@ impl TaskTables {
                     self.tg_lifecycle
                         .write_with(&mut pt_guard, &self.thread_groups, tg)
                 {
+                    // Linux `do_group_exit`: the first recorded group status is the
+                    // process's, whatever its last thread exits with.
+                    group_exited = lc.wait_status_explicit != 0 || group_exiting_status.is_some();
                     if lc.wait_status_explicit != 0 {
                         final_wstatus = lc.wait_status;
-                    } else if let Some(ge_code) = group_exiting_status {
-                        // Respect status from legacy `initiate_group_exit(tg, code)` if called.
-                        final_wstatus = match status {
-                            ExitStatus::Signaled { .. } | ExitStatus::RawWstatus(_) => {
-                                status.to_wstatus()
-                            }
-                            ExitStatus::Normal(_) => wstatus_exited(ge_code),
-                        };
+                    } else if let Some(group_status) = group_exiting_status {
+                        final_wstatus = group_exit_wstatus(group_status);
                         lc.wait_status = final_wstatus;
                     } else {
                         final_wstatus = status.to_wstatus();
@@ -1006,6 +1082,10 @@ impl TaskTables {
                 }
                 true
             } else {
+                if let Some(stop_sig) = stop_completed_sig {
+                    parent_stop_notify =
+                        self.record_group_stop_report_locked(&mut pt_guard, tg, stop_sig, thread);
+                }
                 false
             }
         };
@@ -1014,6 +1094,7 @@ impl TaskTables {
         for item in items_to_free {
             let _ = self.signal_items.free(thread, item);
         }
+        self.remove_fp_ext_state_by_handle(task);
         let _ = self.tasks.free(thread, task);
 
         if auto_reaped {
@@ -1040,6 +1121,12 @@ impl TaskTables {
         if let Some((parent_tg, sig, info)) = parent_sig_notify {
             let _ = self.queue_group_signal(parent_tg, sig, info, thread);
         }
+        if let Some((parent_tg, child_tgid, stop_sig)) = parent_stop_notify
+            && !self.parent_has_nocldstop(parent_tg, thread)
+        {
+            let info = make_sigchld_info(SIGCHLD, child_tgid, CLD_STOPPED, stop_sig);
+            let _ = self.queue_group_signal(parent_tg, SIGCHLD, info, thread);
+        }
         let orphaned_pgrp_signaled = !orphaned_pgrps_to_kill.is_empty();
         for pgid in orphaned_pgrps_to_kill {
             self.kill_orphaned_pgrp(pgid, thread);
@@ -1064,6 +1151,7 @@ impl TaskTables {
             robust_list_len,
             was_last_in_group: last_in_group,
             wait_status: final_wstatus,
+            group_exited,
             orphaned_pgrp_signaled,
             exitkill_signaled,
         }
@@ -1802,7 +1890,8 @@ impl TaskTables {
     /// stops the group ([`GroupStop::Started`]); the others join it. The parent is
     /// told once every thread has stopped (Linux `do_signal_stop`). With
     /// `dequeued`, a `SIGCONT` generated since the stop signal was dequeued
-    /// cancels the stop ([`GroupStop::Cancelled`]).
+    /// cancels the stop ([`GroupStop::Cancelled`]). A group that is exiting or
+    /// de-threading for `execve` does not stop.
     pub fn enter_group_stop(
         &self,
         tg: Handle<ThreadGroup>,
@@ -1810,89 +1899,152 @@ impl TaskTables {
         dequeued: bool,
         thread: &RegisteredThread,
     ) -> GroupStop {
-        self.group_stop_step(tg, Some((stop_sig, dequeued)), thread)
+        self.group_stop_step(tg, stop_sig, dequeued, None, thread)
     }
 
-    /// An exiting thread of `tg` no longer holds up the report of a group stop.
-    pub fn exit_group_stop(&self, tg: Handle<ThreadGroup>, thread: &RegisteredThread) {
-        let _ = self.group_stop_step(tg, None, thread);
+    /// [`Self::enter_group_stop`] by `task`, a thread of `tg`: when it starts the
+    /// stop, every other thread is marked `TASK_STOP_PENDING` and gets its
+    /// synthetic `SIGSTOP` under the same hold of the signal lock, so a `SIGCONT`
+    /// either precedes the stop or cancels all of it.
+    pub fn enter_task_group_stop(
+        &self,
+        tg: Handle<ThreadGroup>,
+        task: Handle<Task>,
+        stop_sig: i32,
+        dequeued: bool,
+        thread: &RegisteredThread,
+    ) -> GroupStop {
+        self.group_stop_step(tg, stop_sig, dequeued, Some(task), thread)
+    }
+
+    fn record_group_stop_report_locked(
+        &self,
+        pt_guard: &mut GlobalWriteGuard<'_>,
+        tg: Handle<ThreadGroup>,
+        stop_sig: i32,
+        thread: &RegisteredThread,
+    ) -> Option<(Handle<ThreadGroup>, u32, i32)> {
+        let links = *self.tg_tree.read_with(pt_guard, &self.thread_groups, tg)?;
+        let child_tgid = {
+            let lc = self
+                .tg_lifecycle
+                .write_with(pt_guard, &self.thread_groups, tg)?;
+            if lc.state != PROC_STATE_ALIVE {
+                return None;
+            }
+            lc.stop_signal = stop_sig;
+            lc.wait_event_flags =
+                (lc.wait_event_flags & !WAIT_EVENT_CONTINUED) | WAIT_EVENT_STOPPED;
+            lc.tgid
+        };
+        let tracer = self.ptrace_tracer(tg);
+        let target = if tracer.is_valid() {
+            tracer
+        } else {
+            links.parent
+        };
+        self.notify_parent_wait_queue_locked(pt_guard, target, thread)
+            .then_some((target, child_tgid, stop_sig))
     }
 
     fn group_stop_step(
         &self,
         tg: Handle<ThreadGroup>,
-        enter: Option<(i32, bool)>,
+        stop_sig: i32,
+        dequeued: bool,
+        task: Option<Handle<Task>>,
         thread: &RegisteredThread,
     ) -> GroupStop {
         let one = 1 << GROUP_STOP_COUNT_SHIFT;
-        let (outcome, notify, stop_sig) = {
+        let (outcome, notify) = {
             let mut pt_guard = self.process_tree_lock.write();
-            let Some(links) = self
+            if self
                 .tg_tree
                 .read_with(&pt_guard, &self.thread_groups, tg)
-                .copied()
-            else {
+                .is_none()
+            {
                 return GroupStop::Cancelled;
-            };
-            let (outcome, report, stop_sig) = {
+            }
+            let (outcome, report, reported_sig) = {
                 let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
                     return GroupStop::Cancelled;
                 };
-                let others = tg_guard.read(&self.tg_tasks).len().saturating_sub(1);
-                let st = tg_guard.write(&self.tg_sig_state);
-                match enter {
-                    _ if st.stopped & GROUP_STOPPED != 0 => {
+                let (exiting, exec_active, stopped, cur_stop_sig) = {
+                    let st = tg_guard.read(&self.tg_sig_state);
+                    (
+                        st.exiting,
+                        st.exec_task.is_valid(),
+                        st.stopped,
+                        st.stop_signal,
+                    )
+                };
+                if exiting != 0 || exec_active {
+                    return GroupStop::Cancelled;
+                }
+                if stopped & GROUP_STOPPED != 0 {
+                    let counted = if let Some(t) = task {
+                        if let Ok(&flags) = self.task_stop_pending.try_read_from_write(
+                            &tg_guard,
+                            &self.task_tg_owner,
+                            &self.tasks,
+                            t,
+                        ) {
+                            if (flags & TASK_STOP_PENDING) != 0 {
+                                // Clear only `TASK_STOP_PENDING`: if the sibling joined the
+                                // active stop without first dequeuing its synthetic `SIGSTOP`,
+                                // `TASK_STOP_SYNTH_SIGSTOP` must stay set so a later
+                                // `PTRACE_CONT` / `PTRACE_DETACH` still discards it.
+                                *self.task_stop_pending.write(
+                                    &mut tg_guard,
+                                    &self.task_tg_owner,
+                                    &self.tasks,
+                                    t,
+                                ) = flags & !TASK_STOP_PENDING;
+                            }
+                            (flags & TASK_STOP_PENDING) != 0
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    let report = if counted {
+                        let st = tg_guard.write(&self.tg_sig_state);
                         let left = st.stopped >> GROUP_STOP_COUNT_SHIFT;
                         if left > 0 {
                             st.stopped -= one;
                         }
-                        (GroupStop::Joined, left == 1, st.stop_signal)
-                    }
-                    None => return GroupStop::Cancelled,
-                    Some((_, true)) if st.stopped & GROUP_STOP_DEQUEUED == 0 => {
-                        return GroupStop::Cancelled;
-                    }
-                    Some((sig, _)) => {
-                        st.stopped = GROUP_STOPPED | (others << GROUP_STOP_COUNT_SHIFT);
-                        st.stop_signal = sig;
-                        (GroupStop::Started, others == 0, sig)
-                    }
+                        left == 1
+                    } else {
+                        false
+                    };
+                    (GroupStop::Joined, report, cur_stop_sig)
+                } else if dequeued && stopped & GROUP_STOP_DEQUEUED == 0 {
+                    return GroupStop::Cancelled;
+                } else {
+                    let others = if let Some(t) = task {
+                        self.stop_other_threads_locked(&mut tg_guard, t)
+                    } else {
+                        tg_guard.read(&self.tg_tasks).len().saturating_sub(1)
+                    };
+                    let st = tg_guard.write(&self.tg_sig_state);
+                    st.stopped = GROUP_STOPPED | (others << GROUP_STOP_COUNT_SHIFT);
+                    st.stop_signal = stop_sig;
+                    (GroupStop::Started, others == 0, stop_sig)
                 }
             };
             if !report {
                 return outcome;
             }
-            let child_tgid = {
-                let Some(lc) = self
-                    .tg_lifecycle
-                    .write_with(&mut pt_guard, &self.thread_groups, tg)
-                else {
-                    return outcome;
-                };
-                if lc.state != PROC_STATE_ALIVE {
-                    return outcome;
-                }
-                lc.stop_signal = stop_sig;
-                lc.wait_event_flags =
-                    (lc.wait_event_flags & !WAIT_EVENT_CONTINUED) | WAIT_EVENT_STOPPED;
-                lc.tgid
-            };
-            let tracer = self.ptrace_tracer(tg);
-            let target = if tracer.is_valid() {
-                tracer
-            } else {
-                links.parent
-            };
-            let notify = self
-                .notify_parent_wait_queue_locked(&pt_guard, target, thread)
-                .then_some((target, child_tgid));
-            (outcome, notify, stop_sig)
+            let notify =
+                self.record_group_stop_report_locked(&mut pt_guard, tg, reported_sig, thread);
+            (outcome, notify)
         };
 
-        if let Some((parent_tg, child_tgid)) = notify
+        if let Some((parent_tg, child_tgid, reported_sig)) = notify
             && !self.parent_has_nocldstop(parent_tg, thread)
         {
-            let info = make_sigchld_info(SIGCHLD, child_tgid, CLD_STOPPED, stop_sig);
+            let info = make_sigchld_info(SIGCHLD, child_tgid, CLD_STOPPED, reported_sig);
             let _ = self.queue_group_signal(parent_tg, SIGCHLD, info, thread);
         }
         outcome
@@ -1910,6 +2062,7 @@ impl TaskTables {
                 let prev = st.stopped & GROUP_STOPPED != 0;
                 st.stopped = 0;
                 st.stop_signal = 0;
+                self.clear_group_stop_pending_locked(&mut tg_guard, false);
                 prev
             });
         if was_stopped {
@@ -2704,42 +2857,55 @@ impl TaskTables {
                 st.stop_event = 0;
             }
         }
-        if sig != 0 {
-            let _ = self.queue_group_signal(target, sig, SigInfo::default(), thread);
+        if sig == SIGCONT {
+            let _ = self.queue_tracer_signal(target, sig, thread);
+            self.ptrace_resume_group(target);
+        } else {
+            let tasks_to_wake = self.ptrace_clear_group_stop(target);
+            if sig != 0 {
+                let _ = self.queue_tracer_signal(target, sig, thread);
+            }
+            for t in tasks_to_wake {
+                self.waiters.wake_event(t);
+            }
         }
-        self.ptrace_resume_group(target);
         Ok(())
+    }
+
+    /// Clear a ptrace-stopped group's stop state, per-task stop-participation
+    /// marks, and synthetic sibling `SIGSTOP`s without waking the threads yet.
+    fn ptrace_clear_group_stop(&self, tg: Handle<ThreadGroup>) -> Vec<Handle<Task>> {
+        let mut pt_guard = self.process_tree_lock.write();
+        if let Some(lc) = self
+            .tg_lifecycle
+            .write_with(&mut pt_guard, &self.thread_groups, tg)
+        {
+            lc.stop_signal = 0;
+            lc.wait_event_flags &= !WAIT_EVENT_STOPPED;
+        }
+        if let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
+            let st = tg_guard.write(&self.tg_sig_state);
+            st.stopped = 0;
+            st.stop_signal = 0;
+            self.clear_group_stop_pending_locked(&mut tg_guard, true);
+            let mut v = Vec::new();
+            let mut cur = tg_guard.read(&self.tg_tasks).head;
+            while cur.is_valid() {
+                v.push(cur);
+                cur = self
+                    .task_tg_links
+                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                    .map_or(Handle::INVALID, |l| l.next);
+            }
+            v
+        } else {
+            Vec::new()
+        }
     }
 
     /// Resume a ptrace-stopped group without emitting a `WCONTINUED` event.
     pub(crate) fn ptrace_resume_group(&self, tg: Handle<ThreadGroup>) {
-        let tasks_to_wake = {
-            let mut pt_guard = self.process_tree_lock.write();
-            if let Some(lc) = self
-                .tg_lifecycle
-                .write_with(&mut pt_guard, &self.thread_groups, tg)
-            {
-                lc.stop_signal = 0;
-                lc.wait_event_flags &= !WAIT_EVENT_STOPPED;
-            }
-            if let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) {
-                let st = tg_guard.write(&self.tg_sig_state);
-                st.stopped = 0;
-                st.stop_signal = 0;
-                let mut v = Vec::new();
-                let mut cur = tg_guard.read(&self.tg_tasks).head;
-                while cur.is_valid() {
-                    v.push(cur);
-                    cur = self
-                        .task_tg_links
-                        .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
-                        .map_or(Handle::INVALID, |l| l.next);
-                }
-                v
-            } else {
-                Vec::new()
-            }
-        };
+        let tasks_to_wake = self.ptrace_clear_group_stop(tg);
         for t in tasks_to_wake {
             self.waiters.wake_event(t);
         }

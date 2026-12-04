@@ -93,6 +93,8 @@ fn build_requests(
             AffinityHint::default()
         };
         let req = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
@@ -111,6 +113,10 @@ fn build_requests(
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         let mut b_req = BatchPlacementRequest::new(JobId::new(0, i as u64 + 1), req);
         if i % 16 == 0 {

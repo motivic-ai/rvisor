@@ -315,7 +315,6 @@ pub enum IngressResolveError {
 pub struct ServiceSpec {
     pub service_id: String,
     pub tenant_id: TenantId,
-    pub network_id: u64,
     pub exposure: ExposureMode,
     /// Single-label wildcard hostname (`<label>.<apps_domain>`) for `SharedProxy`/`DedicatedUrl`,
     /// or `None` if exposed exclusively via `PublicIpv6`.
@@ -331,7 +330,6 @@ pub struct ServiceSpec {
 pub struct ResolvedService {
     pub service_id: String,
     pub tenant_id: TenantId,
-    pub network_id: u64,
     pub exposure: ExposureMode,
     pub matched_hostname: String,
     pub is_custom_domain: bool,
@@ -410,7 +408,6 @@ impl InMemoryIngressDirectory {
         let pool = Arc::new(ServicePool::new(
             spec.service_id.clone(),
             spec.tenant_id,
-            spec.network_id,
             spec.policy.clone(),
             spec.scale_from_zero,
         ));
@@ -607,7 +604,6 @@ impl IngressDirectory for InMemoryIngressDirectory {
             return Ok(ResolvedService {
                 service_id: svc.spec.service_id.clone(),
                 tenant_id: svc.spec.tenant_id,
-                network_id: svc.spec.network_id,
                 exposure: svc.spec.exposure,
                 matched_hostname: normalized,
                 is_custom_domain: false,
@@ -626,7 +622,6 @@ impl IngressDirectory for InMemoryIngressDirectory {
                     Ok(ResolvedService {
                         service_id: svc.spec.service_id.clone(),
                         tenant_id: svc.spec.tenant_id,
-                        network_id: svc.spec.network_id,
                         exposure: ExposureMode::DedicatedUrl,
                         matched_hostname: normalized,
                         is_custom_domain: true,
@@ -1104,7 +1099,6 @@ struct CachedHashRing {
 pub struct ServicePool {
     service_id: String,
     tenant_id: TenantId,
-    network_id: u64,
     created_at: Instant,
     policy: RwLock<BalancingPolicy>,
     scale_from_zero: AtomicBool,
@@ -1120,14 +1114,12 @@ impl ServicePool {
     pub fn new(
         service_id: String,
         tenant_id: TenantId,
-        network_id: u64,
         policy: BalancingPolicy,
         scale_from_zero: bool,
     ) -> Self {
         Self {
             service_id,
             tenant_id,
-            network_id,
             created_at: Instant::now(),
             policy: RwLock::new(policy),
             scale_from_zero: AtomicBool::new(scale_from_zero),
@@ -1150,10 +1142,6 @@ impl ServicePool {
 
     pub const fn tenant_id(&self) -> TenantId {
         self.tenant_id
-    }
-
-    pub const fn network_id(&self) -> u64 {
-        self.network_id
     }
 
     pub fn policy(&self) -> BalancingPolicy {
@@ -1462,6 +1450,17 @@ impl ServicePool {
             .unwrap()
             .iter()
             .map(|r| (r.replica_id, r.in_flight(), r.state()))
+            .collect()
+    }
+
+    /// Snapshot `(replica_id, addr)` for every currently eligible (Active & Healthy) replica.
+    pub fn eligible_replicas(&self) -> Vec<(JobId, SocketAddr)> {
+        self.replicas
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|r| r.is_eligible())
+            .map(|r| (r.replica_id, r.addr))
             .collect()
     }
 
@@ -1781,11 +1780,21 @@ impl ReplicaWakeup for NoopReplicaWakeup {
     }
 }
 
+/// Default upper bound on a cold-start hold when no periodic load reporter is running
+/// (the single wake post's demand entry at the control plane lives at most 60 s).
+pub const DEFAULT_MAX_COLD_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default upper bound on a cold-start hold when a periodic [`crate::load_report::LoadReporter`]
+/// is running and refreshes demand every period.
+pub const DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER: Duration = Duration::from_secs(600);
+
 /// Bounds and timeouts protecting the proxy against DoS while holding scale-from-zero bytes.
 #[derive(Clone, Debug)]
 pub struct ScaleFromZeroConfig {
     pub cold_start_timeout: Duration,
-    /// Tracks the control plane's blocking wake limit and rises when the edge stops using the blocking answer (#1375).
+    /// Upper bound on how long a request may be held waiting for a cold start. Defaults to 60 s
+    /// without a periodic load reporter ([`DEFAULT_MAX_COLD_START_TIMEOUT`]) and 600 s with one
+    /// ([`ScaleFromZeroConfig::with_load_reporter`], [`DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER`]).
     pub max_cold_start_timeout: Duration,
     pub max_held_connections_per_service: usize,
     pub max_held_per_service_cap: usize,
@@ -1794,11 +1803,22 @@ pub struct ScaleFromZeroConfig {
     pub max_in_flight_demand_updates: usize,
 }
 
+impl ScaleFromZeroConfig {
+    /// Default configuration when a periodic [`crate::load_report::LoadReporter`] is running to
+    /// refresh demand while requests are held (`max_cold_start_timeout` = 600 s).
+    pub fn with_load_reporter() -> Self {
+        Self {
+            max_cold_start_timeout: DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for ScaleFromZeroConfig {
     fn default() -> Self {
         Self {
             cold_start_timeout: Duration::from_secs(5),
-            max_cold_start_timeout: Duration::from_secs(60),
+            max_cold_start_timeout: DEFAULT_MAX_COLD_START_TIMEOUT,
             max_held_connections_per_service: 128,
             max_held_per_service_cap: 1024,
             max_held_connections_global: 4096,
@@ -1960,6 +1980,12 @@ impl ScaleFromZeroCoordinator {
             global_held_conns: st.global_held_conns,
             global_held_bytes: st.global_held_bytes,
         }
+    }
+
+    /// Return the number of requests currently held for `service_id`.
+    pub fn held_count(&self, service_id: &str) -> usize {
+        let st = self.inner.state.lock().unwrap();
+        st.services.get(service_id).map_or(0, |s| s.held)
     }
 
     pub fn demand_update_failures(&self) -> u64 {
@@ -3711,7 +3737,6 @@ mod tests {
         let pool = Arc::new(ServicePool::new(
             "svc-rewake".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -3758,7 +3783,6 @@ mod tests {
         let cold_start_timeout = Duration::from_secs(10);
         let pool = Arc::new(ServicePool::new(
             "svc-sync-doubling".into(),
-            1,
             1,
             BalancingPolicy::LeastInFlight,
             true,
@@ -3828,7 +3852,6 @@ mod tests {
         let pool_err = Arc::new(ServicePool::new(
             "svc-sync-err".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -3882,7 +3905,6 @@ mod tests {
             let cold_start_timeout = Duration::from_secs(10);
             let pool = Arc::new(ServicePool::new(
                 "svc-async-doubling".into(),
-                1,
                 1,
                 BalancingPolicy::LeastInFlight,
                 true,
@@ -3965,7 +3987,6 @@ mod tests {
             // Demand-update failure on async path must not fail held waiters.
             let pool_err = Arc::new(ServicePool::new(
                 "svc-async-err".into(),
-                1,
                 1,
                 BalancingPolicy::LeastInFlight,
                 true,
@@ -4138,7 +4159,6 @@ mod tests {
             let pool = Arc::new(ServicePool::new(
                 "svc-late-fail".into(),
                 1,
-                1,
                 BalancingPolicy::LeastInFlight,
                 true,
             ));
@@ -4249,7 +4269,6 @@ mod tests {
             let pool = Arc::new(ServicePool::new(
                 "svc-late-empty".into(),
                 1,
-                1,
                 BalancingPolicy::LeastInFlight,
                 true,
             ));
@@ -4342,7 +4361,6 @@ mod tests {
             let pool = Arc::new(ServicePool::new(
                 "svc-stale-update".into(),
                 1,
-                1,
                 BalancingPolicy::LeastInFlight,
                 true,
             ));
@@ -4425,13 +4443,11 @@ mod tests {
             let pool_a = Arc::new(ServicePool::new(
                 "svc-bound-a".into(),
                 1,
-                1,
                 BalancingPolicy::LeastInFlight,
                 true,
             ));
             let pool_b = Arc::new(ServicePool::new(
                 "svc-bound-b".into(),
-                1,
                 1,
                 BalancingPolicy::LeastInFlight,
                 true,
@@ -4525,6 +4541,10 @@ mod tests {
     fn scale_from_zero_per_service_hold_settings_sync() {
         let default_cfg = ScaleFromZeroConfig::default();
         assert_eq!(default_cfg.max_cold_start_timeout, Duration::from_secs(60));
+        assert_eq!(
+            ScaleFromZeroConfig::with_load_reporter().max_cold_start_timeout,
+            Duration::from_secs(600)
+        );
         assert_eq!(default_cfg.max_held_per_service_cap, 1024);
         assert_eq!(default_cfg.max_held_connections_global, 4096);
 
@@ -4533,7 +4553,6 @@ mod tests {
         // 1. Pool hold_timeout shorter than edge default times out at its own value.
         let pool_to = Arc::new(ServicePool::new(
             "svc-sync-timeout".into(),
-            1,
             1,
             BalancingPolicy::LeastInFlight,
             true,
@@ -4572,7 +4591,6 @@ mod tests {
         //    and clamping bounds both pool values and edge defaults to max_cold_start_timeout.
         let pool = Arc::new(ServicePool::new(
             "svc-sync-settings".into(),
-            1,
             1,
             BalancingPolicy::LeastInFlight,
             true,
@@ -4652,7 +4670,6 @@ mod tests {
         let pool_cfg_clamp = Arc::new(ServicePool::new(
             "svc-cfg-clamp".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -4692,7 +4709,6 @@ mod tests {
         // 1. Pool max_held above max_held_per_service_cap is clamped to the cap.
         let pool = Arc::new(ServicePool::new(
             "svc-cap-pool".into(),
-            1,
             1,
             BalancingPolicy::LeastInFlight,
             true,
@@ -4742,7 +4758,6 @@ mod tests {
         let pool_def = Arc::new(ServicePool::new(
             "svc-cap-default".into(),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -4780,7 +4795,6 @@ mod tests {
     fn scale_from_zero_lowering_max_held_below_current_count_rejects_new_and_drains_existing() {
         let pool = Arc::new(ServicePool::new(
             "svc-lower-max-held".into(),
-            1,
             1,
             BalancingPolicy::LeastInFlight,
             true,
