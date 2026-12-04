@@ -1296,7 +1296,7 @@ fn machine_x86_64_guest_does_not_see_pmu_cpuid_leaves() {
         )
         .expect("set_boot_state");
 
-        let mut read_u32 = |label: &str| -> u32 {
+        let read_u32 = |label: &str| -> u32 {
             note(label.into());
             let VmExit::Pio {
                 port: 0x3f8,
