@@ -649,7 +649,7 @@ fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
     let mut lingering_sockets = Vec::new();
     while Instant::now() < cleanup_deadline {
         lingering_pids = collect_descendant_pids(worker.pid());
-        lingering_sockets = find_leftover_sockets(&tmp.0);
+        lingering_sockets = find_leftover_sockets(tmp.path());
         if lingering_pids.is_empty() && lingering_sockets.is_empty() {
             break;
         }
