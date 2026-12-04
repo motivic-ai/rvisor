@@ -36,14 +36,12 @@ mod schema;
 mod upgrade;
 pub mod wire;
 
-pub(crate) use decode::{
-    ParsedChunkDelta, ParsedColDelta, ParsedDelta, ParsedPageRef, parse_delta,
-};
+pub(crate) use decode::{ParsedDelta, parse_delta};
 pub(crate) use dirty::query_region_dirty_pages;
 pub use dirty::{ChunkFreeState, ColumnDirtyPages, DirtyPageSlice, TableDirtySnapshot};
 pub(crate) use encode::{
-    DeltaChunkInput, FullChunkInput, align_up, checked_align_up, encode_delta_image,
-    encode_full_image, is_all_zero,
+    DeltaChunkInput, FullChunkInput, checked_align_up, encode_delta_image, encode_full_image,
+    is_all_zero,
 };
 pub use layout::{
     BaseChunkPlacement, DeltaChunkMode, SnapshotImageKind, TableBaseLayout, TableSnapshotInfo,
