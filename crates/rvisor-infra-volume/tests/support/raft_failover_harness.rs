@@ -1,11 +1,9 @@
 //! Shared 3-node Raft volume cluster & failover harness.
 
 use std::collections::HashMap;
-use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,28 +27,20 @@ pub const CATCHUP_TIMEOUT: Duration = Duration::from_secs(15);
 // Isolation & RAII guards
 // ---------------------------------------------------------------------------
 
-pub struct TempDirGuard(PathBuf);
+pub struct TempDirGuard(tempfile::TempDir);
 
 impl TempDirGuard {
     pub fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-raft-vol-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-raft-vol-{label}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

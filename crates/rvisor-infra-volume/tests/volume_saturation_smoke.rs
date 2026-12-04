@@ -14,7 +14,6 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use rvisor_blob::{BlobError, BlobStore, LocalDirStore};
@@ -49,35 +48,15 @@ fn open_tcp_mount(
     open_tcp_mount_with_store(addr, store, volume_id, job_id, false)
 }
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-volsat-smoke-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-volsat-smoke-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct InProcessVolumeServer {
-    _tmp: TempDir,
+    _tmp: tempfile::TempDir,
     blob_dir: PathBuf,
     service: Arc<VolumeService>,
     _server: VolumeServerHandle,
@@ -87,7 +66,7 @@ struct InProcessVolumeServer {
 
 impl InProcessVolumeServer {
     fn start(label: &str, volume_id: u64) -> Self {
-        let tmp = TempDir::new(label);
+        let tmp = temp_dir(label);
         let blob_dir = tmp.path().join("blobs");
         let wal_dir = tmp.path().join("wal");
         fs::create_dir_all(&blob_dir).expect("create blob dir");

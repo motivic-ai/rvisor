@@ -1,8 +1,8 @@
 //! Shared live-move session handoff harness.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -24,28 +24,20 @@ use rvisor_worker_pager::{PagerError, SocketVolumeRelayBackend, VolumeRelayBacke
 // RAII Test Harness: TempDir, Blob Adapter, Ring+Socket Relay, VolumeServer
 // ---------------------------------------------------------------------------
 
-pub struct TempDir(PathBuf);
+pub struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vol-live-move-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self(path)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-vol-live-move-{label}-"))
+                .tempdir()
+                .expect("create unique temp dir"),
+        )
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

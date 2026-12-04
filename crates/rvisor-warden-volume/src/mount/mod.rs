@@ -14,8 +14,8 @@ mod recall_state;
 mod snapshot;
 
 use std::sync::{Condvar, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use rvisor_common::clock::{Clock, SystemClock};
 use rvisor_protocol::{JobId, PlacementEpoch};
 
 use crate::cache::{InodeCacheEntry, VolumeCacheState};
@@ -396,10 +396,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 }
 
 pub(super) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemClock.now_unix_ms()
 }
 
 pub(super) fn placeholder_regular_attr(inode: InodeId) -> InodeAttr {

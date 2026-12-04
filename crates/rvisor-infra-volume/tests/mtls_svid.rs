@@ -2,11 +2,8 @@
 
 //! End-to-end TLS 1.3 mTLS X.509-SVID integration tests for `rvisor-infra-volume` (`RVVM`).
 
-use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustls_pki_types::ServerName;
@@ -27,32 +24,14 @@ const TRUST_DOMAIN: &str = "rvisor.internal";
 const REGION: &str = "us-west-2";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vol-mtls-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &PathBuf {
-        &self.0
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vol-mtls-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn make_service(dir: &TempDir) -> Arc<VolumeService> {
+fn make_service(dir: &tempfile::TempDir) -> Arc<VolumeService> {
     let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open blob store"));
     let log = Arc::new(LocalWalVolumeLog::open(dir.path().join("state")).expect("open wal"));
     let clock = Arc::new(ManualClock::new(1_000));
@@ -86,7 +65,7 @@ fn new_authority(now: i64) -> TwoLoopAuthority {
 
 #[test]
 fn volume_mtls_handshake_and_rpc_roundtrip() {
-    let dir = TempDir::new("roundtrip");
+    let dir = temp_dir("roundtrip");
     let now = now_unix_secs();
     let authority = new_authority(now);
     let trust_bundle: TrustBundleStore = authority.trust_bundle_store();
@@ -192,7 +171,7 @@ fn volume_mtls_handshake_and_rpc_roundtrip() {
 
 #[test]
 fn volume_mtls_rejects_unauthorized_peer_untrusted_ca_and_plaintext() {
-    let dir = TempDir::new("reject");
+    let dir = temp_dir("reject");
     let now = now_unix_secs();
     let authority = new_authority(now);
     let trust_bundle = authority.trust_bundle_store();
@@ -299,7 +278,7 @@ fn volume_mtls_rejects_unauthorized_peer_untrusted_ca_and_plaintext() {
 
 #[test]
 fn volume_mtls_zero_downtime_leaf_and_ca_rotation() {
-    let dir = TempDir::new("rotation");
+    let dir = temp_dir("rotation");
     let now = now_unix_secs();
     let mut authority = new_authority(now);
     let trust_bundle = authority.trust_bundle_store();

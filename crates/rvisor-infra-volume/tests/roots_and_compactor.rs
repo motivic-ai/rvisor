@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -19,30 +17,11 @@ use rvisor_infra_volume::{
 };
 use rvisor_protocol::{BlobId, JobId, PlacementEpoch};
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-vol-{prefix}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vol-{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn open_service(dir: &Path) -> (Arc<VolumeService>, Arc<LocalDirStore>) {
@@ -122,7 +101,7 @@ fn create_file(svc: &VolumeService, sess: u64, seq: u64, parent: u64, name: &str
 
 #[test]
 fn query_all_gc_roots_empty_and_invalid_limits() {
-    let dir = TempDir::new("gc-empty");
+    let dir = temp_dir("gc-empty");
     let (svc, _store) = open_service(dir.path());
 
     let (roots, has_more) = svc.all_gc_roots_page(None, 16).expect("empty query");
@@ -141,7 +120,7 @@ fn query_all_gc_roots_empty_and_invalid_limits() {
 
 #[test]
 fn query_all_gc_roots_multi_volume_snapshots_tails_dedup_and_pagination() {
-    let dir = TempDir::new("gc-multi");
+    let dir = temp_dir("gc-multi");
     let (svc, store) = open_service(dir.path());
 
     // Volume 1: create file, write shared blob + unique blob, take snapshot, write another unflushed tail.
@@ -474,7 +453,7 @@ fn query_all_gc_roots_client_rejects_malformed_server_pages() {
 
 #[test]
 fn compactor_coalesces_fragmented_file_and_preserves_snapshots() {
-    let dir = TempDir::new("compact-snap");
+    let dir = temp_dir("compact-snap");
     let (svc, store) = open_service(dir.path());
     svc.create_volume(10, default_vol_cfg()).unwrap();
 
@@ -602,7 +581,7 @@ fn compactor_coalesces_fragmented_file_and_preserves_snapshots() {
 
 #[test]
 fn compactor_skips_safely_on_concurrent_write_race() {
-    let dir = TempDir::new("compact-race");
+    let dir = temp_dir("compact-race");
     let (svc, store) = open_service(dir.path());
     svc.create_volume(20, default_vol_cfg()).unwrap();
 
@@ -700,7 +679,7 @@ fn compactor_skips_safely_on_concurrent_write_race() {
 
 #[test]
 fn compactor_traverses_deep_directory_tree_iteratively() {
-    let dir = TempDir::new("compact-deep");
+    let dir = temp_dir("compact-deep");
     let (svc, store) = open_service(dir.path());
     svc.create_volume(30, default_vol_cfg()).unwrap();
 
@@ -803,7 +782,7 @@ fn compactor_traverses_deep_directory_tree_iteratively() {
 
 #[test]
 fn compactor_preserves_sparse_holes_and_respects_blob_cap() {
-    let dir = TempDir::new("compact-sparse");
+    let dir = temp_dir("compact-sparse");
     let (svc, store) = open_service(dir.path());
     svc.create_volume(40, default_vol_cfg()).unwrap();
 

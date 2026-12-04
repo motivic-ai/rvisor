@@ -1,14 +1,14 @@
 //! Framed binary wire server and client for `rvisor-infra-volume` over TCP and Unix domain sockets.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -80,37 +80,15 @@ impl fmt::Display for BoundAddress {
 /// Atomically write an address string (plus trailing newline) to `path` via a unique temp file
 /// and `sync_all` + `rename`, so external launchers never observe partial files.
 pub fn write_addr_file(path: &Path, addr: &str) -> Result<(), VolumeError> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let pid = std::process::id();
-    let tmp = loop {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".addr.tmp-{pid}-{n}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut f) => {
-                if let Err(e) = writeln!(f, "{addr}").and_then(|()| f.sync_all()) {
-                    drop(f);
-                    let _ = fs::remove_file(&candidate);
-                    return Err(VolumeError::Io(e));
-                }
-                break candidate;
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(VolumeError::Io(e)),
-        }
-    };
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(VolumeError::Io(e));
+    if let Ok(sock_addr) = addr.parse::<SocketAddr>() {
+        rvisor_common::fs::write_addr_file(path, sock_addr)?;
+    } else {
+        rvisor_common::fs::atomic_write_file(path, format!("{addr}\n").as_bytes())?;
     }
     Ok(())
 }

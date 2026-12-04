@@ -13,11 +13,8 @@
 //! ```
 
 use std::collections::HashSet;
-use std::fs;
 use std::hint::black_box;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rvisor_blob::{BlobSlice, BlobStore, LocalDirStore};
@@ -33,26 +30,11 @@ const PAGES_PER_FILE: usize = 64;
 const PAGE_BYTES: usize = 4096;
 const TRIALS: usize = 3;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-vol-bench-{prefix}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vol-bench-{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn call(svc: &VolumeService, session_id: u64, seq: u64, request: VolumeRequest) -> VolumeResponse {
@@ -119,9 +101,9 @@ fn max_f64(values: &[f64]) -> f64 {
 }
 
 fn run_trial(trial: usize) -> (f64, f64, f64) {
-    let dir = TempDir::new("extent-compaction");
-    let store = Arc::new(LocalDirStore::open(dir.path.join("blobs")).expect("open blob store"));
-    let log = Arc::new(LocalWalVolumeLog::open(dir.path.join("wal")).expect("open wal"));
+    let dir = temp_dir("extent-compaction");
+    let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open blob store"));
+    let log = Arc::new(LocalWalVolumeLog::open(dir.path().join("wal")).expect("open wal"));
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let svc = VolumeService::open(
         store.clone(),

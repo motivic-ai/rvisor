@@ -1,4 +1,4 @@
-//! External object-storage bucket abstraction for lazy bucket-backed volumes (`V5`).
+//! External object-storage bucket abstraction for lazy bucket-backed volumes.
 //!
 //! Objects imported from versioned buckets are pinned by `ExternalPin::VersionId`; objects
 //! imported from unversioned buckets are pinned by `ExternalPin::ETag`. Any ranged read whose

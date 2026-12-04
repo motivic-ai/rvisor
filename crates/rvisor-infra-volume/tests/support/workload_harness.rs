@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -37,34 +37,29 @@ pub const RVVM_MSG_REQUEST: u16 = 3;
 // RAII Temporary Directory & Full-Stack Harness
 // ---------------------------------------------------------------------------
 
-pub struct TempDir {
-    pub path: PathBuf,
-}
+pub struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
-        Self::under(std::env::temp_dir(), label)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-v7-bench-{label}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
 
     pub fn under(base: impl AsRef<Path>, label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = base.as_ref().join(format!(
-            "rvisor-v7-bench-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-v7-bench-{label}-"))
+                .tempdir_in(base.as_ref())
+                .expect("create temp dir"),
+        )
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        self.0.path()
     }
 }
 

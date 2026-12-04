@@ -3,12 +3,9 @@
 //! M8 (U6) protocol version `N` / `N-1` negotiation regression tests for `RVVM`
 //! (`rvisor-infra-volume`).
 
-use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rvisor_blob::LocalDirStore;
@@ -20,26 +17,11 @@ use rvisor_infra_volume::{
 };
 use rvisor_protocol::WireError;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vol-compat-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vol-compat-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[test]
@@ -167,9 +149,9 @@ fn rvvm_version_window_and_frame_codec_boundaries() {
 
 #[test]
 fn rvvm_live_server_negotiation_rejects_incompatible_versions_and_stays_healthy() {
-    let tmp = TempDir::new("live-server");
-    let store = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).expect("open blob store"));
-    let log = Arc::new(LocalWalVolumeLog::open(tmp.0.join("wal")).expect("open wal"));
+    let tmp = temp_dir("live-server");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("open blob store"));
+    let log = Arc::new(LocalWalVolumeLog::open(tmp.path().join("wal")).expect("open wal"));
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let svc = Arc::new(
         VolumeService::open(store, log, clock, None, VolumeServiceConfig::default())

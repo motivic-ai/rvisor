@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -37,29 +36,11 @@ fn job(n: u64) -> JobId {
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const CATCHUP_TIMEOUT: Duration = Duration::from_secs(15);
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-vol-raft-sm-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vol-raft-sm-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct StatefulVolumeCluster {
@@ -67,12 +48,12 @@ struct StatefulVolumeCluster {
     addrs: HashMap<NodeId, SocketAddr>,
     nodes: HashMap<NodeId, Arc<RaftNode<VolumeRaftStateMachine>>>,
     blob_store: Arc<LocalDirStore>,
-    temp_dir: TempDirGuard,
+    temp_dir: tempfile::TempDir,
 }
 
 impl StatefulVolumeCluster {
     fn start(label: &str, count: usize, durability: WalDurability) -> Self {
-        let temp_dir = TempDirGuard::new(label);
+        let temp_dir = temp_dir(label);
         let blob_store = Arc::new(
             LocalDirStore::open(temp_dir.path().join("blobs")).expect("open shared LocalDirStore"),
         );
@@ -1344,24 +1325,9 @@ fn sync_from_log_retries_and_fails_closed_on_compaction_race() {
     assert!(standby.gc_roots(123).is_ok());
 }
 
-fn test_crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0x82F6_3B78;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
-
 fn resign_rvvr_snapshot(mut bytes: Vec<u8>) -> Vec<u8> {
     let body_len = bytes.len() - 4;
-    let crc = test_crc32c(&bytes[..body_len]);
+    let crc = rvisor_common::crc32c::crc32c(&bytes[..body_len]);
     bytes[body_len..].copy_from_slice(&crc.to_le_bytes());
     bytes
 }
@@ -1383,7 +1349,7 @@ fn build_empty_legacy_rvvr_snapshot(
         // volumes, active_sessions, fenced_sessions, pauses, recall_queues
         out.extend_from_slice(&0u32.to_le_bytes());
     }
-    let crc = test_crc32c(&out);
+    let crc = rvisor_common::crc32c::crc32c(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out
 }
@@ -1636,7 +1602,7 @@ fn snapshot_legacy_versions_refused_and_v7_validates_session_volume_and_tenant()
         );
 
         // Persist the legacy RVVR snapshot into a Raft state dir and confirm RaftNode::spawn refuses it.
-        let dir = TempDirGuard::new(&format!("v{legacy_ver}-snap-spawn"));
+        let dir = temp_dir(&format!("v{legacy_ver}-snap-spawn"));
         let raft_dir = dir.path().join("raft");
         let bound = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral().unwrap();
         let cluster_cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
@@ -1940,7 +1906,7 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
     // replicates to Follower Node 3, Node 3 stops immediately, stops ACKing appends, cannot be
     // elected or grant votes, and refuses restart.
     {
-        let tmp = TempDirGuard::new("3node-poison-follower");
+        let tmp = temp_dir("3node-poison-follower");
         let b1 = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
         let b2 = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
         let b3 = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral().unwrap();
@@ -2129,7 +2095,7 @@ fn raft_inflight_write_behind_undecodable_record_returns_corrupt_log_without_app
     // 1. Build a 3-node Fdatasync cluster with lease reads and generous election/quorum timers so
     //    we can hold followers partitioned while deterministically ordering an undecodable v1
     //    record K strictly ahead of an in-flight client CreateVolume(901) through VolumeServer.
-    let tmp = TempDirGuard::new("inflight-behind-bad");
+    let tmp = temp_dir("inflight-behind-bad");
     let blob_store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let ids: [NodeId; 3] = [1, 2, 3];
     let mut bounds = Vec::with_capacity(3);
@@ -2348,7 +2314,7 @@ fn raft_inflight_write_behind_undecodable_record_returns_corrupt_log_without_app
 #[test]
 fn validate_raft_state_dir_handles_empty_snapshot_plus_tail_and_torn_tail() {
     // 1. Empty directory and non-existent directory return Ok(()) without creating files.
-    let tmp = TempDirGuard::new("validate-raft-dir");
+    let tmp = temp_dir("validate-raft-dir");
     let absent_dir = tmp.path().join("does-not-exist");
     validate_raft_state_dir(&absent_dir, WalDurability::Fdatasync).unwrap();
     assert!(!absent_dir.exists());

@@ -14,7 +14,7 @@ use super::state::{
     RecallExpiryEntry, RecallExpiryTarget, RecallState, ServiceState, SessionState, VolumeState,
 };
 use crate::error::VolumeError;
-use crate::log::{VolumeLog, crc32c_update};
+use crate::log::VolumeLog;
 use crate::proto::{
     BinReader, BinWriter, InodeId, LeaseMode, LockKind, RecallReason, VolumeId, decode_extent,
     decode_inode_attr, decode_response, decode_volume_config, encode_extent, encode_inode_attr,
@@ -302,7 +302,7 @@ pub(super) fn encode_service_snapshot(
     }
 
     let mut bytes = w.into_vec();
-    let crc = crc32c_update(0, &bytes);
+    let crc = rvisor_common::crc32c::crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     Ok(bytes)
 }
@@ -327,7 +327,7 @@ pub(super) fn decode_service_snapshot(
     }
     let body_len = bytes.len() - 4;
     let stored_crc = u32::from_le_bytes(bytes[body_len..].try_into().expect("4 crc bytes"));
-    let computed_crc = crc32c_update(0, &bytes[..body_len]);
+    let computed_crc = rvisor_common::crc32c::crc32c(&bytes[..body_len]);
     if stored_crc != computed_crc {
         return Err(VolumeError::CorruptLog(format!(
             "volume snapshot CRC32C mismatch (stored {stored_crc:#010x}, computed {computed_crc:#010x})"

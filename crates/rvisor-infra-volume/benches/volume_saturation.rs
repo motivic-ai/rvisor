@@ -20,7 +20,6 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -43,36 +42,18 @@ const CTRL_IO_TIMEOUT: Duration = Duration::from_secs(600);
 const FULL_WRITER_SWEEP: [u32; 7] = [1, 2, 4, 8, 16, 32, 64];
 const FULL_READER_SWEEP: [u32; 3] = [1, 4, 16];
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            env::temp_dir().join(format!("rvisor-volsat-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&path)
-            .map_err(|e| format!("create temp dir {}: {e}", path.display()))?;
-        Ok(Self(path))
-    }
-
-    fn new_in(parent: &Path, label: &str) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!("rvisor-volsat-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&path).map_err(|e| format!("create state subdir: {e}"))?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
+fn temp_dir(label: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-volsat-{label}-"))
+        .tempdir()
+        .map_err(|e| format!("create temp dir: {e}"))
 }
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir_in(parent: &Path, label: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-volsat-{label}-"))
+        .tempdir_in(parent)
+        .map_err(|e| format!("create state subdir: {e}"))
 }
 
 struct ChildGuard(Child);
@@ -565,7 +546,7 @@ fn run_one_rep(
         op_bytes,
     } = spec;
     let rep_tag = format!("sc{}-w{writers}-r{readers}-t{rep_idx}", scenario as u8);
-    let tmp = TempDirGuard::new(&rep_tag)?;
+    let tmp = temp_dir(&rep_tag)?;
     let (svc_blob_dir, peer_blob_dir, cleanup_remote_blob_dir) = match cfg.blob_kind {
         BlobKind::S3 => {
             // The volume service never reads extent data blobs in these scenarios (it only
@@ -591,7 +572,7 @@ fn run_one_rep(
         },
     };
     let _state_guard = match &cfg.state_dir {
-        Some(base) => Some(TempDirGuard::new_in(base, &format!("state-{rep_tag}"))?),
+        Some(base) => Some(temp_dir_in(base, &format!("state-{rep_tag}"))?),
         None => None,
     };
     let state_dir = match &_state_guard {
