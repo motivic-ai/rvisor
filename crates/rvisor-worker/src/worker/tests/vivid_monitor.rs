@@ -1,6 +1,7 @@
 use super::*;
 
 /// What the stand-in monitor does with its start.
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum MonitorStart {
     Ready,
     Refused,
