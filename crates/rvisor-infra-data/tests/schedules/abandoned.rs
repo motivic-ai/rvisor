@@ -666,6 +666,111 @@ fn fenced_session_survives_restart_after_delete_sync_failure() {
     restart_before_close_retry(true, true);
 }
 
+#[test]
+fn retried_close_and_heartbeat_after_restart_do_not_act_on_new_session() {
+    let dir = super::tests::fresh_dir("session-id-floor-retry");
+    let (s1, c1) = {
+        let (log, service) = group_commit_service(&dir.0);
+        let s1 = ordinary_session(&service);
+        assert_eq!(s1, 1);
+        let c1 = attached_counter(&service, s1);
+        log.fail_next_syncs(1);
+        assert!(matches!(service.close_session(s1), Err(DataError::Io(_))));
+        (s1, c1)
+    };
+
+    let (_log, service) = group_commit_service(&dir.0);
+    let (server, mut client) = serve_without_reaper(service);
+    // Recovery deleted the unattached ordinary session's counter.
+    assert!(matches!(
+        client.counter_get(c1, false),
+        Err(DataError::NotFound(_))
+    ));
+
+    // Intervening fenced session open after restart must NOT reuse s1.
+    let (s2, _) = client
+        .session_open_fenced(60_000, JobId::new(1, 1), 1, 1)
+        .unwrap();
+    assert_ne!(s2, s1, "session ID repeated across restart");
+    assert!(s2 > s1, "post-restart session ID {s2} must exceed {s1}");
+    let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "close", s2);
+    req.durable_default = true;
+    let c2 = client.create_or_open(&req).unwrap().object_id;
+    assert_eq!(client.counter_add(c2, 42, true).unwrap(), 42);
+
+    // Retried close and heartbeat from the pre-restart client holding s1 must not touch s2.
+    assert_eq!(client.close_session(s1).unwrap(), 0);
+    assert!(matches!(
+        client.heartbeat_session(s1, 60_000),
+        Err(DataError::NotFound(_))
+    ));
+    assert_eq!(client.counter_get(c2, false).unwrap(), 42);
+    assert!(client.heartbeat_session(s2, 60_000).is_ok());
+
+    drop(client);
+    server.shutdown();
+}
+
+#[test]
+fn ordinary_session_owning_nothing_durable_never_repeats_id_across_restarts() {
+    let dir = super::tests::fresh_dir("ordinary-empty-restart");
+    let s1 = {
+        let (_log, service) = group_commit_service(&dir.0);
+        let s1 = ordinary_session(&service);
+        assert_eq!(s1, 1);
+        s1
+    };
+
+    let (s2, s3) = {
+        let (log, service) = group_commit_service(&dir.0);
+        let s2 = ordinary_session(&service);
+        assert!(s2 > s1, "boot 2 session ID {s2} must exceed boot 1 {s1}");
+        let idx_after_s2 = log.last_index();
+        let s3 = ordinary_session(&service);
+        assert_eq!(s3, s2 + 1);
+        // Subsequent ordinary opens within the reserved block write no extra WAL record.
+        assert_eq!(log.last_index(), idx_after_s2);
+        (s2, s3)
+    };
+
+    let (_log, service) = group_commit_service(&dir.0);
+    let s4 = ordinary_session(&service);
+    assert!(s4 > s3 && s4 > s2 && s4 > s1);
+}
+
+#[test]
+fn snapshot_carries_session_id_floor_across_compaction() {
+    let dir = super::tests::fresh_dir("snapshot-session-floor");
+    let (snapshot, s3) = {
+        let (log, service) = group_commit_service(&dir.0);
+        let s1 = ordinary_session(&service);
+        let s2 = ordinary_session(&service);
+        assert_eq!((s1, s2), (1, 2));
+        assert_eq!(service.close_session(s1).unwrap(), 0);
+        assert_eq!(service.close_session(s2).unwrap(), 0);
+        let snap = service
+            .encode_snapshot(log.last_index(), log.leader_term())
+            .unwrap();
+        log.compact_up_to(log.last_index()).unwrap();
+        // Fast-path ordinary open after snapshot + compaction writes no WAL record; the snapshot's
+        // next_session_id must carry the reserved ceiling so a crash/restart never reuses s3.
+        let s3 = ordinary_session(&service);
+        assert_eq!(s3, 3);
+        (snap, s3)
+    };
+
+    let (_log, service) = group_commit_service(&dir.0);
+    service.restore_snapshot(&snapshot).unwrap();
+    service.sync_from_log().unwrap();
+    let s_after = ordinary_session(&service);
+    assert!(
+        s_after > s3,
+        "post-snapshot session ID {s_after} must exceed pre-snapshot {s3}"
+    );
+    let s_fenced = open_fenced_session(&service);
+    assert!(s_fenced > s_after);
+}
+
 pub(super) fn serve_without_reaper(
     service: DataService,
 ) -> (crate::DataServerHandle, crate::DataClient) {
@@ -703,7 +808,8 @@ fn installed_session_survives_restart(aligned: bool) {
             assert_eq!(ordinary_session(&service), 1);
             assert_eq!(open_fenced_session(&service), 2);
         }
-        assert_eq!(log.last_index(), u64::from(aligned));
+        let prior = if aligned { 2 } else { 0 };
+        assert_eq!(log.last_index(), prior);
         assert_eq!(service.restore_snapshot(&image).unwrap().0, 1);
         let (server, mut client) = serve_without_reaper(service);
         let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "installed", 1);
@@ -711,7 +817,7 @@ fn installed_session_survives_restart(aligned: bool) {
         let id = client.create_or_open(&req).unwrap().object_id;
         assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
         let tail = log.last_index();
-        assert_eq!(tail, 2 + u64::from(aligned));
+        assert_eq!(tail, 2 + prior);
         (
             server
                 .service()
@@ -801,9 +907,9 @@ fn replay_without_serving_leaves_the_ordinary_orphan_in_the_wal() {
     };
     for _ in 0..2 {
         let (log, service) = group_commit_service(&dir.0);
-        assert_eq!(service.sync_from_log().unwrap(), 1);
+        assert_eq!(service.sync_from_log().unwrap(), 2);
         assert!(service.lookup_object_unchecked(id).is_ok());
-        assert_eq!((log.last_index(), delete_count(&log, id)), (1, 0));
+        assert_eq!((log.last_index(), delete_count(&log, id)), (2, 0));
     }
 }
 
@@ -816,7 +922,7 @@ fn replay_collects_only_until_the_first_server_takes_the_service() {
     let first = attached_counter(&service, sid);
     let withdrawn = attached_counter(&service, sid);
     service.restore_snapshot(&empty).unwrap();
-    assert_eq!(service.sync_from_log().unwrap(), 2);
+    assert_eq!(service.sync_from_log().unwrap(), 3);
     // One candidate disappears between replay and bind.
     let entry = service.lookup_object_unchecked(withdrawn).unwrap();
     assert!(service.delete_local_session_object(&entry).unwrap());
@@ -835,15 +941,15 @@ fn replay_collects_only_until_the_first_server_takes_the_service() {
             delete_count(&log, first),
             delete_count(&log, withdrawn)
         ),
-        (4, 1, 1)
+        (5, 1, 1)
     );
 
     let second = attached_counter(&service, ordinary_session(&service));
     service.restore_snapshot(&empty).unwrap();
-    assert_eq!(service.sync_from_log().unwrap(), 5);
+    assert_eq!(service.sync_from_log().unwrap(), 7);
     let _second_server = bind();
     assert!(service.lookup_object_unchecked(second).is_ok());
-    assert_eq!((log.last_index(), delete_count(&log, second)), (5, 0));
+    assert_eq!((log.last_index(), delete_count(&log, second)), (7, 0));
 }
 
 thread_local! {
@@ -1091,10 +1197,14 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
     let owned = {
         let log =
             LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap();
-        // Model the second boot of an older service, which replayed CREATE without a sweep.
-        // Append its real OPEN and CREATE payloads to the same on-disk WAL.
+        // Model the second boot of an older service (pre-#2276), which had no session ID floor
+        // and replayed CREATE without a sweep. Append its real OPEN and CREATE payloads to the
+        // same on-disk WAL so recovery still handles a legacy WAL with a reused session ID.
         let producer = DataService::in_memory();
         for record in log.replay_from(1).unwrap() {
+            if record.payload.first() == Some(&WAL_CMD_SESSION_ID_FLOOR) {
+                continue;
+            }
             producer
                 .apply_wal_command(
                     &record.payload,
@@ -1112,9 +1222,9 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
     };
     let after_close = {
         let (log, service) = group_commit_service(&dir.0);
-        assert_eq!(log.last_index(), 3);
-        service.start_serving().unwrap();
         assert_eq!(log.last_index(), 4);
+        service.start_serving().unwrap();
+        assert_eq!(log.last_index(), 5);
         let sessions = service.sessions.lock().unwrap();
         let attachments = &sessions.get(sid).unwrap().ephemeral_objects;
         assert_eq!(attachments.iter().copied().collect::<Vec<_>>(), [owned]);
@@ -1249,20 +1359,20 @@ fn binding_after_seed_checkpoint_replay_deletes_the_ordinary_sessions_counter() 
         let (sid, _) = client.open_session(60_000, "ordinary").unwrap();
         let id = attached_counter(server.service(), sid);
         assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
-        assert_eq!(log.last_index(), 3);
+        assert_eq!(log.last_index(), 4);
         (checkpoint, id)
     };
     let (log, boot) = group_commit_service(&dir.0);
     assert_eq!(boot.restore_snapshot(&checkpoint).unwrap().0, 1);
-    assert_eq!(boot.sync_from_log().unwrap(), 3);
-    assert_eq!(log.last_index(), 3);
+    assert_eq!(boot.sync_from_log().unwrap(), 4);
+    assert_eq!(log.last_index(), 4);
     let (_server, mut client) = serve_without_reaper(boot);
     let read = client
         .counter_get(id, false)
         .map_err(|err| err.status_code());
     assert_eq!(
         (read, log.last_index(), delete_count(&log, id)),
-        (Err(crate::error::StatusCode::NotFound), 4, 1)
+        (Err(crate::error::StatusCode::NotFound), 5, 1)
     );
 }
 
@@ -1662,14 +1772,14 @@ fn bind_after_two_replays(skip_record: bool) {
             assert_eq!(boot.sync_from_log().unwrap(), first_end);
         }
     }
-    assert_eq!(boot.sync_from_log().unwrap(), first_end + 2);
+    assert_eq!(boot.sync_from_log().unwrap(), first_end + 3);
     let (_server, mut bound) = serve_without_reaper(boot);
     let read = bound.counter_get(id, false).map_err(|e| e.status_code());
     let observed = (id, read, delete_count(&log, id), log.last_index());
     if skip_record {
-        assert_eq!(observed, (4, Ok(7), 0, 5));
+        assert_eq!(observed, (4, Ok(7), 0, 6));
     } else {
-        assert_eq!(observed, (3, Err(crate::error::StatusCode::NotFound), 1, 5));
+        assert_eq!(observed, (3, Err(crate::error::StatusCode::NotFound), 1, 6));
     }
 }
 
@@ -1714,8 +1824,9 @@ fn retire_after_failed_lazy_create(end: EphemeralEnd) {
         req.ttl_ms = 5;
     }
     let id = client.create_or_open(&req).unwrap().object_id;
+    let base = u64::from(matches!(end, EphemeralEnd::SessionClose));
     assert_eq!(client.counter_add(id, 11, false).unwrap(), 11);
-    assert_eq!(log.last_index(), 0);
+    assert_eq!(log.last_index(), base);
     log.fail_next_syncs(2);
     let set = client.counter_set(id, 90, true);
     assert!(matches!(set, Err(DataError::Timeout(_))), "{set:?}");
@@ -1737,8 +1848,8 @@ fn retire_after_failed_lazy_create(end: EphemeralEnd) {
     assert_eq!(
         results,
         [
-            (Ok(first), Err(crate::StatusCode::NotFound), 1),
-            (Ok(0), Err(crate::StatusCode::NotFound), 1)
+            (Ok(first), Err(crate::StatusCode::NotFound), base + 1),
+            (Ok(0), Err(crate::StatusCode::NotFound), base + 1)
         ]
     );
 }
