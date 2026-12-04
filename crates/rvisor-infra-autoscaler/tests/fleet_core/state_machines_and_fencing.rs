@@ -1,0 +1,509 @@
+use rvisor_infra_autoscaler::fleet_cloud::{
+    CapacityType, CloudInstance, ManualClock, ProviderInstanceState, SimulatedCloudDriver,
+};
+use rvisor_infra_autoscaler::fleet_core::{
+    AutoscalerCore, AutoscalerCoreConfig, AutoscalerFleetError, DemandBucket, FleetDemandSnapshot,
+    LeaseToken, TrackedWorker,
+};
+use rvisor_infra_autoscaler::state_machine::{
+    AttachLifecycleState, DrainReason, JobLifecycleState, NodeBinaryVersion, RegionLifecycleState,
+    WorkerLifecycleState,
+};
+use rvisor_protocol::{HostArch, JobTier};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::harness::{generous_quota, sample_catalog, valid_lease};
+
+#[test]
+fn worker_lifecycle_state_machine_exhaustive_valid_and_illegal_transitions() {
+    use WorkerLifecycleState::*;
+
+    // Happy path including upgrade and cordon/uncordon.
+    let v1 = NodeBinaryVersion::new(1);
+    let v2 = v1.next();
+    assert_eq!(v1.to_string(), "v1");
+    assert_eq!(v2.to_string(), "v2");
+    assert!(v2 > v1);
+
+    let s = Provisioning
+        .try_transition(Attesting)
+        .unwrap()
+        .try_transition(Joining)
+        .unwrap()
+        .try_transition(Active)
+        .unwrap();
+    assert!(s.accepts_placements());
+    assert!(s.allows_autoscaler_termination());
+    assert!(!s.is_terminal());
+
+    // Active <-> Upgrading
+    let s = s.try_transition(Upgrading { target_version: v2 }).unwrap();
+    assert!(!s.accepts_placements());
+    assert!(!s.allows_autoscaler_termination());
+    let s = s.try_transition(Active).unwrap();
+
+    // Active -> Cordoned -> Active (ops-only cordon invariant)
+    let cordoned = s.try_transition(Cordoned).unwrap();
+    assert!(!cordoned.accepts_placements());
+    assert!(cordoned.is_cordoned());
+    assert!(!cordoned.allows_autoscaler_termination());
+    assert!(!cordoned.is_terminal());
+
+    // Cordoned CANNOT jump directly to Terminating, Drained, or Terminated.
+    assert!(cordoned.try_transition(Terminating).is_err());
+    assert!(cordoned.try_transition(Drained).is_err());
+    assert!(cordoned.try_transition(Terminated).is_err());
+
+    // Ops can uncordon Cordoned -> Active, or explicitly evacuate Cordoned -> Draining.
+    let active = cordoned.try_transition(Active).unwrap();
+    let draining = cordoned
+        .try_transition(Draining {
+            reason: DrainReason::OpsRequested,
+            deadline_unix_ms: 50_000,
+        })
+        .unwrap();
+
+    // Tightening Draining on spot interruption with earlier deadline succeeds; later deadline fails.
+    let tighter = draining
+        .try_transition(Draining {
+            reason: DrainReason::SpotInterruption,
+            deadline_unix_ms: 40_000,
+        })
+        .unwrap();
+    assert!(
+        tighter
+            .try_transition(Draining {
+                reason: DrainReason::SpotInterruption,
+                deadline_unix_ms: 45_000,
+            })
+            .is_err()
+    );
+
+    // Draining -> Drained -> Terminating -> Terminated
+    let term = tighter
+        .try_transition(Drained)
+        .unwrap()
+        .try_transition(Terminating)
+        .unwrap()
+        .try_transition(Terminated)
+        .unwrap();
+    assert!(term.is_terminal());
+    assert!(!term.allows_autoscaler_termination());
+
+    // Terminal states reject every transition (including to Lost or themselves).
+    assert!(Terminated.try_transition(Active).is_err());
+    assert!(Terminated.try_transition(Lost).is_err());
+    assert!(Terminated.try_transition(Terminated).is_err());
+    assert!(Lost.try_transition(Active).is_err());
+    assert!(Lost.try_transition(Terminated).is_err());
+
+    // Bootstrap failures can terminate directly; illegal skips are rejected.
+    assert!(Provisioning.try_transition(Terminating).is_ok());
+    assert!(Attesting.try_transition(Terminating).is_ok());
+    assert!(Joining.try_transition(Terminating).is_ok());
+    assert!(Provisioning.try_transition(Active).is_err());
+    assert!(active.try_transition(Terminating).is_err());
+    assert!(active.try_transition(Drained).is_err());
+
+    // Any non-terminal state can transition to Lost on heartbeat/cloud disappearance.
+    for non_terminal in [
+        Provisioning,
+        Attesting,
+        Joining,
+        Active,
+        Upgrading { target_version: v2 },
+        Cordoned,
+        Draining {
+            reason: DrainReason::IdleScaleDown,
+            deadline_unix_ms: 10_000,
+        },
+        Drained,
+        Terminating,
+    ] {
+        assert_eq!(non_terminal.try_transition(Lost).unwrap(), Lost);
+    }
+}
+
+#[test]
+fn job_attach_and_region_lifecycle_state_machines() {
+    // JobLifecycleState
+    let j = JobLifecycleState::Pending
+        .try_transition(JobLifecycleState::Placed)
+        .unwrap()
+        .try_transition(JobLifecycleState::Running)
+        .unwrap()
+        .try_transition(JobLifecycleState::Stopping)
+        .unwrap()
+        .try_transition(JobLifecycleState::Stopped)
+        .unwrap()
+        .try_transition(JobLifecycleState::Pending)
+        .unwrap();
+    assert_eq!(j, JobLifecycleState::Pending);
+    assert!(
+        JobLifecycleState::Pending
+            .try_transition(JobLifecycleState::Cancelled)
+            .unwrap()
+            .is_terminal()
+    );
+    assert!(
+        JobLifecycleState::Running
+            .try_transition(JobLifecycleState::RegionBlackout)
+            .unwrap()
+            .try_transition(JobLifecycleState::Pending)
+            .is_ok()
+    );
+    assert!(
+        JobLifecycleState::Running
+            .try_transition(JobLifecycleState::Missing)
+            .unwrap()
+            .try_transition(JobLifecycleState::Exited)
+            .unwrap()
+            .is_terminal()
+    );
+    // Illegal job transitions
+    assert!(
+        JobLifecycleState::Pending
+            .try_transition(JobLifecycleState::Running)
+            .is_err()
+    );
+    assert!(
+        JobLifecycleState::Stopped
+            .try_transition(JobLifecycleState::Running)
+            .is_err()
+    );
+    assert!(
+        JobLifecycleState::Exited
+            .try_transition(JobLifecycleState::Pending)
+            .is_err()
+    );
+    assert!(
+        JobLifecycleState::Cancelled
+            .try_transition(JobLifecycleState::Pending)
+            .is_err()
+    );
+
+    // AttachLifecycleState
+    let a = AttachLifecycleState::TicketIssued
+        .try_transition(AttachLifecycleState::Connecting)
+        .unwrap()
+        .try_transition(AttachLifecycleState::Streaming)
+        .unwrap()
+        .try_transition(AttachLifecycleState::Closing)
+        .unwrap()
+        .try_transition(AttachLifecycleState::Closed)
+        .unwrap();
+    assert!(a.is_terminal());
+    assert!(
+        AttachLifecycleState::TicketIssued
+            .try_transition(AttachLifecycleState::Streaming)
+            .is_err()
+    );
+    assert!(
+        AttachLifecycleState::Closed
+            .try_transition(AttachLifecycleState::Connecting)
+            .is_err()
+    );
+
+    // RegionLifecycleState
+    let r = RegionLifecycleState::Active
+        .try_transition(RegionLifecycleState::Degraded)
+        .unwrap();
+    assert!(r.accepts_new_placements());
+    let r = r.try_transition(RegionLifecycleState::Blackout).unwrap();
+    assert!(r.is_blackout());
+    assert!(!r.accepts_new_placements());
+    // Blackout must recover via Recovering, never straight to Active/Degraded.
+    assert!(r.try_transition(RegionLifecycleState::Active).is_err());
+    assert!(r.try_transition(RegionLifecycleState::Degraded).is_err());
+    let r = r
+        .try_transition(RegionLifecycleState::Recovering)
+        .unwrap()
+        .try_transition(RegionLifecycleState::Active)
+        .unwrap();
+    assert_eq!(r, RegionLifecycleState::Active);
+}
+
+#[test]
+fn singleton_lease_fencing_and_expiry_block_all_mutations() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let driver = SimulatedCloudDriver::new(
+        "us-east-1",
+        sample_catalog(),
+        generous_quota(),
+        Arc::clone(&clock) as Arc<dyn rvisor_infra_autoscaler::Clock>,
+    );
+    let mut core = AutoscalerCore::new(driver, Arc::clone(&clock), AutoscalerCoreConfig::default());
+
+    let demand = FleetDemandSnapshot {
+        passive: vec![],
+        pending_waiting: vec![DemandBucket::cpu(
+            JobTier::OnDemand,
+            HostArch::Arm64,
+            1,
+            8_000,
+            16_384,
+            10_240,
+        )],
+    };
+
+    // 1. Expired lease blocks both reconcile_startup and step with zero cloud calls.
+    let expired = valid_lease("leader-a", 1, 10_000);
+    assert!(matches!(
+        core.reconcile_startup(&expired),
+        Err(AutoscalerFleetError::LeaseExpired { .. })
+    ));
+    assert!(matches!(
+        core.step(&expired, &demand),
+        Err(AutoscalerFleetError::LeaseExpired { .. })
+    ));
+    assert_eq!(core.driver().launch_calls(), 0);
+    assert_eq!(core.driver().terminate_calls(), 0);
+
+    // 2. Wrong region is rejected.
+    let wrong_region = LeaseToken {
+        owner_id: "leader-a".to_owned(),
+        region: "eu-west-1".to_owned(),
+        fencing_token: 1,
+        expires_at_unix_ms: 50_000,
+    };
+    assert!(matches!(
+        core.step(&wrong_region, &demand),
+        Err(AutoscalerFleetError::LeaseRegionMismatch { .. })
+    ));
+    assert_eq!(core.driver().launch_calls(), 0);
+
+    // 3. Valid leader-a at fencing token 5 succeeds.
+    let leader_a = valid_lease("leader-a", 5, 50_000);
+    let report = core.step(&leader_a, &demand).unwrap();
+    assert_eq!(report.launched.len(), 1);
+    assert_eq!(core.driver().launch_calls(), 1);
+
+    // 4. Rolling deploy standby leader-b takes over with fencing token 6.
+    let leader_b = valid_lease("leader-b", 6, 90_000);
+    let _ = core
+        .step(&leader_b, &FleetDemandSnapshot::default())
+        .unwrap();
+
+    // 5. Old leader-a (token 5) is now FENCED — cannot launch or terminate!
+    let huge_demand = FleetDemandSnapshot {
+        passive: vec![],
+        pending_waiting: vec![DemandBucket::cpu(
+            JobTier::Spot,
+            HostArch::Arm64,
+            10,
+            64_000,
+            128_000,
+            50_000,
+        )],
+    };
+    let calls_before = core.driver().launch_calls();
+    let terms_before = core.driver().terminate_calls();
+    let stale_err = core.step(&leader_a, &huge_demand).unwrap_err();
+    assert!(matches!(
+        stale_err,
+        AutoscalerFleetError::LeaseFenced {
+            token: 5,
+            highest_observed: 6
+        }
+    ));
+    assert!(
+        stale_err
+            .to_string()
+            .contains("stale token 5 < highest observed 6")
+    );
+    assert_eq!(core.driver().launch_calls(), calls_before);
+    assert_eq!(core.driver().terminate_calls(), terms_before);
+
+    // 6. Conflicting owner with the same fencing token 6 is also fenced.
+    let impostor = valid_lease("leader-c", 6, 90_000);
+    let conflict_err = core.step(&impostor, &huge_demand).unwrap_err();
+    assert!(matches!(
+        conflict_err,
+        AutoscalerFleetError::LeaseFenced {
+            token: 6,
+            highest_observed: 6
+        }
+    ));
+    assert!(
+        conflict_err
+            .to_string()
+            .contains("conflicting owner for token 6")
+    );
+    assert_eq!(core.driver().launch_calls(), calls_before);
+}
+
+#[test]
+fn startup_reconciliation_adopts_orphans_marks_lost_and_preserves_cordoned() {
+    let clock = Arc::new(ManualClock::new(20_000));
+    let driver = SimulatedCloudDriver::new(
+        "us-east-1",
+        sample_catalog(),
+        generous_quota(),
+        Arc::clone(&clock) as Arc<dyn rvisor_infra_autoscaler::Clock>,
+    );
+
+    // Cloud currently has:
+    // - orphan-running (unknown to autoscaler -> adopted as Joining)
+    // - orphan-pending (unknown to autoscaler -> adopted as Provisioning)
+    // - w-cordoned (known Cordoned -> preserved untouched)
+    // - w-terminating (cloud reports Terminated -> Terminated)
+    // - w-missing is NOT in cloud (known Active -> Lost)
+    driver.insert_instance(CloudInstance {
+        instance_id: "orphan-running".to_owned(),
+        machine_type: "c7g.4xlarge".to_owned(),
+        capacity_type: CapacityType::OnDemand,
+        region: "us-east-1".to_owned(),
+        availability_zone: "us-east-1a".to_owned(),
+        provider_state: ProviderInstanceState::Running,
+        launched_at_unix_ms: 15_000,
+        worker_id: Some("wrk-orphan-1".to_owned()),
+        labels: BTreeMap::new(),
+    });
+    driver.insert_instance(CloudInstance {
+        instance_id: "orphan-pending".to_owned(),
+        machine_type: "c7g.4xlarge".to_owned(),
+        capacity_type: CapacityType::Spot,
+        region: "us-east-1".to_owned(),
+        availability_zone: "us-east-1b".to_owned(),
+        provider_state: ProviderInstanceState::Pending,
+        launched_at_unix_ms: 19_000,
+        worker_id: None,
+        labels: BTreeMap::new(),
+    });
+    driver.insert_instance(CloudInstance {
+        instance_id: "w-cordoned".to_owned(),
+        machine_type: "c7g.4xlarge".to_owned(),
+        capacity_type: CapacityType::OnDemand,
+        region: "us-east-1".to_owned(),
+        availability_zone: "us-east-1a".to_owned(),
+        provider_state: ProviderInstanceState::Running,
+        launched_at_unix_ms: 10_000,
+        worker_id: Some("wrk-cordoned".to_owned()),
+        labels: BTreeMap::new(),
+    });
+    driver.insert_instance(CloudInstance {
+        instance_id: "w-terminating".to_owned(),
+        machine_type: "c7g.4xlarge".to_owned(),
+        capacity_type: CapacityType::Spot,
+        region: "us-east-1".to_owned(),
+        availability_zone: "us-east-1a".to_owned(),
+        provider_state: ProviderInstanceState::Terminated,
+        launched_at_unix_ms: 5_000,
+        worker_id: Some("wrk-term".to_owned()),
+        labels: BTreeMap::new(),
+    });
+
+    let initial_workers = vec![
+        TrackedWorker {
+            instance_id: "w-cordoned".to_owned(),
+            worker_id: Some("wrk-cordoned".to_owned()),
+            machine_type: "c7g.4xlarge".to_owned(),
+            capacity_type: CapacityType::OnDemand,
+            region: "us-east-1".to_owned(),
+            availability_zone: "us-east-1a".to_owned(),
+            lifecycle: WorkerLifecycleState::Cordoned,
+            binary_version: NodeBinaryVersion::new(3),
+            launched_at_unix_ms: 10_000,
+            idle_since_unix_ms: None,
+            active_jobs: 0,
+            used_cpu_millis: 0,
+            used_ram_mib: 0,
+            used_disk_mib: 0,
+            used_gpus: 0,
+        },
+        TrackedWorker {
+            instance_id: "w-terminating".to_owned(),
+            worker_id: Some("wrk-term".to_owned()),
+            machine_type: "c7g.4xlarge".to_owned(),
+            capacity_type: CapacityType::Spot,
+            region: "us-east-1".to_owned(),
+            availability_zone: "us-east-1a".to_owned(),
+            lifecycle: WorkerLifecycleState::Terminating,
+            binary_version: NodeBinaryVersion::new(3),
+            launched_at_unix_ms: 5_000,
+            idle_since_unix_ms: None,
+            active_jobs: 0,
+            used_cpu_millis: 0,
+            used_ram_mib: 0,
+            used_disk_mib: 0,
+            used_gpus: 0,
+        },
+        TrackedWorker {
+            instance_id: "w-missing".to_owned(),
+            worker_id: Some("wrk-missing".to_owned()),
+            machine_type: "c7g.4xlarge".to_owned(),
+            capacity_type: CapacityType::Spot,
+            region: "us-east-1".to_owned(),
+            availability_zone: "us-east-1b".to_owned(),
+            lifecycle: WorkerLifecycleState::Active,
+            binary_version: NodeBinaryVersion::new(3),
+            launched_at_unix_ms: 5_000,
+            idle_since_unix_ms: None,
+            active_jobs: 1,
+            used_cpu_millis: 2_000,
+            used_ram_mib: 4_096,
+            used_disk_mib: 1_024,
+            used_gpus: 0,
+        },
+    ];
+
+    let mut core = AutoscalerCore::with_initial_workers(
+        driver,
+        Arc::clone(&clock),
+        AutoscalerCoreConfig::default(),
+        initial_workers,
+    );
+
+    let lease = valid_lease("leader-1", 1, 100_000);
+    let rec = core.reconcile_startup(&lease).unwrap();
+
+    assert_eq!(
+        rec.adopted_instances,
+        vec!["orphan-pending".to_owned(), "orphan-running".to_owned()]
+    );
+    assert_eq!(
+        rec.transitioned_to_terminated,
+        vec!["w-terminating".to_owned()]
+    );
+    assert_eq!(rec.transitioned_to_lost, vec!["w-missing".to_owned()]);
+    assert_eq!(rec.preserved_cordoned, vec!["w-cordoned".to_owned()]);
+
+    assert_eq!(
+        core.worker("orphan-running").unwrap().lifecycle,
+        WorkerLifecycleState::Joining
+    );
+    assert_eq!(
+        core.worker("orphan-pending").unwrap().lifecycle,
+        WorkerLifecycleState::Provisioning
+    );
+    assert_eq!(
+        core.worker("w-cordoned").unwrap().lifecycle,
+        WorkerLifecycleState::Cordoned
+    );
+    assert_eq!(
+        core.worker("w-terminating").unwrap().lifecycle,
+        WorkerLifecycleState::Terminated
+    );
+    assert_eq!(
+        core.worker("w-missing").unwrap().lifecycle,
+        WorkerLifecycleState::Lost
+    );
+
+    // Subsequent step with demand that fits inside the adopted orphan-running (16 vCPU OnDemand)
+    // must NOT double-launch!
+    let demand = FleetDemandSnapshot {
+        passive: vec![],
+        pending_waiting: vec![DemandBucket::cpu(
+            JobTier::OnDemand,
+            HostArch::Arm64,
+            1,
+            8_000,
+            16_384,
+            10_240,
+        )],
+    };
+    let tick = core.step(&lease, &demand).unwrap();
+    assert!(tick.launched.is_empty());
+    assert_eq!(core.driver().launch_calls(), 0);
+}
