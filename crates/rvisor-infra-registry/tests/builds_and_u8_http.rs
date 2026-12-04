@@ -503,6 +503,7 @@ fn builds_and_u8_http_input_hardening() {
             path: path.to_owned(),
             query: query.map(str::to_owned),
             body: body.as_bytes().to_vec(),
+            peer_role: None,
         })
     };
 
@@ -780,6 +781,7 @@ fn template_empty_min_build_and_zero_manifest_rejected_without_mutation() {
             path: path.to_owned(),
             query: None,
             body: body.as_bytes().to_vec(),
+            peer_role: None,
         })
     };
 
@@ -866,6 +868,7 @@ fn template_data_blob_manifest_rejected_without_mutation() {
             path: path.to_owned(),
             query: None,
             body: body.as_bytes().to_vec(),
+            peer_role: None,
         })
     };
 

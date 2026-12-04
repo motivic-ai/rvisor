@@ -1,4 +1,4 @@
-//! Durable manifest registry, U8 template schema-upgrade mapping, and blob reservations.
+//! Durable manifest registry, template schema-epoch upgrade mapping, and blob reservations.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,9 +10,10 @@ use rvisor_protocol::ShapeClassId;
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::RegistryError;
+use crate::family::FamilyRegistry;
 use crate::state::{
     BuildEntry, ManifestMetadata, RegistryState, ReservationEntry, ReservationId, SnapshotEntry,
-    TemplateEntry, validate_blob_id,
+    TemplateEntry, UnifiedStateStore, validate_blob_id,
 };
 
 const LOCK_STRIPES: usize = 64;
@@ -87,19 +88,40 @@ struct BuildVerifier {
     blob_store: Arc<dyn BlobStore>,
 }
 
+enum ManifestPersistence {
+    Standalone(PathBuf),
+    Unified(Arc<UnifiedStateStore>),
+}
+
+impl ManifestPersistence {
+    fn state_dir(&self) -> &Path {
+        match self {
+            Self::Standalone(dir) => dir.as_path(),
+            Self::Unified(store) => store.state_dir(),
+        }
+    }
+
+    fn save(&self, state: &RegistryState) -> Result<(), RegistryError> {
+        match self {
+            Self::Standalone(dir) => state.save_to_dir(dir),
+            Self::Unified(store) => store.save_manifest(state),
+        }
+    }
+}
+
 /// Thread-safe, durably persisted manifest registry.
 ///
 /// Tracks all GC-rooted registry metadata:
-/// - Templates with U8 `(name, schema_epoch)` upgrade mappings and pinned older manifests
+/// - Templates with `(name, schema_epoch)` upgrade mappings and pinned older manifests
 /// - Retained snapshots (with optional expiration deadlines)
 /// - Active warden builds
 /// - Non-rooted manifest metadata cache (`shape_class`, `min_build`, `schema_epoch`)
-/// - Active blob reservations for unversioned stores (`A:F12`)
+/// - Active blob reservations for unversioned stores
 ///
 /// Lock ordering: whenever both per-blob stripe locks and `inner` are needed, stripe locks
 /// are always acquired first in ascending stripe index order, then `inner`.
 pub struct ManifestRegistry {
-    state_dir: Option<PathBuf>,
+    persistence: Option<ManifestPersistence>,
     clock: Arc<dyn Clock>,
     stripes: Box<[Mutex<()>; LOCK_STRIPES]>,
     inner: Arc<Mutex<RegistryInner>>,
@@ -109,10 +131,34 @@ pub struct ManifestRegistry {
 impl std::fmt::Debug for ManifestRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManifestRegistry")
-            .field("state_dir", &self.state_dir)
+            .field("state_dir", &self.state_dir())
             .field("has_build_trust_store", &self.has_build_trust_store())
             .finish()
     }
+}
+
+/// Open or initialize a coupled `(`[`ManifestRegistry`]`, `[`FamilyRegistry`]`)` pair backed
+/// by a single atomic, checksummed `<state_dir>/registry.state` file.
+///
+/// Mutations to either registry are serialized through the shared persistence coordinator and
+/// persisted together via temp-file + `fsync` + atomic `rename(2)`.
+pub fn open_unified_registries(
+    state_dir: impl AsRef<Path>,
+    clock: Arc<dyn Clock>,
+) -> Result<(ManifestRegistry, FamilyRegistry), RegistryError> {
+    let dir = state_dir.as_ref().to_path_buf();
+    std::fs::create_dir_all(&dir)?;
+    let (manifest_state, family_bytes) = RegistryState::load_from_dir_with_family_bytes(&dir)?;
+    let family_state = FamilyRegistry::decode_state_bytes(&family_bytes)?;
+    let unified = Arc::new(UnifiedStateStore::new(
+        dir,
+        manifest_state.clone(),
+        family_bytes,
+    ));
+    let manifest_reg =
+        ManifestRegistry::from_unified(manifest_state, Arc::clone(&unified), Arc::clone(&clock));
+    let family_reg = FamilyRegistry::from_unified(family_state, unified, clock);
+    Ok((manifest_reg, family_reg))
 }
 
 impl ManifestRegistry {
@@ -130,7 +176,7 @@ impl ManifestRegistry {
         std::fs::create_dir_all(&dir)?;
         let loaded = RegistryState::load_from_dir(&dir)?;
         Ok(Self {
-            state_dir: Some(dir),
+            persistence: Some(ManifestPersistence::Standalone(dir)),
             clock,
             stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             inner: Arc::new(Mutex::new(RegistryInner::new(loaded))),
@@ -138,10 +184,24 @@ impl ManifestRegistry {
         })
     }
 
+    pub(crate) fn from_unified(
+        loaded: RegistryState,
+        store: Arc<UnifiedStateStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            persistence: Some(ManifestPersistence::Unified(store)),
+            clock,
+            stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
+            inner: Arc::new(Mutex::new(RegistryInner::new(loaded))),
+            build_verifier: RwLock::new(None),
+        }
+    }
+
     /// Create a purely in-memory registry (no disk persistence), useful for unit tests.
     pub fn in_memory(clock: Arc<dyn Clock>) -> Self {
         Self {
-            state_dir: None,
+            persistence: None,
             clock,
             stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             inner: Arc::new(Mutex::new(RegistryInner::new(RegistryState::default()))),
@@ -197,7 +257,9 @@ impl ManifestRegistry {
 
     /// Return the configured persistence directory, if any.
     pub fn state_dir(&self) -> Option<&Path> {
-        self.state_dir.as_deref()
+        self.persistence
+            .as_ref()
+            .map(ManifestPersistence::state_dir)
     }
 
     /// Return the clock used by this registry.
@@ -707,10 +769,10 @@ impl ManifestRegistry {
             return Ok(false);
         };
 
-        if let Some(dir) = &self.state_dir {
+        if let Some(persistence) = &self.persistence {
             let mut next = guard.state.clone();
             next.reservations.remove(&res_id);
-            next.save_to_dir(dir)?;
+            persistence.save(&next)?;
             guard.state = next;
         } else {
             guard.state.reservations.remove(&res_id);
@@ -896,10 +958,10 @@ impl ManifestRegistry {
         F: FnOnce(&mut RegistryState) -> Result<T, RegistryError>,
     {
         let mut guard = self.lock_inner();
-        if let Some(dir) = &self.state_dir {
+        if let Some(persistence) = &self.persistence {
             let mut next = guard.state.clone();
             let result = mutate(&mut next)?;
-            next.save_to_dir(dir)?;
+            persistence.save(&next)?;
             guard.state = next;
             Ok(result)
         } else {

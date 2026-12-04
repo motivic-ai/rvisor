@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! M8 (U5/U8) integration tests for signed `vN` warden build delivery in `rvisor-infra-registry`.
+//! Integration tests for signed `vN` warden build delivery in `rvisor-infra-registry`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -43,6 +43,7 @@ fn req(method: &str, path: &str, query: Option<&str>, body: &str) -> HttpRequest
         path: path.to_owned(),
         query: query.map(str::to_owned),
         body: body.as_bytes().to_vec(),
+        peer_role: None,
     }
 }
 
@@ -785,4 +786,139 @@ fn unparseable_and_non_canonical_signed_build_versions_rejected_fail_closed() {
 
     assert_eq!(registry.list_builds().len(), 1);
     assert_eq!(registry.get_build("v2").unwrap().build_index, v2_id);
+}
+
+#[test]
+fn cli_build_trust_keys_enforces_live_build_signature_verification() {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let tmp = TempDir::new("cli-trust-keys");
+    let blob_dir = tmp.0.join("blobs");
+    let state_dir = tmp.0.join("state");
+    let addr_file = tmp.0.join("registry.addr");
+    let keys_file = tmp.0.join("trust-keys.txt");
+
+    let blob_store = LocalDirStore::open(&blob_dir).expect("open blob store");
+    let trusted_signer = WardenBuildSigner::generate("prod-key-1").expect("gen trusted signer");
+    let rogue_signer = WardenBuildSigner::generate("rogue-key").expect("gen rogue signer");
+
+    fs::write(
+        &keys_file,
+        format!(
+            "# trusted warden build signers\n{}={}\n",
+            trusted_signer.key_id(),
+            rvisor_blob::hex_encode(&trusted_signer.public_key()),
+        ),
+    )
+    .expect("write trust keys file");
+
+    let (trusted_id, _) = package_signed_warden_build(
+        &blob_store,
+        b"trusted-warden-binary-v1",
+        WardenBuildMetadata {
+            build_version: "v1".into(),
+            target_arch: "x86_64".into(),
+            min_schema_epoch: 1,
+            max_schema_epoch: 2,
+        },
+        4096,
+        &trusted_signer,
+    )
+    .expect("package trusted build");
+
+    let (rogue_id, _) = package_signed_warden_build(
+        &blob_store,
+        b"rogue-warden-binary-v2",
+        WardenBuildMetadata {
+            build_version: "v2".into(),
+            target_arch: "x86_64".into(),
+            min_schema_epoch: 1,
+            max_schema_epoch: 2,
+        },
+        4096,
+        &rogue_signer,
+    )
+    .expect("package rogue build");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-registry"))
+        .arg("--listen=127.0.0.1:0")
+        .arg(format!("--blob-dir={}", blob_dir.display()))
+        .arg(format!("--state-dir={}", state_dir.display()))
+        .arg(format!("--addr-file={}", addr_file.display()))
+        .arg(format!("--build-trust-keys={}", keys_file.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rvisor-infra-registry");
+    let _guard = ChildGuard(child);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let addr: SocketAddr = loop {
+        if let Ok(raw) = fs::read_to_string(&addr_file)
+            && !raw.trim().is_empty()
+        {
+            break raw.trim().parse().expect("parse bound addr");
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for addr file");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let send_post = |path: &str, body: &str| -> (u16, String) {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).expect("write");
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).expect("read");
+        let status: u16 = raw
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, raw)
+    };
+
+    let (ok_status, ok_raw) = send_post(
+        "/v1/builds/v1",
+        &format!(
+            "{{\"build_index\":\"{}\",\"min_schema_epoch\":1,\"max_schema_epoch\":2,\"active\":true}}",
+            format_key(&trusted_id).unwrap()
+        ),
+    );
+    assert_eq!(
+        ok_status, 200,
+        "trusted signed build must succeed: {ok_raw}"
+    );
+
+    let (deny_status, deny_raw) = send_post(
+        "/v1/builds/v2",
+        &format!(
+            "{{\"build_index\":\"{}\",\"min_schema_epoch\":1,\"max_schema_epoch\":2,\"active\":true}}",
+            format_key(&rogue_id).unwrap()
+        ),
+    );
+    assert_eq!(
+        deny_status, 403,
+        "untrusted signed build must be rejected with 403: {deny_raw}"
+    );
 }

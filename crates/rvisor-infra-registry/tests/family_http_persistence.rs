@@ -25,8 +25,8 @@ use rvisor_infra_registry::{
     FAMILY_STATE_VERSION, FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, HttpRequest,
     InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LocalStagingTier,
     MAX_LEASE_TTL_MS, ManifestRegistry, ManualClock, ProfileHintKey, RegistryError,
-    RegistryHttpHandler, RegistryHttpServer, ShardLogLiveRootSource, StagingGarbageCollector,
-    StagingGcConfig, verify_reachable_closure,
+    RegistryHttpHandler, RegistryHttpServer, STATE_FILE_NAME, ShardLogLiveRootSource,
+    StagingGarbageCollector, StagingGcConfig, open_unified_registries, verify_reachable_closure,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, CreateFlags, ExitReason, ExitRecord, JobCreateRequest, JobId, JobKind,
@@ -248,8 +248,8 @@ fn family_registry_persistence_reload_and_corruption_rejection() {
     assert_eq!(rec1.total_written_bytes, 8192 + 12_288 + 4_096);
     assert_eq!(rec1.dead_snapshot_bytes, 4_096);
     assert_eq!(rec1.created_unix_ms, 50_000);
-    assert_eq!(rec1.earliest_death_ms, Some(51_500));
-    assert_eq!(rec1.last_death_ms, Some(51_500));
+    assert_eq!(rec1.earliest_death_unix_ms, Some(51_500));
+    assert_eq!(rec1.last_death_unix_ms, Some(51_500));
 
     let rec2 = reloaded.get_family(f2).expect("f2 reloaded");
     assert_eq!(rec2.base_image, Some(base_b));
@@ -284,7 +284,7 @@ fn family_registry_persistence_reload_and_corruption_rejection() {
     assert_eq!(h1.profile_blob_id, prof_t1);
     assert_eq!(h1.hot_set_hint_blob_id, Some(hot_t1));
     assert_eq!(h1.generation, 3);
-    assert_eq!(h1.lease_expires_ms, 91_500);
+    assert_eq!(h1.lease_expires_unix_ms, 91_500);
 
     let h2 = reloaded
         .get_profile_hint(&ProfileHintKey {
@@ -865,6 +865,7 @@ fn http_input_validation_and_binary_family_restart_persistence() {
         path: "/v1/families".into(),
         query: None,
         body: vec![],
+        peer_role: None,
     });
     assert_eq!(resp.status, 503);
 
@@ -1005,6 +1006,7 @@ fn http_input_validation_and_binary_family_restart_persistence() {
             path: case.path.into(),
             query: case.query.map(str::to_owned),
             body: case.body.to_vec(),
+            peer_role: None,
         });
         assert_eq!(
             resp.status,
@@ -1025,6 +1027,7 @@ fn http_input_validation_and_binary_family_restart_persistence() {
         path: "/v1/families/1/snapshots".into(),
         query: None,
         body: format!("{{\"snapshot_id\":\"{valid_blob}\",\"pinned\":false}}").into_bytes(),
+        peer_role: None,
     });
     assert_eq!(resp.status, 400);
 
@@ -1036,6 +1039,7 @@ fn http_input_validation_and_binary_family_restart_persistence() {
             "target_blob={valid_blob}&workload_key=fn&tenant_id=1&tenant_id=2"
         )),
         body: vec![],
+        peer_role: None,
     });
     assert_eq!(resp.status, 400);
 
@@ -1127,7 +1131,8 @@ fn http_input_validation_and_binary_family_restart_persistence() {
             ),
         );
         assert_eq!(code, 200, "run1 PUT /v1/profiles: {body}");
-        assert!(bin_state_dir.join(FAMILY_STATE_FILE_NAME).exists());
+        assert!(bin_state_dir.join(STATE_FILE_NAME).exists());
+        assert!(!bin_state_dir.join(FAMILY_STATE_FILE_NAME).exists());
     }
 
     // Run 2: restart against same --state-dir -> family & profile survive and next family_id == 2!
@@ -1177,6 +1182,7 @@ fn call(
             path: path.into(),
             query: query.map(str::to_owned),
             body: body.as_bytes().to_vec(),
+            peer_role: None,
         })
         .status
 }
@@ -1827,6 +1833,7 @@ fn call_body(
         path: path.into(),
         query: query.map(str::to_owned),
         body: body.as_bytes().to_vec(),
+        peer_role: None,
     });
     (resp.status, String::from_utf8(resp.body).unwrap())
 }
@@ -2804,4 +2811,38 @@ fn verified_index_cache_short_circuits_same_family_arena_and_catches_lapse() {
         families.register_leased_snapshot(s_a3, Some(fam_a), 1_000, 0),
         Err(RegistryError::BlobNotUploaded(id)) if id == d_leaf
     ));
+}
+
+#[test]
+fn unified_registries_persist_manifest_and_family_state_in_single_file() {
+    let tmp = TempDir::new("unified-persist");
+    let state_dir = tmp.path().join("state");
+    let clock = Arc::new(ManualClock::new(100_000));
+    let tpl_manifest = hash_index(b"unified-tpl-manifest");
+    let base_img = hash_index(b"unified-base-img");
+    let snap = hash_index(b"unified-snap");
+
+    {
+        let (reg, fam) = open_unified_registries(&state_dir, clock.clone()).unwrap();
+        reg.register_template("app", tpl_manifest, 3).unwrap();
+        let fid = fam.try_create_family(Some(base_img)).unwrap();
+        fam.register_pinned_snapshot(snap, Some(fid), 4096).unwrap();
+
+        assert!(state_dir.join(STATE_FILE_NAME).exists());
+        assert!(!state_dir.join(FAMILY_STATE_FILE_NAME).exists());
+    }
+
+    {
+        let (reg, fam) = open_unified_registries(&state_dir, clock).unwrap();
+        let tpl = reg.get_template("app").expect("template survived reload");
+        assert_eq!(tpl.current_manifest, tpl_manifest);
+        assert_eq!(tpl.schema_epoch, 3);
+
+        let lease = fam
+            .get_snapshot_lease(&snap)
+            .expect("family snapshot survived reload");
+        assert!(lease.is_pinned());
+        assert_eq!(lease.pin_count, 1);
+        assert_eq!(lease.added_delta_bytes, 4096);
+    }
 }

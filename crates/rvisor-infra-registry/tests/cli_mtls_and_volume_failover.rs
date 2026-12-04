@@ -825,12 +825,17 @@ fn registry_cli_binary_mtls_and_raft_volume_gc_end_to_end() {
         .unwrap();
     let edge_tls = build_mtls_client_config(
         Arc::new(RotatingSvidStore::new(&edge_leaf).unwrap()),
-        trust_bundle,
-        PeerPolicy::exact(reg_svid),
+        trust_bundle.clone(),
+        PeerPolicy::exact(reg_svid.clone()),
     )
     .unwrap();
-    let edge_client =
-        RegistryMtlsClient::new(bound_addr, reg_sni, edge_tls, Duration::from_secs(3)).unwrap();
+    let edge_client = RegistryMtlsClient::new(
+        bound_addr,
+        reg_sni.clone(),
+        edge_tls,
+        Duration::from_secs(3),
+    )
+    .unwrap();
     assert!(
         edge_client.request("GET", "/healthz", &[]).is_err(),
         "Edge SVID must be rejected when --tls-client-roles is worker,api"
@@ -847,10 +852,31 @@ fn registry_cli_binary_mtls_and_raft_volume_gc_end_to_end() {
         "plaintext HTTP must not receive 200 OK from mTLS registry"
     );
 
-    // 4. Trigger `POST /v1/gc/run` over mTLS 1.3:
-    //    Registry queries `--volume-addr` (fails over dead -> mTLS follower -> real mTLS leader),
-    //    pins both `tree_root` and `tail_blob`, and sweeps `orphan_blob`!
-    let gc_resp = worker_client.request("POST", "/v1/gc/run", &[]).unwrap();
+    // 4a. `Worker` role is denied `POST /v1/gc/run` by per-endpoint RBAC (403 Forbidden).
+    let worker_gc_resp = worker_client.request("POST", "/v1/gc/run", &[]).unwrap();
+    assert_eq!(
+        worker_gc_resp.status,
+        403,
+        "Worker must be denied POST /v1/gc/run: {}",
+        String::from_utf8_lossy(&worker_gc_resp.body)
+    );
+
+    // 4b. Control-plane `Api` client triggers `POST /v1/gc/run` over mTLS 1.3:
+    //     Registry queries `--volume-addr` (fails over dead -> mTLS follower -> real mTLS leader),
+    //     pins both `tree_root` and `tail_blob`, and sweeps `orphan_blob`!
+    let api_id = SvidId::from_role(TRUST_DOMAIN, &SvidRole::api(REGION, "api-0")).unwrap();
+    let api_leaf = authority
+        .issue_leaf(&api_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let api_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&api_leaf).unwrap()),
+        trust_bundle,
+        PeerPolicy::exact(reg_svid),
+    )
+    .unwrap();
+    let api_client =
+        RegistryMtlsClient::new(bound_addr, reg_sni, api_tls, Duration::from_secs(5)).unwrap();
+    let gc_resp = api_client.request("POST", "/v1/gc/run", &[]).unwrap();
     let gc_body = String::from_utf8(gc_resp.body).unwrap();
     assert_eq!(gc_resp.status, 200, "gc response body={gc_body}");
     assert!(
@@ -1125,7 +1151,7 @@ fn cli_registry_mtls_sighup_rotation_inbound_and_outbound_volume() {
     let reg_svid =
         SvidId::from_role(TRUST_DOMAIN, &SvidRole::api(REGION, "registry-sighup")).unwrap();
     let worker_svid =
-        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-sighup")).unwrap();
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::api(REGION, "api-sighup")).unwrap();
     let vol_svid =
         SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, "vol-sighup", "node-1")).unwrap();
     let wrong_svid =

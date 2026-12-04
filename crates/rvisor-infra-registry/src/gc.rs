@@ -22,7 +22,7 @@ use crate::roots::{LiveRootSource, VolumeRootSource};
 /// # Clock and Stall Assumptions
 /// - `clock_slack_ms` bounds the maximum difference between store write timestamps
 ///   (`BlobMeta::last_written_unix_ms`, including filesystem `mtime` quantization) and the
-///   collector's [`Clock::now_unix_ms`] captured as `mark_start_ms` before root enumeration.
+///   collector's [`Clock::now_unix_ms`] captured as `mark_start_unix_ms` before root enumeration.
 /// - `max_commit_time_ms` bounds the maximum stall between an uploader's blob write or
 ///   freshness-checked existence lookup (at most `freshness_window_f_ms` old) and durable
 ///   publication of the referencing root. An uploader that stalls longer than
@@ -36,7 +36,7 @@ pub struct GcConfig {
     pub max_commit_time_ms: u64,
     /// Clock skew margin (ms) between uploaders, store timestamps, and collector.
     pub clock_slack_ms: u64,
-    /// Grace period `G` (ms) relative to `mark_start_ms` before an unmarked blob may be deleted.
+    /// Grace period `G` (ms) relative to `mark_start_unix_ms` before an unmarked blob may be deleted.
     pub grace_period_g_ms: u64,
     /// When `true`, abort the sweep (deleting zero blobs) if mark encounters any missing or
     /// unreadable `BlobClass::Index` blob.
@@ -110,7 +110,7 @@ impl GcConfig {
 #[derive(Clone, Debug)]
 pub struct MarkResult {
     /// Timestamp captured BEFORE enumerating any roots or store objects.
-    pub mark_start_ms: u64,
+    pub mark_start_unix_ms: u64,
     /// Number of unique committed root `BlobId`s gathered across registry, live jobs, and live
     /// volumes (excluding pre-upload reservation pins).
     pub root_count: usize,
@@ -137,7 +137,7 @@ impl MarkResult {
 /// Summary report returned after a completed mark-and-sweep GC cycle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GcReport {
-    pub mark_start_ms: u64,
+    pub mark_start_unix_ms: u64,
     pub root_count: usize,
     pub marked_count: usize,
     pub scanned_count: usize,
@@ -225,7 +225,7 @@ impl GarbageCollector {
 
     /// Run the mark phase only.
     ///
-    /// 1. Captures `mark_start_ms` BEFORE gathering roots or touching the blob store.
+    /// 1. Captures `mark_start_unix_ms` BEFORE gathering roots or touching the blob store.
     /// 2. Gathers roots from `registry`, optional `families`, `live_roots`, and `volume_roots`
     ///    (fail-closed on any error).
     /// 3. Traverses every `BlobClass::Index` blob via [`IndexEnvelope::parse_refs`] without ever
@@ -235,16 +235,17 @@ impl GarbageCollector {
         // released after mark begins remains protected for this sweep.
         let mark_lease = Arc::new(self.registry.begin_mark());
 
-        // Step 1: record mark_start_ms strictly BEFORE listing roots or store objects.
-        let mark_start_ms = self.clock.now_unix_ms();
+        // Step 1: record mark_start_unix_ms strictly BEFORE listing roots or store objects.
+        let mark_start_unix_ms = self.clock.now_unix_ms();
 
         // Step 2: atomically gather committed registry roots and pre-upload reservation pins
         // under a single lock acquisition, then gather external live job, volume, and family roots
         // fail-closed.
-        let (mut root_ids, reserved_ids) =
-            self.registry.collect_committed_and_reserved(mark_start_ms);
+        let (mut root_ids, reserved_ids) = self
+            .registry
+            .collect_committed_and_reserved(mark_start_unix_ms);
         if let Some(fa) = &self.families {
-            root_ids.extend(fa.registry.global_roots_at(mark_start_ms));
+            root_ids.extend(fa.registry.global_roots_at(mark_start_unix_ms));
         }
         let live_job_roots = self.live_roots.live_job_roots()?;
         let volume_roots = self.volume_roots.live_volume_roots()?;
@@ -310,7 +311,7 @@ impl GarbageCollector {
         }
 
         Ok(MarkResult {
-            mark_start_ms,
+            mark_start_unix_ms,
             root_count,
             marked,
             dangling_refs,
@@ -325,7 +326,7 @@ impl GarbageCollector {
     /// Skips every blob that is:
     /// - in `mark.marked`,
     /// - pinned by a live reservation in `registry` (serialized per-blob via `delete_if_unreserved`),
-    /// - younger than `grace_period_g_ms` relative to `mark.mark_start_ms`, or
+    /// - younger than `grace_period_g_ms` relative to `mark.mark_start_unix_ms`, or
     /// - concurrently rewritten between `list` and `delete` (`BlobError::VersionMismatch`).
     pub fn sweep(&self, mark: &MarkResult) -> Result<GcReport, RegistryError> {
         let _sweep_guard = match &self.sweep_gate {
@@ -363,11 +364,11 @@ impl GarbageCollector {
                 continue;
             }
 
-            // Enforce grace period G against mark_start_ms.
+            // Enforce grace period G against mark_start_unix_ms.
             let grace_deadline = meta
                 .last_written_unix_ms
                 .saturating_add(self.config.grace_period_g_ms);
-            if grace_deadline >= mark.mark_start_ms {
+            if grace_deadline >= mark.mark_start_unix_ms {
                 skipped_fresh_count += 1;
                 continue;
             }
@@ -420,7 +421,7 @@ impl GarbageCollector {
         sort_dangling_refs(&mut dangling_refs);
 
         Ok(GcReport {
-            mark_start_ms: mark.mark_start_ms,
+            mark_start_unix_ms: mark.mark_start_unix_ms,
             root_count: mark.root_count,
             marked_count: mark.marked.len(),
             scanned_count,
