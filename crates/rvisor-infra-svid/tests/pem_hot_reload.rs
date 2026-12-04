@@ -3,8 +3,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -20,41 +19,20 @@ use rvisor_infra_svid::{
     load_svid_from_pem_files_at, now_unix_secs, write_svid_pem_files,
 };
 
-static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-svid-pem-{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-svid-pem-{prefix}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn paths(&self, trust_domain: &str) -> SvidPemPaths {
-        SvidPemPaths::new(
-            self.path.join("svid.crt.pem"),
-            self.path.join("svid.key.pem"),
-            self.path.join("trust-bundle.pem"),
-            trust_domain,
-        )
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn pem_paths(dir: &tempfile::TempDir, trust_domain: &str) -> SvidPemPaths {
+    SvidPemPaths::new(
+        dir.path().join("svid.crt.pem"),
+        dir.path().join("svid.key.pem"),
+        dir.path().join("trust-bundle.pem"),
+        trust_domain,
+    )
 }
 
 fn handshake_and_get_server_leaf_serial(
@@ -122,10 +100,10 @@ fn valid_pem_load_and_mtls_handshake() {
         .expect("issue client leaf");
     let bundle = ca.trust_bundle_store().current();
 
-    let server_dir = TempDir::new("srv-valid");
-    let client_dir = TempDir::new("cli-valid");
-    let server_paths = server_dir.paths(td);
-    let client_paths = client_dir.paths(td);
+    let server_dir = new_temp_dir("srv-valid");
+    let client_dir = new_temp_dir("cli-valid");
+    let server_paths = pem_paths(&server_dir, td);
+    let client_paths = pem_paths(&client_dir, td);
     write_svid_pem_files(&server_paths, &server_leaf, &bundle).expect("write server pem");
     write_svid_pem_files(&client_paths, &client_leaf, &bundle).expect("write client pem");
 
@@ -206,15 +184,15 @@ fn fail_closed_rejections() {
     ));
 
     // 2. Missing file
-    let dir = TempDir::new("rejections");
-    let missing = dir.paths(td);
+    let dir = new_temp_dir("rejections");
+    let missing = pem_paths(&dir, td);
     assert!(matches!(
         load_svid_from_pem_files_at(&missing, now_u64),
         Err(PemSvidError::Io { .. })
     ));
 
     // 3. Empty cert chain
-    let paths = dir.paths(td);
+    let paths = pem_paths(&dir, td);
     write_svid_pem_files(&paths, &leaf_a, &bundle).expect("write valid");
     fs::write(&paths.cert_chain, b"not a pem block\n").expect("overwrite empty cert chain");
     assert!(matches!(
@@ -304,10 +282,10 @@ fn atomic_reload_preserves_state_on_corrupt_pem_and_rotates_leaf_and_root() {
         .expect("parse leaf 1")
         .serial;
 
-    let server_dir = TempDir::new("srv-rot");
-    let client_dir = TempDir::new("cli-rot");
-    let server_paths = server_dir.paths(td);
-    let client_paths = client_dir.paths(td);
+    let server_dir = new_temp_dir("srv-rot");
+    let client_dir = new_temp_dir("cli-rot");
+    let server_paths = pem_paths(&server_dir, td);
+    let client_paths = pem_paths(&client_dir, td);
     write_svid_pem_files(&server_paths, &server_leaf_1, &bundle_1).expect("write server 1");
     write_svid_pem_files(&client_paths, &client_leaf_1, &bundle_1).expect("write client 1");
 
@@ -449,8 +427,8 @@ fn change_aware_reload_skips_unchanged_and_preserves_state_on_failure() {
         .expect("leaf_other_key");
     let bundle_1 = ca.trust_bundle_store().current();
 
-    let dir = TempDir::new("change-aware");
-    let paths = dir.paths(td);
+    let dir = new_temp_dir("change-aware");
+    let paths = pem_paths(&dir, td);
     write_svid_pem_files(&paths, &leaf_1, &bundle_1).expect("write initial files");
 
     let loaded = load_svid_from_pem_files_at(&paths, now_u64).expect("initial load");
@@ -686,8 +664,8 @@ fn validation_callback_inspects_new_leaf_and_can_refuse_reload() {
         .serial;
     let bundle_1 = ca.trust_bundle_store().current();
 
-    let dir = TempDir::new("validator");
-    let paths = dir.paths(td);
+    let dir = new_temp_dir("validator");
+    let paths = pem_paths(&dir, td);
     write_svid_pem_files(&paths, &leaf_1, &bundle_1).expect("write leaf_1");
     let loaded = load_svid_from_pem_files_at(&paths, now_u64).expect("load leaf_1");
 
