@@ -156,6 +156,124 @@ impl GuestRam {
         })
     }
 
+    /// Reserves `len` bytes of private anonymous zero memory (`MAP_PRIVATE |
+    /// MAP_ANONYMOUS`) intended for dense guest RAM workloads.
+    ///
+    /// - When `len >= 2 MiB`, the host virtual address is guaranteed 2 MiB-aligned
+    ///   and advised with `MADV_HUGEPAGE` (ignoring `EINVAL` / `EOPNOTSUPP` on
+    ///   kernels without transparent hugepages).
+    /// - When `len < 2 MiB`, behaves identically to [`Self::reserve`] with
+    ///   `MADV_NOHUGEPAGE`.
+    pub fn reserve_dense(len: u64) -> Result<Self, PlatformError> {
+        let page_size = crate::sys::host_page_size();
+        let len_usize = usize::try_from(len).map_err(|_| PlatformError::InvalidArgument)?;
+        if len_usize == 0
+            || !len_usize.is_multiple_of(page_size)
+            || isize::try_from(len_usize).is_err()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        let (base, advice) = if len_usize >= crate::host::linux::HUGE_PAGE_SIZE {
+            let base = crate::host::linux::mmap_aligned_2m(
+                len_usize,
+                (crate::sys::PROT_READ | crate::sys::PROT_WRITE) as usize,
+                (crate::sys::MAP_PRIVATE | crate::sys::MAP_ANONYMOUS) as usize,
+                -1,
+                0,
+            )
+            .map_err(errno_to_platform_error)?;
+            (base, crate::sys::MADV_HUGEPAGE)
+        } else {
+            let base = alloc_anon_ram(len_usize)?;
+            (base, crate::sys::MADV_NOHUGEPAGE)
+        };
+
+        // SAFETY: `[base, base + len_usize)` was just mapped above.
+        let advised = unsafe { crate::sys::madvise(base, len_usize, advice) };
+        if let Err(errno) = advised
+            && errno != EINVAL
+            && errno != crate::sys::Errno::EOPNOTSUPP.raw()
+        {
+            unmap_ram(base, len_usize);
+            return Err(errno_to_platform_error(errno));
+        }
+
+        Ok(Self {
+            mapping: Arc::new(RamMapping::new(base as *mut u8, len_usize, true, page_size)),
+        })
+    }
+
+    /// Advises the kernel to back `[offset, offset + len)` with 2 MiB transparent
+    /// hugepages (`MADV_HUGEPAGE`).
+    ///
+    /// Rejects ranges covered by [`Self::map_piece`] or an active [`MissingWatch`],
+    /// out-of-bounds ranges, zero `len`, or ranges where `(host_base + offset)` or
+    /// `len` is not 2 MiB-aligned with [`PlatformError::InvalidArgument`].
+    /// Returns `Ok(true)` if the kernel accepted the advice, or `Ok(false)` if the
+    /// kernel does not support it (`EINVAL` / `EOPNOTSUPP` / `ENOSYS`).
+    pub fn advise_hugepage(&self, offset: u64, len: usize) -> Result<bool, PlatformError> {
+        self.hugepage_madvise(offset, len, crate::sys::MADV_HUGEPAGE)
+    }
+
+    /// Synchronously collapses `[offset, offset + len)` into 2 MiB transparent
+    /// hugepages via Linux 6.1+ `MADV_COLLAPSE`.
+    ///
+    /// Applies the same alignment, bounds, and watch/piece safety checks as
+    /// [`Self::advise_hugepage`]. Returns `Ok(true)` on success, or `Ok(false)`
+    /// if the kernel does not support `MADV_COLLAPSE` (`EINVAL` / `EOPNOTSUPP` /
+    /// `ENOSYS`).
+    pub fn collapse_hugepages(&self, offset: u64, len: usize) -> Result<bool, PlatformError> {
+        self.hugepage_madvise(offset, len, crate::sys::MADV_COLLAPSE)
+    }
+
+    fn hugepage_madvise(
+        &self,
+        offset: u64,
+        len: usize,
+        advice: usize,
+    ) -> Result<bool, PlatformError> {
+        let huge = crate::host::linux::HUGE_PAGE_SIZE;
+        let len_u64 = u64::try_from(len).map_err(|_| PlatformError::InvalidArgument)?;
+        let end = offset
+            .checked_add(len_u64)
+            .ok_or(PlatformError::InvalidArgument)?;
+        if len == 0 || end > self.len() {
+            return Err(PlatformError::InvalidArgument);
+        }
+        let off_usize = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
+        let addr = (self.mapping.base as usize)
+            .checked_add(off_usize)
+            .ok_or(PlatformError::InvalidArgument)?;
+        if !addr.is_multiple_of(huge) || !len.is_multiple_of(huge) {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        self.mapping
+            .with_unwatched_unpieced(off_usize, off_usize + len, || {
+                // SAFETY: `[addr, addr + len)` lies wholly within `self.mapping`,
+                // stays mapped for `&self`'s lifetime, has no active watch, and
+                // overlaps no `map_piece` file mapping.
+                match unsafe { crate::sys::madvise(addr, len, advice) } {
+                    Ok(()) => Ok(true),
+                    Err(e)
+                        if e == EINVAL
+                            || e == crate::sys::Errno::EOPNOTSUPP.raw()
+                            || e == crate::sys::Errno::ENOSYS.raw() =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(errno_to_platform_error(e)),
+                }
+            })
+    }
+
+    /// Returns the host virtual base address of this guest RAM mapping.
+    #[inline]
+    pub fn host_base(&self) -> usize {
+        self.mapping.base as usize
+    }
+
     /// Returns the mapped length in bytes.
     #[inline]
     pub fn len(&self) -> u64 {

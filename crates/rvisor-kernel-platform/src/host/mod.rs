@@ -5,7 +5,7 @@ pub mod linux;
 pub mod portable;
 
 #[cfg(target_os = "linux")]
-pub use linux::{ExportedRegion, LinuxHost};
+pub use linux::{ExportedRegion, HUGE_PAGE_SIZE, HugepageAdvice, LinuxHost};
 pub use portable::PortableHost;
 
 use std::collections::HashMap;

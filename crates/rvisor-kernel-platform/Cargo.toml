@@ -118,3 +118,7 @@ harness = false
 [[bench]]
 name = "hugepage_eval"
 harness = false
+
+[[bench]]
+name = "hugepage_slabs"
+harness = false

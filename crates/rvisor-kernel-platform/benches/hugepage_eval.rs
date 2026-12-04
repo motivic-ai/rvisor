@@ -328,7 +328,7 @@ mod linux_bench {
                 let reg = host.alloc_region(DENSE_BYTES).expect("alloc_region");
                 if variant == 1 {
                     let advised = host
-                        .advise_hugepage(reg.id, 0, reg.len)
+                        .advise_hugepage_subrange(reg.id, 0, reg.len)
                         .expect("advise_hugepage");
                     if trial == 0 {
                         println!("  anon_advise_hugepage advised={advised}");
@@ -471,7 +471,7 @@ mod linux_bench {
 
                 if variant == 1 {
                     let advised = host
-                        .advise_hugepage(reg.id, 0, reg.len)
+                        .advise_hugepage_subrange(reg.id, 0, reg.len)
                         .expect("advise_hugepage");
                     if trial == 0 {
                         println!("  memfd_advise_hugepage advised={advised}");
@@ -618,7 +618,7 @@ mod linux_bench {
         // 2. Opt-in `advise_hugepage` on sparse PrivateAnon (shows why opt-in is mandatory!).
         let r_anon_hp = host.alloc_region(SPARSE_BYTES).expect("alloc_region");
         let _ = host
-            .advise_hugepage(r_anon_hp.id, 0, r_anon_hp.len)
+            .advise_hugepage_subrange(r_anon_hp.id, 0, r_anon_hp.len)
             .expect("advise_hugepage");
         touch_sparse(r_anon_hp.base);
         let d_anon_hp = host
