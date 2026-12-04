@@ -693,6 +693,14 @@ impl NetStack {
         self.icmp.lock().unwrap().recv_echo(id)
     }
 
+    pub fn icmp_recv_echo_peek(
+        &self,
+        id: IcmpSocketId,
+        peek: bool,
+    ) -> Result<IcmpRxMessage, Errno> {
+        self.icmp.lock().unwrap().recv_echo_peek(id, peek)
+    }
+
     pub fn icmp_getsockname(&self, id: IcmpSocketId) -> Result<SocketAddr, Errno> {
         self.icmp.lock().unwrap().getsockname(id)
     }
@@ -1293,11 +1301,29 @@ impl NetStack {
                 } else {
                     (0, 64)
                 };
+                let ifindex = if pkt.dst_ip.is_loopback() {
+                    LO_IFINDEX
+                } else {
+                    let target_ip =
+                        pkt.dst_ip
+                            .to_v4()
+                            .map(std::net::IpAddr::V4)
+                            .unwrap_or_else(|| {
+                                std::net::IpAddr::V6(std::net::Ipv6Addr::from(pkt.dst_ip.bytes))
+                            });
+                    self.iface
+                        .read()
+                        .unwrap()
+                        .nl_addrs(0)
+                        .into_iter()
+                        .find(|(_, a)| a.addr == target_ip)
+                        .map_or(ETH0_IFINDEX, |(idx, _)| idx)
+                };
                 let action = self
                     .icmp
                     .lock()
                     .unwrap()
-                    .on_icmp_packet_with_ip_meta(&pkt, ip_tos, ip_ttl, tx_sink, actions);
+                    .on_icmp_packet_with_meta(&pkt, ip_tos, ip_ttl, ifindex, tx_sink, actions);
                 if let IcmpIngressAction::PropagateError { kind, quoted } = action {
                     self.propagate_icmp_error(&pkt, kind, quoted, now_us, tx_sink, actions);
                 }

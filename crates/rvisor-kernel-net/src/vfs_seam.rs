@@ -247,6 +247,18 @@ impl NetlinkTable {
         Ok(sock.getsockname())
     }
 
+    pub fn connect(&mut self, id: NetlinkSocketId, peer: NetlinkAddr) -> Result<(), Errno> {
+        let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
+        let _ = sock.ensure_bound(&mut self.ports)?;
+        sock.set_peer_addr(peer);
+        Ok(())
+    }
+
+    pub fn getpeername(&self, id: NetlinkSocketId) -> Result<NetlinkAddr, Errno> {
+        let sock = self.sockets.get(&id.0).ok_or(Errno::EBADF)?;
+        Ok(sock.peer_addr())
+    }
+
     pub fn send(
         &mut self,
         id: NetlinkSocketId,
@@ -254,15 +266,85 @@ impl NetlinkTable {
         ifaces: &crate::iface::InterfaceTable,
         deferred: &mut DeferredActions,
     ) -> Result<usize, Errno> {
-        let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
-        let (written, broadcasts) =
-            sock.send_with_broadcasts(data, &mut self.ports, ifaces, deferred)?;
-        for (group_mask, msg) in broadcasts {
+        self.sendto(id, data, None, ifaces, deferred)
+    }
+
+    pub fn sendto(
+        &mut self,
+        id: NetlinkSocketId,
+        data: &[u8],
+        dest: Option<NetlinkAddr>,
+        ifaces: &crate::iface::InterfaceTable,
+        deferred: &mut DeferredActions,
+    ) -> Result<usize, Errno> {
+        let (dst, sender_pid, sender_proto) = {
+            let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
+            let dst = dest.unwrap_or_else(|| sock.peer_addr());
+            let sender_pid = sock.ensure_bound(&mut self.ports)?;
+            (dst, sender_pid, sock.protocol())
+        };
+
+        // Kernel request (`dst.port_id == 0 && dst.groups == 0`).
+        if dst.port_id == 0 && dst.groups == 0 {
+            let sock = self.sockets.get_mut(&id.0).ok_or(Errno::EBADF)?;
+            let (written, broadcasts) =
+                sock.send_with_broadcasts(data, &mut self.ports, ifaces, deferred)?;
+            for (group_mask, msg) in broadcasts {
+                for sub in self.sockets.values_mut() {
+                    if sub.protocol() == sender_proto {
+                        sub.enqueue_multicast(group_mask, &msg, deferred);
+                    }
+                }
+            }
+            return Ok(written);
+        }
+
+        // User-to-user multicast fanout (`dst.groups != 0`): per Linux
+        // `netlink_broadcast_filtered`, excludes only `dst.port_id` so a combined
+        // unicast+multicast target does not receive a duplicate while `dst.port_id == 0`
+        // delivers to every subscribed socket in the same protocol (including the sender).
+        if dst.groups != 0 {
+            let src = NetlinkAddr {
+                port_id: sender_pid,
+                groups: dst.groups,
+            };
             for sub in self.sockets.values_mut() {
-                sub.enqueue_multicast(group_mask, &msg, deferred);
+                if sub.protocol() != sender_proto {
+                    continue;
+                }
+                if dst.port_id != 0 && sub.is_bound() && sub.getsockname().port_id == dst.port_id {
+                    continue;
+                }
+                sub.enqueue_multicast_from(src, dst.groups, data, deferred);
             }
         }
-        Ok(written)
+
+        // User-to-user unicast (`dst.port_id != 0`).
+        if dst.port_id != 0 {
+            let target_key = self
+                .sockets
+                .iter()
+                .find(|(_, s)| {
+                    s.protocol() == sender_proto
+                        && s.is_bound()
+                        && s.getsockname().port_id == dst.port_id
+                })
+                .map(|(&k, _)| k);
+            let Some(target_key) = target_key else {
+                return Err(net_errno::ECONNREFUSED);
+            };
+            let src = NetlinkAddr {
+                port_id: sender_pid,
+                groups: dst.groups,
+            };
+            let target = self
+                .sockets
+                .get_mut(&target_key)
+                .ok_or(net_errno::ECONNREFUSED)?;
+            target.enqueue_unicast_from(src, data, deferred)?;
+        }
+
+        Ok(data.len())
     }
 
     pub fn passcred_enabled(&self, id: NetlinkSocketId) -> bool {
@@ -2159,16 +2241,13 @@ impl NetSubsystem {
                 let LinuxSockAddr::Netlink { pid, groups } = *addr else {
                     return Err(Errno::EINVAL);
                 };
-                if pid != 0 {
-                    return Err(Errno::EPERM);
-                }
-                let mut nl = self.netlink.lock().unwrap();
-                if let Ok(cur) = nl.getsockname(id)
-                    && cur.port_id == 0
-                {
-                    let _ = nl.bind(id, NetlinkAddr { port_id: 0, groups })?;
-                }
-                Ok(())
+                self.netlink.lock().unwrap().connect(
+                    id,
+                    NetlinkAddr {
+                        port_id: pid,
+                        groups,
+                    },
+                )
             }
         }
     }
@@ -2242,9 +2321,11 @@ impl NetSubsystem {
             },
             ResolvedSocket::Unix(ep) => Ok(LinuxSockAddr::Unix(self.unix.getpeername(ep)?)),
             ResolvedSocket::Netlink(id) => {
-                // Verify socket exists; kernel peer is always (pid=0, groups=0).
-                let _ = self.netlink.lock().unwrap().getsockname(id)?;
-                Ok(LinuxSockAddr::Netlink { pid: 0, groups: 0 })
+                let peer = self.netlink.lock().unwrap().getpeername(id)?;
+                Ok(LinuxSockAddr::Netlink {
+                    pid: peer.port_id,
+                    groups: peer.groups,
+                })
             }
         }
     }
@@ -2380,14 +2461,22 @@ impl NetSubsystem {
                 Ok(n)
             }
             ResolvedSocket::Netlink(id) => {
+                let nl_dest = match dest {
+                    None => None,
+                    Some(LinuxSockAddr::Netlink { pid, groups }) => Some(NetlinkAddr {
+                        port_id: *pid,
+                        groups: *groups,
+                    }),
+                    Some(_) => return Err(Errno::EINVAL),
+                };
                 let mut deferred = DeferredActions::new();
-                let n = {
+                let res = {
                     let mut nl = self.netlink.lock().unwrap();
                     let ifaces = self.stack.iface_table().read().unwrap();
-                    nl.send(id, data, &ifaces, &mut deferred)?
+                    nl.sendto(id, data, nl_dest, &ifaces, &mut deferred)
                 };
                 self.execute_deferred(deferred, Some(vfs), Some(thread));
-                Ok(n)
+                res
             }
         }
     }
@@ -2472,7 +2561,9 @@ impl NetSubsystem {
                     }
                 }
                 InetSocketKey::Icmp { id, domain } => {
-                    let msg = self.stack.icmp_recv_echo(id)?;
+                    let msg = self
+                        .stack
+                        .icmp_recv_echo_peek(id, flags.contains(MsgFlags::PEEK))?;
                     let (n, out_flags) = serialize_icmp_reply(&msg, buf, flags);
                     let src = inet_addr_to_linux(domain, SocketAddr::new(msg.src_ip, msg.echo_id));
                     Ok((n, Some(src), out_flags))
@@ -2879,7 +2970,9 @@ impl NetSubsystem {
                 };
             }
             if let ResolvedSocket::Inet(InetSocketKey::Icmp { id, domain }) = sock {
-                let msg = self.stack.icmp_recv_echo(id)?;
+                let msg = self
+                    .stack
+                    .icmp_recv_echo_peek(id, flags.contains(MsgFlags::PEEK))?;
                 let (bytes, out_flags) = serialize_icmp_reply(&msg, buf, flags);
                 let mut extra_cmsgs = Vec::new();
                 if let Ok(o) = self.stack.icmp_socket_options(id) {
@@ -2887,7 +2980,13 @@ impl NetSubsystem {
                         && msg.dst_ip.version == 4
                         && let Some(v4) = msg.dst_ip.to_v4()
                     {
-                        let ifindex: i32 = if v4.is_loopback() { 1 } else { 2 };
+                        let ifindex: i32 = if msg.ifindex != 0 {
+                            msg.ifindex as i32
+                        } else if v4.is_loopback() {
+                            1
+                        } else {
+                            2
+                        };
                         let mut data = Vec::with_capacity(12);
                         data.extend_from_slice(&ifindex.to_ne_bytes());
                         data.extend_from_slice(&v4.octets());
@@ -2913,10 +3012,16 @@ impl NetSubsystem {
                         });
                     }
                     if o.ipv6_recvpktinfo && domain == AF_INET6 as u8 {
-                        let ifindex: u32 = if msg.dst_ip.is_loopback() { 1 } else { 2 };
+                        let ifindex: u32 = if msg.ifindex != 0 {
+                            msg.ifindex
+                        } else if msg.dst_ip.is_loopback() {
+                            1
+                        } else {
+                            2
+                        };
                         let mut data = Vec::with_capacity(20);
                         data.extend_from_slice(&msg.dst_ip.bytes);
-                        data.extend_from_slice(&ifindex.to_le_bytes());
+                        data.extend_from_slice(&ifindex.to_ne_bytes());
                         extra_cmsgs.push(LinuxCmsg::Raw {
                             level: 41,     // IPPROTO_IPV6
                             cmsg_type: 50, // IPV6_PKTINFO

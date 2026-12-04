@@ -105,6 +105,7 @@ impl IcmpSockRow {
 pub struct IcmpRxMessage {
     pub src_ip: IpAddrBytes,
     pub dst_ip: IpAddrBytes,
+    pub ifindex: u32,
     pub icmp_type: u8,
     pub code: u8,
     pub echo_id: u16,
@@ -604,12 +605,19 @@ impl IcmpEngine {
     }
 
     pub fn recv_echo(&mut self, id: IcmpSocketId) -> Result<IcmpRxMessage, Errno> {
+        self.recv_echo_peek(id, false)
+    }
+
+    pub fn recv_echo_peek(&mut self, id: IcmpSocketId, peek: bool) -> Result<IcmpRxMessage, Errno> {
         if !self.is_live(id) {
             return Err(Errno::EBADF);
         }
-        self.rx_queues[id.index as usize]
-            .pop_front()
-            .ok_or(Errno::EAGAIN)
+        let q = &mut self.rx_queues[id.index as usize];
+        if peek {
+            q.front().cloned().ok_or(Errno::EAGAIN)
+        } else {
+            q.pop_front().ok_or(Errno::EAGAIN)
+        }
     }
 
     /// Return the local bound address and echo identifier of `id` (`getsockname(2)`).
@@ -696,6 +704,19 @@ impl IcmpEngine {
         sink: &mut impl TxFrameSink,
         actions: &mut DeferredActions,
     ) -> IcmpIngressAction {
+        let ifindex = if pkt.dst_ip.is_loopback() { 1 } else { 2 };
+        self.on_icmp_packet_with_meta(pkt, ip_tos, ip_ttl, ifindex, sink, actions)
+    }
+
+    pub fn on_icmp_packet_with_meta(
+        &mut self,
+        pkt: &ParsedIcmpPacket<'_>,
+        ip_tos: u8,
+        ip_ttl: u8,
+        ifindex: u32,
+        sink: &mut impl TxFrameSink,
+        actions: &mut DeferredActions,
+    ) -> IcmpIngressAction {
         if pkt.is_echo_request() {
             if self.auto_echo_reply {
                 let ipv4_id = self.ipv4_id;
@@ -739,6 +760,7 @@ impl IcmpEngine {
                         self.rx_queues[idx].push_back(IcmpRxMessage {
                             src_ip: pkt.src_ip,
                             dst_ip: pkt.dst_ip,
+                            ifindex,
                             icmp_type: pkt.icmp_type,
                             code: pkt.code,
                             echo_id: eid,
