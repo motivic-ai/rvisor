@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use super::session::{TempDirGuard, run_command_with_timeout, spawn_gpuio_broker};
+use super::session::{new_temp_dir, run_command_with_timeout, spawn_gpuio_broker};
 use super::*;
 
 /// Parsed telemetry emitted by the `live_snapshot_resume` probe.
@@ -127,7 +127,7 @@ pub(super) fn run_native_live_snapshot_row(
     vram_bytes: u64,
     runs: usize,
 ) -> LiveSnapshotResumeRow {
-    let tmp = match TempDirGuard::new("rvisor-gpu-snap-live") {
+    let tmp = match new_temp_dir("rvisor-gpu-snap-live") {
         Ok(t) => t,
         Err(e) => {
             return LiveSnapshotResumeRow {
@@ -225,7 +225,7 @@ pub(super) fn run_native_uuid_remap_clone_row(
     vram_bytes: u64,
     runs: usize,
 ) -> UuidRemapCloneRow {
-    let tmp = match TempDirGuard::new("rvisor-gpu-snap-clone") {
+    let tmp = match new_temp_dir("rvisor-gpu-snap-clone") {
         Ok(t) => t,
         Err(e) => {
             return UuidRemapCloneRow {
@@ -321,7 +321,7 @@ pub(super) fn run_native_uvm_refusal(
     driver_version: &str,
     gpu_spec: &str,
 ) -> UvmPreLockRefusalResult {
-    let tmp = match TempDirGuard::new("rvisor-gpu-snap-uvm") {
+    let tmp = match new_temp_dir("rvisor-gpu-snap-uvm") {
         Ok(t) => t,
         Err(e) => {
             return UvmPreLockRefusalResult {
@@ -405,7 +405,7 @@ pub(super) fn run_native_zero_checkpoint_handover(
     gpu_spec: &str,
     runs: usize,
 ) -> ZeroCheckpointHandoverResult {
-    let tmp = match TempDirGuard::new("rvisor-gpu-snap-handover") {
+    let tmp = match new_temp_dir("rvisor-gpu-snap-handover") {
         Ok(t) => t,
         Err(e) => {
             return ZeroCheckpointHandoverResult {

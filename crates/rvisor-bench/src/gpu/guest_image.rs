@@ -17,7 +17,6 @@ use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -64,44 +63,13 @@ impl Drop for SignalStopGuard {
     }
 }
 
-pub(super) struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    pub(super) fn new(prefix: &str) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let base = env::temp_dir();
-        for _ in 0..64 {
-            let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("{prefix}-{}-{id}", std::process::id()));
-            match fs::create_dir(&dir) {
-                Ok(()) => {
-                    let meta = fs::symlink_metadata(&dir).map_err(|e| {
-                        format!("failed to stat created temp dir `{}`: {e}", dir.display())
-                    })?;
-                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                        return Err(format!("`{}` is not a real directory", dir.display()));
-                    }
-                    set_dir_mode_0755(&dir)?;
-                    return Ok(Self(dir));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "failed to create temp dir `{}`: {e}",
-                        dir.display()
-                    ));
-                }
-            }
-        }
-        Err(format!(
-            "failed to exclusively create temp dir under `{}` after 64 attempts",
-            base.display()
-        ))
-    }
-
-    pub(super) fn path(&self) -> &Path {
-        &self.0
-    }
+pub(super) fn new_temp_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .map_err(|e| format!("failed to create temp dir: {e}"))?;
+    set_dir_mode_0755(dir.path())?;
+    Ok(dir)
 }
 
 pub(crate) fn validate_confined_dir(
@@ -188,19 +156,6 @@ pub(crate) fn set_dir_mode_0755(dir: &Path) -> Result<(), String> {
         let _ = dir;
     }
     Ok(())
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if let Err(e) = fs::remove_dir_all(&self.0)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "rvisor-bench gpu cleanup: failed to remove `{}`: {e}",
-                self.0.display()
-            );
-        }
-    }
 }
 
 pub(super) fn parse_ldd_output(

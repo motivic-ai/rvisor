@@ -2,36 +2,18 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_bench::chatter::{ChatterBody, crc32_ieee, generate_body};
 
 const BIN: &str = env!("CARGO_BIN_EXE_rvisor-bench");
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -155,7 +137,7 @@ fn chatter_binary_short_bytes_budget_and_python_checker() {
     );
 
     // Cross-language check: feed the captured Rust output into chatter_check.py.
-    let tmp = TempDir::new("rvisor-chatter-xlang");
+    let tmp = temp_dir("rvisor-chatter-xlang");
     let captured = tmp.path().join("stream.log");
     fs::write(&captured, stdout).expect("write captured stream");
     let checker_script = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use super::exec::{ScoreboardColumn, rotated_columns, run_cmd_capture_both, run_workload_row};
 use super::guest_image::{
-    CKPT_CYCLE_DEFAULT_MIB, SignalStopGuard, TempDirGuard, assemble_guest_image, find_in_path,
-    find_nvcc, read_kernel_release, read_nvidia_driver_version, resolve_ckpt_helper_bin,
+    CKPT_CYCLE_DEFAULT_MIB, SignalStopGuard, assemble_guest_image, find_in_path, find_nvcc,
+    new_temp_dir, read_kernel_release, read_nvidia_driver_version, resolve_ckpt_helper_bin,
 };
 use super::*;
 
@@ -293,7 +293,7 @@ pub(super) fn run_live_gpu_scoreboard(
 
     let driver = driver_version.clone().expect("checked is_some above");
     let gpu0 = discover_host_gpu0()?;
-    let tmp = TempDirGuard::new("rvisor-gpu-bench")?;
+    let tmp = new_temp_dir("rvisor-gpu-bench")?;
 
     let _gpu_holder: Option<fs::File> = if config.cold {
         None

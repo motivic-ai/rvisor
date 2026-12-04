@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,27 +16,11 @@ use crate::runtime::{ProbeArtifact, RuntimeBenchConfig, prepare_probe_binary};
 use super::mock_cp::run_mock_drain_cp;
 use super::{ChildGuard, DrainConfig, DrainReport, DrainWorkerKind, percentile};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path)
-            .map_err(|e| format!("failed to create temp dir `{}`: {e}", path.display()))?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .map_err(|e| format!("failed to create temp dir: {e}"))
 }
 
 fn resolve_worker_bins(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
@@ -96,7 +80,7 @@ pub(super) struct LiveDrainStats {
 }
 
 pub(super) fn run_live_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
-    let tmp = TempDir::new("rvisor-drain-live")?;
+    let tmp = new_temp_dir("rvisor-drain-live")?;
     let stderr_path = tmp.path().join("worker.stderr");
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("failed to bind ephemeral control-plane mock: {e}"))?;

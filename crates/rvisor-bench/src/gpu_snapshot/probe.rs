@@ -22,7 +22,7 @@ use super::native_rows::{
     run_native_live_snapshot_row, run_native_uuid_remap_clone_row, run_native_uvm_refusal,
     run_native_zero_checkpoint_handover,
 };
-use super::session::TempDirGuard;
+use super::session::new_temp_dir;
 use super::*;
 
 /// Run the Step 13 `gpu-snapshot` scoreboard (or deterministic offline `--self-test`).
@@ -529,14 +529,14 @@ pub(super) fn run_native_gpu_snapshot(
 
     // Assemble the ckpt + rvisor-gpu-checkpoint guest image once (reusing gpu.rs)
     // whenever the host can run CUDA checkpoint scenarios.
-    let mut assembled_tmp: Option<TempDirGuard> = None;
+    let mut assembled_tmp: Option<tempfile::TempDir> = None;
     let assembled_ctx: Result<(AssembledGuestImage, String), AssembledCtxError> =
         if let Some(ref reason) = checkpoint_err {
             Err(AssembledCtxError::Unavailable(reason.clone()))
         } else if let Some(ref helper) = helper_bin {
             let driver = driver_version.expect("checked above");
             let requested_uuid = config.gpu_uuids.first().map(String::as_str);
-            match TempDirGuard::new("rvisor-gpu-snap-img") {
+            match new_temp_dir("rvisor-gpu-snap-img") {
                 Ok(tmp) => {
                     let stop = AtomicBool::new(false);
                     let src_dir = resolve_probe_src_dir();

@@ -9,9 +9,8 @@ use std::time::{Duration, Instant};
 use rvisor_ring::{MAX_FDS_PER_MSG, recv_all_fds, send_all_fds};
 
 use super::harness::{
-    CTRL_ACK, CTRL_READY, ChildGuard, STATE_ENTRY_LEN, STATE_HEADER_LEN, TempDir,
-    WorkerStateEnvelope, inflight_pattern, post_ping_byte, post_pong_byte, pre_ping_byte,
-    set_timeouts,
+    CTRL_ACK, CTRL_READY, ChildGuard, STATE_ENTRY_LEN, STATE_HEADER_LEN, WorkerStateEnvelope,
+    inflight_pattern, new_temp_dir, post_ping_byte, post_pong_byte, pre_ping_byte, set_timeouts,
 };
 use super::report::SingleCutoverSample;
 
@@ -28,7 +27,7 @@ pub fn run_single_scm_cutover(
     num_fds: usize,
     inflight_bytes: usize,
 ) -> Result<SingleCutoverSample, String> {
-    let tmp = TempDir::new("rvisor-cutover-scm")?;
+    let tmp = new_temp_dir("rvisor-cutover-scm")?;
     let sock_path = tmp.path().join("upgrade.sock");
     let listener = UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind {}: {e}", sock_path.display()))?;
@@ -182,7 +181,7 @@ pub fn run_single_scm_cutover(
 
 /// Verifies instant lossless rollback in the `SCM_RIGHTS` path when Green crashes before `ACK`.
 pub fn verify_scm_rollback_on_green_crash(helper_bin: &Path, num_fds: usize) -> Result<(), String> {
-    let tmp = TempDir::new("rvisor-cutover-rollback")?;
+    let tmp = new_temp_dir("rvisor-cutover-rollback")?;
     let sock_path = tmp.path().join("upgrade.sock");
     let listener = UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind {}: {e}", sock_path.display()))?;

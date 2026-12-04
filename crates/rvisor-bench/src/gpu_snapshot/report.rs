@@ -1,10 +1,12 @@
 use crate::drain::escape_json;
 use crate::drain::write_atomic;
-use crate::gpu::JsonObj;
-use crate::gpu::JsonParser;
-use crate::gpu::JsonVal;
-use crate::gpu::json_opt_str;
+use crate::gpu::{
+    json_as_f64, json_as_object, json_opt_f64, json_opt_str, json_opt_string, json_req_array,
+    json_req_bool, json_req_f64, json_req_string, json_req_u64, json_req_usize, json_req_value,
+    parse_json_root,
+};
 use crate::snapshot::format_byte_size;
+use rvisor_common::json::{Map, Value};
 use std::path::Path;
 
 use super::*;
@@ -587,8 +589,8 @@ impl GpuSnapshotReport {
 
     /// Parse a report from JSON produced by [`Self::to_json`].
     pub fn from_json(s: &str) -> Result<Self, String> {
-        let root = JsonParser::new(s).parse_root()?;
-        let obj = root.as_object("gpu-snapshot report")?;
+        let root = parse_json_root(s)?;
+        let obj = json_as_object(&root, "gpu-snapshot report")?;
         reject_unknown_fields(
             obj,
             "gpu-snapshot report",
@@ -611,26 +613,26 @@ impl GpuSnapshotReport {
             ],
         )?;
 
-        let mode = obj.req_string("mode")?;
-        let host_os = obj.req_string("host_os")?;
-        let host_arch = obj.req_string("host_arch")?;
-        let kernel = obj.req_string("kernel")?;
-        let driver_version = obj.opt_string("driver_version")?;
-        let gpu_count = obj.req_usize("gpu_count")?;
-        let runs = obj.req_usize("runs")?;
-        let invariants_passed = obj.req_bool("invariants_passed")?;
+        let mode = json_req_string(obj, "mode")?;
+        let host_os = json_req_string(obj, "host_os")?;
+        let host_arch = json_req_string(obj, "host_arch")?;
+        let kernel = json_req_string(obj, "kernel")?;
+        let driver_version = json_opt_string(obj, "driver_version")?;
+        let gpu_count = json_req_usize(obj, "gpu_count")?;
+        let runs = json_req_usize(obj, "runs")?;
+        let invariants_passed = json_req_bool(obj, "invariants_passed")?;
 
         let mut missing_prerequisites = Vec::new();
-        for item in obj.req_array("missing_prerequisites")? {
+        for item in json_req_array(obj, "missing_prerequisites")? {
             match item {
-                JsonVal::Str(s) => missing_prerequisites.push(s.clone()),
+                Value::String(s) => missing_prerequisites.push(s.clone()),
                 _ => return Err("expected string in `missing_prerequisites`".to_owned()),
             }
         }
 
         let mut live_snapshot_resume = Vec::new();
-        for item in obj.req_array("live_snapshot_resume")? {
-            let row = item.as_object("live_snapshot_resume row")?;
+        for item in json_req_array(obj, "live_snapshot_resume")? {
+            let row = json_as_object(item, "live_snapshot_resume row")?;
             reject_unknown_fields(
                 row,
                 "live_snapshot_resume row",
@@ -644,18 +646,21 @@ impl GpuSnapshotReport {
                 ],
             )?;
             live_snapshot_resume.push(LiveSnapshotResumeRow {
-                vram_bytes: row.req_u64("vram_bytes")?,
-                snapshot_pause_ms: opt_percentile_from_json(row.req_value("snapshot_pause_ms")?)?,
-                source_kept_running: row.req_bool("source_kept_running")?,
-                checkpoint_count: row.req_u64("checkpoint_count")?,
-                unavailable_reason: row.opt_string("unavailable_reason")?,
-                error: row.opt_string("error")?,
+                vram_bytes: json_req_u64(row, "vram_bytes")?,
+                snapshot_pause_ms: opt_percentile_from_json(json_req_value(
+                    row,
+                    "snapshot_pause_ms",
+                )?)?,
+                source_kept_running: json_req_bool(row, "source_kept_running")?,
+                checkpoint_count: json_req_u64(row, "checkpoint_count")?,
+                unavailable_reason: json_opt_string(row, "unavailable_reason")?,
+                error: json_opt_string(row, "error")?,
             });
         }
 
         let mut stop_and_restore = Vec::new();
-        for item in obj.req_array("stop_and_restore")? {
-            let row = item.as_object("stop_and_restore row")?;
+        for item in json_req_array(obj, "stop_and_restore")? {
+            let row = json_as_object(item, "stop_and_restore row")?;
             reject_unknown_fields(
                 row,
                 "stop_and_restore row",
@@ -671,20 +676,26 @@ impl GpuSnapshotReport {
                 ],
             )?;
             stop_and_restore.push(StopRestoreRow {
-                vram_bytes: row.req_u64("vram_bytes")?,
-                stop_snapshot_ms: opt_percentile_from_json(row.req_value("stop_snapshot_ms")?)?,
-                restore_ms: opt_percentile_from_json(row.req_value("restore_ms")?)?,
-                helper_resume_ms: opt_percentile_from_json(row.req_value("helper_resume_ms")?)?,
-                verified_mismatches_zero: row.req_bool("verified_mismatches_zero")?,
-                ptx_kernel_verified: row.req_bool("ptx_kernel_verified")?,
-                unavailable_reason: row.opt_string("unavailable_reason")?,
-                error: row.opt_string("error")?,
+                vram_bytes: json_req_u64(row, "vram_bytes")?,
+                stop_snapshot_ms: opt_percentile_from_json(json_req_value(
+                    row,
+                    "stop_snapshot_ms",
+                )?)?,
+                restore_ms: opt_percentile_from_json(json_req_value(row, "restore_ms")?)?,
+                helper_resume_ms: opt_percentile_from_json(json_req_value(
+                    row,
+                    "helper_resume_ms",
+                )?)?,
+                verified_mismatches_zero: json_req_bool(row, "verified_mismatches_zero")?,
+                ptx_kernel_verified: json_req_bool(row, "ptx_kernel_verified")?,
+                unavailable_reason: json_opt_string(row, "unavailable_reason")?,
+                error: json_opt_string(row, "error")?,
             });
         }
 
         let mut uuid_remap_clone = Vec::new();
-        for item in obj.req_array("uuid_remap_clone")? {
-            let row = item.as_object("uuid_remap_clone row")?;
+        for item in json_req_array(obj, "uuid_remap_clone")? {
+            let row = json_as_object(item, "uuid_remap_clone row")?;
             reject_unknown_fields(
                 row,
                 "uuid_remap_clone row",
@@ -699,21 +710,23 @@ impl GpuSnapshotReport {
                 ],
             )?;
             uuid_remap_clone.push(UuidRemapCloneRow {
-                vram_bytes: row.req_u64("vram_bytes")?,
-                clone_start_and_serve_ms: opt_percentile_from_json(
-                    row.req_value("clone_start_and_serve_ms")?,
-                )?,
-                source_gpu_uuid: row.opt_string("source_gpu_uuid")?,
-                target_gpu_uuid: row.opt_string("target_gpu_uuid")?,
-                uuid_remapped: row.req_bool("uuid_remapped")?,
-                unavailable_reason: row.opt_string("unavailable_reason")?,
-                error: row.opt_string("error")?,
+                vram_bytes: json_req_u64(row, "vram_bytes")?,
+                clone_start_and_serve_ms: opt_percentile_from_json(json_req_value(
+                    row,
+                    "clone_start_and_serve_ms",
+                )?)?,
+                source_gpu_uuid: json_opt_string(row, "source_gpu_uuid")?,
+                target_gpu_uuid: json_opt_string(row, "target_gpu_uuid")?,
+                uuid_remapped: json_req_bool(row, "uuid_remapped")?,
+                unavailable_reason: json_opt_string(row, "unavailable_reason")?,
+                error: json_opt_string(row, "error")?,
             });
         }
 
-        let uvm_obj = obj
-            .req_value("uvm_pre_lock_refusal")?
-            .as_object("uvm_pre_lock_refusal")?;
+        let uvm_obj = json_as_object(
+            json_req_value(obj, "uvm_pre_lock_refusal")?,
+            "uvm_pre_lock_refusal",
+        )?;
         reject_unknown_fields(
             uvm_obj,
             "uvm_pre_lock_refusal",
@@ -727,17 +740,18 @@ impl GpuSnapshotReport {
             ],
         )?;
         let uvm_pre_lock_refusal = UvmPreLockRefusalResult {
-            refused: uvm_obj.req_bool("refused")?,
-            refusal_latency_ms: uvm_obj.opt_f64("refusal_latency_ms")?,
-            sandbox_unaffected: uvm_obj.req_bool("sandbox_unaffected")?,
-            refusal_reason: uvm_obj.req_string("refusal_reason")?,
-            unavailable_reason: uvm_obj.opt_string("unavailable_reason")?,
-            error: uvm_obj.opt_string("error")?,
+            refused: json_req_bool(uvm_obj, "refused")?,
+            refusal_latency_ms: json_opt_f64(uvm_obj, "refusal_latency_ms")?,
+            sandbox_unaffected: json_req_bool(uvm_obj, "sandbox_unaffected")?,
+            refusal_reason: json_req_string(uvm_obj, "refusal_reason")?,
+            unavailable_reason: json_opt_string(uvm_obj, "unavailable_reason")?,
+            error: json_opt_string(uvm_obj, "error")?,
         };
 
-        let ho_obj = obj
-            .req_value("zero_checkpoint_handover")?
-            .as_object("zero_checkpoint_handover")?;
+        let ho_obj = json_as_object(
+            json_req_value(obj, "zero_checkpoint_handover")?,
+            "zero_checkpoint_handover",
+        )?;
         reject_unknown_fields(
             ho_obj,
             "zero_checkpoint_handover",
@@ -753,14 +767,17 @@ impl GpuSnapshotReport {
             ],
         )?;
         let zero_checkpoint_handover = ZeroCheckpointHandoverResult {
-            handover_pause_ms: opt_percentile_from_json(ho_obj.req_value("handover_pause_ms")?)?,
-            checkpoint_count: ho_obj.req_u64("checkpoint_count")?,
-            broker_epoch_before: ho_obj.req_u64("broker_epoch_before")?,
-            broker_epoch_after: ho_obj.req_u64("broker_epoch_after")?,
-            uvm_active: ho_obj.req_bool("uvm_active")?,
-            guest_kept_running: ho_obj.req_bool("guest_kept_running")?,
-            unavailable_reason: ho_obj.opt_string("unavailable_reason")?,
-            error: ho_obj.opt_string("error")?,
+            handover_pause_ms: opt_percentile_from_json(json_req_value(
+                ho_obj,
+                "handover_pause_ms",
+            )?)?,
+            checkpoint_count: json_req_u64(ho_obj, "checkpoint_count")?,
+            broker_epoch_before: json_req_u64(ho_obj, "broker_epoch_before")?,
+            broker_epoch_after: json_req_u64(ho_obj, "broker_epoch_after")?,
+            uvm_active: json_req_bool(ho_obj, "uvm_active")?,
+            guest_kept_running: json_req_bool(ho_obj, "guest_kept_running")?,
+            unavailable_reason: json_opt_string(ho_obj, "unavailable_reason")?,
+            error: json_opt_string(ho_obj, "error")?,
         };
 
         Ok(Self {
@@ -1023,11 +1040,11 @@ pub(super) fn opt_percentile_to_json(p: Option<&PercentileSummary>) -> String {
 }
 
 pub(super) fn reject_unknown_fields(
-    obj: &JsonObj,
+    obj: &Map<String, Value>,
     ctx: &str,
     allowed: &[&str],
 ) -> Result<(), String> {
-    for key in obj.0.keys() {
+    for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(format!("unknown JSON field `{key}` in {ctx}"));
         }
@@ -1035,18 +1052,18 @@ pub(super) fn reject_unknown_fields(
     Ok(())
 }
 
-pub(super) fn opt_percentile_from_json(val: &JsonVal) -> Result<Option<PercentileSummary>, String> {
+pub(super) fn opt_percentile_from_json(val: &Value) -> Result<Option<PercentileSummary>, String> {
     match val {
-        JsonVal::Null => Ok(None),
+        Value::Null => Ok(None),
         v => {
-            let obj = v.as_object("percentile summary")?;
+            let obj = json_as_object(v, "percentile summary")?;
             reject_unknown_fields(obj, "percentile summary", &["p50", "p95", "max", "samples"])?;
-            let p50 = obj.req_f64("p50")?;
-            let p95 = obj.req_f64("p95")?;
-            let max = obj.req_f64("max")?;
+            let p50 = json_req_f64(obj, "p50")?;
+            let p95 = json_req_f64(obj, "p95")?;
+            let max = json_req_f64(obj, "max")?;
             let mut samples = Vec::new();
-            for item in obj.req_array("samples")? {
-                samples.push(item.as_f64("sample")?);
+            for item in json_req_array(obj, "samples")? {
+                samples.push(json_as_f64(item, "sample")?);
             }
             Ok(Some(PercentileSummary {
                 p50,

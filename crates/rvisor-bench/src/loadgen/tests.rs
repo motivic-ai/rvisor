@@ -516,8 +516,8 @@ fn http_framing_rejects_oversized_and_overflowing_lengths() {
 #[test]
 fn escape_json_escapes_control_characters() {
     let raw = "a\"b\\c\nd\re\tf\x00g\x07h\x08i\x0cj\x1fk";
-    assert_eq!(
-        escape_json(raw),
-        r#"a\"b\\c\nd\re\tf\u0000g\u0007h\u0008i\u000cj\u001fk"#
-    );
+    let escaped = escape_json(raw);
+    assert_eq!(escaped, r#"a\"b\\c\nd\re\tf\u0000g\u0007h\bi\fj\u001fk"#);
+    let parsed = rvisor_common::json::parse_str(&format!("\"{escaped}\""), 1024).unwrap();
+    assert_eq!(parsed, rvisor_common::json::Value::String(raw.to_owned()));
 }

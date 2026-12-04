@@ -3,45 +3,24 @@
 //! Integration tests for Step 13 `rvisor-bench gpu-snapshot` and GPU sandbox drain
 //! modeling in `rvisor-bench drain`.
 
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_bench::{
     DrainConfig, GpuSnapshotConfig, GpuSnapshotReport, compare_gpu_snapshot_reports,
     run_drain_scoreboard, run_gpu_snapshot_scoreboard,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "rvisor-bench-gpu13-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-bench-gpu13-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[test]
 fn gpu_snapshot_cli_self_test_json_save_and_compare() {
-    let tmp = TempDir::new("self-test");
+    let tmp = temp_dir("self-test");
     let json_path = tmp.path().join("gpu-snapshot.json");
     let bin = env!("CARGO_BIN_EXE_rvisor-bench");
 
@@ -131,7 +110,7 @@ fn gpu_snapshot_cli_self_test_json_save_and_compare() {
 
 #[test]
 fn gpu_snapshot_cli_unavailable_handling_strict_vs_allow() {
-    let tmp = TempDir::new("unavail");
+    let tmp = temp_dir("unavail");
     let json_path = tmp.path().join("unavail.json");
     let bin = env!("CARGO_BIN_EXE_rvisor-bench");
 

@@ -13,20 +13,15 @@ use rvisor_protocol::WardenExecResult;
 use rvisor_protocol::WardenSnapshotCommitted;
 use rvisor_warden_gpu::snapshot::GPU_SNAPSHOT_MAGIC;
 use rvisor_warden_gpu::snapshot::GpuSnapshotImage;
-use std::env;
-use std::fs;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -34,27 +29,11 @@ use std::time::Instant;
 
 use super::*;
 
-pub(crate) struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    pub(crate) fn new(prefix: &str) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed to create temp dir `{}`: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+pub(crate) fn new_temp_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .map_err(|e| format!("failed to create temp dir: {e}"))
 }
 
 pub(crate) fn spawn_gpuio_broker(
@@ -156,15 +135,8 @@ pub(crate) fn run_command_with_timeout(
 }
 
 pub(crate) fn parse_blob_id_hex(hex: &str) -> Result<BlobId, String> {
-    if hex.len() != BlobId::WIRE_LEN * 2 {
-        return Err(format!("invalid BlobId hex length: {}", hex.len()));
-    }
-    let mut bytes = [0u8; BlobId::WIRE_LEN];
-    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let s = std::str::from_utf8(chunk).map_err(|_| "non-UTF8 BlobId hex".to_owned())?;
-        bytes[idx] =
-            u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte `{s}` in BlobId"))?;
-    }
+    let bytes = rvisor_common::hex::decode_array::<{ BlobId::WIRE_LEN }>(hex)
+        .map_err(|e| format!("invalid BlobId hex: {e}"))?;
     Ok(BlobId::from_bytes(bytes))
 }
 
