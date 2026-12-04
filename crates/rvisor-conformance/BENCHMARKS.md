@@ -154,7 +154,7 @@ Only 2 failing cases remain in Tier 0 under `rvisor` (zero crashes, zero `not_ru
 
 ## x86-64 Tier 0 / Tier 1 / Tier 2 re-measurement (`main` `9e836b29`)
 
-Post-#430 (Ubuntu userland), #265 (sockets), and #515 (adaptive spin) two-run baseline for the three curated presets (`g1-adjacent`, `vfs-proc`, `threads-readiness-pty`). Same counting rule, staged guest root, gVisor test source (`bed29d1`), machine, and toolchains as `1b8be57` below. Raw output is in [`benchmarks/x86_64-9e836b29/`](benchmarks/x86_64-9e836b29/): `repeat-<name>.out` (run 1), `<name>.out` (run 2), run 2's `g1.json`, and `triage.out` (Tier 2). Local paths in committed files are replaced with `<repo>`, `<out>`, and `<gvisor-checkout>`.
+Post-#430 (Ubuntu userland), #265 (sockets), and #515 (adaptive spin) two-run baseline for the three curated presets (`g1-adjacent`, `vfs-proc`, `threads-readiness-pty`). Same counting rule, staged guest root, gVisor test source (`bed29d1`), machine, and toolchains as `1b8be57` below. Raw output was previously stored in `benchmarks/x86_64-9e836b29/` (pruned in Wave 2A; retained in git history, superseded by `benchmarks/x86_64-3e67bf19/`).
 
 ### Environment
 
@@ -220,7 +220,7 @@ Of the cases that pass natively in the same run:
 
 ## Tier 3 (`net-sockets`) baseline on x86-64 (`main` `a0036747`)
 
-First 3-column baseline for the curated networking preset `tier3` (`net-sockets`, 17 binaries; Issue #875 / network Phase 2 Step 8), measured on `main` `a0036747` (after PR #265 `NetSubsystem` with loopback `lo` up by default, PR #334, and PR #534). Raw output in [`benchmarks/x86_64-a0036747/`](benchmarks/x86_64-a0036747/) (`net-sockets.out` run 2, `repeat-net-sockets.out` run 1).
+First 3-column baseline for the curated networking preset `tier3` (`net-sockets`, 17 binaries; Issue #875 / network Phase 2 Step 8), measured on `main` `a0036747` (after PR #265 `NetSubsystem` with loopback `lo` up by default, PR #334, and PR #534). Raw output was previously stored in `benchmarks/x86_64-a0036747/` (pruned in Wave 2A; retained in git history, superseded by `benchmarks/x86_64-3e67bf19/`).
 
 ### Environment
 
@@ -295,7 +295,7 @@ Of the 3,628 cases that pass natively in the same run:
 
 ## x86-64 with a staged guest root (`main` `1b8be57`)
 
-The current table. Same counting rule, binaries, machine and toolchains as the section below; what changed is the `rvisor` runner (issue 371). Raw output in [`benchmarks/x86_64-1b8be57/`](benchmarks/x86_64-1b8be57/), laid out as below (`<name>.out` run 2, `repeat-<name>.out` run 1, `triage.out`, run 2's `g1.json`).
+The current table. Same counting rule, binaries, machine and toolchains as the section below; what changed is the `rvisor` runner (issue 371). Raw output was previously stored in `benchmarks/x86_64-1b8be57/` (pruned in Wave 2A; retained in git history, superseded by `benchmarks/x86_64-3e67bf19/`).
 
 ### What each column sees
 
@@ -383,7 +383,7 @@ Ranks 16-40 are in `triage.out`. Interim, from a one-off reading of run 2's unco
 
 ## x86-64, counted per case (`main` `e0866d8`)
 
-The raw output behind every number in this section is in [`benchmarks/x86_64-e0866d8/`](benchmarks/x86_64-e0866d8/): `<name>.out` is run 2, `repeat-<name>.out` is run 1, `old-rule-<name>.out` is `main`'s harness on the same binaries, `triage.out` is the work queue, and `g1.json` is run 2's Tier 0 matrix with per-case messages. Local paths there are replaced with `<repo>`, `<out>`, `<cache>` and `<gvisor-checkout>`. The other `--matrix-json` files (13 MB for the full suite) are not committed; the commands below write them.
+The raw output behind every number in this section was previously stored in `benchmarks/x86_64-e0866d8/` (pruned in Wave 2A; retained in git history, superseded by `benchmarks/x86_64-3e67bf19/`). The other `--matrix-json` files (13 MB for the full suite) are not committed; the commands below write them.
 
 ### Environment
 
@@ -529,5 +529,5 @@ Limits of the census, unchanged: syscalls only (no ioctls, `/proc` files or flag
 
 ## History
 
-- `31ff097` (raw output in [`benchmarks/x86_64-31ff097/`](benchmarks/x86_64-31ff097/)): the first `rvisor` column. Every binary died at start-up on the `futex` `ENOSYS`, so `rvisor` was 0/263 with no case run, and `triage` put `futex` first. `native` 196/263, 9,675/11,584 cases; `runsc` 173/263, 8,777/10,440 cases, old counting rule, four empty binaries counted as passes.
+- `31ff097` (raw output previously in `benchmarks/x86_64-31ff097/`, pruned in Wave 2A; retained in git history): the first `rvisor` column. Every binary died at start-up on the `futex` `ENOSYS`, so `rvisor` was 0/263 with no case run, and `triage` put `futex` first. `native` 196/263, 9,675/11,584 cases; `runsc` 173/263, 8,777/10,440 cases, old counting rule, four empty binaries counted as passes.
 - `5a188b5`: `native` and `runsc` only, before the warden was on `main` (detail in `NATIVE_BASELINE.md`). It set the rootless `runsc --platform=systrap` invocation and the filter for GoogleTest 1.18's skipped/failed footer, which the new parser keeps.
