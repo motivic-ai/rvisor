@@ -344,18 +344,15 @@ impl DictObject {
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, DataError>,
     {
-        let (mut g, cur_bytes, cur_ver) = check.locked(|| {
-            let g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            let (cur_bytes, cur_ver) = match g.store.map().get(&key) {
-                Some(entry) if entry.value.is_some() => {
-                    let raw = spiller.resolve_to_vec(entry.value.as_ref().unwrap())?;
-                    let plaintext = unseal(&raw)?;
-                    (Some(plaintext), entry.version)
-                }
-                _ => (None, 0),
-            };
-            Ok::<_, DataError>((g, cur_bytes, cur_ver))
-        })??;
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
+        let (cur_bytes, cur_ver) = match g.store.map().get(&key) {
+            Some(entry) if entry.value.is_some() => {
+                let raw = spiller.resolve_to_vec(entry.value.as_ref().unwrap())?;
+                let plaintext = unseal(&raw)?;
+                (Some(plaintext), entry.version)
+            }
+            _ => (None, 0),
+        };
 
         let matches = match (cur_bytes.as_deref(), expected) {
             (None, None) => true,

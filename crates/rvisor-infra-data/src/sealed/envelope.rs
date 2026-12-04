@@ -105,17 +105,22 @@ pub fn unseal(ring: &KeyRing, aad: &[u8], envelope: &[u8]) -> Result<Vec<u8>, Da
         .expect("12-byte nonce slice");
 
     let mut buf = envelope[ENVELOPE_HEADER_LEN..].to_vec();
-    let plaintext_len = aead_key
+    let res = aead_key
         .open_in_place(
             Nonce::assume_unique_for_key(nonce),
             Aad::from(aad),
             &mut buf,
         )
-        .map_err(|_| {
+        .map(|pt| pt.len());
+    let plaintext_len = match res {
+        Ok(len) => len,
+        Err(_) => {
             zeroize_bytes(&mut buf);
-            DataError::InvalidFrame("sealed envelope authentication failed".into())
-        })?
-        .len();
+            return Err(DataError::InvalidFrame(
+                "sealed envelope authentication failed".into(),
+            ));
+        }
+    };
     buf.truncate(plaintext_len);
     Ok(buf)
 }

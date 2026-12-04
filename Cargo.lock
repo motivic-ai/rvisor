@@ -1192,6 +1192,7 @@ dependencies = [
 name = "rvisor-infra-data"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",
