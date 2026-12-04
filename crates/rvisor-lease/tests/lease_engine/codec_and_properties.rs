@@ -1,0 +1,692 @@
+use super::*;
+
+// ---------------------------------------------------------------------------
+// 8. Binary Codec, Corruption Fuzzing, and Canonical Snapshots
+// ---------------------------------------------------------------------------
+
+#[test]
+fn codec_command_roundtrip_and_corruption_guards() {
+    assert!(is_supported_codec_version(CODEC_VERSION));
+    assert!(!is_supported_codec_version(0));
+    assert!(!is_supported_codec_version(CODEC_VERSION + 1));
+
+    let commands = vec![
+        LeaseCommand::Acquire {
+            resource: "res/alpha".into(),
+            holder: "job-1".into(),
+            mode: LeaseMode::Exclusive,
+            ttl_ms: 30_000,
+            now_ms: 1_000,
+        },
+        LeaseCommand::Acquire {
+            resource: "res/beta".into(),
+            holder: "job-2".into(),
+            mode: LeaseMode::Reentrant,
+            ttl_ms: 5_000,
+            now_ms: 2_000,
+        },
+        LeaseCommand::Acquire {
+            resource: "res/gamma".into(),
+            holder: "job-3".into(),
+            mode: LeaseMode::Shared,
+            ttl_ms: 0,
+            now_ms: 3_000,
+        },
+        LeaseCommand::Renew {
+            resource: "res/alpha".into(),
+            holder: "job-1".into(),
+            fencing_token: FencingToken(42),
+            ttl_ms: 15_000,
+            now_ms: 4_000,
+        },
+        LeaseCommand::Release {
+            resource: "res/alpha".into(),
+            holder: "job-1".into(),
+            fencing_token: FencingToken(42),
+            now_ms: 5_000,
+        },
+        LeaseCommand::RequestRecall {
+            resource: "res/beta".into(),
+            reason: 5,
+            now_ms: 6_000,
+        },
+        LeaseCommand::RequestRecallExcept {
+            resource: "res/gamma".into(),
+            exclude_holder: "job-3".into(),
+            reason: 2,
+            now_ms: 7_000,
+        },
+        LeaseCommand::ReportRecallProgress {
+            resource: "res/beta".into(),
+            holder: "job-2".into(),
+            fencing_token: FencingToken(7),
+            bytes_remaining: 4096,
+            now_ms: 8_000,
+        },
+        LeaseCommand::AnnouncePause {
+            holder: "job-2".into(),
+            pause_until_ms: 99_000,
+            now_ms: 8_500,
+        },
+        LeaseCommand::LeaderChange {
+            new_term: LeaderTerm(7),
+            now_ms: 9_000,
+        },
+        LeaseCommand::Tick { now_ms: 10_000 },
+    ];
+
+    for cmd in &commands {
+        let bytes = encode_command(cmd).unwrap();
+        assert_eq!(&bytes[..4], &COMMAND_MAGIC);
+        assert_eq!(decode_command(&bytes).unwrap(), *cmd);
+        assert_eq!(LeaseCommand::decode(&cmd.encode().unwrap()).unwrap(), *cmd);
+
+        // Every truncated prefix MUST fail with BufferTooShort.
+        for cut in 0..bytes.len() {
+            assert!(
+                matches!(
+                    decode_command(&bytes[..cut]),
+                    Err(WireError::BufferTooShort { .. })
+                ),
+                "truncated command at {cut} bytes should fail"
+            );
+        }
+
+        // Appending trailing byte MUST fail with TrailingBytes(1).
+        let mut with_trailing = bytes.clone();
+        with_trailing.push(0xAA);
+        assert_eq!(
+            decode_command(&with_trailing),
+            Err(WireError::TrailingBytes(1))
+        );
+    }
+
+    // Bad magic / bad version / bad discriminant.
+    let mut bad_magic = encode_command(&LeaseCommand::Tick { now_ms: 1 }).unwrap();
+    bad_magic[0] = b'X';
+    assert!(matches!(
+        decode_command(&bad_magic),
+        Err(WireError::InvalidMagic(_))
+    ));
+
+    let mut bad_ver = encode_command(&LeaseCommand::Tick { now_ms: 1 }).unwrap();
+    bad_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
+    assert_eq!(
+        decode_command(&bad_ver),
+        Err(WireError::UnsupportedVersion(99))
+    );
+
+    let mut bad_tag = encode_command(&LeaseCommand::Tick { now_ms: 1 }).unwrap();
+    bad_tag[6] = 250;
+    assert_eq!(
+        decode_command(&bad_tag),
+        Err(WireError::InvalidDiscriminant {
+            field: "lease_command",
+            value: 250,
+        })
+    );
+}
+
+#[test]
+fn snapshot_canonical_determinism_and_corruption_guards() {
+    // Build two logically identical engines inserting resources and readers in opposite order.
+    let mut e1 = LeaseEngine::new(cfg_default());
+    let mut e2 = LeaseEngine::new(cfg_default());
+
+    for (r, h) in [("z-res", "h1"), ("a-res", "h2"), ("m-res", "h3")] {
+        e1.acquire(r, h, LeaseMode::Exclusive, 5_000, 100).unwrap();
+    }
+    for (r, h) in [("m-res", "h3"), ("z-res", "h1"), ("a-res", "h2")] {
+        e2.acquire(r, h, LeaseMode::Exclusive, 5_000, 100).unwrap();
+    }
+    e1.announce_pause("p2", 9_000, 100);
+    e1.announce_pause("p1", 8_000, 100);
+    e2.announce_pause("p1", 8_000, 100);
+    e2.announce_pause("p2", 9_000, 100);
+
+    let s1 = encode_snapshot(&e1).unwrap();
+    let s2 = encode_snapshot(&e2).unwrap();
+    assert_eq!(&s1[..4], &SNAPSHOT_MAGIC);
+    assert_eq!(s1, s2, "canonical snapshot bytes must be order-independent");
+
+    let decoded = decode_snapshot(&s1).unwrap();
+    assert_eq!(decoded, e1);
+
+    // Every truncated snapshot prefix fails cleanly without panicking.
+    for cut in 0..s1.len() {
+        assert!(decode_snapshot(&s1[..cut]).is_err());
+    }
+
+    // Trailing byte fails.
+    let mut trail = s1.clone();
+    trail.push(0);
+    assert_eq!(decode_snapshot(&trail), Err(WireError::TrailingBytes(1)));
+
+    // Crafted huge count header fails immediately with BufferTooShort (no OOM!).
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(&SNAPSHOT_MAGIC);
+    crafted.extend_from_slice(&CODEC_VERSION.to_le_bytes());
+    crafted.extend_from_slice(&[0u8; 36 + 16]); // config (36B) + leader state (16B)
+    crafted.extend_from_slice(&u32::MAX.to_le_bytes()); // pauses len = u32::MAX
+    assert!(matches!(
+        decode_snapshot(&crafted),
+        Err(WireError::InvalidField(_) | WireError::BufferTooShort { .. })
+    ));
+}
+
+#[test]
+fn heap_compaction_stress_without_tick() {
+    let mut eng = LeaseEngine::new(cfg_default());
+    for i in 0..20_000u64 {
+        let g = unwrap_grant(eng.acquire("hot", "A", LeaseMode::Exclusive, 1_000, i));
+        assert_eq!(g.fencing_token, FencingToken(i + 1));
+        assert!(
+            eng.release("hot", "A", g.fencing_token, i)
+                .unwrap()
+                .fully_released
+        );
+    }
+    assert_eq!(eng.active_lease_count(), 0);
+    assert!(eng.tick(100_000).is_empty());
+
+    // Now acquire a live lease and verify tick reaps it right on time after compaction.
+    let g = unwrap_grant(eng.acquire("hot", "B", LeaseMode::Exclusive, 1_000, 100_000));
+    assert_eq!(g.fencing_token, FencingToken(20_001));
+    assert!(eng.tick(100_999).is_empty());
+    let rev = eng.tick(101_000);
+    assert_eq!(rev.len(), 1);
+    assert_eq!(rev[0].fencing_token, FencingToken(20_001));
+}
+
+// ---------------------------------------------------------------------------
+// 9. VolumeLeaseAdapter
+// ---------------------------------------------------------------------------
+
+#[test]
+fn volume_lease_adapter_file_dir_recall_pause_and_leader_grace() {
+    let mut vol = VolumeLeaseAdapter::new(5_000, 10_000);
+    let job_a = JobId::new(3, 42);
+    let job_b = JobId::new(3, 99);
+
+    // Key encoding & round-trip parsing.
+    let fkey = VolumeLeaseAdapter::file_resource_key(7, 123);
+    assert_eq!(
+        VolumeLeaseAdapter::parse_resource_key(&fkey),
+        Some(VolumeResourceKey::File {
+            volume_id: 7,
+            inode: 123,
+        })
+    );
+    let dkey = VolumeLeaseAdapter::dir_resource_key(7, 1);
+    assert_eq!(
+        VolumeLeaseAdapter::parse_resource_key(&dkey),
+        Some(VolumeResourceKey::Dir {
+            volume_id: 7,
+            dir_inode: 1,
+        })
+    );
+    let hkey = VolumeLeaseAdapter::job_holder_key(job_a);
+    assert_eq!(VolumeLeaseAdapter::parse_job_holder_key(&hkey), Some(job_a));
+
+    // Acquire exclusive file lease + directory lease.
+    let gf = unwrap_grant(vol.acquire_file_lease(7, 123, job_a, false, 1_000));
+    let gd = unwrap_grant(vol.acquire_dir_lease(7, 1, job_a, 1_000));
+    assert_eq!(gf.expires_at_ms, u64::MAX);
+    assert_eq!(gd.expires_at_ms, u64::MAX);
+
+    // Job B contends on file 123 -> recall excluding B notifies A.
+    assert!(matches!(
+        vol.acquire_file_lease(7, 123, job_b, false, 2_000).unwrap(),
+        AcquireOutcome::Contended { .. }
+    ));
+    let notices = vol.recall_file(7, 123, Some(job_b), 2, 2_000);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        VolumeLeaseAdapter::parse_job_holder_key(&notices[0].holder),
+        Some(job_a)
+    );
+
+    // Progress with wrong token fails; progress with right token succeeds!
+    assert!(!vol.report_file_recall_progress(7, 123, job_a, FencingToken(999), 1024, 6_000));
+    assert!(vol.report_file_recall_progress(7, 123, job_a, gf.fencing_token, 1024, 6_000));
+    assert!(vol.tick(10_999).is_empty());
+
+    // Pause protects job A across both file & dir recalls until 25_000.
+    vol.announce_job_pause(job_a, 25_000, 10_000);
+    assert_eq!(vol.recall_dir(7, 1, Some(job_b), 3, 12_000).len(), 1);
+    assert!(vol.tick(24_999).is_empty());
+
+    // Leader change at 24_000 extends grace to 34_000.
+    assert_eq!(vol.on_leader_change(LeaderTerm(2), 24_000), 34_000);
+    assert!(vol.tick(33_999).is_empty());
+
+    // At 34_000 both file & dir leases are revoked on recall timeout.
+    let revoked = vol.tick(34_000);
+    assert_eq!(revoked.len(), 2);
+    assert!(
+        revoked
+            .iter()
+            .all(|r| r.reason == RevokeReason::RecallTimeout)
+    );
+
+    // Now B acquires file 123 cleanly; stale check from A reports Taken!
+    let gf_b = unwrap_grant(vol.acquire_file_lease(7, 123, job_b, false, 34_000));
+    assert_eq!(gf_b.fencing_token, FencingToken(2));
+    assert!(matches!(
+        vol.check_file_lease(7, 123, job_a, gf.fencing_token, 34_000),
+        Err(LeaseCheckError::Taken {
+            current_token: FencingToken(2),
+            ..
+        })
+    ));
+
+    // Clean dir lease acquire + release.
+    let gd_b = unwrap_grant(vol.acquire_dir_lease(7, 1, job_b, 34_000));
+    assert!(
+        vol.check_dir_lease(7, 1, job_b, gd_b.fencing_token, 35_000)
+            .is_ok()
+    );
+    assert!(
+        vol.release_dir_lease(7, 1, job_b, gd_b.fencing_token, 35_000)
+            .unwrap()
+            .fully_released
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. Randomized Property / Invariant + WAL Replay + Snapshot Equivalence
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+}
+
+#[test]
+fn randomized_property_invariants_wal_replay_and_snapshot_equivalence() {
+    let resources = ["r0", "r1", "r2", "r3"];
+    let holders = ["h0", "h1", "h2", "h3", "h4"];
+
+    for seed in 1..=25u64 {
+        let mut rng = Rng::new(seed);
+        let cfg = LeaseConfig {
+            default_ttl_ms: 400,
+            max_ttl_ms: 2_000,
+            recall_silence_ms: 250,
+            leader_grace_ms: 300,
+            max_reentrant_depth: 3,
+        };
+        let mut eng = LeaseEngine::new(cfg.clone());
+        let mut wal: Vec<(Vec<u8>, LeaseEvent)> = Vec::new();
+
+        // Track observed fencing tokens and currently known grants for invariant checks.
+        let mut max_token_seen: BTreeMap<String, FencingToken> = BTreeMap::new();
+        let mut issued_tokens: BTreeMap<String, Vec<(String, FencingToken)>> = BTreeMap::new();
+        let mut now_ms: u64 = 1_000;
+        let mut term: u64 = 1;
+
+        // Snapshot taken mid-run to verify snapshot + tail WAL replay == full WAL replay!
+        let snapshot_step = 150;
+        let mut mid_snapshot: Option<(Vec<u8>, usize)> = None;
+
+        for step in 0..400usize {
+            // Monotonic clock advance (0..=150 ms).
+            now_ms += rng.next_u64() % 151;
+            let res = resources[rng.range(resources.len())].to_owned();
+            let holder = holders[rng.range(holders.len())].to_owned();
+
+            let cmd = match rng.range(100) {
+                0..=35 => {
+                    let mode = match rng.range(3) {
+                        0 => LeaseMode::Exclusive,
+                        1 => LeaseMode::Reentrant,
+                        _ => LeaseMode::Shared,
+                    };
+                    let ttl_ms = match rng.range(5) {
+                        0 => 0, // default TTL
+                        1 => 100,
+                        2 => 350,
+                        3 => 900,
+                        _ => 5_000, // exceeds max_ttl_ms -> clamped
+                    };
+                    LeaseCommand::Acquire {
+                        resource: res.clone(),
+                        holder: holder.clone(),
+                        mode,
+                        ttl_ms,
+                        now_ms,
+                    }
+                }
+                36..=52 => {
+                    let tok = pick_token(&mut rng, issued_tokens.get(&res));
+                    LeaseCommand::Renew {
+                        resource: res.clone(),
+                        holder: holder.clone(),
+                        fencing_token: tok,
+                        ttl_ms: 50 + (rng.next_u64() % 1_000),
+                        now_ms,
+                    }
+                }
+                53..=69 => {
+                    let tok = pick_token(&mut rng, issued_tokens.get(&res));
+                    LeaseCommand::Release {
+                        resource: res.clone(),
+                        holder: holder.clone(),
+                        fencing_token: tok,
+                        now_ms,
+                    }
+                }
+                70..=76 => LeaseCommand::RequestRecall {
+                    resource: res.clone(),
+                    reason: (rng.next_u64() % 8) as u8,
+                    now_ms,
+                },
+                77..=81 => LeaseCommand::RequestRecallExcept {
+                    resource: res.clone(),
+                    exclude_holder: holder.clone(),
+                    reason: (rng.next_u64() % 8) as u8,
+                    now_ms,
+                },
+                82..=87 => {
+                    let tok = pick_token(&mut rng, issued_tokens.get(&res));
+                    LeaseCommand::ReportRecallProgress {
+                        resource: res.clone(),
+                        holder: holder.clone(),
+                        fencing_token: tok,
+                        bytes_remaining: rng.next_u64() % 5,
+                        now_ms,
+                    }
+                }
+                88..=91 => LeaseCommand::AnnouncePause {
+                    holder: holder.clone(),
+                    pause_until_ms: now_ms + (rng.next_u64() % 500),
+                    now_ms,
+                },
+                92..=94 => {
+                    let next_term = match rng.range(4) {
+                        0 => term,                   // duplicate term (idempotent)
+                        1 => term.saturating_sub(1), // stale term (idempotent)
+                        _ => {
+                            term += 1;
+                            term
+                        }
+                    };
+                    LeaseCommand::LeaderChange {
+                        new_term: LeaderTerm(next_term),
+                        now_ms,
+                    }
+                }
+                _ => LeaseCommand::Tick { now_ms },
+            };
+
+            let encoded = cmd.encode().expect("command encode");
+            let decoded = LeaseCommand::decode(&encoded).expect("command decode");
+            assert_eq!(decoded, cmd);
+
+            let event = eng.apply(decoded);
+
+            // Invariant 1: Fencing token monotonicity per resource on new grants.
+            if let LeaseEvent::Acquire(Ok(AcquireOutcome::Granted(grant))) = &event
+                && let LeaseCommand::Acquire {
+                    resource, holder, ..
+                } = &cmd
+            {
+                let prev_max = max_token_seen
+                    .get(resource)
+                    .copied()
+                    .unwrap_or(FencingToken::ZERO);
+                if grant.reentrant_depth == 1 {
+                    assert!(
+                        grant.fencing_token > prev_max,
+                        "seed {seed} step {step}: token {} not > prev {}",
+                        grant.fencing_token,
+                        prev_max
+                    );
+                    max_token_seen.insert(resource.clone(), grant.fencing_token);
+                    issued_tokens
+                        .entry(resource.clone())
+                        .or_default()
+                        .push((holder.clone(), grant.fencing_token));
+                } else {
+                    assert!(grant.fencing_token <= prev_max);
+                }
+                assert!(grant.expires_at_ms > now_ms);
+            }
+
+            // Invariant 2: Mutual exclusion & check consistency across all resources/holders.
+            for &r in &resources {
+                let mut active_modes = Vec::new();
+                for (h, tok) in issued_tokens.get(r).into_iter().flatten() {
+                    if let Ok(LeaseCheckOk { grant, .. }) = eng.check(r, h, *tok, now_ms) {
+                        assert_eq!(grant.fencing_token, *tok);
+                        assert!(grant.expires_at_ms > now_ms);
+                        active_modes.push((h.as_str(), grant.mode, *tok));
+                    }
+                }
+                // Deduplicate identical (holder, tok) pairs if any (none expected, sanity check).
+                if active_modes.len() > 1 {
+                    assert!(
+                        active_modes.iter().all(|(_, m, _)| *m == LeaseMode::Shared),
+                        "seed {seed} step {step} res {r}: mutual exclusion violated: {active_modes:?}"
+                    );
+                }
+                // Stale token check invariant: any non-active token `< max_seen` MUST return Taken!
+                if let Some(&max_tok) = max_token_seen.get(r) {
+                    for (h, tok) in issued_tokens.get(r).into_iter().flatten() {
+                        if *tok < max_tok {
+                            match eng.check(r, h, *tok, now_ms) {
+                                Ok(_) => {
+                                    // Valid only if this is an older still-active Shared reader!
+                                    assert!(
+                                        active_modes.iter().any(|(ah, am, at)| *ah == h.as_str()
+                                            && *am == LeaseMode::Shared
+                                            && *at == *tok),
+                                        "seed {seed} step {step}: non-Shared older token stayed active"
+                                    );
+                                }
+                                Err(LeaseCheckError::Taken { current_token, .. }) => {
+                                    assert_eq!(current_token, max_tok);
+                                }
+                                Err(other) => {
+                                    panic!(
+                                        "seed {seed} step {step} res {r}: stale token {tok} (< {max_tok}) returned {other:?} instead of Taken"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Invariant 3: `check` read-only view MUST agree identically with post-`tick(now_ms)` on a cloned engine!
+            if step % 20 == 0 {
+                let mut ticked_clone = eng.clone();
+                let _ = ticked_clone.tick(now_ms);
+                for &r in &resources {
+                    for &check_holder in &holders {
+                        for (_, tok) in issued_tokens.get(r).into_iter().flatten() {
+                            assert_eq!(
+                                eng.check(r, check_holder, *tok, now_ms),
+                                ticked_clone.check(r, check_holder, *tok, now_ms),
+                                "seed {seed} step {step}: check diverged before vs after tick({now_ms}) on ({r}, {check_holder}, {tok})"
+                            );
+                        }
+                    }
+                }
+                // After tick(now_ms), no active lease should have an effective deadline <= now_ms
+                // (verified by a second tick at the same timestamp returning empty!).
+                assert!(
+                    ticked_clone.tick(now_ms).is_empty(),
+                    "seed {seed} step {step}: second tick({now_ms}) should reap nothing"
+                );
+            }
+
+            wal.push((encoded, event));
+
+            if step == snapshot_step {
+                mid_snapshot = Some((eng.encode_snapshot().unwrap(), wal.len()));
+            }
+        }
+
+        let final_snapshot = eng.encode_snapshot().unwrap();
+
+        // Invariant 4: Full WAL replay on fresh engine yields identical events & byte-identical snapshot.
+        let mut replayed = LeaseEngine::new(cfg);
+        for (bytes, expected_event) in &wal {
+            let cmd = LeaseCommand::decode(bytes).unwrap();
+            let ev = replayed.apply(cmd);
+            assert_eq!(
+                &ev, expected_event,
+                "seed {seed}: WAL replay event mismatch"
+            );
+        }
+        assert_eq!(replayed, eng);
+        assert_eq!(
+            replayed.encode_snapshot().unwrap(),
+            final_snapshot,
+            "seed {seed}: WAL replay snapshot bytes diverged"
+        );
+
+        // Invariant 5: Snapshot restore at mid-point + tail WAL replay yields identical events & snapshot.
+        let (snap_bytes, resume_idx) = mid_snapshot.expect("mid snapshot taken");
+        let mut from_snap = LeaseEngine::decode_snapshot(&snap_bytes).unwrap();
+        for (bytes, expected_event) in &wal[resume_idx..] {
+            let cmd = LeaseCommand::decode(bytes).unwrap();
+            let ev = from_snap.apply(cmd);
+            assert_eq!(
+                &ev, expected_event,
+                "seed {seed}: snapshot+tail replay event mismatch"
+            );
+        }
+        assert_eq!(from_snap, eng);
+        assert_eq!(
+            from_snap.encode_snapshot().unwrap(),
+            final_snapshot,
+            "seed {seed}: snapshot+tail final snapshot bytes diverged"
+        );
+    }
+}
+
+fn pick_token(rng: &mut Rng, hist: Option<&Vec<(String, FencingToken)>>) -> FencingToken {
+    if let Some(list) = hist
+        && !list.is_empty()
+        && rng.range(5) != 0
+    {
+        return list[rng.range(list.len())].1;
+    }
+    FencingToken(rng.next_u64() % 5)
+}
+
+#[test]
+fn shared_partial_expiry_and_recall_vs_ttl_reason_tiebreak() {
+    let mut eng = LeaseEngine::new(cfg_default());
+
+    // Reader A expires at t=2_000, Reader B expires at t=1_000 (token 2 == last_token).
+    let ga = unwrap_grant(eng.acquire("rw", "A", LeaseMode::Shared, 2_000, 0));
+    let gb = unwrap_grant(eng.acquire("rw", "B", LeaseMode::Shared, 1_000, 0));
+    assert_eq!(ga.fencing_token, FencingToken(1));
+    assert_eq!(gb.fencing_token, FencingToken(2));
+
+    // At t=1_500 (no tick yet): B is Expired { 1_000, 2 }, while A is still Ok.
+    assert_eq!(
+        eng.check("rw", "B", gb.fencing_token, 1_500),
+        Err(LeaseCheckError::Expired {
+            expired_at_ms: 1_000,
+            last_token: FencingToken(2),
+        })
+    );
+    assert!(eng.check("rw", "A", ga.fencing_token, 1_500).is_ok());
+
+    // tick(1_500) reaps ONLY B, leaving A active.
+    let rev = eng.tick(1_500);
+    assert_eq!(rev.len(), 1);
+    assert_eq!(rev[0].holder, "B");
+    assert_eq!(rev[0].fencing_token, FencingToken(2));
+    assert_eq!(rev[0].reason, RevokeReason::Expired);
+    assert_eq!(eng.active_lease_count(), 1);
+
+    // B re-acquires Shared -> receives strictly newer token 3.
+    let gb2 = unwrap_grant(eng.acquire("rw", "B", LeaseMode::Shared, 1_000, 1_500));
+    assert_eq!(gb2.fencing_token, FencingToken(3));
+    assert_eq!(eng.active_lease_count(), 2);
+
+    // TTL expiring strictly BEFORE recall silence deadline reports RevokeReason::Expired.
+    let g_ttl = unwrap_grant(eng.acquire("ttl-first", "X", LeaseMode::Exclusive, 1_000, 0));
+    // Recall silence is 5_000ms -> silence deadline = 5_100, while TTL expires at 1_000!
+    assert_eq!(eng.request_recall("ttl-first", 1, 100).len(), 1);
+    let rev2 = eng.tick(1_000);
+    assert_eq!(rev2.len(), 1);
+    assert_eq!(rev2[0].resource, "ttl-first");
+    assert_eq!(rev2[0].fencing_token, g_ttl.fencing_token);
+    assert_eq!(rev2[0].reason, RevokeReason::Expired);
+    assert_eq!(
+        eng.check("ttl-first", "X", g_ttl.fencing_token, 1_000),
+        Err(LeaseCheckError::Expired {
+            expired_at_ms: 1_000,
+            last_token: g_ttl.fencing_token,
+        })
+    );
+}
+
+#[test]
+fn snapshot_structural_corruption_rejected() {
+    let mut eng = LeaseEngine::new(cfg_default());
+    let _ = eng
+        .acquire("r1", "h1", LeaseMode::Exclusive, 1_000, 0)
+        .unwrap();
+    let valid = eng.encode_snapshot().unwrap();
+
+    // Corrupt active lease reentrant_depth to 0.
+    // Find "h1" in valid snapshot and mutate reentrant_depth (bytes after token(8)+mode(1)+acq(8)+exp(8) = 25).
+    let pos_h1 = valid
+        .windows(2)
+        .rposition(|w| w == b"h1")
+        .expect("h1 present");
+    let depth_off = pos_h1 + 2 + 8 + 1 + 8 + 8;
+    let mut zero_depth = valid.clone();
+    zero_depth[depth_off..depth_off + 4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        decode_snapshot(&zero_depth),
+        Err(WireError::InvalidField("active lease reentrant_depth is 0"))
+    );
+
+    // Corrupt active lease fencing_token to 99 (> last_token == 1).
+    let tok_off = pos_h1 + 2;
+    let mut bad_tok = valid.clone();
+    bad_tok[tok_off..tok_off + 8].copy_from_slice(&99u64.to_le_bytes());
+    assert_eq!(
+        decode_snapshot(&bad_tok),
+        Err(WireError::InvalidField(
+            "active lease fencing token out of range"
+        ))
+    );
+
+    // Corrupt string UTF-8 bytes in resource name.
+    let pos_r1 = valid
+        .windows(2)
+        .position(|w| w == b"r1")
+        .expect("r1 present");
+    let mut bad_utf8 = valid.clone();
+    bad_utf8[pos_r1] = 0xFF;
+    bad_utf8[pos_r1 + 1] = 0xFE;
+    assert_eq!(
+        decode_snapshot(&bad_utf8),
+        Err(WireError::InvalidField("resource"))
+    );
+}
