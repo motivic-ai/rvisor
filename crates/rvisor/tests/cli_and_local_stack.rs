@@ -331,7 +331,11 @@ fn local_up_sim_and_full_cli_lifecycle() {
         Some(4096)
     );
 
-    let workers_human = run_cli(&url, Some("test-secret-key"), &["admin", "workers"]);
+    let workers_human = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["--internal-url", &url, "admin", "workers"],
+    );
     assert!(workers_human.status.success());
     let workers_human_out = String::from_utf8_lossy(&workers_human.stdout);
     assert!(workers_human_out.contains("REGION"));

@@ -1260,27 +1260,27 @@ fn cli_function_and_cron_against_live_api_if_built() {
     assert!(r_int.status.success());
     assert!(String::from_utf8_lossy(&r_int.stdout).contains("live-fn"));
 
-    // Operator tenant_id=0 works end-to-end via CLI --tenant-id 0.
-    let r_t0_ls = run_cli(
+    // Default admin tenant_id=1 works end-to-end via CLI --tenant-id 1 (#2906 unified tenancy).
+    let r_t1_ls = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "function", "ls", "--tenant-id", "0"],
+        &["--json", "function", "ls", "--tenant-id", "1"],
     );
     assert!(
-        r_t0_ls.status.success(),
+        r_t1_ls.status.success(),
         "{}",
-        String::from_utf8_lossy(&r_t0_ls.stderr)
+        String::from_utf8_lossy(&r_t1_ls.stderr)
     );
-    assert!(String::from_utf8_lossy(&r_t0_ls.stdout).contains("live-fn"));
-    let r_t0_get = run_cli(
+    assert!(String::from_utf8_lossy(&r_t1_ls.stdout).contains("live-fn"));
+    let r_t1_get = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "function", "get", "live-fn", "--tenant-id", "0"],
+        &["--json", "function", "get", "live-fn", "--tenant-id", "1"],
     );
     assert!(
-        r_t0_get.status.success(),
+        r_t1_get.status.success(),
         "{}",
-        String::from_utf8_lossy(&r_t0_get.stderr)
+        String::from_utf8_lossy(&r_t1_get.stderr)
     );
 
     let c = run_cli(
