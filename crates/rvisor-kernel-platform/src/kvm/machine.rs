@@ -712,8 +712,13 @@ impl VcpuGuard<'_> {
     }
 
     #[cfg(target_arch = "aarch64")]
-    pub(super) fn take_nisv(&mut self) -> bool {
-        core::mem::take(&mut self._guard.get_mut().nisv)
+    pub(super) fn is_nisv(&mut self) -> bool {
+        self._guard.get_mut().nisv
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn clear_nisv(&mut self) {
+        self._guard.get_mut().nisv = false;
     }
 }
 
