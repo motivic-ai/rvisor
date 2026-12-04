@@ -86,7 +86,13 @@ pub(crate) fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i
                     }
                     "--runtime" => {
                         let raw = next_value(rest, &mut i, "--runtime")?;
-                        runtime = Some(parse_job_runtime(&raw).map_err(CliExit::from_sdk)?);
+                        let parsed = parse_job_runtime(&raw).map_err(CliExit::from_sdk)?;
+                        if parsed == rvisor_sdk::JobRuntime::Vivid {
+                            return Err(CliExit::usage(
+                                "runtime `vivid` is not supported for workflows: expected `rvisor` or `bare`",
+                            ));
+                        }
+                        runtime = Some(parsed);
                     }
                     arg if !arg.starts_with('-') && name.is_none() => {
                         name = Some(arg.to_owned());
@@ -322,7 +328,13 @@ pub(crate) fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i
                     }
                     "--runtime" => {
                         let raw = next_value(rest, &mut i, "--runtime")?;
-                        req.runtime = Some(parse_job_runtime(&raw).map_err(CliExit::from_sdk)?);
+                        let parsed = parse_job_runtime(&raw).map_err(CliExit::from_sdk)?;
+                        if parsed == rvisor_sdk::JobRuntime::Vivid {
+                            return Err(CliExit::usage(
+                                "runtime `vivid` is not supported for workflows: expected `rvisor` or `bare`",
+                            ));
+                        }
+                        req.runtime = Some(parsed);
                     }
                     arg if !arg.starts_with('-') && name.is_none() => {
                         name = Some(arg.to_owned());

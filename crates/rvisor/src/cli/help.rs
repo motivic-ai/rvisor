@@ -181,9 +181,11 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
              \x20 rvisor function get <name> [--tenant-id <N>] [--json]\n\
              \x20 rvisor function update <name> [--expected-revision <N>] [--max-concurrency <N>] [OPTIONS]\n\
              \x20 rvisor function status <name> [--tenant-id <N>] [--json]\n\
-             \x20 rvisor function rollback <name> --revision <N> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor function rollback <name> --to <N> [--tenant-id <N>] [--json]\n\
              \x20 rvisor function retire <name> --revision <N> [--tenant-id <N>] [--json]\n\
-             \x20 rvisor function rm <name> [--tenant-id <N>] [--json]"
+             \x20 rvisor function rm <name> [--tenant-id <N>] [--json]\n\
+             \n\
+             NOTE: `--json` prints fields known to this CLI."
         ),
         "workflow" => println!(
             "USAGE:\n\

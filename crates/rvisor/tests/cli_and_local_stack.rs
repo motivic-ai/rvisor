@@ -1483,7 +1483,7 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
             .status
             .success()
     );
-    for mode in ["stop", "fork"] {
+    for mode in ["stop", "live"] {
         snapshot_refused(mode, "not_running");
         let info = run_cli(&url, None, &["--json", "sandbox", "get", &job_id]);
         assert_eq!(json_str(&info, "state"), "exited");
