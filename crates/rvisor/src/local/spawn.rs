@@ -49,6 +49,7 @@ pub(super) fn build_api_command(
     sched_addr: SocketAddr,
     api_state: &Path,
     api_addr_file: &Path,
+    api_internal_addr_file: &Path,
     peer_key_file: Option<&Path>,
     blob_dir: Option<&Path>,
     shell_guest: Option<&LocalShellGuest>,
@@ -58,6 +59,10 @@ pub(super) fn build_api_command(
     api_cmd
         .arg("--listen")
         .arg(SocketAddr::new(opts.bind_host, opts.port).to_string())
+        .arg("--internal-listen")
+        .arg("127.0.0.1:0")
+        .arg("--internal-addr-file")
+        .arg(api_internal_addr_file)
         .arg("--scheduler")
         .arg(sched_addr.to_string())
         .arg("--state-dir")
@@ -258,7 +263,7 @@ pub(super) fn issue_edge_token(
         .map_err(|e| format!("invalid edge service name `{service}`: {e}"))?;
     let body = format!(r#"{{"tenant_id":{tenant}}}"#);
     let request = format!(
-        "POST /v1/internal/services/{service_seg}/router-tokens HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {admin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /internal/v1/services/{service_seg}/router-tokens HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {admin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 

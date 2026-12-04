@@ -7,6 +7,7 @@ pub(crate) fn print_root_help() {
          \n\
          GLOBAL OPTIONS:\n\
          \x20 --url <URL>                  API URL (env: RVISOR_API_URL or RVISOR_RPC_URL)\n\
+         \x20 --internal-url <URL>         Internal API URL (env: RVISOR_INTERNAL_URL)\n\
          \x20 --api-key <KEY>              API bearer token (env: RVISOR_API_KEY or RVISOR_API_KEY_FILE)\n\
          \x20 --request-timeout <DUR>      HTTP request timeout (e.g. 30s, 500ms, 5m)\n\
          \x20 --json                       Emit machine-readable JSON\n\
@@ -75,9 +76,7 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
              \n\
              OPTIONS:\n\
              \x20 --image <REF>                Container image reference\n\
-             \x20 --image-digest <64-HEX>      Image digest\n\
-             \x20 --spec-digest <64-HEX>       Spec digest\n\
-             \x20 --name <NAME>                Optional sandbox name\n\
+             \x20 --spec-digest <64-HEX>       Spec digest (admin `bare` runtime only)\n\
              \x20 --runtime <rvisor|bare|vivid>\n\
              \x20 --tier <on-demand|spot|batch>\n\
              \x20 --preemption <move|stop|terminate>\n\
@@ -147,20 +146,20 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
         "snapshot" | "sandbox-snapshot" => println!(
             "USAGE:\n\
              \x20 rvisor snapshot create <job_id> [--mode stop|live|template] [--json]\n\
-             \x20 rvisor snapshot rm <64-HEX> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor snapshot rm <snap-id> [--tenant-id <N>] [--json]\n\
              \x20 rvisor sandbox snapshot <job_id> [--mode stop|live|template] [--json]"
         ),
         "snapshot-delete" => println!(
             "USAGE:\n\
-             \x20 rvisor snapshot rm <64-HEX> [--tenant-id <N>] [--json]"
+             \x20 rvisor snapshot rm <snap-id> [--tenant-id <N>] [--json]"
         ),
         "clone" | "sandbox-clone" => println!(
             "USAGE:\n\
-             \x20 rvisor sandbox clone <manifest_digest> [--tier <TIER>] [--cpu <CORES>] [--memory <SIZE>] [--no-wait] [--json]"
+             \x20 rvisor sandbox clone <snap-id> [--tier <TIER>] [--cpu <CORES>] [--memory <SIZE>] [--no-wait] [--json]"
         ),
         "resume" | "sandbox-resume" => println!(
             "USAGE:\n\
-             \x20 rvisor sandbox resume <job_id> [--manifest <64-HEX>] [--tier <TIER>] [--cpu <CORES>] [--memory <SIZE>] [--no-wait] [--json]"
+             \x20 rvisor sandbox resume <job_id> [--snapshot-id <snap-id>] [--no-wait] [--json]"
         ),
         "fork" | "sandbox-fork" => println!(
             "USAGE:\n\
@@ -168,21 +167,21 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
         ),
         "tunnel" | "forward" => println!(
             "USAGE:\n\
-             \x20 rvisor tunnel create <job_id> <port> [--auth public|token] [--json]\n\
-             \x20 rvisor tunnel ls <job_id> [--json]\n\
-             \x20 rvisor tunnel rm <job_id> <port> [--if-tunnel-id <ID>] [--json]\n\
-             \x20 rvisor tunnel rotate <job_id> <port> [--if-generation <N>] [--json]\n\
-             \x20 rvisor forward <job_id> <port> [--auth public|token] [--json]"
+             \x20 rvisor tunnel create <job_id> <port> [--public] [--json]\n\
+             \x20 rvisor tunnel ls <job_id> [--show-tokens] [--json]\n\
+             \x20 rvisor tunnel rm <job_id> <port> [--json]\n\
+             \x20 rvisor tunnel rotate <job_id> <port> [--json]\n\
+             \x20 rvisor forward <job_id> <port> [--public] [--json]"
         ),
         "function" => println!(
             "USAGE:\n\
-             \x20 rvisor function create <name> --queue-object-id <ID> [--image <REF>] [--max-concurrency <N>] [OPTIONS]\n\
+             \x20 rvisor function create <name> [--image <REF>] [--max-concurrency <N>] [OPTIONS]\n\
              \x20 rvisor function ls [--tenant-id <N>] [--json]\n\
              \x20 rvisor function get <name> [--tenant-id <N>] [--json]\n\
              \x20 rvisor function update <name> [--expected-revision <N>] [--max-concurrency <N>] [OPTIONS]\n\
              \x20 rvisor function status <name> [--tenant-id <N>] [--json]\n\
              \x20 rvisor function rollback <name> --to <N> [--tenant-id <N>] [--json]\n\
-             \x20 rvisor function retire <name> --revision <N> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor function retire <name> <revision> [--tenant-id <N>] [--json]\n\
              \x20 rvisor function rm <name> [--tenant-id <N>] [--json]\n\
              \n\
              NOTE: `--json` prints fields known to this CLI."
@@ -193,11 +192,11 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
         ),
         "cron" => println!(
             "USAGE:\n\
-             \x20 rvisor cron create <name> --schedule <EXPR> --target-function <FN> [OPTIONS]\n\
+             \x20 rvisor cron create <name> --expr <EXPR> --target-function <FN> [OPTIONS]\n\
              \x20 rvisor cron ls [--tenant-id <N>] [--json]\n\
-             \x20 rvisor cron get <name> [--tenant-id <N>] [--json]\n\
-             \x20 rvisor cron update <name> [OPTIONS]\n\
-             \x20 rvisor cron rm <name> [--tenant-id <N>] [--json]"
+             \x20 rvisor cron get <cron-id> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor cron update <cron-id> [OPTIONS]\n\
+             \x20 rvisor cron rm <cron-id> [--tenant-id <N>] [--json]"
         ),
         "domain" => println!(
             "USAGE:\n\

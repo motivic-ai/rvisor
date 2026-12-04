@@ -43,7 +43,7 @@ fn main() {
     let client = Client::new(ClientConfig::new(sim.api_url())).expect("client");
 
     let id = client
-        .create_sandbox(&CreateSandboxRequest::new().with_wait_ready(true))
+        .create_sandbox(&CreateSandboxRequest::new().with_wait(true))
         .expect("create")
         .job_id;
     let mut session = client

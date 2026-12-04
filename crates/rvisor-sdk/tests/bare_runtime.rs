@@ -12,8 +12,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error, JobRuntime,
-    PreemptionOutcome, SandboxInfo, job_runtime_str, parse_digest, parse_job_runtime,
+    AdminClient, Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error,
+    JobRuntime, PreemptionOutcome, SandboxInfo, job_runtime_str, parse_digest, parse_job_runtime,
 };
 
 const ADMIN_KEY: &str = "rvk_sdk_bare_runtime_admin";
@@ -22,6 +22,7 @@ const SPEC_HEX: &str = "22222222222222222222222222222222222222222222222222222222
 struct Api {
     child: Child,
     http: String,
+    internal_http: String,
     rpc: Option<String>,
     _dir: tempfile::TempDir,
 }
@@ -52,12 +53,17 @@ fn start_api(admin_key: Option<&str>, with_rpc: bool) -> Option<Api> {
     };
     let dir = common::tempdir("rvisor-sdk-bare-api-");
     let mut cmd = Command::new(bin);
-    cmd.args(["--listen", "127.0.0.1:0"])
-        .arg("--state-dir")
-        .arg(dir.path().join("state"))
-        .args(["--ready-timeout-ms", "200"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args([
+        "--listen",
+        "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
+    ])
+    .arg("--state-dir")
+    .arg(dir.path().join("state"))
+    .args(["--ready-timeout-ms", "200"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
     if let Some(key) = admin_key {
         cmd.args(["--api-key", key]);
     }
@@ -67,6 +73,7 @@ fn start_api(admin_key: Option<&str>, with_rpc: bool) -> Option<Api> {
     let mut api = Api {
         child: cmd.spawn().expect("spawn rvisor-infra-api"),
         http: String::new(),
+        internal_http: String::new(),
         rpc: None,
         _dir: dir,
     };
@@ -80,18 +87,22 @@ fn start_api(admin_key: Option<&str>, with_rpc: bool) -> Option<Api> {
         }
     });
     let mut http = None;
+    let mut internal_http = None;
     let mut rpc = None;
-    while http.is_none() || (with_rpc && rpc.is_none()) {
+    while http.is_none() || internal_http.is_none() || (with_rpc && rpc.is_none()) {
         let line = rx
             .recv_timeout(Duration::from_secs(15))
             .expect("rvisor-infra-api did not report its addresses");
         if let Some(a) = line.strip_prefix("listening=") {
             http = Some(a.to_owned());
+        } else if let Some(a) = line.strip_prefix("internal_listen=") {
+            internal_http = Some(a.to_owned());
         } else if let Some(a) = line.strip_prefix("rpc_listen=") {
             rpc = Some(a.to_owned());
         }
     }
     api.http = format!("http://{}", http.unwrap());
+    api.internal_http = format!("http://{}", internal_http.unwrap());
     api.rpc = rpc.map(|a| format!("rvrp://{a}"));
     Some(api)
 }
@@ -213,7 +224,7 @@ fn with_runtime_does_not_clobber_preemption_outcome() {
 fn create_sandbox_request_serializes_vivid_runtime() {
     let req = CreateSandboxRequest::new().with_runtime(JobRuntime::Vivid);
     assert_eq!(req.runtime, Some(JobRuntime::Vivid));
-    let json = req.to_json_string([0x11; 16]).unwrap();
+    let json = req.to_json_string().unwrap();
     assert!(
         json.contains(r#""runtime":"vivid""#),
         "expected runtime=vivid in payload: {json}"
@@ -227,14 +238,14 @@ fn live_bare_runtime_auth_lifecycle_and_visibility() {
     };
     let spec = parse_digest(SPEC_HEX).unwrap();
     let admin = Client::new(ClientConfig::new(&api.http).with_api_key(ADMIN_KEY)).unwrap();
+    let admin_internal =
+        AdminClient::new(ClientConfig::new(&api.internal_http).with_api_key(ADMIN_KEY)).unwrap();
 
     // Create a tenant and issue a tenant API key.
-    admin
-        .admin()
+    admin_internal
         .create_tenant(&CreateTenantRequest::new(1))
         .unwrap();
-    let issued = admin
-        .admin()
+    let issued = admin_internal
         .issue_tenant_key(1, Some("tenant-key"), None)
         .unwrap();
     let tenant = Client::new(ClientConfig::new(&api.http).with_api_key(&issued.api_key)).unwrap();
@@ -243,8 +254,8 @@ fn live_bare_runtime_auth_lifecycle_and_visibility() {
     let bare_req = CreateSandboxRequest::new()
         .with_runtime(JobRuntime::Bare)
         .with_spec_digest(spec)
-        .with_memory_mib(64)
-        .with_wait_ready(false);
+        .with_ram_mib(256)
+        .with_wait(false);
     let err = tenant
         .create_sandbox(&bare_req)
         .expect_err("tenant must not create bare job");
@@ -259,8 +270,8 @@ fn live_bare_runtime_auth_lifecycle_and_visibility() {
     // 2. Tenant can still create an ordinary rvisor sandbox; create/get/list expose runtime=rvisor.
     let rvisor_req = CreateSandboxRequest::new()
         .with_runtime(JobRuntime::Rvisor)
-        .with_memory_mib(64)
-        .with_wait_ready(false);
+        .with_ram_mib(256)
+        .with_wait(false);
     let rvisor_sb = tenant.create_sandbox(&rvisor_req).unwrap();
     assert_eq!(rvisor_sb.runtime, Some(JobRuntime::Rvisor));
     let fetched = tenant.get_sandbox(rvisor_sb.job_id).unwrap();
@@ -309,7 +320,7 @@ fn live_bare_runtime_fails_closed_in_open_mode() {
     let bare_req = CreateSandboxRequest::new()
         .with_runtime(JobRuntime::Bare)
         .with_spec_digest(spec)
-        .with_wait_ready(false);
+        .with_wait(false);
     let err = client
         .create_sandbox(&bare_req)
         .expect_err("open mode must not grant bare runtime");
@@ -342,8 +353,8 @@ fn live_bare_runtime_falls_back_from_rvrp_to_http() {
     let bare_req = CreateSandboxRequest::new()
         .with_runtime(JobRuntime::Bare)
         .with_spec_digest(spec)
-        .with_memory_mib(64)
-        .with_wait_ready(false);
+        .with_ram_mib(256)
+        .with_wait(false);
 
     // Must fall back to HTTP rather than silently dropping runtime=bare over RVRP.
     let created = rpc_client.create_sandbox(&bare_req).unwrap();
@@ -371,12 +382,12 @@ fn live_bare_runtime_preemption_outcome_builder_orders_and_direct_mutation() {
         .with_preemption_outcome(PreemptionOutcome::Move)
         .with_runtime(JobRuntime::Bare)
         .with_spec_digest(spec)
-        .with_wait_ready(false);
+        .with_wait(false);
     let runtime_first = CreateSandboxRequest::new()
         .with_runtime(JobRuntime::Bare)
         .with_preemption_outcome(PreemptionOutcome::Move)
         .with_spec_digest(spec)
-        .with_wait_ready(false);
+        .with_wait(false);
 
     for (label, req) in [
         ("preemption_first", &preemption_first),
@@ -397,7 +408,7 @@ fn live_bare_runtime_preemption_outcome_builder_orders_and_direct_mutation() {
     let mut direct = CreateSandboxRequest::new();
     direct.runtime = Some(JobRuntime::Bare);
     direct.spec_digest = Some(spec);
-    direct.wait_ready = Some(false);
+    direct.wait = Some(false);
     assert_eq!(direct.preemption_outcome, None);
     let created = admin
         .create_sandbox(&direct)

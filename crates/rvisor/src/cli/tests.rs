@@ -101,8 +101,6 @@ fn create_args_accepts_uniform_resource_flags_and_rejects_legacy() {
     )
     .unwrap()
     .expect("parsed create args");
-    assert_eq!(req.cpu_millis, None);
-    assert_eq!(req.memory_mib, None);
     assert_eq!(
         req.constraints,
         Some(SchedulingConstraints {
@@ -206,13 +204,13 @@ fn version_formatting_works_with_and_without_server() {
 }
 
 #[test]
-fn snapshot_delete_args_validates_digest() {
+fn snapshot_delete_args_validates_id() {
     let mut g = GlobalOpts::default();
-    let hex = "aa".repeat(32);
-    let (digest, tid) = parse_snapshot_delete_args(&mut g, &args(&[&hex, "--tenant-id", "7"]))
+    let snap_id = "snap-0123456789abcdef0123";
+    let (id, tid) = parse_snapshot_delete_args(&mut g, &args(&[snap_id, "--tenant-id", "7"]))
         .unwrap()
         .unwrap();
-    assert_eq!(digest, hex);
+    assert_eq!(id, snap_id);
     assert_eq!(tid, Some(7));
 }
 

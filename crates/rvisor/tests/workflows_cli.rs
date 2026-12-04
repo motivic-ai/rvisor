@@ -124,11 +124,11 @@ impl Drop for MockApi {
 
 #[test]
 fn cli_workflow_commands_roundtrip_and_formatting() {
-    let wf_json = r#"{"tenant_id":10,"name":"nightly-etl","generation":1,"description":"etl job","entry_function":"etl-fn","steps":["extract","load"],"max_retries":3,"timeout_ms":60000,"enabled":true,"tier":"spot","runtime":"rvisor","created_at_unix_ms":1000,"updated_at_unix_ms":1001}"#;
-    let wf_cleared_json = r#"{"tenant_id":10,"name":"nightly-etl","generation":1,"steps":["extract","load"],"max_retries":3,"timeout_ms":60000,"enabled":false,"tier":"batch","runtime":"rvisor","created_at_unix_ms":1000,"updated_at_unix_ms":1002}"#;
-    let run_running_json = r#"{"run_id":"wfr-0000000000000001","tenant_id":10,"workflow_name":"nightly-etl","workflow_generation":1,"status":"running","idempotency_key":"idem-1","created_at_unix_ms":1003,"updated_at_unix_ms":1003,"steps":[]}"#;
-    let run_cancelled_json = r#"{"run_id":"wfr-0000000000000001","tenant_id":10,"workflow_name":"nightly-etl","workflow_generation":1,"status":"cancelled","idempotency_key":"idem-1","created_at_unix_ms":1003,"updated_at_unix_ms":1004,"completed_at_unix_ms":1004,"steps":[]}"#;
-    let step_json = r#"{"run_id":"wfr-0000000000000001","tenant_id":10,"workflow_name":"nightly-etl","run_status":"succeeded","completed_at_unix_ms":1005,"step":{"step_key":"extract","attempt":1,"status":"succeeded","output_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","updated_at_unix_ms":1005}}"#;
+    let wf_json = r#"{"id":"wf-00000000000000000001","tenant_id":10,"name":"nightly-etl","generation":1,"description":"etl job","entry_function":"etl-fn","steps":["extract","load"],"max_retries":3,"timeout_ms":60000,"enabled":true,"tier":"spot","runtime":"rvisor","created_at_unix_ms":1000,"updated_at_unix_ms":1001}"#;
+    let wf_cleared_json = r#"{"id":"wf-00000000000000000001","tenant_id":10,"name":"nightly-etl","generation":1,"steps":["extract","load"],"max_retries":3,"timeout_ms":60000,"enabled":false,"tier":"batch","runtime":"rvisor","created_at_unix_ms":1000,"updated_at_unix_ms":1002}"#;
+    let run_running_json = r#"{"run_id":"wf-run-00000000000000000001","tenant_id":10,"workflow_name":"nightly-etl","workflow_generation":1,"status":"running","idempotency_key":"idem-1","created_at_unix_ms":1003,"updated_at_unix_ms":1003,"steps":[]}"#;
+    let run_cancelled_json = r#"{"run_id":"wf-run-00000000000000000001","tenant_id":10,"workflow_name":"nightly-etl","workflow_generation":1,"status":"cancelled","idempotency_key":"idem-1","created_at_unix_ms":1003,"updated_at_unix_ms":1004,"completed_at_unix_ms":1004,"steps":[]}"#;
+    let step_json = r#"{"run_id":"wf-run-00000000000000000001","tenant_id":10,"workflow_name":"nightly-etl","run_status":"succeeded","completed_at_unix_ms":1005,"step":{"step_key":"extract","attempt":1,"status":"succeeded","output_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","updated_at_unix_ms":1005}}"#;
 
     let api = MockApi::start(
         move |req| match (req.method.as_str(), req.target.as_str()) {
@@ -138,7 +138,7 @@ fn cli_workflow_commands_roundtrip_and_formatting() {
                 "OK",
                 format!(r#"{{"workflows":[{wf_json}],"count":1}}"#),
             ),
-            ("GET", "/v1/internal/workflows?tenant_id=10") => (
+            ("GET", "/internal/v1/workflows?tenant_id=10") => (
                 200,
                 "OK",
                 format!(r#"{{"workflows":[{wf_json}],"count":1}}"#),
@@ -148,8 +148,7 @@ fn cli_workflow_commands_roundtrip_and_formatting() {
             ("DELETE", "/v1/workflows/nightly-etl") => (
                 200,
                 "OK",
-                r#"{"deleted":true,"tenant_id":10,"name":"nightly-etl","cancelled_runs":1}"#
-                    .to_owned(),
+                r#"{"deleted":true,"id":"wf-00000000000000000001"}"#.to_owned(),
             ),
             ("POST", "/v1/workflows/nightly-etl/runs") => {
                 (201, "Created", run_running_json.to_owned())
@@ -159,15 +158,16 @@ fn cli_workflow_commands_roundtrip_and_formatting() {
                 "OK",
                 format!(r#"{{"runs":[{run_running_json},{run_cancelled_json}],"count":2}}"#),
             ),
-            ("GET", "/v1/workflows/nightly-etl/runs/wfr-0000000000000001") => {
+            ("GET", "/v1/workflows/nightly-etl/runs/wf-run-00000000000000000001") => {
                 (200, "OK", run_running_json.to_owned())
             }
-            ("POST", "/v1/workflows/nightly-etl/runs/wfr-0000000000000001/cancel") => {
+            ("POST", "/v1/workflows/nightly-etl/runs/wf-run-00000000000000000001/cancel") => {
                 (200, "OK", run_cancelled_json.to_owned())
             }
-            ("POST", "/v1/workflows/nightly-etl/runs/wfr-0000000000000001/steps/extract") => {
-                (200, "OK", step_json.to_owned())
-            }
+            (
+                "POST",
+                "/internal/v1/workflows/nightly-etl/runs/wf-run-00000000000000000001/steps/extract",
+            ) => (200, "OK", step_json.to_owned()),
             _ => (404, "Not Found", r#"{"error":"not_found"}"#.to_owned()),
         },
     );
@@ -326,12 +326,12 @@ fn cli_workflow_commands_roundtrip_and_formatting() {
             "workflow",
             "run-get",
             "nightly-etl",
-            "wfr-0000000000000001",
+            "wf-run-00000000000000000001",
         ])
         .output()
         .unwrap();
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("wfr-0000000000000001"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("wf-run-00000000000000000001"));
 
     let digest = "0123456789abcdef".repeat(4);
     let out = Command::new(rvisor_bin())
@@ -343,7 +343,7 @@ fn cli_workflow_commands_roundtrip_and_formatting() {
             "workflow",
             "step",
             "nightly-etl",
-            "wfr-0000000000000001",
+            "wf-run-00000000000000000001",
             "extract",
             "--status",
             "succeeded",
@@ -372,7 +372,7 @@ fn cli_workflow_commands_roundtrip_and_formatting() {
             "workflow",
             "run-cancel",
             "nightly-etl",
-            "wfr-0000000000000001",
+            "wf-run-00000000000000000001",
             "--json",
         ])
         .output()
@@ -392,7 +392,9 @@ fn cli_workflow_commands_roundtrip_and_formatting() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("cancelled_runs=1"));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("deleted workflow wf-00000000000000000001")
+    );
 }
 
 #[test]

@@ -264,7 +264,7 @@ fn cmd_untunnel(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
     if global.json {
         println!("{}", resp.to_json_string());
     } else {
-        println!("removed: {}", resp.removed);
+        println!("deleted: {} ({})", resp.deleted, resp.id);
     }
     Ok(EXIT_OK)
 }
@@ -310,10 +310,7 @@ fn cmd_tunnel_rotate(global: &mut GlobalOpts, args: &[String]) -> Result<i32, Cl
     let port = parse_tunnel_port_arg(&port_str)?;
 
     let client = global.build_client()?;
-    let current = client.get_tunnel(id, port).map_err(CliExit::from_sdk)?;
-    let rotated = client
-        .rotate_tunnel(id, port, &current.tunnel_id, current.generation)
-        .map_err(CliExit::from_sdk)?;
+    let rotated = client.rotate_tunnel(id, port).map_err(CliExit::from_sdk)?;
     if global.json {
         println!("{}", rotated.to_json_string());
     } else {

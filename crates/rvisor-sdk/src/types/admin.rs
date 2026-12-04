@@ -4,8 +4,8 @@ use rvisor_protocol::JobId;
 
 use crate::error::{Error, Result};
 use crate::json::{JsonObject, JsonValue};
-use crate::types::frontend::TierQuotaConfig;
 use crate::types::ids::{parse_job_id, validate_path_segment};
+use crate::types::quotas::TierQuotaConfig;
 
 /// A tenant-scoped sandbox alias binding from `/v1/aliases`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -135,9 +135,7 @@ impl AliasListResponse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeleteAliasResponse {
     pub deleted: bool,
-    pub alias: String,
-    pub tenant_id: u64,
-    pub job_id: JobId,
+    pub id: String,
 }
 
 impl DeleteAliasResponse {
@@ -149,9 +147,7 @@ impl DeleteAliasResponse {
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("deleted".into(), JsonValue::from(self.deleted));
-        obj.insert("alias".into(), JsonValue::from(self.alias.as_str()));
-        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
-        obj.insert("job_id".into(), JsonValue::from(self.job_id.to_string()));
+        obj.insert("id".into(), JsonValue::from(self.id.as_str()));
         JsonValue::Object(obj)
     }
 
@@ -169,26 +165,13 @@ impl DeleteAliasResponse {
             .get("deleted")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        let alias = obj
-            .get("alias")
+        let id = obj
+            .get("id")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol("missing `alias` in delete alias response".into()))?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Protocol("missing `id` in delete alias response".into()))?
             .to_owned();
-        let tenant_id = obj
-            .get("tenant_id")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(1);
-        let job_id_str = obj
-            .get("job_id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol("missing `job_id` in delete alias response".into()))?;
-        let job_id = parse_job_id(job_id_str)?;
-        Ok(Self {
-            deleted,
-            alias,
-            tenant_id,
-            job_id,
-        })
+        Ok(Self { deleted, id })
     }
 }
 
@@ -415,15 +398,17 @@ impl IssuedApiKey {
     }
 }
 
-/// Tenant record returned by `/v1/tenants` and `/v1/tenants/<id>`.
+/// Tenant record returned by `/internal/v1/tenants` and `/internal/v1/tenants/<id>`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct TenantRecord {
     pub tenant_id: u64,
+    pub workspace_id: Option<String>,
     pub name: String,
     pub quota_mode: String,
     pub enabled: bool,
     pub on_demand: TierQuotaConfig,
     pub spot: TierQuotaConfig,
+    pub batch: TierQuotaConfig,
     pub created_at_unix_ms: u64,
     pub key_id: Option<String>,
     pub api_key: Option<String>,
@@ -434,11 +419,13 @@ impl fmt::Debug for TenantRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TenantRecord")
             .field("tenant_id", &self.tenant_id)
+            .field("workspace_id", &self.workspace_id)
             .field("name", &self.name)
             .field("quota_mode", &self.quota_mode)
             .field("enabled", &self.enabled)
             .field("on_demand", &self.on_demand)
             .field("spot", &self.spot)
+            .field("batch", &self.batch)
             .field("created_at_unix_ms", &self.created_at_unix_ms)
             .field("key_id", &self.key_id)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
@@ -456,6 +443,9 @@ impl TenantRecord {
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        if let Some(ref ws) = self.workspace_id {
+            obj.insert("workspace_id".into(), JsonValue::from(ws.as_str()));
+        }
         obj.insert("name".into(), JsonValue::from(self.name.as_str()));
         obj.insert(
             "quota_mode".into(),
@@ -464,6 +454,7 @@ impl TenantRecord {
         obj.insert("enabled".into(), JsonValue::from(self.enabled));
         obj.insert("on_demand".into(), self.on_demand.to_json_value());
         obj.insert("spot".into(), self.spot.to_json_value());
+        obj.insert("batch".into(), self.batch.to_json_value());
         obj.insert(
             "created_at_unix_ms".into(),
             JsonValue::from(self.created_at_unix_ms),
@@ -502,6 +493,10 @@ impl TenantRecord {
             .get("tenant_id")
             .and_then(JsonValue::as_u64)
             .ok_or_else(|| Error::Protocol("missing `tenant_id` in tenant record".into()))?;
+        let workspace_id = obj
+            .get("workspace_id")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
         let name = obj
             .get("name")
             .and_then(JsonValue::as_str)
@@ -526,6 +521,11 @@ impl TenantRecord {
             .map(TierQuotaConfig::from_json_value)
             .transpose()?
             .unwrap_or_default();
+        let batch = obj
+            .get("batch")
+            .map(TierQuotaConfig::from_json_value)
+            .transpose()?
+            .unwrap_or_default();
         let created_at_unix_ms = obj
             .get("created_at_unix_ms")
             .and_then(JsonValue::as_u64)
@@ -547,11 +547,13 @@ impl TenantRecord {
         };
         Ok(Self {
             tenant_id,
+            workspace_id,
             name,
             quota_mode,
             enabled,
             on_demand,
             spot,
+            batch,
             created_at_unix_ms,
             key_id,
             api_key,
@@ -560,27 +562,27 @@ impl TenantRecord {
     }
 }
 
-/// Authentication mode for an ingress route target (`public` or `bearer_token`).
+/// Authentication mode for an ingress route target (`token` or `public`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ServiceAuthMode {
     Public,
-    BearerToken,
+    Token,
 }
 
 impl ServiceAuthMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Public => "public",
-            Self::BearerToken => "bearer_token",
+            Self::Token => "token",
         }
     }
 
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim() {
             "public" => Ok(Self::Public),
-            "bearer_token" => Ok(Self::BearerToken),
+            "token" => Ok(Self::Token),
             other => Err(Error::InvalidInput(format!(
-                "invalid auth_mode `{other}`: expected `public` or `bearer_token`"
+                "invalid auth `{other}`: expected `token` or `public`"
             ))),
         }
     }
@@ -598,8 +600,21 @@ impl ServiceAuthMode {
     pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let s = val
             .as_str()
-            .ok_or_else(|| Error::Protocol("expected string for `auth_mode`".into()))?;
+            .ok_or_else(|| Error::Protocol("expected string for `auth`".into()))?;
         Self::parse(s).map_err(|e| Error::Protocol(e.to_string()))
+    }
+
+    pub(crate) fn from_internal_json_value(val: &JsonValue) -> Result<Self> {
+        let s = val
+            .as_str()
+            .ok_or_else(|| Error::Protocol("expected string for `auth_mode`".into()))?;
+        match s.trim() {
+            "public" => Ok(Self::Public),
+            "token" | "bearer_token" => Ok(Self::Token),
+            other => Err(Error::Protocol(format!(
+                "invalid auth_mode `{other}`: expected `public`, `token`, or `bearer_token`"
+            ))),
+        }
     }
 }
 
@@ -626,9 +641,9 @@ pub struct UpsertIngressRouteRequest {
     pub network_id: Option<u64>,
     pub exposure_mode: String,
     pub tls_mode: String,
-    pub cert_id: Option<u64>,
+    pub cert_id: Option<String>,
     pub tenant_id: Option<u64>,
-    pub auth_mode: Option<ServiceAuthMode>,
+    pub auth: Option<ServiceAuthMode>,
     pub service_id: Option<String>,
 }
 
@@ -643,7 +658,7 @@ impl UpsertIngressRouteRequest {
             tls_mode: "terminate".to_owned(),
             cert_id: None,
             tenant_id: None,
-            auth_mode: None,
+            auth: None,
             service_id: None,
         }
     }
@@ -658,13 +673,13 @@ impl UpsertIngressRouteRequest {
             tls_mode: "terminate".to_owned(),
             cert_id: None,
             tenant_id: None,
-            auth_mode: None,
+            auth: None,
             service_id: Some(service_id.into()),
         }
     }
 
-    pub fn with_auth_mode(mut self, auth_mode: ServiceAuthMode) -> Self {
-        self.auth_mode = Some(auth_mode);
+    pub fn with_auth(mut self, auth: ServiceAuthMode) -> Self {
+        self.auth = Some(auth);
         self
     }
 
@@ -684,8 +699,10 @@ impl UpsertIngressRouteRequest {
             "exposure_mode".into(),
             JsonValue::from(self.exposure_mode.as_str()),
         );
-        if let Some(cid) = self.cert_id {
-            obj.insert("cert_id".into(), JsonValue::from(cid));
+        if let Some(ref cid) = self.cert_id {
+            rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_CERT, cid)
+                .map_err(|e| Error::InvalidInput(format!("invalid cert_id `{cid}`: {e}")))?;
+            obj.insert("cert_id".into(), JsonValue::from(cid.as_str()));
         }
         let mut target = JsonObject::new();
         if let Some(ref sid) = self.service_id {
@@ -701,8 +718,8 @@ impl UpsertIngressRouteRequest {
         if let Some(nid) = self.network_id {
             target.insert("network_id".into(), JsonValue::from(nid));
         }
-        if let Some(am) = self.auth_mode {
-            target.insert("auth_mode".into(), am.to_json_value());
+        if let Some(auth) = self.auth {
+            target.insert("auth".into(), auth.to_json_value());
         }
         obj.insert("target".into(), JsonValue::Object(target));
         Ok(JsonValue::Object(obj))
@@ -719,12 +736,11 @@ pub struct IngressRouteRecord {
     pub target_kind: String,
     pub job_id: Option<JobId>,
     pub service_id: Option<String>,
-    pub network_id: u64,
+    pub network_id: Option<u64>,
     pub port: Option<u16>,
     pub tls_mode: Option<String>,
-    pub auth_mode: Option<ServiceAuthMode>,
-    pub cert_id: Option<u64>,
-    pub directory_version: u64,
+    pub auth: Option<ServiceAuthMode>,
+    pub cert_id: Option<String>,
     pub updated_at_unix_ms: u64,
 }
 
@@ -754,24 +770,22 @@ impl IngressRouteRecord {
         if let Some(ref sid) = self.service_id {
             target.insert("service_id".into(), JsonValue::from(sid.as_str()));
         }
-        target.insert("network_id".into(), JsonValue::from(self.network_id));
+        if let Some(nid) = self.network_id {
+            target.insert("network_id".into(), JsonValue::from(nid));
+        }
         if let Some(p) = self.port {
             target.insert("port".into(), JsonValue::from(u64::from(p)));
         }
         if let Some(ref tm) = self.tls_mode {
             target.insert("tls_mode".into(), JsonValue::from(tm.as_str()));
         }
-        if let Some(am) = self.auth_mode {
-            target.insert("auth_mode".into(), am.to_json_value());
+        if let Some(auth) = self.auth {
+            target.insert("auth".into(), auth.to_json_value());
         }
         obj.insert("target".into(), JsonValue::Object(target));
-        if let Some(cid) = self.cert_id {
-            obj.insert("cert_id".into(), JsonValue::from(cid));
+        if let Some(ref cid) = self.cert_id {
+            obj.insert("cert_id".into(), JsonValue::from(cid.as_str()));
         }
-        obj.insert(
-            "directory_version".into(),
-            JsonValue::from(self.directory_version),
-        );
         obj.insert(
             "updated_at_unix_ms".into(),
             JsonValue::from(self.updated_at_unix_ms),
@@ -825,8 +839,7 @@ impl IngressRouteRecord {
             .map(ToOwned::to_owned);
         let network_id = target
             .and_then(|t| t.get("network_id"))
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(tenant_id);
+            .and_then(JsonValue::as_u64);
         let port = target
             .and_then(|t| t.get("port"))
             .and_then(JsonValue::as_u64)
@@ -835,16 +848,15 @@ impl IngressRouteRecord {
             .and_then(|t| t.get("tls_mode"))
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
-        let auth_mode = target
-            .and_then(|t| t.get("auth_mode"))
+        let auth = target
+            .and_then(|t| t.get("auth").or_else(|| t.get("auth_mode")))
             .filter(|v| !matches!(v, JsonValue::Null))
-            .map(ServiceAuthMode::from_json_value)
+            .map(ServiceAuthMode::from_internal_json_value)
             .transpose()?;
-        let cert_id = obj.get("cert_id").and_then(JsonValue::as_u64);
-        let directory_version = obj
-            .get("directory_version")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
+        let cert_id = obj
+            .get("cert_id")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
         let updated_at_unix_ms = obj
             .get("updated_at_unix_ms")
             .and_then(JsonValue::as_u64)
@@ -860,9 +872,8 @@ impl IngressRouteRecord {
             network_id,
             port,
             tls_mode,
-            auth_mode,
+            auth,
             cert_id,
-            directory_version,
             updated_at_unix_ms,
         })
     }
@@ -872,8 +883,7 @@ impl IngressRouteRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeleteIngressRouteResponse {
     pub deleted: bool,
-    pub hostname: String,
-    pub directory_version: u64,
+    pub id: String,
 }
 
 impl DeleteIngressRouteResponse {
@@ -885,11 +895,7 @@ impl DeleteIngressRouteResponse {
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("deleted".into(), JsonValue::from(self.deleted));
-        obj.insert("hostname".into(), JsonValue::from(self.hostname.as_str()));
-        obj.insert(
-            "directory_version".into(),
-            JsonValue::from(self.directory_version),
-        );
+        obj.insert("id".into(), JsonValue::from(self.id.as_str()));
         JsonValue::Object(obj)
     }
 
@@ -907,24 +913,17 @@ impl DeleteIngressRouteResponse {
             .get("deleted")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        let hostname = obj
-            .get("hostname")
+        let id = obj
+            .get("id")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol("missing `hostname` in delete route response".into()))?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Protocol("missing `id` in delete route response".into()))?
             .to_owned();
-        let directory_version = obj
-            .get("directory_version")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
-        Ok(Self {
-            deleted,
-            hostname,
-            directory_version,
-        })
+        Ok(Self { deleted, id })
     }
 }
 
-/// Resolution record from `GET /v1/ingress/lookup?host=<hostname>`.
+/// Resolution record from `GET /internal/v1/ingress/lookup?host=<hostname>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IngressLookupResponse {
     pub routable: bool,
@@ -937,8 +936,8 @@ pub struct IngressLookupResponse {
     pub job_id: Option<JobId>,
     pub service_id: Option<String>,
     pub port: Option<u16>,
-    pub auth_mode: Option<ServiceAuthMode>,
-    pub cert_id: Option<u64>,
+    pub auth: Option<ServiceAuthMode>,
+    pub cert_id: Option<String>,
     pub ownership_state: Option<String>,
 }
 
@@ -969,7 +968,7 @@ impl IngressLookupResponse {
             || self.job_id.is_some()
             || self.service_id.is_some()
             || self.port.is_some()
-            || self.auth_mode.is_some()
+            || self.auth.is_some()
         {
             let mut target = JsonObject::new();
             if let Some(ref tk) = self.target_kind {
@@ -984,13 +983,13 @@ impl IngressLookupResponse {
             if let Some(p) = self.port {
                 target.insert("port".into(), JsonValue::from(u64::from(p)));
             }
-            if let Some(am) = self.auth_mode {
-                target.insert("auth_mode".into(), am.to_json_value());
+            if let Some(auth) = self.auth {
+                target.insert("auth".into(), auth.to_json_value());
             }
             obj.insert("target".into(), JsonValue::Object(target));
         }
-        if let Some(cid) = self.cert_id {
-            obj.insert("cert_id".into(), JsonValue::from(cid));
+        if let Some(ref cid) = self.cert_id {
+            obj.insert("cert_id".into(), JsonValue::from(cid.as_str()));
         }
         if let Some(ref own) = self.ownership_state {
             obj.insert("ownership_state".into(), JsonValue::from(own.as_str()));
@@ -1048,12 +1047,15 @@ impl IngressLookupResponse {
             .and_then(|t| t.get("port"))
             .and_then(JsonValue::as_u64)
             .and_then(|p| u16::try_from(p).ok());
-        let auth_mode = target
-            .and_then(|t| t.get("auth_mode"))
+        let auth = target
+            .and_then(|t| t.get("auth").or_else(|| t.get("auth_mode")))
             .filter(|v| !matches!(v, JsonValue::Null))
-            .map(ServiceAuthMode::from_json_value)
+            .map(ServiceAuthMode::from_internal_json_value)
             .transpose()?;
-        let cert_id = obj.get("cert_id").and_then(JsonValue::as_u64);
+        let cert_id = obj
+            .get("cert_id")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
         let ownership_state = obj
             .get("ownership_state")
             .and_then(JsonValue::as_str)
@@ -1069,7 +1071,7 @@ impl IngressLookupResponse {
             job_id,
             service_id,
             port,
-            auth_mode,
+            auth,
             cert_id,
             ownership_state,
         })
@@ -1084,7 +1086,6 @@ pub struct CustomDomainRecord {
     pub ownership_state: String,
     pub txt_token: Option<String>,
     pub owner_since_unix_ms: Option<u64>,
-    pub directory_version: u64,
     pub updated_at_unix_ms: u64,
 }
 
@@ -1108,10 +1109,6 @@ impl CustomDomainRecord {
         if let Some(since) = self.owner_since_unix_ms {
             obj.insert("owner_since_unix_ms".into(), JsonValue::from(since));
         }
-        obj.insert(
-            "directory_version".into(),
-            JsonValue::from(self.directory_version),
-        );
         obj.insert(
             "updated_at_unix_ms".into(),
             JsonValue::from(self.updated_at_unix_ms),
@@ -1148,10 +1145,6 @@ impl CustomDomainRecord {
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
         let owner_since_unix_ms = obj.get("owner_since_unix_ms").and_then(JsonValue::as_u64);
-        let directory_version = obj
-            .get("directory_version")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
         let updated_at_unix_ms = obj
             .get("updated_at_unix_ms")
             .and_then(JsonValue::as_u64)
@@ -1162,7 +1155,6 @@ impl CustomDomainRecord {
             ownership_state,
             txt_token,
             owner_since_unix_ms,
-            directory_version,
             updated_at_unix_ms,
         })
     }
@@ -1405,8 +1397,8 @@ impl ServiceTokenList {
 /// `DELETE /v1/service-tokens/<token_id>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RevokedServiceToken {
-    pub revoked: bool,
-    pub token_id: String,
+    pub deleted: bool,
+    pub id: String,
 }
 
 impl RevokedServiceToken {
@@ -1417,8 +1409,8 @@ impl RevokedServiceToken {
 
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
-        obj.insert("revoked".into(), JsonValue::from(self.revoked));
-        obj.insert("token_id".into(), JsonValue::from(self.token_id.as_str()));
+        obj.insert("deleted".into(), JsonValue::from(self.deleted));
+        obj.insert("id".into(), JsonValue::from(self.id.as_str()));
         JsonValue::Object(obj)
     }
 
@@ -1432,16 +1424,16 @@ impl RevokedServiceToken {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for revoked service token".into())
         })?;
-        let revoked = obj
-            .get("revoked")
+        let deleted = obj
+            .get("deleted")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        let token_id = obj
-            .get("token_id")
+        let id = obj
+            .get("id")
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::Protocol("missing `token_id` in revoked service token".into()))?
+            .ok_or_else(|| Error::Protocol("missing `id` in revoked service token".into()))?
             .to_owned();
-        Ok(Self { revoked, token_id })
+        Ok(Self { deleted, id })
     }
 }

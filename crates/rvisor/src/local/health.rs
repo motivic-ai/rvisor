@@ -193,6 +193,7 @@ pub fn parse_addr_hint(text: &str) -> Option<SocketAddr> {
 
 pub(super) fn wait_for_health(
     api_addr: SocketAddr,
+    internal_api_addr: Option<SocketAddr>,
     children: &mut [ChildGuard],
     timeout: Duration,
     api_key: Option<&str>,
@@ -206,6 +207,14 @@ pub(super) fn wait_for_health(
         cfg = cfg.with_api_key(key);
     }
     let client = Client::new(cfg).map_err(|e| e.to_string())?;
+    let admin_addr = internal_api_addr.unwrap_or(api_addr);
+    let mut admin_cfg = ClientConfig::new(format!("http://{admin_addr}"))
+        .with_connect_timeout(Duration::from_millis(300))
+        .with_request_timeout(Duration::from_secs(1));
+    if let Some(key) = api_key {
+        admin_cfg = admin_cfg.with_api_key(key);
+    }
+    let admin = rvisor_sdk::AdminClient::new(admin_cfg).map_err(|e| e.to_string())?;
 
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -229,11 +238,7 @@ pub(super) fn wait_for_health(
         }
         if let Ok(health) = client.health()
             && health.is_ok()
-            && (min_workers == 0
-                || client
-                    .admin()
-                    .list_workers()
-                    .is_ok_and(|w| w.len() >= min_workers))
+            && (min_workers == 0 || admin.list_workers().is_ok_and(|w| w.len() >= min_workers))
         {
             return Ok(());
         }

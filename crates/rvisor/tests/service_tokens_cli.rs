@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Hermetic CLI integration tests for `rvisor token` (`issue`, `list`, `revoke`)
-//! against the in-process simulator (`SimServer`), plus `--auth-mode` validation on
+//! against the in-process simulator (`SimServer`), plus `--auth` validation on
 //! `rvisor ingress route-set`.
 
 use rvisor::json::{JsonValue, parse_json};
@@ -177,9 +177,16 @@ fn cli_token_service_and_workspace_lifecycle_against_sim() {
     assert_eq!(
         rev.as_object()
             .unwrap()
-            .get("revoked")
+            .get("deleted")
             .and_then(JsonValue::as_bool),
         Some(true)
+    );
+    assert_eq!(
+        rev.as_object()
+            .unwrap()
+            .get("id")
+            .and_then(JsonValue::as_str),
+        Some(svc_token_id.as_str())
     );
 
     let out = Command::new(rvisor_bin())
@@ -207,7 +214,7 @@ fn cli_token_service_and_workspace_lifecycle_against_sim() {
 }
 
 #[test]
-fn cli_ingress_route_set_rejects_invalid_auth_mode_and_token_rejects_zero_tenant() {
+fn cli_ingress_route_set_rejects_invalid_auth_and_token_rejects_zero_tenant() {
     let srv = SimServer::start(SimConfig::default()).expect("start sim");
     let url = srv.api_url();
 
@@ -221,13 +228,13 @@ fn cli_ingress_route_set_rejects_invalid_auth_mode_and_token_rejects_zero_tenant
             "app.apps.rvisor.local",
             "--job-id",
             "job-0000000000000001",
-            "--auth-mode",
+            "--auth",
             "bogus",
         ])
         .output()
-        .expect("run ingress route-set with invalid auth-mode");
+        .expect("run ingress route-set with invalid auth");
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid auth_mode"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid auth"));
 
     let out = Command::new(rvisor_bin())
         .args(["--url", &url, "token", "list", "--tenant-id", "0"])

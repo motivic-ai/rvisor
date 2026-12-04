@@ -8,26 +8,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rvisor_protocol::JobId;
-use rvisor_protocol::constraints::{
-    AttachTicketRequest, AttachTicketResponse, VERSION_ENDPOINT_PATH,
-    X_RVISOR_BINARY_VERSION_HEADER,
-};
+use rvisor_protocol::constraints::{AttachTicketRequest, AttachTicketResponse};
 use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 
 use crate::error::{Error, Result};
 use crate::http::{HttpTransport, ParsedBaseUrl};
+use crate::ingress_certs::{
+    AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
+    validate_ingress_segment,
+};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::rpc::{RpcSettings, RpcTransport, is_rpc_url};
 use crate::types::{
-    AliasBinding, AliasListResponse, DeleteAliasResponse, ENV_API_URL, ENV_RPC_URL, HealthStatus,
-    VersionInfo, attach_ticket_request_to_json, attach_ticket_response_from_json,
+    AliasBinding, AliasListResponse, CustomDomainRecord, DeleteAliasResponse,
+    DeleteIngressRouteResponse, ENV_API_URL, ENV_RPC_URL, HealthStatus, IngressRouteRecord,
+    IssuedServiceToken, PublicQuotasResponse, RevokedServiceToken, ServiceTokenList,
+    UpsertIngressRouteRequest, attach_ticket_request_to_json, attach_ticket_response_from_json,
     validate_path_segment,
 };
 
 pub use admin::AdminClient;
 pub use config::{
     ClientConfig, read_api_key_file, resolve_api_key_from_env, resolve_api_key_with,
-    resolve_api_url_from_env, resolve_api_url_with,
+    resolve_api_url_from_env, resolve_api_url_with, resolve_internal_url_from_env,
+    resolve_internal_url_with,
 };
 pub(crate) use errors::ensure_success;
 pub use sandboxes::Sandbox;
@@ -37,8 +41,8 @@ struct ClientInner {
     rpc: Option<RpcTransport>,
 }
 
-/// Typed synchronous client for the rvisor API: `RVRP` for the sandbox lifecycle when
-/// configured, HTTP/1.1 for everything else.
+/// Typed synchronous client for the public rvisor `/v1/*` API: `RVRP` for the sandbox
+/// lifecycle when configured, HTTP/1.1 for everything else.
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<ClientInner>,
@@ -109,7 +113,10 @@ impl Client {
         Sandbox::new(self, id)
     }
 
-    /// Access operator and admin APIs using this client's transport and credentials.
+    /// Access operator and admin `/internal/v1/*` APIs using this client's transport and credentials.
+    ///
+    /// Note: in production dual-listener deployments, construct [`AdminClient`] against
+    /// `RVISOR_INTERNAL_URL` via [`AdminClient::from_env`] or [`AdminClient::connect`].
     pub fn admin(&self) -> AdminClient {
         AdminClient::from_client(self.clone())
     }
@@ -185,22 +192,13 @@ impl Client {
         }
     }
 
-    /// `GET /v1/version`
-    pub fn version(&self) -> Result<VersionInfo> {
-        let path = VERSION_ENDPOINT_PATH;
+    /// `GET /v1/quotas` — fetch the authenticated workspace's clean public quota view.
+    pub fn quotas(&self) -> Result<PublicQuotasResponse> {
+        let path = "/v1/quotas";
         let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
-        let header_tag = resp
-            .header(X_RVISOR_BINARY_VERSION_HEADER)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let text = resp.body_str()?.trim();
-        if text.starts_with('{') {
-            let val = parse_json(text)?;
-            VersionInfo::from_json_value(&val, header_tag)
-        } else {
-            VersionInfo::from_text(text, header_tag)
-        }
+        let val = parse_json(resp.body_str()?.trim())?;
+        PublicQuotasResponse::from_json_value(&val)
     }
 
     /// `POST /v1/sandboxes/<id>/attach-ticket`
@@ -209,7 +207,7 @@ impl Client {
         id: JobId,
         req: &AttachTicketRequest,
     ) -> Result<AttachTicketResponse> {
-        let path = format!("/v1/sandboxes/{}/attach-ticket", id);
+        let path = format!("/v1/sandboxes/{id}/attach-ticket");
         let payload = attach_ticket_request_to_json(req).to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -272,6 +270,243 @@ impl Client {
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         DeleteAliasResponse::from_json_value(&val)
+    }
+
+    // ------------------------------------------------------------------
+    // Public Ingress Routes, Custom Domains, ACME & Certificates (/v1/ingress/*)
+    // ------------------------------------------------------------------
+
+    /// `POST /v1/ingress/routes` — upsert a shared-address ingress route.
+    pub fn upsert_ingress_route(
+        &self,
+        req: &UpsertIngressRouteRequest,
+    ) -> Result<IngressRouteRecord> {
+        let path = "/v1/ingress/routes";
+        let payload = req.to_json_value()?.to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(path, &resp, &[200, 201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        IngressRouteRecord::from_json_value(&val)
+    }
+
+    /// `DELETE /v1/ingress/routes?host=<hostname>` — delete an ingress route.
+    pub fn delete_ingress_route(&self, hostname: &str) -> Result<DeleteIngressRouteResponse> {
+        let host = validate_path_segment(hostname, "hostname")?;
+        let path = format!("/v1/ingress/routes?host={host}");
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        DeleteIngressRouteResponse::from_json_value(&val)
+    }
+
+    /// `POST /v1/ingress/domains` — register a custom domain (returns DNS TXT verification token).
+    pub fn register_ingress_domain(&self, hostname: &str) -> Result<CustomDomainRecord> {
+        let host = validate_path_segment(hostname, "hostname")?;
+        let path = "/v1/ingress/domains";
+        let mut obj = JsonObject::new();
+        obj.insert("hostname".into(), JsonValue::from(host.as_str()));
+        let payload = JsonValue::Object(obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(path, &resp, &[200, 201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CustomDomainRecord::from_json_value(&val)
+    }
+
+    /// `GET /v1/ingress/domains/<hostname>` — inspect custom domain verification status.
+    pub fn get_ingress_domain(&self, hostname: &str) -> Result<CustomDomainRecord> {
+        let host = validate_path_segment(hostname, "hostname")?;
+        let path = format!("/v1/ingress/domains/{host}");
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CustomDomainRecord::from_json_value(&val)
+    }
+
+    /// `POST /v1/ingress/domains/<hostname>/revoke` — revoke a custom domain.
+    pub fn revoke_ingress_domain(&self, hostname: &str) -> Result<CustomDomainRecord> {
+        let host = validate_path_segment(hostname, "hostname")?;
+        let path = format!("/v1/ingress/domains/{host}/revoke");
+        let resp = self.http()?.request("POST", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CustomDomainRecord::from_json_value(&val)
+    }
+
+    /// `PUT /v1/ingress/acme/<hostname>/<token>` — publish an ACME HTTP-01 challenge response.
+    pub fn set_acme_http01(
+        &self,
+        hostname: &str,
+        token: &str,
+        key_authorization: &str,
+    ) -> Result<AcmeChallengeRecord> {
+        let host = validate_ingress_segment(hostname, "hostname")?;
+        let tok = validate_ingress_segment(token, "token")?;
+        if key_authorization.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "key_authorization must not be empty".into(),
+            ));
+        }
+        let path = format!("/v1/ingress/acme/{host}/{tok}");
+        let mut obj = JsonObject::new();
+        obj.insert(
+            "key_authorization".into(),
+            JsonValue::from(key_authorization),
+        );
+        let payload = JsonValue::Object(obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("PUT", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        AcmeChallengeRecord::from_json_value(&val)
+    }
+
+    /// `POST /v1/ingress/certs` — store an ingress TLS certificate (server assigns `cert-*`).
+    pub fn store_ingress_cert(&self, req: &StoreCertificateRequest) -> Result<CertificateMetadata> {
+        let path = "/v1/ingress/certs";
+        let payload = req.to_json_value()?.to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(path, &resp, &[200, 201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CertificateMetadata::from_json_value(&val)
+    }
+
+    /// `GET /v1/ingress/certs[?tenant_id=<id>]` — list stored ingress TLS certificate metadata.
+    pub fn list_ingress_certs(&self, tenant_id: Option<u64>) -> Result<CertificateList> {
+        let path = append_tenant_query("/v1/ingress/certs".to_owned(), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CertificateList::from_json_value(&val)
+    }
+
+    /// `GET /v1/ingress/certs/<cert_id>[?tenant_id=<id>]` — fetch metadata for one certificate (`cert-*`).
+    pub fn get_ingress_cert(
+        &self,
+        cert_id: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<CertificateMetadata> {
+        rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_CERT, cert_id)
+            .map_err(|e| Error::InvalidInput(format!("invalid cert_id `{cert_id}`: {e}")))?;
+        let path = append_tenant_query(format!("/v1/ingress/certs/{cert_id}"), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CertificateMetadata::from_json_value(&val)
+    }
+
+    // ------------------------------------------------------------------
+    // Service Bearer Tokens (/v1/services/*/tokens, /v1/service-tokens)
+    // ------------------------------------------------------------------
+
+    /// `POST /v1/services/<service_id>/tokens[?tenant_id=...]` — mint a service-scoped bearer token.
+    pub fn issue_service_token(
+        &self,
+        service_id: &str,
+        label: Option<&str>,
+        tenant_id: Option<u64>,
+    ) -> Result<IssuedServiceToken> {
+        let sid = validate_path_segment(service_id, "service_id")?;
+        let path = append_tenant_query(format!("/v1/services/{sid}/tokens"), tenant_id)?;
+        let mut obj = JsonObject::new();
+        if let Some(l) = label {
+            obj.insert("label".into(), JsonValue::from(l));
+        }
+        let payload = JsonValue::Object(obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        IssuedServiceToken::from_json_value(&val)
+    }
+
+    /// `GET /v1/services/<service_id>/tokens[?tenant_id=...]` — list service-scoped bearer tokens.
+    pub fn list_service_tokens(
+        &self,
+        service_id: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<ServiceTokenList> {
+        let sid = validate_path_segment(service_id, "service_id")?;
+        let path = append_tenant_query(format!("/v1/services/{sid}/tokens"), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        ServiceTokenList::from_json_value(&val)
+    }
+
+    /// `DELETE /v1/services/<service_id>/tokens/<token_id>[?tenant_id=...]` — revoke one service token.
+    pub fn revoke_service_token(
+        &self,
+        service_id: &str,
+        token_id: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<RevokedServiceToken> {
+        let sid = validate_path_segment(service_id, "service_id")?;
+        let tid = validate_path_segment(token_id, "token_id")?;
+        let path = append_tenant_query(format!("/v1/services/{sid}/tokens/{tid}"), tenant_id)?;
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        RevokedServiceToken::from_json_value(&val)
+    }
+
+    /// `POST /v1/service-tokens[?tenant_id=...]` — mint a workspace-scoped bearer token.
+    pub fn issue_workspace_service_token(
+        &self,
+        label: Option<&str>,
+        tenant_id: Option<u64>,
+    ) -> Result<IssuedServiceToken> {
+        let path = append_tenant_query("/v1/service-tokens".to_owned(), tenant_id)?;
+        let mut obj = JsonObject::new();
+        if let Some(l) = label {
+            obj.insert("label".into(), JsonValue::from(l));
+        }
+        let payload = JsonValue::Object(obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        IssuedServiceToken::from_json_value(&val)
+    }
+
+    /// `GET /v1/service-tokens[?tenant_id=...]` — list workspace-scoped bearer tokens.
+    pub fn list_workspace_service_tokens(
+        &self,
+        tenant_id: Option<u64>,
+    ) -> Result<ServiceTokenList> {
+        let path = append_tenant_query("/v1/service-tokens".to_owned(), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        ServiceTokenList::from_json_value(&val)
+    }
+
+    /// `DELETE /v1/service-tokens/<token_id>[?tenant_id=...]` — revoke one workspace token.
+    pub fn revoke_workspace_service_token(
+        &self,
+        token_id: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<RevokedServiceToken> {
+        let tid = validate_path_segment(token_id, "token_id")?;
+        let path = append_tenant_query(format!("/v1/service-tokens/{tid}"), tenant_id)?;
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        RevokedServiceToken::from_json_value(&val)
     }
 }
 

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Unit, mock-HTTP, and live (`rvisor-infra-api`) integration tests for `/v1/workflows` CRUD,
-//! durable step-state runs, tenant isolation, and `/v1/internal/workflows` admin discovery.
+//! durable step-state runs, tenant isolation, and `/internal/v1/workflows` admin discovery.
 
 mod common;
 use common::parse_json;
@@ -16,16 +16,17 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    ClaimWorkflowRunnerRequest, Client, ClientConfig, CreateTenantRequest, CreateWorkflowRequest,
-    DeleteWorkflowResponse, Error, JobId, JobRuntime, JobTier, MAX_DESCRIPTION_LEN,
-    MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN, MAX_STEP_ERROR_LEN,
-    MAX_STEP_KEY_LEN, MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES, MAX_WORKFLOW_TIMEOUT_MS,
-    PatchWorkflowRequest, RecordWorkflowStepRequest, StartWorkflowRunRequest, WorkflowDefinition,
-    WorkflowListResponse, WorkflowRun, WorkflowRunListResponse, WorkflowRunStatus,
-    WorkflowStepCheckpointResponse, WorkflowStepRecord, WorkflowStepStatus, job_runtime_str,
-    parse_job_runtime, validate_description, validate_entry_function, validate_idempotency_key,
-    validate_output_digest, validate_run_id, validate_step_error, validate_step_key,
-    validate_workflow_name, validate_workflow_retries, validate_workflow_timeout_ms,
+    AdminClient, ClaimWorkflowRunnerRequest, Client, ClientConfig, CreateTenantRequest,
+    CreateWorkflowRequest, DeleteWorkflowResponse, Error, JobId, JobRuntime, JobTier,
+    MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN,
+    MAX_STEP_ERROR_LEN, MAX_STEP_KEY_LEN, MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES,
+    MAX_WORKFLOW_TIMEOUT_MS, PatchWorkflowRequest, RecordWorkflowStepRequest,
+    StartWorkflowRunRequest, WorkflowDefinition, WorkflowListResponse, WorkflowRun,
+    WorkflowRunListResponse, WorkflowRunStatus, WorkflowStepCheckpointResponse, WorkflowStepRecord,
+    WorkflowStepStatus, job_runtime_str, parse_job_runtime, validate_description,
+    validate_entry_function, validate_idempotency_key, validate_output_digest, validate_run_id,
+    validate_step_error, validate_step_key, validate_workflow_name, validate_workflow_retries,
+    validate_workflow_timeout_ms,
 };
 
 // ---------------------------------------------------------------------------
@@ -342,6 +343,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
 
     // Response JSON round-trips
     let def = WorkflowDefinition {
+        id: "wf-00000000000000000001".into(),
         tenant_id: 10,
         name: "etl".into(),
         generation: 1,
@@ -372,9 +374,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
 
     let del = DeleteWorkflowResponse {
         deleted: true,
-        tenant_id: 10,
-        name: "etl".into(),
-        cancelled_runs: 2,
+        id: "wf-00000000000000000001".into(),
     };
     assert_eq!(
         DeleteWorkflowResponse::from_json_str(&del.to_json_string()).unwrap(),
@@ -499,12 +499,13 @@ fn mock_server_verifies_idempotency_header_and_routes() {
     assert!(reqs[0].body.contains(r#""idempotency_key":"k-1""#));
 
     // tenant_id=0 rejected before hitting network
+    let admin = AdminClient::new(ClientConfig::new(srv.url()).with_api_key("tok")).unwrap();
     assert!(matches!(
         client.list_workflows(Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.admin().list_internal_workflows(Some(0)),
+        admin.list_internal_workflows(Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert_eq!(srv.requests().len(), 1);
@@ -525,7 +526,7 @@ fn mock_server_verifies_claim_runner_and_step_job_id() {
 
     let srv = MockServer::start(
         move |req| match (req.method.as_str(), req.target.as_str()) {
-            ("POST", "/v1/workflows/pipe/runs/wfr-0000000000000001/runner") => {
+            ("POST", "/internal/v1/workflows/pipe/runs/wfr-0000000000000001/runner") => {
                 if req.body.contains(r#""attempt":1"#) {
                     (200, "OK", runner_resp.clone())
                 } else {
@@ -536,18 +537,18 @@ fn mock_server_verifies_claim_runner_and_step_job_id() {
                     )
                 }
             }
-            ("POST", "/v1/workflows/pipe/runs/wfr-0000000000000001/steps/extract") => {
+            ("POST", "/internal/v1/workflows/pipe/runs/wfr-0000000000000001/steps/extract") => {
                 (200, "OK", step_resp.clone())
             }
             _ => (404, "Not Found", r#"{"error":"not_found"}"#.to_owned()),
         },
     );
 
-    let client = Client::new(ClientConfig::new(srv.url()).with_api_key("tok")).unwrap();
+    let admin = AdminClient::new(ClientConfig::new(srv.url()).with_api_key("tok")).unwrap();
 
     // Client-side validation rejects invalid inputs before hitting the network.
     assert!(matches!(
-        client.claim_workflow_runner(
+        admin.claim_workflow_runner(
             "../bad",
             "wfr-0000000000000001",
             &ClaimWorkflowRunnerRequest::new(runner_job, 1),
@@ -555,7 +556,7 @@ fn mock_server_verifies_claim_runner_and_step_job_id() {
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.claim_workflow_runner(
+        admin.claim_workflow_runner(
             "pipe",
             "..",
             &ClaimWorkflowRunnerRequest::new(runner_job, 1),
@@ -563,7 +564,7 @@ fn mock_server_verifies_claim_runner_and_step_job_id() {
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.claim_workflow_runner(
+        admin.claim_workflow_runner(
             "pipe",
             "wfr-0000000000000001",
             &ClaimWorkflowRunnerRequest::new(runner_job, 0),
@@ -572,7 +573,7 @@ fn mock_server_verifies_claim_runner_and_step_job_id() {
     ));
     assert_eq!(srv.requests().len(), 0);
 
-    let claimed = client
+    let claimed = admin
         .claim_workflow_runner(
             "pipe",
             "wfr-0000000000000001",
@@ -584,7 +585,7 @@ fn mock_server_verifies_claim_runner_and_step_job_id() {
 
     // 409 propagates as HttpStatus { status: 409, .. }.
     assert!(matches!(
-        client.claim_workflow_runner(
+        admin.claim_workflow_runner(
             "pipe",
             "wfr-0000000000000001",
             &ClaimWorkflowRunnerRequest::new(runner_job, 2),
@@ -592,7 +593,7 @@ fn mock_server_verifies_claim_runner_and_step_job_id() {
         Err(Error::HttpStatus { status: 409, .. })
     ));
 
-    let ckpt = client
+    let ckpt = admin
         .record_workflow_step(
             "pipe",
             "wfr-0000000000000001",
@@ -619,6 +620,7 @@ const ADMIN_KEY: &str = "rvk_sdk_workflows_admin";
 struct LiveApi {
     child: Child,
     http: String,
+    internal_http: String,
     _dir: tempfile::TempDir,
 }
 
@@ -654,15 +656,21 @@ fn start_live_api() -> Option<LiveApi> {
     };
     let dir = common::tempdir("rvisor-sdk-workflows-live-");
     let mut cmd = Command::new(bin);
-    cmd.args(["--listen", "127.0.0.1:0"])
-        .arg("--state-dir")
-        .arg(dir.path().join("state"))
-        .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args([
+        "--listen",
+        "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
+    ])
+    .arg("--state-dir")
+    .arg(dir.path().join("state"))
+    .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
     let mut api = LiveApi {
         child: cmd.spawn().expect("spawn rvisor-infra-api"),
         http: String::new(),
+        internal_http: String::new(),
         _dir: dir,
     };
     let stdout = api.child.stdout.take().unwrap();
@@ -675,15 +683,19 @@ fn start_live_api() -> Option<LiveApi> {
         }
     });
     let mut http = None;
-    while http.is_none() {
+    let mut internal_http = None;
+    while http.is_none() || internal_http.is_none() {
         let line = rx
             .recv_timeout(Duration::from_secs(15))
             .expect("rvisor-infra-api did not report its listening address");
         if let Some(a) = line.strip_prefix("listening=") {
             http = Some(a.to_owned());
+        } else if let Some(a) = line.strip_prefix("internal_listen=") {
+            internal_http = Some(a.to_owned());
         }
     }
     api.http = format!("http://{}", http.unwrap());
+    api.internal_http = format!("http://{}", internal_http.unwrap());
     Some(api)
 }
 
@@ -694,25 +706,27 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
     };
 
     let unauth = Client::new(ClientConfig::new(&api.http)).unwrap();
+    let unauth_internal = AdminClient::new(ClientConfig::new(&api.internal_http)).unwrap();
     let admin = Client::new(ClientConfig::new(&api.http).with_api_key(ADMIN_KEY)).unwrap();
+    let admin_internal =
+        AdminClient::new(ClientConfig::new(&api.internal_http).with_api_key(ADMIN_KEY)).unwrap();
 
     // Create two tenants with API keys.
     let mut t1_req = CreateTenantRequest::new(101);
     t1_req.name = Some("wf-tenant-a".into());
     t1_req.issue_key = true;
-    let t1 = admin
-        .admin()
+    let t1 = admin_internal
         .create_tenant(&t1_req)
         .expect("create tenant A");
-    let client_a =
-        Client::new(ClientConfig::new(&api.http).with_api_key(t1.api_key.expect("tenant A key")))
-            .unwrap();
+    let key_a = t1.api_key.expect("tenant A key");
+    let client_a = Client::new(ClientConfig::new(&api.http).with_api_key(&key_a)).unwrap();
+    let internal_a =
+        AdminClient::new(ClientConfig::new(&api.internal_http).with_api_key(&key_a)).unwrap();
 
     let mut t2_req = CreateTenantRequest::new(202);
     t2_req.name = Some("wf-tenant-b".into());
     t2_req.issue_key = true;
-    let t2 = admin
-        .admin()
+    let t2 = admin_internal
         .create_tenant(&t2_req)
         .expect("create tenant B");
     let client_b =
@@ -725,7 +739,7 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
         Err(Error::HttpStatus { status: 401, .. })
     ));
     assert!(matches!(
-        unauth.admin().list_internal_workflows(None),
+        unauth_internal.list_internal_workflows(None),
         Err(Error::HttpStatus { status: 401, .. })
     ));
 
@@ -825,22 +839,22 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
     let runner_b = JobId::new(1, 1002);
     let step_job = JobId::new(1, 2001);
 
-    let claimed_a1 = client_a
+    let claimed_a1 = admin_internal
         .claim_workflow_runner(
             "nightly-etl",
             &run1.run_id,
-            &ClaimWorkflowRunnerRequest::new(runner_a, 1),
+            &ClaimWorkflowRunnerRequest::new(runner_a, 1).tenant_id(101),
         )
         .expect("claim runner attempt 1");
     assert_eq!(claimed_a1.runner_job_id, Some(runner_a));
     assert_eq!(claimed_a1.runner_attempt, 1);
 
     // Idempotent retry by the same runner at the same attempt succeeds.
-    let claimed_a1_retry = client_a
+    let claimed_a1_retry = admin_internal
         .claim_workflow_runner(
             "nightly-etl",
             &run1.run_id,
-            &ClaimWorkflowRunnerRequest::new(runner_a, 1),
+            &ClaimWorkflowRunnerRequest::new(runner_a, 1).tenant_id(101),
         )
         .expect("idempotent claim runner retry");
     assert_eq!(claimed_a1_retry.runner_job_id, Some(runner_a));
@@ -848,20 +862,20 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
 
     // Different runner at same attempt -> 409 runner_conflict.
     assert!(matches!(
-        client_a.claim_workflow_runner(
+        admin_internal.claim_workflow_runner(
             "nightly-etl",
             &run1.run_id,
-            &ClaimWorkflowRunnerRequest::new(runner_b, 1),
+            &ClaimWorkflowRunnerRequest::new(runner_b, 1).tenant_id(101),
         ),
         Err(Error::HttpStatus { status: 409, .. })
     ));
 
     // Takeover by runner_b at attempt 2 succeeds.
-    let claimed_b2 = client_a
+    let claimed_b2 = admin_internal
         .claim_workflow_runner(
             "nightly-etl",
             &run1.run_id,
-            &ClaimWorkflowRunnerRequest::new(runner_b, 2),
+            &ClaimWorkflowRunnerRequest::new(runner_b, 2).tenant_id(101),
         )
         .expect("claim runner takeover attempt 2");
     assert_eq!(claimed_b2.runner_job_id, Some(runner_b));
@@ -869,41 +883,45 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
 
     // Stale attempt 1 from runner_a -> 409 stale_runner_attempt.
     assert!(matches!(
-        client_a.claim_workflow_runner(
+        admin_internal.claim_workflow_runner(
             "nightly-etl",
             &run1.run_id,
-            &ClaimWorkflowRunnerRequest::new(runner_a, 1),
+            &ClaimWorkflowRunnerRequest::new(runner_a, 1).tenant_id(101),
         ),
         Err(Error::HttpStatus { status: 409, .. })
     ));
 
     // Record step checkpoints: pending -> running (with job_id) -> succeeded with 64-hex digest.
     let digest = "0123456789abcdef".repeat(4);
-    client_a
+    admin_internal
         .record_workflow_step(
             "nightly-etl",
             &run1.run_id,
             "extract",
-            &RecordWorkflowStepRequest::new(WorkflowStepStatus::Pending).attempt(1),
+            &RecordWorkflowStepRequest::new(WorkflowStepStatus::Pending)
+                .tenant_id(101)
+                .attempt(1),
         )
         .expect("step pending");
-    let running_ckpt = client_a
+    let running_ckpt = admin_internal
         .record_workflow_step(
             "nightly-etl",
             &run1.run_id,
             "extract",
             &RecordWorkflowStepRequest::new(WorkflowStepStatus::Running)
+                .tenant_id(101)
                 .attempt(1)
                 .job_id(step_job),
         )
         .expect("step running");
     assert_eq!(running_ckpt.step.job_id, Some(step_job));
-    let ckpt = client_a
+    let ckpt = admin_internal
         .record_workflow_step(
             "nightly-etl",
             &run1.run_id,
             "extract",
             &RecordWorkflowStepRequest::new(WorkflowStepStatus::Succeeded)
+                .tenant_id(101)
                 .attempt(1)
                 .output_digest(&digest)
                 .job_id(step_job),
@@ -917,16 +935,16 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
         .get_workflow_run("nightly-etl", &run1.run_id, None)
         .expect("get run with runner and step job_id");
     assert_eq!(fetched_run.runner_job_id, Some(runner_b));
-    assert_eq!(fetched_run.runner_attempt, 2);
     assert_eq!(fetched_run.steps[0].job_id, Some(step_job));
 
     // Complete run via final step.
-    let done = client_a
+    let done = admin_internal
         .record_workflow_step(
             "nightly-etl",
             &run1.run_id,
             "load",
             &RecordWorkflowStepRequest::new(WorkflowStepStatus::Succeeded)
+                .tenant_id(101)
                 .attempt(1)
                 .complete_run(WorkflowRunStatus::Succeeded),
         )
@@ -936,19 +954,19 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
 
     // Terminal run refuses further runner claims, step mutations & cancel (409).
     assert!(matches!(
-        client_a.claim_workflow_runner(
+        admin_internal.claim_workflow_runner(
             "nightly-etl",
             &run1.run_id,
-            &ClaimWorkflowRunnerRequest::new(runner_b, 3),
+            &ClaimWorkflowRunnerRequest::new(runner_b, 3).tenant_id(101),
         ),
         Err(Error::HttpStatus { status: 409, .. })
     ));
     assert!(matches!(
-        client_a.record_workflow_step(
+        admin_internal.record_workflow_step(
             "nightly-etl",
             &run1.run_id,
             "extra",
-            &RecordWorkflowStepRequest::new(WorkflowStepStatus::Pending),
+            &RecordWorkflowStepRequest::new(WorkflowStepStatus::Pending).tenant_id(101),
         ),
         Err(Error::HttpStatus { status: 409, .. })
     ));
@@ -988,11 +1006,11 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
         Err(Error::HttpStatus { status: 403, .. })
     ));
     assert!(matches!(
-        client_a.admin().list_internal_workflows(None),
+        internal_a.list_internal_workflows(None),
         Err(Error::HttpStatus { status: 403, .. })
     ));
 
-    // 5. Admin runtime=bare + /v1/internal/workflows discovery.
+    // 5. Admin runtime=bare + /internal/v1/workflows discovery.
     let ops_wf = admin
         .create_workflow(
             &CreateWorkflowRequest::new("ops-wf")
@@ -1004,14 +1022,12 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
     assert_eq!(ops_wf.runtime, JobRuntime::Bare);
     assert_eq!(ops_wf.tenant_id, 202);
 
-    let all_internal = admin
-        .admin()
+    let all_internal = admin_internal
         .list_internal_workflows(None)
         .expect("admin list internal workflows");
     assert_eq!(all_internal.count, 2);
 
-    let filtered_internal = admin
-        .admin()
+    let filtered_internal = admin_internal
         .list_internal_workflows(Some(202))
         .expect("admin list internal workflows filtered");
     assert_eq!(filtered_internal.count, 1);
@@ -1025,7 +1041,6 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
         .delete_workflow("nightly-etl", None)
         .expect("delete workflow");
     assert!(del.deleted);
-    assert_eq!(del.cancelled_runs, 1);
 
     // Definition is gone (404), but historical run remains queryable as cancelled.
     assert!(matches!(
@@ -1039,11 +1054,11 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
 
     // Step mutation on cancelled historical run -> 409.
     assert!(matches!(
-        client_a.record_workflow_step(
+        admin_internal.record_workflow_step(
             "nightly-etl",
             &run3.run_id,
             "extract",
-            &RecordWorkflowStepRequest::new(WorkflowStepStatus::Running),
+            &RecordWorkflowStepRequest::new(WorkflowStepStatus::Running).tenant_id(101),
         ),
         Err(Error::HttpStatus { status: 409, .. })
     ));

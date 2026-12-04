@@ -141,7 +141,7 @@ fn handle_conn(mut stream: TcpStream, requests: &Arc<Mutex<Vec<CapturedRequest>>
     });
 
     let (status, resp_body) = match (method.as_str(), path.as_str()) {
-        ("GET", "/v1/version") => (
+        ("GET", "/internal/v1/version") => (
             "200 OK",
             format!(
                 r#"{{"binary_version":{BINARY_VERSION},"binary_version_tag":"{BINARY_VERSION_TAG}","protocol_version":1,"record_version":2}}"#
@@ -259,7 +259,7 @@ fn cli_version_subcommand_json_and_human() {
     let reqs = srv.take_requests();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].method, "GET");
-    assert_eq!(reqs[0].path, "/v1/version");
+    assert_eq!(reqs[0].path, "/internal/v1/version");
 }
 
 #[test]

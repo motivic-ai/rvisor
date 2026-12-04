@@ -37,6 +37,8 @@ pub struct LocalStack {
     pub(super) edge: Option<LocalEdge>,
     api_addr: SocketAddr,
     pub(super) api_url: String,
+    internal_api_addr: Option<SocketAddr>,
+    pub(super) internal_api_url: Option<String>,
     rpc_addr: Option<SocketAddr>,
     pub(super) rpc_url: Option<String>,
     data_addr: Option<SocketAddr>,
@@ -146,10 +148,14 @@ impl LocalStack {
                 Ok(real_parts) => {
                     let rpc_url = real_parts.rpc_url();
                     let data_url = real_parts.data_addr.map(|a| a.to_string());
+                    let internal_api_url =
+                        real_parts.internal_api_addr.map(|a| format!("http://{a}"));
                     Self {
                         edge: real_parts.edge,
                         api_addr: real_parts.api_addr,
                         api_url: format!("http://{}", real_parts.api_addr),
+                        internal_api_addr: real_parts.internal_api_addr,
+                        internal_api_url,
                         rpc_addr: real_parts.rpc_addr,
                         rpc_url,
                         data_addr: real_parts.data_addr,
@@ -244,8 +250,9 @@ impl LocalStack {
             }
             if let Some(ref guest) = stack.guest {
                 content.push_str(&format!(
-                    "RVISOR_SPEC_DIGEST={}\n",
-                    hex_encode(&guest.spec_digest)
+                    "RVISOR_SPEC_DIGEST={}\nRVISOR_IMAGE_ID={}\n",
+                    hex_encode(&guest.spec_digest),
+                    hex_encode(&guest.image_id)
                 ));
             }
             if let Some(ref shell) = stack.shell_guest {
@@ -269,6 +276,14 @@ impl LocalStack {
 
     pub fn api_url(&self) -> &str {
         &self.api_url
+    }
+
+    pub fn internal_api_addr(&self) -> Option<SocketAddr> {
+        self.internal_api_addr
+    }
+
+    pub fn internal_api_url(&self) -> Option<&str> {
+        self.internal_api_url.as_deref()
     }
 
     /// `rvrp://` endpoint of `rvisor-infra-api --rpc-listen` (real direct mode only).
@@ -377,6 +392,9 @@ impl LocalStack {
             );
         }
         let mut lines = format!("RVISOR_API_URL={}\n", self.api_url);
+        if let Some(ref internal_url) = self.internal_api_url {
+            lines.push_str(&format!("RVISOR_INTERNAL_URL={internal_url}\n"));
+        }
         if let Some(ref rpc_url) = self.rpc_url {
             lines.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
         }
@@ -529,7 +547,9 @@ impl LocalStack {
         Ok(Self {
             edge: None,
             api_addr,
-            api_url,
+            api_url: api_url.clone(),
+            internal_api_addr: Some(api_addr),
+            internal_api_url: Some(api_url),
             rpc_addr: None,
             rpc_url: None,
             data_addr: None,
@@ -563,10 +583,13 @@ impl LocalStack {
         let parts = start_real_components(opts, &state_dir, shutdown)?;
         let rpc_url = parts.rpc_url();
         let data_url = parts.data_addr.map(|a| a.to_string());
+        let internal_api_url = parts.internal_api_addr.map(|a| format!("http://{a}"));
         Ok(Self {
             edge: parts.edge,
             api_addr: parts.api_addr,
             api_url: format!("http://{}", parts.api_addr),
+            internal_api_addr: parts.internal_api_addr,
+            internal_api_url,
             rpc_addr: parts.rpc_addr,
             rpc_url,
             data_addr: parts.data_addr,
@@ -608,6 +631,7 @@ impl LocalStack {
 pub(super) struct RealParts {
     pub(super) edge: Option<LocalEdge>,
     pub(super) api_addr: SocketAddr,
+    pub(super) internal_api_addr: Option<SocketAddr>,
     pub(super) rpc_addr: Option<SocketAddr>,
     pub(super) data_addr: Option<SocketAddr>,
     pub(super) data_socket: Option<PathBuf>,
@@ -692,6 +716,7 @@ pub(super) fn start_real_components(
 
         wait_for_health(
             spec.api_addr,
+            None,
             &mut children,
             opts.startup_timeout,
             opts.api_key.as_deref(),
@@ -701,6 +726,7 @@ pub(super) fn start_real_components(
         return Ok(RealParts {
             edge: None,
             api_addr: spec.api_addr,
+            internal_api_addr: None,
             rpc_addr: None,
             data_addr: None,
             data_socket: None,
@@ -748,6 +774,7 @@ pub(super) fn start_real_components(
         let mut children = vec![child];
         wait_for_health(
             api_addr,
+            None,
             &mut children,
             opts.startup_timeout,
             opts.api_key.as_deref(),
@@ -757,6 +784,7 @@ pub(super) fn start_real_components(
         return Ok(RealParts {
             edge: None,
             api_addr,
+            internal_api_addr: None,
             rpc_addr: None,
             data_addr: None,
             data_socket: None,
@@ -837,7 +865,8 @@ pub(super) fn start_real_components(
 
     let sched_addr_file = state_dir.join("sched.addr");
     let api_addr_file = state_dir.join("api.addr");
-    for path in [&sched_addr_file, &api_addr_file] {
+    let api_internal_addr_file = state_dir.join("api-internal.addr");
+    for path in [&sched_addr_file, &api_addr_file, &api_internal_addr_file] {
         if let Err(e) = fs::remove_file(path)
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -883,6 +912,7 @@ pub(super) fn start_real_components(
         sched_addr,
         &api_state,
         &api_addr_file,
+        &api_internal_addr_file,
         peer_key_file.as_deref(),
         api_blob_dir,
         shell_guest.as_ref(),
@@ -898,6 +928,14 @@ pub(super) fn start_real_components(
         shutdown,
     )?;
     let api_addr = client_addr_for_bind(bound_api_addr);
+    let bound_internal_addr = wait_for_addr_or_stdout(
+        &api_internal_addr_file,
+        &mut api_child,
+        "rvisor-infra-api",
+        opts.startup_timeout,
+        shutdown,
+    )?;
+    let internal_api_addr = client_addr_for_bind(bound_internal_addr);
     let rpc_addr = wait_for_rpc_listen(&mut api_child, opts.startup_timeout, shutdown)?
         .map(client_addr_for_bind);
 
@@ -908,7 +946,7 @@ pub(super) fn start_real_components(
         let (edge, child) = start_edge(
             opts,
             state_dir,
-            api_addr,
+            internal_api_addr,
             sched_addr.port(),
             secrets.path(),
             shutdown,
@@ -1059,6 +1097,7 @@ pub(super) fn start_real_components(
     };
     wait_for_health(
         api_addr,
+        Some(internal_api_addr),
         &mut children,
         opts.startup_timeout,
         opts.api_key.as_deref(),
@@ -1073,6 +1112,7 @@ pub(super) fn start_real_components(
     Ok(RealParts {
         edge,
         api_addr,
+        internal_api_addr: Some(internal_api_addr),
         rpc_addr,
         data_addr,
         data_socket,

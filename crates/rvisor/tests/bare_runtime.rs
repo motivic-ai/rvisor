@@ -304,8 +304,6 @@ fn cli_vivid_runtime_hits_sim_501_and_is_rejected_for_functions_and_workflows() 
             "function",
             "create",
             "fn-vivid",
-            "--queue-object-id",
-            "1",
             "--image",
             "alpine:latest",
             "--runtime",

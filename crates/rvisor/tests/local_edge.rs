@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor::local::{DEFAULT_GUEST, TempDirGuard};
-use rvisor_sdk::{Client, ClientConfig, CreateSandboxRequest, JobId, WaitOptions};
+use rvisor_sdk::{AdminClient, Client, ClientConfig, CreateSandboxRequest, JobId, WaitOptions};
 
 const TEST: &str = "local_edge_routes_to_sandbox";
 const WAIT: Duration = Duration::from_secs(15);
@@ -245,8 +245,10 @@ fn local_edge_routes_to_sandbox() {
     let env: BTreeMap<_, _> = env.lines().filter_map(|s| s.split_once('=')).collect();
     let key = fs::read_to_string(env["RVISOR_API_KEY_FILE"]).unwrap();
     let api = env["RVISOR_API_URL"];
+    let internal_api = env["RVISOR_INTERNAL_URL"];
     let client = Client::new(ClientConfig::new(api).with_api_key(key.trim())).unwrap();
-    assert_eq!(client.admin().list_workers().unwrap().len(), 1);
+    let admin = AdminClient::new(ClientConfig::new(internal_api).with_api_key(key.trim())).unwrap();
+    assert_eq!(admin.list_workers().unwrap().len(), 1);
 
     let pids: Vec<_> = fs::read_to_string(&pid_file)
         .unwrap()
@@ -327,16 +329,16 @@ fn local_edge_routes_to_sandbox() {
     let job = client
         .create_sandbox(
             &CreateSandboxRequest::new()
-                .with_spec_digest(rvisor_sdk::parse_digest(env["RVISOR_SPEC_DIGEST"]).unwrap())
-                .with_image_digest(rvisor_sdk::parse_digest(env["RVISOR_IMAGE_DIGEST"]).unwrap())
-                .with_wait_ready(true),
+                .with_image(env["RVISOR_IMAGE_ID"])
+                .with_command(vec![DEFAULT_GUEST.to_owned()])
+                .with_wait(true),
         )
         .unwrap()
         .job_id;
     let mut guest_guard = Guest(&client, Some(job));
     let deadline = Instant::now() + WAIT;
     let port: u16 = loop {
-        let out = client.sandbox_output(job, 0).unwrap();
+        let out = client.sandbox_logs(job, 0).unwrap();
         let output = String::from_utf8_lossy(&out.data);
         if let Some(port) = output
             .split_inclusive('\n')
@@ -374,7 +376,7 @@ fn local_edge_routes_to_sandbox() {
     );
     let host = "web.apps.rvisor.local";
     let body = format!(
-        r#"{{"hostname":"{host}","tenant_id":1,"target":{{"kind":"replica_pool","service_id":"web","auth_mode":"public","replicas":[{{"job_id":"{job}","endpoint":"[{ip}]:{port}"}}]}}}}"#
+        r#"{{"hostname":"{host}","tenant_id":1,"target":{{"kind":"replica_pool","service_id":"web","auth":"public","replicas":[{{"job_id":"{job}","endpoint":"[{ip}]:{port}"}}]}}}}"#
     );
     let api = api.strip_prefix("http://").unwrap().parse().unwrap();
     let (code, detail) = http(

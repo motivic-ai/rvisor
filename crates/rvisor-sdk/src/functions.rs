@@ -2,7 +2,7 @@ use rvisor_protocol::{JobRuntime, JobTier};
 
 use crate::client::{AdminClient, Client, append_tenant_query_allow_zero, ensure_success};
 use crate::error::{Error, Result};
-use crate::json::{JsonObject, JsonValue, parse_json};
+use crate::json::{JsonNumber, JsonObject, JsonValue, parse_json};
 use crate::types::{
     job_runtime_str, job_tier_str, parse_job_runtime, parse_job_tier, validate_path_segment,
 };
@@ -99,31 +99,22 @@ fn parse_non_empty_string_field(obj: &JsonObject, key: &str, ctx: &str) -> Resul
     Ok(s.to_owned())
 }
 
-fn require_public_function_pool(pool: FunctionPool) -> Result<FunctionPool> {
-    if pool.next_revision.is_none() || pool.revisions.is_none() {
-        return Err(Error::Protocol(
-            "public function pool response missing `next_revision` or `revisions`".into(),
-        ));
+fn parse_f64_field(obj: &JsonObject, key: &str, ctx: &str) -> Result<f64> {
+    match obj.get(key) {
+        Some(JsonValue::Number(JsonNumber::Float(f))) if f.is_finite() && *f > 0.0 => Ok(*f),
+        Some(JsonValue::Number(JsonNumber::Uint(n))) if *n > 0 => Ok(*n as f64),
+        Some(JsonValue::Number(JsonNumber::Int(n))) if *n > 0 => Ok(*n as f64),
+        _ => Err(Error::Protocol(format!(
+            "missing or invalid positive `{key}` in {ctx}"
+        ))),
     }
-    Ok(pool)
-}
-
-fn require_internal_function_pool(pool: &FunctionPool) -> Result<()> {
-    if pool.current.is_none() {
-        return Err(Error::Protocol(
-            "internal function pool row missing `current`".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// Retained revision entry embedded in [`FunctionPool::revisions`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionRevision {
     pub revision: u64,
-    pub queue_object_id: u64,
     pub image: Option<String>,
-    pub spec_digest: Option<String>,
     pub created_at_unix_ms: u64,
     pub current: bool,
 }
@@ -137,15 +128,8 @@ impl FunctionRevision {
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("revision".into(), JsonValue::from(self.revision));
-        obj.insert(
-            "queue_object_id".into(),
-            JsonValue::from(self.queue_object_id),
-        );
         if let Some(ref image) = self.image {
             obj.insert("image".into(), JsonValue::from(image.as_str()));
-        }
-        if let Some(ref spec_digest) = self.spec_digest {
-            obj.insert("spec_digest".into(), JsonValue::from(spec_digest.as_str()));
         }
         obj.insert(
             "created_at_unix_ms".into(),
@@ -167,12 +151,7 @@ impl FunctionRevision {
             .as_object()
             .ok_or_else(|| Error::Protocol(format!("expected JSON object for {ctx}")))?;
         let revision = parse_positive_u64_field(obj, "revision", ctx)?;
-        let queue_object_id = obj
-            .get("queue_object_id")
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| Error::Protocol(format!("missing `queue_object_id` in {ctx}")))?;
         let image = parse_optional_string_field(obj, "image", ctx)?;
-        let spec_digest = parse_optional_string_field(obj, "spec_digest", ctx)?;
         let created_at_unix_ms = obj
             .get("created_at_unix_ms")
             .and_then(JsonValue::as_u64)
@@ -183,9 +162,7 @@ impl FunctionRevision {
             .ok_or_else(|| Error::Protocol(format!("missing `current` in {ctx}")))?;
         Ok(Self {
             revision,
-            queue_object_id,
             image,
-            spec_digest,
             created_at_unix_ms,
             current,
         })
@@ -254,6 +231,70 @@ impl FunctionQueueSample {
             in_flight,
             oldest_queued_age_ms,
             sampled_at_unix_ms,
+        })
+    }
+}
+
+/// Response from `POST /v1/functions/<name>/admit`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionAdmissionResponse {
+    pub revision: u64,
+    pub queue_name: String,
+    pub ready_replicas: u32,
+    pub starting_replicas: u32,
+    pub valid_for_ms: u64,
+}
+
+impl FunctionAdmissionResponse {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("revision".into(), JsonValue::from(self.revision));
+        obj.insert(
+            "queue_name".into(),
+            JsonValue::from(self.queue_name.as_str()),
+        );
+        obj.insert(
+            "ready_replicas".into(),
+            JsonValue::from(self.ready_replicas),
+        );
+        obj.insert(
+            "starting_replicas".into(),
+            JsonValue::from(self.starting_replicas),
+        );
+        obj.insert("valid_for_ms".into(), JsonValue::from(self.valid_for_ms));
+        JsonValue::Object(obj)
+    }
+
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let ctx = "function admission response";
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol(format!("expected JSON object for {ctx}")))?;
+        let revision = parse_positive_u64_field(obj, "revision", ctx)?;
+        let queue_name = parse_non_empty_string_field(obj, "queue_name", ctx)?;
+        let ready_replicas = parse_u32_field_in(obj, "ready_replicas", ctx)?;
+        let starting_replicas = parse_u32_field_in(obj, "starting_replicas", ctx)?;
+        let valid_for_ms = obj
+            .get("valid_for_ms")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol(format!("missing `valid_for_ms` in {ctx}")))?;
+        Ok(Self {
+            revision,
+            queue_name,
+            ready_replicas,
+            starting_replicas,
+            valid_for_ms,
         })
     }
 }
@@ -362,7 +403,7 @@ impl FunctionRevisionStatus {
     }
 }
 
-/// Response from `GET /v1/functions/<name>/status`.
+/// Response from `GET /v1/functions/<name>/status` and `GET /internal/v1/functions/<name>/status`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionStatus {
     pub name: String,
@@ -460,7 +501,7 @@ impl RetireFunctionRevisionResponse {
     }
 }
 
-/// Request payload for `POST /v1/internal/functions/scale` (admin-only).
+/// Request payload for `POST /internal/v1/functions/scale` (admin-only).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScaleFunctionRequest {
     pub tenant_id: u64,
@@ -510,7 +551,7 @@ impl ScaleFunctionRequest {
     }
 }
 
-/// Response from `POST /v1/internal/functions/scale`.
+/// Response from `POST /internal/v1/functions/scale`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScaleFunctionResponse {
     pub revision: u64,
@@ -562,9 +603,284 @@ impl ScaleFunctionResponse {
     }
 }
 
-/// Function pool record returned by `/v1/functions*` and `/v1/internal/functions`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Public function pool record returned by `/v1/functions*`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct FunctionPool {
+    pub id: String,
+    pub name: String,
+    pub tenant_id: u64,
+    pub revision: u64,
+    pub image: Option<String>,
+    pub vcpus: f64,
+    pub ram_mib: u32,
+    pub tier: JobTier,
+    pub runtime: JobRuntime,
+    pub target_concurrency: u32,
+    pub max_concurrency: u32,
+    pub min_replicas: u32,
+    pub max_replicas: u32,
+    pub buffer_replicas: u32,
+    pub scaleup_window_ms: u64,
+    pub scaledown_window_ms: u64,
+    pub stale_after_ms: u64,
+    pub queue_age_target_ms: Option<u64>,
+    pub max_queued: Option<u32>,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+    pub revisions: Vec<FunctionRevision>,
+}
+
+impl FunctionPool {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("id".into(), JsonValue::from(self.id.as_str()));
+        obj.insert("name".into(), JsonValue::from(self.name.as_str()));
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert("revision".into(), JsonValue::from(self.revision));
+        if let Some(ref image) = self.image {
+            obj.insert("image".into(), JsonValue::from(image.as_str()));
+        }
+        obj.insert(
+            "vcpus".into(),
+            JsonValue::Number(JsonNumber::Float(self.vcpus)),
+        );
+        obj.insert("ram_mib".into(), JsonValue::from(self.ram_mib));
+        obj.insert("tier".into(), JsonValue::from(job_tier_str(self.tier)));
+        obj.insert(
+            "runtime".into(),
+            JsonValue::from(job_runtime_str(self.runtime)),
+        );
+        obj.insert(
+            "target_concurrency".into(),
+            JsonValue::from(self.target_concurrency),
+        );
+        obj.insert(
+            "max_concurrency".into(),
+            JsonValue::from(self.max_concurrency),
+        );
+        obj.insert("min_replicas".into(), JsonValue::from(self.min_replicas));
+        obj.insert("max_replicas".into(), JsonValue::from(self.max_replicas));
+        obj.insert(
+            "buffer_replicas".into(),
+            JsonValue::from(self.buffer_replicas),
+        );
+        obj.insert(
+            "scaleup_window_ms".into(),
+            JsonValue::from(self.scaleup_window_ms),
+        );
+        obj.insert(
+            "scaledown_window_ms".into(),
+            JsonValue::from(self.scaledown_window_ms),
+        );
+        obj.insert(
+            "stale_after_ms".into(),
+            JsonValue::from(self.stale_after_ms),
+        );
+        if let Some(ms) = self.queue_age_target_ms {
+            obj.insert("queue_age_target_ms".into(), JsonValue::from(ms));
+        }
+        if let Some(mq) = self.max_queued {
+            obj.insert("max_queued".into(), JsonValue::from(mq));
+        }
+        obj.insert(
+            "created_at_unix_ms".into(),
+            JsonValue::from(self.created_at_unix_ms),
+        );
+        obj.insert(
+            "updated_at_unix_ms".into(),
+            JsonValue::from(self.updated_at_unix_ms),
+        );
+        obj.insert(
+            "revisions".into(),
+            JsonValue::Array(
+                self.revisions
+                    .iter()
+                    .map(FunctionRevision::to_json_value)
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(obj)
+    }
+
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let ctx = "function pool";
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol(format!("expected JSON object for {ctx}")))?;
+        let id = parse_non_empty_string_field(obj, "id", ctx)?;
+        let name = parse_non_empty_string_field(obj, "name", ctx)?;
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol(format!("missing `tenant_id` in {ctx}")))?;
+        let revision = parse_positive_u64_field(obj, "revision", ctx)?;
+        let image = parse_optional_string_field(obj, "image", ctx)?;
+        let vcpus = parse_f64_field(obj, "vcpus", ctx)?;
+        let ram_mib = parse_u32_field(obj, "ram_mib")?;
+        let tier_raw = obj
+            .get("tier")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol(format!("missing `tier` in {ctx}")))?;
+        let tier = parse_job_tier(tier_raw)
+            .map_err(|_| Error::Protocol(format!("unknown `tier` `{tier_raw}` in {ctx}")))?;
+        let runtime_raw = obj
+            .get("runtime")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol(format!("missing `runtime` in {ctx}")))?;
+        let runtime = parse_job_runtime(runtime_raw)
+            .map_err(|_| Error::Protocol(format!("unknown `runtime` `{runtime_raw}` in {ctx}")))?;
+        if runtime == JobRuntime::Vivid {
+            return Err(Error::Protocol(
+                "unsupported `runtime` `vivid` in function pool".into(),
+            ));
+        }
+        let target_concurrency = parse_u32_field(obj, "target_concurrency")?;
+        let max_concurrency = parse_u32_field(obj, "max_concurrency")?;
+        if max_concurrency == 0 {
+            return Err(Error::Protocol(
+                "`max_concurrency` must be >= 1 in function pool".into(),
+            ));
+        }
+        let min_replicas = parse_u32_field(obj, "min_replicas")?;
+        let max_replicas = parse_u32_field(obj, "max_replicas")?;
+        let buffer_replicas = parse_u32_field(obj, "buffer_replicas")?;
+        let scaleup_window_ms = obj
+            .get("scaleup_window_ms")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol(format!("missing `scaleup_window_ms` in {ctx}")))?;
+        let scaledown_window_ms = obj
+            .get("scaledown_window_ms")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol(format!("missing `scaledown_window_ms` in {ctx}")))?;
+        let stale_after_ms = obj
+            .get("stale_after_ms")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol(format!("missing `stale_after_ms` in {ctx}")))?;
+        let queue_age_target_ms = match obj.get("queue_age_target_ms") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                Error::Protocol(
+                    "expected non-negative integer `queue_age_target_ms` in function pool".into(),
+                )
+            })?),
+        };
+        let max_queued = match obj.get("max_queued") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => {
+                let raw = v.as_u64().ok_or_else(|| {
+                    Error::Protocol(
+                        "expected non-negative integer `max_queued` in function pool".into(),
+                    )
+                })?;
+                Some(u32::try_from(raw).map_err(|_| {
+                    Error::Protocol(format!("`max_queued` value {raw} exceeds u32 range"))
+                })?)
+            }
+        };
+        let created_at_unix_ms = obj
+            .get("created_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol(format!("missing `created_at_unix_ms` in {ctx}")))?;
+        let updated_at_unix_ms = obj
+            .get("updated_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol(format!("missing `updated_at_unix_ms` in {ctx}")))?;
+        let revisions = obj
+            .get("revisions")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| Error::Protocol(format!("missing `revisions` array in {ctx}")))?
+            .iter()
+            .map(FunctionRevision::from_json_value)
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(Self {
+            id,
+            name,
+            tenant_id,
+            revision,
+            image,
+            vcpus,
+            ram_mib,
+            tier,
+            runtime,
+            target_concurrency,
+            max_concurrency,
+            min_replicas,
+            max_replicas,
+            buffer_replicas,
+            scaleup_window_ms,
+            scaledown_window_ms,
+            stale_after_ms,
+            queue_age_target_ms,
+            max_queued,
+            created_at_unix_ms,
+            updated_at_unix_ms,
+            revisions,
+        })
+    }
+}
+
+/// Response from `GET /v1/functions`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunctionPoolList {
+    pub functions: Vec<FunctionPool>,
+}
+
+impl FunctionPoolList {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert(
+            "functions".into(),
+            JsonValue::Array(
+                self.functions
+                    .iter()
+                    .map(FunctionPool::to_json_value)
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(obj)
+    }
+
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for function pool list".into()))?;
+        let functions = obj
+            .get("functions")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| Error::Protocol("missing `functions` array".into()))?
+            .iter()
+            .map(FunctionPool::from_json_value)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { functions })
+    }
+}
+
+/// Internal per-revision function pool row returned by `GET /internal/v1/functions`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InternalFunctionPool {
     pub name: String,
     pub tenant_id: u64,
     pub revision: u64,
@@ -585,17 +901,13 @@ pub struct FunctionPool {
     pub scaledown_window_ms: u64,
     pub stale_after_ms: u64,
     pub queue_age_target_ms: Option<u64>,
+    pub max_queued: Option<u32>,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
-    /// Present on public `/v1/functions*` responses; omitted on `/v1/internal/functions`.
-    pub next_revision: Option<u64>,
-    /// Present on public `/v1/functions*` responses; omitted on `/v1/internal/functions`.
-    pub revisions: Option<Vec<FunctionRevision>>,
-    /// Present on `/v1/internal/functions` per-revision rows; omitted on `/v1/functions*`.
-    pub current: Option<bool>,
+    pub current: bool,
 }
 
-impl FunctionPool {
+impl InternalFunctionPool {
     /// Serialize this value to a JSON string.
     pub fn to_json_string(&self) -> String {
         self.to_json_value().to_json_string()
@@ -653,6 +965,9 @@ impl FunctionPool {
         if let Some(ms) = self.queue_age_target_ms {
             obj.insert("queue_age_target_ms".into(), JsonValue::from(ms));
         }
+        if let Some(mq) = self.max_queued {
+            obj.insert("max_queued".into(), JsonValue::from(mq));
+        }
         obj.insert(
             "created_at_unix_ms".into(),
             JsonValue::from(self.created_at_unix_ms),
@@ -661,18 +976,7 @@ impl FunctionPool {
             "updated_at_unix_ms".into(),
             JsonValue::from(self.updated_at_unix_ms),
         );
-        if let Some(next_rev) = self.next_revision {
-            obj.insert("next_revision".into(), JsonValue::from(next_rev));
-        }
-        if let Some(ref revs) = self.revisions {
-            obj.insert(
-                "revisions".into(),
-                JsonValue::Array(revs.iter().map(FunctionRevision::to_json_value).collect()),
-            );
-        }
-        if let Some(current) = self.current {
-            obj.insert("current".into(), JsonValue::from(current));
-        }
+        obj.insert("current".into(), JsonValue::from(self.current));
         JsonValue::Object(obj)
     }
 
@@ -683,125 +987,71 @@ impl FunctionPool {
     }
 
     pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let ctx = "internal function pool";
         let obj = val
             .as_object()
-            .ok_or_else(|| Error::Protocol("expected JSON object for function pool".into()))?;
-        let name = parse_non_empty_string_field(obj, "name", "function pool")?;
+            .ok_or_else(|| Error::Protocol(format!("expected JSON object for {ctx}")))?;
+        let name = parse_non_empty_string_field(obj, "name", ctx)?;
         let tenant_id = obj
             .get("tenant_id")
             .and_then(JsonValue::as_u64)
-            .ok_or_else(|| Error::Protocol("missing `tenant_id` in function pool".into()))?;
-        let revision = parse_positive_u64_field(obj, "revision", "function pool")?;
-        let image = parse_optional_string_field(obj, "image", "function pool")?;
-        let spec_digest = parse_optional_string_field(obj, "spec_digest", "function pool")?;
+            .ok_or_else(|| Error::Protocol(format!("missing `tenant_id` in {ctx}")))?;
+        let revision = parse_positive_u64_field(obj, "revision", ctx)?;
+        let image = parse_optional_string_field(obj, "image", ctx)?;
+        let spec_digest = parse_optional_string_field(obj, "spec_digest", ctx)?;
         let queue_object_id = obj
             .get("queue_object_id")
             .and_then(JsonValue::as_u64)
-            .ok_or_else(|| Error::Protocol("missing `queue_object_id` in function pool".into()))?;
-        let shape_class = parse_u32_field(obj, "shape_class")?;
-        let cpu_millis = parse_u32_field(obj, "cpu_millis")?;
-        let memory_mib = parse_u32_field(obj, "memory_mib")?;
+            .ok_or_else(|| Error::Protocol(format!("missing `queue_object_id` in {ctx}")))?;
+        let shape_class = parse_u32_field_in(obj, "shape_class", ctx)?;
+        let cpu_millis = parse_u32_field_in(obj, "cpu_millis", ctx)?;
+        let memory_mib = parse_u32_field_in(obj, "memory_mib", ctx)?;
         let tier_raw = obj
             .get("tier")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol("missing `tier` in function pool".into()))?;
-        let tier = parse_job_tier(tier_raw).map_err(|_| {
-            Error::Protocol(format!("unknown `tier` `{tier_raw}` in function pool"))
-        })?;
+            .ok_or_else(|| Error::Protocol(format!("missing `tier` in {ctx}")))?;
+        let tier = parse_job_tier(tier_raw)
+            .map_err(|_| Error::Protocol(format!("unknown `tier` `{tier_raw}` in {ctx}")))?;
         let runtime_raw = obj
             .get("runtime")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol("missing `runtime` in function pool".into()))?;
-        let runtime = parse_job_runtime(runtime_raw).map_err(|_| {
-            Error::Protocol(format!(
-                "unknown `runtime` `{runtime_raw}` in function pool"
-            ))
-        })?;
-        if runtime == JobRuntime::Vivid {
-            return Err(Error::Protocol(
-                "unsupported `runtime` `vivid` in function pool".into(),
-            ));
-        }
-        let target_concurrency = parse_u32_field(obj, "target_concurrency")?;
-        let max_concurrency = parse_u32_field(obj, "max_concurrency")?;
-        if max_concurrency == 0 {
-            return Err(Error::Protocol(
-                "`max_concurrency` must be >= 1 in function pool".into(),
-            ));
-        }
-        let min_replicas = parse_u32_field(obj, "min_replicas")?;
-        let max_replicas = parse_u32_field(obj, "max_replicas")?;
-        let buffer_replicas = parse_u32_field(obj, "buffer_replicas")?;
+            .ok_or_else(|| Error::Protocol(format!("missing `runtime` in {ctx}")))?;
+        let runtime = parse_job_runtime(runtime_raw)
+            .map_err(|_| Error::Protocol(format!("unknown `runtime` `{runtime_raw}` in {ctx}")))?;
+        let target_concurrency = parse_u32_field_in(obj, "target_concurrency", ctx)?;
+        let max_concurrency = parse_u32_field_in(obj, "max_concurrency", ctx)?;
+        let min_replicas = parse_u32_field_in(obj, "min_replicas", ctx)?;
+        let max_replicas = parse_u32_field_in(obj, "max_replicas", ctx)?;
+        let buffer_replicas = parse_u32_field_in(obj, "buffer_replicas", ctx)?;
         let scaleup_window_ms = obj
             .get("scaleup_window_ms")
             .and_then(JsonValue::as_u64)
-            .ok_or_else(|| {
-                Error::Protocol("missing `scaleup_window_ms` in function pool".into())
-            })?;
+            .ok_or_else(|| Error::Protocol(format!("missing `scaleup_window_ms` in {ctx}")))?;
         let scaledown_window_ms = obj
             .get("scaledown_window_ms")
             .and_then(JsonValue::as_u64)
-            .ok_or_else(|| {
-                Error::Protocol("missing `scaledown_window_ms` in function pool".into())
-            })?;
+            .ok_or_else(|| Error::Protocol(format!("missing `scaledown_window_ms` in {ctx}")))?;
         let stale_after_ms = obj
             .get("stale_after_ms")
             .and_then(JsonValue::as_u64)
-            .ok_or_else(|| Error::Protocol("missing `stale_after_ms` in function pool".into()))?;
-        let queue_age_target_ms = match obj.get("queue_age_target_ms") {
-            None | Some(JsonValue::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or_else(|| {
-                Error::Protocol(
-                    "expected non-negative integer `queue_age_target_ms` in function pool".into(),
-                )
-            })?),
-        };
+            .ok_or_else(|| Error::Protocol(format!("missing `stale_after_ms` in {ctx}")))?;
+        let queue_age_target_ms = obj.get("queue_age_target_ms").and_then(JsonValue::as_u64);
+        let max_queued = obj
+            .get("max_queued")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
         let created_at_unix_ms = obj
             .get("created_at_unix_ms")
             .and_then(JsonValue::as_u64)
-            .ok_or_else(|| {
-                Error::Protocol("missing `created_at_unix_ms` in function pool".into())
-            })?;
+            .ok_or_else(|| Error::Protocol(format!("missing `created_at_unix_ms` in {ctx}")))?;
         let updated_at_unix_ms = obj
             .get("updated_at_unix_ms")
             .and_then(JsonValue::as_u64)
-            .ok_or_else(|| {
-                Error::Protocol("missing `updated_at_unix_ms` in function pool".into())
-            })?;
-        let next_revision = match obj.get("next_revision") {
-            None | Some(JsonValue::Null) => None,
-            Some(v) => {
-                let n = v.as_u64().ok_or_else(|| {
-                    Error::Protocol("expected integer `next_revision` in function pool".into())
-                })?;
-                if n == 0 {
-                    return Err(Error::Protocol(
-                        "`next_revision` must be >= 1 in function pool".into(),
-                    ));
-                }
-                Some(n)
-            }
-        };
-        let revisions = match obj.get("revisions") {
-            None | Some(JsonValue::Null) => None,
-            Some(v) => {
-                let arr = v.as_array().ok_or_else(|| {
-                    Error::Protocol("expected array `revisions` in function pool".into())
-                })?;
-                Some(
-                    arr.iter()
-                        .map(FunctionRevision::from_json_value)
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            }
-        };
-        let current = match obj.get("current") {
-            None | Some(JsonValue::Null) => None,
-            Some(v) => Some(v.as_bool().ok_or_else(|| {
-                Error::Protocol("expected boolean `current` in function pool".into())
-            })?),
-        };
-
+            .ok_or_else(|| Error::Protocol(format!("missing `updated_at_unix_ms` in {ctx}")))?;
+        let current = obj
+            .get("current")
+            .and_then(JsonValue::as_bool)
+            .ok_or_else(|| Error::Protocol(format!("missing `current` in {ctx}")))?;
         Ok(Self {
             name,
             tenant_id,
@@ -823,22 +1073,21 @@ impl FunctionPool {
             scaledown_window_ms,
             stale_after_ms,
             queue_age_target_ms,
+            max_queued,
             created_at_unix_ms,
             updated_at_unix_ms,
-            next_revision,
-            revisions,
             current,
         })
     }
 }
 
-/// Response from `GET /v1/functions` and `GET /v1/internal/functions`.
+/// Response from `GET /internal/v1/functions`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FunctionPoolList {
-    pub functions: Vec<FunctionPool>,
+pub struct InternalFunctionPoolList {
+    pub functions: Vec<InternalFunctionPool>,
 }
 
-impl FunctionPoolList {
+impl InternalFunctionPoolList {
     /// Serialize this value to a JSON string.
     pub fn to_json_string(&self) -> String {
         self.to_json_value().to_json_string()
@@ -851,7 +1100,7 @@ impl FunctionPoolList {
             JsonValue::Array(
                 self.functions
                     .iter()
-                    .map(FunctionPool::to_json_value)
+                    .map(InternalFunctionPool::to_json_value)
                     .collect(),
             ),
         );
@@ -865,15 +1114,15 @@ impl FunctionPoolList {
     }
 
     pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
-        let obj = val
-            .as_object()
-            .ok_or_else(|| Error::Protocol("expected JSON object for function pool list".into()))?;
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for internal function pool list".into())
+        })?;
         let functions = obj
             .get("functions")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| Error::Protocol("missing `functions` array".into()))?
             .iter()
-            .map(FunctionPool::from_json_value)
+            .map(InternalFunctionPool::from_json_value)
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { functions })
     }
@@ -883,7 +1132,7 @@ impl FunctionPoolList {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeleteFunctionPoolResponse {
     pub deleted: bool,
-    pub name: String,
+    pub id: String,
 }
 
 impl DeleteFunctionPoolResponse {
@@ -895,7 +1144,7 @@ impl DeleteFunctionPoolResponse {
     pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("deleted".into(), JsonValue::from(self.deleted));
-        obj.insert("name".into(), JsonValue::from(self.name.as_str()));
+        obj.insert("id".into(), JsonValue::from(self.id.as_str()));
         JsonValue::Object(obj)
     }
 
@@ -914,22 +1163,21 @@ impl DeleteFunctionPoolResponse {
             .get("deleted")
             .and_then(JsonValue::as_bool)
             .ok_or_else(|| Error::Protocol(format!("missing `deleted` in {ctx}")))?;
-        let name = parse_non_empty_string_field(obj, "name", ctx)?;
-        Ok(Self { deleted, name })
+        let id = parse_non_empty_string_field(obj, "id", ctx)?;
+        Ok(Self { deleted, id })
     }
 }
 
 /// Request payload for `POST /v1/functions`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateFunctionPoolRequest {
     pub name: String,
-    pub queue_object_id: u64,
     pub image: Option<String>,
+    pub command: Option<Vec<String>>,
     pub spec_digest: Option<String>,
     pub tenant_id: Option<u64>,
-    pub shape_class: Option<u32>,
-    pub cpu_millis: Option<u32>,
-    pub memory_mib: Option<u32>,
+    pub vcpus: Option<f64>,
+    pub ram_mib: Option<u32>,
     pub tier: Option<JobTier>,
     pub runtime: Option<JobRuntime>,
     pub target_concurrency: Option<u32>,
@@ -941,19 +1189,19 @@ pub struct CreateFunctionPoolRequest {
     pub scaledown_window_ms: Option<u64>,
     pub stale_after_ms: Option<u64>,
     pub queue_age_target_ms: Option<u64>,
+    pub max_queued: Option<u32>,
 }
 
 impl CreateFunctionPoolRequest {
-    pub fn new(name: impl Into<String>, queue_object_id: u64) -> Self {
+    pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            queue_object_id,
             image: None,
+            command: None,
             spec_digest: None,
             tenant_id: None,
-            shape_class: None,
-            cpu_millis: None,
-            memory_mib: None,
+            vcpus: None,
+            ram_mib: None,
             tier: None,
             runtime: None,
             target_concurrency: None,
@@ -965,11 +1213,21 @@ impl CreateFunctionPoolRequest {
             scaledown_window_ms: None,
             stale_after_ms: None,
             queue_age_target_ms: None,
+            max_queued: None,
         }
     }
 
     pub fn with_image(mut self, image: impl Into<String>) -> Self {
         self.image = Some(image.into());
+        self
+    }
+
+    pub fn with_command<I, S>(mut self, command: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.command = Some(command.into_iter().map(Into::into).collect());
         self
     }
 
@@ -983,18 +1241,13 @@ impl CreateFunctionPoolRequest {
         self
     }
 
-    pub fn with_shape_class(mut self, shape_class: u32) -> Self {
-        self.shape_class = Some(shape_class);
+    pub fn with_vcpus(mut self, vcpus: f64) -> Self {
+        self.vcpus = Some(vcpus);
         self
     }
 
-    pub fn with_cpu_millis(mut self, cpu_millis: u32) -> Self {
-        self.cpu_millis = Some(cpu_millis);
-        self
-    }
-
-    pub fn with_memory_mib(mut self, memory_mib: u32) -> Self {
-        self.memory_mib = Some(memory_mib);
+    pub fn with_ram_mib(mut self, ram_mib: u32) -> Self {
+        self.ram_mib = Some(ram_mib);
         self
     }
 
@@ -1053,6 +1306,11 @@ impl CreateFunctionPoolRequest {
         self
     }
 
+    pub fn with_max_queued(mut self, max_queued: u32) -> Self {
+        self.max_queued = Some(max_queued);
+        self
+    }
+
     /// Validate and serialize this request to a JSON string.
     pub fn to_json_string(&self) -> Result<String> {
         Ok(self.to_json_value()?.to_json_string())
@@ -1067,14 +1325,13 @@ impl CreateFunctionPoolRequest {
                 "at least one of `image` or `spec_digest` is required".into(),
             ));
         }
-        if self.queue_object_id == 0 {
-            return Err(Error::InvalidInput("`queue_object_id` must be > 0".into()));
+        if let Some(v) = self.vcpus
+            && (!v.is_finite() || v <= 0.0)
+        {
+            return Err(Error::InvalidInput("`vcpus` must be > 0".into()));
         }
-        if matches!(self.cpu_millis, Some(0)) {
-            return Err(Error::InvalidInput("`cpu_millis` must be > 0".into()));
-        }
-        if matches!(self.memory_mib, Some(0)) {
-            return Err(Error::InvalidInput("`memory_mib` must be > 0".into()));
+        if matches!(self.ram_mib, Some(0)) {
+            return Err(Error::InvalidInput("`ram_mib` must be > 0".into()));
         }
         if matches!(self.target_concurrency, Some(0)) {
             return Err(Error::InvalidInput(
@@ -1123,12 +1380,14 @@ impl CreateFunctionPoolRequest {
 
         let mut obj = JsonObject::new();
         obj.insert("name".into(), JsonValue::from(name.as_str()));
-        obj.insert(
-            "queue_object_id".into(),
-            JsonValue::from(self.queue_object_id),
-        );
         if let Some(ref image) = self.image {
             obj.insert("image".into(), JsonValue::from(image.trim()));
+        }
+        if let Some(ref cmd) = self.command {
+            obj.insert(
+                "command".into(),
+                JsonValue::Array(cmd.iter().map(|s| JsonValue::from(s.as_str())).collect()),
+            );
         }
         if let Some(ref spec_digest) = self.spec_digest {
             obj.insert("spec_digest".into(), JsonValue::from(spec_digest.trim()));
@@ -1136,14 +1395,11 @@ impl CreateFunctionPoolRequest {
         if let Some(tid) = self.tenant_id {
             obj.insert("tenant_id".into(), JsonValue::from(tid));
         }
-        if let Some(v) = self.shape_class {
-            obj.insert("shape_class".into(), JsonValue::from(v));
+        if let Some(v) = self.vcpus {
+            obj.insert("vcpus".into(), JsonValue::Number(JsonNumber::Float(v)));
         }
-        if let Some(v) = self.cpu_millis {
-            obj.insert("cpu_millis".into(), JsonValue::from(v));
-        }
-        if let Some(v) = self.memory_mib {
-            obj.insert("memory_mib".into(), JsonValue::from(v));
+        if let Some(v) = self.ram_mib {
+            obj.insert("ram_mib".into(), JsonValue::from(v));
         }
         if let Some(v) = self.tier {
             obj.insert("tier".into(), JsonValue::from(job_tier_str(v)));
@@ -1178,19 +1434,21 @@ impl CreateFunctionPoolRequest {
         if let Some(v) = self.queue_age_target_ms {
             obj.insert("queue_age_target_ms".into(), JsonValue::from(v));
         }
+        if let Some(v) = self.max_queued {
+            obj.insert("max_queued".into(), JsonValue::from(v));
+        }
         Ok(JsonValue::Object(obj))
     }
 }
 
 /// Request payload for `PATCH /v1/functions/<name>`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpdateFunctionPoolRequest {
     pub image: Option<Option<String>>,
+    pub command: Option<Vec<String>>,
     pub spec_digest: Option<Option<String>>,
-    pub queue_object_id: Option<u64>,
-    pub shape_class: Option<u32>,
-    pub cpu_millis: Option<u32>,
-    pub memory_mib: Option<u32>,
+    pub vcpus: Option<f64>,
+    pub ram_mib: Option<u32>,
     pub tier: Option<JobTier>,
     pub target_concurrency: Option<u32>,
     pub max_concurrency: Option<u32>,
@@ -1201,6 +1459,7 @@ pub struct UpdateFunctionPoolRequest {
     pub scaledown_window_ms: Option<u64>,
     pub stale_after_ms: Option<u64>,
     pub queue_age_target_ms: Option<Option<u64>>,
+    pub max_queued: Option<Option<u32>>,
     pub expected_revision: Option<u64>,
 }
 
@@ -1219,6 +1478,15 @@ impl UpdateFunctionPoolRequest {
         self
     }
 
+    pub fn with_command<I, S>(mut self, command: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.command = Some(command.into_iter().map(Into::into).collect());
+        self
+    }
+
     pub fn with_spec_digest(mut self, spec_digest: impl Into<String>) -> Self {
         self.spec_digest = Some(Some(spec_digest.into()));
         self
@@ -1229,23 +1497,13 @@ impl UpdateFunctionPoolRequest {
         self
     }
 
-    pub fn with_queue_object_id(mut self, queue_object_id: u64) -> Self {
-        self.queue_object_id = Some(queue_object_id);
+    pub fn with_vcpus(mut self, vcpus: f64) -> Self {
+        self.vcpus = Some(vcpus);
         self
     }
 
-    pub fn with_shape_class(mut self, shape_class: u32) -> Self {
-        self.shape_class = Some(shape_class);
-        self
-    }
-
-    pub fn with_cpu_millis(mut self, cpu_millis: u32) -> Self {
-        self.cpu_millis = Some(cpu_millis);
-        self
-    }
-
-    pub fn with_memory_mib(mut self, memory_mib: u32) -> Self {
-        self.memory_mib = Some(memory_mib);
+    pub fn with_ram_mib(mut self, ram_mib: u32) -> Self {
+        self.ram_mib = Some(ram_mib);
         self
     }
 
@@ -1304,6 +1562,16 @@ impl UpdateFunctionPoolRequest {
         self
     }
 
+    pub fn with_max_queued(mut self, max_queued: u32) -> Self {
+        self.max_queued = Some(Some(max_queued));
+        self
+    }
+
+    pub fn clear_max_queued(mut self) -> Self {
+        self.max_queued = Some(None);
+        self
+    }
+
     pub fn with_expected_revision(mut self, expected_revision: u64) -> Self {
         self.expected_revision = Some(expected_revision);
         self
@@ -1321,14 +1589,13 @@ impl UpdateFunctionPoolRequest {
         if let Some(ref opt) = self.spec_digest {
             validate_optional_non_empty(opt, "spec_digest")?;
         }
-        if matches!(self.queue_object_id, Some(0)) {
-            return Err(Error::InvalidInput("`queue_object_id` must be > 0".into()));
+        if let Some(v) = self.vcpus
+            && (!v.is_finite() || v <= 0.0)
+        {
+            return Err(Error::InvalidInput("`vcpus` must be > 0".into()));
         }
-        if matches!(self.cpu_millis, Some(0)) {
-            return Err(Error::InvalidInput("`cpu_millis` must be > 0".into()));
-        }
-        if matches!(self.memory_mib, Some(0)) {
-            return Err(Error::InvalidInput("`memory_mib` must be > 0".into()));
+        if matches!(self.ram_mib, Some(0)) {
+            return Err(Error::InvalidInput("`ram_mib` must be > 0".into()));
         }
         if matches!(self.target_concurrency, Some(0)) {
             return Err(Error::InvalidInput(
@@ -1385,6 +1652,12 @@ impl UpdateFunctionPoolRequest {
                 },
             );
         }
+        if let Some(ref cmd) = self.command {
+            obj.insert(
+                "command".into(),
+                JsonValue::Array(cmd.iter().map(|s| JsonValue::from(s.as_str())).collect()),
+            );
+        }
         if let Some(ref opt) = self.spec_digest {
             obj.insert(
                 "spec_digest".into(),
@@ -1394,17 +1667,11 @@ impl UpdateFunctionPoolRequest {
                 },
             );
         }
-        if let Some(v) = self.queue_object_id {
-            obj.insert("queue_object_id".into(), JsonValue::from(v));
+        if let Some(v) = self.vcpus {
+            obj.insert("vcpus".into(), JsonValue::Number(JsonNumber::Float(v)));
         }
-        if let Some(v) = self.shape_class {
-            obj.insert("shape_class".into(), JsonValue::from(v));
-        }
-        if let Some(v) = self.cpu_millis {
-            obj.insert("cpu_millis".into(), JsonValue::from(v));
-        }
-        if let Some(v) = self.memory_mib {
-            obj.insert("memory_mib".into(), JsonValue::from(v));
+        if let Some(v) = self.ram_mib {
+            obj.insert("ram_mib".into(), JsonValue::from(v));
         }
         if let Some(v) = self.tier {
             obj.insert("tier".into(), JsonValue::from(job_tier_str(v)));
@@ -1442,6 +1709,15 @@ impl UpdateFunctionPoolRequest {
                 },
             );
         }
+        if let Some(opt) = self.max_queued {
+            obj.insert(
+                "max_queued".into(),
+                match opt {
+                    Some(mq) => JsonValue::from(mq),
+                    None => JsonValue::Null,
+                },
+            );
+        }
         if let Some(v) = self.expected_revision {
             obj.insert("expected_revision".into(), JsonValue::from(v));
         }
@@ -1460,7 +1736,7 @@ impl Client {
             .request("POST", path, &headers, Some(payload.as_bytes()))?;
         ensure_success(path, &resp, &[200, 201])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        require_public_function_pool(FunctionPool::from_json_value(&val)?)
+        FunctionPool::from_json_value(&val)
     }
 
     /// `GET /v1/functions[?tenant_id=<id>]` — list function pools visible to the caller.
@@ -1469,15 +1745,7 @@ impl Client {
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        let list = FunctionPoolList::from_json_value(&val)?;
-        for f in &list.functions {
-            if f.next_revision.is_none() || f.revisions.is_none() {
-                return Err(Error::Protocol(
-                    "public function pool response missing `next_revision` or `revisions`".into(),
-                ));
-            }
-        }
-        Ok(list)
+        FunctionPoolList::from_json_value(&val)
     }
 
     /// `GET /v1/functions/<name>[?tenant_id=<id>]` — fetch one function pool.
@@ -1487,7 +1755,7 @@ impl Client {
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        require_public_function_pool(FunctionPool::from_json_value(&val)?)
+        FunctionPool::from_json_value(&val)
     }
 
     /// `GET /v1/functions/<name>/status[?tenant_id=<id>]` — fetch per-revision counts and last queue sample.
@@ -1502,6 +1770,31 @@ impl Client {
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         FunctionStatus::from_json_value(&val)
+    }
+
+    /// `POST /v1/functions/<name>/admissions[?tenant_id=<id>]` — admit `count` function invocations.
+    pub fn admit_function(
+        &self,
+        name: &str,
+        count: u64,
+        tenant_id: Option<u64>,
+    ) -> Result<FunctionAdmissionResponse> {
+        if count == 0 {
+            return Err(Error::InvalidInput("`count` must be >= 1".into()));
+        }
+        let seg = validate_path_segment(name, "name")?;
+        let path =
+            append_tenant_query_allow_zero(format!("/v1/functions/{seg}/admissions"), tenant_id);
+        let mut body_obj = JsonObject::new();
+        body_obj.insert("count".into(), JsonValue::from(count));
+        let body = JsonValue::Object(body_obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", &path, &headers, Some(body.as_bytes()))?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        FunctionAdmissionResponse::from_json_value(&val)
     }
 
     /// `PATCH /v1/functions/<name>[?tenant_id=<id>]` — atomically patch a function pool.
@@ -1520,7 +1813,7 @@ impl Client {
             .request("PATCH", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        require_public_function_pool(FunctionPool::from_json_value(&val)?)
+        FunctionPool::from_json_value(&val)
     }
 
     /// `POST /v1/functions/<name>/rollback[?tenant_id=<id>]` — roll back to a retained revision.
@@ -1545,7 +1838,7 @@ impl Client {
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        require_public_function_pool(FunctionPool::from_json_value(&val)?)
+        FunctionPool::from_json_value(&val)
     }
 
     /// `DELETE /v1/functions/<name>/revisions/<revision>[?tenant_id=<id>]` — retire a non-current revision.
@@ -1590,25 +1883,21 @@ impl Client {
 }
 
 impl AdminClient {
-    /// `GET /v1/internal/functions` — admin-only discovery listing all function pools across tenants.
-    pub fn list_internal_functions(&self) -> Result<FunctionPoolList> {
-        let path = "/v1/internal/functions";
+    /// `GET /internal/v1/functions` — admin-only discovery listing all function pools across tenants.
+    pub fn list_internal_functions(&self) -> Result<InternalFunctionPoolList> {
+        let path = "/internal/v1/functions";
         let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        let list = FunctionPoolList::from_json_value(&val)?;
-        for f in &list.functions {
-            require_internal_function_pool(f)?;
-        }
-        Ok(list)
+        InternalFunctionPoolList::from_json_value(&val)
     }
 
-    /// `POST /v1/internal/functions/scale` — admin-only per-revision replica scaling.
+    /// `POST /internal/v1/functions/scale` — admin-only per-revision replica scaling.
     pub fn scale_internal_function(
         &self,
         req: &ScaleFunctionRequest,
     ) -> Result<ScaleFunctionResponse> {
-        let path = "/v1/internal/functions/scale";
+        let path = "/internal/v1/functions/scale";
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -1617,5 +1906,22 @@ impl AdminClient {
         ensure_success(path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         ScaleFunctionResponse::from_json_value(&val)
+    }
+
+    /// `GET /internal/v1/functions/<name>/status[?tenant_id=<id>]` — admin-only status lookup.
+    pub fn get_internal_function_status(
+        &self,
+        name: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<FunctionStatus> {
+        let seg = validate_path_segment(name, "name")?;
+        let path = append_tenant_query_allow_zero(
+            format!("/internal/v1/functions/{seg}/status"),
+            tenant_id,
+        );
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        FunctionStatus::from_json_value(&val)
     }
 }

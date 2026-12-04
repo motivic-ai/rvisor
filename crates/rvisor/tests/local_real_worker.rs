@@ -231,6 +231,7 @@ fn local_up_real_with_args(
     for key in [
         "RVISOR_API_URL",
         "RVISOR_SPEC_DIGEST",
+        "RVISOR_IMAGE_ID",
         "RVISOR_IMAGE_DIGEST",
     ] {
         assert!(
@@ -245,8 +246,12 @@ fn create_running_guest(env: &StackEnv) {
     let created = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .env("RVISOR_API_URL", &env["RVISOR_API_URL"])
         .args(["--json", "sandbox", "create", "--wait"])
-        .args(["--spec-digest", &env["RVISOR_SPEC_DIGEST"]])
-        .args(["--image-digest", &env["RVISOR_IMAGE_DIGEST"]])
+        .args([
+            "--image",
+            &env["RVISOR_IMAGE_ID"],
+            "--",
+            rvisor::local::DEFAULT_GUEST,
+        ])
         .output()
         .expect("run rvisor create");
     let created_text = String::from_utf8_lossy(&created.stdout);
@@ -656,6 +661,10 @@ fn local_up_real_worker_data_relay_wires_worker_data_socket() {
         env.insert(
             "RVISOR_SPEC_DIGEST".to_owned(),
             rvisor_blob::hex_encode(&guest.spec_digest),
+        );
+        env.insert(
+            "RVISOR_IMAGE_ID".to_owned(),
+            rvisor_blob::hex_encode(&guest.image_id),
         );
         env.insert(
             "RVISOR_IMAGE_DIGEST".to_owned(),

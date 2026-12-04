@@ -22,13 +22,11 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
     match sub {
         "create" => {
             let mut name: Option<String> = None;
-            let mut queue_object_id: Option<u64> = None;
             let mut image: Option<String> = None;
             let mut spec_digest: Option<String> = None;
             let mut tenant_id: Option<u64> = None;
-            let mut shape_class: Option<u32> = None;
-            let mut cpu_millis: Option<u32> = None;
-            let mut memory_mib: Option<u32> = None;
+            let mut vcpus: Option<f64> = None;
+            let mut ram_mib: Option<u32> = None;
             let mut tier = None;
             let mut runtime = None;
             let mut target_concurrency: Option<u32> = None;
@@ -40,6 +38,7 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
             let mut scaledown_window_ms: Option<u64> = None;
             let mut stale_after_ms: Option<u64> = None;
             let mut queue_age_target_ms: Option<u64> = None;
+            let mut max_queued: Option<u32> = None;
 
             let mut i = 0;
             while i < rest.len() {
@@ -52,10 +51,6 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
                     continue;
                 }
                 match rest[i].as_str() {
-                    "--queue-object-id" => {
-                        let raw = next_value(rest, &mut i, "--queue-object-id")?;
-                        queue_object_id = Some(parse_u64(&raw, "--queue-object-id")?);
-                    }
                     "--image" => image = Some(next_value(rest, &mut i, "--image")?),
                     "--spec-digest" => {
                         spec_digest = Some(next_value(rest, &mut i, "--spec-digest")?);
@@ -64,17 +59,13 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
                         let raw = next_value(rest, &mut i, "--tenant-id")?;
                         tenant_id = Some(parse_u64(&raw, "--tenant-id")?);
                     }
-                    "--shape-class" => {
-                        let raw = next_value(rest, &mut i, "--shape-class")?;
-                        shape_class = Some(parse_u32(&raw, "--shape-class")?);
-                    }
                     "--cpu" => {
                         let raw = next_value(rest, &mut i, "--cpu")?;
-                        cpu_millis = Some(parse_cpu_millis(&raw, "--cpu")?);
+                        vcpus = Some(parse_cpu_millis(&raw, "--cpu")? as f64 / 1000.0);
                     }
                     "--memory" => {
                         let raw = next_value(rest, &mut i, "--memory")?;
-                        memory_mib = Some(parse_size_mib(&raw, "--memory")?);
+                        ram_mib = Some(parse_size_mib(&raw, "--memory")?);
                     }
                     "--tier" => {
                         let raw = next_value(rest, &mut i, "--tier")?;
@@ -126,6 +117,10 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
                         let raw = next_value(rest, &mut i, "--queue-age-target")?;
                         queue_age_target_ms = Some(parse_duration_ms(&raw, "--queue-age-target")?);
                     }
+                    "--max-queued" => {
+                        let raw = next_value(rest, &mut i, "--max-queued")?;
+                        max_queued = Some(parse_u32(&raw, "--max-queued")?);
+                    }
                     arg if !arg.starts_with('-') && name.is_none() => {
                         name = Some(arg.to_owned());
                     }
@@ -138,16 +133,12 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
                 i += 1;
             }
             let name = name.ok_or_else(|| CliExit::usage("`function create` requires <NAME>"))?;
-            let qid = queue_object_id.ok_or_else(|| {
-                CliExit::usage("`function create` requires --queue-object-id <ID>")
-            })?;
-            let mut req = CreateFunctionPoolRequest::new(name, qid);
+            let mut req = CreateFunctionPoolRequest::new(name);
             req.image = image;
             req.spec_digest = spec_digest;
             req.tenant_id = tenant_id;
-            req.shape_class = shape_class;
-            req.cpu_millis = cpu_millis;
-            req.memory_mib = memory_mib;
+            req.vcpus = vcpus;
+            req.ram_mib = ram_mib;
             req.tier = tier;
             req.runtime = runtime;
             req.target_concurrency = target_concurrency;
@@ -159,6 +150,7 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
             req.scaledown_window_ms = scaledown_window_ms;
             req.stale_after_ms = stale_after_ms;
             req.queue_age_target_ms = queue_age_target_ms;
+            req.max_queued = max_queued;
 
             let client = global.build_client()?;
             let pool = client.create_function(&req).map_err(CliExit::from_sdk)?;
@@ -197,44 +189,67 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
                     "`--internal` lists all tenants and cannot be combined with `--tenant-id`",
                 ));
             }
-            let client = global.build_client()?;
-            let list = if internal {
-                client
-                    .admin()
-                    .list_internal_functions()
-                    .map_err(CliExit::from_sdk)?
-            } else {
-                client
-                    .list_functions(tenant_id)
-                    .map_err(CliExit::from_sdk)?
-            };
-            if global.json {
-                println!("{}", list.to_json_string());
-            } else if list.functions.is_empty() {
-                println!("(no functions)");
-            } else {
-                println!(
-                    "{:<24} {:<8} {:<5} {:<10} {:<8} {:<10} {:<10} {:<24}",
-                    "NAME", "TENANT", "REV", "TIER", "RUNTIME", "REPLICAS", "QUEUE", "IMAGE"
-                );
-                for f in &list.functions {
-                    let replicas = format!("{}-{}", f.min_replicas, f.max_replicas);
-                    let img = f
-                        .image
-                        .as_deref()
-                        .or(f.spec_digest.as_deref())
-                        .unwrap_or("-");
+            if internal {
+                let admin = global.build_admin_client()?;
+                let list = admin.list_internal_functions().map_err(CliExit::from_sdk)?;
+                if global.json {
+                    println!("{}", list.to_json_string());
+                } else if list.functions.is_empty() {
+                    println!("(no functions)");
+                } else {
                     println!(
                         "{:<24} {:<8} {:<5} {:<10} {:<8} {:<10} {:<10} {:<24}",
-                        f.name,
-                        f.tenant_id,
-                        f.revision,
-                        job_tier_str(f.tier),
-                        job_runtime_str(f.runtime),
-                        replicas,
-                        f.queue_object_id,
-                        img
+                        "NAME", "TENANT", "REV", "TIER", "RUNTIME", "REPLICAS", "QUEUE", "IMAGE"
                     );
+                    for f in &list.functions {
+                        let replicas = format!("{}-{}", f.min_replicas, f.max_replicas);
+                        let img = f
+                            .image
+                            .as_deref()
+                            .or(f.spec_digest.as_deref())
+                            .unwrap_or("-");
+                        println!(
+                            "{:<24} {:<8} {:<5} {:<10} {:<8} {:<10} {:<10} {:<24}",
+                            f.name,
+                            f.tenant_id,
+                            f.revision,
+                            job_tier_str(f.tier),
+                            job_runtime_str(f.runtime),
+                            replicas,
+                            f.queue_object_id,
+                            img
+                        );
+                    }
+                }
+            } else {
+                let client = global.build_client()?;
+                let list = client
+                    .list_functions(tenant_id)
+                    .map_err(CliExit::from_sdk)?;
+                if global.json {
+                    println!("{}", list.to_json_string());
+                } else if list.functions.is_empty() {
+                    println!("(no functions)");
+                } else {
+                    println!(
+                        "{:<24} {:<24} {:<8} {:<5} {:<10} {:<8} {:<10} {:<24}",
+                        "ID", "NAME", "TENANT", "REV", "TIER", "RUNTIME", "REPLICAS", "IMAGE"
+                    );
+                    for f in &list.functions {
+                        let replicas = format!("{}-{}", f.min_replicas, f.max_replicas);
+                        let img = f.image.as_deref().unwrap_or("-");
+                        println!(
+                            "{:<24} {:<24} {:<8} {:<5} {:<10} {:<8} {:<10} {:<24}",
+                            f.id,
+                            f.name,
+                            f.tenant_id,
+                            f.revision,
+                            job_tier_str(f.tier),
+                            job_runtime_str(f.runtime),
+                            replicas,
+                            img
+                        );
+                    }
                 }
             }
             Ok(EXIT_OK)
@@ -297,21 +312,13 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
                         req.spec_digest = Some(Some(next_value(rest, &mut i, "--spec-digest")?));
                     }
                     "--clear-spec-digest" => req.spec_digest = Some(None),
-                    "--queue-object-id" => {
-                        let raw = next_value(rest, &mut i, "--queue-object-id")?;
-                        req.queue_object_id = Some(parse_u64(&raw, "--queue-object-id")?);
-                    }
-                    "--shape-class" => {
-                        let raw = next_value(rest, &mut i, "--shape-class")?;
-                        req.shape_class = Some(parse_u32(&raw, "--shape-class")?);
-                    }
                     "--cpu" => {
                         let raw = next_value(rest, &mut i, "--cpu")?;
-                        req.cpu_millis = Some(parse_cpu_millis(&raw, "--cpu")?);
+                        req.vcpus = Some(parse_cpu_millis(&raw, "--cpu")? as f64 / 1000.0);
                     }
                     "--memory" => {
                         let raw = next_value(rest, &mut i, "--memory")?;
-                        req.memory_mib = Some(parse_size_mib(&raw, "--memory")?);
+                        req.ram_mib = Some(parse_size_mib(&raw, "--memory")?);
                     }
                     "--tier" => {
                         let raw = next_value(rest, &mut i, "--tier")?;
@@ -548,7 +555,7 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
             if global.json {
                 println!("{}", resp.to_json_string());
             } else {
-                println!("deleted function {}", resp.name);
+                println!("deleted function {}", resp.id);
             }
             Ok(EXIT_OK)
         }
@@ -563,25 +570,15 @@ fn print_function_pool(pool: &FunctionPool, json: bool) {
         println!("{}", pool.to_json_string());
         return;
     }
+    println!("id: {}", pool.id);
     println!("name: {}", pool.name);
     println!("tenant_id: {}", pool.tenant_id);
     println!("revision: {}", pool.revision);
-    if let Some(next_rev) = pool.next_revision {
-        println!("next_revision: {next_rev}");
-    }
-    if let Some(current) = pool.current {
-        println!("current: {current}");
-    }
     if let Some(ref image) = pool.image {
         println!("image: {image}");
     }
-    if let Some(ref digest) = pool.spec_digest {
-        println!("spec_digest: {digest}");
-    }
-    println!("queue_object_id: {}", pool.queue_object_id);
-    println!("shape_class: {}", pool.shape_class);
-    println!("cpu_millis: {}", pool.cpu_millis);
-    println!("memory_mib: {}", pool.memory_mib);
+    println!("vcpus: {}", pool.vcpus);
+    println!("ram_mib: {}", pool.ram_mib);
     println!("tier: {}", job_tier_str(pool.tier));
     println!("runtime: {}", job_runtime_str(pool.runtime));
     println!(
@@ -599,21 +596,18 @@ fn print_function_pool(pool: &FunctionPool, json: bool) {
     if let Some(ms) = pool.queue_age_target_ms {
         println!("queue_age_target_ms: {ms}");
     }
+    if let Some(mq) = pool.max_queued {
+        println!("max_queued: {mq}");
+    }
     println!("created_at_unix_ms: {}", pool.created_at_unix_ms);
     println!("updated_at_unix_ms: {}", pool.updated_at_unix_ms);
-    if let Some(ref revs) = pool.revisions
-        && !revs.is_empty()
-    {
+    if !pool.revisions.is_empty() {
         println!("revisions:");
-        for r in revs {
-            let target = r
-                .image
-                .as_deref()
-                .or(r.spec_digest.as_deref())
-                .unwrap_or("-");
+        for r in &pool.revisions {
+            let target = r.image.as_deref().unwrap_or("-");
             println!(
-                "  rev={} current={} queue={} target={}",
-                r.revision, r.current, r.queue_object_id, target
+                "  rev={} current={} image={}",
+                r.revision, r.current, target
             );
         }
     }

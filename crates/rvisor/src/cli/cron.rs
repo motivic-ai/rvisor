@@ -115,14 +115,14 @@ pub(crate) fn cmd_cron(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                 }
                 i += 1;
             }
-            let client = global.build_client()?;
             let list = if internal {
-                client
-                    .admin()
+                global
+                    .build_admin_client()?
                     .list_internal_cron_triggers(tenant_id)
                     .map_err(CliExit::from_sdk)?
             } else {
-                client
+                global
+                    .build_client()?
                     .list_cron_triggers(tenant_id)
                     .map_err(CliExit::from_sdk)?
             };
@@ -132,8 +132,8 @@ pub(crate) fn cmd_cron(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                 println!("(no cron triggers)");
             } else {
                 println!(
-                    "{:<24} {:<8} {:<16} {:<8} {:<24}",
-                    "NAME", "TENANT", "EXPR", "ENABLED", "TARGET"
+                    "{:<24} {:<24} {:<8} {:<16} {:<8} {:<24}",
+                    "ID", "NAME", "TENANT", "EXPR", "ENABLED", "TARGET"
                 );
                 for t in &list.triggers {
                     let target = t
@@ -143,7 +143,8 @@ pub(crate) fn cmd_cron(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                         .or(t.spec_digest.as_deref())
                         .unwrap_or("-");
                     println!(
-                        "{:<24} {:<8} {:<16} {:<8} {:<24}",
+                        "{:<24} {:<24} {:<8} {:<16} {:<8} {:<24}",
+                        t.id,
                         t.name,
                         t.tenant_id,
                         t.expr,
@@ -183,10 +184,10 @@ pub(crate) fn cmd_cron(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                 }
                 i += 1;
             }
-            let name = name.ok_or_else(|| CliExit::usage("`cron get` requires <NAME>"))?;
+            let id = name.ok_or_else(|| CliExit::usage("`cron get` requires <ID>"))?;
             let client = global.build_client()?;
             let trig = client
-                .get_cron_trigger(&name, tenant_id)
+                .get_cron_trigger(&id, tenant_id)
                 .map_err(CliExit::from_sdk)?;
             print_cron_trigger(&trig, global.json);
             Ok(EXIT_OK)
@@ -241,10 +242,10 @@ pub(crate) fn cmd_cron(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                 }
                 i += 1;
             }
-            let name = name.ok_or_else(|| CliExit::usage("`cron update` requires <NAME>"))?;
+            let id = name.ok_or_else(|| CliExit::usage("`cron update` requires <ID>"))?;
             let client = global.build_client()?;
             let trig = client
-                .update_cron_trigger(&name, &req, tenant_id)
+                .update_cron_trigger(&id, &req, tenant_id)
                 .map_err(CliExit::from_sdk)?;
             print_cron_trigger(&trig, global.json);
             Ok(EXIT_OK)
@@ -278,15 +279,15 @@ pub(crate) fn cmd_cron(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
                 }
                 i += 1;
             }
-            let name = name.ok_or_else(|| CliExit::usage("`cron rm` requires <NAME>"))?;
+            let id = name.ok_or_else(|| CliExit::usage("`cron rm` requires <ID>"))?;
             let client = global.build_client()?;
             let resp = client
-                .delete_cron_trigger(&name, tenant_id)
+                .delete_cron_trigger(&id, tenant_id)
                 .map_err(CliExit::from_sdk)?;
             if global.json {
                 println!("{}", resp.to_json_string());
             } else {
-                println!("deleted cron trigger {}", resp.name);
+                println!("deleted cron trigger {}", resp.id);
             }
             Ok(EXIT_OK)
         }
@@ -301,7 +302,7 @@ fn print_cron_trigger(trig: &CronTrigger, json: bool) {
         println!("{}", trig.to_json_string());
         return;
     }
-    println!("schedule_id: {}", trig.schedule_id);
+    println!("id: {}", trig.id);
     println!("name: {}", trig.name);
     println!("tenant_id: {}", trig.tenant_id);
     println!("expr: {}", trig.expr);
@@ -311,17 +312,20 @@ fn print_cron_trigger(trig: &CronTrigger, json: bool) {
     if let Some(ref img) = trig.target_image {
         println!("target_image: {img}");
     }
+    if let Some(ref cmd) = trig.command {
+        println!("command: {}", cmd.join(" "));
+    }
     if let Some(ref d) = trig.spec_digest {
         println!("spec_digest: {d}");
     }
     println!("at_least_once: {}", trig.at_least_once);
     println!("cancel_existing_run: {}", trig.cancel_existing_run);
     println!("enabled: {}", trig.enabled);
-    if let Some(ts) = trig.next_firing_unix_sec {
-        println!("next_firing_unix_sec: {ts}");
+    if let Some(ts) = trig.next_firing_unix_ms {
+        println!("next_firing_unix_ms: {ts}");
     }
-    if let Some(ts) = trig.last_fired_unix_sec {
-        println!("last_fired_unix_sec: {ts}");
+    if let Some(ts) = trig.last_fired_unix_ms {
+        println!("last_fired_unix_ms: {ts}");
     }
     println!("created_at_unix_ms: {}", trig.created_at_unix_ms);
     println!("updated_at_unix_ms: {}", trig.updated_at_unix_ms);

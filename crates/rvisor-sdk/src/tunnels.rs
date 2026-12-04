@@ -20,14 +20,10 @@ pub fn validate_tunnel_port(port: u16) -> Result<u16> {
     Ok(port)
 }
 
-/// Validate a tunnel identifier: strictly 32 lowercase hexadecimal characters.
+/// Validate a canonical opaque tunnel identifier (`tunnel-<20 Crockford base32>`).
 pub fn validate_tunnel_id(tunnel_id: &str) -> Result<String> {
-    let bytes = tunnel_id.as_bytes();
-    if bytes.len() != 32 || !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(Error::InvalidInput(format!(
-            "`tunnel_id` must be 32 lowercase hex characters, got `{tunnel_id}`"
-        )));
-    }
+    rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_TUNNEL, tunnel_id)
+        .map_err(|err| Error::InvalidInput(format!("invalid `tunnel_id` `{tunnel_id}`: {err}")))?;
     Ok(tunnel_id.to_owned())
 }
 
@@ -470,9 +466,10 @@ impl TunnelList {
 }
 
 /// Response from `DELETE /v1/sandboxes/<id>/tunnels/<port>`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeleteTunnelResponse {
-    pub removed: bool,
+    pub deleted: bool,
+    pub id: String,
 }
 
 impl DeleteTunnelResponse {
@@ -481,9 +478,10 @@ impl DeleteTunnelResponse {
         self.to_json_value().to_json_string()
     }
 
-    pub(crate) fn to_json_value(self) -> JsonValue {
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
-        obj.insert("removed".into(), JsonValue::from(self.removed));
+        obj.insert("deleted".into(), JsonValue::from(self.deleted));
+        obj.insert("id".into(), JsonValue::from(self.id.as_str()));
         JsonValue::Object(obj)
     }
 
@@ -497,15 +495,23 @@ impl DeleteTunnelResponse {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for delete tunnel response".into())
         })?;
-        let removed = obj
-            .get("removed")
+        let deleted = obj
+            .get("deleted")
             .and_then(JsonValue::as_bool)
             .ok_or_else(|| {
                 Error::Protocol(
-                    "missing or invalid `removed` bool in delete tunnel response".into(),
+                    "missing or invalid `deleted` bool in delete tunnel response".into(),
                 )
             })?;
-        Ok(Self { removed })
+        let id = obj
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::Protocol("missing or invalid `id` in delete tunnel response".into())
+            })?
+            .to_owned();
+        Ok(Self { deleted, id })
     }
 }
 
@@ -603,21 +609,20 @@ impl<'a> Tunnel<'a> {
     ///
     /// Succeeds quietly and returns `Ok(false)` when this tunnel is no longer live.
     pub fn stop(&self) -> Result<bool> {
-        let removed =
+        let deleted =
             match self
                 .client
                 .delete_tunnel(self.job_id, self.info.port, Some(&self.info.tunnel_id))
             {
-                Ok(resp) => resp.removed,
+                Ok(resp) => resp.deleted,
                 Err(Error::NotFound { .. }) => false,
                 Err(err) => return Err(err),
             };
         self.stopped.store(true, Ordering::Release);
-        Ok(removed)
+        Ok(deleted)
     }
 
-    /// Rotate this tunnel's token using its own `tunnel_id` and `generation`,
-    /// updating this handle in place.
+    /// Rotate this tunnel's token, updating this handle in place.
     ///
     /// Returns [`Error::TunnelGone`] when this handle was already stopped or the tunnel
     /// is no longer live on the server.
@@ -625,12 +630,7 @@ impl<'a> Tunnel<'a> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(self.gone_error(None));
         }
-        let updated = match self.client.rotate_tunnel(
-            self.job_id,
-            self.info.port,
-            &self.info.tunnel_id,
-            self.info.generation,
-        ) {
+        let updated = match self.client.rotate_tunnel(self.job_id, self.info.port) {
             Ok(info) => info,
             Err(Error::NotFound { .. }) => return Err(self.gone_error(None)),
             Err(err) => return Err(err),
@@ -747,26 +747,11 @@ impl Client {
         DeleteTunnelResponse::from_json_value(&val)
     }
 
-    /// `POST /v1/sandboxes/<id>/tunnels/<port>/rotate` — rotate a tunnel token from `from_generation`.
-    pub fn rotate_tunnel(
-        &self,
-        id: JobId,
-        port: u16,
-        tunnel_id: &str,
-        from_generation: u64,
-    ) -> Result<TunnelInfo> {
+    /// `POST /v1/sandboxes/<id>/tunnels/<port>/rotate` — rotate a tunnel token (empty body `{}`).
+    pub fn rotate_tunnel(&self, id: JobId, port: u16) -> Result<TunnelInfo> {
         let port = validate_tunnel_port(port)?;
-        let valid_tid = validate_tunnel_id(tunnel_id)?;
-        if from_generation == 0 || from_generation == u64::MAX {
-            return Err(Error::InvalidInput(
-                "`from_generation` must be between 1 and u64::MAX - 1".into(),
-            ));
-        }
         let path = format!("/v1/sandboxes/{id}/tunnels/{port}/rotate");
-        let mut req_obj = JsonObject::new();
-        req_obj.insert("tunnel_id".into(), JsonValue::from(valid_tid.as_str()));
-        req_obj.insert("from_generation".into(), JsonValue::from(from_generation));
-        let payload = JsonValue::Object(req_obj).to_json_string();
+        let payload = "{}";
         let headers = [("Content-Type", "application/json")];
         let resp = self.http()?.request_retry_lost_response(
             "POST",
@@ -781,19 +766,6 @@ impl Client {
             return Err(Error::Protocol(format!(
                 "tunnel rotate response port {} does not match requested port {port}",
                 info.port
-            )));
-        }
-        if info.tunnel_id != valid_tid {
-            return Err(Error::Protocol(format!(
-                "tunnel rotate response tunnel_id `{}` does not match requested `{valid_tid}`",
-                info.tunnel_id
-            )));
-        }
-        if info.generation != from_generation + 1 {
-            return Err(Error::Protocol(format!(
-                "tunnel rotate response generation {} expected {}",
-                info.generation,
-                from_generation + 1
             )));
         }
         Ok(info)
@@ -822,6 +794,6 @@ impl Client {
 
     /// High-level untunnel stopping whatever tunnel is currently on `port`.
     pub fn untunnel(&self, id: JobId, port: u16) -> Result<bool> {
-        Ok(self.delete_tunnel(id, port, None)?.removed)
+        Ok(self.delete_tunnel(id, port, None)?.deleted)
     }
 }

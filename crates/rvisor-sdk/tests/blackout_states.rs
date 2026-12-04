@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_sdk::{Client, FrontendSandboxesSummary, JobId, SandboxInfo, WaitOptions};
+use rvisor_sdk::{Client, JobId, SandboxInfo, SandboxesSummary, WaitOptions};
 
 struct SequenceServer {
     base_url: String,
@@ -166,33 +166,20 @@ fn sandbox_info_parses_region_blackout_and_missing_json_and_kv() {
 }
 
 #[test]
-fn frontend_summary_backward_compat_and_populated_counts() {
-    // Older API server omitting `region_blackout` and `missing`.
-    let old_json =
-        parse_json(r#"{"total":3,"pending":1,"placed":0,"running":1,"exited":1,"shard_count":2}"#)
+fn sandboxes_summary_parses_and_roundtrips() {
+    let summary_json =
+        parse_json(r#"{"total":6,"pending":1,"placed":1,"running":2,"stopped":1,"exited":1}"#)
             .unwrap();
-    let old_summary = FrontendSandboxesSummary::from_json_str(&old_json.to_json_string()).unwrap();
-    assert_eq!(old_summary.total, 3);
-    assert_eq!(old_summary.pending, 1);
-    assert_eq!(old_summary.running, 1);
-    assert_eq!(old_summary.exited, 1);
-    assert_eq!(old_summary.region_blackout, 0);
-    assert_eq!(old_summary.missing, 0);
-    assert_eq!(old_summary.shard_count, 2);
+    let summary = SandboxesSummary::from_json_str(&summary_json.to_json_string()).unwrap();
+    assert_eq!(summary.total, 6);
+    assert_eq!(summary.pending, 1);
+    assert_eq!(summary.placed, 1);
+    assert_eq!(summary.running, 2);
+    assert_eq!(summary.stopped, 1);
+    assert_eq!(summary.exited, 1);
 
-    // Populated blackout and missing counts.
-    let new_json = parse_json(
-        r#"{"total":5,"pending":0,"placed":0,"running":1,"exited":1,"region_blackout":2,"missing":1,"shard_count":4}"#,
-    )
-    .unwrap();
-    let new_summary = FrontendSandboxesSummary::from_json_str(&new_json.to_json_string()).unwrap();
-    assert_eq!(new_summary.total, 5);
-    assert_eq!(new_summary.region_blackout, 2);
-    assert_eq!(new_summary.missing, 1);
-    assert_eq!(new_summary.shard_count, 4);
-
-    let roundtrip = FrontendSandboxesSummary::from_json_str(&new_summary.to_json_string()).unwrap();
-    assert_eq!(roundtrip, new_summary);
+    let roundtrip = SandboxesSummary::from_json_str(&summary.to_json_string()).unwrap();
+    assert_eq!(roundtrip, summary);
 }
 
 #[test]

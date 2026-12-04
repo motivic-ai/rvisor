@@ -258,7 +258,7 @@ fn local_vivid_create_exec_terminate() {
             &CreateSandboxRequest::new()
                 .with_runtime(JobRuntime::Vivid)
                 .with_image("ubuntu")
-                .with_wait_ready(true),
+                .with_wait(true),
         )
         .expect("create vivid sandbox");
     let job_id = created.job_id;

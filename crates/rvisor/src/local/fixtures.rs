@@ -16,13 +16,16 @@ pub struct LocalGuest {
     pub name: String,
     pub spec_digest: Digest,
     pub image_digest: Digest,
+    /// Tagged 33-byte (`66`-hex-digit) blob id for inline-spec `POST /v1/sandboxes` `image`.
+    pub image_id: [u8; 33],
 }
 
 impl LocalGuest {
     pub(super) fn env_lines(&self) -> String {
         format!(
-            "RVISOR_SPEC_DIGEST={}\nRVISOR_IMAGE_DIGEST={}\n",
+            "RVISOR_SPEC_DIGEST={}\nRVISOR_IMAGE_ID={}\nRVISOR_IMAGE_DIGEST={}\n",
             hex_encode(&self.spec_digest),
+            hex_encode(&self.image_id),
             hex_encode(&self.image_digest)
         )
     }
@@ -181,6 +184,7 @@ pub fn seed_fixture_blobs(blob_dir: &Path, fixtures_dir: &Path) -> Result<LocalG
             name,
             spec_digest: spec_id.digest,
             image_digest: image.digest,
+            image_id: image.to_bytes(),
         };
         eprintln!(
             "[rvisor local] seeded guest `{}` spec_digest={} image_digest={}",

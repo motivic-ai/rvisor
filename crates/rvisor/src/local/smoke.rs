@@ -132,7 +132,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         ));
     }
 
-    // 2. Create + idempotent retry. A seeded real guest is created with `wait_ready`.
+    // 2. Create + idempotent retry. A seeded real guest is created with `wait`.
     let req_id = generate_request_id();
     let mut create_req = CreateSandboxRequest::new()
         .with_request_id(req_id)
@@ -141,9 +141,9 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
         .with_preemption_outcome(PreemptionOutcome::Move);
     if let Some(guest) = stack.guest() {
         create_req = create_req
-            .with_spec_digest(guest.spec_digest)
-            .with_image_digest(guest.image_digest)
-            .with_wait_ready(true);
+            .with_image(rvisor_blob::hex_encode(&guest.image_id))
+            .with_command(vec![guest.name.clone()])
+            .with_wait(true);
     }
     let create_start = Instant::now();
     let created = client
@@ -170,7 +170,7 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
     }
     if stack.guest().is_some() && fetched.state != "running" {
         return Err(format!(
-            "expected real guest to be running after wait_ready create, got state `{}`",
+            "expected real guest to be running after wait create, got state `{}`",
             fetched.state
         ));
     }
@@ -180,8 +180,12 @@ pub fn run_local_smoke(opts: &LocalUpOptions) -> Result<SmokeReport, String> {
     if !listed.iter().any(|s| s.job_id == created.job_id) {
         return Err("created sandbox not found in list_sandboxes".into());
     }
-    let workers = client
-        .admin()
+    let mut admin_cfg = ClientConfig::new(stack.internal_api_url().unwrap_or(stack.api_url()));
+    if let Some(ref key) = opts.api_key {
+        admin_cfg = admin_cfg.with_api_key(key);
+    }
+    let admin = rvisor_sdk::AdminClient::new(admin_cfg).map_err(|e| e.to_string())?;
+    let workers = admin
         .list_workers()
         .map_err(|e| format!("list_workers failed: {e}"))?;
 

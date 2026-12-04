@@ -41,7 +41,7 @@ pub(crate) fn cmd_attach(_global: &mut GlobalOpts, _args: &[String]) -> Result<i
 #[cfg(unix)]
 pub(crate) fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let mut id_arg: Option<String> = None;
-    let mut req = CreateSandboxRequest::new().with_wait_ready(true);
+    let mut req = CreateSandboxRequest::new().with_wait(true);
     let mut no_tty = false;
     let mut keep = false;
     let mut offset = 0u64;
@@ -88,11 +88,13 @@ pub(crate) fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             }
             "--cpu" => {
                 let raw = next_value(args, &mut i, "--cpu")?;
-                req.cpu_millis = Some(parse_cpu_millis(&raw, "--cpu")?);
+                let millis = parse_cpu_millis(&raw, "--cpu")?;
+                req = req.with_vcpus(millis as f32 / 1000.0);
             }
             "--memory" => {
                 let raw = next_value(args, &mut i, "--memory")?;
-                req.memory_mib = Some(parse_size_mib(&raw, "--memory")?);
+                let mib = parse_size_mib(&raw, "--memory")?;
+                req = req.with_ram_mib(u64::from(mib));
             }
             "--offset" => {
                 let raw = next_value(args, &mut i, "--offset")?;
@@ -153,7 +155,7 @@ pub(crate) fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
         }
         req.tty = Some(raw);
         if let Some(argv) = cmd_argv {
-            req.argv = Some(argv);
+            req.command = Some(argv);
         }
         if !cmd_env.is_empty() {
             req.env = Some(cmd_env);
@@ -184,9 +186,8 @@ pub(crate) fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
         kill_on_close: !keep,
         heartbeat_timeout,
     };
-    let (id, attached) = client
-        .create_interactive_sandbox(&req, &options)
-        .map_err(CliExit::from_sdk)?;
+    let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
+    let id = info.job_id;
     let ephemeral = if keep {
         None
     } else {
@@ -198,7 +199,7 @@ pub(crate) fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
         }
         return Ok(128 + signal);
     }
-    shell::interact(&client, id, &options, raw, signals, ephemeral, attached)
+    shell::interact(&client, id, &options, raw, signals, ephemeral, None)
         .map_err(CliExit::from_console)
 }
 

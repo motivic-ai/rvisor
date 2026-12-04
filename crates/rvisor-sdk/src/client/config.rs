@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::types::{
-    ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL,
+    ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_INTERNAL_URL, ENV_RPC_CA_CERT,
+    ENV_RPC_SERVER_NAME, ENV_RPC_URL,
 };
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -15,6 +16,14 @@ where
     F: FnMut(&str) -> Option<String>,
 {
     env_nonempty(get_var, ENV_API_URL)
+}
+
+/// Resolve the internal admin API URL from an environment lookup function (`RVISOR_INTERNAL_URL`).
+pub fn resolve_internal_url_with<F>(get_var: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    env_nonempty(get_var, ENV_INTERNAL_URL)
 }
 
 /// Resolve the optional API key from an environment lookup function (`RVISOR_API_KEY`).
@@ -55,6 +64,11 @@ pub fn read_api_key_file(path: &Path) -> Result<String> {
 /// Resolve the API base URL from the current process environment.
 pub fn resolve_api_url_from_env() -> Option<String> {
     resolve_api_url_with(|k| std::env::var(k).ok())
+}
+
+/// Resolve the internal admin API URL from the current process environment (`RVISOR_INTERNAL_URL`).
+pub fn resolve_internal_url_from_env() -> Option<String> {
+    resolve_internal_url_with(|k| std::env::var(k).ok())
 }
 
 /// Resolve the optional API key from the current process environment.
@@ -155,6 +169,66 @@ impl ClientConfig {
             rpc_url,
             rpc_ca_cert: env_nonempty(&mut get_var, ENV_RPC_CA_CERT),
             rpc_server_name: env_nonempty(&mut get_var, ENV_RPC_SERVER_NAME),
+        })
+    }
+
+    /// Construct internal admin configuration from environment variables:
+    /// `RVISOR_INTERNAL_URL` and optional `RVISOR_API_KEY` (or `RVISOR_API_KEY_FILE`).
+    pub fn from_env_internal() -> Result<Self> {
+        Self::from_env_internal_with(|k| std::env::var(k).ok(), None, None)
+    }
+
+    /// Construct internal admin configuration from environment variables with optional overrides.
+    pub fn from_env_internal_with_overrides(
+        internal_url_override: Option<&str>,
+        api_key_override: Option<&str>,
+    ) -> Result<Self> {
+        Self::from_env_internal_with(
+            |k| std::env::var(k).ok(),
+            internal_url_override,
+            api_key_override,
+        )
+    }
+
+    /// Construct internal admin configuration from a custom env lookup function.
+    pub fn from_env_internal_with<F>(
+        mut get_var: F,
+        internal_url_override: Option<&str>,
+        api_key_override: Option<&str>,
+    ) -> Result<Self>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let base_url = match internal_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) => u.to_owned(),
+            None => resolve_internal_url_with(&mut get_var).ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "internal API URL not configured; set {ENV_INTERNAL_URL} or pass --internal-url"
+                ))
+            })?,
+        };
+        let api_key = match api_key_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => Some(k.to_owned()),
+            None => match resolve_api_key_with(&mut get_var) {
+                Some(k) => Some(k),
+                None => get_var(ENV_API_KEY_FILE)
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| read_api_key_file(Path::new(p.trim())))
+                    .transpose()?,
+            },
+        };
+        Ok(Self {
+            base_url,
+            api_key,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            keep_alive: true,
+            rpc_url: None,
+            rpc_ca_cert: None,
+            rpc_server_name: None,
         })
     }
 

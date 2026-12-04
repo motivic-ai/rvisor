@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
-//! `rvisor shell`, `rvisor attach` and `rvisor output`: the real binary, on a pseudo-terminal
+//! `rvisor shell`, `rvisor attach` and `rvisor logs`: the real binary, on a pseudo-terminal
 //! or on pipes, against the in-process simulator's console (a scripted shell behind the
 //! `rvisor-console/1` upgrade; `crates/rvisor/src/sim/console.rs`).
 
@@ -326,10 +326,10 @@ fn shell_with_image_and_command_creates_and_runs_over_pty() {
     assert_eq!(info.image.as_deref(), Some("ubuntu"));
 }
 
-fn create(stack: &Stack, wait_ready: bool) -> JobId {
+fn create(stack: &Stack, wait: bool) -> JobId {
     stack
         .client
-        .create_sandbox(&CreateSandboxRequest::new().with_wait_ready(wait_ready))
+        .create_sandbox(&CreateSandboxRequest::new().with_wait(wait))
         .expect("create")
         .job_id
 }

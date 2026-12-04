@@ -125,7 +125,7 @@ fn sdk_batch_tier_roundtrip_and_idempotent_retry_against_live_api() {
         .with_request_id(req_id)
         .with_tier(JobTier::Batch)
         .with_within_ms(60_000)
-        .with_wait_ready(false);
+        .with_wait(false);
 
     let before = now_unix_ms();
     let created = client.create_sandbox(&req).expect("create batch sandbox");
@@ -146,7 +146,7 @@ fn sdk_batch_tier_roundtrip_and_idempotent_retry_against_live_api() {
         .with_request_id(req_id)
         .with_tier(JobTier::Batch)
         .with_within_ms(120_000)
-        .with_wait_ready(false);
+        .with_wait(false);
     let retried = client.create_sandbox(&retry_req).expect("retry batch");
     assert_eq!(retried.job_id, created.job_id);
     assert_eq!(retried.batch_start_deadline_unix_ms, Some(deadline));
@@ -167,7 +167,7 @@ fn sdk_batch_tier_refused_with_501_when_flag_disabled() {
     let req = CreateSandboxRequest::new()
         .with_tier(JobTier::Batch)
         .with_within_ms(60_000)
-        .with_wait_ready(false);
+        .with_wait(false);
     let err = client.create_sandbox(&req).unwrap_err();
     assert!(
         matches!(err, Error::NotImplemented { .. }),

@@ -4,19 +4,12 @@
 //!
 //! # Environment Configuration
 //!
-//! - `RVISOR_API_URL` (HTTP API base URL)
+//! - `RVISOR_API_URL` (public HTTP API base URL serving `/v1/*`)
+//! - `RVISOR_INTERNAL_URL` (internal admin HTTP API base URL serving `/internal/v1/*`)
 //! - `RVISOR_API_KEY` (optional; sent as `Authorization: Bearer <key>`), or `RVISOR_API_KEY_FILE`
 //!   naming a file that holds it
 //! - `RVISOR_RPC_URL` (optional `rvrp://host:port` or `rvrps://host:port`), with
 //!   `RVISOR_RPC_CA_CERT` (PEM file) and `RVISOR_RPC_SERVER_NAME` for `rvrps://`
-//!
-//! # Transport
-//!
-//! Sandbox create/get/list/terminate/snapshot, `PING`, and `StreamExec` go over `rvisor-rpc`
-//! (`RVRP` v2) when an RPC URL is configured (either `RVISOR_RPC_URL` or an `rvrp://` base URL).
-//! Everything else (`/healthz`, `/v1/version`, exec, fork, aliases, tunnels, functions,
-//! workflows, cron triggers, and operator/admin routes on [`admin::AdminClient`]) uses HTTP/1.1
-//! with pooled keep-alive connections. See `BENCHMARKS.md`.
 
 pub mod admin;
 pub mod client;
@@ -37,6 +30,7 @@ pub use admin::AdminClient;
 pub use client::{
     Client, ClientConfig, Sandbox, read_api_key_file, resolve_api_key_from_env,
     resolve_api_key_with, resolve_api_url_from_env, resolve_api_url_with,
+    resolve_internal_url_from_env, resolve_internal_url_with,
 };
 pub use console::{
     AttachOptions, ConsoleEvent, ConsoleExit, ConsoleSession, ConsoleWriter, SandboxOutput,
@@ -44,14 +38,15 @@ pub use console::{
 pub use cron::{
     CreateCronTriggerRequest, CronTrigger, CronTriggerList, DeleteCronTriggerResponse,
     MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_TRIGGER_NAME_LEN, UpdateCronTriggerRequest,
-    validate_cron_trigger_name,
+    validate_cron_trigger_id, validate_cron_trigger_name,
 };
 pub use error::{Error, Result};
 pub use functions::{
-    CreateFunctionPoolRequest, DeleteFunctionPoolResponse, FunctionPool, FunctionPoolList,
-    FunctionQueueSample, FunctionRevision, FunctionRevisionStatus, FunctionStatus,
-    MAX_FUNCTION_NAME_LEN, MAX_SCALE_WINDOW_MS, RetireFunctionRevisionResponse,
-    ScaleFunctionRequest, ScaleFunctionResponse, UpdateFunctionPoolRequest, validate_function_name,
+    CreateFunctionPoolRequest, DeleteFunctionPoolResponse, FunctionAdmissionResponse, FunctionPool,
+    FunctionPoolList, FunctionQueueSample, FunctionRevision, FunctionRevisionStatus,
+    FunctionStatus, InternalFunctionPool, InternalFunctionPoolList, MAX_FUNCTION_NAME_LEN,
+    MAX_SCALE_WINDOW_MS, RetireFunctionRevisionResponse, ScaleFunctionRequest,
+    ScaleFunctionResponse, UpdateFunctionPoolRequest, validate_function_name,
 };
 pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
@@ -75,22 +70,21 @@ pub use tunnels::{
     validate_tunnel_port,
 };
 pub use types::{
-    AliasBinding, AliasListResponse, ApiDeletedSnapshot, ApiKeyMetadata, ApiVersionInfo,
-    CreateMode, CreateSandboxRequest, CreateTenantRequest, CustomDomainRecord, DeleteAliasResponse,
-    DeleteIngressRouteResponse, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_RPC_CA_CERT,
+    AliasBinding, AliasListResponse, ApiKeyMetadata, ApiVersionInfo, CreateSandboxRequest,
+    CreateTenantRequest, CustomDomainRecord, DeleteAliasResponse, DeleteIngressRouteResponse,
+    DeleteResponse, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL, ENV_INTERNAL_URL, ENV_RPC_CA_CERT,
     ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest, ExecResponse, ExecResult, ForkRequest,
-    FrontendQuotasResponse, FrontendSandboxItem, FrontendSandboxResponse,
-    FrontendSandboxesResponse, FrontendSandboxesSummary, FrontendWorkersResponse,
-    FrontendWorkersSummary, HealthResponse, HealthStatus, IngressLookupResponse,
-    IngressRouteRecord, IssuedApiKey, IssuedServiceToken, RevokedServiceToken, SandboxExit,
-    SandboxInfo, SchedulingConstraints, ServiceAuthMode, ServiceTokenList, ServiceTokenMetadata,
-    ServiceTokenScope, ShardQuotaUsage, Snapshot, SnapshotMode, SnapshotRequest, SnapshotResponse,
-    TenantQuotaSnapshot, TenantRecord, TerminateOutcome, TerminateResponse, TierQuotaConfig,
-    TierQuotaUsage, UpsertIngressRouteRequest, VersionInfo, WaitOptions, WorkerInfo,
-    create_mode_str, decode_hex, encode_hex, exit_reason_str, generate_request_id, job_runtime_str,
-    job_tier_str, parse_create_mode, parse_digest, parse_exit_reason, parse_job_id,
+    HealthResponse, HealthStatus, IngressLookupResponse, IngressRouteRecord, IssuedApiKey,
+    IssuedServiceToken, ListSandboxesQuery, PublicQuotasResponse, PublicTierQuotaUsage,
+    ResumeSandboxRequest, RevokedServiceToken, SandboxExit, SandboxInfo, SandboxListResponse,
+    SandboxesSummary, SchedulingConstraints, ServiceAuthMode, ServiceTokenList,
+    ServiceTokenMetadata, ServiceTokenScope, ShardQuotaUsage, Snapshot, SnapshotMode,
+    SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord, TerminateOutcome,
+    TerminateResponse, TierQuotaConfig, TierQuotaUsage, UpsertIngressRouteRequest, VersionInfo,
+    WaitOptions, WorkerInfo, decode_hex, encode_hex, exit_reason_str, generate_request_id,
+    job_runtime_str, job_tier_str, parse_digest, parse_exit_reason, parse_job_id,
     parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
-    preemption_outcome_str, validate_path_segment, validate_snapshot_manifest_digest,
+    preemption_outcome_str, validate_path_segment, validate_snapshot_id,
 };
 pub use workflows::{
     ClaimWorkflowRunnerRequest, CreateWorkflowRequest, DEFAULT_WORKFLOW_MAX_RETRIES,

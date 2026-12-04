@@ -25,20 +25,33 @@ fn rvisor_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor")
 }
 
-fn run_cli(url: &str, api_key: Option<&str>, args: &[&str]) -> Output {
+fn run_cli_with_internal(
+    url: &str,
+    internal_url: Option<&str>,
+    api_key: Option<&str>,
+    args: &[&str],
+) -> Output {
     let mut cmd = Command::new(rvisor_bin());
     cmd.env_remove("RVISOR_API_URL")
+        .env_remove("RVISOR_INTERNAL_URL")
         .env_remove("RVISOR_GATEWAY_URL")
         .env_remove("RVISOR_PLATFORM_GATEWAY_URL")
         .env_remove("RVISOR_API_KEY")
         .env_remove("RVISOR_RPC_URL")
         .arg("--url")
         .arg(url);
+    if let Some(iurl) = internal_url {
+        cmd.arg("--internal-url").arg(iurl);
+    }
     if let Some(key) = api_key {
         cmd.arg("--api-key").arg(key);
     }
     cmd.args(args);
     cmd.output().expect("execute rvisor CLI")
+}
+
+fn run_cli(url: &str, api_key: Option<&str>, args: &[&str]) -> Output {
+    run_cli_with_internal(url, None, api_key, args)
 }
 
 #[derive(Clone)]
@@ -67,18 +80,16 @@ impl MockFnEntry {
 
     fn public_json(&self) -> JsonValue {
         let mut obj = self.record.clone();
+        obj.remove("queue_object_id");
+        obj.remove("cpu_millis");
+        obj.remove("memory_mib");
         let cur = self.current_rev();
-        obj.insert(
-            "next_revision".into(),
-            JsonValue::from(self.highest_revision + 1),
-        );
         let revs = self
             .revisions
             .values()
             .map(|r| {
                 let mut o = JsonObject::new();
                 o.insert("revision".into(), JsonValue::from(r.revision));
-                o.insert("queue_object_id".into(), JsonValue::from(r.queue_object_id));
                 if let Some(ref img) = r.image {
                     o.insert("image".into(), JsonValue::from(img.as_str()));
                 }
@@ -103,6 +114,16 @@ impl MockFnEntry {
             let mut row = self.record.clone();
             row.insert("revision".into(), JsonValue::from(r.revision));
             row.insert("queue_object_id".into(), JsonValue::from(r.queue_object_id));
+            let vcpus = row.get("vcpus").and_then(JsonValue::as_f64).unwrap_or(1.0);
+            let ram_mib = row
+                .get("ram_mib")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(512);
+            row.insert(
+                "cpu_millis".into(),
+                JsonValue::from((vcpus * 1000.0).round() as u64),
+            );
+            row.insert("memory_mib".into(), JsonValue::from(ram_mib));
             match &r.image {
                 Some(img) => {
                     row.insert("image".into(), JsonValue::from(img.as_str()));
@@ -123,6 +144,7 @@ impl MockFnEntry {
                 row.insert("min_replicas".into(), JsonValue::from(0u64));
                 row.insert("buffer_replicas".into(), JsonValue::from(0u64));
             }
+            row.insert("shape_class".into(), JsonValue::from(0u64));
             row.insert("current".into(), JsonValue::from(r.revision == cur));
             JsonValue::Object(row)
         };
@@ -168,6 +190,7 @@ impl MockFnEntry {
 struct MockState {
     functions: BTreeMap<String, MockFnEntry>,
     triggers: BTreeMap<String, JsonObject>,
+    next_fn_id: u64,
     next_schedule_id: u64,
 }
 
@@ -187,6 +210,7 @@ impl MockServer {
         let state = Arc::new(Mutex::new(MockState {
             functions: BTreeMap::new(),
             triggers: BTreeMap::new(),
+            next_fn_id: 1,
             next_schedule_id: 1,
         }));
 
@@ -295,10 +319,11 @@ fn route_mock(
             .get("max_concurrency")
             .and_then(JsonValue::as_u64)
             .unwrap_or(tc);
-        let qid = obj
-            .get("queue_object_id")
-            .and_then(JsonValue::as_u64)
-            .unwrap();
+        let fn_seq = st.next_fn_id;
+        st.next_fn_id += 1;
+        let fn_id =
+            rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_FUNC, fn_seq);
+        let qid = 100 + fn_seq;
         let image = obj
             .get("image")
             .and_then(JsonValue::as_str)
@@ -309,6 +334,7 @@ fn route_mock(
             .map(ToOwned::to_owned);
 
         let mut rec = JsonObject::new();
+        rec.insert("id".into(), JsonValue::from(fn_id.as_str()));
         rec.insert("name".into(), JsonValue::from(name.as_str()));
         rec.insert(
             "tenant_id".into(),
@@ -327,20 +353,14 @@ fn route_mock(
         }
         rec.insert("queue_object_id".into(), JsonValue::from(qid));
         rec.insert(
-            "shape_class".into(),
-            obj.get("shape_class")
+            "vcpus".into(),
+            obj.get("vcpus")
                 .cloned()
-                .unwrap_or_else(|| JsonValue::from(0u64)),
+                .unwrap_or_else(|| JsonValue::from(1.0f64)),
         );
         rec.insert(
-            "cpu_millis".into(),
-            obj.get("cpu_millis")
-                .cloned()
-                .unwrap_or_else(|| JsonValue::from(1000u64)),
-        );
-        rec.insert(
-            "memory_mib".into(),
-            obj.get("memory_mib")
+            "ram_mib".into(),
+            obj.get("ram_mib")
                 .cloned()
                 .unwrap_or_else(|| JsonValue::from(512u64)),
         );
@@ -437,7 +457,7 @@ fn route_mock(
         return (200, "OK", JsonValue::Object(out));
     }
 
-    if path == "/v1/internal/functions" && method == "GET" {
+    if path == "/internal/v1/functions" && method == "GET" {
         let mut items = Vec::new();
         for entry in st.functions.values() {
             items.extend(entry.internal_rows());
@@ -552,7 +572,7 @@ fn route_mock(
                     .record
                     .get("queue_object_id")
                     .and_then(JsonValue::as_u64)
-                    .unwrap();
+                    .unwrap_or(100);
 
                 let mut cand = entry.record.clone();
                 for (k, v) in patch {
@@ -573,12 +593,7 @@ fn route_mock(
                     .get("spec_digest")
                     .and_then(JsonValue::as_str)
                     .map(ToOwned::to_owned);
-                let new_qid = cand
-                    .get("queue_object_id")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap();
-                let creates_rev =
-                    new_image != old_image || new_digest != old_digest || new_qid != old_qid;
+                let creates_rev = new_image != old_image || new_digest != old_digest;
                 if let Some(exp) = patch.get("expected_revision").and_then(JsonValue::as_u64) {
                     let next_rev = entry.highest_revision + 1;
                     if !creates_rev {
@@ -605,7 +620,9 @@ fn route_mock(
                 if creates_rev {
                     let new_rev = entry.highest_revision + 1;
                     entry.highest_revision = new_rev;
+                    let new_qid = old_qid + 1;
                     cand.insert("revision".into(), JsonValue::from(new_rev));
+                    cand.insert("queue_object_id".into(), JsonValue::from(new_qid));
                     entry.revisions.insert(
                         new_rev,
                         MockFnRev {
@@ -621,12 +638,17 @@ fn route_mock(
                 return (200, "OK", entry.public_json());
             }
             "DELETE" => {
-                if st.functions.remove(name).is_none() {
+                let Some(removed) = st.functions.remove(name) else {
                     return err_json(404, "Not Found", "not_found", "function pool not found");
-                }
+                };
+                let id = removed
+                    .record
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(name);
                 let mut out = JsonObject::new();
                 out.insert("deleted".into(), JsonValue::from(true));
-                out.insert("name".into(), JsonValue::from(name));
+                out.insert("id".into(), JsonValue::from(id));
                 return (200, "OK", JsonValue::Object(out));
             }
             _ => {}
@@ -642,12 +664,14 @@ fn route_mock(
         }
         let sid = st.next_schedule_id;
         st.next_schedule_id += 1;
+        let cron_id =
+            rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_CRON, sid);
         let enabled = obj
             .get("enabled")
             .and_then(JsonValue::as_bool)
             .unwrap_or(true);
         let mut rec = JsonObject::new();
-        rec.insert("schedule_id".into(), JsonValue::from(sid));
+        rec.insert("id".into(), JsonValue::from(cron_id.as_str()));
         rec.insert(
             "tenant_id".into(),
             JsonValue::from(
@@ -690,14 +714,14 @@ fn route_mock(
         );
         rec.insert("enabled".into(), JsonValue::from(enabled));
         rec.insert(
-            "next_firing_unix_sec".into(),
+            "next_firing_unix_ms".into(),
             if enabled {
-                JsonValue::from(1700006400u64)
+                JsonValue::from(1700006400000u64)
             } else {
                 JsonValue::Null
             },
         );
-        rec.insert("last_fired_unix_sec".into(), JsonValue::Null);
+        rec.insert("last_fired_unix_ms".into(), JsonValue::Null);
         rec.insert(
             "created_at_unix_ms".into(),
             JsonValue::from(1700000000000u64),
@@ -706,11 +730,11 @@ fn route_mock(
             "updated_at_unix_ms".into(),
             JsonValue::from(1700000000000u64),
         );
-        st.triggers.insert(name, rec.clone());
+        st.triggers.insert(cron_id, rec.clone());
         return (201, "Created", JsonValue::Object(rec));
     }
 
-    if (path == "/v1/triggers/cron" || path == "/v1/internal/triggers/cron") && method == "GET" {
+    if (path == "/v1/triggers/cron" || path == "/internal/v1/triggers/cron") && method == "GET" {
         let items = st
             .triggers
             .values()
@@ -722,10 +746,10 @@ fn route_mock(
         return (200, "OK", JsonValue::Object(out));
     }
 
-    if let Some(name) = path.strip_prefix("/v1/triggers/cron/") {
+    if let Some(id) = path.strip_prefix("/v1/triggers/cron/") {
         match method {
             "GET" => {
-                if let Some(rec) = st.triggers.get(name) {
+                if let Some(rec) = st.triggers.get(id) {
                     return (200, "OK", JsonValue::Object(rec.clone()));
                 }
                 return err_json(404, "Not Found", "not_found", "cron trigger not found");
@@ -733,7 +757,7 @@ fn route_mock(
             "PATCH" => {
                 let req = parse_json(body).unwrap();
                 let patch = req.as_object().unwrap();
-                let Some(rec) = st.triggers.get_mut(name) else {
+                let Some(rec) = st.triggers.get_mut(id) else {
                     return err_json(404, "Not Found", "not_found", "cron trigger not found");
                 };
                 for (k, v) in patch {
@@ -744,9 +768,9 @@ fn route_mock(
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(true);
                 rec.insert(
-                    "next_firing_unix_sec".into(),
+                    "next_firing_unix_ms".into(),
                     if enabled {
-                        JsonValue::from(1700009000u64)
+                        JsonValue::from(1700009000000u64)
                     } else {
                         JsonValue::Null
                     },
@@ -754,12 +778,12 @@ fn route_mock(
                 return (200, "OK", JsonValue::Object(rec.clone()));
             }
             "DELETE" => {
-                if st.triggers.remove(name).is_none() {
+                if st.triggers.remove(id).is_none() {
                     return err_json(404, "Not Found", "not_found", "cron trigger not found");
                 }
                 let mut out = JsonObject::new();
                 out.insert("deleted".into(), JsonValue::from(true));
-                out.insert("name".into(), JsonValue::from(name));
+                out.insert("id".into(), JsonValue::from(id));
                 return (200, "OK", JsonValue::Object(out));
             }
             _ => {}
@@ -817,8 +841,6 @@ fn cli_function_and_cron_crud_against_mock() {
             "function",
             "create",
             "infer",
-            "--queue-object-id",
-            "77",
             "--image",
             "registry.local/infer:v1",
             "--target-concurrency",
@@ -831,9 +853,10 @@ fn cli_function_and_cron_crud_against_mock() {
     );
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let v = parse_json(std::str::from_utf8(&r.stdout).unwrap().trim()).unwrap();
+    let fn_id = v.get("id").and_then(JsonValue::as_str).unwrap().to_owned();
+    assert!(fn_id.starts_with("func-"), "unexpected id: {fn_id}");
     assert_eq!(v.get("name").and_then(JsonValue::as_str), Some("infer"));
     assert_eq!(v.get("revision").and_then(JsonValue::as_u64), Some(1));
-    assert_eq!(v.get("next_revision").and_then(JsonValue::as_u64), Some(2));
     assert_eq!(
         v.get("max_concurrency").and_then(JsonValue::as_u64),
         Some(6)
@@ -879,8 +902,6 @@ fn cli_function_and_cron_crud_against_mock() {
             "infer",
             "--image",
             "registry.local/infer:v2",
-            "--queue-object-id",
-            "78",
             "--expected-revision",
             "9",
         ],
@@ -899,8 +920,6 @@ fn cli_function_and_cron_crud_against_mock() {
             "infer",
             "--image",
             "registry.local/infer:v2",
-            "--queue-object-id",
-            "78",
             "--max-concurrency",
             "10",
             "--min-replicas",
@@ -919,10 +938,6 @@ fn cli_function_and_cron_crud_against_mock() {
     );
     let v_upd = parse_json(std::str::from_utf8(&r_upd.stdout).unwrap().trim()).unwrap();
     assert_eq!(v_upd.get("revision").and_then(JsonValue::as_u64), Some(2));
-    assert_eq!(
-        v_upd.get("next_revision").and_then(JsonValue::as_u64),
-        Some(3)
-    );
     assert_eq!(
         v_upd.get("max_concurrency").and_then(JsonValue::as_u64),
         Some(10)
@@ -993,10 +1008,6 @@ fn cli_function_and_cron_crud_against_mock() {
     );
     let v_rb = parse_json(std::str::from_utf8(&r_rb.stdout).unwrap().trim()).unwrap();
     assert_eq!(v_rb.get("revision").and_then(JsonValue::as_u64), Some(1));
-    assert_eq!(
-        v_rb.get("next_revision").and_then(JsonValue::as_u64),
-        Some(3)
-    );
 
     // Retire non-current rev 2.
     let r_ret = run_cli(&url, key, &["function", "retire", "infer", "2"]);
@@ -1009,7 +1020,7 @@ fn cli_function_and_cron_crud_against_mock() {
 
     let r_rm = run_cli(&url, key, &["function", "rm", "infer"]);
     assert!(r_rm.status.success());
-    assert!(String::from_utf8_lossy(&r_rm.stdout).contains("deleted function infer"));
+    assert!(String::from_utf8_lossy(&r_rm.stdout).contains(&format!("deleted function {fn_id}")));
 
     // 404 maps to EXIT_NOT_FOUND (3)
     let r_404 = run_cli(&url, key, &["function", "get", "infer"]);
@@ -1032,6 +1043,11 @@ fn cli_function_and_cron_crud_against_mock() {
     );
     assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
     let vc = parse_json(std::str::from_utf8(&c.stdout).unwrap().trim()).unwrap();
+    let cron_id = vc.get("id").and_then(JsonValue::as_str).unwrap().to_owned();
+    assert!(
+        cron_id.starts_with("cron-"),
+        "unexpected cron id: {cron_id}"
+    );
     assert_eq!(vc.get("name").and_then(JsonValue::as_str), Some("nightly"));
     assert_eq!(vc.get("enabled").and_then(JsonValue::as_bool), Some(true));
 
@@ -1046,7 +1062,7 @@ fn cli_function_and_cron_crud_against_mock() {
             "--json",
             "cron",
             "update",
-            "nightly",
+            &cron_id,
             "--expr",
             "*/15 * * * *",
             "--no-at-least-once",
@@ -1074,19 +1090,22 @@ fn cli_function_and_cron_crud_against_mock() {
             .and_then(JsonValue::as_bool),
         Some(true)
     );
-    assert!(vc_upd.get("next_firing_unix_sec").unwrap().is_null());
+    assert!(vc_upd.get("next_firing_unix_ms").unwrap().is_null());
 
-    let c_rm = run_cli(&url, key, &["cron", "rm", "nightly"]);
+    let c_rm = run_cli(&url, key, &["cron", "rm", &cron_id]);
     assert!(c_rm.status.success());
-    assert!(String::from_utf8_lossy(&c_rm.stdout).contains("deleted cron trigger nightly"));
+    assert!(
+        String::from_utf8_lossy(&c_rm.stdout).contains(&format!("deleted cron trigger {cron_id}"))
+    );
 
-    let c_404 = run_cli(&url, key, &["cron", "get", "nightly"]);
+    let c_404 = run_cli(&url, key, &["cron", "get", &cron_id]);
     assert_eq!(c_404.status.code(), Some(3));
 }
 
 struct LiveApi {
     child: Child,
     http_url: String,
+    internal_url: String,
     _dir: tempfile::TempDir,
 }
 
@@ -1118,16 +1137,22 @@ fn cli_function_and_cron_against_live_api_if_built() {
     let admin_key = "cli-live-fn-cron-admin";
     let dir = tempdir("live");
     let mut cmd = Command::new(bin);
-    cmd.args(["--listen", "127.0.0.1:0"])
-        .arg("--state-dir")
-        .arg(dir.path().join("state"))
-        .args(["--api-key", admin_key, "--ready-timeout-ms", "200"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args([
+        "--listen",
+        "127.0.0.1:0",
+        "--internal-listen",
+        "127.0.0.1:0",
+    ])
+    .arg("--state-dir")
+    .arg(dir.path().join("state"))
+    .args(["--api-key", admin_key, "--ready-timeout-ms", "200"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
 
     let mut api = LiveApi {
         child: cmd.spawn().expect("spawn rvisor-infra-api"),
         http_url: String::new(),
+        internal_url: String::new(),
         _dir: dir,
     };
     let stdout = api.child.stdout.take().unwrap();
@@ -1139,13 +1164,14 @@ fn cli_function_and_cron_against_live_api_if_built() {
             }
         }
     });
-    loop {
+    while api.http_url.is_empty() || api.internal_url.is_empty() {
         let line = rx
             .recv_timeout(Duration::from_secs(15))
-            .expect("rvisor-infra-api did not report listening=");
+            .expect("rvisor-infra-api did not report listening= and internal_listen=");
         if let Some(addr) = line.strip_prefix("listening=") {
             api.http_url = format!("http://{addr}");
-            break;
+        } else if let Some(addr) = line.strip_prefix("internal_listen=") {
+            api.internal_url = format!("http://{addr}");
         }
     }
 
@@ -1157,8 +1183,6 @@ fn cli_function_and_cron_against_live_api_if_built() {
             "function",
             "create",
             "live-fn",
-            "--queue-object-id",
-            "99",
             "--image",
             "registry.local/live:v1",
             "--target-concurrency",
@@ -1195,10 +1219,8 @@ fn cli_function_and_cron_against_live_api_if_built() {
             "live-fn",
             "--image",
             "registry.local/live:v2",
-            "--queue-object-id",
-            "100",
             "--expected-revision",
-            "2",
+            "1",
         ],
     );
     assert!(
@@ -1229,35 +1251,36 @@ fn cli_function_and_cron_against_live_api_if_built() {
         String::from_utf8_lossy(&r_ret.stderr)
     );
 
-    let r_int = run_cli(
+    let r_int = run_cli_with_internal(
         &api.http_url,
+        Some(&api.internal_url),
         Some(admin_key),
         &["--json", "function", "ls", "--internal"],
     );
     assert!(r_int.status.success());
     assert!(String::from_utf8_lossy(&r_int.stdout).contains("live-fn"));
 
-    // Operator tenant_id=0 works end-to-end via CLI --tenant-id 0.
-    let r_t0_ls = run_cli(
+    // Default admin tenant_id=1 works end-to-end via CLI --tenant-id 1 (#2906 unified tenancy).
+    let r_t1_ls = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "function", "ls", "--tenant-id", "0"],
+        &["--json", "function", "ls", "--tenant-id", "1"],
     );
     assert!(
-        r_t0_ls.status.success(),
+        r_t1_ls.status.success(),
         "{}",
-        String::from_utf8_lossy(&r_t0_ls.stderr)
+        String::from_utf8_lossy(&r_t1_ls.stderr)
     );
-    assert!(String::from_utf8_lossy(&r_t0_ls.stdout).contains("live-fn"));
-    let r_t0_get = run_cli(
+    assert!(String::from_utf8_lossy(&r_t1_ls.stdout).contains("live-fn"));
+    let r_t1_get = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "function", "get", "live-fn", "--tenant-id", "0"],
+        &["--json", "function", "get", "live-fn", "--tenant-id", "1"],
     );
     assert!(
-        r_t0_get.status.success(),
+        r_t1_get.status.success(),
         "{}",
-        String::from_utf8_lossy(&r_t0_get.stderr)
+        String::from_utf8_lossy(&r_t1_get.stderr)
     );
 
     let c = run_cli(
@@ -1276,16 +1299,21 @@ fn cli_function_and_cron_against_live_api_if_built() {
     );
     assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
     let vc = parse_json(std::str::from_utf8(&c.stdout).unwrap().trim()).unwrap();
+    let live_cron_id = vc.get("id").and_then(JsonValue::as_str).unwrap().to_owned();
     assert!(
-        vc.get("next_firing_unix_sec")
+        vc.get("next_firing_unix_ms")
             .and_then(JsonValue::as_u64)
             .is_some()
     );
 
     assert!(
-        run_cli(&api.http_url, Some(admin_key), &["cron", "rm", "live-cron"])
-            .status
-            .success()
+        run_cli(
+            &api.http_url,
+            Some(admin_key),
+            &["cron", "rm", &live_cron_id]
+        )
+        .status
+        .success()
     );
     assert!(
         run_cli(

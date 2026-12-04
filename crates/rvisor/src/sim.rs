@@ -18,13 +18,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::util::connect_addr_for_bind;
+use rvisor_common::id::{
+    ID_PREFIX_CERT, ID_PREFIX_SNAP, ID_PREFIX_TOK, ID_PREFIX_WS, format_opaque_id_u64,
+};
 use rvisor_sdk::{
-    Attempt, CertificateMetadata, CreateMode, ExitReason, IssuedServiceToken, JobId, JobRuntime,
-    JobTier, PlacementEpoch, PreemptionOutcome, RevokedServiceToken, SandboxExit, SandboxInfo,
-    ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope, Snapshot, SnapshotMode,
-    TerminateOutcome, TerminateResponse, WorkerInfo, encode_hex, format_worker_id,
-    generate_request_id, parse_create_mode, parse_digest, parse_job_id, parse_job_runtime,
-    parse_job_tier, parse_preemption_outcome, parse_request_id,
+    Attempt, BINARY_VERSION, BINARY_VERSION_TAG, CertificateMetadata, ExitReason,
+    IssuedServiceToken, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
+    RevokedServiceToken, SandboxExit, SandboxInfo, ServiceTokenList, ServiceTokenMetadata,
+    ServiceTokenScope, Snapshot, SnapshotMode, TerminateOutcome, TerminateResponse, WorkerInfo,
+    encode_hex, format_worker_id, generate_request_id, parse_digest, parse_job_id,
+    parse_job_runtime, parse_job_tier, parse_preemption_outcome, validate_snapshot_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -216,7 +219,7 @@ struct SimState {
     idempotency: HashMap<String, JobId>,
     sandboxes: BTreeMap<JobId, SandboxInfo>,
     sandbox_resources: BTreeMap<JobId, (u32, u32)>,
-    snapshots: BTreeMap<String, String>,
+    snapshots: BTreeSet<String>,
     worker_endpoint: String,
     consoles: BTreeMap<JobId, console::OutputRing>,
     unplaced: BTreeSet<JobId>,
@@ -226,9 +229,9 @@ struct SimState {
     kill_on_close_kills: u64,
     next_service_token: u64,
     service_tokens: Vec<ServiceTokenMetadata>,
-    ingress_dir_version: u64,
-    acme_challenges: BTreeMap<(String, String), (String, u64)>,
-    ingress_certs: BTreeMap<(u64, u64), CertificateMetadata>,
+    acme_challenges: BTreeMap<(String, String), String>,
+    next_cert: u64,
+    ingress_certs: BTreeMap<(u64, String), CertificateMetadata>,
 }
 
 impl SimState {
@@ -241,7 +244,7 @@ impl SimState {
             idempotency: HashMap::new(),
             sandboxes: BTreeMap::new(),
             sandbox_resources: BTreeMap::new(),
-            snapshots: BTreeMap::new(),
+            snapshots: BTreeSet::new(),
             worker_endpoint: format!("sim://{bind_addr}"),
             consoles: BTreeMap::new(),
             unplaced: BTreeSet::new(),
@@ -251,8 +254,8 @@ impl SimState {
             kill_on_close_kills: 0,
             next_service_token: 1,
             service_tokens: Vec::new(),
-            ingress_dir_version: 0,
             acme_challenges: BTreeMap::new(),
+            next_cert: 1,
             ingress_certs: BTreeMap::new(),
         }
     }
@@ -263,19 +266,18 @@ impl SimState {
         JobId::new(0, seq)
     }
 
-    fn alloc_snapshot(&mut self, source: JobId, mode: SnapshotMode) -> (String, String) {
+    fn alloc_snapshot(&mut self, _source: JobId, _mode: SnapshotMode) -> String {
         let n = self.next_snapshot;
         self.next_snapshot += 1;
-        let snapshot_id = format!("snap-{n}");
-        let mut digest_bytes = [0u8; 32];
-        digest_bytes[0..8].copy_from_slice(&n.to_le_bytes());
-        digest_bytes[8..10].copy_from_slice(&source.shard.to_le_bytes());
-        digest_bytes[10..18].copy_from_slice(&source.sequence.to_le_bytes());
-        digest_bytes[18] = mode as u8;
-        let manifest_digest = encode_hex(&digest_bytes);
-        self.snapshots
-            .insert(manifest_digest.clone(), snapshot_id.clone());
-        (snapshot_id, manifest_digest)
+        let snapshot_id = format_opaque_id_u64(ID_PREFIX_SNAP, n);
+        self.snapshots.insert(snapshot_id.clone());
+        snapshot_id
+    }
+
+    fn alloc_cert_id(&mut self) -> String {
+        let n = self.next_cert;
+        self.next_cert += 1;
+        format_opaque_id_u64(ID_PREFIX_CERT, n)
     }
 
     fn workers(&self) -> Vec<WorkerInfo> {
@@ -998,8 +1000,7 @@ fn read_chunked_request_body<R: BufRead>(
 fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> RawResponse {
     let path = req.path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
-    let is_frontend = path == "/v1/frontend" || path.starts_with("/v1/frontend/");
-    let wants_json = is_frontend || req.wants_json();
+    let wants_json = req.wants_json();
 
     if path == "/healthz" {
         if req.method != "GET" && req.method != "HEAD" {
@@ -1041,7 +1042,7 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
     if path == "/v1/sandboxes" {
         return match req.method.as_str() {
             "POST" => handle_create_sandbox(req, &mut state, wants_json),
-            "GET" => handle_list_sandboxes(&state, wants_json),
+            "GET" => handle_list_sandboxes(req, &state, wants_json),
             _ => RawResponse::error(
                 wants_json,
                 405,
@@ -1052,7 +1053,43 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
         };
     }
 
-    if path == "/v1/workers" {
+    if path == "/v1/quotas" {
+        return match req.method.as_str() {
+            "GET" | "HEAD" => handle_public_quotas(&state),
+            _ => RawResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: GET",
+            ),
+        };
+    }
+
+    if path == "/internal/v1/version" {
+        return match req.method.as_str() {
+            "GET" | "HEAD" => {
+                let mut obj = JsonObject::new();
+                obj.insert("binary_version".into(), JsonValue::from(BINARY_VERSION));
+                obj.insert(
+                    "binary_version_tag".into(),
+                    JsonValue::from(BINARY_VERSION_TAG),
+                );
+                obj.insert("protocol_version".into(), JsonValue::from(1u64));
+                obj.insert("record_version".into(), JsonValue::from(1u64));
+                RawResponse::json(200, "OK", &JsonValue::Object(obj))
+            }
+            _ => RawResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: GET",
+            ),
+        };
+    }
+
+    if path == "/internal/v1/workers" {
         return match req.method.as_str() {
             "GET" => handle_list_workers(&state, wants_json),
             _ => RawResponse::error(
@@ -1065,8 +1102,11 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
         };
     }
 
-    if path == "/v1/frontend" || path.starts_with("/v1/frontend/") {
-        return dispatch_frontend(req, path, &state);
+    if let Some(rest) = path.strip_prefix("/internal/v1/tenants/")
+        && let Some((tid_str, tail)) = rest.split_once('/')
+        && tail == "quotas"
+    {
+        return handle_internal_tenant_quotas(tid_str, &state);
     }
 
     if path == "/v1/service-tokens"
@@ -1079,16 +1119,21 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
     if path == "/v1/ingress/certs"
         || path.starts_with("/v1/ingress/certs/")
         || path.starts_with("/v1/ingress/acme/")
+        || path.starts_with("/internal/v1/ingress/acme/")
+        || path == "/internal/v1/ingress/wildcard-certs"
+        || path.starts_with("/internal/v1/ingress/wildcard-certs/")
     {
         return dispatch_ingress_certs(req, path, &mut state);
     }
 
     if path == "/v1/aliases"
         || path.starts_with("/v1/aliases/")
-        || path == "/v1/tenants"
-        || path.starts_with("/v1/tenants/")
+        || path == "/internal/v1/tenants"
+        || path.starts_with("/internal/v1/tenants/")
         || path == "/v1/ingress"
         || path.starts_with("/v1/ingress/")
+        || path == "/internal/v1/ingress"
+        || path.starts_with("/internal/v1/ingress/")
     {
         return RawResponse::error(
             wants_json,
@@ -1100,7 +1145,22 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
     }
 
     if let Some(rest) = path.strip_prefix("/v1/snapshots/") {
-        if rest.is_empty() || rest.contains('/') {
+        if let Some((snap_id, action)) = rest.split_once('/') {
+            if action == "clone" {
+                if req.method != "POST" {
+                    return RawResponse::error(
+                        wants_json,
+                        405,
+                        "Method Not Allowed",
+                        "method_not_allowed",
+                        "use POST",
+                    );
+                }
+                return handle_clone_snapshot(snap_id, req, &mut state, wants_json);
+            }
+            return RawResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+        }
+        if rest.is_empty() {
             return RawResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
         }
         if req.method != "DELETE" {
@@ -1129,6 +1189,18 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
                         );
                     }
                     handle_terminate(id_str, req, &mut state, wants_json)
+                }
+                "resume" => {
+                    if req.method != "POST" {
+                        return RawResponse::error(
+                            wants_json,
+                            405,
+                            "Method Not Allowed",
+                            "method_not_allowed",
+                            "use POST",
+                        );
+                    }
+                    handle_resume_sandbox(id_str, req, &mut state, wants_json)
                 }
                 "exec" => {
                     if req.method != "POST" {
@@ -1166,14 +1238,14 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
                     }
                     handle_fork(id_str, req, &mut state, wants_json)
                 }
-                "attach" | "output" if req.method != "GET" => RawResponse::error(
+                "attach" | "logs" if req.method != "GET" => RawResponse::error(
                     wants_json,
                     405,
                     "Method Not Allowed",
                     "method_not_allowed",
                     "use GET",
                 ),
-                "attach" | "output" if state.console_refusals.0 > 0 => {
+                "attach" | "logs" if state.console_refusals.0 > 0 => {
                     let (left, status, code) = state.console_refusals;
                     state.console_refusals.0 = left - 1;
                     let reason = match status {
@@ -1184,7 +1256,7 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
                     RawResponse::error(wants_json, status, reason, code, "refused by the simulator")
                 }
                 "attach" => console::handle_attach(id_str, req, &mut state, wants_json),
-                "output" => console::handle_output(id_str, req, &state, wants_json),
+                "logs" => console::handle_output(id_str, req, &state, wants_json),
                 _ => RawResponse::error(
                     wants_json,
                     404,
@@ -1196,12 +1268,13 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
         } else {
             return match req.method.as_str() {
                 "GET" => handle_get_sandbox(rest, &state, wants_json),
+                "DELETE" => handle_delete_sandbox(rest, &mut state, wants_json),
                 _ => RawResponse::error(
                     wants_json,
                     405,
                     "Method Not Allowed",
                     "method_not_allowed",
-                    "use GET",
+                    "use GET or DELETE",
                 ),
             };
         }
@@ -1235,14 +1308,7 @@ fn sim_query_tenant_id(req: &ParsedRequest) -> Result<u64, RawResponse> {
 }
 
 fn sim_cert_metadata_to_json(meta: &CertificateMetadata) -> JsonValue {
-    let mut val = parse_json(&meta.to_json_string()).expect("valid metadata json");
-    if let JsonValue::Object(ref mut obj) = val {
-        obj.insert(
-            "private_key".into(),
-            JsonValue::from("<redacted-private-key>"),
-        );
-    }
-    val
+    parse_json(&meta.to_json_string()).expect("valid metadata json")
 }
 
 fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState) -> RawResponse {
@@ -1252,95 +1318,105 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
         && !token.is_empty()
         && !token.contains('/')
     {
-        let host_norm = host.to_ascii_lowercase();
-        return match req.method.as_str() {
-            "PUT" => {
-                let body_str = match std::str::from_utf8(&req.body) {
-                    Ok(s) => s.trim(),
-                    Err(_) => {
-                        return RawResponse::error(
-                            true,
-                            400,
-                            "Bad Request",
-                            "invalid_request",
-                            "request body must be valid UTF-8",
-                        );
-                    }
-                };
-                let Ok(val) = parse_json(body_str) else {
-                    return RawResponse::error(
-                        true,
-                        400,
-                        "Bad Request",
-                        "invalid_request",
-                        "invalid JSON body",
-                    );
-                };
-                let Some(key_auth) = val
-                    .as_object()
-                    .and_then(|o| o.get("key_authorization"))
-                    .and_then(JsonValue::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                else {
-                    return RawResponse::error(
-                        true,
-                        400,
-                        "Bad Request",
-                        "invalid_request",
-                        "`key_authorization` is required",
-                    );
-                };
-                state.ingress_dir_version = state.ingress_dir_version.saturating_add(1);
-                let ver = state.ingress_dir_version;
-                state.acme_challenges.insert(
-                    (host_norm.clone(), token.to_owned()),
-                    (key_auth.to_owned(), ver),
-                );
-                let mut out = JsonObject::new();
-                out.insert("hostname".into(), JsonValue::from(host_norm));
-                out.insert("token".into(), JsonValue::from(token));
-                out.insert("key_authorization".into(), JsonValue::from(key_auth));
-                out.insert("directory_version".into(), JsonValue::from(ver));
-                RawResponse::json(200, "OK", &JsonValue::Object(out))
-            }
-            "GET" | "HEAD" => {
-                let dir_ver = state.ingress_dir_version;
-                let Some((key_auth, _)) = state
-                    .acme_challenges
-                    .get(&(host_norm.clone(), token.to_owned()))
-                else {
-                    let mut out = JsonObject::new();
-                    out.insert("error".into(), JsonValue::from("not_found"));
-                    out.insert(
-                        "message".into(),
-                        JsonValue::from("ACME HTTP-01 challenge not found"),
-                    );
-                    out.insert("directory_version".into(), JsonValue::from(dir_ver));
-                    return RawResponse::json(404, "Not Found", &JsonValue::Object(out));
-                };
-                let mut out = JsonObject::new();
-                out.insert("hostname".into(), JsonValue::from(host_norm));
-                out.insert("token".into(), JsonValue::from(token));
-                out.insert(
-                    "key_authorization".into(),
-                    JsonValue::from(key_auth.as_str()),
-                );
-                out.insert("directory_version".into(), JsonValue::from(dir_ver));
-                RawResponse::json(200, "OK", &JsonValue::Object(out))
-            }
-            _ => RawResponse::error(
+        if req.method != "PUT" {
+            return RawResponse::error(
                 true,
                 405,
                 "Method Not Allowed",
                 "method_not_allowed",
-                "supported methods: GET, PUT",
-            ),
+                "supported method: PUT",
+            );
+        }
+        let host_norm = host.to_ascii_lowercase();
+        let body_str = match std::str::from_utf8(&req.body) {
+            Ok(s) => s.trim(),
+            Err(_) => {
+                return RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "request body must be valid UTF-8",
+                );
+            }
         };
+        let Ok(val) = parse_json(body_str) else {
+            return RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "invalid JSON body",
+            );
+        };
+        let Some(key_auth) = val
+            .as_object()
+            .and_then(|o| o.get("key_authorization"))
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return RawResponse::error(
+                true,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "`key_authorization` is required",
+            );
+        };
+        state
+            .acme_challenges
+            .insert((host_norm.clone(), token.to_owned()), key_auth.to_owned());
+        let mut out = JsonObject::new();
+        out.insert("hostname".into(), JsonValue::from(host_norm));
+        out.insert("token".into(), JsonValue::from(token));
+        out.insert("key_authorization".into(), JsonValue::from(key_auth));
+        return RawResponse::json(200, "OK", &JsonValue::Object(out));
     }
 
-    if path == "/v1/ingress/certs" {
+    if let Some(rest) = path.strip_prefix("/internal/v1/ingress/acme/")
+        && let Some((host, token)) = rest.split_once('/')
+        && !host.is_empty()
+        && !token.is_empty()
+        && !token.contains('/')
+    {
+        if req.method != "GET" && req.method != "HEAD" {
+            return RawResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: GET",
+            );
+        }
+        let host_norm = host.to_ascii_lowercase();
+        let Some(key_auth) = state
+            .acme_challenges
+            .get(&(host_norm.clone(), token.to_owned()))
+        else {
+            return RawResponse::error(
+                true,
+                404,
+                "Not Found",
+                "not_found",
+                "ACME HTTP-01 challenge not found",
+            );
+        };
+        let mut out = JsonObject::new();
+        out.insert("hostname".into(), JsonValue::from(host_norm));
+        out.insert("token".into(), JsonValue::from(token));
+        out.insert(
+            "key_authorization".into(),
+            JsonValue::from(key_auth.as_str()),
+        );
+        return RawResponse::json(200, "OK", &JsonValue::Object(out));
+    }
+
+    let is_wildcard_route = path == "/internal/v1/ingress/wildcard-certs"
+        || path.starts_with("/internal/v1/ingress/wildcard-certs/");
+
+    if path == "/v1/ingress/certs" || path == "/internal/v1/ingress/wildcard-certs" {
         return match req.method.as_str() {
-            "POST" | "PUT" => {
+            "POST" => {
                 let body_str = match std::str::from_utf8(&req.body) {
                     Ok(s) => s.trim(),
                     Err(_) => {
@@ -1371,19 +1447,26 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
                         "request body must be a JSON object",
                     );
                 };
-                let Some(cert_id) = obj
-                    .get("cert_id")
-                    .and_then(JsonValue::as_u64)
-                    .filter(|&id| id > 0)
-                else {
+                if obj.contains_key("cert_id") {
                     return RawResponse::error(
                         true,
                         400,
                         "Bad Request",
                         "invalid_request",
-                        "`cert_id` must be a non-zero u64",
+                        "`cert_id` is server-assigned and must not be provided by the caller",
                     );
-                };
+                }
+                if !is_wildcard_route
+                    && obj.get("is_wildcard").and_then(JsonValue::as_bool) == Some(true)
+                {
+                    return RawResponse::error(
+                        true,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "wildcard certificates must be stored via /internal/v1/ingress/wildcard-certs",
+                    );
+                }
                 let Some(cert_chain_pem) = obj
                     .get("cert_chain_pem")
                     .and_then(JsonValue::as_str)
@@ -1411,18 +1494,19 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
                         "`private_key` is required",
                     );
                 };
-                let is_wildcard = obj
-                    .get("is_wildcard")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
-                let hostname = if is_wildcard {
-                    Some("*.apps.rvisor.local".to_owned())
+                let hostname = if is_wildcard_route {
+                    Some(
+                        obj.get("hostname")
+                            .and_then(JsonValue::as_str)
+                            .map(|h| h.to_ascii_lowercase())
+                            .unwrap_or_else(|| "*.apps.rvisor.local".to_owned()),
+                    )
                 } else {
                     obj.get("hostname")
                         .and_then(JsonValue::as_str)
                         .map(|h| h.to_ascii_lowercase())
                 };
-                let tenant_id = if is_wildcard {
+                let tenant_id = if is_wildcard_route {
                     0
                 } else if let Some(tid) = obj.get("tenant_id").and_then(JsonValue::as_u64) {
                     if tid == 0 {
@@ -1451,11 +1535,12 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
                     }
                 };
                 let expires_at_unix_ms = obj.get("expires_at_unix_ms").and_then(JsonValue::as_u64);
+                let cert_id = state.alloc_cert_id();
                 let meta = CertificateMetadata {
                     tenant_id,
-                    cert_id,
+                    cert_id: cert_id.clone(),
                     hostname,
-                    is_wildcard,
+                    is_wildcard: is_wildcard_route,
                     cert_chain_pem,
                     created_at_unix_ms: now_unix_ms(),
                     expires_at_unix_ms,
@@ -1466,9 +1551,13 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
                 RawResponse::json(201, "Created", &sim_cert_metadata_to_json(&meta))
             }
             "GET" | "HEAD" => {
-                let tid = match sim_query_tenant_id(req) {
-                    Ok(t) => t,
-                    Err(resp) => return resp,
+                let tid = if is_wildcard_route {
+                    0
+                } else {
+                    match sim_query_tenant_id(req) {
+                        Ok(t) => t,
+                        Err(resp) => return resp,
+                    }
                 };
                 let items: Vec<JsonValue> = state
                     .ingress_certs
@@ -1486,12 +1575,15 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
                 405,
                 "Method Not Allowed",
                 "method_not_allowed",
-                "supported methods: GET, POST, PUT",
+                "supported methods: GET, POST",
             ),
         };
     }
 
-    if let Some(cert_id_str) = path.strip_prefix("/v1/ingress/certs/") {
+    let cert_id_opt = path
+        .strip_prefix("/v1/ingress/certs/")
+        .or_else(|| path.strip_prefix("/internal/v1/ingress/wildcard-certs/"));
+    if let Some(cert_id_str) = cert_id_opt {
         if req.method != "GET" && req.method != "HEAD" {
             return RawResponse::error(
                 true,
@@ -1501,20 +1593,16 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
                 "use GET",
             );
         }
-        let Ok(cert_id) = cert_id_str.trim().parse::<u64>() else {
-            return RawResponse::error(
-                true,
-                400,
-                "Bad Request",
-                "invalid_request",
-                "cert_id must be a u64",
-            );
+        let cert_id = cert_id_str.trim();
+        let tid = if is_wildcard_route {
+            0
+        } else {
+            match sim_query_tenant_id(req) {
+                Ok(t) => t,
+                Err(resp) => return resp,
+            }
         };
-        let tid = match sim_query_tenant_id(req) {
-            Ok(t) => t,
-            Err(resp) => return resp,
-        };
-        let Some(meta) = state.ingress_certs.get(&(tid, cert_id)) else {
+        let Some(meta) = state.ingress_certs.get(&(tid, cert_id.to_owned())) else {
             return RawResponse::error(
                 true,
                 404,
@@ -1532,22 +1620,32 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
 #[derive(Default)]
 struct CreateFields {
     request_id: Option<String>,
-    mode: CreateMode,
     runtime: JobRuntime,
-    job_id: Option<JobId>,
-    manifest_digest: Option<String>,
     spec_digest: Option<String>,
-    image_digest: Option<String>,
     image: Option<String>,
     tier: JobTier,
     preemption_outcome: PreemptionOutcome,
     explicit_preemption_outcome: bool,
     cpu_millis: Option<u32>,
     memory_mib: Option<u32>,
-    shape_class: Option<u32>,
     deadline_unix_ms: Option<u64>,
-    wait_ready: bool,
+    wait: bool,
 }
+
+const LEGACY_CREATE_FIELDS: &[&str] = &[
+    "request_id",
+    "mode",
+    "job_id",
+    "manifest_digest",
+    "image_digest",
+    "argv",
+    "cpu_millis",
+    "memory_mib",
+    "shape_class",
+    "wait_ready",
+    "name",
+    "stream_shell",
+];
 
 fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
     let mut fields = CreateFields::default();
@@ -1560,12 +1658,10 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         let obj = val
             .as_object()
             .ok_or_else(|| "create body must be a JSON object".to_owned())?;
-        if let Some(s) = obj.get("request_id").and_then(JsonValue::as_str) {
-            let parsed = parse_request_id(s).map_err(|e| e.to_string())?;
-            fields.request_id = Some(encode_hex(&parsed));
-        }
-        if let Some(s) = obj.get("mode").and_then(JsonValue::as_str) {
-            fields.mode = parse_create_mode(s).map_err(|e| e.to_string())?;
+        for &legacy in LEGACY_CREATE_FIELDS {
+            if obj.contains_key(legacy) {
+                return Err(format!("unknown or removed field `{legacy}`"));
+            }
         }
         if let Some(v) = obj.get("runtime")
             && !v.is_null()
@@ -1575,19 +1671,8 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
             })?;
             fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
         }
-        if let Some(s) = obj.get("job_id").and_then(JsonValue::as_str) {
-            fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
-        }
-        fields.manifest_digest = obj
-            .get("manifest_digest")
-            .and_then(JsonValue::as_str)
-            .map(ToOwned::to_owned);
         fields.spec_digest = obj
             .get("spec_digest")
-            .and_then(JsonValue::as_str)
-            .map(ToOwned::to_owned);
-        fields.image_digest = obj
-            .get("image_digest")
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
         fields.image = obj
@@ -1601,38 +1686,23 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
             fields.preemption_outcome = parse_preemption_outcome(s).map_err(|e| e.to_string())?;
             fields.explicit_preemption_outcome = true;
         }
-        fields.cpu_millis = obj
-            .get("cpu_millis")
-            .and_then(JsonValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .or_else(|| {
-                obj.get("vcpus").and_then(|v| match v {
-                    JsonValue::Number(n) => {
-                        let f = n.as_f64();
-                        if f.is_finite() && f > 0.0 {
-                            Some((f * 1000.0).round() as u32)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-            });
+        fields.cpu_millis = obj.get("vcpus").and_then(|v| match v {
+            JsonValue::Number(n) => {
+                let f = n.as_f64();
+                if f.is_finite() && f > 0.0 {
+                    Some((f * 1000.0).round() as u32)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        });
         fields.memory_mib = obj
-            .get("memory_mib")
-            .and_then(JsonValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .or_else(|| {
-                obj.get("ram_mib")
-                    .and_then(JsonValue::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-            });
-        fields.shape_class = obj
-            .get("shape_class")
+            .get("ram_mib")
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         fields.deadline_unix_ms = obj.get("deadline_unix_ms").and_then(JsonValue::as_u64);
-        fields.wait_ready = obj.get("wait_ready").and_then(JsonValue::as_bool) == Some(true);
+        fields.wait = obj.get("wait").and_then(JsonValue::as_bool) == Some(true);
     } else if !body_str.is_empty() {
         return Err("request body must be a JSON object".to_owned());
     }
@@ -1640,16 +1710,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
     if let Some(hdr_key) = req.header("idempotency-key") {
         let normalized = hdr_key.trim().to_ascii_lowercase();
         if !normalized.is_empty() {
-            if let Some(ref body_id) = fields.request_id {
-                if *body_id != normalized {
-                    return Err(
-                        "conflicting `request_id` body field and `Idempotency-Key` header"
-                            .to_owned(),
-                    );
-                }
-            } else {
-                fields.request_id = Some(normalized);
-            }
+            fields.request_id = Some(normalized);
         }
     }
 
@@ -1714,15 +1775,6 @@ fn handle_create_sandbox(
                 "runtime `bare` requires an admin API key",
             );
         }
-        if matches!(fields.mode, CreateMode::Resume) || fields.manifest_digest.is_some() {
-            return RawResponse::error(
-                wants_json,
-                400,
-                "Bad Request",
-                "invalid_request",
-                "a `bare` job has no snapshot: it cannot be resumed or start from a manifest",
-            );
-        }
         let Some(ref raw_spec) = fields.spec_digest else {
             return RawResponse::error(
                 wants_json,
@@ -1782,117 +1834,231 @@ fn handle_create_sandbox(
         return format_sandbox_response(existing, 200, "OK", wants_json);
     }
 
-    match fields.mode {
-        CreateMode::Create | CreateMode::Clone => {
-            if matches!(fields.mode, CreateMode::Clone) {
-                let Some(ref digest) = fields.manifest_digest else {
-                    return RawResponse::error(
-                        wants_json,
-                        400,
-                        "Bad Request",
-                        "invalid_request",
-                        "manifest_digest is required when mode is `clone`",
-                    );
-                };
-                if let Err(e) = parse_digest(digest) {
-                    return RawResponse::error(
-                        wants_json,
-                        400,
-                        "Bad Request",
-                        "invalid_request",
-                        &e.to_string(),
-                    );
-                }
-            }
-            let id = state.alloc_job_id();
-            let info = SandboxInfo {
-                job_id: id,
-                state: "running".to_owned(),
-                runtime: Some(fields.runtime),
-                worker_id: Some(1),
-                attempt: Some(Attempt(1)),
-                epoch: Some(PlacementEpoch(1)),
-                control_endpoint: Some(format!("sim://worker-1/{}", id)),
-                tier: Some(fields.tier),
-                batch_start_deadline_unix_ms: None,
-                preemption_outcome: Some(fields.preemption_outcome),
-                image: fields.image,
-                region: None,
-                spec_digest: parsed_spec_digest,
-                last_snapshot: None,
-                exit: None,
-            };
-            state.idempotency.insert(req_key, id);
-            state.sandboxes.insert(id, info.clone());
-            if !fields.wait_ready {
-                state.unplaced.insert(id);
-            }
-            state.sandbox_resources.insert(
-                id,
-                (
-                    fields.cpu_millis.unwrap_or(DEFAULT_SIM_CPU_MILLIS),
-                    fields.memory_mib.unwrap_or(DEFAULT_SIM_MEMORY_MIB),
-                ),
+    let id = state.alloc_job_id();
+    let info = SandboxInfo {
+        job_id: id,
+        state: "running".to_owned(),
+        runtime: Some(fields.runtime),
+        worker_id: Some(1),
+        attempt: Some(Attempt(1)),
+        epoch: Some(PlacementEpoch(1)),
+        control_endpoint: Some(format!("sim://worker-1/{}", id)),
+        tier: Some(fields.tier),
+        batch_start_deadline_unix_ms: None,
+        preemption_outcome: Some(fields.preemption_outcome),
+        image: fields.image,
+        region: None,
+        spec_digest: parsed_spec_digest,
+        last_snapshot_id: None,
+        exit: None,
+    };
+    state.idempotency.insert(req_key, id);
+    state.sandboxes.insert(id, info.clone());
+    if !fields.wait {
+        state.unplaced.insert(id);
+    }
+    state.sandbox_resources.insert(
+        id,
+        (
+            fields.cpu_millis.unwrap_or(DEFAULT_SIM_CPU_MILLIS),
+            fields.memory_mib.unwrap_or(DEFAULT_SIM_MEMORY_MIB),
+        ),
+    );
+    format_sandbox_response(&info, 201, "Created", wants_json)
+}
+
+fn handle_resume_sandbox(
+    id_str: &str,
+    req: &ParsedRequest,
+    state: &mut SimState,
+    wants_json: bool,
+) -> RawResponse {
+    let Ok(target_id) = parse_job_id(id_str) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    let req_key = req
+        .header("idempotency-key")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref key) = req_key
+        && let Some(&existing_id) = state.idempotency.get(key)
+        && let Some(existing) = state.sandboxes.get(&existing_id)
+    {
+        return format_sandbox_response(existing, 200, "OK", wants_json);
+    }
+    let body_str = match std::str::from_utf8(&req.body) {
+        Ok(s) => s.trim(),
+        Err(_) => {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "request body must be valid UTF-8",
             );
-            format_sandbox_response(&info, 201, "Created", wants_json)
         }
-        CreateMode::Resume => {
-            let Some(target_id) = fields.job_id else {
-                return RawResponse::error(
-                    wants_json,
-                    400,
-                    "Bad Request",
-                    "missing_job_id",
-                    "job_id is required for mode=resume",
-                );
-            };
-            if let Some(ref digest) = fields.manifest_digest
-                && let Err(e) = parse_digest(digest)
-            {
-                return RawResponse::error(
-                    wants_json,
-                    400,
-                    "Bad Request",
-                    "invalid_request",
-                    &e.to_string(),
-                );
-            }
-            let Some(sb) = state.sandboxes.get_mut(&target_id) else {
-                return RawResponse::error(
-                    wants_json,
-                    404,
-                    "Not Found",
-                    "not_found",
-                    "sandbox not found",
-                );
-            };
-            if sb.state == "running" {
-                return RawResponse::error(
-                    wants_json,
-                    409,
-                    "Conflict",
-                    "conflict",
-                    &format!("job {target_id} is already live"),
-                );
-            }
-            if sb.state != "stopped" {
-                return RawResponse::error(
-                    wants_json,
-                    409,
-                    "Conflict",
-                    "resume_conflict",
-                    &format!("job {target_id} is {}, not stopped", sb.state),
-                );
-            }
-            let next_epoch = sb.epoch.map_or(1, |e| e.0 + 1);
-            sb.epoch = Some(PlacementEpoch(next_epoch));
-            sb.state = "running".to_owned();
-            sb.exit = None;
-            let info = sb.clone();
-            state.idempotency.insert(req_key, target_id);
-            format_sandbox_response(&info, 201, "Created", wants_json)
+    };
+    if !body_str.is_empty() {
+        let Ok(val) = parse_json(body_str) else {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "invalid JSON body",
+            );
+        };
+        if let Some(snap_id) = val.get("snapshot_id").and_then(JsonValue::as_str)
+            && let Err(e) = validate_snapshot_id(snap_id)
+        {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                &e.to_string(),
+            );
         }
     }
+    let Some(sb) = state.sandboxes.get_mut(&target_id) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    if sb.state == "running" {
+        return RawResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "conflict",
+            &format!("job {target_id} is already live"),
+        );
+    }
+    if sb.state != "stopped" {
+        return RawResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "resume_conflict",
+            &format!("job {target_id} is {}, not stopped", sb.state),
+        );
+    }
+    let next_epoch = sb.epoch.map_or(1, |e| e.0 + 1);
+    sb.epoch = Some(PlacementEpoch(next_epoch));
+    sb.state = "running".to_owned();
+    sb.exit = None;
+    let info = sb.clone();
+    if let Some(key) = req_key {
+        state.idempotency.insert(key, target_id);
+    }
+    format_sandbox_response(&info, 200, "OK", wants_json)
+}
+
+fn handle_clone_snapshot(
+    snap_id: &str,
+    req: &ParsedRequest,
+    state: &mut SimState,
+    wants_json: bool,
+) -> RawResponse {
+    if let Err(e) = validate_snapshot_id(snap_id) {
+        return RawResponse::error(
+            wants_json,
+            400,
+            "Bad Request",
+            "invalid_request",
+            &e.to_string(),
+        );
+    }
+    let fields = match parse_create_fields(req) {
+        Ok(f) => f,
+        Err(msg) => {
+            return RawResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+        }
+    };
+    if let Some(resp) = refuse_unscheduled_tier(fields.tier, wants_json) {
+        return resp;
+    }
+    let req_key = fields
+        .request_id
+        .unwrap_or_else(|| encode_hex(&generate_request_id()));
+    if let Some(&existing_id) = state.idempotency.get(&req_key)
+        && let Some(existing) = state.sandboxes.get(&existing_id)
+    {
+        return format_sandbox_response(existing, 200, "OK", wants_json);
+    }
+    let id = state.alloc_job_id();
+    let info = SandboxInfo {
+        job_id: id,
+        state: "running".to_owned(),
+        runtime: Some(JobRuntime::Rvisor),
+        worker_id: Some(1),
+        attempt: Some(Attempt(1)),
+        epoch: Some(PlacementEpoch(1)),
+        control_endpoint: Some(format!("sim://worker-1/{}", id)),
+        tier: Some(fields.tier),
+        batch_start_deadline_unix_ms: None,
+        preemption_outcome: Some(fields.preemption_outcome),
+        image: fields.image,
+        region: None,
+        spec_digest: None,
+        last_snapshot_id: Some(snap_id.to_owned()),
+        exit: None,
+    };
+    state.idempotency.insert(req_key, id);
+    state.sandboxes.insert(id, info.clone());
+    state.sandbox_resources.insert(
+        id,
+        (
+            fields.cpu_millis.unwrap_or(DEFAULT_SIM_CPU_MILLIS),
+            fields.memory_mib.unwrap_or(DEFAULT_SIM_MEMORY_MIB),
+        ),
+    );
+    format_sandbox_response(&info, 201, "Created", wants_json)
+}
+
+fn handle_delete_sandbox(id_str: &str, state: &mut SimState, wants_json: bool) -> RawResponse {
+    state.terminate_requests += 1;
+    let Ok(id) = parse_job_id(id_str) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    let Some(sb) = state.sandboxes.get_mut(&id) else {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "not_found",
+            "sandbox not found",
+        );
+    };
+    if sb.exit.is_none() {
+        sb.state = "exited".to_owned();
+        sb.exit = Some(SandboxExit {
+            reason: ExitReason::Exited,
+            exit_code: 0,
+            exited_at_unix_ms: now_unix_ms(),
+            exit_count: 1,
+        });
+    }
+    let mut obj = JsonObject::new();
+    obj.insert("deleted".into(), JsonValue::from(true));
+    obj.insert("id".into(), JsonValue::from(id.to_string()));
+    RawResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
 fn handle_get_sandbox(id_str: &str, state: &SimState, wants_json: bool) -> RawResponse {
@@ -1917,15 +2083,53 @@ fn handle_get_sandbox(id_str: &str, state: &SimState, wants_json: bool) -> RawRe
     format_sandbox_response(sb, 200, "OK", wants_json)
 }
 
-fn handle_list_sandboxes(state: &SimState, wants_json: bool) -> RawResponse {
+fn handle_list_sandboxes(req: &ParsedRequest, state: &SimState, wants_json: bool) -> RawResponse {
     if wants_json {
-        let items: Vec<JsonValue> = state
-            .sandboxes
-            .values()
-            .map(|s| parse_json(&s.to_json_string()).expect("valid sandbox json"))
-            .collect();
+        let state_filter = req
+            .query_param("state")
+            .map(|s| s.trim().to_ascii_lowercase());
+        let limit = req
+            .query_param("limit")
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let mut pending = 0u64;
+        let mut placed = 0u64;
+        let mut running = 0u64;
+        let mut stopped = 0u64;
+        let mut exited = 0u64;
+        let mut items = Vec::with_capacity(state.sandboxes.len());
+        for sb in state.sandboxes.values() {
+            match sb.state.as_str() {
+                "pending" => pending += 1,
+                "placed" => placed += 1,
+                "running" => running += 1,
+                "stopped" => stopped += 1,
+                _ => exited += 1,
+            }
+            if let Some(ref f) = state_filter
+                && sb.state.to_ascii_lowercase() != *f
+            {
+                continue;
+            }
+            items.push(parse_json(&sb.to_json_string()).expect("valid sandbox json"));
+        }
+        if let Some(lim) = limit {
+            items.truncate(lim);
+        }
+        let mut summary = JsonObject::new();
+        summary.insert(
+            "total".into(),
+            JsonValue::from(state.sandboxes.len() as u64),
+        );
+        summary.insert("pending".into(), JsonValue::from(pending));
+        summary.insert("placed".into(), JsonValue::from(placed));
+        summary.insert("running".into(), JsonValue::from(running));
+        summary.insert("stopped".into(), JsonValue::from(stopped));
+        summary.insert("exited".into(), JsonValue::from(exited));
+
         let mut obj = JsonObject::new();
         obj.insert("sandboxes".into(), JsonValue::Array(items));
+        obj.insert("summary".into(), JsonValue::Object(summary));
+        obj.insert("watermark".into(), JsonValue::from(state.next_seq));
         RawResponse::json(200, "OK", &JsonValue::Object(obj))
     } else {
         use std::fmt::Write as _;
@@ -1964,257 +2168,139 @@ fn handle_list_workers(state: &SimState, wants_json: bool) -> RawResponse {
     }
 }
 
-fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawResponse {
-    if req.method != "GET" && req.method != "HEAD" {
+fn sim_quota_counts(state: &SimState) -> (u64, u64, u64, u64, u64, u64) {
+    let mut on_demand_jobs = 0u64;
+    let mut on_demand_mem = 0u64;
+    let mut spot_jobs = 0u64;
+    let mut spot_mem = 0u64;
+    let mut batch_jobs = 0u64;
+    let mut batch_mem = 0u64;
+    for (id, sb) in &state.sandboxes {
+        if sb.is_exited() {
+            continue;
+        }
+        let mem = u64::from(
+            state
+                .sandbox_resources
+                .get(id)
+                .map_or(DEFAULT_SIM_MEMORY_MIB, |(_, m)| *m),
+        );
+        match sb.tier.unwrap_or(JobTier::OnDemand) {
+            JobTier::OnDemand => {
+                on_demand_jobs += 1;
+                on_demand_mem += mem;
+            }
+            JobTier::Spot => {
+                spot_jobs += 1;
+                spot_mem += mem;
+            }
+            JobTier::Batch => {
+                batch_jobs += 1;
+                batch_mem += mem;
+            }
+        }
+    }
+    (
+        on_demand_jobs,
+        on_demand_mem,
+        spot_jobs,
+        spot_mem,
+        batch_jobs,
+        batch_mem,
+    )
+}
+
+fn handle_public_quotas(state: &SimState) -> RawResponse {
+    let (od_jobs, od_mem, sp_jobs, sp_mem, ba_jobs, ba_mem) = sim_quota_counts(state);
+    let build_tier = |jobs: u64, mem: u64, max_jobs: u64, max_mem: u64| -> JsonValue {
+        let mut cfg = JsonObject::new();
+        cfg.insert("max_concurrent_jobs".into(), JsonValue::from(max_jobs));
+        cfg.insert("max_create_rate_per_sec".into(), JsonValue::from(1000u64));
+        cfg.insert("burst".into(), JsonValue::from(2000u64));
+        cfg.insert("max_memory_mib".into(), JsonValue::from(max_mem));
+
+        let mut usage = JsonObject::new();
+        usage.insert("configured".into(), JsonValue::Object(cfg));
+        usage.insert("active_jobs".into(), JsonValue::from(jobs));
+        usage.insert("active_memory_mib".into(), JsonValue::from(mem));
+        JsonValue::Object(usage)
+    };
+
+    let mut obj = JsonObject::new();
+    obj.insert(
+        "workspace_id".into(),
+        JsonValue::from(format_opaque_id_u64(ID_PREFIX_WS, DEFAULT_SIM_TENANT_ID)),
+    );
+    obj.insert("name".into(), JsonValue::from("default"));
+    obj.insert("enabled".into(), JsonValue::from(true));
+    obj.insert(
+        "on_demand".into(),
+        build_tier(od_jobs, od_mem, 1024, 262_144),
+    );
+    obj.insert("spot".into(), build_tier(sp_jobs, sp_mem, 2048, 524_288));
+    obj.insert("batch".into(), build_tier(ba_jobs, ba_mem, 4096, 524_288));
+    RawResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn handle_internal_tenant_quotas(tid_str: &str, state: &SimState) -> RawResponse {
+    let Ok(tid) = tid_str.trim().parse::<u64>() else {
         return RawResponse::error(
             true,
-            405,
-            "Method Not Allowed",
-            "method_not_allowed",
-            "/v1/frontend/* is read-only; use GET",
-        )
-        .with_header("Allow", "GET, HEAD");
-    }
-
-    if path == "/v1/frontend/sandboxes" {
-        let mut pending = 0u64;
-        let mut placed = 0u64;
-        let mut running = 0u64;
-        let mut exited = 0u64;
-        let mut region_blackout = 0u64;
-        let mut missing = 0u64;
-        let mut items = Vec::with_capacity(state.sandboxes.len());
-        for sb in state.sandboxes.values() {
-            match sb.state.as_str() {
-                "pending" => pending += 1,
-                "placed" => placed += 1,
-                "running" => running += 1,
-                "region_blackout" => region_blackout += 1,
-                "missing" => missing += 1,
-                _ => exited += 1,
-            }
-            let mut val = parse_json(&sb.to_json_string()).expect("valid sandbox json");
-            if let JsonValue::Object(ref mut map) = val {
-                map.insert("tenant_id".into(), JsonValue::from(DEFAULT_SIM_TENANT_ID));
-            }
-            items.push(val);
-        }
-        let mut summary = JsonObject::new();
-        summary.insert(
-            "total".into(),
-            JsonValue::from(state.sandboxes.len() as u64),
+            400,
+            "Bad Request",
+            "invalid_request",
+            "invalid tenant_id",
         );
-        summary.insert("pending".into(), JsonValue::from(pending));
-        summary.insert("placed".into(), JsonValue::from(placed));
-        summary.insert("running".into(), JsonValue::from(running));
-        summary.insert("exited".into(), JsonValue::from(exited));
-        summary.insert("region_blackout".into(), JsonValue::from(region_blackout));
-        summary.insert("missing".into(), JsonValue::from(missing));
-        summary.insert("shard_count".into(), JsonValue::from(1u64));
-
-        let mut obj = JsonObject::new();
-        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
-        obj.insert("sandboxes".into(), JsonValue::Array(items));
-        obj.insert("summary".into(), JsonValue::Object(summary));
-        return RawResponse::json(200, "OK", &JsonValue::Object(obj));
-    }
-
-    if let Some(id_str) = path.strip_prefix("/v1/frontend/sandboxes/") {
-        if id_str.is_empty() || id_str.contains('/') {
-            return RawResponse::error(true, 404, "Not Found", "not_found", "unknown route");
-        }
-        let id = match parse_job_id(id_str) {
-            Ok(id) => id,
-            Err(err) => {
-                return RawResponse::error(
-                    true,
-                    400,
-                    "Bad Request",
-                    "invalid_job_id",
-                    &err.to_string(),
-                );
-            }
-        };
-        let Some(sb) = state.sandboxes.get(&id) else {
-            return RawResponse::error(
-                true,
-                404,
-                "Not Found",
-                "not_found",
-                &format!("sandbox {id_str} not found"),
-            );
-        };
-        let (cpu_millis, memory_mib) = state
-            .sandbox_resources
-            .get(&id)
-            .copied()
-            .unwrap_or((DEFAULT_SIM_CPU_MILLIS, DEFAULT_SIM_MEMORY_MIB));
-        let mut val = parse_json(&sb.to_json_string()).expect("valid sandbox json");
-        if let JsonValue::Object(ref mut map) = val {
-            map.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
-            map.insert("tenant_id".into(), JsonValue::from(DEFAULT_SIM_TENANT_ID));
-            map.insert("cpu_millis".into(), JsonValue::from(cpu_millis));
-            map.insert("memory_mib".into(), JsonValue::from(memory_mib));
-        }
-        return RawResponse::json(200, "OK", &val);
-    }
-
-    if path == "/v1/frontend/workers" {
-        let workers = state.workers();
-        let mut ready = 0u64;
-        let mut draining = 0u64;
-        let mut reclaimable = 0u64;
-        for w in &workers {
-            if w.draining.unwrap_or(false) {
-                draining += 1;
-            } else {
-                ready += 1;
-            }
-            if w.reclaimable.unwrap_or(false) {
-                reclaimable += 1;
-            }
-        }
-        let mut summary = JsonObject::new();
-        summary.insert("total".into(), JsonValue::from(workers.len() as u64));
-        summary.insert("ready".into(), JsonValue::from(ready));
-        summary.insert("draining".into(), JsonValue::from(draining));
-        summary.insert("reclaimable".into(), JsonValue::from(reclaimable));
-
-        let items: Vec<JsonValue> = workers
-            .iter()
-            .map(|w| parse_json(&w.to_json_string()).expect("valid worker json"))
-            .collect();
-        let mut obj = JsonObject::new();
-        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
-        obj.insert("workers".into(), JsonValue::Array(items));
-        obj.insert("summary".into(), JsonValue::Object(summary));
-        return RawResponse::json(200, "OK", &JsonValue::Object(obj));
-    }
-
-    if path == "/v1/frontend/quotas" {
-        let requested_tid = if let Some(ref q) = req.query {
-            let mut found = None;
-            for pair in q.split('&') {
-                if pair.is_empty() {
-                    continue;
-                }
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                if k == "tenant_id" {
-                    match v.trim().parse::<u64>() {
-                        Ok(tid) => found = Some(tid),
-                        Err(_) => {
-                            return RawResponse::error(
-                                true,
-                                400,
-                                "Bad Request",
-                                "invalid_request",
-                                "invalid tenant_id query parameter",
-                            );
-                        }
-                    }
-                }
-            }
-            found
-        } else {
-            None
-        };
-
-        if let Some(tid) = requested_tid
-            && tid != DEFAULT_SIM_TENANT_ID
-        {
-            return RawResponse::error(
-                true,
-                404,
-                "Not Found",
-                "not_found",
-                &format!("tenant {tid} not found"),
-            );
-        }
-
-        let mut on_demand_jobs = 0u64;
-        let mut on_demand_mem = 0u64;
-        let mut spot_jobs = 0u64;
-        let mut spot_mem = 0u64;
-        for (id, sb) in &state.sandboxes {
-            if sb.is_exited() {
-                continue;
-            }
-            let mem = u64::from(
-                state
-                    .sandbox_resources
-                    .get(id)
-                    .map_or(DEFAULT_SIM_MEMORY_MIB, |(_, m)| *m),
-            );
-            match sb.tier.unwrap_or(JobTier::OnDemand) {
-                JobTier::OnDemand => {
-                    on_demand_jobs += 1;
-                    on_demand_mem += mem;
-                }
-                JobTier::Spot | JobTier::Batch => {
-                    spot_jobs += 1;
-                    spot_mem += mem;
-                }
-            }
-        }
-
-        let build_tier = |jobs: u64, mem: u64, max_jobs: u64, max_mem: u64| -> JsonValue {
-            let mut cfg = JsonObject::new();
-            cfg.insert("max_concurrent_jobs".into(), JsonValue::from(max_jobs));
-            cfg.insert("max_create_rate_per_sec".into(), JsonValue::from(1000u64));
-            cfg.insert("burst".into(), JsonValue::from(2000u64));
-            cfg.insert("max_memory_mib".into(), JsonValue::from(max_mem));
-
-            let mut s0 = JsonObject::new();
-            s0.insert("active_jobs".into(), JsonValue::from(jobs));
-            s0.insert("active_memory_mib".into(), JsonValue::from(mem));
-            let mut per_shard = JsonObject::new();
-            per_shard.insert("0".into(), JsonValue::Object(s0));
-
-            let mut usage = JsonObject::new();
-            usage.insert("configured".into(), JsonValue::Object(cfg));
-            usage.insert(
-                "per_shard_max_concurrent_jobs".into(),
-                JsonValue::from(max_jobs),
-            );
-            usage.insert("per_shard_max_memory_mib".into(), JsonValue::from(max_mem));
-            usage.insert("active_jobs".into(), JsonValue::from(jobs));
-            usage.insert("active_memory_mib".into(), JsonValue::from(mem));
-            usage.insert("per_shard".into(), JsonValue::Object(per_shard));
-            JsonValue::Object(usage)
-        };
-
-        let mut tenant = JsonObject::new();
-        tenant.insert("tenant_id".into(), JsonValue::from(DEFAULT_SIM_TENANT_ID));
-        tenant.insert("name".into(), JsonValue::from("default"));
-        tenant.insert("quota_mode".into(), JsonValue::from("home_shard"));
-        tenant.insert("enabled".into(), JsonValue::from(true));
-        tenant.insert("shard_count".into(), JsonValue::from(1u64));
-        tenant.insert("home_shard".into(), JsonValue::from(0u64));
-        tenant.insert(
-            "on_demand".into(),
-            build_tier(on_demand_jobs, on_demand_mem, 1024, 262_144),
+    };
+    if tid != DEFAULT_SIM_TENANT_ID {
+        return RawResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!("tenant {tid} not found"),
         );
-        tenant.insert(
-            "spot".into(),
-            build_tier(spot_jobs, spot_mem, 2048, 524_288),
-        );
-
-        let mut obj = JsonObject::new();
-        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
-        obj.insert(
-            "quotas".into(),
-            JsonValue::Array(vec![JsonValue::Object(tenant)]),
-        );
-        return RawResponse::json(200, "OK", &JsonValue::Object(obj));
     }
+    let (od_jobs, od_mem, sp_jobs, sp_mem, _, _) = sim_quota_counts(state);
+    let build_tier = |jobs: u64, mem: u64, max_jobs: u64, max_mem: u64| -> JsonValue {
+        let mut cfg = JsonObject::new();
+        cfg.insert("max_concurrent_jobs".into(), JsonValue::from(max_jobs));
+        cfg.insert("max_create_rate_per_sec".into(), JsonValue::from(1000u64));
+        cfg.insert("burst".into(), JsonValue::from(2000u64));
+        cfg.insert("max_memory_mib".into(), JsonValue::from(max_mem));
 
-    RawResponse::error(
-        true,
-        404,
-        "Not Found",
-        "not_found",
-        "unknown frontend route",
-    )
+        let mut s0 = JsonObject::new();
+        s0.insert("active_jobs".into(), JsonValue::from(jobs));
+        s0.insert("active_memory_mib".into(), JsonValue::from(mem));
+        let mut per_shard = JsonObject::new();
+        per_shard.insert("0".into(), JsonValue::Object(s0));
+
+        let mut usage = JsonObject::new();
+        usage.insert("configured".into(), JsonValue::Object(cfg));
+        usage.insert(
+            "per_shard_max_concurrent_jobs".into(),
+            JsonValue::from(max_jobs),
+        );
+        usage.insert("per_shard_max_memory_mib".into(), JsonValue::from(max_mem));
+        usage.insert("active_jobs".into(), JsonValue::from(jobs));
+        usage.insert("active_memory_mib".into(), JsonValue::from(mem));
+        usage.insert("per_shard".into(), JsonValue::Object(per_shard));
+        JsonValue::Object(usage)
+    };
+
+    let mut tenant = JsonObject::new();
+    tenant.insert("tenant_id".into(), JsonValue::from(DEFAULT_SIM_TENANT_ID));
+    tenant.insert("name".into(), JsonValue::from("default"));
+    tenant.insert("quota_mode".into(), JsonValue::from("home_shard"));
+    tenant.insert("enabled".into(), JsonValue::from(true));
+    tenant.insert("shard_count".into(), JsonValue::from(1u64));
+    tenant.insert("home_shard".into(), JsonValue::from(0u64));
+    tenant.insert(
+        "on_demand".into(),
+        build_tier(od_jobs, od_mem, 1024, 262_144),
+    );
+    tenant.insert("spot".into(), build_tier(sp_jobs, sp_mem, 2048, 524_288));
+    RawResponse::json(200, "OK", &JsonValue::Object(tenant))
 }
 
 fn handle_terminate(
@@ -2345,7 +2431,7 @@ fn handle_exec(
             );
         }
     };
-    let cmd: Vec<String> = match val.get("cmd").and_then(JsonValue::as_array) {
+    let cmd: Vec<String> = match val.get("command").and_then(JsonValue::as_array) {
         Some(arr) if !arr.is_empty() => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
@@ -2355,7 +2441,7 @@ fn handle_exec(
                         400,
                         "Bad Request",
                         "invalid_request",
-                        "exec `cmd` entries must be strings",
+                        "exec `command` entries must be strings",
                     );
                 };
                 out.push(s.to_owned());
@@ -2368,7 +2454,7 @@ fn handle_exec(
                 400,
                 "Bad Request",
                 "invalid_request",
-                "exec requires a non-empty `cmd` array",
+                "exec requires a non-empty `command` array",
             );
         }
     };
@@ -2411,8 +2497,7 @@ fn handle_exec(
     };
 
     let snapshot_id = if do_snapshot {
-        let (snap_id, _) = state.alloc_snapshot(id, SnapshotMode::Pass);
-        Some(snap_id)
+        Some(state.alloc_snapshot(id, SnapshotMode::Pass))
     } else {
         None
     };
@@ -2511,30 +2596,31 @@ fn handle_snapshot(
         SnapshotMode::Fork
     };
 
-    let (snapshot_id, manifest_digest) = if sb.state == "stopped" && mode == SnapshotMode::Stop {
-        let Some((digest, snapshot_id)) = sb
-            .last_snapshot
+    let snapshot_id = if sb.state == "stopped" && mode == SnapshotMode::Stop {
+        let Some(snapshot_id) = sb
+            .last_snapshot_id
             .as_ref()
-            .and_then(|digest| state.snapshots.get_key_value(digest))
+            .filter(|id| state.snapshots.contains(*id))
+            .cloned()
         else {
             return RawResponse::error(
                 wants_json,
                 409,
                 "Conflict",
                 "stop_not_recorded",
-                &format!("sandbox {id} has no recorded stop manifest"),
+                &format!("sandbox {id} has no recorded stop snapshot"),
             );
         };
-        (snapshot_id.clone(), digest.clone())
+        snapshot_id
     } else if sb.state == "running" {
-        let (snapshot_id, digest) = state.alloc_snapshot(id, mode);
+        let snapshot_id = state.alloc_snapshot(id, mode);
         if let Some(sb) = state.sandboxes.get_mut(&id) {
-            sb.last_snapshot = Some(digest.clone());
+            sb.last_snapshot_id = Some(snapshot_id.clone());
             if mode == SnapshotMode::Stop {
                 sb.state = "stopped".to_owned();
             }
         }
-        (snapshot_id, digest)
+        snapshot_id
     } else {
         return RawResponse::error(
             wants_json,
@@ -2549,15 +2635,13 @@ fn handle_snapshot(
         job_id: Some(id),
         mode: Some(mode),
         snapshot_id,
-        manifest_digest,
-        captured_parts: Some(3),
     };
     let val = parse_json(&snap.to_json_string()).expect("valid snapshot json");
     RawResponse::json(200, "OK", &val)
 }
 
 fn handle_delete_snapshot(
-    manifest_hex: &str,
+    snapshot_id: &str,
     state: &mut SimState,
     wants_json: bool,
 ) -> RawResponse {
@@ -2570,44 +2654,31 @@ fn handle_delete_snapshot(
             "snapshot delete is not implemented in strict G1 mode (M3 feature)",
         );
     }
-    let digest = match parse_digest(manifest_hex) {
-        Ok(d) if d != [0u8; 32] => d,
-        Ok(_) => {
-            return RawResponse::error(
-                wants_json,
-                400,
-                "Bad Request",
-                "invalid_manifest_digest",
-                "manifest_digest must be non-zero",
-            );
-        }
-        Err(e) => {
-            return RawResponse::error(
-                wants_json,
-                400,
-                "Bad Request",
-                "invalid_manifest_digest",
-                &e.to_string(),
-            );
-        }
-    };
-    let hex = encode_hex(&digest);
-    if state.snapshots.remove(&hex).is_none() {
+    if let Err(e) = validate_snapshot_id(snapshot_id) {
+        return RawResponse::error(
+            wants_json,
+            400,
+            "Bad Request",
+            "invalid_snapshot_id",
+            &e.to_string(),
+        );
+    }
+    if !state.snapshots.remove(snapshot_id) {
         return RawResponse::error(
             wants_json,
             404,
             "Not Found",
             "snapshot_not_found",
-            &format!("snapshot manifest `{hex}` not found"),
+            &format!("snapshot `{snapshot_id}` not found"),
         );
     }
     if wants_json {
         let mut obj = JsonObject::new();
         obj.insert("deleted".into(), JsonValue::from(true));
-        obj.insert("manifest_digest".into(), JsonValue::from(hex));
+        obj.insert("id".into(), JsonValue::from(snapshot_id));
         RawResponse::json(200, "OK", &JsonValue::Object(obj))
     } else {
-        RawResponse::text(200, "OK", format!("deleted {hex}\n"))
+        RawResponse::text(200, "OK", format!("deleted {snapshot_id}\n"))
     }
 }
 
@@ -2690,19 +2761,14 @@ fn handle_fork(
                 "fork request body must be a JSON object",
             );
         }
-        if let Some(s) = val.get("request_id").and_then(JsonValue::as_str) {
-            match parse_request_id(s) {
-                Ok(parsed) => req_id = Some(encode_hex(&parsed)),
-                Err(e) => {
-                    return RawResponse::error(
-                        wants_json,
-                        400,
-                        "Bad Request",
-                        "invalid_request",
-                        &e.to_string(),
-                    );
-                }
-            }
+        if val.get("request_id").is_some() {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "unknown or removed field `request_id`; use the `Idempotency-Key` header",
+            );
         }
         if let Some(s) = val.get("tier").and_then(JsonValue::as_str) {
             match parse_job_tier(s) {
@@ -2780,7 +2846,7 @@ fn handle_fork(
         image: src_image,
         region: None,
         spec_digest: None,
-        last_snapshot: None,
+        last_snapshot_id: None,
         exit: None,
     };
     let src_resources = state
@@ -2884,7 +2950,7 @@ fn dispatch_service_tokens(req: &ParsedRequest, path: &str, state: &mut SimState
             };
             let n = state.next_service_token;
             state.next_service_token += 1;
-            let token_id = format!("tok-{n:06}");
+            let token_id = format_opaque_id_u64(ID_PREFIX_TOK, n);
             let token = format!("rvst_{token_id}.simsecret{n:016x}");
             let metadata = ServiceTokenMetadata {
                 token_id,
@@ -2925,8 +2991,8 @@ fn dispatch_service_tokens(req: &ParsedRequest, path: &str, state: &mut SimState
             };
             state.service_tokens.remove(pos);
             let resp = RevokedServiceToken {
-                revoked: true,
-                token_id: id.to_owned(),
+                deleted: true,
+                id: id.to_owned(),
             };
             {
                 let val = parse_json(&resp.to_json_string()).expect("valid response json");

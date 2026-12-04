@@ -21,9 +21,7 @@ use rvisor_rpc::{
 };
 
 use crate::error::{Error, Result};
-use crate::types::{
-    SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, encode_hex, parse_job_id,
-};
+use crate::types::{SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, parse_job_id};
 
 const MAX_POOL_SIZE: usize = 16;
 
@@ -384,7 +382,7 @@ fn placement(worker_id: u64, attempt: u32, epoch: u64) -> SandboxInfo {
         image: None,
         region: None,
         spec_digest: None,
-        last_snapshot: None,
+        last_snapshot_id: None,
         exit: None,
     }
 }
@@ -428,7 +426,8 @@ pub(crate) fn info_from_record(r: &SandboxRecord) -> Result<SandboxInfo> {
         tier: Some(from_rpc_tier(r.tier)),
         preemption_outcome: Some(from_rpc_preemption(r.preemption)),
         exit,
-        last_snapshot: (r.last_snapshot != [0; 32]).then(|| encode_hex(&r.last_snapshot)),
+        last_snapshot_id: (r.last_snapshot != [0; 32])
+            .then(|| crate::types::ids::format_snapshot_id(&r.last_snapshot)),
         ..placement(r.worker_id, r.attempt, r.epoch)
     })
 }
@@ -520,7 +519,7 @@ mod tests {
         let info = info_from_record(&r).unwrap();
         assert_eq!(info.worker_id, Some(9));
         assert_eq!(info.attempt, Some(Attempt(1)));
-        assert!(info.last_snapshot.is_none() && !info.is_stopped());
+        assert!(info.last_snapshot_id.is_none() && !info.is_stopped());
         let exit = info.exit.unwrap();
         assert_eq!((exit.exit_code, exit.exit_count), (3, 1));
         assert_eq!(exit.reason, ExitReason::Exited);
@@ -543,6 +542,9 @@ mod tests {
         let info = info_from_record(&r).unwrap();
         assert!(info.is_stopped());
         assert_eq!(info.exit.unwrap().reason, ExitReason::Moved);
-        assert_eq!(info.last_snapshot, Some("ab".repeat(32)));
+        assert_eq!(
+            info.last_snapshot_id.as_deref(),
+            Some(crate::types::ids::format_snapshot_id(&[0xab; 32]).as_str())
+        );
     }
 }

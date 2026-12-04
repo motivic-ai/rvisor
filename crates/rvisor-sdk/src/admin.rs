@@ -1,6 +1,6 @@
-//! Operator and administrative APIs for rvisor.
+//! Operator and administrative APIs for rvisor (`/internal/v1/*`).
 //!
-//! Access via [`crate::Client::admin`] or [`AdminClient::new`].
+//! Access via [`AdminClient::from_env`] (`RVISOR_INTERNAL_URL`) or [`AdminClient::new`].
 
 pub use crate::client::AdminClient;
 pub use crate::ingress_certs::{
@@ -9,10 +9,8 @@ pub use crate::ingress_certs::{
 pub use crate::registry::RegistryClient;
 pub use crate::types::{
     ApiKeyMetadata, CreateTenantRequest, CustomDomainRecord, DeleteIngressRouteResponse,
-    FrontendQuotasResponse, FrontendSandboxItem, FrontendSandboxResponse,
-    FrontendSandboxesResponse, FrontendSandboxesSummary, FrontendWorkersResponse,
-    FrontendWorkersSummary, IngressLookupResponse, IngressRouteRecord, IssuedApiKey,
-    IssuedServiceToken, RevokedServiceToken, ServiceAuthMode, ServiceTokenList,
-    ServiceTokenMetadata, ServiceTokenScope, ShardQuotaUsage, TenantQuotaSnapshot, TenantRecord,
-    TierQuotaConfig, TierQuotaUsage, UpsertIngressRouteRequest, WorkerInfo,
+    IngressLookupResponse, IngressRouteRecord, IssuedApiKey, IssuedServiceToken,
+    RevokedServiceToken, ServiceAuthMode, ServiceTokenList, ServiceTokenMetadata,
+    ServiceTokenScope, ShardQuotaUsage, TenantQuotaSnapshot, TenantRecord, TierQuotaConfig,
+    TierQuotaUsage, UpsertIngressRouteRequest, VersionInfo, WorkerInfo,
 };

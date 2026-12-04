@@ -169,13 +169,13 @@ fn main() {
     let opts = Arc::new(CallOptions::with_auth(API_KEY));
 
     let id: JobId = rvrp
-        .create_sandbox(&CreateSandboxRequest::new().with_wait_ready(false))
+        .create_sandbox(&CreateSandboxRequest::new().with_wait(false))
         .unwrap()
         .job_id;
     let get = GetSandboxRequest {
         job_id: id.to_string(),
     };
-    let create = CreateSandboxRequest::new().with_wait_ready(false);
+    let create = CreateSandboxRequest::new().with_wait(false);
 
     println!(
         "iters={iters} threads={threads} server=rvisor-infra-api (state-dir backend, api key)"
