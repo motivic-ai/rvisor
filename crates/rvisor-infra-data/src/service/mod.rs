@@ -79,6 +79,8 @@ pub use grants::GrantRefusals;
 pub use reaper::ReaperCoverageReport;
 pub use snapshot::FrozenDataSnapshot;
 
+#[cfg(test)]
+use apply::ApplySlotStatus;
 use apply::{
     ApplyQueues, ApplyReservation, DurableApplyQueue, OwnedAckPin, OwnedExpireFlushGuard,
     OwnedFastPathPin, PipelinedEnqueue, PipelinedWalPayload, SyncSendOutcome, apply_or_abort,
@@ -98,6 +100,8 @@ use queue::{
     MAX_QUEUE_EXPIRE_WAL_BATCH, ParsedQueuePut, encode_queue_expire_seqs_wal,
     parse_queue_put_payload, piggyback_expiry_limit, queue_wal_with_expiry,
 };
+#[cfg(test)]
+use reaper::REAPER_RETIRED;
 use reaper::{NEXT_REAPER_KEY, REAPER_IDLE, REAPER_REGISTERED, ReaperMap, ReaperRegistry};
 #[cfg(test)]
 use snapshot::{effective_raft_compact_bytes, effective_raft_snapshot_ceiling};

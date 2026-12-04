@@ -101,7 +101,10 @@ fn grant_refuses_outbound_create_before_installing_a_proxy() {
     req.home_region = home_region.clone();
     let grant = JobGrant::new(grant_at(JobId::new(1, 7), 1, 1));
     let mut ctx = RequestCtx::for_caller(Caller::Job(&grant));
-    let err = proxy.create_or_open_entry(&mut ctx, req).unwrap_err();
+    let err = proxy
+        .create_or_open_entry(&mut ctx, req)
+        .map(|(_, resp)| resp)
+        .unwrap_err();
     assert!(
         matches!(&err, DataError::Unauthorized(msg) if msg.contains(home_region)),
         "{err:?}"

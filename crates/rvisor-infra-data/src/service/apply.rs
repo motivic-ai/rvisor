@@ -14,7 +14,7 @@ pub(super) enum SyncSendOutcome {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
-enum ApplySlotStatus {
+pub(super) enum ApplySlotStatus {
     Waiting,
     Ready,
     Failed,
@@ -56,7 +56,7 @@ pub(super) struct PendingApplySlot {
     pub(super) order_key: u64,
     pub(super) sync_tok: u64,
     generation: u64,
-    status: ApplySlotStatus,
+    pub(super) status: ApplySlotStatus,
     apply: Option<Box<dyn FnOnce() + Send>>,
     parked: Option<ParkedWrite>,
 }
@@ -66,7 +66,7 @@ pub(super) struct ApplyQueueInner {
     discarded: bool,
     next_order_key: u64,
     pub(super) slots: VecDeque<PendingApplySlot>,
-    waiters: usize,
+    pub(super) waiters: usize,
     /// Listed in the service's `ApplyQueues` for as long as a slot is parked.
     watched: bool,
 }
@@ -533,12 +533,12 @@ impl ApplyQueues {
             .then_some(deltas)
     }
 
-    fn parked_apply_started(&self) {
+    pub(super) fn parked_apply_started(&self) {
         self.parked_applies
             .fetch_add(PARKED_APPLY_STARTED | 1, Ordering::AcqRel);
     }
 
-    fn parked_apply_finished(&self, index: u64) {
+    pub(super) fn parked_apply_finished(&self, index: u64) {
         self.parked_index.fetch_max(index, Ordering::AcqRel);
         self.parked_applies.fetch_sub(1, Ordering::AcqRel);
     }

@@ -44,9 +44,9 @@ impl ReaperCoverageReport {
 /// release, a delete, a restore, or this node's first tick as leader.
 pub(super) struct ReaperRegistry {
     local: Mutex<ReaperMap>,
-    leader: Mutex<ReaperMap>,
+    pub(super) leader: Mutex<ReaperMap>,
     /// `(expires_at_ms, object_id, reaper_key)`.
-    standalone: Mutex<BTreeSet<(u64, u64, u64)>>,
+    pub(super) standalone: Mutex<BTreeSet<(u64, u64, u64)>>,
     visit_count: AtomicU64,
 }
 
