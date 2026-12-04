@@ -996,7 +996,7 @@ impl FrozenLock {
         self.lease_bytes.len()
     }
 
-    /// Encode this frozen lock into the canonical `RVDS` v3 lock body format.
+    /// Encode this frozen lock into the canonical `RVDS` v4 lock body format.
     pub fn encode(self, w: &mut BinWriter) {
         w.write_raw(&self.lease_bytes);
     }

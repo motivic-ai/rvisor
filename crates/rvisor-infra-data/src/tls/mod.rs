@@ -6,28 +6,31 @@
 //! zero-copy plaintext fast paths and preserving B1 complete-frame-gated pipelined flush
 //! coalescing over both plaintext TCP/Unix and `rustls` TLS 1.3 connections.
 
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{
-    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig,
-    ServerConnection, SignatureScheme, StreamOwned,
+    CertificateError, ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme,
 };
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use rvisor_infra_log::raft::RaftPeerMtlsConfig;
+use rvisor_infra_svid::service::{ServiceMtlsError, ServicePemBootstrap};
 use rvisor_infra_svid::{
     LeafSvid, MtlsTcpAcceptor, MtlsTcpConnector, PeerPolicy, PemSvidError, PemSvidReloader,
     RotatingSvidStore, SvidId, SvidPemPaths, SvidRole, SvidRoleKind, SvidServerCertVerifier,
     TrustBundleStore, build_mtls_client_config, build_mtls_server_config, extract_peer_svid,
-    load_svid_from_pem_files,
 };
 
 use crate::error::DataError;
+
+mod buffered_conn;
+
+pub(crate) use buffered_conn::{
+    BufferedConn, PendingWrite, complete_client_handshake, complete_server_handshake,
+    shutdown_client_tls, shutdown_server_tls,
+};
 
 /// Default SPIFFE `SvidRole::Log` shard segment used by `rvisor-infra-data` Raft nodes
 /// (`spiffe://<trust_domain>/region/<region>/log/data/<node>`).
@@ -57,9 +60,6 @@ pub const DEFAULT_TLS_SERVER_NAME: &str = "rvisor-data.internal";
 
 /// Default upper bound on a single TLS 1.3 handshake before timing out.
 pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-
-const ALERT_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
-const HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Returns the default internal [`ServerName`] (`"rvisor-data.internal"`).
 pub fn default_tls_server_name() -> ServerName<'static> {
@@ -219,6 +219,13 @@ fn map_pem_svid_error(paths: &SvidPemPaths, err: PemSvidError) -> DataError {
     DataError::InvalidArgument(format!("failed to load TLS SVID PEM files: {detail}"))
 }
 
+fn map_service_mtls_error(paths: &SvidPemPaths, err: ServiceMtlsError) -> DataError {
+    match err {
+        ServiceMtlsError::Pem(pem_err) => map_pem_svid_error(paths, pem_err),
+        other => DataError::InvalidArgument(format!("failed to load TLS SVID PEM files: {other}")),
+    }
+}
+
 /// Unified live mTLS 1.3 identity and trust-bundle controller for an `rvisor-infra-data` node.
 ///
 /// Shares a single [`RotatingSvidStore`] and [`TrustBundleStore`] across all three node
@@ -281,12 +288,19 @@ impl DataNodeMtlsConfig {
         }
 
         let paths = SvidPemPaths::new(cert_path, key_path, trust_bundle_path, &trust_domain);
-        let loaded = load_svid_from_pem_files(&paths).map_err(|e| map_pem_svid_error(&paths, e))?;
+        let bootstrap_region = if require_log_role {
+            region.as_str()
+        } else {
+            ""
+        };
+        let loaded =
+            ServicePemBootstrap::load_from_paths(paths.clone(), &trust_domain, bootstrap_region)
+                .map_err(|e| map_service_mtls_error(&paths, e))?;
         if require_log_role {
-            verify_data_raft_peer(&loaded.svid_id, &trust_domain, &region, &expected_shard)
+            verify_data_raft_peer(&loaded.local_svid, &trust_domain, &region, &expected_shard)
                 .map_err(DataError::InvalidArgument)?;
         }
-        let mut reloader = PemSvidReloader::from_loaded(paths, &loaded);
+        let mut reloader = loaded.reloader();
         if require_log_role {
             let expected_td = trust_domain.clone();
             let expected_region = region.clone();
@@ -595,286 +609,10 @@ fn verify_data_raft_peer(
     }
 }
 
-/// Stream capability hook for [`BufferedConn::has_pending_write`].
-///
-/// Plaintext sockets have no hidden userspace write buffer beyond `BufferedConn::wbuf`,
-/// whereas `rustls` TLS streams may hold encrypted ciphertext inside `ConnectionCommon`
-/// even after `BufferedConn::wbuf` has been drained (for example on writes `>= wcap`
-/// that bypass `wbuf` or after partial `write_tls` / `EINTR`).
-pub(crate) trait PendingWrite {
-    fn wants_write(&self) -> bool {
-        false
-    }
-}
-
-/// Single-owner buffered bidirectional stream replacing split `BufReader<S>` + `BufWriter<S>`.
-///
-/// Eliminates `try_clone()` (which is impossible on `rustls` connection state and saves a file
-/// descriptor on plaintext sockets too) while exposing [`Self::read_buffer`],
-/// [`Self::consume_read`], and [`Self::has_pending_write`] for B1 pipelined burst coalescing.
-pub(crate) struct BufferedConn<S> {
-    stream: S,
-    rbuf: Vec<u8>,
-    rpos: usize,
-    rlen: usize,
-    wbuf: Vec<u8>,
-    wcap: usize,
-}
-
-impl<S> BufferedConn<S> {
-    pub(crate) fn new(stream: S, read_cap: usize, write_cap: usize) -> Self {
-        let rcap = read_cap.max(4096);
-        let wcap = write_cap.max(4096);
-        Self {
-            stream,
-            rbuf: vec![0u8; rcap],
-            rpos: 0,
-            rlen: 0,
-            wbuf: Vec::with_capacity(wcap),
-            wcap,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn get_ref(&self) -> &S {
-        &self.stream
-    }
-
-    #[inline]
-    pub(crate) fn get_mut(&mut self) -> &mut S {
-        &mut self.stream
-    }
-
-    #[inline]
-    pub(crate) fn read_buffer(&self) -> &[u8] {
-        &self.rbuf[self.rpos..self.rlen]
-    }
-
-    #[inline]
-    pub(crate) fn consume_read(&mut self, amt: usize) {
-        self.rpos = (self.rpos + amt).min(self.rlen);
-    }
-}
-
-impl<S: PendingWrite> BufferedConn<S> {
-    /// Returns `true` if either `self.wbuf` or the underlying stream (e.g. `rustls`
-    /// encrypted output buffer) still has unflushed bytes to write.
-    #[inline]
-    pub(crate) fn has_pending_write(&self) -> bool {
-        !self.wbuf.is_empty() || self.stream.wants_write()
-    }
-}
-
-impl<S: Write> BufferedConn<S> {
-    fn flush_wbuf(&mut self) -> io::Result<()> {
-        let mut written = 0usize;
-        while written < self.wbuf.len() {
-            match self.stream.write(&self.wbuf[written..]) {
-                Ok(0) => {
-                    self.wbuf.drain(..written);
-                    return Err(io::Error::new(
-                        ErrorKind::WriteZero,
-                        "failed to write buffered data to stream",
-                    ));
-                }
-                Ok(n) => written += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    self.wbuf.drain(..written);
-                    return Err(e);
-                }
-            }
-        }
-        self.wbuf.clear();
-        Ok(())
-    }
-}
-
-impl<S: Read> Read for BufferedConn<S> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.rpos < self.rlen {
-            let avail = self.rlen - self.rpos;
-            let n = avail.min(buf.len());
-            buf[..n].copy_from_slice(&self.rbuf[self.rpos..self.rpos + n]);
-            self.rpos += n;
-            return Ok(n);
-        }
-        if buf.len() >= self.rbuf.len() {
-            return self.stream.read(buf);
-        }
-        self.rpos = 0;
-        self.rlen = 0;
-        let n = self.stream.read(&mut self.rbuf)?;
-        self.rlen = n;
-        let copy = n.min(buf.len());
-        buf[..copy].copy_from_slice(&self.rbuf[..copy]);
-        self.rpos = copy;
-        Ok(copy)
-    }
-}
-
-impl<S: Write> Write for BufferedConn<S> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.wbuf.len() + buf.len() > self.wcap {
-            self.flush_wbuf()?;
-            if buf.len() >= self.wcap {
-                return self.stream.write(buf);
-            }
-        }
-        self.wbuf.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.flush_wbuf()?;
-        self.stream.flush()
-    }
-}
-
-fn flush_server_alerts(conn: &mut ServerConnection, stream: &mut TcpStream) {
-    let _ = stream.set_write_timeout(Some(ALERT_FLUSH_TIMEOUT));
-    while conn.wants_write() {
-        match conn.write_tls(stream) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    let _ = stream.flush();
-}
-
-fn flush_client_alerts(conn: &mut ClientConnection, stream: &mut TcpStream) {
-    let _ = stream.set_write_timeout(Some(ALERT_FLUSH_TIMEOUT));
-    while conn.wants_write() {
-        match conn.write_tls(stream) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    let _ = stream.flush();
-}
-
-/// Complete a server-side TLS 1.3 handshake with bounded timeout and shutdown interruption.
-///
-/// On any handshake failure (including plaintext clients, untrusted CAs, expired certificates,
-/// or `PeerPolicy` rejection), any queued TLS alert is flushed before returning the error.
-pub(crate) fn complete_server_handshake(
-    tls_config: Arc<ServerConfig>,
-    mut stream: TcpStream,
-    timeout: Duration,
-    stop: &AtomicBool,
-) -> Result<StreamOwned<ServerConnection, TcpStream>, DataError> {
-    let mut conn = ServerConnection::new(tls_config)
-        .map_err(|e| DataError::Io(format!("TLS server connection init failed: {e}")))?;
-    let poll_read = HANDSHAKE_POLL_INTERVAL.min(timeout);
-    let _ = stream.set_read_timeout(Some(poll_read));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let deadline = Instant::now() + timeout;
-
-    while conn.is_handshaking() {
-        if stop.load(Ordering::Relaxed) {
-            conn.send_close_notify();
-            flush_server_alerts(&mut conn, &mut stream);
-            return Err(DataError::Draining(
-                "server shutting down during TLS handshake".into(),
-            ));
-        }
-        if Instant::now() >= deadline {
-            flush_server_alerts(&mut conn, &mut stream);
-            return Err(DataError::Timeout("TLS server handshake timed out".into()));
-        }
-        match conn.complete_io(&mut stream) {
-            Ok((0, 0)) if conn.is_handshaking() => {
-                return Err(DataError::Io("TLS server handshake EOF".into()));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                continue;
-            }
-            Err(e) => {
-                flush_server_alerts(&mut conn, &mut stream);
-                return Err(DataError::Io(format!("TLS server handshake failed: {e}")));
-            }
-        }
-    }
-
-    Ok(StreamOwned::new(conn, stream))
-}
-
-/// Complete a client-side TLS 1.3 handshake with a bounded overall timeout.
-pub(crate) fn complete_client_handshake(
-    tls_config: Arc<ClientConfig>,
-    server_name: ServerName<'static>,
-    mut stream: TcpStream,
-    timeout: Duration,
-) -> Result<StreamOwned<ClientConnection, TcpStream>, DataError> {
-    let mut conn = ClientConnection::new(tls_config, server_name)
-        .map_err(|e| DataError::Io(format!("TLS client connection init failed: {e}")))?;
-    let deadline = Instant::now() + timeout;
-
-    while conn.is_handshaking() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            flush_client_alerts(&mut conn, &mut stream);
-            return Err(DataError::Timeout("TLS client handshake timed out".into()));
-        }
-        let _ = stream.set_read_timeout(Some(remaining));
-        let _ = stream.set_write_timeout(Some(remaining));
-        match conn.complete_io(&mut stream) {
-            Ok((0, 0)) if conn.is_handshaking() => {
-                return Err(DataError::Io("TLS client handshake EOF".into()));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                continue;
-            }
-            Err(e) => {
-                flush_client_alerts(&mut conn, &mut stream);
-                return Err(DataError::Io(format!("TLS client handshake failed: {e}")));
-            }
-        }
-    }
-
-    Ok(StreamOwned::new(conn, stream))
-}
-
-/// Send a best-effort TLS `close_notify` alert and flush it on a server TLS stream.
-pub(crate) fn shutdown_server_tls(stream: &mut StreamOwned<ServerConnection, TcpStream>) {
-    stream.conn.send_close_notify();
-    let _ = stream.sock.set_write_timeout(Some(ALERT_FLUSH_TIMEOUT));
-    while stream.conn.wants_write() {
-        match stream.conn.write_tls(&mut stream.sock) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    let _ = stream.sock.flush();
-}
-
-/// Send a best-effort TLS `close_notify` alert and flush it on a client TLS stream.
-pub(crate) fn shutdown_client_tls(stream: &mut StreamOwned<ClientConnection, TcpStream>) {
-    stream.conn.send_close_notify();
-    let _ = stream.sock.set_write_timeout(Some(ALERT_FLUSH_TIMEOUT));
-    while stream.conn.wants_write() {
-        match stream.conn.write_tls(&mut stream.sock) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    let _ = stream.sock.flush();
-}
+#[cfg(test)]
+use std::io::{self, Read, Write};
+#[cfg(test)]
+use std::net::TcpStream;
 
 #[cfg(test)]
 mod tests;

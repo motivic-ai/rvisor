@@ -585,7 +585,7 @@ impl FrozenFuture {
         self.estimated_bytes
     }
 
-    /// Encode this frozen future into the canonical `RVDS` v3 future body format.
+    /// Encode this frozen future into the canonical `RVDS` v4 future body format.
     pub fn encode(mut self, spiller: &BlobSpiller, w: &mut BinWriter) -> Result<(), DataError> {
         w.write_u128(self.read_token);
         w.write_u128(self.write_token);
