@@ -3358,6 +3358,8 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
     for (idx, order) in orders.iter().enumerate() {
         let log = SharedShardLog::new(ShardLog::in_memory(0, TERM));
         let req = rvisor_protocol::JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: rvisor_protocol::JobKind::Sandbox,

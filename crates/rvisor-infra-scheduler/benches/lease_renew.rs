@@ -74,6 +74,8 @@ fn create(tag: u64) -> JobCreateRequest {
     let mut request_id = [0u8; 16];
     request_id[..8].copy_from_slice(&tag.to_le_bytes());
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,

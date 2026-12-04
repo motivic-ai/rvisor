@@ -13,6 +13,8 @@ fn batch(source: SpawnSource, runtime: JobRuntime) -> WorkerMessage {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
         items: vec![SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [7; 16],
             job_id: JobId::new(3, 9),
             attempt: Attempt(1),
@@ -60,8 +62,8 @@ fn join(has_kvm: bool, vivid: bool, vivid_partial_restore: bool) -> WorkerMessag
     })
 }
 
-/// The runtime is one byte after the mode: 61 bytes from the end of a one-item batch
-/// (the byte, limits 8, deadline 8, tenant 8, environment 4, mesh ids 32).
+/// The runtime is one byte after the mode: 79 bytes from the end of a one-item batch
+/// (the byte, limits 8, deadline 8, tenant 8, environment 4, mesh ids 32, GPU request 18).
 #[test]
 fn spawn_item_carries_its_runtime_after_the_mode() {
     let spec = BlobId::new(
@@ -83,7 +85,7 @@ fn spawn_item_carries_its_runtime_after_the_mode() {
     for (source, runtime) in cases {
         let msg = batch(source, runtime);
         let frame = msg.encode_frame(1).unwrap();
-        let at = frame.len() - 61;
+        let at = frame.len() - 79;
         assert_eq!(frame[at], runtime as u8, "{runtime:?}");
         assert_eq!(frame[at - 1], SpawnMode::Clone as u8, "{runtime:?}");
         assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, msg);

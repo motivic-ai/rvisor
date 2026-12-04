@@ -16,6 +16,8 @@ use rvisor_protocol::{
 
 fn create_req(req_id: RequestId, manifest: Digest) -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -53,6 +55,8 @@ fn resume_req(
     expected_incarnation: u64,
 ) -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,

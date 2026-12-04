@@ -281,8 +281,13 @@ impl GpuScrubAdapter for OrderingScrubAdapter {
         self.inner.on_job_assign(job_id, device_minors)
     }
 
-    fn acquire_clean_slots(&self, job_id: JobId, count: u16) -> Result<Vec<GpuSlotKey>, String> {
-        self.inner.acquire_clean_slots(job_id, count)
+    fn acquire_clean_slots(
+        &self,
+        job_id: JobId,
+        count: u16,
+        eligible: &dyn Fn(&GpuSlotKey) -> bool,
+    ) -> Result<Vec<GpuSlotKey>, String> {
+        self.inner.acquire_clean_slots(job_id, count, eligible)
     }
 
     fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {

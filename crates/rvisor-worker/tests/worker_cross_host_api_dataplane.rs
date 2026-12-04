@@ -268,6 +268,8 @@ impl LiveApiFixture {
             mesh_ids,
             attribution_id: [0; 16],
             origin_request_id: [0; 16],
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
         };
         let job_id = self
             .log

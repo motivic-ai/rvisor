@@ -574,6 +574,8 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
         let mut req_id = [0u8; 16];
         req_id[..8].copy_from_slice(&(idx as u64 + 1).to_le_bytes());
         batch_items.push(SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: req_id,
             job_id,
             attempt: Attempt(1),
@@ -1270,6 +1272,8 @@ fn run_mock_drain_cp(
         let mut req_id = [0u8; 16];
         req_id[..8].copy_from_slice(&(idx as u64 + 1).to_le_bytes());
         batch_items.push(SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: req_id,
             job_id,
             attempt: Attempt(1),
@@ -1393,6 +1397,8 @@ fn run_mock_drain_cp(
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
             items: vec![SpawnItem {
+                gpu_count: 0,
+                gpu_kind: rvisor_protocol::GpuKind::ANY,
                 request_id: probe_req_id,
                 job_id: probe_job_id,
                 attempt: Attempt(1),

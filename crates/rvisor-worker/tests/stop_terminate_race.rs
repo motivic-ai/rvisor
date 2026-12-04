@@ -351,6 +351,8 @@ fn spawn_job(cp_stream: &mut TcpStream, lease_term: LeaseTerm, job_id: JobId) {
         leader_term: LeaderTerm(1),
         lease_term,
         items: vec![SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: req_id,
             job_id,
             attempt: Attempt(1),
@@ -864,7 +866,6 @@ fn stop_whose_warden_ended_while_the_commit_is_published(
         data_namespace_prefix: None,
         gpu_scrub_command: None,
         gpu_scrub_timeout_ms: 60_000,
-        gpu_every_job: false,
         gpu_broker_cgroup_parent: None,
         gpu_broker_uid: None,
         gpu_broker_gid: None,

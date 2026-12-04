@@ -431,6 +431,8 @@ impl Stack {
         let mut request_id = [0u8; 16];
         request_id[..8].copy_from_slice(&seq.to_le_bytes());
         let item = SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id,
             job_id: job,
             attempt: Attempt(1),

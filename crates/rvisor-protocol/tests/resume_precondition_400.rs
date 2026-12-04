@@ -7,6 +7,8 @@ use rvisor_protocol::{
 
 fn base_resume_request() -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -39,6 +41,8 @@ fn base_resume_request() -> JobCreateRequest {
 
 fn base_create_request() -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -127,7 +131,7 @@ fn bit_3_is_refused_and_a_resume_carries_the_other_flags() {
 #[test]
 fn trailing_reserved_bytes_must_remain_zero() {
     let wire = base_resume_request().encode().unwrap();
-    for idx in [172usize, 175, 240, 255] {
+    for idx in [149usize, 151, 172, 175] {
         let mut dirty = wire;
         dirty[idx] = 0x01;
         assert_eq!(

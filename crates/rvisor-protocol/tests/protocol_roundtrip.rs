@@ -38,6 +38,8 @@ fn create_record_fixed_256_bytes_and_flags() {
     assert!(flags.region_pinned());
 
     let req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -185,7 +187,7 @@ fn create_record_fixed_256_bytes_and_flags() {
     ));
 
     // Reserved bytes must be zero.
-    for idx in [147usize, 151, 172, 175, 240, 255] {
+    for idx in [149usize, 150, 151, 172, 175] {
         let mut dirty = rbytes;
         dirty[idx] = 1;
         assert_eq!(
@@ -199,6 +201,8 @@ fn create_record_fixed_256_bytes_and_flags() {
 #[test]
 fn bare_runtime_requires_terminate_preemption_outcome() {
     let base = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -287,6 +291,8 @@ fn compute_request(
     batch_start_deadline_unix_ms: u64,
 ) -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind,
@@ -404,7 +410,7 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
     );
 
     // The bytes around the field stay reserved.
-    for i in [147usize, 151, 172, 175, 240, 255] {
+    for i in [149usize, 150, 151, 172, 175] {
         let mut b = bytes;
         b[i] = 1;
         assert_eq!(
@@ -535,12 +541,12 @@ fn placement_and_exit_records_fixed_64_bytes() {
     assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
 }
 
-/// Default frames use `PROTOCOL_VERSION` (6); older versions 1..=5 are refused.
+/// Default frames use `PROTOCOL_VERSION` (7); older versions 1..=6 are refused.
 #[test]
-fn default_frames_use_protocol_version_6_and_refuse_older() {
+fn default_frames_use_protocol_version_7_and_refuse_older() {
     assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION);
-    assert_eq!(PROTOCOL_VERSION, 6);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 6);
+    assert_eq!(PROTOCOL_VERSION, 7);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 7);
 
     let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
         leader_term: LeaderTerm(1),
@@ -556,7 +562,7 @@ fn default_frames_use_protocol_version_6_and_refuse_older() {
             .encode_frame_with_version(PROTOCOL_VERSION, 7)
             .unwrap()
     );
-    assert_eq!(FrameHeader::decode_worker(&frame).unwrap().version, 6);
+    assert_eq!(FrameHeader::decode_worker(&frame).unwrap().version, 7);
 
     let ready = WardenControlMessage::Ready;
     let frame = ready.encode_frame(7).unwrap();
@@ -566,12 +572,14 @@ fn default_frames_use_protocol_version_6_and_refuse_older() {
             .encode_frame_with_version(PROTOCOL_VERSION, 7)
             .unwrap()
     );
-    assert_eq!(FrameHeader::decode(&frame).unwrap().version, 6);
+    assert_eq!(FrameHeader::decode(&frame).unwrap().version, 7);
 }
 
 #[test]
 fn spawn_source_bare_has_its_own_wire_tag() {
     let item = SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [9; 16],
         job_id: JobId::new(1, 1),
         attempt: Attempt(1),
@@ -631,6 +639,8 @@ fn spawn_source_bare_has_its_own_wire_tag() {
 #[test]
 fn spawn_source_image_build_has_its_own_wire_tag() {
     let item = SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [10; 16],
         job_id: JobId::new(1, 2),
         attempt: Attempt(1),
@@ -786,6 +796,8 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
         MESH_ID_BIT | 0x40,
     ];
     let item = SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [4; 16],
         job_id: JobId::new(1, 2),
         attempt: Attempt(1),
@@ -804,6 +816,8 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
             items: vec![SpawnItem {
+                gpu_count: 0,
+                gpu_kind: rvisor_protocol::GpuKind::ANY,
                 tenant_id,
                 environment_id,
                 mesh_ids,
@@ -815,8 +829,8 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
     let v5 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
         .encode_frame_with_version(PROTOCOL_VERSION, 1)
         .unwrap();
-    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes at the tail.
-    let tail = &v5[v5.len() - 44..];
+    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes before the GPU request.
+    let tail = &v5[v5.len() - 62..v5.len() - 18];
     assert_eq!(&tail[0..8], &item.tenant_id.to_le_bytes());
     assert_eq!(&tail[8..12], &item.environment_id.to_le_bytes());
     for (i, m) in mesh_ids.iter().enumerate() {
@@ -856,7 +870,7 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
             Err(WireError::InvalidField(_))
         ));
         let mut mutated = v5.clone();
-        let mesh_start = mutated.len() - 32;
+        let mesh_start = mutated.len() - 50;
         for (i, m) in bad_meshes.iter().enumerate() {
             mutated[mesh_start + i * 8..mesh_start + (i + 1) * 8].copy_from_slice(&m.to_le_bytes());
         }
@@ -912,6 +926,8 @@ fn worker_and_warden_messages_roundtrip() {
             lease_term: LeaseTerm(5),
             items: vec![
                 SpawnItem {
+                    gpu_count: 0,
+                    gpu_kind: rvisor_protocol::GpuKind::ANY,
                     request_id: [1; 16],
                     job_id,
                     attempt: Attempt(1),
@@ -931,6 +947,8 @@ fn worker_and_warden_messages_roundtrip() {
                     mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 2, 0, 0],
                 },
                 SpawnItem {
+                    gpu_count: 0,
+                    gpu_kind: rvisor_protocol::GpuKind::ANY,
                     request_id: [2; 16],
                     job_id: JobId::new(2, 101),
                     attempt: Attempt(2),
@@ -951,6 +969,8 @@ fn worker_and_warden_messages_roundtrip() {
                     mesh_ids: [0; 4],
                 },
                 SpawnItem {
+                    gpu_count: 0,
+                    gpu_kind: rvisor_protocol::GpuKind::ANY,
                     request_id: [3; 16],
                     job_id: JobId::new(2, 102),
                     attempt: Attempt(1),
@@ -970,6 +990,8 @@ fn worker_and_warden_messages_roundtrip() {
                     mesh_ids: [0; 4],
                 },
                 SpawnItem {
+                    gpu_count: 0,
+                    gpu_kind: rvisor_protocol::GpuKind::ANY,
                     request_id: [4; 16],
                     job_id: JobId::new(2, 103),
                     attempt: Attempt(1),
@@ -1216,6 +1238,8 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
 
     // Data-class blob tag rejected on JobCreateRequest with non-zero digests.
     let bad_tag_req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
         kind: JobKind::Sandbox,
@@ -1246,17 +1270,17 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
 }
 
 #[test]
-fn protocol_v6_messages_round_trip_and_older_versions_are_refused() {
+fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
     use rvisor_protocol::{
         LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotRequest, SnapshotResponse,
         SnapshotStatus, TelemetryBatch,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 6);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 6);
-    assert_eq!(negotiate_protocol_version(1, 6), Some(6));
-    assert_eq!(negotiate_protocol_version(6, 6), Some(6));
-    assert_eq!(negotiate_protocol_version(1, 5), None);
+    assert_eq!(PROTOCOL_VERSION, 7);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 7);
+    assert_eq!(negotiate_protocol_version(1, 7), Some(7));
+    assert_eq!(negotiate_protocol_version(7, 7), Some(7));
+    assert_eq!(negotiate_protocol_version(1, 6), None);
     assert_eq!(negotiate_protocol_version(5, 5), None);
     assert_eq!(negotiate_protocol_version(1, 4), None);
     assert_eq!(negotiate_protocol_version(1, 1), None);
@@ -2363,6 +2387,8 @@ fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
     assert_eq!(resume.validate(), Ok(()));
     for manifest in [[0xA7; 32], [0; 32]] {
         let resumed = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             flags: resume,
             job_id: JobId::new(0, 7),
             manifest_digest: manifest,
@@ -2375,12 +2401,12 @@ fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
         assert_eq!(decoded, resumed);
         assert!(decoded.flags.claims_manifest());
         assert_eq!(decoded.creating_request_id(), [0xC4; 16]);
-        // What follows it is still reserved.
+        // A selector without a count is invalid.
         let mut past = wire;
         past[240] = 1;
         assert_eq!(
             JobCreateRequest::decode(&past),
-            Err(WireError::NonZeroReserved("create_record.reserved"))
+            Err(WireError::InvalidField("gpu.kind"))
         );
     }
 
@@ -2516,6 +2542,8 @@ fn create_record_mesh_ids_non_canonical_forms_refused() {
 #[test]
 fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_byte() {
     let create = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -2564,7 +2592,7 @@ fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_b
             "create trailing {extra}"
         );
     }
-    for idx in (147..152).chain(172..176).chain(240..256) {
+    for idx in (149..152).chain(172..176) {
         let mut dirty = create_wire;
         dirty[idx] = 0x80;
         assert_eq!(
@@ -2659,6 +2687,8 @@ fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_b
 #[test]
 fn golden_bytes_for_fully_populated_v2_records() {
     let create = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Function,
@@ -2744,7 +2774,12 @@ fn golden_bytes_for_fully_populated_v2_records() {
         0x00, 0x00,
     ];
     assert_eq!(create.encode().unwrap(), expected_create);
-    assert_eq!(JobCreateRequest::decode(&expected_create).unwrap(), create);
+    let old = JobCreateRequest::decode(&expected_create).unwrap();
+    assert_eq!(
+        (old.gpu_count, old.gpu_kind),
+        (0, rvisor_protocol::GpuKind::ANY)
+    );
+    assert_eq!(old, create);
 
     let placement = PlacementRecord {
         record_version: RECORD_VERSION,
@@ -2931,15 +2966,15 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
 }
 
 #[test]
-fn worker_protocol_refuses_versions_1_through_5_at_header_decode_for_every_message_type() {
-    assert_eq!(PROTOCOL_VERSION, 6);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 6);
+fn worker_protocol_refuses_versions_1_through_6_at_header_decode_for_every_message_type() {
+    assert_eq!(PROTOCOL_VERSION, 7);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 7);
 
     // Every WorkerMessage tag (1..=26) and WardenControlMessage tag (100..=116)
-    // must be refused by FrameHeader::decode / decode_worker at versions 0..=5 and 7
+    // must be refused by FrameHeader::decode / decode_worker at versions 0..=6 and 8
     // BEFORE any payload bytes are inspected.
     let all_msg_types: Vec<u16> = (1..=26).chain(100..=116).collect();
-    for version in [0u16, 1, 2, 3, 4, 5, 7] {
+    for version in [0u16, 1, 2, 3, 4, 5, 6, 8] {
         for &msg_type in &all_msg_types {
             let hdr = FrameHeader {
                 version,
@@ -3026,4 +3061,79 @@ fn old_v4_join_request_without_tunnel_addr_is_refused_by_version_not_misparsed()
         WorkerMessage::decode_payload(4, 1, &payload),
         Err(WireError::UnsupportedVersion(4))
     );
+}
+
+#[test]
+fn gpu_request_record_layout_and_validation() {
+    let mut req = compute_request(JobKind::Sandbox, JobTier::Spot, 0);
+    req.gpu_count = 258;
+    req.gpu_kind = rvisor_protocol::GpuKind::new("H100").unwrap();
+    let wire = req.encode().unwrap();
+    assert_eq!(wire[147..149], [2, 1]);
+    assert_eq!(&wire[240..244], b"h100");
+    assert_eq!(JobCreateRequest::decode(&wire).unwrap(), req);
+    for (offset, byte) in [(240, b'H'), (245, b'x'), (240, 0xff)] {
+        let mut bad = wire;
+        bad[offset] = byte;
+        assert!(JobCreateRequest::decode(&bad).is_err());
+    }
+    let mut bad = wire;
+    bad[147..149].fill(0);
+    assert!(JobCreateRequest::decode(&bad).is_err());
+}
+
+#[test]
+fn gpu_request_spawn_item_roundtrip_and_validation() {
+    let item = SpawnItem {
+        gpu_count: 2,
+        gpu_kind: rvisor_protocol::GpuKind::new("L40S").unwrap(),
+        request_id: [9; 16],
+        job_id: JobId::new(2, 11),
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        source: SpawnSource::ColdBoot {
+            spec: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xDD; 32],
+            ),
+        },
+        mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
+        limits: JobLimits::default(),
+        deadline_unix_ms: 1,
+        tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+    };
+    let msg = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(3),
+        lease_term: LeaseTerm(4),
+        items: vec![item],
+    });
+    let frame = msg.encode_frame(77).unwrap();
+    let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
+    assert_eq!(hdr.version, PROTOCOL_VERSION);
+    assert_eq!(decoded, msg);
+
+    // Non-empty gpu_kind with gpu_count == 0 must fail on encode.
+    let mut zero_count = item;
+    zero_count.gpu_count = 0;
+    let bad_msg = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(3),
+        lease_term: LeaseTerm(4),
+        items: vec![zero_count],
+    });
+    assert!(bad_msg.encode_frame(78).is_err());
+
+    // Corrupted wire bytes (last 18 bytes of the 1-item batch are gpu_count[2] + gpu_kind[16])
+    // must fail on decode: uppercase, non-zero trailing byte, non-graphic byte, and zero count.
+    let gpu_base = frame.len() - 18;
+    for (rel, byte) in [(2, b'L'), (7, b'x'), (2, 0xff)] {
+        let mut bad = frame.clone();
+        bad[gpu_base + rel] = byte;
+        assert!(WorkerMessage::decode_frame(&bad).is_err());
+    }
+    let mut bad_zero = frame;
+    bad_zero[gpu_base..gpu_base + 2].fill(0);
+    assert!(WorkerMessage::decode_frame(&bad_zero).is_err());
 }

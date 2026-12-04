@@ -465,6 +465,8 @@ impl Worker {
         let mut request_id = [0u8; 16];
         request_id[..8].copy_from_slice(&job_id.sequence.to_le_bytes());
         let item = SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id,
             job_id,
             attempt: Attempt(1),

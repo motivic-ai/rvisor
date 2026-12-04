@@ -945,6 +945,23 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .ok_or_else(|| "`runtime` must be a string (`rvisor`, `bare` or `vivid`)".to_owned())?;
         out.runtime = parse_job_runtime(s)?;
     }
+    if get_non_null(obj, constraint_fields::GPU).is_some() {
+        if out.runtime == JobRuntime::Vivid {
+            return Err("runtime `vivid` does not support gpu requests"
+                .to_owned()
+                .into());
+        }
+        for (field, allowed) in [
+            ("runtime", &["rvisor"][..]),
+            ("kind", &["sandbox", "function"][..]),
+        ] {
+            if let Some(value) = get_non_null(obj, field).and_then(JsonValue::as_str)
+                && !allowed.iter().any(|s| s.eq_ignore_ascii_case(value.trim()))
+            {
+                return Err(format!("gpu requires {field} to be {}", allowed.join(" or ")).into());
+            }
+        }
+    }
     if let Some(v) = get_non_null(obj, "kind") {
         let Some(s) = v.as_str() else {
             return Err(CreateParseError::InvalidJobKind(
@@ -1728,6 +1745,8 @@ fn create_sandbox(
 
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
     let mut job_req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: parsed.kind,
@@ -3778,6 +3797,8 @@ impl ResumeTarget {
             kind: prev.kind,
             runtime: prev.runtime,
             shape_class: prev.shape_class,
+            gpu_count: prev.gpu_count,
+            gpu_kind: prev.gpu_kind,
             tenant_id: prev.tenant_id,
             spec_digest: if req.spec_digest == [0u8; 32] {
                 prev.spec_digest
@@ -4630,6 +4651,22 @@ mod tests {
             &make_req(vec![("Authorization", "Bearer secret-key extra")]),
             "secret-key"
         ));
+    }
+
+    #[test]
+    fn gpu_create_rejects_incompatible_fields_before_generic_route_errors() {
+        for field in [
+            r#""runtime":"bare""#,
+            r#""runtime":"vivid""#,
+            r#""kind":"workflow""#,
+            r#""kind":"image-build""#,
+        ] {
+            let body = format!(r#"{{{field},"gpu":{{"kind":"L40s","count":1}}}}"#);
+            assert!(
+                matches!(parse_create_json(&body, &mut ParsedCreate::default()),
+                Err(CreateParseError::InvalidRequest(message)) if message.contains("gpu"))
+            );
+        }
     }
 
     #[test]

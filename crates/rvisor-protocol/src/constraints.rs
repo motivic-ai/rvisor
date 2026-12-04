@@ -110,7 +110,7 @@ pub enum ConstraintError {
     DiskBelowMinimum { requested: u64, min: u64 },
     /// `sensitive` sandboxes cannot burst (`limit > requested` on vCPU or RAM).
     SensitiveCannotBurst,
-    /// GPU kind string is empty or contains non-graphic/whitespace characters.
+    /// GPU kind string is empty, exceeds 16 bytes, or contains non-graphic/whitespace characters.
     InvalidGpuKind(String),
     /// GPU count must be at least 1.
     InvalidGpuCount(u16),
@@ -164,7 +164,10 @@ impl fmt::Display for ConstraintError {
                     "sensitive sandboxes cannot burst (vcpu and ram limits must equal requested)"
                 )
             }
-            Self::InvalidGpuKind(s) => write!(f, "invalid gpu kind: {s:?}"),
+            Self::InvalidGpuKind(s) => write!(
+                f,
+                "gpu.kind must contain 1 to 16 ASCII graphic bytes: {s:?}"
+            ),
             Self::InvalidGpuCount(n) => write!(f, "invalid gpu count: {n} (must be >= 1)"),
             Self::InvalidRegionName(s) => write!(f, "invalid logical region name: {s:?}"),
             Self::TooManyCpuCaps { count, max } => {
@@ -305,9 +308,9 @@ pub struct GpuRequirement {
 }
 
 impl GpuRequirement {
-    /// Validate that `kind` is non-empty ASCII graphic (no whitespace) and `count >= 1`.
+    /// Validate that `kind` contains 1 to 16 ASCII graphic bytes (no whitespace) and `count >= 1`.
     pub fn validate(&self) -> Result<(), ConstraintError> {
-        if self.kind.is_empty() || !self.kind.bytes().all(|b| b.is_ascii_graphic()) {
+        if crate::GpuKind::new(&self.kind).is_err() {
             return Err(ConstraintError::InvalidGpuKind(self.kind.clone()));
         }
         if self.count < 1 {

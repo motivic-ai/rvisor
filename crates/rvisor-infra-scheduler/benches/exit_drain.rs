@@ -120,6 +120,8 @@ fn create(tag: u64) -> JobCreateRequest {
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
         origin_request_id: [0; 16],
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
     }
 }
 

@@ -102,6 +102,8 @@ fn read_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
 
 fn sample_spawn_item(request_id: [u8; 16], seq: u64, attempt: u32) -> SpawnItem {
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id,
         job_id: JobId::new(1, seq),
         attempt: Attempt(attempt),

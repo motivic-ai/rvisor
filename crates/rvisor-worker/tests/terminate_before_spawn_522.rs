@@ -277,6 +277,8 @@ fn make_spawn_item(job_id: JobId, epoch: PlacementEpoch, req_seed: u64) -> Spawn
     req_id[..8].copy_from_slice(&req_seed.to_le_bytes());
     req_id[8..].copy_from_slice(&epoch.0.to_le_bytes());
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: req_id,
         job_id,
         attempt: Attempt(1),

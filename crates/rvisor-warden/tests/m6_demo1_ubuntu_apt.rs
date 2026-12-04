@@ -657,6 +657,8 @@ impl ControlPlane {
         request_id[..8].copy_from_slice(&job_id.sequence.to_le_bytes());
         request_id[8..10].copy_from_slice(&job_id.shard.to_le_bytes());
         let item = SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id,
             job_id,
             attempt: Attempt(1),
@@ -766,7 +768,6 @@ impl Worker {
             gpu_scrub_adapter: None,
             gpu_scrub_command: None,
             gpu_scrub_timeout_ms: 60_000,
-            gpu_every_job: false,
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);
