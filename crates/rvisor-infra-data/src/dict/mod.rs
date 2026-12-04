@@ -2,6 +2,9 @@
 //! optimistic concurrency transactions (`DictTx`), CAS, and LWW-Element-Map CRDT cross-region merge.
 
 mod crdt;
+mod debit;
+#[cfg(test)]
+mod debit_test;
 mod ops;
 mod scan;
 mod snapshot;
@@ -15,6 +18,8 @@ use std::sync::{Mutex, RwLock};
 
 use rvisor_blob::BlobId;
 
+pub use debit::DEFAULT_MAX_DEBIT_DEDUP_ENTRIES;
+use debit::DebitDedupLog;
 pub use snapshot::FrozenDict;
 use store::DictStore;
 
@@ -89,6 +94,7 @@ struct DictInner {
     dirty_gen: u64,
     store: DictStore,
     dirty_keys: HashMap<Vec<u8>, u64, FastBuildHasher>,
+    debit_dedup: Option<DebitDedupLog>,
 }
 
 impl DictInner {
@@ -182,6 +188,7 @@ impl DictObject {
                 dirty_gen: 0,
                 store: DictStore::new(),
                 dirty_keys: HashMap::with_hasher(FastBuildHasher::new()),
+                debit_dedup: None,
             }),
             scan_build_lock: Mutex::new(()),
             has_scan_index: AtomicBool::new(false),
@@ -318,6 +325,7 @@ impl DictObject {
             } else {
                 g.store.clear_global()
             };
+            g.debit_dedup = None;
             (cleared, ver, old_index)
         };
         drop(old_index);

@@ -2,6 +2,7 @@
 //! domain sockets, supporting both unary RPCs and pipelined bursts.
 
 mod admin;
+mod debit;
 mod kv_sync;
 mod streams;
 

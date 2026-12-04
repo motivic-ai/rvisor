@@ -1,22 +1,26 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
+use super::debit::{DEFAULT_MAX_DEBIT_DEDUP_ENTRIES, DebitDedupLog};
 use super::{DictEntry, DictObject};
 use crate::catalog::{BlobSpiller, StoredValue};
 use crate::error::DataError;
-use crate::proto::{BinReader, BinWriter};
+use crate::proto::{BinReader, BinWriter, DictDebitOutcome};
 use crate::util::FastBuildHasher;
 
 impl DictObject {
     /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
     pub fn estimated_snapshot_bytes(&self) -> usize {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let mut total = 24usize;
+        let mut total = 28usize;
         for (key, entry) in g.store.map() {
             total = total.saturating_add(29).saturating_add(key.len());
             if let Some(val) = &entry.value {
                 total = total.saturating_add(5).saturating_add(val.byte_len());
             }
+        }
+        if let Some(ref dedup) = g.debit_dedup {
+            total = total.saturating_add(dedup.estimated_entries_snapshot_bytes());
         }
         total
     }
@@ -26,7 +30,7 @@ impl DictObject {
     pub fn capture_snapshot(&self) -> FrozenDict {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let entries_map = g.store.map();
-        let mut estimated_bytes = 24usize;
+        let mut estimated_bytes = 28usize;
         let mut entries = Vec::with_capacity(entries_map.len());
         for (key, entry) in entries_map {
             estimated_bytes = estimated_bytes.saturating_add(29).saturating_add(key.len());
@@ -44,11 +48,19 @@ impl DictObject {
                 value: entry.value.clone(),
             });
         }
+        let debit_dedup = if let Some(ref dedup) = g.debit_dedup {
+            estimated_bytes =
+                estimated_bytes.saturating_add(dedup.estimated_entries_snapshot_bytes());
+            dedup.capture_entries()
+        } else {
+            Vec::new()
+        };
         FrozenDict {
             version: g.version,
             last_hlc_ms: g.last_hlc_ms,
             last_logical: g.last_logical,
             entries,
+            debit_dedup,
             estimated_bytes,
         }
     }
@@ -100,6 +112,8 @@ impl DictObject {
             );
         }
 
+        let debit_dedup = DebitDedupLog::decode_snapshot(r, DEFAULT_MAX_DEBIT_DEDUP_ENTRIES)?;
+
         let old_index = {
             let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
             g.version = version;
@@ -107,6 +121,7 @@ impl DictObject {
             g.last_logical = last_logical;
             g.dirty_gen = 0;
             g.dirty_keys.clear();
+            g.debit_dedup = debit_dedup;
             let old = g.store.replace_all(entries, live_len);
             self.has_scan_index.store(false, Ordering::Release);
             old
@@ -132,6 +147,7 @@ pub struct FrozenDict {
     last_hlc_ms: u64,
     last_logical: u32,
     entries: Vec<FrozenDictEntry>,
+    debit_dedup: Vec<(Vec<u8>, u128, DictDebitOutcome)>,
     estimated_bytes: usize,
 }
 
@@ -142,7 +158,7 @@ impl FrozenDict {
         self.estimated_bytes
     }
 
-    /// Encode this frozen dict into the canonical `RVDS` v4 dict body format.
+    /// Encode this frozen dict into the canonical `RVDS` v5 dict body format.
     pub fn encode(mut self, spiller: &BlobSpiller, w: &mut BinWriter) -> Result<(), DataError> {
         w.write_u64(self.version);
         w.write_u64(self.last_hlc_ms);
@@ -165,6 +181,7 @@ impl FrozenDict {
                 }
             }
         }
+        DebitDedupLog::encode_frozen_entries(&self.debit_dedup, w);
         Ok(())
     }
 }

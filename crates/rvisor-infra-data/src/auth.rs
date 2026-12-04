@@ -237,6 +237,7 @@ pub const fn grant_rule(opcode: Opcode) -> GrantRule {
         | Opcode::DictCas
         | Opcode::DictTx
         | Opcode::DictClear
+        | Opcode::DictDebit
         | Opcode::CounterAdd
         | Opcode::CounterSet
         | Opcode::CounterCas
@@ -430,6 +431,7 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
         | Opcode::DictCas
         | Opcode::DictTx
         | Opcode::DictClear
+        | Opcode::DictDebit
         | Opcode::CounterAdd
         | Opcode::CounterSet
         | Opcode::CounterCas
