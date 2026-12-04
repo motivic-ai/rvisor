@@ -257,7 +257,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         .clear_entry_function()
         .enabled(false)
         .tier(JobTier::Batch);
-    let val = patch.to_json_value().unwrap();
+    let val = parse_json(&patch.to_json_string().unwrap()).unwrap();
     let obj = val.as_object().unwrap();
     assert_eq!(
         obj.get("description").and_then(|v| v.as_str()),
@@ -272,45 +272,46 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
     assert!(matches!(
         CreateWorkflowRequest::new("ok")
             .tenant_id(0)
-            .to_json_value(),
+            .to_json_string(),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        PatchWorkflowRequest::new().tenant_id(0).to_json_value(),
+        PatchWorkflowRequest::new().tenant_id(0).to_json_string(),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        StartWorkflowRunRequest::new().tenant_id(0).to_json_value(),
+        StartWorkflowRunRequest::new().tenant_id(0).to_json_string(),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
         RecordWorkflowStepRequest::new(WorkflowStepStatus::Running)
             .attempt(0)
-            .to_json_value(),
+            .to_json_string(),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
         RecordWorkflowStepRequest::new(WorkflowStepStatus::Running)
             .complete_run(WorkflowRunStatus::Cancelled)
-            .to_json_value(),
+            .to_json_string(),
         Err(Error::InvalidInput(_))
     ));
     let runner_job = JobId::new(1, 42);
     let step_job = JobId::new(1, 99);
     assert!(matches!(
-        ClaimWorkflowRunnerRequest::new(runner_job, 0).to_json_value(),
+        ClaimWorkflowRunnerRequest::new(runner_job, 0).to_json_string(),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
         ClaimWorkflowRunnerRequest::new(runner_job, 1)
             .tenant_id(0)
-            .to_json_value(),
+            .to_json_string(),
         Err(Error::InvalidInput(_))
     ));
-    let claim_val = ClaimWorkflowRunnerRequest::new(runner_job, 2)
+    let claim_str = ClaimWorkflowRunnerRequest::new(runner_job, 2)
         .tenant_id(10)
-        .to_json_value()
+        .to_json_string()
         .unwrap();
+    let claim_val = parse_json(&claim_str).unwrap();
     let claim_obj = claim_val.as_object().unwrap();
     assert_eq!(
         claim_obj.get("job_id").and_then(|v| v.as_str()),
@@ -322,11 +323,12 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         Some(10)
     );
 
-    let step_req_val = RecordWorkflowStepRequest::new(WorkflowStepStatus::Running)
+    let step_req_str = RecordWorkflowStepRequest::new(WorkflowStepStatus::Running)
         .attempt(1)
         .job_id(step_job)
-        .to_json_value()
+        .to_json_string()
         .unwrap();
+    let step_req_val = parse_json(&step_req_str).unwrap();
     assert_eq!(
         step_req_val
             .as_object()
@@ -353,7 +355,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         updated_at_unix_ms: 1001,
     };
     assert_eq!(
-        WorkflowDefinition::from_json_value(&def.to_json_value()).unwrap(),
+        WorkflowDefinition::from_json_str(&def.to_json_string()).unwrap(),
         def
     );
 
@@ -362,7 +364,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         count: 1,
     };
     assert_eq!(
-        WorkflowListResponse::from_json_value(&list.to_json_value()).unwrap(),
+        WorkflowListResponse::from_json_str(&list.to_json_string()).unwrap(),
         list
     );
 
@@ -373,7 +375,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         cancelled_runs: 2,
     };
     assert_eq!(
-        DeleteWorkflowResponse::from_json_value(&del.to_json_value()).unwrap(),
+        DeleteWorkflowResponse::from_json_str(&del.to_json_string()).unwrap(),
         del
     );
 
@@ -387,7 +389,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         updated_at_unix_ms: 1005,
     };
     assert_eq!(
-        WorkflowStepRecord::from_json_value(&step.to_json_value()).unwrap(),
+        WorkflowStepRecord::from_json_str(&step.to_json_string()).unwrap(),
         step
     );
 
@@ -395,10 +397,10 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         job_id: None,
         ..step.clone()
     };
-    let step_no_job_json = step_no_job.to_json_value();
+    let step_no_job_json = parse_json(&step_no_job.to_json_string()).unwrap();
     assert!(!step_no_job_json.as_object().unwrap().contains_key("job_id"));
     assert_eq!(
-        WorkflowStepRecord::from_json_value(&step_no_job_json).unwrap(),
+        WorkflowStepRecord::from_json_str(&step_no_job_json.to_json_string()).unwrap(),
         step_no_job
     );
 
@@ -417,7 +419,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         steps: vec![step.clone()],
     };
     assert_eq!(
-        WorkflowRun::from_json_value(&run.to_json_value()).unwrap(),
+        WorkflowRun::from_json_str(&run.to_json_string()).unwrap(),
         run
     );
 
@@ -426,7 +428,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         runner_attempt: 0,
         ..run.clone()
     };
-    let unclaimed_json = unclaimed_run.to_json_value();
+    let unclaimed_json = parse_json(&unclaimed_run.to_json_string()).unwrap();
     assert!(
         !unclaimed_json
             .as_object()
@@ -440,7 +442,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
             .contains_key("runner_attempt")
     );
     assert_eq!(
-        WorkflowRun::from_json_value(&unclaimed_json).unwrap(),
+        WorkflowRun::from_json_str(&unclaimed_json.to_json_string()).unwrap(),
         unclaimed_run
     );
 
@@ -449,7 +451,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         count: 1,
     };
     assert_eq!(
-        WorkflowRunListResponse::from_json_value(&runs.to_json_value()).unwrap(),
+        WorkflowRunListResponse::from_json_str(&runs.to_json_string()).unwrap(),
         runs
     );
 
@@ -462,7 +464,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         step,
     };
     assert_eq!(
-        WorkflowStepCheckpointResponse::from_json_value(&ckpt.to_json_value()).unwrap(),
+        WorkflowStepCheckpointResponse::from_json_str(&ckpt.to_json_string()).unwrap(),
         ckpt
     );
 }
@@ -500,7 +502,7 @@ fn mock_server_verifies_idempotency_header_and_routes() {
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.list_internal_workflows(Some(0)),
+        client.admin().list_internal_workflows(Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert_eq!(srv.requests().len(), 1);
@@ -717,7 +719,10 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
     let mut t1_req = CreateTenantRequest::new(101);
     t1_req.name = Some("wf-tenant-a".into());
     t1_req.issue_key = true;
-    let t1 = admin.create_tenant(&t1_req).expect("create tenant A");
+    let t1 = admin
+        .admin()
+        .create_tenant(&t1_req)
+        .expect("create tenant A");
     let client_a =
         Client::new(ClientConfig::new(&api.http).with_api_key(t1.api_key.expect("tenant A key")))
             .unwrap();
@@ -725,7 +730,10 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
     let mut t2_req = CreateTenantRequest::new(202);
     t2_req.name = Some("wf-tenant-b".into());
     t2_req.issue_key = true;
-    let t2 = admin.create_tenant(&t2_req).expect("create tenant B");
+    let t2 = admin
+        .admin()
+        .create_tenant(&t2_req)
+        .expect("create tenant B");
     let client_b =
         Client::new(ClientConfig::new(&api.http).with_api_key(t2.api_key.expect("tenant B key")))
             .unwrap();
@@ -736,7 +744,7 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
         Err(Error::HttpStatus { status: 401, .. })
     ));
     assert!(matches!(
-        unauth.list_internal_workflows(None),
+        unauth.admin().list_internal_workflows(None),
         Err(Error::HttpStatus { status: 401, .. })
     ));
 
@@ -999,7 +1007,7 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
         Err(Error::HttpStatus { status: 403, .. })
     ));
     assert!(matches!(
-        client_a.list_internal_workflows(None),
+        client_a.admin().list_internal_workflows(None),
         Err(Error::HttpStatus { status: 403, .. })
     ));
 
@@ -1016,11 +1024,13 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
     assert_eq!(ops_wf.tenant_id, 202);
 
     let all_internal = admin
+        .admin()
         .list_internal_workflows(None)
         .expect("admin list internal workflows");
     assert_eq!(all_internal.count, 2);
 
     let filtered_internal = admin
+        .admin()
         .list_internal_workflows(Some(202))
         .expect("admin list internal workflows filtered");
     assert_eq!(filtered_internal.count, 1);

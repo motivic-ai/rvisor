@@ -3,10 +3,10 @@
 //! Hermetic CLI integration tests for `--runtime <rvisor|bare>` on `rvisor create`,
 //! `rvisor inspect`, and `rvisor ls` against the in-process simulator (`SimServer`).
 
+use rvisor::json::{JsonValue, parse_json};
 use std::process::Command;
 
 use rvisor::sim::{SimConfig, SimServer};
-use rvisor_sdk::{JsonValue, parse_json};
 
 const ADMIN_KEY: &str = "rvk_cli_bare_admin";
 const SPEC_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";

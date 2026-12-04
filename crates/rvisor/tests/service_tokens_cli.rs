@@ -4,10 +4,10 @@
 //! against the in-process simulator (`SimServer`), plus `--auth-mode` validation on
 //! `rvisor ingress route-set`.
 
+use rvisor::json::{JsonValue, parse_json};
 use std::process::Command;
 
 use rvisor::sim::{SimConfig, SimServer};
-use rvisor_sdk::{JsonValue, parse_json};
 
 fn rvisor_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor")

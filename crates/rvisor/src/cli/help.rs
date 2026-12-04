@@ -1,0 +1,259 @@
+pub(crate) fn print_root_help() {
+    println!(
+        "rvisor — CLI, local stack launcher, and dashboard proxy\n\
+         \n\
+         USAGE:\n\
+         \x20 rvisor [GLOBAL OPTIONS] <COMMAND> [ARGS...]\n\
+         \n\
+         GLOBAL OPTIONS:\n\
+         \x20 --url <URL>                  API URL (env: RVISOR_API_URL or RVISOR_RPC_URL)\n\
+         \x20 --api-key <KEY>              API bearer token (env: RVISOR_API_KEY or RVISOR_API_KEY_FILE)\n\
+         \x20 --request-timeout <DUR>      HTTP request timeout (e.g. 30s, 500ms, 5m)\n\
+         \x20 --json                       Emit machine-readable JSON\n\
+         \x20 -V, --version                Print CLI version\n\
+         \x20 -h, --help                   Show this help\n\
+         \n\
+         RESOURCES (<noun> <verb>):\n\
+         \x20 sandbox    Manage sandboxes (create|ls|get|wait|rm|clone|resume|fork|exec|shell|attach|logs|snapshot)\n\
+         \x20 snapshot   Manage snapshots (create|rm)\n\
+         \x20 tunnel     Manage port tunnels (create|ls|rm|rotate)\n\
+         \x20 function   Manage serverless function pools (create|ls|get|update|status|rollback|retire|rm)\n\
+         \x20 workflow   Manage durable workflows and runs (create|ls|get|update|rm|run|runs|run-get|cancel|step)\n\
+         \x20 cron       Manage cron triggers (create|ls|get|update|rm)\n\
+         \x20 domain     Manage custom ingress domains (create|get|verify|revoke)\n\
+         \x20 token      Manage service bearer tokens (create|ls|rm)\n\
+         \x20 image      Manage container images\n\
+         \x20 build      Manage image builds\n\
+         \x20 volume     Manage persistent volumes\n\
+         \x20 secret     Manage encrypted secrets\n\
+         \x20 local      Local dev stack and dashboard (up|smoke|dashboard)\n\
+         \x20 admin      Operator and fleet commands (workers|tenant|ingress|machines|quotas|alias)\n\
+         \n\
+         SHORTCUTS:\n\
+         \x20 deploy     Deploy an application\n\
+         \x20 run        Create and run a sandbox\n\
+         \x20 serve      Run an application locally\n\
+         \x20 ps         List sandboxes (alias for `rvisor sandbox ls`)\n\
+         \x20 shell      Open an interactive shell in a sandbox\n\
+         \x20 exec       Run a command in a running sandbox\n\
+         \x20 logs       Fetch output from a sandbox\n\
+         \x20 forward    Expose or forward a sandbox port\n\
+         \x20 login      Configure API credentials\n\
+         \x20 logout     Clear stored API credentials\n\
+         \x20 whoami     Show active API endpoint and auth status\n\
+         \x20 health     Check control-plane health (`GET /healthz`)\n\
+         \x20 version    Print CLI and optional server version\n\
+         \n\
+         Run `rvisor <command> --help` for subcommand details."
+    );
+}
+
+pub(crate) fn print_subcommand_help(cmd: &str) {
+    match cmd {
+        "sandbox" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox <VERB> [ARGS...]\n\
+             \n\
+             VERBS:\n\
+             \x20 create       Create a sandbox\n\
+             \x20 ls           List sandboxes\n\
+             \x20 get          Inspect a sandbox\n\
+             \x20 wait         Wait for a sandbox to reach a terminal state\n\
+             \x20 rm           Terminate a sandbox (alias: terminate)\n\
+             \x20 clone        Clone a new sandbox from a snapshot manifest\n\
+             \x20 resume       Resume a stopped sandbox\n\
+             \x20 fork         Fork a running sandbox\n\
+             \x20 exec         Run a command inside a running sandbox\n\
+             \x20 shell        Open an interactive shell\n\
+             \x20 attach       Attach to a running sandbox's console\n\
+             \x20 logs         Read sandbox output\n\
+             \x20 snapshot     Snapshot a sandbox"
+        ),
+        "create" | "sandbox-create" | "run" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox create [OPTIONS] [-- CMD [ARGS...]]\n\
+             \n\
+             OPTIONS:\n\
+             \x20 --image <REF>                Container image reference\n\
+             \x20 --image-digest <64-HEX>      Image digest\n\
+             \x20 --spec-digest <64-HEX>       Spec digest\n\
+             \x20 --name <NAME>                Optional sandbox name\n\
+             \x20 --runtime <rvisor|bare|vivid>\n\
+             \x20 --tier <on-demand|spot|batch>\n\
+             \x20 --preemption <move|stop|terminate>\n\
+             \x20 --within <DUR>               Batch start window (e.g. 5m, 1h)\n\
+             \x20 --cpu <CORES>                CPU request (e.g. 0.5, 2, 250m)\n\
+             \x20 --memory <SIZE>              Memory request (e.g. 256Mi, 1Gi)\n\
+             \x20 --disk <SIZE>                Disk request (e.g. 10Gi)\n\
+             \x20 --gpu <SPEC>                 GPU requirement (e.g. h100:1)\n\
+             \x20 --dedicated                  Require a dedicated host\n\
+             \x20 --region <REGION>            Preferred logical region (repeatable)\n\
+             \x20 --require-region <REGION>    Required logical region (repeatable)\n\
+             \x20 --arch <arm64|x86_64>        Required guest architecture\n\
+             \x20 --os <linux>                 Required guest OS\n\
+             \x20 --env <KEY=VALUE>            Environment variable (repeatable)\n\
+             \x20 --tty                        Allocate a PTY\n\
+             \x20 --no-wait                    Return immediately without waiting for ready\n\
+             \x20 --wait                       Wait until the sandbox exits\n\
+             \x20 --timeout <DUR>              Wait timeout (e.g. 30s, 5m)\n\
+             \x20 --poll <DUR>                 Wait poll interval (e.g. 100ms, 1s)"
+        ),
+        "ls" | "ps" | "sandbox-ls" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox ls [--wide] [--json]\n\
+             \x20 rvisor ps [--wide] [--json]\n\
+             \n\
+             COLUMNS:\n\
+             \x20 Default: ID NAME STATE IMAGE REGION TIER AGE\n\
+             \x20 --wide:  adds WORKER RUNTIME"
+        ),
+        "get" | "sandbox-get" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox get <job_id> [--json]"
+        ),
+        "wait" | "sandbox-wait" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox wait <job_id> [--timeout <DUR>] [--poll <DUR>] [--wait-through-blackout] [--json]"
+        ),
+        "rm" | "terminate" | "sandbox-rm" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox rm <job_id> [--grace <DUR>] [--json]"
+        ),
+        "exec" | "sandbox-exec" => println!(
+            "USAGE:\n\
+             \x20 rvisor exec <job_id> [--cwd <DIR>] [--env <K=V>] [--timeout <DUR>] [--snapshot] -- <CMD> [ARGS...]"
+        ),
+        "logs" | "sandbox-logs" => println!(
+            "USAGE:\n\
+             \x20 rvisor logs <job_id> [--offset <BYTES>] [-f|--follow] [--json]"
+        ),
+        "shell" | "sandbox-shell" => println!(
+            "USAGE:\n\
+             \x20 rvisor shell [job_id] [OPTIONS] [-- CMD [ARGS...]]\n\
+             \n\
+             OPTIONS:\n\
+             \x20 --image <REF>                Image for a new ephemeral shell\n\
+             \x20 --spec-digest <64-HEX>       Spec digest for a new ephemeral shell\n\
+             \x20 --cpu <CORES>                CPU request (e.g. 0.5, 2, 250m)\n\
+             \x20 --memory <SIZE>              Memory request (e.g. 256Mi, 1Gi)\n\
+             \x20 --tier <on-demand|spot>\n\
+             \x20 --keep                       Do not terminate ephemeral sandbox on exit\n\
+             \x20 --offset <BYTES>             Console output offset"
+        ),
+        "attach" | "sandbox-attach" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox attach <job_id> [--offset <BYTES>] [--kill-on-close]"
+        ),
+        "snapshot" | "sandbox-snapshot" => println!(
+            "USAGE:\n\
+             \x20 rvisor snapshot create <job_id> [--mode stop|live|template] [--json]\n\
+             \x20 rvisor snapshot rm <64-HEX> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor sandbox snapshot <job_id> [--mode stop|live|template] [--json]"
+        ),
+        "snapshot-delete" => println!(
+            "USAGE:\n\
+             \x20 rvisor snapshot rm <64-HEX> [--tenant-id <N>] [--json]"
+        ),
+        "clone" | "sandbox-clone" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox clone <manifest_digest> [--tier <TIER>] [--cpu <CORES>] [--memory <SIZE>] [--no-wait] [--json]"
+        ),
+        "resume" | "sandbox-resume" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox resume <job_id> [--manifest <64-HEX>] [--tier <TIER>] [--cpu <CORES>] [--memory <SIZE>] [--no-wait] [--json]"
+        ),
+        "fork" | "sandbox-fork" => println!(
+            "USAGE:\n\
+             \x20 rvisor sandbox fork <job_id> [--tier <TIER>] [--json]"
+        ),
+        "tunnel" | "forward" => println!(
+            "USAGE:\n\
+             \x20 rvisor tunnel create <job_id> <port> [--auth public|token] [--json]\n\
+             \x20 rvisor tunnel ls <job_id> [--json]\n\
+             \x20 rvisor tunnel rm <job_id> <port> [--if-tunnel-id <ID>] [--json]\n\
+             \x20 rvisor tunnel rotate <job_id> <port> [--if-generation <N>] [--json]\n\
+             \x20 rvisor forward <job_id> <port> [--auth public|token] [--json]"
+        ),
+        "function" => println!(
+            "USAGE:\n\
+             \x20 rvisor function <create|ls|get|update|status|rollback|retire|rm> [ARGS...]"
+        ),
+        "workflow" => println!(
+            "USAGE:\n\
+             \x20 rvisor workflow <create|ls|get|update|rm|run|runs|run-get|cancel|step> [ARGS...]"
+        ),
+        "cron" => println!(
+            "USAGE:\n\
+             \x20 rvisor cron <create|ls|get|update|rm> [ARGS...]"
+        ),
+        "domain" => println!(
+            "USAGE:\n\
+             \x20 rvisor domain <create|get|verify|revoke> <hostname> [ARGS...]"
+        ),
+        "token" => println!(
+            "USAGE:\n\
+             \x20 rvisor token create [--service <ID>] [--label <LABEL>] [--tenant-id <N>] [--json]\n\
+             \x20 rvisor token ls [--service <ID>] [--tenant-id <N>] [--json]\n\
+             \x20 rvisor token rm <token_id> [--service <ID>] [--tenant-id <N>] [--json]"
+        ),
+        "local" => println!(
+            "USAGE:\n\
+             \x20 rvisor local up [OPTIONS]          Start the local control-plane + worker stack\n\
+             \x20 rvisor local smoke [OPTIONS]       Run the local end-to-end smoke check\n\
+             \x20 rvisor local dashboard [OPTIONS]   Start the local dashboard proxy"
+        ),
+        "local-up" => println!(
+            "USAGE:\n\
+             \x20 rvisor local up [--mode auto|real|sim] [--workers <N>] [--worker-kind warden|vivid]\n\
+             \x20   [--listen <HOST:PORT>] [--startup-timeout <DUR>] [--edge] [--pid-file <PATH>]\n\
+             \x20   [--env-file <PATH>] [--log-dir <DIR>] [--state-dir <DIR>] [--json]"
+        ),
+        "local-smoke" => println!(
+            "USAGE:\n\
+             \x20 rvisor local smoke [--mode auto|real|sim] [--workers <N>] [--startup-timeout <DUR>] [--json]"
+        ),
+        "dashboard" | "local-dashboard" => println!(
+            "USAGE:\n\
+             \x20 rvisor local dashboard [--listen <HOST:PORT>] [--api-url <URL>] [--api-key <KEY>]\n\
+             \x20   [--api-key-file <PATH>] [--static-dir <DIR>]"
+        ),
+        "admin" => println!(
+            "USAGE:\n\
+             \x20 rvisor admin <workers|tenant|ingress|machines|quotas|alias> [ARGS...]"
+        ),
+        "workers" | "admin-workers" => println!(
+            "USAGE:\n\
+             \x20 rvisor admin workers [--json]"
+        ),
+        "quotas" | "admin-quotas" => println!(
+            "USAGE:\n\
+             \x20 rvisor admin quotas [--tenant-id <N>] [--json]"
+        ),
+        "alias" | "admin-alias" => println!(
+            "USAGE:\n\
+             \x20 rvisor admin alias <ls|get|set|rm> [ARGS...]"
+        ),
+        "tenant" | "admin-tenant" => println!(
+            "USAGE:\n\
+             \x20 rvisor admin tenant <ls|create|get|keys|issue-key|quotas> [ARGS...]"
+        ),
+        "ingress" | "admin-ingress" => println!(
+            "USAGE:\n\
+             \x20 rvisor admin ingress <route-upsert|route-delete|lookup|domain-register|domain-get|domain-verify|domain-revoke|acme-set|acme-get|cert-store|cert-ls|cert-get> [ARGS...]"
+        ),
+        "health" => println!("USAGE:\n  rvisor health [--json]"),
+        "version" => println!("USAGE:\n  rvisor version [--server] [--json]"),
+        "whoami" => println!("USAGE:\n  rvisor whoami [--json]"),
+        "login" => {
+            println!("USAGE:\n  rvisor login\n\nConfigure RVISOR_API_URL and RVISOR_API_KEY.")
+        }
+        "logout" => println!("USAGE:\n  rvisor logout\n\nClear stored API credentials."),
+        "deploy" => println!("USAGE:\n  rvisor deploy [PATH]\n\nDeploy an application to rvisor."),
+        "serve" => println!("USAGE:\n  rvisor serve [PATH]\n\nServe an application locally."),
+        "image" => println!("USAGE:\n  rvisor image <ls|get|rm> [ARGS...]"),
+        "build" => println!("USAGE:\n  rvisor build <create|ls|get|rm> [ARGS...]"),
+        "volume" => println!("USAGE:\n  rvisor volume <create|ls|get|rm> [ARGS...]"),
+        "secret" => println!("USAGE:\n  rvisor secret <create|ls|get|rm> [ARGS...]"),
+        _ => print_root_help(),
+    }
+}

@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod common;
+use common::{JsonNumber, JsonObject, JsonValue, parse_json};
+
 use std::collections::BTreeMap;
 
 use rvisor_sdk::{
     ClientConfig, CreateMode, CreateSandboxRequest, ENV_API_KEY, ENV_API_KEY_FILE, ENV_API_URL,
-    ENV_GATEWAY_URL, ENV_PLATFORM_GATEWAY_URL, ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL,
-    Error, ExecRequest, ExitReason, JobId, JobTier, JsonNumber, JsonObject, JsonValue,
-    PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, generate_request_id, job_tier_str,
-    parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_tier, parse_json,
+    ENV_RPC_CA_CERT, ENV_RPC_SERVER_NAME, ENV_RPC_URL, Error, ExecRequest, ExitReason, JobId,
+    JobTier, PreemptionOutcome, SnapshotMode, decode_hex, encode_hex, generate_request_id,
+    job_tier_str, parse_create_mode, parse_digest, parse_exit_reason, parse_job_id, parse_job_tier,
     parse_preemption_outcome, parse_request_id, resolve_api_key_with, resolve_api_url_with,
 };
 
@@ -89,10 +91,9 @@ fn json_rejects_malformed_inputs() {
 fn env_resolution_follows_canonical_precedence() {
     let map = BTreeMap::from([
         (
-            ENV_PLATFORM_GATEWAY_URL,
-            "http://platform.example:8080".to_owned(),
+            "RVISOR_GATEWAY_URL",
+            "http://gateway.example:8080".to_owned(),
         ),
-        (ENV_GATEWAY_URL, "http://gateway.example:8080".to_owned()),
         (ENV_API_URL, "http://api.example:8080".to_owned()),
         (ENV_API_KEY, "  secret-token  ".to_owned()),
     ]);
@@ -105,34 +106,25 @@ fn env_resolution_follows_canonical_precedence() {
         Some("secret-token")
     );
 
-    let fallback1 = BTreeMap::from([
+    let legacy_only = BTreeMap::from([
         (ENV_API_URL, "   ".to_owned()),
-        (ENV_GATEWAY_URL, "http://gateway.example:8080".to_owned()),
         (
-            ENV_PLATFORM_GATEWAY_URL,
+            "RVISOR_GATEWAY_URL",
+            "http://gateway.example:8080".to_owned(),
+        ),
+        (
+            "RVISOR_PLATFORM_GATEWAY_URL",
             "http://platform.example:8080".to_owned(),
         ),
     ]);
-    assert_eq!(
-        resolve_api_url_with(|k| fallback1.get(k).cloned()).as_deref(),
-        Some("http://gateway.example:8080")
-    );
-
-    let fallback2 = BTreeMap::from([(
-        ENV_PLATFORM_GATEWAY_URL,
-        "http://platform.example:8080".to_owned(),
-    )]);
-    assert_eq!(
-        resolve_api_url_with(|k| fallback2.get(k).cloned()).as_deref(),
-        Some("http://platform.example:8080")
-    );
+    assert!(resolve_api_url_with(|k| legacy_only.get(k).cloned()).is_none());
 
     let empty = BTreeMap::<&str, String>::new();
     assert!(resolve_api_url_with(|k| empty.get(k).cloned()).is_none());
     assert!(resolve_api_key_with(|k| empty.get(k).cloned()).is_none());
 
     let cfg = ClientConfig::from_env_with(
-        |k| fallback2.get(k).cloned(),
+        |k| legacy_only.get(k).cloned(),
         Some("http://override.local:9000"),
         Some("override-key"),
     )
@@ -293,7 +285,7 @@ fn request_validation_and_config_errors() {
 
     let empty_exec = ExecRequest::new(Vec::<String>::new());
     assert!(matches!(
-        empty_exec.to_json_value(),
+        empty_exec.to_json_string(),
         Err(Error::InvalidInput(_))
     ));
 
@@ -310,22 +302,19 @@ fn request_validation_and_config_errors() {
         Err(Error::InvalidInput(_))
     ));
 
-    // SnapshotResponse JSON & KV roundtrip (both full M3 fields and legacy minimal fields).
-    let snap_full = rvisor_sdk::SnapshotResponse::from_json_value(
-        &parse_json(
-            r#"{"job_id":"job-000g000000000009","mode":"fork","snapshot_id":"ab","manifest_digest":"ab","captured_parts":3}"#,
-        )
-        .unwrap(),
+    // Snapshot JSON roundtrip (both full fields and minimal fields).
+    let snap_full = rvisor_sdk::Snapshot::from_json_str(
+        r#"{"job_id":"job-000g000000000009","mode":"fork","snapshot_id":"ab","manifest_digest":"ab","captured_parts":3}"#,
     )
     .unwrap();
     assert_eq!(snap_full.job_id, Some(JobId::new(1, 9)));
     assert_eq!(snap_full.mode, Some(SnapshotMode::Fork));
     assert_eq!(snap_full.captured_parts, Some(3));
-    let snap_kv = rvisor_sdk::SnapshotResponse::from_kv_text(&snap_full.to_kv_text()).unwrap();
-    assert_eq!(snap_kv, snap_full);
+    let snap_rt = rvisor_sdk::Snapshot::from_json_str(&snap_full.to_json_string()).unwrap();
+    assert_eq!(snap_rt, snap_full);
 
-    let snap_legacy = rvisor_sdk::SnapshotResponse::from_json_value(
-        &parse_json(r#"{"snapshot_id":"s1","manifest_digest":"cd"}"#).unwrap(),
+    let snap_legacy = rvisor_sdk::SnapshotResponse::from_json_str(
+        r#"{"snapshot_id":"s1","manifest_digest":"cd"}"#,
     )
     .unwrap();
     assert_eq!(snap_legacy.job_id, None);
@@ -362,16 +351,17 @@ fn parses_job_id_and_worker_job_count() {
     use rvisor_sdk::{SandboxInfo, WorkerInfo};
 
     let sb_json = parse_json(r#"{"job_id":"job-000g000000000033","state":"running"}"#).unwrap();
-    let sb = SandboxInfo::from_json_value(&sb_json).unwrap();
+    let sb = SandboxInfo::from_json_str(&sb_json.to_json_string()).unwrap();
     assert_eq!(sb.job_id, JobId::new(1, 99));
 
-    let sb_kv = SandboxInfo::from_kv_text("job_id=job-001000000000000c\nstate=running\n").unwrap();
-    assert_eq!(sb_kv.job_id, JobId::new(2, 12));
+    let sb2 = SandboxInfo::from_json_str(r#"{"job_id":"job-001000000000000c","state":"running"}"#)
+        .unwrap();
+    assert_eq!(sb2.job_id, JobId::new(2, 12));
 
     let w_json =
         parse_json(r#"{"worker_id":"worker-0000000000005","state":"ready","active_jobs":7}"#)
             .unwrap();
-    let w = WorkerInfo::from_json_value(&w_json).unwrap();
+    let w = WorkerInfo::from_json_str(&w_json.to_json_string()).unwrap();
     assert_eq!(w.active_jobs, Some(7));
 }
 
@@ -384,24 +374,32 @@ fn worker_id_is_its_text_form_in_json_and_plain_text() {
         r#"{{"job_id":"job-000g000000000033","state":"running","worker_id":"{text}"}}"#
     ))
     .unwrap();
-    let sb = SandboxInfo::from_json_value(&sb_json).unwrap();
+    let sb = SandboxInfo::from_json_str(&sb_json.to_json_string()).unwrap();
     assert_eq!(sb.worker_id, Some(u64::MAX));
     assert_eq!(
-        sb.to_json_value().as_object().unwrap().get("worker_id"),
+        parse_json(&sb.to_json_string())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("worker_id"),
         Some(&JsonValue::from(text))
     );
-    let kv = sb.to_kv_text();
-    assert!(kv.contains(&format!("worker_id={text}\n")), "{kv}");
     assert_eq!(
-        SandboxInfo::from_kv_text(&kv).unwrap().worker_id,
+        SandboxInfo::from_json_str(&sb.to_json_string())
+            .unwrap()
+            .worker_id,
         Some(u64::MAX)
     );
 
     let w_json = parse_json(&format!(r#"{{"worker_id":"{text}","state":"ready"}}"#)).unwrap();
-    let w = WorkerInfo::from_json_value(&w_json).unwrap();
+    let w = WorkerInfo::from_json_str(&w_json.to_json_string()).unwrap();
     assert_eq!(w.worker_id, u64::MAX);
     assert_eq!(
-        w.to_json_value().as_object().unwrap().get("worker_id"),
+        parse_json(&w.to_json_string())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("worker_id"),
         Some(&JsonValue::from(text))
     );
 
@@ -415,14 +413,16 @@ fn worker_id_is_its_text_form_in_json_and_plain_text() {
             r#"{{"job_id":"job-000g000000000033","state":"running","worker_id":{bad}}}"#
         ))
         .unwrap();
-        assert!(SandboxInfo::from_json_value(&sb).is_err(), "{bad}");
+        assert!(
+            SandboxInfo::from_json_str(&sb.to_json_string()).is_err(),
+            "{bad}"
+        );
         let w = parse_json(&format!(r#"{{"worker_id":{bad},"state":"ready"}}"#)).unwrap();
-        assert!(WorkerInfo::from_json_value(&w).is_err(), "{bad}");
+        assert!(
+            WorkerInfo::from_json_str(&w.to_json_string()).is_err(),
+            "{bad}"
+        );
     }
-    assert!(
-        SandboxInfo::from_kv_text("job_id=job-000g000000000033\nstate=running\nworker_id=7\n")
-            .is_err()
-    );
 }
 
 #[test]
@@ -458,7 +458,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         job_id: JobId::new(1, 42),
         updated_at_unix_ms: 1_700_000_000_000,
     };
-    let parsed_binding = AliasBinding::from_json_value(&binding.to_json_value()).unwrap();
+    let parsed_binding = AliasBinding::from_json_str(&binding.to_json_string()).unwrap();
     assert_eq!(parsed_binding, binding);
 
     let list = AliasListResponse {
@@ -466,7 +466,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         aliases: vec![binding.clone()],
     };
     assert_eq!(
-        AliasListResponse::from_json_value(&list.to_json_value()).unwrap(),
+        AliasListResponse::from_json_str(&list.to_json_string()).unwrap(),
         list
     );
 
@@ -477,19 +477,19 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         job_id: JobId::new(1, 42),
     };
     assert_eq!(
-        DeleteAliasResponse::from_json_value(&del_alias.to_json_value()).unwrap(),
+        DeleteAliasResponse::from_json_str(&del_alias.to_json_string()).unwrap(),
         del_alias
     );
 
     // Tenant request validation & record roundtrip.
     assert!(matches!(
-        CreateTenantRequest::new(0).to_json_value(),
+        CreateTenantRequest::new(0).to_json_string(),
         Err(Error::InvalidInput(_))
     ));
     let mut create_t = CreateTenantRequest::new(9);
     create_t.name = Some("acme".into());
     create_t.issue_key = true;
-    let create_t_json = create_t.to_json_value().unwrap();
+    let create_t_json = parse_json(&create_t.to_json_string().unwrap()).unwrap();
     assert_eq!(
         create_t_json
             .as_object()
@@ -507,7 +507,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         created_at_unix_ms: 123,
     };
     assert_eq!(
-        IssuedApiKey::from_json_value(&issued.to_json_value()).unwrap(),
+        IssuedApiKey::from_json_str(&issued.to_json_string()).unwrap(),
         issued
     );
 
@@ -515,17 +515,17 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         r#"{"tenant_id":9,"name":"acme","quota_mode":"home_shard","enabled":true,"created_at_unix_ms":55,"keys":[{"key_id":"k1","tenant_id":9,"label":"initial","revoked":false,"created_at_unix_ms":55}]}"#,
     )
     .unwrap();
-    let trec = TenantRecord::from_json_value(&tenant_json).unwrap();
+    let trec = TenantRecord::from_json_str(&tenant_json.to_json_string()).unwrap();
     assert_eq!(trec.tenant_id, 9);
     assert_eq!(trec.keys.len(), 1);
     assert_eq!(
-        TenantRecord::from_json_value(&trec.to_json_value()).unwrap(),
+        TenantRecord::from_json_str(&trec.to_json_string()).unwrap(),
         trec
     );
 
     // Ingress route, lookup, delete, and custom domain roundtrip.
     let req = UpsertIngressRouteRequest::single_job("app.example.com", JobId::new(0, 5), 8080);
-    let req_json = req.to_json_value().unwrap();
+    let req_json = parse_json(&req.to_json_string().unwrap()).unwrap();
     assert_eq!(
         req_json
             .as_object()
@@ -552,7 +552,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         updated_at_unix_ms: 999,
     };
     assert_eq!(
-        IngressRouteRecord::from_json_value(&route.to_json_value()).unwrap(),
+        IngressRouteRecord::from_json_str(&route.to_json_string()).unwrap(),
         route
     );
 
@@ -562,7 +562,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         directory_version: 4,
     };
     assert_eq!(
-        DeleteIngressRouteResponse::from_json_value(&del_route.to_json_value()).unwrap(),
+        DeleteIngressRouteResponse::from_json_str(&del_route.to_json_string()).unwrap(),
         del_route
     );
 
@@ -570,12 +570,12 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         r#"{"routable":true,"hostname":"app.example.com","directory_version":3,"tenant_id":9,"domain_kind":"custom","exposure_mode":"shared_proxy","target":{"kind":"single_job","job_id":"job-0000000000000005","port":8080},"cert_id":0,"ownership_state":"verified"}"#,
     )
     .unwrap();
-    let lookup = IngressLookupResponse::from_json_value(&lookup_json).unwrap();
+    let lookup = IngressLookupResponse::from_json_str(&lookup_json.to_json_string()).unwrap();
     assert!(lookup.routable);
     assert_eq!(lookup.job_id, Some(JobId::new(0, 5)));
     assert_eq!(lookup.port, Some(8080));
     assert_eq!(
-        IngressLookupResponse::from_json_value(&lookup.to_json_value()).unwrap(),
+        IngressLookupResponse::from_json_str(&lookup.to_json_string()).unwrap(),
         lookup
     );
 
@@ -595,19 +595,19 @@ fn m5_types_roundtrip_and_path_segment_validation() {
     let dummy_client =
         rvisor_sdk::Client::new(rvisor_sdk::ClientConfig::new("http://127.0.0.1:1")).unwrap();
     assert!(matches!(
-        dummy_client.get_tenant(0),
+        dummy_client.admin().get_tenant(0),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        dummy_client.issue_tenant_key(0, None, None),
+        dummy_client.admin().issue_tenant_key(0, None, None),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        dummy_client.list_tenant_keys(0),
+        dummy_client.admin().list_tenant_keys(0),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        dummy_client.get_tenant_quotas(0),
+        dummy_client.admin().get_tenant_quotas(0),
         Err(Error::InvalidInput(_))
     ));
 
@@ -621,7 +621,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         updated_at_unix_ms: 500,
     };
     assert_eq!(
-        CustomDomainRecord::from_json_value(&dom.to_json_value()).unwrap(),
+        CustomDomainRecord::from_json_str(&dom.to_json_string()).unwrap(),
         dom
     );
 }
@@ -654,7 +654,7 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
         }"#,
     )
     .unwrap();
-    let w = WorkerInfo::from_json_value(&raw).unwrap();
+    let w = WorkerInfo::from_json_str(&raw.to_json_string()).unwrap();
     assert_eq!(w.worker_id, 42);
     assert_eq!(w.region_id.as_deref(), Some("us-east-1"));
     assert_eq!(w.az_id.as_deref(), Some("us-east-1a"));
@@ -662,19 +662,19 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
     assert_eq!(w.cpus, Some(64));
     assert_eq!(w.mem_mb, Some(262_144));
 
-    let rt = WorkerInfo::from_json_value(&w.to_json_value()).unwrap();
+    let rt = WorkerInfo::from_json_str(&w.to_json_string()).unwrap();
     assert_eq!(rt, w);
 
     // Topology fields omitted.
     let minimal_raw =
         parse_json(r#"{"worker_id": "worker-0000000000007", "state": "ready"}"#).unwrap();
-    let minimal = WorkerInfo::from_json_value(&minimal_raw).unwrap();
+    let minimal = WorkerInfo::from_json_str(&minimal_raw.to_json_string()).unwrap();
     assert_eq!(minimal.region_id, None);
     assert_eq!(minimal.az_id, None);
     assert_eq!(minimal.vpc_id, None);
     assert_eq!(minimal.cpus, None);
     assert_eq!(minimal.mem_mb, None);
-    let minimal_obj = minimal.to_json_value();
+    let minimal_obj = parse_json(&minimal.to_json_string()).unwrap();
     let minimal_map = minimal_obj.as_object().unwrap();
     for key in ["region_id", "az_id", "vpc_id", "cpus", "mem_mb"] {
         assert!(!minimal_map.contains_key(key), "unexpected key {key}");
@@ -685,7 +685,7 @@ fn worker_info_topology_fields_roundtrip_and_omission() {
         r#"{"worker_id": "worker-0000000000008", "state": "ready", "region_id": "", "az_id": "", "vpc_id": ""}"#,
     )
     .unwrap();
-    let empty = WorkerInfo::from_json_value(&empty_raw).unwrap();
+    let empty = WorkerInfo::from_json_str(&empty_raw.to_json_string()).unwrap();
     assert_eq!(empty.region_id, None);
     assert_eq!(empty.az_id, None);
     assert_eq!(empty.vpc_id, None);

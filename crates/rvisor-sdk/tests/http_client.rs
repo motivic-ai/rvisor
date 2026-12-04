@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod common;
+use common::{JsonValue, parse_json};
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -10,8 +13,7 @@ use std::time::Duration;
 
 use rvisor_sdk::{
     Client, ClientConfig, CreateSandboxRequest, Error, ExecRequest, ExitReason, ForkRequest, JobId,
-    JobTier, JsonValue, PreemptionOutcome, SnapshotMode, SnapshotRequest, TerminateOutcome,
-    WaitOptions, parse_json,
+    JobTier, PreemptionOutcome, SnapshotMode, SnapshotRequest, TerminateOutcome, WaitOptions,
 };
 
 #[derive(Clone, Debug)]
@@ -350,7 +352,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].job_id, JobId::new(0, 42));
 
-    let workers = client.list_workers().unwrap();
+    let workers = client.admin().list_workers().unwrap();
     assert_eq!(workers.len(), 1);
     assert_eq!(workers[0].worker_id, 1);
     assert_eq!(workers[0].reclaimable, Some(false));
@@ -416,19 +418,19 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
 }
 
 #[test]
-fn accepts_bare_json_arrays_and_step0_plaintext_responses() {
+fn accepts_bare_json_arrays_and_json_responses() {
     let server = MockServer::start(
         true,
         Arc::new(|req, _| match (req.method.as_str(), req.target.as_str()) {
             ("GET", "/healthz") => http_text("200 OK", "ok\n", true),
-            ("POST", "/v1/sandboxes") => http_text(
+            ("POST", "/v1/sandboxes") => http_json(
                 "201 Created",
-                "job_id=job-0000000000000007\nstate=running\nworker_id=worker-0000000000002\n",
+                r#"{"job_id":"job-0000000000000007","state":"running","worker_id":"worker-0000000000002"}"#,
                 true,
             ),
-            ("GET", "/v1/sandboxes/job-0000000000000007") => http_text(
+            ("GET", "/v1/sandboxes/job-0000000000000007") => http_json(
                 "200 OK",
-                "job_id=job-0000000000000007\nstate=exited\nexit_code=0\nexit_count=1\n",
+                r#"{"job_id":"job-0000000000000007","state":"exited","exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":1000,"exit_count":1}}"#,
                 true,
             ),
             ("GET", "/v1/sandboxes") => http_json(
@@ -441,9 +443,9 @@ fn accepts_bare_json_arrays_and_step0_plaintext_responses() {
                 r#"[{"worker_id":"worker-0000000000002","state":"ready"}]"#,
                 true,
             ),
-            ("POST", "/v1/sandboxes/job-0000000000000007/terminate") => http_text(
+            ("POST", "/v1/sandboxes/job-0000000000000007/terminate") => http_json(
                 "200 OK",
-                "job_id=job-0000000000000007\nstatus=already_exited\n",
+                r#"{"job_id":"job-0000000000000007","status":"already_exited"}"#,
                 true,
             ),
             _ => http_text("404 Not Found", "not found\n", true),
@@ -457,14 +459,16 @@ fn accepts_bare_json_arrays_and_step0_plaintext_responses() {
     assert_eq!(sb.job_id, JobId::new(0, 7));
     assert_eq!(sb.worker_id, Some(2));
 
-    let got = client.get_sandbox(JobId::new(0, 7)).unwrap();
+    let handle = client.sandbox(JobId::new(0, 7));
+    assert_eq!(handle.id(), JobId::new(0, 7));
+    let got = handle.info().unwrap();
     assert_eq!(got.exit.as_ref().map(|e| e.exit_code), Some(0));
     assert_eq!(got.exit.as_ref().map(|e| e.exit_count), Some(1));
 
     assert_eq!(client.list_sandboxes().unwrap().len(), 1);
-    assert_eq!(client.list_workers().unwrap().len(), 1);
+    assert_eq!(client.admin().list_workers().unwrap().len(), 1);
 
-    let term = client.terminate_sandbox(JobId::new(0, 7), None).unwrap();
+    let term = handle.terminate(None).unwrap();
     assert_eq!(term.status, TerminateOutcome::AlreadyExited);
 }
 
@@ -603,7 +607,10 @@ fn wait_for_exit_times_out_and_malformed_http_is_rejected() {
     assert!(timeout_err.is_timeout());
 
     assert!(matches!(client.health(), Err(Error::Protocol(_))));
-    assert!(matches!(client.list_workers(), Err(Error::Protocol(_))));
+    assert!(matches!(
+        client.admin().list_workers(),
+        Err(Error::Protocol(_))
+    ));
     assert!(matches!(client.list_sandboxes(), Err(Error::Protocol(_))));
 
     let status_err = client
@@ -652,7 +659,10 @@ fn rejects_malformed_chunked_responses() {
     let client = Client::connect(server.url()).unwrap();
     assert!(matches!(client.health(), Err(Error::Protocol(_))));
     assert!(matches!(client.list_sandboxes(), Err(Error::Protocol(_))));
-    assert!(matches!(client.list_workers(), Err(Error::Protocol(_))));
+    assert!(matches!(
+        client.admin().list_workers(),
+        Err(Error::Protocol(_))
+    ));
 }
 
 #[test]
@@ -723,7 +733,10 @@ fn rejects_unsupported_transfer_encodings_leading_plus_and_excessive_1xx() {
     let client = Client::connect(server.url()).unwrap();
     assert!(matches!(client.health(), Err(Error::Protocol(_))));
     assert!(matches!(client.list_sandboxes(), Err(Error::Protocol(_))));
-    assert!(matches!(client.list_workers(), Err(Error::Protocol(_))));
+    assert!(matches!(
+        client.admin().list_workers(),
+        Err(Error::Protocol(_))
+    ));
     assert!(matches!(
         client.get_sandbox(JobId::new(0, 1)),
         Err(Error::Protocol(_))
@@ -851,10 +864,10 @@ fn batch_tier_within_ms_serialization_validation_and_deadline_parsing() {
                 }
                 ("POST", "/v1/sandboxes") => {
                     let body = format!(
-                        "job_id=job-0000000000000002\nstate=pending\ntier=batch\nbatch_start_deadline_unix_ms={deadline}\n"
+                        r#"{{"job_id":"job-0000000000000002","state":"pending","tier":"batch","batch_start_deadline_unix_ms":{deadline}}}"#
                     );
                     format!(
-                    "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                     body.len()
                 )
                 .into_bytes()
@@ -876,23 +889,21 @@ fn batch_tier_within_ms_serialization_validation_and_deadline_parsing() {
     assert_eq!(created.tier, Some(JobTier::Batch));
     assert_eq!(created.batch_start_deadline_unix_ms, Some(deadline));
 
-    let roundtrip_json = SandboxInfo::from_json_value(&created.to_json_value()).unwrap();
+    let roundtrip_json = SandboxInfo::from_json_str(&created.to_json_string()).unwrap();
     assert_eq!(roundtrip_json, created);
     assert!(
         created
-            .to_json_value()
             .to_json_string()
             .contains(&format!(r#""batch_start_deadline_unix_ms":{deadline}"#))
     );
 
-    // Plain-text KV response parsing + roundtrip serialization.
-    let created_kv = client.create_sandbox(&batch_req).unwrap();
-    assert_eq!(created_kv.job_id, JobId::new(0, 2));
-    assert_eq!(created_kv.tier, Some(JobTier::Batch));
-    assert_eq!(created_kv.batch_start_deadline_unix_ms, Some(deadline));
-    let kv_text = created_kv.to_kv_text();
-    assert!(kv_text.contains(&format!("batch_start_deadline_unix_ms={deadline}")));
-    assert_eq!(SandboxInfo::from_kv_text(&kv_text).unwrap(), created_kv);
+    let created_two = client.create_sandbox(&batch_req).unwrap();
+    assert_eq!(created_two.job_id, JobId::new(0, 2));
+    assert_eq!(created_two.tier, Some(JobTier::Batch));
+    assert_eq!(created_two.batch_start_deadline_unix_ms, Some(deadline));
+    let json_text = created_two.to_json_string();
+    assert!(json_text.contains(&format!(r#""batch_start_deadline_unix_ms":{deadline}"#)));
+    assert_eq!(SandboxInfo::from_json_str(&json_text).unwrap(), created_two);
 
     // Verify wire request body carried `"tier":"batch"` and `"within_ms":60000`.
     let captured = server.captured_requests();

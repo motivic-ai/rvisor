@@ -3,6 +3,7 @@
 //! CLI integration tests for `rvisor function` and `rvisor cron` subcommands
 //! against an in-process mock HTTP/1.1 server and (when built) live `rvisor-infra-api`.
 
+use rvisor::json::{JsonObject, JsonValue, parse_json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -13,8 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
-
-use rvisor_sdk::{JsonObject, JsonValue, parse_json};
 
 struct TempDir(PathBuf);
 
@@ -841,8 +840,8 @@ fn cli_function_and_cron_crud_against_mock() {
             "2",
             "--max-concurrency",
             "6",
-            "--queue-age-target-ms",
-            "250",
+            "--queue-age-target",
+            "250ms",
         ],
     );
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));

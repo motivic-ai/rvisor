@@ -381,9 +381,15 @@ pub(crate) fn interact(
                 if exit.reason != ExitReason::Exited as u8
                     && exit.reason != ExitReason::Signaled as u8
                 {
+                    let reason_name = match exit.reason {
+                        r if r == ExitReason::Moved as u8 => "moved".to_owned(),
+                        r if r == ExitReason::Killed as u8 => "killed".to_owned(),
+                        r if r == ExitReason::Failed as u8 => "failed".to_owned(),
+                        other => format!("unknown({other})"),
+                    };
                     eprintln!(
-                        "rvisor: sandbox {} ended without exiting (reason {})",
-                        id, exit.reason
+                        "rvisor: sandbox {} ended without exiting ({reason_name})",
+                        id
                     );
                 }
                 return Ok(exit.status());

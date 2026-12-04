@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_sdk::parse_json;
+use rvisor::json::parse_json;
 
 const FIXTURE_SUBDIR: &str = if cfg!(target_arch = "aarch64") {
     "aarch64-linux-musl"
@@ -140,7 +140,7 @@ fn local_smoke_real_worker_boots_guest_and_sigterm_exits_zero() {
         ])
         .arg("--bin-dir")
         .arg(&bin_dir)
-        .args(["--startup-timeout-ms", "20000"])
+        .args(["--startup-timeout", "20000ms"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -223,7 +223,7 @@ fn local_up_real_with_args(
         .arg(tmp.0.join("state"))
         .arg("--env-file")
         .arg(&env_file)
-        .args(["--startup-timeout-ms", "20000"])
+        .args(["--startup-timeout", "20000ms"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -367,7 +367,7 @@ fn local_smoke_real_worker_no_net_succeeds() {
         ])
         .arg("--bin-dir")
         .arg(&bin_dir)
-        .args(["--startup-timeout-ms", "20000"])
+        .args(["--startup-timeout", "20000ms"])
         .output()
         .expect("run rvisor local smoke --no-net");
     let stdout = String::from_utf8_lossy(&output.stdout);

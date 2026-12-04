@@ -3,6 +3,9 @@
 //! Unit and HTTP integration tests for `region_blackout` and `missing` job states
 //! in `rvisor-sdk` (Issue #689).
 
+mod common;
+use common::parse_json;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_sdk::{Client, FrontendSandboxesSummary, JobId, SandboxInfo, WaitOptions, parse_json};
+use rvisor_sdk::{Client, FrontendSandboxesSummary, JobId, SandboxInfo, WaitOptions};
 
 struct SequenceServer {
     base_url: String,
@@ -102,7 +105,7 @@ fn sandbox_info_parses_region_blackout_and_missing_json_and_kv() {
         r#"{"job_id":"job-000000000000001a","state":"region_blackout","region":"us-east-1","tier":"on-demand"}"#,
     )
     .expect("parse blackout json");
-    let sb = SandboxInfo::from_json_value(&blackout_json).expect("decode blackout");
+    let sb = SandboxInfo::from_json_str(&blackout_json.to_json_string()).expect("decode blackout");
     assert_eq!(sb.job_id, JobId::new(0, 42));
     assert_eq!(sb.state, "region_blackout");
     assert_eq!(sb.region.as_deref(), Some("us-east-1"));
@@ -113,22 +116,20 @@ fn sandbox_info_parses_region_blackout_and_missing_json_and_kv() {
     assert!(!sb.is_terminal());
 
     // Round-trip JSON preserves `region`.
-    let encoded = sb.to_json_value();
+    let encoded = parse_json(&sb.to_json_string()).unwrap();
     assert_eq!(
         encoded.get("region").and_then(|v| v.as_str()),
         Some("us-east-1")
     );
-    assert_eq!(SandboxInfo::from_json_value(&encoded).unwrap(), sb);
-
-    // Round-trip plain-text KV preserves `region` and `region_blackout`.
-    let kv = sb.to_kv_text();
-    assert!(kv.contains("state=region_blackout\n"));
-    assert!(kv.contains("region=us-east-1\n"));
-    assert_eq!(SandboxInfo::from_kv_text(&kv).unwrap(), sb);
+    assert_eq!(
+        SandboxInfo::from_json_str(&encoded.to_json_string()).unwrap(),
+        sb
+    );
 
     // `missing` state is terminal and unavailable, but NOT exited.
-    let missing_kv = "job_id=job-000g000000000007\nstate=missing\nregion=eu-west-1\n";
-    let missing = SandboxInfo::from_kv_text(missing_kv).expect("decode missing kv");
+    let missing_json =
+        r#"{"job_id":"job-000g000000000007","state":"missing","region":"eu-west-1"}"#;
+    let missing = SandboxInfo::from_json_str(missing_json).expect("decode missing json");
     assert_eq!(missing.job_id, JobId::new(1, 7));
     assert_eq!(missing.region.as_deref(), Some("eu-west-1"));
     assert!(!missing.is_exited());
@@ -138,12 +139,16 @@ fn sandbox_info_parses_region_blackout_and_missing_json_and_kv() {
     assert!(missing.is_terminal());
 
     // When `region` is absent, `to_json_value` omits `"region"` completely.
-    let no_region = SandboxInfo::from_json_value(
-        &parse_json(r#"{"job_id":"job-0000000000000001","state":"running"}"#).unwrap(),
-    )
-    .unwrap();
+    let no_region =
+        SandboxInfo::from_json_str(r#"{"job_id":"job-0000000000000001","state":"running"}"#)
+            .unwrap();
     assert!(no_region.region.is_none());
-    assert!(no_region.to_json_value().get("region").is_none());
+    assert!(
+        parse_json(&no_region.to_json_string())
+            .unwrap()
+            .get("region")
+            .is_none()
+    );
     assert!(!no_region.is_exited());
     assert!(!no_region.is_region_blackout());
     assert!(!no_region.is_missing());
@@ -151,12 +156,7 @@ fn sandbox_info_parses_region_blackout_and_missing_json_and_kv() {
     assert!(!no_region.is_terminal());
 
     // Actual exit state remains `is_exited()` + `is_terminal()` and NOT unavailable.
-    let exited = SandboxInfo::from_json_value(
-        &parse_json(
-            r#"{"job_id":"job-0000000000000002","state":"exited","exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":1000,"exit_count":1}}"#,
-        )
-        .unwrap(),
-    )
+    let exited = SandboxInfo::from_json_str(r#"{"job_id":"job-0000000000000002","state":"exited","exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":1000,"exit_count":1}}"#)
     .unwrap();
     assert!(exited.is_exited());
     assert!(exited.is_terminal());
@@ -171,7 +171,7 @@ fn frontend_summary_backward_compat_and_populated_counts() {
     let old_json =
         parse_json(r#"{"total":3,"pending":1,"placed":0,"running":1,"exited":1,"shard_count":2}"#)
             .unwrap();
-    let old_summary = FrontendSandboxesSummary::from_json_value(&old_json).unwrap();
+    let old_summary = FrontendSandboxesSummary::from_json_str(&old_json.to_json_string()).unwrap();
     assert_eq!(old_summary.total, 3);
     assert_eq!(old_summary.pending, 1);
     assert_eq!(old_summary.running, 1);
@@ -185,14 +185,13 @@ fn frontend_summary_backward_compat_and_populated_counts() {
         r#"{"total":5,"pending":0,"placed":0,"running":1,"exited":1,"region_blackout":2,"missing":1,"shard_count":4}"#,
     )
     .unwrap();
-    let new_summary = FrontendSandboxesSummary::from_json_value(&new_json).unwrap();
+    let new_summary = FrontendSandboxesSummary::from_json_str(&new_json.to_json_string()).unwrap();
     assert_eq!(new_summary.total, 5);
     assert_eq!(new_summary.region_blackout, 2);
     assert_eq!(new_summary.missing, 1);
     assert_eq!(new_summary.shard_count, 4);
 
-    let roundtrip =
-        FrontendSandboxesSummary::from_json_value(&new_summary.to_json_value()).unwrap();
+    let roundtrip = FrontendSandboxesSummary::from_json_str(&new_summary.to_json_string()).unwrap();
     assert_eq!(roundtrip, new_summary);
 }
 

@@ -3,6 +3,7 @@
 //! Hermetic CLI integration tests for `rvisor workflow` (`create`, `get`, `ls`, `update`,
 //! `delete`, `run`, `runs`, `run-get`, `run-cancel`, `step`).
 
+use rvisor::json::{JsonValue, parse_json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::Command;
@@ -10,8 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-
-use rvisor_sdk::{JsonValue, parse_json};
 
 fn rvisor_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor")

@@ -204,7 +204,7 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
     .arg(&env_file)
     .arg("--client-env")
     .arg(&client_env)
-    .args(["--startup-timeout-ms", "15000", "--exit-on-stdin-eof"])
+    .args(["--startup-timeout", "15000ms", "--exit-on-stdin-eof"])
     .stderr(fs::File::create(&stderr_file).unwrap())
     .spawn()
     .expect("spawn rvisor local up");

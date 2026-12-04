@@ -1,9 +1,11 @@
 use rvisor_protocol::{JobRuntime, JobTier};
 
-use crate::client::{Client, ensure_success};
+use crate::client::{AdminClient, Client, append_tenant_query, ensure_success};
 use crate::error::{Error, Result};
 use crate::json::{JsonObject, JsonValue, parse_json};
-use crate::types::{job_tier_str, parse_job_tier, validate_path_segment};
+use crate::types::{
+    job_runtime_str, job_tier_str, parse_job_runtime, parse_job_tier, validate_path_segment,
+};
 
 /// Maximum length of a function pool name (DNS-label style: `1..=63` ASCII chars).
 pub const MAX_FUNCTION_NAME_LEN: usize = 63;
@@ -31,31 +33,6 @@ pub fn validate_function_name(name: &str) -> Result<String> {
         ));
     }
     Ok(name.to_owned())
-}
-
-/// Format a [`JobRuntime`] as its canonical API string (`"rvisor"`, `"bare"` or `"vivid"`).
-pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
-    match runtime {
-        JobRuntime::Rvisor => "rvisor",
-        JobRuntime::Bare => "bare",
-        JobRuntime::Vivid => "vivid",
-    }
-}
-
-/// Parse a [`JobRuntime`] from its canonical API string (`"rvisor"` or `"bare"`; `"vivid"` is
-/// sandboxes-only and refused by name).
-pub fn parse_job_runtime(raw: &str) -> Result<JobRuntime> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "rvisor" => Ok(JobRuntime::Rvisor),
-        "bare" => Ok(JobRuntime::Bare),
-        "vivid" => Err(Error::InvalidInput(
-            "runtime `vivid` is not supported for functions: expected `rvisor` or `bare`"
-                .to_owned(),
-        )),
-        other => Err(Error::InvalidInput(format!(
-            "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
-        ))),
-    }
 }
 
 fn validate_optional_non_empty(opt: &Option<String>, field: &str) -> Result<()> {
@@ -122,13 +99,6 @@ fn parse_non_empty_string_field(obj: &JsonObject, key: &str, ctx: &str) -> Resul
     Ok(s.to_owned())
 }
 
-fn append_function_tenant_query(path: String, tenant_id: Option<u64>) -> String {
-    match tenant_id {
-        None => path,
-        Some(tid) => format!("{path}?tenant_id={tid}"),
-    }
-}
-
 fn require_public_function_pool(pool: FunctionPool) -> Result<FunctionPool> {
     if pool.next_revision.is_none() || pool.revisions.is_none() {
         return Err(Error::Protocol(
@@ -159,7 +129,12 @@ pub struct FunctionRevision {
 }
 
 impl FunctionRevision {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("revision".into(), JsonValue::from(self.revision));
         obj.insert(
@@ -180,7 +155,13 @@ impl FunctionRevision {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let ctx = "function revision";
         let obj = val
             .as_object()
@@ -221,7 +202,12 @@ pub struct FunctionQueueSample {
 }
 
 impl FunctionQueueSample {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("queued".into(), JsonValue::from(self.queued));
         obj.insert("in_flight".into(), JsonValue::from(self.in_flight));
@@ -236,7 +222,13 @@ impl FunctionQueueSample {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let ctx = "function queue sample";
         let obj = val
             .as_object()
@@ -279,7 +271,12 @@ pub struct FunctionRevisionStatus {
 }
 
 impl FunctionRevisionStatus {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("revision".into(), JsonValue::from(self.revision));
         obj.insert("current".into(), JsonValue::from(self.current));
@@ -310,7 +307,13 @@ impl FunctionRevisionStatus {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let ctx = "function revision status";
         let obj = val
             .as_object()
@@ -367,7 +370,12 @@ pub struct FunctionStatus {
 }
 
 impl FunctionStatus {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("name".into(), JsonValue::from(self.name.as_str()));
         obj.insert(
@@ -382,7 +390,13 @@ impl FunctionStatus {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let ctx = "function status";
         let obj = val
             .as_object()
@@ -408,7 +422,12 @@ pub struct RetireFunctionRevisionResponse {
 }
 
 impl RetireFunctionRevisionResponse {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("deleted".into(), JsonValue::from(self.deleted));
         obj.insert("name".into(), JsonValue::from(self.name.as_str()));
@@ -416,7 +435,13 @@ impl RetireFunctionRevisionResponse {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let ctx = "retire function revision response";
         let obj = val
             .as_object()
@@ -462,7 +487,12 @@ impl ScaleFunctionRequest {
         }
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         let name = validate_function_name(&self.name)?;
         if self.revision == 0 {
             return Err(Error::InvalidInput("`revision` must be >= 1".into()));
@@ -491,7 +521,12 @@ pub struct ScaleFunctionResponse {
 }
 
 impl ScaleFunctionResponse {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("revision".into(), JsonValue::from(self.revision));
         obj.insert("desired".into(), JsonValue::from(self.desired));
@@ -501,7 +536,13 @@ impl ScaleFunctionResponse {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let ctx = "scale function response";
         let obj = val
             .as_object()
@@ -555,7 +596,12 @@ pub struct FunctionPool {
 }
 
 impl FunctionPool {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("name".into(), JsonValue::from(self.name.as_str()));
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
@@ -630,7 +676,13 @@ impl FunctionPool {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for function pool".into()))?;
@@ -665,6 +717,11 @@ impl FunctionPool {
                 "unknown `runtime` `{runtime_raw}` in function pool"
             ))
         })?;
+        if runtime == JobRuntime::Vivid {
+            return Err(Error::Protocol(
+                "unsupported `runtime` `vivid` in function pool".into(),
+            ));
+        }
         let target_concurrency = parse_u32_field(obj, "target_concurrency")?;
         let max_concurrency = parse_u32_field(obj, "max_concurrency")?;
         if max_concurrency == 0 {
@@ -782,7 +839,12 @@ pub struct FunctionPoolList {
 }
 
 impl FunctionPoolList {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "functions".into(),
@@ -796,7 +858,13 @@ impl FunctionPoolList {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for function pool list".into()))?;
@@ -819,14 +887,25 @@ pub struct DeleteFunctionPoolResponse {
 }
 
 impl DeleteFunctionPoolResponse {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("deleted".into(), JsonValue::from(self.deleted));
         obj.insert("name".into(), JsonValue::from(self.name.as_str()));
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let ctx = "delete function pool response";
         let obj = val
             .as_object()
@@ -974,7 +1053,12 @@ impl CreateFunctionPoolRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         let name = validate_function_name(&self.name)?;
         validate_optional_non_empty(&self.image, "image")?;
         validate_optional_non_empty(&self.spec_digest, "spec_digest")?;
@@ -1225,7 +1309,12 @@ impl UpdateFunctionPoolRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         if let Some(ref opt) = self.image {
             validate_optional_non_empty(opt, "image")?;
         }
@@ -1376,7 +1465,7 @@ impl Client {
 
     /// `GET /v1/functions[?tenant_id=<id>]` — list function pools visible to the caller.
     pub fn list_functions(&self, tenant_id: Option<u64>) -> Result<FunctionPoolList> {
-        let path = append_function_tenant_query("/v1/functions".to_owned(), tenant_id);
+        let path = append_tenant_query("/v1/functions".to_owned(), tenant_id)?;
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -1391,23 +1480,10 @@ impl Client {
         Ok(list)
     }
 
-    /// `GET /v1/internal/functions` — admin-only discovery listing all function pools across tenants.
-    pub fn list_internal_functions(&self) -> Result<FunctionPoolList> {
-        let path = "/v1/internal/functions";
-        let resp = self.http()?.request("GET", path, &[], None)?;
-        ensure_success(path, &resp, &[200])?;
-        let val = parse_json(resp.body_str()?.trim())?;
-        let list = FunctionPoolList::from_json_value(&val)?;
-        for f in &list.functions {
-            require_internal_function_pool(f)?;
-        }
-        Ok(list)
-    }
-
     /// `GET /v1/functions/<name>[?tenant_id=<id>]` — fetch one function pool.
     pub fn get_function(&self, name: &str, tenant_id: Option<u64>) -> Result<FunctionPool> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_function_tenant_query(format!("/v1/functions/{seg}"), tenant_id);
+        let path = append_tenant_query(format!("/v1/functions/{seg}"), tenant_id)?;
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -1421,7 +1497,7 @@ impl Client {
         tenant_id: Option<u64>,
     ) -> Result<FunctionStatus> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_function_tenant_query(format!("/v1/functions/{seg}/status"), tenant_id);
+        let path = append_tenant_query(format!("/v1/functions/{seg}/status"), tenant_id)?;
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -1436,7 +1512,7 @@ impl Client {
         tenant_id: Option<u64>,
     ) -> Result<FunctionPool> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_function_tenant_query(format!("/v1/functions/{seg}"), tenant_id);
+        let path = append_tenant_query(format!("/v1/functions/{seg}"), tenant_id)?;
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -1458,7 +1534,7 @@ impl Client {
         if revision == 0 {
             return Err(Error::InvalidInput("`revision` must be >= 1".into()));
         }
-        let path = append_function_tenant_query(format!("/v1/functions/{seg}/rollback"), tenant_id);
+        let path = append_tenant_query(format!("/v1/functions/{seg}/rollback"), tenant_id)?;
         let mut body = JsonObject::new();
         body.insert("revision".into(), JsonValue::from(revision));
         let payload = JsonValue::Object(body).to_json_string();
@@ -1485,16 +1561,45 @@ impl Client {
         if revision == 0 {
             return Err(Error::InvalidInput("`revision` must be >= 1".into()));
         }
-        let path = append_function_tenant_query(
+        let path = append_tenant_query(
             format!("/v1/functions/{seg}/revisions/{revision}"),
             tenant_id,
-        );
+        )?;
         let resp = self
             .http()?
             .request_with_idempotency("DELETE", &path, &[], None, false)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         RetireFunctionRevisionResponse::from_json_value(&val)
+    }
+
+    /// `DELETE /v1/functions/<name>[?tenant_id=<id>]` — delete a function pool.
+    pub fn delete_function(
+        &self,
+        name: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<DeleteFunctionPoolResponse> {
+        let seg = validate_path_segment(name, "name")?;
+        let path = append_tenant_query(format!("/v1/functions/{seg}"), tenant_id)?;
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        DeleteFunctionPoolResponse::from_json_value(&val)
+    }
+}
+
+impl AdminClient {
+    /// `GET /v1/internal/functions` — admin-only discovery listing all function pools across tenants.
+    pub fn list_internal_functions(&self) -> Result<FunctionPoolList> {
+        let path = "/v1/internal/functions";
+        let resp = self.http()?.request("GET", path, &[], None)?;
+        ensure_success(path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        let list = FunctionPoolList::from_json_value(&val)?;
+        for f in &list.functions {
+            require_internal_function_pool(f)?;
+        }
+        Ok(list)
     }
 
     /// `POST /v1/internal/functions/scale` — admin-only per-revision replica scaling.
@@ -1511,19 +1616,5 @@ impl Client {
         ensure_success(path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         ScaleFunctionResponse::from_json_value(&val)
-    }
-
-    /// `DELETE /v1/functions/<name>[?tenant_id=<id>]` — delete a function pool.
-    pub fn delete_function(
-        &self,
-        name: &str,
-        tenant_id: Option<u64>,
-    ) -> Result<DeleteFunctionPoolResponse> {
-        let seg = validate_path_segment(name, "name")?;
-        let path = append_function_tenant_query(format!("/v1/functions/{seg}"), tenant_id);
-        let resp = self.http()?.request("DELETE", &path, &[], None)?;
-        ensure_success(&path, &resp, &[200])?;
-        let val = parse_json(resp.body_str()?.trim())?;
-        DeleteFunctionPoolResponse::from_json_value(&val)
     }
 }

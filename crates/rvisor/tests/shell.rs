@@ -340,7 +340,7 @@ fn attach_leaves_the_sandbox_alone_and_output_replays_what_it_wrote() {
     // A create that does not wait for the sandbox to be ready can return before it is
     // placed, and an attach then is refused; `rvisor shell` waits.
     let id = (create(&stack, false)).to_string();
-    let (status, _, stderr) = run_piped(&stack, &["attach", &id], b"");
+    let (status, _, stderr) = run_piped(&stack, &["sandbox", "attach", &id], b"");
     assert_eq!(status, Some(1));
     assert!(stderr.contains("409"), "{stderr}");
 
@@ -362,24 +362,25 @@ fn attach_leaves_the_sandbox_alone_and_output_replays_what_it_wrote() {
     assert_eq!(stack.sim.terminate_requests(), 0);
 
     let said = b"sim$ [resize 24x80]\r\necho kept\r\nkept\r\nsim$ ";
-    let (status, stdout, stderr) = run_piped(&stack, &["sandbox", "output", &id], b"");
+    let (status, stdout, stderr) = run_piped(&stack, &["sandbox", "logs", &id], b"");
     assert_eq!(status, Some(0), "{stderr}");
     assert_eq!(stdout, said);
-    let (_, tail, _) = run_piped(&stack, &["output", &id, "--offset", "21"], b"");
+    let (_, tail, _) = run_piped(&stack, &["logs", &id, "--offset", "21"], b"");
     assert_eq!(tail, &said[21..]);
 
     // A second attach replays from the offset it asks for, then carries on; the end of its
     // stdin ends the simulated shell, and with it the sandbox.
-    let (status, stdout, stderr) = run_piped(&stack, &["attach", &id, "--offset", "21"], b"");
+    let (status, stdout, stderr) =
+        run_piped(&stack, &["sandbox", "attach", &id, "--offset", "21"], b"");
     assert_eq!(status, Some(0), "{stderr}");
     assert_eq!(stdout, [&said[21..], b"sim$ "].concat());
     assert_eq!(stack.sim.terminate_requests(), 0);
 
     // Attached after the exit: everything it wrote, then its exit status.
-    let (status, stdout, stderr) = run_piped(&stack, &["attach", &id], b"");
+    let (status, stdout, stderr) = run_piped(&stack, &["sandbox", "attach", &id], b"");
     assert_eq!(status, Some(0), "{stderr}");
     assert_eq!(stdout, [&said[..], b"sim$ "].concat());
-    let (status, _, _) = run_piped(&stack, &["attach", "job-004g0000000000z7"], b"");
+    let (status, _, _) = run_piped(&stack, &["sandbox", "attach", "job-004g0000000000z7"], b"");
     assert_eq!(status, Some(3));
 }
 
@@ -389,7 +390,7 @@ fn attach_with_kill_on_close_ends_the_sandbox_when_the_client_dies() {
     let id = (create(&stack, true)).to_string();
     let pty = Pty::open(24, 80);
     let screen = pty.screen();
-    let mut child = pty.spawn(&mut stack.rvisor(&["attach", &id, "--kill-on-close"]));
+    let mut child = pty.spawn(&mut stack.rvisor(&["sandbox", "attach", &id, "--kill-on-close"]));
     screen.wait_for(0, b"sim$ ");
     child.0.kill().expect("SIGKILL the client");
     child.wait();
@@ -471,7 +472,7 @@ fn tilde_dot_detaches_an_attach_and_leaves_the_sandbox_running() {
     let mut pty = Pty::open(24, 80);
     let before = pty.termios();
     let screen = pty.screen();
-    let mut child = pty.spawn(&mut stack.rvisor(&["attach", &id]));
+    let mut child = pty.spawn(&mut stack.rvisor(&["sandbox", "attach", &id]));
     screen.wait_for(0, b"sim$ ");
     pty.send(b"\r~.");
     assert_eq!(child.wait().code(), Some(255));
@@ -490,32 +491,35 @@ fn refused_console_requests_are_retried_or_explained() {
     let id = (create(&stack, true)).to_string();
 
     stack.sim.refuse_console(2, 503, "worker_unavailable");
-    let (status, _, stderr) = run_piped(&stack, &["output", &id], b"");
+    let (status, _, stderr) = run_piped(&stack, &["logs", &id], b"");
     assert_eq!(status, Some(0), "a busy worker twice is retried: {stderr}");
 
     stack.sim.refuse_console(100, 503, "worker_unavailable");
-    let (status, _, stderr) = run_piped(&stack, &["attach", &id], b"");
+    let (status, _, stderr) = run_piped(&stack, &["sandbox", "attach", &id], b"");
     assert_eq!(status, Some(1));
     assert!(stderr.contains("busy or restarting"), "{stderr}");
 
     // Only `worker_unavailable` is the worker being busy or restarting.
     stack.sim.refuse_console(1, 503, "too_many_attaches");
-    let (status, _, stderr) = run_piped(&stack, &["output", &id], b"");
+    let (status, _, stderr) = run_piped(&stack, &["logs", &id], b"");
     assert_eq!(status, Some(1), "another 503 is not retried: {stderr}");
     assert!(!stderr.contains("busy or restarting"), "{stderr}");
 
     stack.sim.refuse_console(1, 501, "not_implemented");
-    let (status, _, stderr) = run_piped(&stack, &["attach", &id], b"");
+    let (status, _, stderr) = run_piped(&stack, &["sandbox", "attach", &id], b"");
     assert_eq!(status, Some(4));
     assert!(stderr.contains("predates the console"), "{stderr}");
 
     stack.sim.refuse_console(1, 409, "worker_job_not_found");
-    let (status, _, stderr) = run_piped(&stack, &["output", &id], b"");
+    let (status, _, stderr) = run_piped(&stack, &["logs", &id], b"");
     assert_eq!(status, Some(1));
     assert!(stderr.contains("--peer-key-file"), "{stderr}");
 
-    let (status, _, stderr) =
-        run_piped(&stack, &["attach", &id, "--heartbeat-timeout", "1e20"], b"");
+    let (status, _, stderr) = run_piped(
+        &stack,
+        &["sandbox", "attach", &id, "--heartbeat-timeout", "1e20"],
+        b"",
+    );
     assert_eq!(status, Some(2), "{stderr}");
 
     // And `rvisor shell`, right after its create.

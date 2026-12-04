@@ -57,7 +57,21 @@ impl RpcUrl {
             return Err(bad());
         }
         let (host, port) = rest.rsplit_once(':').ok_or_else(bad)?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let host = if host.starts_with('[') || host.ends_with(']') {
+            let inner = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or_else(bad)?;
+            if inner.is_empty() || inner.contains(['[', ']']) || !inner.contains(':') {
+                return Err(bad());
+            }
+            inner
+        } else {
+            if host.contains(['[', ']', ':']) {
+                return Err(bad());
+            }
+            host
+        };
         let port: u16 = port.parse().map_err(|_| bad())?;
         if host.is_empty() || port == 0 {
             return Err(bad());
@@ -341,11 +355,13 @@ const fn state_str(s: SandboxState) -> &'static str {
 }
 
 /// `TerminateStatus` byte from `rvisor-protocol` (`0` delivered, `1` already exited).
-pub(crate) fn terminate_outcome(status: u8) -> TerminateOutcome {
-    if status == 1 {
-        TerminateOutcome::AlreadyExited
-    } else {
-        TerminateOutcome::Delivered
+pub(crate) fn terminate_outcome(status: u8) -> Result<TerminateOutcome> {
+    match status {
+        0 => Ok(TerminateOutcome::Delivered),
+        1 => Ok(TerminateOutcome::AlreadyExited),
+        other => Err(Error::Protocol(format!(
+            "unknown RVRP TerminateSandbox status byte {other}"
+        ))),
     }
 }
 

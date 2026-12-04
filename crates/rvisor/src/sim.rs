@@ -16,14 +16,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::json::{JsonObject, JsonValue, parse_json};
 use rvisor_sdk::{
     Attempt, CertificateMetadata, CreateMode, ExitReason, IssuedServiceToken, JobId, JobRuntime,
-    JobTier, JsonObject, JsonValue, PlacementEpoch, PreemptionOutcome, RevokedServiceToken,
-    SandboxExit, SandboxInfo, ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope,
-    SnapshotMode, SnapshotResponse, TerminateOutcome, TerminateResponse, WorkerInfo, encode_hex,
-    format_worker_id, generate_request_id, parse_create_mode, parse_digest, parse_job_id,
-    parse_job_runtime, parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome,
-    parse_request_id,
+    JobTier, PlacementEpoch, PreemptionOutcome, RevokedServiceToken, SandboxExit, SandboxInfo,
+    ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope, Snapshot, SnapshotMode,
+    TerminateOutcome, TerminateResponse, WorkerInfo, encode_hex, format_worker_id,
+    generate_request_id, parse_create_mode, parse_digest, parse_job_id, parse_job_runtime,
+    parse_job_tier, parse_preemption_outcome, parse_request_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -1245,7 +1245,7 @@ fn sim_query_tenant_id(req: &ParsedRequest) -> Result<u64, RawResponse> {
 }
 
 fn sim_cert_metadata_to_json(meta: &CertificateMetadata) -> JsonValue {
-    let mut val = meta.to_json_value();
+    let mut val = parse_json(&meta.to_json_string()).expect("valid metadata json");
     if let JsonValue::Object(ref mut obj) = val {
         obj.insert(
             "private_key".into(),
@@ -1626,55 +1626,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         fields.deadline_unix_ms = obj.get("deadline_unix_ms").and_then(JsonValue::as_u64);
         fields.wait_ready = obj.get("wait_ready").and_then(JsonValue::as_bool) == Some(true);
     } else if !body_str.is_empty() {
-        let kv = parse_kv_lines(body_str);
-        if let Some(s) = kv.get("request_id") {
-            let parsed = parse_request_id(s).map_err(|e| e.to_string())?;
-            fields.request_id = Some(encode_hex(&parsed));
-        }
-        if let Some(s) = kv.get("mode") {
-            fields.mode = parse_create_mode(s).map_err(|e| e.to_string())?;
-        }
-        if let Some(s) = kv.get("runtime") {
-            fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
-        }
-        if let Some(s) = kv.get("job_id") {
-            fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
-        }
-        fields.manifest_digest = kv.get("manifest_digest").cloned();
-        fields.spec_digest = kv.get("spec_digest").cloned();
-        fields.image_digest = kv.get("image_digest").cloned();
-        fields.image = kv.get("image").cloned();
-        if let Some(s) = kv.get("tier") {
-            fields.tier = parse_job_tier(s).map_err(|e| e.to_string())?;
-        }
-        if let Some(s) = kv.get("preemption_outcome") {
-            fields.preemption_outcome = parse_preemption_outcome(s).map_err(|e| e.to_string())?;
-            fields.explicit_preemption_outcome = true;
-        }
-        if let Some(s) = kv.get("cpu_millis") {
-            fields.cpu_millis = Some(
-                s.parse::<u32>()
-                    .map_err(|_| format!("invalid cpu_millis `{s}`"))?,
-            );
-        }
-        if let Some(s) = kv.get("memory_mib") {
-            fields.memory_mib = Some(
-                s.parse::<u32>()
-                    .map_err(|_| format!("invalid memory_mib `{s}`"))?,
-            );
-        }
-        if let Some(s) = kv.get("shape_class") {
-            fields.shape_class = Some(
-                s.parse::<u32>()
-                    .map_err(|_| format!("invalid shape_class `{s}`"))?,
-            );
-        }
-        if let Some(s) = kv.get("deadline_unix_ms") {
-            fields.deadline_unix_ms = Some(
-                s.parse::<u64>()
-                    .map_err(|_| format!("invalid deadline_unix_ms `{s}`"))?,
-            );
-        }
+        return Err("request body must be a JSON object".to_owned());
     }
 
     if let Some(hdr_key) = req.header("idempotency-key") {
@@ -1700,13 +1652,10 @@ fn format_sandbox_response(
     info: &SandboxInfo,
     status: u16,
     reason: &'static str,
-    wants_json: bool,
+    _wants_json: bool,
 ) -> RawResponse {
-    if wants_json {
-        RawResponse::json(status, reason, &info.to_json_value())
-    } else {
-        RawResponse::text(status, reason, info.to_kv_text())
-    }
+    let val = parse_json(&info.to_json_string()).expect("valid sandbox json");
+    RawResponse::json(status, reason, &val)
 }
 
 fn refuse_unscheduled_tier(tier: JobTier, wants_json: bool) -> Option<RawResponse> {
@@ -1965,7 +1914,7 @@ fn handle_list_sandboxes(state: &SimState, wants_json: bool) -> RawResponse {
         let items: Vec<JsonValue> = state
             .sandboxes
             .values()
-            .map(SandboxInfo::to_json_value)
+            .map(|s| parse_json(&s.to_json_string()).expect("valid sandbox json"))
             .collect();
         let mut obj = JsonObject::new();
         obj.insert("sandboxes".into(), JsonValue::Array(items));
@@ -1984,7 +1933,10 @@ fn handle_list_sandboxes(state: &SimState, wants_json: bool) -> RawResponse {
 fn handle_list_workers(state: &SimState, wants_json: bool) -> RawResponse {
     let workers = state.workers();
     if wants_json {
-        let items: Vec<JsonValue> = workers.iter().map(WorkerInfo::to_json_value).collect();
+        let items: Vec<JsonValue> = workers
+            .iter()
+            .map(|w| parse_json(&w.to_json_string()).expect("valid worker json"))
+            .collect();
         let mut obj = JsonObject::new();
         obj.insert("workers".into(), JsonValue::Array(items));
         RawResponse::json(200, "OK", &JsonValue::Object(obj))
@@ -2033,7 +1985,7 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
                 "missing" => missing += 1,
                 _ => exited += 1,
             }
-            let mut val = sb.to_json_value();
+            let mut val = parse_json(&sb.to_json_string()).expect("valid sandbox json");
             if let JsonValue::Object(ref mut map) = val {
                 map.insert("tenant_id".into(), JsonValue::from(DEFAULT_SIM_TENANT_ID));
             }
@@ -2089,7 +2041,7 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
             .get(&id)
             .copied()
             .unwrap_or((DEFAULT_SIM_CPU_MILLIS, DEFAULT_SIM_MEMORY_MIB));
-        let mut val = sb.to_json_value();
+        let mut val = parse_json(&sb.to_json_string()).expect("valid sandbox json");
         if let JsonValue::Object(ref mut map) = val {
             map.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
             map.insert("tenant_id".into(), JsonValue::from(DEFAULT_SIM_TENANT_ID));
@@ -2120,7 +2072,10 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
         summary.insert("draining".into(), JsonValue::from(draining));
         summary.insert("reclaimable".into(), JsonValue::from(reclaimable));
 
-        let items: Vec<JsonValue> = workers.iter().map(WorkerInfo::to_json_value).collect();
+        let items: Vec<JsonValue> = workers
+            .iter()
+            .map(|w| parse_json(&w.to_json_string()).expect("valid worker json"))
+            .collect();
         let mut obj = JsonObject::new();
         obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
         obj.insert("workers".into(), JsonValue::Array(items));
@@ -2298,7 +2253,10 @@ fn handle_terminate(
         status: outcome,
     };
     if wants_json {
-        RawResponse::json(200, "OK", &resp.to_json_value())
+        {
+            let val = parse_json(&resp.to_json_string()).expect("valid response json");
+            RawResponse::json(200, "OK", &val)
+        }
     } else {
         RawResponse::text(
             200,
@@ -2542,22 +2500,7 @@ fn handle_snapshot(
             None => SnapshotMode::Fork,
         }
     } else {
-        let kv = parse_kv_lines(body_str);
-        match kv.get("mode") {
-            Some(m) => match SnapshotMode::parse(m) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    return RawResponse::error(
-                        wants_json,
-                        400,
-                        "Bad Request",
-                        "invalid_request",
-                        &e.to_string(),
-                    );
-                }
-            },
-            None => SnapshotMode::Fork,
-        }
+        SnapshotMode::Fork
     };
 
     let (snapshot_id, manifest_digest) = if sb.state == "stopped" && mode == SnapshotMode::Stop {
@@ -2594,18 +2537,15 @@ fn handle_snapshot(
         );
     };
 
-    let snap = SnapshotResponse {
+    let snap = Snapshot {
         job_id: Some(id),
         mode: Some(mode),
         snapshot_id,
         manifest_digest,
         captured_parts: Some(3),
     };
-    if wants_json {
-        RawResponse::json(200, "OK", &snap.to_json_value())
-    } else {
-        RawResponse::text(200, "OK", snap.to_kv_text())
-    }
+    let val = parse_json(&snap.to_json_string()).expect("valid snapshot json");
+    RawResponse::json(200, "OK", &val)
 }
 
 fn handle_delete_snapshot(
@@ -2947,8 +2887,8 @@ fn dispatch_service_tokens(req: &ParsedRequest, path: &str, state: &mut SimState
             };
             state.service_tokens.push(metadata.clone());
             let issued = IssuedServiceToken { metadata, token };
-            RawResponse::json(201, "Created", &issued.to_json_value())
-                .with_header("Cache-Control", "no-store")
+            let val = parse_json(&issued.to_json_string()).expect("valid token json");
+            RawResponse::json(201, "Created", &val).with_header("Cache-Control", "no-store")
         }
         ("GET" | "HEAD", None) => {
             let tokens: Vec<ServiceTokenMetadata> = state
@@ -2958,7 +2898,8 @@ fn dispatch_service_tokens(req: &ParsedRequest, path: &str, state: &mut SimState
                 .cloned()
                 .collect();
             let list = ServiceTokenList { tenant_id, tokens };
-            RawResponse::json(200, "OK", &list.to_json_value())
+            let val = parse_json(&list.to_json_string()).expect("valid token list json");
+            RawResponse::json(200, "OK", &val)
         }
         ("DELETE", Some(id)) => {
             let Some(pos) = state
@@ -2979,7 +2920,10 @@ fn dispatch_service_tokens(req: &ParsedRequest, path: &str, state: &mut SimState
                 revoked: true,
                 token_id: id.to_owned(),
             };
-            RawResponse::json(200, "OK", &resp.to_json_value())
+            {
+                let val = parse_json(&resp.to_json_string()).expect("valid response json");
+                RawResponse::json(200, "OK", &val)
+            }
         }
         _ => RawResponse::error(
             true,

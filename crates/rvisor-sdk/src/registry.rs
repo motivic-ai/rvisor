@@ -138,7 +138,12 @@ impl PublishTemplateRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("manifest".into(), JsonValue::from(self.manifest.as_str()));
         obj.insert("schema_epoch".into(), JsonValue::from(self.schema_epoch));
@@ -160,7 +165,13 @@ pub struct PinnedManifest {
 }
 
 impl PinnedManifest {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "PinnedManifest")?;
         Ok(Self {
             schema_epoch: req_u32(obj, "schema_epoch")?,
@@ -181,7 +192,13 @@ pub struct TemplateEntry {
 }
 
 impl TemplateEntry {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "TemplateEntry")?;
         let pinned_arr = obj
             .get("pinned_manifests")
@@ -215,7 +232,13 @@ pub struct TemplateResolution {
 }
 
 impl TemplateResolution {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "TemplateResolution")?;
         Ok(Self {
             name: req_str(obj, "name")?,
@@ -235,7 +258,13 @@ pub struct DeleteTemplateResponse {
 }
 
 impl DeleteTemplateResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "DeleteTemplateResponse")?;
         Ok(Self {
             deleted: req_bool(obj, "deleted")?,
@@ -253,7 +282,13 @@ pub struct RetireTemplateEpochResponse {
 }
 
 impl RetireTemplateEpochResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "RetireTemplateEpochResponse")?;
         Ok(Self {
             retired: req_bool(obj, "retired")?,
@@ -295,7 +330,12 @@ impl RegisterBuildRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "build_index".into(),
@@ -326,7 +366,13 @@ pub struct BuildEntry {
 }
 
 impl BuildEntry {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "BuildEntry")?;
         Ok(Self {
             build_version: req_str(obj, "build_version")?,
@@ -345,7 +391,13 @@ pub struct BuildListResponse {
 }
 
 impl BuildListResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "BuildListResponse")?;
         let raw = obj
             .get("builds")
@@ -369,7 +421,13 @@ pub struct DeleteBuildResponse {
 }
 
 impl DeleteBuildResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "DeleteBuildResponse")?;
         Ok(Self {
             deleted: req_bool(obj, "deleted")?,
@@ -416,7 +474,12 @@ impl RegisterSnapshotRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("manifest".into(), JsonValue::from(self.manifest.as_str()));
         if let Some(tid) = self.tenant_id {
@@ -443,7 +506,13 @@ pub struct RegistrySnapshot {
 }
 
 impl RegistrySnapshot {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "RegistrySnapshot")?;
         Ok(Self {
             snapshot_id: req_str(obj, "snapshot_id")?,
@@ -463,7 +532,13 @@ pub struct DeleteSnapshotResponse {
 }
 
 impl DeleteSnapshotResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "DeleteSnapshotResponse")?;
         Ok(Self {
             deleted: req_bool(obj, "deleted")?,
@@ -484,7 +559,13 @@ pub struct CreateFamilyResponse {
 }
 
 impl CreateFamilyResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "CreateFamilyResponse")?;
         Ok(Self {
             family_id: req_u64(obj, "family_id")?,
@@ -507,7 +588,13 @@ pub struct FamilyRecord {
 }
 
 impl FamilyRecord {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "FamilyRecord")?;
         Ok(Self {
             family_id: req_u64(obj, "family_id")?,
@@ -530,7 +617,13 @@ pub struct FamilyListResponse {
 }
 
 impl FamilyListResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "FamilyListResponse")?;
         let count = req_u64(obj, "count")?;
         let arr = obj
@@ -582,7 +675,12 @@ impl RegisterFamilySnapshotRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "snapshot_id".into(),
@@ -614,7 +712,13 @@ pub struct FamilySnapshotLease {
 }
 
 impl FamilySnapshotLease {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "FamilySnapshotLease")?;
         Ok(Self {
             family_id: opt_u64(obj, "family_id")?,
@@ -636,7 +740,13 @@ pub struct DropFamilySnapshotResponse {
 }
 
 impl DropFamilySnapshotResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "DropFamilySnapshotResponse")?;
         Ok(Self {
             dropped: req_bool(obj, "dropped")?,
@@ -654,7 +764,13 @@ pub struct ClearBaseImageResponse {
 }
 
 impl ClearBaseImageResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "ClearBaseImageResponse")?;
         Ok(Self {
             family_id: req_u64(obj, "family_id")?,
@@ -708,7 +824,12 @@ impl PutProfileRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "target_blob".into(),
@@ -745,7 +866,13 @@ pub struct ProfileHint {
 }
 
 impl ProfileHint {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "ProfileHint")?;
         Ok(Self {
             target_blob: req_str(obj, "target_blob")?,
@@ -766,7 +893,13 @@ pub struct DeleteProfileResponse {
 }
 
 impl DeleteProfileResponse {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "DeleteProfileResponse")?;
         Ok(Self {
             removed: req_bool(obj, "removed")?,
@@ -794,7 +927,13 @@ pub struct GcReport {
 }
 
 impl GcReport {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "GcReport")?;
         Ok(Self {
             mark_start_ms: req_u64(obj, "mark_start_ms")?,
@@ -819,7 +958,13 @@ pub struct FailedFamilyGc {
 }
 
 impl FailedFamilyGc {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "FailedFamilyGc")?;
         Ok(Self {
             family_id: req_u64(obj, "family_id")?,
@@ -844,7 +989,13 @@ pub struct FamilyGcReport {
 }
 
 impl FamilyGcReport {
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = expect_object(val, "FamilyGcReport")?;
         let failed_arr = obj
             .get("failed_families")

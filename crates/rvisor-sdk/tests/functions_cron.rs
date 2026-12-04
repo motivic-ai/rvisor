@@ -4,6 +4,9 @@
 //! for `/v1/functions*`, `/v1/internal/functions`, `/v1/triggers/cron*`, and
 //! `/v1/internal/triggers/cron`.
 
+mod common;
+use common::{JsonValue, parse_json};
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -20,7 +23,7 @@ use rvisor_sdk::{
     FunctionPool, FunctionPoolList, FunctionQueueSample, FunctionRevision, FunctionRevisionStatus,
     FunctionStatus, JobRuntime, JobTier, MAX_SCALE_WINDOW_MS, RetireFunctionRevisionResponse,
     ScaleFunctionRequest, ScaleFunctionResponse, UpdateCronTriggerRequest,
-    UpdateFunctionPoolRequest, parse_json, validate_cron_trigger_name, validate_function_name,
+    UpdateFunctionPoolRequest, validate_cron_trigger_name, validate_function_name,
 };
 
 const ADMIN_KEY: &str = "rvk_sdk_fn_cron_test_admin";
@@ -180,15 +183,18 @@ fn function_and_cron_json_roundtrips() {
         revisions: Some(vec![rev1]),
         current: None,
     };
-    let pool_rt = FunctionPool::from_json_value(&pool.to_json_value()).unwrap();
+    let pool_rt = FunctionPool::from_json_str(&pool.to_json_string()).unwrap();
     assert_eq!(pool, pool_rt);
 
     // Unknown future fields are ignored cleanly.
-    let mut with_extra = pool.to_json_value();
-    if let rvisor_sdk::JsonValue::Object(ref mut obj) = with_extra {
-        obj.insert("future_field".into(), rvisor_sdk::JsonValue::from("ok"));
+    let mut with_extra = parse_json(&pool.to_json_string()).unwrap();
+    if let common::JsonValue::Object(ref mut obj) = with_extra {
+        obj.insert("future_field".into(), common::JsonValue::from("ok"));
     }
-    assert_eq!(FunctionPool::from_json_value(&with_extra).unwrap(), pool);
+    assert_eq!(
+        FunctionPool::from_json_str(&with_extra.to_json_string()).unwrap(),
+        pool
+    );
 
     // Status roundtrip with both None and Some(FunctionQueueSample).
     let status = FunctionStatus {
@@ -219,9 +225,9 @@ fn function_and_cron_json_roundtrips() {
             },
         ],
     };
-    let status_json = status.to_json_value().to_json_string();
+    let status_json = status.to_json_string();
     assert!(status_json.contains(r#""queued":null"#));
-    let status_rt = FunctionStatus::from_json_value(&parse_json(&status_json).unwrap()).unwrap();
+    let status_rt = FunctionStatus::from_json_str(&status_json).unwrap();
     assert_eq!(status, status_rt);
 
     // Partial queue sample must fail strictly.
@@ -230,7 +236,7 @@ fn function_and_cron_json_roundtrips() {
     )
     .unwrap();
     assert!(matches!(
-        FunctionRevisionStatus::from_json_value(&partial),
+        FunctionRevisionStatus::from_json_str(&partial.to_json_string()),
         Err(Error::Protocol(_))
     ));
 
@@ -240,7 +246,7 @@ fn function_and_cron_json_roundtrips() {
         revision: 2,
     };
     assert_eq!(
-        RetireFunctionRevisionResponse::from_json_value(&retire.to_json_value()).unwrap(),
+        RetireFunctionRevisionResponse::from_json_str(&retire.to_json_string()).unwrap(),
         retire
     );
 
@@ -252,61 +258,61 @@ fn function_and_cron_json_roundtrips() {
         stopping: 0,
     };
     assert_eq!(
-        ScaleFunctionResponse::from_json_value(&scale_resp.to_json_value()).unwrap(),
+        ScaleFunctionResponse::from_json_str(&scale_resp.to_json_string()).unwrap(),
         scale_resp
     );
 
     let list = FunctionPoolList {
         functions: vec![pool.clone()],
     };
-    let list_rt = FunctionPoolList::from_json_value(&list.to_json_value()).unwrap();
+    let list_rt = FunctionPoolList::from_json_str(&list.to_json_string()).unwrap();
     assert_eq!(list, list_rt);
 
     let del = DeleteFunctionPoolResponse {
         deleted: true,
         name: "infer".to_owned(),
     };
-    let del_rt = DeleteFunctionPoolResponse::from_json_value(&del.to_json_value()).unwrap();
+    let del_rt = DeleteFunctionPoolResponse::from_json_str(&del.to_json_string()).unwrap();
     assert_eq!(del, del_rt);
 
     // Strict response parsing: zero-value rejections, wrong types, and missing required fields.
-    let valid_pool_val = pool.to_json_value();
-    let bad_pool_patches: &[(&str, rvisor_sdk::JsonValue)] = &[
-        ("revision", rvisor_sdk::JsonValue::from(0u64)),
-        ("max_concurrency", rvisor_sdk::JsonValue::from(0u64)),
-        ("max_concurrency", rvisor_sdk::JsonValue::from(true)),
-        ("tenant_id", rvisor_sdk::JsonValue::from(-1i64)),
+    let valid_pool_val = parse_json(&pool.to_json_string()).unwrap();
+    let bad_pool_patches: &[(&str, common::JsonValue)] = &[
+        ("revision", common::JsonValue::from(0u64)),
+        ("max_concurrency", common::JsonValue::from(0u64)),
+        ("max_concurrency", common::JsonValue::from(true)),
+        ("tenant_id", common::JsonValue::from(-1i64)),
         ("tenant_id", parse_json("1.5").unwrap()),
-        ("tenant_id", rvisor_sdk::JsonValue::from("1")),
-        ("tenant_id", rvisor_sdk::JsonValue::from(true)),
-        ("cpu_millis", rvisor_sdk::JsonValue::from(1u64 << 32)),
-        ("min_replicas", rvisor_sdk::JsonValue::from(-1i64)),
+        ("tenant_id", common::JsonValue::from("1")),
+        ("tenant_id", common::JsonValue::from(true)),
+        ("cpu_millis", common::JsonValue::from(1u64 << 32)),
+        ("min_replicas", common::JsonValue::from(-1i64)),
         ("min_replicas", parse_json("1.0").unwrap()),
-        ("min_replicas", rvisor_sdk::JsonValue::from("0")),
-        ("queue_age_target_ms", rvisor_sdk::JsonValue::from("bad")),
-        ("queue_age_target_ms", rvisor_sdk::JsonValue::from(-1i64)),
-        ("queue_age_target_ms", rvisor_sdk::JsonValue::from(true)),
+        ("min_replicas", common::JsonValue::from("0")),
+        ("queue_age_target_ms", common::JsonValue::from("bad")),
+        ("queue_age_target_ms", common::JsonValue::from(-1i64)),
+        ("queue_age_target_ms", common::JsonValue::from(true)),
         ("queue_age_target_ms", parse_json("1.5").unwrap()),
-        ("created_at_unix_ms", rvisor_sdk::JsonValue::Null),
-        ("created_at_unix_ms", rvisor_sdk::JsonValue::from(true)),
-        ("created_at_unix_ms", rvisor_sdk::JsonValue::from("100")),
-        ("updated_at_unix_ms", rvisor_sdk::JsonValue::Null),
-        ("updated_at_unix_ms", rvisor_sdk::JsonValue::from(-1i64)),
-        ("name", rvisor_sdk::JsonValue::from(123u64)),
-        ("name", rvisor_sdk::JsonValue::from("")),
-        ("image", rvisor_sdk::JsonValue::from(123u64)),
-        ("spec_digest", rvisor_sdk::JsonValue::from(true)),
-        ("tier", rvisor_sdk::JsonValue::from(123u64)),
-        ("runtime", rvisor_sdk::JsonValue::from("vm")),
-        ("current", rvisor_sdk::JsonValue::from("true")),
-        ("next_revision", rvisor_sdk::JsonValue::from(0u64)),
+        ("created_at_unix_ms", common::JsonValue::Null),
+        ("created_at_unix_ms", common::JsonValue::from(true)),
+        ("created_at_unix_ms", common::JsonValue::from("100")),
+        ("updated_at_unix_ms", common::JsonValue::Null),
+        ("updated_at_unix_ms", common::JsonValue::from(-1i64)),
+        ("name", common::JsonValue::from(123u64)),
+        ("name", common::JsonValue::from("")),
+        ("image", common::JsonValue::from(123u64)),
+        ("spec_digest", common::JsonValue::from(true)),
+        ("tier", common::JsonValue::from(123u64)),
+        ("runtime", common::JsonValue::from("vm")),
+        ("current", common::JsonValue::from("true")),
+        ("next_revision", common::JsonValue::from(0u64)),
     ];
     for (k, v) in bad_pool_patches {
         let mut obj = valid_pool_val.as_object().unwrap().clone();
         obj.insert((*k).into(), v.clone());
         assert!(
             matches!(
-                FunctionPool::from_json_value(&rvisor_sdk::JsonValue::Object(obj)),
+                FunctionPool::from_json_str(&JsonValue::Object(obj).to_json_string()),
                 Err(Error::Protocol(_))
             ),
             "expected Protocol error for {k}={v:?}"
@@ -317,7 +323,7 @@ fn function_and_cron_json_roundtrips() {
         obj.remove(missing);
         assert!(
             matches!(
-                FunctionPool::from_json_value(&rvisor_sdk::JsonValue::Object(obj)),
+                FunctionPool::from_json_str(&JsonValue::Object(obj).to_json_string()),
                 Err(Error::Protocol(_))
             ),
             "expected Protocol error when `{missing}` is omitted"
@@ -325,20 +331,20 @@ fn function_and_cron_json_roundtrips() {
     }
 
     // FunctionRevision strictness: revision=0, missing/wrong created_at_unix_ms, non-string image.
-    let valid_rev_val = pool.revisions.as_ref().unwrap()[0].to_json_value();
+    let valid_rev_val = parse_json(&pool.revisions.as_ref().unwrap()[0].to_json_string()).unwrap();
     for (k, v) in [
-        ("revision", rvisor_sdk::JsonValue::from(0u64)),
-        ("created_at_unix_ms", rvisor_sdk::JsonValue::Null),
-        ("created_at_unix_ms", rvisor_sdk::JsonValue::from(true)),
-        ("image", rvisor_sdk::JsonValue::from(42u64)),
-        ("spec_digest", rvisor_sdk::JsonValue::from(false)),
-        ("current", rvisor_sdk::JsonValue::from("true")),
+        ("revision", common::JsonValue::from(0u64)),
+        ("created_at_unix_ms", common::JsonValue::Null),
+        ("created_at_unix_ms", common::JsonValue::from(true)),
+        ("image", common::JsonValue::from(42u64)),
+        ("spec_digest", common::JsonValue::from(false)),
+        ("current", common::JsonValue::from("true")),
     ] {
         let mut obj = valid_rev_val.as_object().unwrap().clone();
         obj.insert(k.into(), v.clone());
         assert!(
             matches!(
-                FunctionRevision::from_json_value(&rvisor_sdk::JsonValue::Object(obj)),
+                FunctionRevision::from_json_str(&JsonValue::Object(obj).to_json_string()),
                 Err(Error::Protocol(_))
             ),
             "expected Protocol error for FunctionRevision {k}={v:?}"
@@ -348,7 +354,7 @@ fn function_and_cron_json_roundtrips() {
         let mut obj = valid_rev_val.as_object().unwrap().clone();
         obj.remove("created_at_unix_ms");
         assert!(matches!(
-            FunctionRevision::from_json_value(&rvisor_sdk::JsonValue::Object(obj)),
+            FunctionRevision::from_json_str(&JsonValue::Object(obj).to_json_string()),
             Err(Error::Protocol(_))
         ));
     }
@@ -365,7 +371,7 @@ fn function_and_cron_json_roundtrips() {
     ] {
         assert!(
             matches!(
-                RetireFunctionRevisionResponse::from_json_value(&parse_json(raw).unwrap()),
+                RetireFunctionRevisionResponse::from_json_str(raw),
                 Err(Error::Protocol(_))
             ),
             "expected Protocol error for retire {raw}"
@@ -381,7 +387,7 @@ fn function_and_cron_json_roundtrips() {
     ] {
         assert!(
             matches!(
-                DeleteFunctionPoolResponse::from_json_value(&parse_json(raw).unwrap()),
+                DeleteFunctionPoolResponse::from_json_str(raw),
                 Err(Error::Protocol(_))
             ),
             "expected Protocol error for delete {raw}"
@@ -396,9 +402,8 @@ fn function_and_cron_json_roundtrips() {
         .with_expected_revision(2)
         .clear_queue_age_target_ms()
         .clear_spec_digest()
-        .to_json_value()
-        .unwrap()
-        .to_json_string();
+        .to_json_string()
+        .unwrap();
     let parsed = parse_json(&patch_json).unwrap();
     assert_eq!(parsed.get("min_replicas").and_then(|v| v.as_u64()), Some(2));
     assert_eq!(
@@ -430,24 +435,23 @@ fn function_and_cron_json_roundtrips() {
         created_at_unix_ms: 1_700_000_000_000,
         updated_at_unix_ms: 1_700_000_000_000,
     };
-    let trig_json = trigger.to_json_value().to_json_string();
+    let trig_json = trigger.to_json_string();
     assert!(trig_json.contains(r#""target_image":null"#));
     assert!(trig_json.contains(r#""last_fired_unix_sec":null"#));
-    let trig_rt = CronTrigger::from_json_value(&parse_json(&trig_json).unwrap()).unwrap();
+    let trig_rt = CronTrigger::from_json_str(&trig_json).unwrap();
     assert_eq!(trigger, trig_rt);
 
     let trig_list = CronTriggerList {
         triggers: vec![trigger],
     };
-    let trig_list_rt = CronTriggerList::from_json_value(&trig_list.to_json_value()).unwrap();
+    let trig_list_rt = CronTriggerList::from_json_str(&trig_list.to_json_string()).unwrap();
     assert_eq!(trig_list, trig_list_rt);
 
     let del_trig = DeleteCronTriggerResponse {
         deleted: true,
         name: "nightly".to_owned(),
     };
-    let del_trig_rt =
-        DeleteCronTriggerResponse::from_json_value(&del_trig.to_json_value()).unwrap();
+    let del_trig_rt = DeleteCronTriggerResponse::from_json_str(&del_trig.to_json_string()).unwrap();
     assert_eq!(del_trig, del_trig_rt);
 }
 
@@ -562,17 +566,15 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
         sampled_at_unix_ms: 100,
     };
     assert!(matches!(
-        client.scale_internal_function(&ScaleFunctionRequest::new(
-            1,
-            "infer",
-            0,
-            1,
-            sample.clone()
-        )),
+        client
+            .admin()
+            .scale_internal_function(&ScaleFunctionRequest::new(1, "infer", 0, 1, sample.clone())),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.scale_internal_function(&ScaleFunctionRequest::new(1, "BAD", 1, 1, sample)),
+        client
+            .admin()
+            .scale_internal_function(&ScaleFunctionRequest::new(1, "BAD", 1, 1, sample)),
         Err(Error::InvalidInput(_))
     ));
 
@@ -592,17 +594,28 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
         ));
     }
 
-    // Non-function routes sharing append_tenant_query must keep rejecting tenant_id=0.
+    assert!(matches!(
+        client.list_functions(Some(0)),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.delete_snapshot_for_tenant(&"aa".repeat(32), 0),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.admin().frontend_quotas(Some(0)),
+        Err(Error::InvalidInput(_))
+    ));
     assert!(matches!(
         client.list_cron_triggers(Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.list_service_tokens("svc", Some(0)),
+        client.admin().list_service_tokens("svc", Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
-        client.list_workspace_service_tokens(Some(0)),
+        client.admin().list_workspace_service_tokens(Some(0)),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
@@ -724,28 +737,25 @@ fn public_and_internal_function_pool_required_fields_enforced() {
         "created_at_unix_ms": 1700000000000,
         "updated_at_unix_ms": 1700000000000
     }"#;
-    let base_obj = rvisor_sdk::parse_json(base)
+    let base_obj = common::parse_json(base)
         .unwrap()
         .as_object()
         .unwrap()
         .clone();
-    let rev_val = rvisor_sdk::parse_json(
+    let rev_val = common::parse_json(
         r#"{"revision":1,"queue_object_id":77,"image":"registry.local/infer:v1","created_at_unix_ms":1700000000000,"current":true}"#,
     )
     .unwrap();
 
     let mut missing_next = base_obj.clone();
-    missing_next.insert(
-        "revisions".into(),
-        rvisor_sdk::JsonValue::Array(vec![rev_val]),
-    );
-    let missing_next_str = rvisor_sdk::JsonValue::Object(missing_next).to_json_string();
+    missing_next.insert("revisions".into(), common::JsonValue::Array(vec![rev_val]));
+    let missing_next_str = common::JsonValue::Object(missing_next).to_json_string();
 
     let mut missing_revs = base_obj.clone();
-    missing_revs.insert("next_revision".into(), rvisor_sdk::JsonValue::from(2u64));
-    let missing_revs_str = rvisor_sdk::JsonValue::Object(missing_revs).to_json_string();
+    missing_revs.insert("next_revision".into(), common::JsonValue::from(2u64));
+    let missing_revs_str = common::JsonValue::Object(missing_revs).to_json_string();
 
-    let missing_current_str = rvisor_sdk::JsonValue::Object(base_obj).to_json_string();
+    let missing_current_str = common::JsonValue::Object(base_obj).to_json_string();
 
     let serve_once = |status_line: &'static str,
                       body: String|
@@ -809,7 +819,7 @@ fn public_and_internal_function_pool_required_fields_enforced() {
         format!(r#"{{"functions":[{missing_current_str}]}}"#),
     );
     let client = Client::connect(url).unwrap();
-    let err = client.list_internal_functions().unwrap_err();
+    let err = client.admin().list_internal_functions().unwrap_err();
     h.join().unwrap();
     assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
 }
@@ -919,6 +929,7 @@ fn mutating_function_calls_are_not_retried_on_reused_socket_drop() {
             "scale",
             Box::new(|| {
                 client
+                    .admin()
                     .scale_internal_function(&ScaleFunctionRequest::new(
                         1,
                         "infer",
@@ -976,15 +987,17 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     // Provision two tenants with distinct API keys.
     let mut t10 = CreateTenantRequest::new(10);
     t10.name = Some("fn-tenant-a".to_owned());
-    admin.create_tenant(&t10).unwrap();
+    admin.admin().create_tenant(&t10).unwrap();
     let mut t20 = CreateTenantRequest::new(20);
     t20.name = Some("fn-tenant-b".to_owned());
-    admin.create_tenant(&t20).unwrap();
+    admin.admin().create_tenant(&t20).unwrap();
     let key_a = admin
+        .admin()
         .issue_tenant_key(10, Some("k-a"), None)
         .unwrap()
         .api_key;
     let key_b = admin
+        .admin()
         .issue_tenant_key(20, Some("k-b"), None)
         .unwrap()
         .api_key;
@@ -997,13 +1010,18 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
         Some(401)
     );
     assert_eq!(
-        unauth.list_internal_functions().unwrap_err().status_code(),
+        unauth
+            .admin()
+            .list_internal_functions()
+            .unwrap_err()
+            .status_code(),
         Some(401)
     );
 
     // Non-admin /v1/internal/functions -> 403.
     assert_eq!(
         tenant_a
+            .admin()
             .list_internal_functions()
             .unwrap_err()
             .status_code(),
@@ -1074,6 +1092,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     };
     assert_eq!(
         tenant_a
+            .admin()
             .scale_internal_function(&ScaleFunctionRequest::new(
                 10,
                 "infer",
@@ -1087,6 +1106,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     );
     // Admin /v1/internal/functions/scale with desired=0 records the queue sample.
     let scaled = admin
+        .admin()
         .scale_internal_function(&ScaleFunctionRequest::new(
             10,
             "infer",
@@ -1183,7 +1203,10 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
             .deleted
     );
 
-    let internal = admin.list_internal_functions().expect("internal functions");
+    let internal = admin
+        .admin()
+        .list_internal_functions()
+        .expect("internal functions");
     assert_eq!(internal.functions.len(), 4);
 
     assert!(admin.delete_function("bare-fn", Some(0)).unwrap().deleted);
@@ -1258,7 +1281,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     assert_eq!(patched.revisions.as_ref().unwrap().len(), 2);
 
     // Internal discovery now reports current revision first, then draining revisions ascending.
-    let internal_after_v2 = admin.list_internal_functions().unwrap();
+    let internal_after_v2 = admin.admin().list_internal_functions().unwrap();
     let infer_rows: Vec<_> = internal_after_v2
         .functions
         .iter()
@@ -1331,15 +1354,17 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
 
     let mut t30 = CreateTenantRequest::new(30);
     t30.name = Some("cron-tenant-a".to_owned());
-    admin.create_tenant(&t30).unwrap();
+    admin.admin().create_tenant(&t30).unwrap();
     let mut t40 = CreateTenantRequest::new(40);
     t40.name = Some("cron-tenant-b".to_owned());
-    admin.create_tenant(&t40).unwrap();
+    admin.admin().create_tenant(&t40).unwrap();
     let key_a = admin
+        .admin()
         .issue_tenant_key(30, Some("k-a"), None)
         .unwrap()
         .api_key;
     let key_b = admin
+        .admin()
         .issue_tenant_key(40, Some("k-b"), None)
         .unwrap()
         .api_key;
@@ -1353,6 +1378,7 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
     );
     assert_eq!(
         unauth
+            .admin()
             .list_internal_cron_triggers(None)
             .unwrap_err()
             .status_code(),
@@ -1362,6 +1388,7 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
     // Non-admin /v1/internal/triggers/cron -> 403.
     assert_eq!(
         tenant_a
+            .admin()
             .list_internal_cron_triggers(None)
             .unwrap_err()
             .status_code(),
@@ -1437,9 +1464,9 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
     assert!(created_b.cancel_existing_run);
 
     // Admin sees both via /v1/internal/triggers/cron and can filter by tenant_id.
-    let all_internal = admin.list_internal_cron_triggers(None).unwrap();
+    let all_internal = admin.admin().list_internal_cron_triggers(None).unwrap();
     assert_eq!(all_internal.triggers.len(), 2);
-    let filtered_internal = admin.list_internal_cron_triggers(Some(40)).unwrap();
+    let filtered_internal = admin.admin().list_internal_cron_triggers(Some(40)).unwrap();
     assert_eq!(filtered_internal.triggers.len(), 1);
     assert_eq!(filtered_internal.triggers[0].tenant_id, 40);
 
