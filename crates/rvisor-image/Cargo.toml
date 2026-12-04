@@ -19,6 +19,7 @@ tar = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]
+rotary-sha256 = { workspace = true }
 rustix = { workspace = true, features = ["time"] }
 rvisor-worker-pager = { workspace = true }
 zstd = { workspace = true }
@@ -40,4 +41,8 @@ harness = false
 
 [[bench]]
 name = "ingest_memory"
+harness = false
+
+[[bench]]
+name = "ingest_dedup"
 harness = false

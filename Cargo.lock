@@ -1088,6 +1088,7 @@ version = "0.1.0"
 dependencies = [
  "crc32c",
  "flate2",
+ "rotary-sha256",
  "rustix",
  "rustls",
  "rvisor-blob",
