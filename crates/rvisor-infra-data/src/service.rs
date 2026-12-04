@@ -479,6 +479,8 @@ fn apply_or_abort<R>(target: impl FnOnce() -> String, apply: impl FnOnce() -> R)
     })
 }
 
+const APPLY_STARTED: u64 = 1 << 32;
+
 /// Per-object ordered post-sync apply queue enabling local WAL group-commit and Raft pipelining
 /// across concurrent threads on the SAME object while strictly guaranteeing:
 /// 1. In-memory state is NEVER mutated before commit/fdatasync succeeds, AND
@@ -487,6 +489,10 @@ struct DurableApplyQueue {
     registry: Weak<ApplyQueues>,
     inner: Mutex<ApplyQueueInner>,
     pending_count: AtomicUsize,
+    /// Durable applies on this object: the number running in the low half, the number ever
+    /// started above it. Not decremented on unwind so an aborting apply stays visible to
+    /// exporters until `apply_or_abort` aborts the process.
+    apply_state: AtomicU64,
     object_id: u64,
     /// A slot was refused before append and slots made under its generation may remain.
     refused: AtomicBool,
@@ -506,6 +512,7 @@ impl DurableApplyQueue {
                 watched: false,
             }),
             pending_count: AtomicUsize::new(0),
+            apply_state: AtomicU64::new(0),
             object_id,
             refused: AtomicBool::new(false),
             cv: Condvar::new(),
@@ -517,6 +524,25 @@ impl DurableApplyQueue {
         self.pending_count.load(Ordering::Acquire)
     }
 
+    /// `None` while a durable apply on this object is in flight or unwinding. An export is whole
+    /// if it reads the same mark before and after reading this object's state.
+    #[inline]
+    fn apply_mark(&self) -> Option<u64> {
+        let mark = self.apply_state.load(Ordering::Acquire);
+        mark.is_multiple_of(APPLY_STARTED).then_some(mark)
+    }
+
+    #[inline]
+    fn apply_started(&self) {
+        self.apply_state
+            .fetch_add(APPLY_STARTED | 1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn apply_finished(&self) {
+        self.apply_state.fetch_sub(1, Ordering::AcqRel);
+    }
+
     fn last_order_key(&self) -> Option<u64> {
         if self.pending_count() == 0 {
             return None;
@@ -526,7 +552,16 @@ impl DurableApplyQueue {
     }
 
     fn apply<R>(&self, f: impl FnOnce() -> R) -> R {
-        apply_or_abort(|| format!("object {}", self.object_id), f)
+        apply_or_abort(
+            || format!("object {}", self.object_id),
+            || {
+                self.apply_started();
+                let res = f();
+                // Not a drop guard: an apply that unwinds stays counted until the abort.
+                self.apply_finished();
+                res
+            },
+        )
     }
 
     /// The generation a new slot is made under, and whether it has a predecessor to depend on.
@@ -867,6 +902,7 @@ impl ApplyQueues {
         mark.is_multiple_of(PARKED_APPLY_STARTED).then_some(mark)
     }
 
+    #[cfg(test)]
     fn collect_deltas<T>(&self, collect: impl FnOnce() -> T) -> Option<T> {
         let mark = self.parked_apply_mark()?;
         let deltas = collect();
@@ -875,6 +911,22 @@ impl ApplyQueues {
             pause();
         }
         (self.parked_apply_mark() == Some(mark)).then_some(deltas)
+    }
+
+    fn collect_deltas_for<T>(
+        &self,
+        queue: &DurableApplyQueue,
+        collect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let parked_mark = self.parked_apply_mark()?;
+        let entry_mark = queue.apply_mark()?;
+        let deltas = collect();
+        #[cfg(test)]
+        if let Some(pause) = parked_export::AFTER_COLLECT.take() {
+            pause();
+        }
+        (self.parked_apply_mark() == Some(parked_mark) && queue.apply_mark() == Some(entry_mark))
+            .then_some(deltas)
     }
 
     fn parked_apply_started(&self) {
@@ -2911,12 +2963,15 @@ impl DataService {
                             deltas,
                         )
                     };
-                    let Some(dirty) = self.apply_queues.collect_deltas(|| {
-                        dict.has_dirty_deltas()
-                            .then(|| dict.export_dirty_deltas_with_gen(&self.spiller).ok())
-                            .flatten()
-                            .filter(|(_, deltas)| !deltas.is_empty())
-                    }) else {
+                    let Some(dirty) =
+                        self.apply_queues
+                            .collect_deltas_for(&entry.pending_applies, || {
+                                dict.has_dirty_deltas()
+                                    .then(|| dict.export_dirty_deltas_with_gen(&self.spiller).ok())
+                                    .flatten()
+                                    .filter(|(_, deltas)| !deltas.is_empty())
+                            })
+                    else {
                         deferred = true;
                         continue;
                     };
@@ -2927,7 +2982,9 @@ impl DataService {
                     if !recovering_peers.is_empty() {
                         let Some(full) = self
                             .apply_queues
-                            .collect_deltas(|| dict.export_deltas(true, false, &self.spiller).ok())
+                            .collect_deltas_for(&entry.pending_applies, || {
+                                dict.export_deltas(true, false, &self.spiller).ok()
+                            })
                         else {
                             deferred = true;
                             continue;
@@ -2949,12 +3006,15 @@ impl DataService {
                             slots,
                         )
                     };
-                    let Some(dirty) = self.apply_queues.collect_deltas(|| {
-                        counter
-                            .is_dirty()
-                            .then(|| counter.export_delta_with_gen())
-                            .filter(|(_, slots)| !slots.is_empty())
-                    }) else {
+                    let Some(dirty) =
+                        self.apply_queues
+                            .collect_deltas_for(&entry.pending_applies, || {
+                                counter
+                                    .is_dirty()
+                                    .then(|| counter.export_delta_with_gen())
+                                    .filter(|(_, slots)| !slots.is_empty())
+                            })
+                    else {
                         deferred = true;
                         continue;
                     };
@@ -2965,7 +3025,9 @@ impl DataService {
                     if !recovering_peers.is_empty() {
                         let Some(full) = self
                             .apply_queues
-                            .collect_deltas(|| counter.export_delta(false))
+                            .collect_deltas_for(&entry.pending_applies, || {
+                                counter.export_delta(false)
+                            })
                         else {
                             deferred = true;
                             continue;
@@ -3666,6 +3728,10 @@ impl DataService {
             Ok(raft_idx) => {
                 if self.log.is_replicated() && raft_idx > 0 {
                     self.set_applied_index(raft_idx);
+                }
+                #[cfg(test)]
+                if let Some(capture) = parked_export::BEFORE_ADD.take() {
+                    capture();
                 }
                 if !result_cell.0.load(Ordering::Acquire) {
                     let drained = if let Some(synced_tok) = self.log.synced_token() {
@@ -8647,10 +8713,6 @@ impl DataService {
                         let PrimitiveBody::Counter(ref c) = entry_clone.body else {
                             unreachable!();
                         };
-                        #[cfg(test)]
-                        if let Some(capture) = parked_export::BEFORE_ADD.take() {
-                            capture();
-                        }
                         c.add(delta)
                     },
                 )?;
@@ -8924,27 +8986,30 @@ impl DataService {
                     w.write_u64(plan.ttl_ms);
                     w.write_u64(plan.now_ms);
                     self.commit_wal_bytes(w.as_slice())?;
-                    let granted = lock.commit_acquire(holder_id, plan)?;
-                    self.reaper.register_leader(&entry);
-                    if let Some(sid) = holder_session_id
-                        && let Err(err) = self
-                            .sessions
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .attach_lock(
-                                sid,
-                                object_id,
-                                holder_id.to_owned(),
+                    let granted = entry.pending_applies.apply(|| {
+                        let granted = lock.commit_acquire(holder_id, plan)?;
+                        self.reaper.register_leader(&entry);
+                        if let Some(sid) = holder_session_id
+                            && let Err(err) = self
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .attach_lock(
+                                    sid,
+                                    object_id,
+                                    holder_id.to_owned(),
+                                    granted.fencing_token,
+                                )
+                        {
+                            lock.force_release_holder(
+                                holder_id,
                                 granted.fencing_token,
-                            )
-                    {
-                        lock.force_release_holder(
-                            holder_id,
-                            granted.fencing_token,
-                            self.clock.now_ms(),
-                        );
-                        return Err(err);
-                    }
+                                self.clock.now_ms(),
+                            );
+                            return Err(err);
+                        }
+                        Ok(granted)
+                    })?;
                     break granted;
                 }
                 Err(contended @ DataError::LockContended { .. })
@@ -9023,15 +9088,18 @@ impl DataService {
         w.write_u64(fencing_token);
         w.write_u64(now_ms);
         self.commit_wal_bytes(w.as_slice())?;
-        let remaining_depth = lock.commit_release(holder_id, fencing_token, now_ms)?;
-        if remaining_depth == 0
-            && let Some(sid) = holder_session_id
-        {
-            self.sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .detach_lock(sid, object_id, holder_id);
-        }
+        let remaining_depth = entry.pending_applies.apply(|| {
+            let remaining_depth = lock.commit_release(holder_id, fencing_token, now_ms)?;
+            if remaining_depth == 0
+                && let Some(sid) = holder_session_id
+            {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .detach_lock(sid, object_id, holder_id);
+            }
+            Ok::<_, DataError>(remaining_depth)
+        })?;
 
         out.write_u32(remaining_depth);
         Ok(())
@@ -9086,7 +9154,9 @@ impl DataService {
         w.write_u64(plan.ttl_ms);
         w.write_u64(plan.now_ms);
         self.commit_wal_bytes(w.as_slice())?;
-        let resp = lock.commit_renew(holder_id, plan)?;
+        let resp = entry
+            .pending_applies
+            .apply(|| lock.commit_renew(holder_id, plan))?;
 
         out.write_u64(resp.fencing_token);
         out.write_u64(resp.expires_at_ms);
@@ -9179,7 +9249,9 @@ impl DataService {
         self.spiller
             .encode_wal_value(&stored, self.inline_wal_values(), &mut w)?;
         self.commit_wal_bytes(w.as_slice())?;
-        fut.commit_resolve(resolved_at_ms, is_error, error_code, stored);
+        entry
+            .pending_applies
+            .apply(|| fut.commit_resolve(resolved_at_ms, is_error, error_code, stored));
 
         out.write_u64(resolved_at_ms);
         Ok(())
@@ -9283,7 +9355,10 @@ impl DataService {
                     w.write_str(subscriber_id);
                     w.write_u64(delivery_id);
                     self.commit_wal_bytes(w.as_slice())?;
-                    if let Err(err) = fut.commit_subscriber(subscriber_id.to_owned(), delivery_id) {
+                    if let Err(err) = entry
+                        .pending_applies
+                        .apply(|| fut.commit_subscriber(subscriber_id.to_owned(), delivery_id))
+                    {
                         // Exhausted subscriber ID: deterministic post-commit rejection with no
                         // registration effect.
                         PROPOSED.set(false);
@@ -9365,7 +9440,9 @@ impl DataService {
             w.write_u64(object_id);
             w.write_u64(delivery_id);
             self.commit_wal_bytes(w.as_slice())?;
-            fut.ack_notification(delivery_id)
+            entry
+                .pending_applies
+                .apply(|| fut.ack_notification(delivery_id))
         } else {
             OBSERVED.set(true);
             false
@@ -9665,7 +9742,14 @@ impl DataService {
 
         let mut estimated_capacity = 40usize; // header(36) + crc32c(4)
         let mut entries = Vec::with_capacity(live_entries.len());
+        let mut entry_marks = Vec::with_capacity(live_entries.len());
         for entry in live_entries {
+            let Some(entry_mark) = entry.pending_applies.apply_mark() else {
+                self.apply_queues.snapshot_mark()?;
+                return Err(DataError::Timeout(
+                    "snapshot deferred for an in-flight apply".into(),
+                ));
+            };
             let (body, body_est) = match &entry.body {
                 PrimitiveBody::Ring(ring) => {
                     let frozen = ring.capture_snapshot();
@@ -9698,6 +9782,16 @@ impl DataService {
                     (FrozenPrimitiveBody::Future(frozen), est)
                 }
             };
+            if entry.pending_applies.apply_mark() != Some(entry_mark) {
+                if self.apply_queues.snapshot_mark()? != mark {
+                    return Err(DataError::Timeout(
+                        "a parked apply or a restore overlapped the snapshot capture".into(),
+                    ));
+                }
+                return Err(DataError::Timeout(
+                    "snapshot deferred for an in-flight apply".into(),
+                ));
+            }
             estimated_capacity = estimated_capacity
                 .saturating_add(28)
                 .saturating_add(entry.create_params.encoded_len())
@@ -9709,6 +9803,7 @@ impl DataService {
                 session_id: entry.meta.session_id,
                 standalone_expires_at_ms: entry.meta.standalone_expires_at_ms.unwrap_or(0),
             });
+            entry_marks.push((entry, entry_mark));
             #[cfg(test)]
             if let Some(pause) = parked_export::AFTER_CAPTURE_ENTRY.take() {
                 pause();
@@ -9751,6 +9846,13 @@ impl DataService {
             return Err(DataError::Timeout(
                 "a parked apply or a restore overlapped the snapshot capture".into(),
             ));
+        }
+        for (entry, entry_mark) in &entry_marks {
+            if entry.pending_applies.apply_mark() != Some(*entry_mark) {
+                return Err(DataError::Timeout(
+                    "snapshot deferred for an in-flight apply".into(),
+                ));
+            }
         }
         if last_applied_index < parked_index {
             return Err(DataError::Timeout(
@@ -11073,6 +11175,10 @@ mod abandoned;
 #[cfg(test)]
 #[path = "../tests/schedules/parked_export.rs"]
 pub(crate) mod parked_export;
+
+#[cfg(test)]
+#[path = "../tests/schedules/export_boundary.rs"]
+mod export_boundary;
 
 #[cfg(test)]
 #[path = "../tests/schedules/zero_wait.rs"]
