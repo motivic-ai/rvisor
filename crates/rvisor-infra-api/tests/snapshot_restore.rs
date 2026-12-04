@@ -3657,3 +3657,69 @@ fn mock_worker_survives_stray_non_worker_connections() {
     assert_eq!(status, 201, "{body}");
     assert_eq!(stack.worker.snapshots.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn http_resume_preserves_environment_id_and_mesh_ids() {
+    let stack = Stack::start();
+    let mesh_a = rvisor_protocol::MESH_ID_BIT | 17;
+    let mesh_b = rvisor_protocol::MESH_ID_BIT | 99;
+    let create_req = rvisor_protocol::JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: rvisor_protocol::BlobTag::new(
+            rvisor_protocol::HashAlgorithm::Sha256Leaf,
+            rvisor_protocol::BlobClass::Index,
+        ),
+        kind: rvisor_protocol::JobKind::Sandbox,
+        runtime: rvisor_protocol::JobRuntime::Rvisor,
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
+        shape_class: 0,
+        tenant_id: 0,
+        request_id: [0xD1; 16],
+        manifest_digest: [0; 32],
+        spec_digest: [0xAB; 32],
+        cpu_millis: 500,
+        memory_mib: 256,
+        deadline_unix_ms: 4_000_000_000_000,
+        flags: rvisor_protocol::CreateFlags::new(
+            rvisor_protocol::CreateMode::Create,
+            rvisor_protocol::JobTier::OnDemand,
+            rvisor_protocol::PreemptionOutcome::Move,
+            false,
+        ),
+        policy_id: 0,
+        affinity_hint: rvisor_protocol::AffinityHint::default(),
+        job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
+        environment_id: 23,
+        mesh_ids: [mesh_a, mesh_b, 0, 0],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
+    };
+    let id = stack
+        .log
+        .append_create(None, create_req, 1_000)
+        .expect("append create with env/meshes")
+        .job_id;
+    stack.run(id, 1);
+
+    let (stop_status, stop_body) = stack.post(
+        &format!("/v1/sandboxes/{id}/snapshot"),
+        r#"{"mode":"stop"}"#,
+    );
+    assert_eq!(stop_status, 200, "{stop_body}");
+
+    let (resume_status, resume_body) = stack.post(
+        "/v1/sandboxes",
+        &resume_body(id, "000000000000000000000000000000d2"),
+    );
+    assert_eq!(resume_status, 201, "{resume_body}");
+
+    let queried = stack.log.query_job(id);
+    let resumed_req = queried
+        .create_request
+        .expect("resumed job must retain create_request");
+    assert_eq!(resumed_req.environment_id, 23);
+    assert_eq!(resumed_req.mesh_ids, [mesh_a, mesh_b, 0, 0]);
+}

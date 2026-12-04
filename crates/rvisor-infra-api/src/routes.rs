@@ -3792,8 +3792,9 @@ impl ResumeTarget {
         self.stopped && self.last_snapshot.is_none() && req.manifest_digest == [0; 32]
     }
 
-    /// A resume keeps the job's owner, kind, tier and limits, and asks the scheduler for the
-    /// worker it last ran on first (then that worker's AZ, then its region).
+    /// A resume keeps the job's owner, kind, tier, limits, environment and mesh memberships,
+    /// and asks the scheduler for the worker it last ran on first (then that worker's AZ, then
+    /// its region).
     pub(crate) fn apply(
         &self,
         mut req: JobCreateRequest,
@@ -3828,6 +3829,8 @@ impl ResumeTarget {
             },
             batch_start_deadline_unix_ms: prev.batch_start_deadline_unix_ms,
             expected_incarnation: self.incarnation,
+            environment_id: prev.environment_id,
+            mesh_ids: prev.mesh_ids,
             ..req
         })
     }
@@ -4763,5 +4766,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn resume_target_apply_preserves_environment_and_mesh_ids() {
+        let mesh_a = rvisor_protocol::MESH_ID_BIT | 11;
+        let mesh_b = rvisor_protocol::MESH_ID_BIT | 42;
+        let prev = JobCreateRequest {
+            record_version: rvisor_protocol::RECORD_VERSION,
+            blob_tag: rvisor_protocol::BlobTag::default(),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
+            shape_class: 0,
+            tenant_id: 77,
+            request_id: [0x11; 16],
+            manifest_digest: [0; 32],
+            spec_digest: [0xAA; 32],
+            cpu_millis: 500,
+            memory_mib: 256,
+            deadline_unix_ms: 60_000,
+            flags: rvisor_protocol::CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                rvisor_protocol::PreemptionOutcome::Move,
+                false,
+            ),
+            policy_id: 3,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+            environment_id: 19,
+            mesh_ids: [mesh_a, mesh_b, 0, 0],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
+        };
+        let target = ResumeTarget {
+            prev,
+            remembered_worker: 5,
+            incarnation: 1,
+            stopped: true,
+            last_snapshot: Some([0xBB; 32]),
+        };
+        let incoming = JobCreateRequest {
+            request_id: [0x22; 16],
+            job_id: JobId::new(0, 9),
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            ..prev
+        };
+        let applied = target.apply(incoming).expect("apply resume");
+        assert_eq!(applied.environment_id, 19);
+        assert_eq!(applied.mesh_ids, [mesh_a, mesh_b, 0, 0]);
+        assert_eq!(applied.manifest_digest, [0xBB; 32]);
+        assert_eq!(applied.affinity_hint.worker_id, 5);
+        assert_eq!(applied.expected_incarnation, 1);
     }
 }
