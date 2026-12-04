@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::drain_control::DrainControl;
 use crate::gpu_broker::GpuBrokerManager;
 use crate::hooks::{GpuScrubAdapter, JobLifecycleHook, SnapshotCommittedHook, SpecValidatorHook};
 use crate::net::NetConfig;
@@ -134,6 +135,12 @@ pub struct WorkerConfig {
     /// Optional Unix domain socket path for side-by-side live worker handover
     /// (`--upgrade-handover-sock`).
     pub upgrade_handover_sock: Option<PathBuf>,
+    /// Optional local admin Unix domain socket (`--drain-sock`, mode `0600`) for
+    /// runtime graceful drain / uncordon commands.
+    pub drain_sock: Option<PathBuf>,
+    /// Optional shared [`DrainControl`] state handle (overrides creating a fresh
+    /// controller in `worker::run`, useful for programmatic embedding and tests).
+    pub drain_control: Option<Arc<DrainControl>>,
     /// Optional admission-time spec validator invoked before reserving capacity
     /// or spawning a warden. When `None`, `worker::run` installs a read-only
     /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
@@ -194,6 +201,8 @@ impl fmt::Debug for WorkerConfig {
             .field("vivid", &self.vivid)
             .field("tls", &self.tls)
             .field("upgrade_handover_sock", &self.upgrade_handover_sock)
+            .field("drain_sock", &self.drain_sock)
+            .field("drain_control", &self.drain_control)
             .field(
                 "spec_validator",
                 &self.spec_validator.as_ref().map(|_| CustomHookDebug),
@@ -255,6 +264,8 @@ impl PartialEq for WorkerConfig {
             && self.vivid == other.vivid
             && self.tls == other.tls
             && self.upgrade_handover_sock == other.upgrade_handover_sock
+            && self.drain_sock == other.drain_sock
+            && opt_arc_ptr_eq(&self.drain_control, &other.drain_control)
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
                 &self.snapshot_committed_hook,
@@ -351,6 +362,18 @@ impl WorkerConfig {
     /// Configure the live-upgrade handover Unix domain socket (`--upgrade-handover-sock`).
     pub fn with_upgrade_handover_sock(mut self, path: impl Into<PathBuf>) -> Self {
         self.upgrade_handover_sock = Some(path.into());
+        self
+    }
+
+    /// Configure the local admin drain/uncordon Unix domain socket (`--drain-sock`).
+    pub fn with_drain_sock(mut self, path: impl Into<PathBuf>) -> Self {
+        self.drain_sock = Some(path.into());
+        self
+    }
+
+    /// Inject a shared [`DrainControl`] handle for programmatic drain/uncordon control.
+    pub fn with_drain_control(mut self, control: Arc<DrainControl>) -> Self {
+        self.drain_control = Some(control);
         self
     }
 

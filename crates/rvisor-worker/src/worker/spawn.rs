@@ -180,7 +180,7 @@ pub(super) fn process_single_spawn_item(
                 &item,
             )? {
                 Some(resolved)
-            } else if item.deadline_unix_ms <= now_ms || state.draining {
+            } else if item.deadline_unix_ms <= now_ms || shared.is_draining(&state) {
                 let reason = if item.deadline_unix_ms <= now_ms {
                     RefusalReason::Tombstoned
                 } else {
@@ -348,7 +348,7 @@ pub(super) fn admit_fresh_item(
     // re-executing a finished attempt.
     let refusal = if item.deadline_unix_ms <= now_ms {
         Some(RefusalReason::Tombstoned)
-    } else if state.draining || state.shutdown {
+    } else if shared.is_draining(state) || state.shutdown {
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)

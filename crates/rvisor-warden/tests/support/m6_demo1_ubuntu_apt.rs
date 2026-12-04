@@ -733,6 +733,8 @@ impl Worker {
             gpu_broker_uid: None,
             gpu_broker_gid: None,
             nvidia_driver_layer: None,
+            drain_sock: None,
+            drain_control: None,
             job_lifecycle_hooks: Vec::new(),
             gpu_broker_manager: None,
             gpu_scrub_adapter: None,

@@ -204,6 +204,7 @@ pub(super) fn make_test_shared(
         job_lifecycle_hooks: Vec::new(),
         gpu_broker: None,
         hooks: WorkerHooks::default_for_gpu_count(0),
+        drain_control: Arc::new(crate::drain_control::DrainControl::new()),
         state: Mutex::new(state),
         outbox_cv: Condvar::new(),
         outbox_ack_cv: Condvar::new(),

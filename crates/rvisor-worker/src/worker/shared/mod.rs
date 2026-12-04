@@ -21,6 +21,7 @@ use rvisor_protocol::{
 use crate::bare;
 use crate::cgroup::{CgroupSeriesFds, CgroupSeriesSample, CgroupV2Hook, SERIES_READ_BUF_LEN};
 use crate::console::{Console, ConsoleHub};
+use crate::drain_control::DrainControl;
 use crate::exposure::SnapshotBackend;
 use crate::gpu_broker::GpuBrokerManager;
 use crate::hooks::{
@@ -65,6 +66,7 @@ pub struct WorkerShared {
     pub(super) job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
     pub(super) gpu_broker: Option<Arc<GpuBrokerManager>>,
     pub(super) hooks: WorkerHooks,
+    pub(super) drain_control: Arc<DrainControl>,
     pub(super) state: Mutex<WorkerState>,
     pub(super) outbox_cv: Condvar,
     pub(super) outbox_ack_cv: Condvar,
@@ -479,6 +481,12 @@ impl WorkerShared {
         }
     }
 
+    /// Returns `true` when either the worker's internal drain state (shutdown/reclaim)
+    /// or the runtime [`DrainControl`] admin switch is currently draining.
+    pub(super) fn is_draining(&self, state: &WorkerState) -> bool {
+        state.draining || self.drain_control.is_draining()
+    }
+
     pub(super) fn build_telemetry_snapshot(&self, now: Instant) -> rvisor_protocol::TelemetryBatch {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         build_telemetry_batch(&TelemetrySnapshotInput {
@@ -491,7 +499,7 @@ impl WorkerShared {
             used_memory_mib: state.used_memory_mib,
             active_jobs: state.sandboxes.len(),
             pending_exits: state.exit_outbox.len(),
-            draining: state.draining || state.self_fenced,
+            draining: self.is_draining(&state) || state.self_fenced,
             drain_deadline: state.drain_deadline,
             reclaim_notice_received: state.reclaim_notice_received,
             reclaim_deadline: state.reclaim_deadline,

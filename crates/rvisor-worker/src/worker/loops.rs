@@ -146,7 +146,7 @@ pub(super) fn run_lease_monitor(shared: Arc<WorkerShared>, cp_writer: Arc<FrameW
                         let req = LeaseRenewRequest {
                             worker_id: state.worker_id,
                             current_lease_term: state.lease_term,
-                            draining: state.draining,
+                            draining: shared.is_draining(&state),
                             drain_until_ms: remaining_ms(state.drain_deadline, now),
                         };
                         Action::SendRenew(corr, req)

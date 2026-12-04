@@ -349,6 +349,8 @@ pub fn worker_config(
         vivid: None,
         tls: None,
         upgrade_handover_sock: None,
+        drain_sock: None,
+        drain_control: None,
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,

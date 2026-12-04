@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::net::{EgressUplinkMode, NetConfig};
 
+use super::toml_config::{DEFAULT_TOML_TRUST_DOMAIN, derive_locality_id, load_worker_toml};
 use super::{CliAction, Personality, VividConfig, WorkerConfig, WorkerTlsConfig};
 
 /// Parse `argv[0]` and argument vector into a [`CliAction`].
@@ -67,17 +68,35 @@ where
 }
 
 pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
-    let mut control_plane: Option<String> = None;
-    let mut listen: Option<String> = None;
-    let mut blob_dir: Option<PathBuf> = None;
-    let mut journal_dir: Option<PathBuf> = None;
-    let mut warden_bin: Option<PathBuf> = None;
-    let mut identity: Option<String> = None;
-    let mut reclaimable = false;
+    let toml_cfg = extract_config_path(args)?
+        .map(|path| load_worker_toml(&path))
+        .transpose()?;
+
+    let mut control_plane: Option<String> = toml_cfg
+        .as_ref()
+        .and_then(|t| t.control_plane.scheduler_addr.clone());
+    let mut listen: Option<String> = toml_cfg
+        .as_ref()
+        .and_then(|t| t.worker.listen.clone().or_else(|| t.private_addr.clone()));
+    let mut blob_dir: Option<PathBuf> = toml_cfg.as_ref().and_then(|t| t.worker.blob_dir.clone());
+    let mut journal_dir: Option<PathBuf> =
+        toml_cfg.as_ref().and_then(|t| t.worker.journal_dir.clone());
+    let mut warden_bin: Option<PathBuf> =
+        toml_cfg.as_ref().and_then(|t| t.worker.warden_bin.clone());
+    let mut identity: Option<String> = toml_cfg.as_ref().and_then(|t| t.worker.identity.clone());
+    let mut reclaimable = toml_cfg.as_ref().and_then(|t| t.spot).unwrap_or(false);
     let mut reclaim_notice_ms: u32 = 0;
     let mut addr_file: Option<PathBuf> = None;
-    let mut region_id: u16 = 0;
-    let mut az_id: u16 = 0;
+    let mut region_id: u16 = toml_cfg
+        .as_ref()
+        .and_then(|t| t.region.as_deref())
+        .map(derive_locality_id)
+        .unwrap_or(0);
+    let mut az_id: u16 = toml_cfg
+        .as_ref()
+        .and_then(|t| t.az.as_deref())
+        .map(derive_locality_id)
+        .unwrap_or(0);
     let mut vpc_id: u32 = 0;
     let mut imds_endpoint: Option<String> = None;
     let mut imds_poll_interval_ms: u64 = crate::imds::DEFAULT_IMDS_POLL_INTERVAL_MS;
@@ -106,13 +125,23 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
     let mut net = false;
     let mut net_tunnel_bind_set = false;
     let mut net_config = NetConfig::default();
-    let mut tls_cert: Option<PathBuf> = None;
-    let mut tls_key: Option<PathBuf> = None;
-    let mut tls_trust_bundle: Option<PathBuf> = None;
-    let mut tls_trust_domain: Option<String> = None;
+    let mut tls_cert: Option<PathBuf> = toml_cfg.as_ref().and_then(|t| t.svid.cert_path.clone());
+    let mut tls_key: Option<PathBuf> = toml_cfg.as_ref().and_then(|t| t.svid.key_path.clone());
+    let mut tls_trust_bundle: Option<PathBuf> = toml_cfg
+        .as_ref()
+        .and_then(|t| t.svid.trust_bundle_path.clone());
+    let mut tls_trust_domain: Option<String> = toml_cfg.as_ref().and_then(|t| {
+        t.worker
+            .trust_domain
+            .clone()
+            .or_else(|| t.svid.trust_domain.clone())
+    });
+    let toml_has_svid_paths = tls_cert.is_some() && tls_key.is_some() && tls_trust_bundle.is_some();
     let mut tls_region: Option<String> = None;
-    let mut region_override: Option<String> = None;
+    let mut region_override: Option<String> = toml_cfg.as_ref().and_then(|t| t.region.clone());
     let mut upgrade_handover_sock: Option<PathBuf> = None;
+    let mut drain_sock: Option<PathBuf> =
+        toml_cfg.as_ref().and_then(|t| t.worker.drain_sock.clone());
 
     let mut i = 0;
     while i < args.len() {
@@ -133,6 +162,10 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
         };
 
         match flag {
+            "--config" => {
+                // Already loaded in pass 1 to seed defaults; consume value here.
+                let _ = next_val("--config")?;
+            }
             "--control-plane" => control_plane = Some(next_val("--control-plane")?),
             "--listen" => listen = Some(next_val("--listen")?),
             "--blob-dir" => blob_dir = Some(PathBuf::from(next_val("--blob-dir")?)),
@@ -426,6 +459,13 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
                 }
                 upgrade_handover_sock = Some(PathBuf::from(raw));
             }
+            "--drain-sock" | "--drain-socket" => {
+                let raw = next_val(flag)?;
+                if raw.is_empty() {
+                    return Err(format!("{flag} path must not be empty"));
+                }
+                drain_sock = Some(PathBuf::from(raw));
+            }
             other => return Err(format!("unknown option `{other}` (run with --help)")),
         }
         i += 1;
@@ -487,6 +527,9 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
         return Err("--gpu-scrub-timeout-ms requires --gpu-scrub-command".into());
     }
 
+    if toml_has_svid_paths && tls_trust_domain.is_none() {
+        tls_trust_domain = Some(DEFAULT_TOML_TRUST_DOMAIN.to_owned());
+    }
     let any_tls = tls_cert.is_some()
         || tls_key.is_some()
         || tls_trust_bundle.is_some()
@@ -555,6 +598,8 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
         vivid,
         tls,
         upgrade_handover_sock,
+        drain_sock,
+        drain_control: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
@@ -563,6 +608,31 @@ pub(super) fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String>
     };
     config.validate_gpu_broker()?;
     Ok(config)
+}
+
+fn extract_config_path(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut found: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--config" {
+            i += 1;
+            let raw = args
+                .get(i)
+                .ok_or_else(|| "--config requires a value".to_owned())?;
+            if raw.is_empty() {
+                return Err("--config path must not be empty".into());
+            }
+            found = Some(PathBuf::from(raw));
+        } else if let Some(raw) = arg.strip_prefix("--config=") {
+            if raw.is_empty() {
+                return Err("--config path must not be empty".into());
+            }
+            found = Some(PathBuf::from(raw));
+        }
+        i += 1;
+    }
+    Ok(found)
 }
 
 fn parse_validated_net_addr(

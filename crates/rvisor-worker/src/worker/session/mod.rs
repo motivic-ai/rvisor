@@ -18,6 +18,9 @@ use rvisor_protocol::PROTOCOL_VERSION;
 
 use crate::cli::WorkerConfig;
 use crate::console::ConsoleHub;
+use crate::drain_control::DrainControl;
+#[cfg(unix)]
+use crate::drain_control::DrainControlServer;
 use crate::exposure::WardenSnapshotBackend;
 use crate::hooks::{ReadOnlyLocalDirSpecValidator, SpecValidatorHook, TlsSignerHook, WorkerHooks};
 use crate::imds::{ImdsConfig, ImdsEndpoint};
@@ -104,6 +107,17 @@ pub(super) fn run_with(
         .map(runtime_io::UpgradeHandoverEndpoint::bind)
         .transpose()?;
 
+    let drain_control = config
+        .drain_control
+        .clone()
+        .unwrap_or_else(|| Arc::new(DrainControl::new()));
+    #[cfg(unix)]
+    let _drain_server = config
+        .drain_sock
+        .clone()
+        .map(|sock| DrainControlServer::bind(sock, Arc::clone(&drain_control)))
+        .transpose()?;
+
     if let Some(ref addr_file) = config.addr_file {
         rvisor_common::fs::write_addr_file(addr_file, bound_addr)?;
     }
@@ -128,6 +142,7 @@ pub(super) fn run_with(
             mtls_runtime.as_ref(),
             #[cfg(unix)]
             handover_endpoint.as_ref(),
+            Arc::clone(&drain_control),
             &term_watcher,
             session_idx,
         );
@@ -183,6 +198,7 @@ fn run_session(
     peer_key: Option<PeerKey>,
     mtls_runtime: Option<&runtime_io::WorkerMtlsRuntime>,
     #[cfg(unix)] handover_endpoint: Option<&runtime_io::UpgradeHandoverEndpoint>,
+    drain_control: Arc<DrainControl>,
     term_watcher: &runtime_io::TermSignalWatcher,
     session_idx: u64,
 ) -> io::Result<SessionOutcome> {
@@ -389,6 +405,7 @@ fn run_session(
         job_lifecycle_hooks,
         gpu_broker,
         hooks,
+        drain_control: Arc::clone(&drain_control),
         state: Mutex::new(worker_state),
         outbox_cv: Condvar::new(),
         outbox_ack_cv: Condvar::new(),
@@ -413,6 +430,20 @@ fn run_session(
 
     for (job_id, attempt, epoch) in recovered.recovered_exits {
         shared.run_on_exit_committed_hooks(job_id, attempt, epoch);
+    }
+
+    {
+        let weak_shared = Arc::downgrade(&shared);
+        drain_control.on_change(move |_| {
+            if let Some(s) = weak_shared.upgrade() {
+                s.request_immediate_telemetry();
+                s.notify_lease_updated();
+            }
+        });
+        if drain_control.is_draining() {
+            shared.request_immediate_telemetry();
+            shared.notify_lease_updated();
+        }
     }
 
     let (cp_reader, cp_writer) = joined.cp_stream.split(negotiated_protocol_version)?;
