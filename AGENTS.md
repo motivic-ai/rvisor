@@ -4,7 +4,7 @@ rvisor is a Rust userspace Linux kernel per sandbox (the **warden**), paired wit
 
 ## Jobs and Sandboxes
 
-A **job** is the unit the control plane deals in: the API creates one, the log assigns it a `JobId`, the scheduler places it, a worker spawns it and reports its exit, and it has a tier: `on-demand` (`JobTier::OnDemand`, placed only on workers that cannot be reclaimed) or `spot` (`JobTier::Spot`, any worker, reclaimable ones preferred), or `batch` (`JobTier::Batch`, spot that may wait for low fleet utilization and starts as spot by its wall-clock `batch_start_deadline_unix_ms`; the API refuses it until batch scheduling lands). Records and worker calls are keyed by `job_id` and are the same for every kind of job (`JobKind`). A **sandbox** is the isolation boundary one warden provides, and the first kind of job. What isolates a job is its runtime, a byte of the create record (`JobRuntime`): `rvisor`, one sandbox under one warden, or `bare`, a plain process the worker supervises with no isolation, for the fleet operator's own services, which only the admin API key may create; or `vivid` (`JobRuntime::Vivid`), one virtual machine with a guest kernel of its own under one monitor process, which is reserved: the API refuses it as unsupported and the scheduler refuses to place it until the monitor lands. The function API creates one job per replica of a function pool (`JobKind::Function`). The scheduler places it like a sandbox, and workflow steps also run in these jobs. The spec blob for an image-build job (`JobKind::ImageBuild`) is an `ImageBuildSpec` from `rvisor-image`. The scheduler sends it to the worker as `SpawnSource::ImageBuild`, and the Linux worker executes it in its image-build personality. Image builds do not yet have an API submission route. A workflow run is currently an API record. Nothing creates a `JobKind::Workflow` job, and the scheduler refuses to place one. The generic create endpoint accepts only `JobKind::Sandbox` and rejects the other three kinds by name. Use "sandbox" for what a warden runs and for what a user of the SDK holds, and "job" in the log, the scheduler, the autoscaler and the worker protocol. The identifier is `JobId` / `job_id` on every surface, including the warden control messages and the HTTP API; only the noun varies. A type that only makes sense for one kind of job carries that kind in its name.
+A **job** is the unit the control plane deals in: the API creates one, the log assigns it a `JobId`, the scheduler places it, a worker spawns it and reports its exit, and it has a tier: `on-demand` (`JobTier::OnDemand`, placed only on workers that cannot be reclaimed), `spot` (`JobTier::Spot`, any worker, reclaimable ones preferred), or `batch` (`JobTier::Batch`, spot that may wait for low fleet utilization in the scheduler's `batch.rs` queue and starts as spot by its wall-clock `batch_start_deadline_unix_ms`; accepted by the API when `--enable-batch-tier` is enabled and refused otherwise). Records and worker calls are keyed by `job_id` and are the same for every kind of job (`JobKind`). A **sandbox** is the isolation boundary one warden provides, and the first kind of job. What isolates a job is its runtime, a byte of the create record (`JobRuntime`): `rvisor`, one sandbox under one warden; `bare`, a plain process the worker supervises with no isolation, for the fleet operator's own services, which only the admin API key may create; or `vivid` (`JobRuntime::Vivid`), one KVM virtual machine with a guest Linux kernel of its own under `rvisor-vivid-monitor` (`rvisor-vivid`) and `rvisor-vivid-agent` (`rvisor-guest`). The function API creates one job per replica of a function pool (`JobKind::Function`). The scheduler places it like a sandbox, and workflow steps also run in these jobs. The spec blob for an image-build job (`JobKind::ImageBuild`) is an `ImageBuildSpec` from `rvisor-image`, submitted through the API image-build routes (`POST /v1/builds` / `rvisor build`). The scheduler sends it to the worker as `SpawnSource::ImageBuild`, and the Linux worker executes it in its image-build personality. A workflow run is currently an API record. Nothing creates a `JobKind::Workflow` job, and the scheduler refuses to place one. The generic create endpoint accepts only `JobKind::Sandbox` and rejects the other three kinds by name. Use "sandbox" for what a warden runs and for what a user of the SDK holds, and "job" in the log, the scheduler, the autoscaler and the worker protocol. The identifier is `JobId` / `job_id` on every surface, including the warden control messages and the HTTP API; only the noun varies. A type that only makes sense for one kind of job carries that kind in its name.
 
 ## Core Engineering Rule
 
@@ -21,9 +21,12 @@ Use `cargo xtask` for every repository check:
 | `cargo xtask check` | Verifies repo rules (`#![forbid(unsafe_code)]` allowlist across crate roots, Rule 1/H1 dependency graph, Rule 5 workspace deps, toolchain alignment), runs `rustfmt --check`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets -- -D warnings`. |
 | `cargo xtask test <crate> [filter...]` | Runs `<crate>`'s unit tests **and** acceptance tests (`-- --include-ignored`). Builds gate fixtures automatically when needed. |
 | `cargo xtask linux-test <crate> [filter...]` | Runs `<crate>`'s tests (including acceptance tests) on Linux: natively on Linux hosts, or inside the `rvisor-dev:arm64` Docker container on macOS (`docker/dev.Dockerfile`, see `docker/README.md`). Pass `--unconfined` only when testing syscalls blocked by default Docker seccomp (`unshare`, `personality(ADDR_NO_RANDOMIZE)`). |
-| `cargo xtask fixtures [--arch arm64\|x86_64\|all] [--ubuntu] [--vivid] [--vivid-agent <path>]` | Builds the musl-static gate test binaries under `target/fixtures/<arch>-linux-musl/`. `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem. `--vivid` also builds the Vivid guest kernel and root filesystem under `target/fixtures/x86_64-vivid/` and `target/fixtures/arm64-vivid/`, with the guest agent binary at `<path>` in the root filesystem when `--vivid-agent` is given; no other command builds them, and the tests that boot one skip when it is absent. |
+| `cargo xtask fixtures [--arch arm64\|x86_64\|all] [--ubuntu] [--vivid] [--vivid-agent <path\|built>] [--vivid-initrd]` | Builds the musl-static gate test binaries under `target/fixtures/<arch>-linux-musl/`. `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem. `--vivid` also builds the Vivid guest kernel and root filesystem under `target/fixtures/x86_64-vivid/` and `target/fixtures/arm64-vivid/`, with the guest agent binary at `<path>` (or built from `rvisor-guest` when `built`) in the root filesystem when `--vivid-agent` is given; no other command builds them, and the tests that boot one skip when it is absent. |
 | `cargo xtask conform [args...]` | Runs the conformance harness (`rvisor-conformance`). |
 | `cargo xtask bench <name> [args...]` | Runs benchmarks and scoreboards (`rvisor-bench`) in `--release` mode, e.g. `cargo xtask bench join`. |
+| `cargo xtask local-stack [args...]` | Launches a local control plane and worker stack (`rvisor local up`). |
+| `cargo xtask e2e [args...]` | Runs the Python SDK and bench unit tests plus `e2e/run_e2e.py`. |
+| `cargo xtask gpu-checkpoint [args...]` | Builds and audits `rvisor-gpu-checkpoint` inside the pinned `GLIBC_2.28` container (`docker/gpu-checkpoint.Dockerfile`). |
 
 Default `cargo test --workspace` runs unit and contract tests and skips unimplemented acceptance tests (marked `#[ignore]`) so `main` stays green.
 
@@ -31,7 +34,7 @@ If a compiler or test process is killed for lack of memory (`SIGKILL` / exit 137
 
 ## Repository Rules
 
-1. **Crate map and dependency order:** Crate names and tiers are fixed in the root `Cargo.toml`. Do not add new workspace crates without approval. The kernel tier is a strict DAG in this order (a crate may depend only on crates above it):
+1. **Crate map and dependency order:** Crate names and tiers are fixed in the root `Cargo.toml` (plus the owner-approved lightweight `#![forbid(unsafe_code)]` shared leaf crate `rvisor-common` introduced in Wave 2A for shared utilities so `rvisor-protocol` stays strictly wire contracts). Do not add other new workspace crates without approval. The kernel tier is a strict DAG in this order (a crate may depend only on crates above it):
    - `rvisor-kernel-abi`
    - `rvisor-kernel-arch` (arm64 first; shaped so x86-64 slots in as a second module)
    - `rvisor-kernel-core` (`Host`, `Platform`, plain types, object kind markers, `LockLevel`)
@@ -102,19 +105,19 @@ it, carves it into pieces as it sees fit, and may start further agents for those
 
 | swath | crates and directories |
 |---|---|
-| kernel | `rvisor-kernel-table`, `-frames`, `-task`, `-mm`, `-fs`, `-sys`, `rvisor-warden`, `rvisor-warden-control`, `-guestfs`, `-snapshot` |
+| kernel | `rvisor-kernel-abi`, `rvisor-kernel-core`, `rvisor-kernel-table`, `-frames`, `-task`, `-mm`, `-fs`, `-sys`, `rvisor-warden`, `rvisor-warden-control`, `-guestfs`, `-snapshot` |
 | platform | `rvisor-kernel-arch`, `rvisor-kernel-platform`, `rvisor-vivid` (one lead per architecture) |
 | storage | `rvisor-blob`, `rvisor-ring`, `rvisor-worker-pager`, `rvisor-infra-registry`, `rvisor-image`, `rvisor-warden-volume`, `rvisor-infra-volume` |
-| control | `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `-svid`, `-ami`, `rvisor-worker` |
+| control | `rvisor-common`, `rvisor-protocol`, `rvisor-infra-log`, `-api`, `-membership`, `-scheduler`, `-autoscaler`, `-svid`, `-ami`, `rvisor-worker` |
 | network | `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` |
 | gpu | `rvisor-warden-gpu`, `rvisor-warden-gpuio` |
-| devex | `rvisor` (CLI), `rvisor-rpc`, `rvisor-sdk`, the Python SDK, `rvisor-guest`, `rvisor-conformance`, `rvisor-bench`, `xtask`, CI, `docker` |
+| devex | `rvisor` (CLI), `rvisor-rpc`, `rvisor-sdk`, the Python SDK (`python/`), `rvisor-guest`, `rvisor-conformance`, `rvisor-bench`, `xtask`, `dashboard/`, `e2e/`, CI (`.github/`), `docker/` |
 | data | `rvisor-lease`, `rvisor-infra-data`, `rvisor-worker-data`, `rvisor-warden-data` |
 
 How swaths work together:
 
 - A lead owns its crates. Changes inside them need nobody else's approval.
-- The shared contracts are `rvisor-protocol`, `rvisor-rpc`, `rvisor-kernel-abi`, `rvisor-kernel-arch` and
+- The shared contracts are `rvisor-common`, `rvisor-protocol`, `rvisor-rpc`, `rvisor-kernel-abi`, `rvisor-kernel-arch` and
   `rvisor-kernel-core`, plus the root files. Anyone may propose a change to them in a pull request whose
   title starts with `[contract]`; say at the top of the body who is affected. The orchestrator queues
   those.
@@ -144,31 +147,22 @@ How swaths work together:
   an agent, the orchestrator included, tells it what to call itself. An unsigned review does not
   count as the review a merge needs; whoever wrote an unsigned post edits the line in.
 - Every change lands through a pull request whose title starts with its swath, for example
-  `[storage] ...`. It is queued when CI is green and an agent other than its author has reviewed it.
-  `main` uses **Trunk Merge Queue**: it batches queued pull requests onto `trunk-merge/**` branches
-  on top of `main`, runs `Linux (x86_64)` and `Linux (arm64)` once per batch (bisecting on failure),
-  and squash-merges them when green. Queue a ready, reviewed, green pull request by commenting
-  `/trunk merge` on it (do not merge directly with `gh pr merge` or GitHub `merge-async`). A pull
-  request that fails or conflicts in the queue is evicted; fix it, push, wait for green CI, and
-  comment `/trunk merge` again. A lead may queue pull requests that touch only its own swath;
-  `[contract]` pull requests are queued by the orchestrator. Main stays green.
-- CI runs what a change can have broken. On a pull request, and on a merge queue entry,
-  `.github/scripts/ci-plan.py` takes the changed crates (for a queue entry, everything it adds to
-  `main`, batched pull requests together) and the workspace crates that depend on them, and the
-  test step runs for those; an end-to-end step runs when a crate it builds or starts is among them.
-  The script's lists are kept by hand: whoever writes a test that starts another crate's binary
-  adds it there, and whoever adds a workflow step gives it an `if:` on the plan's outputs and adds
-  the crates it builds or starts. `cargo xtask check` covers the whole workspace whenever anything
-  but Markdown or `docs/` changes. Both jobs run on every pull request: one that touches only
-  Markdown or `docs/` builds nothing, passes in seconds, and is queued like any other. Never put
-  `[skip ci]`, or any other spelling that GitHub's "Skipping workflow runs" page lists, in a commit
-  message: a squash carries every commit message, and the marker stops the run. A new push to a pull request cancels the run of the one before, so push when you want the
-  checks, not after every commit. Pushes to `main` run everything except the arm64 KVM and Vivid
-  tests in the emulated-EL2 guest, which run on pull requests and merge queue entries when the plan
-  selects the Vivid steps (#2082), one run at a time with only the newest waiting, so a red `main`
-  may cover more than one merge; a push that changes only Markdown or `docs/` starts no run there.
-  Whoever queues a pull request looks at the run on `main` that covers its merge. When it is red,
-  the lead whose crate the failing test is in finds which merge did it; for an end-to-end step, the
-  devex lead does.
+  `[storage] ...` (or `[contract] ...` for shared contracts). Automatic GitHub Actions CI is currently
+  disabled (`.github/workflows/ci.yml` moved to `.github/workflows/ci.yml.old`, `#2830`) and Trunk
+  Merge Queue is retired in favor of **local two-machine release trains**:
+  1. Each lead verifies locally on Linux (`cargo xtask check` plus affected crate tests, using
+     `CARGO_INCREMENTAL=0` and `debug = 0`), runs one focused independent review pass by a non-author
+     agent (posted signed on the PR), pushes, marks the PR ready (`gh pr ready`), and moves on
+     without polling CI or commenting `/trunk merge`.
+  2. The orchestrator's local two-machine integration train batches ready, reviewed PRs, verifies
+     `cargo xtask check` and affected suites on both x86-64 Linux and arm64 Linux, fast-forward
+     pushes `main`, and closes each included PR with its merged commit SHA. Main stays green.
+- `.github/scripts/ci-plan.py` remains the source of truth for change-impact test selection (both
+  for local verification planning and if GitHub Actions CI is re-enabled). Given changed files, it
+  selects affected crates, their transitive Cargo dependents, and cross-crate binary spawn edges in
+  `RUNS`, plus the end-to-end gates (`stack`, `warden`, `gpu`, `vivid`, `edge`). Whoever writes a
+  test that starts another crate's binary adds that edge to `RUNS` in `.github/scripts/ci-plan.py`.
+  `cargo xtask check` covers the whole workspace whenever anything outside Markdown or `docs/`
+  changes. Never put `[skip ci]` in a commit message.
 - When two swaths need the same thing, the one that needs it first builds the smallest version that
   works and says so in an issue; nobody waits on a perfect interface.

@@ -48,25 +48,35 @@ import sys
 
 NOTHING = ("docs/", "LICENSE", ".gitignore")
 EVERYTHING = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", ".github/", "docker/", "fixtures/", "crates/xtask/")
-GPU_E2E = ("e2e/run_gpu_e2e.py", "e2e/test_gpu_e2e.py")
+GPU_E2E_FILES = ("e2e/run_gpu_e2e.py", "e2e/test_gpu_e2e.py")
+GPU_E2E_PREFIXES = ("e2e/gpu/",)
 PYTHON = ("python/", "e2e/")
+DASHBOARD = ("dashboard/",)
+EXAMPLES = ("examples/",)
 RUNS = {
     "rvisor": {"rvisor-bench", "rvisor-infra-api", "rvisor-infra-data", "rvisor-infra-edge", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
-    "rvisor-bench": {"rvisor-infra-scheduler", "rvisor-warden-gpuio"},
+    "rvisor-bench": {"rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-warden-gpuio"},
     "rvisor-conformance": {"rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
-    "rvisor-infra-api": {"rvisor-infra-data", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
-    "rvisor-infra-autoscaler": {"rvisor-infra-api"},
-    "rvisor-infra-data": {"rvisor-worker"},
-    "rvisor-infra-edge": {"rvisor-infra-api"},
-    "rvisor-infra-scheduler": {"rvisor-warden", "rvisor-worker"},
+    "rvisor-guest": {"rvisor-warden"},
+    "rvisor-infra-api": {"rvisor-infra-data", "rvisor-infra-log", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
+    "rvisor-infra-autoscaler": {"rvisor-infra-api", "rvisor-infra-log", "rvisor-infra-membership", "rvisor-infra-scheduler"},
+    "rvisor-infra-data": {"rvisor-infra-log", "rvisor-infra-registry", "rvisor-worker"},
+    "rvisor-infra-edge": {"rvisor-infra-api", "rvisor-infra-log", "rvisor-worker-switch"},
+    "rvisor-infra-registry": {"rvisor-image", "rvisor-infra-log"},
+    "rvisor-infra-scheduler": {"rvisor-infra-log", "rvisor-warden", "rvisor-worker"},
+    "rvisor-infra-volume": {"rvisor-infra-log", "rvisor-worker-pager"},
     "rvisor-sdk": {"rvisor-infra-api", "rvisor-infra-registry"},
+    "rvisor-vivid": {"rvisor-guest"},
+    "rvisor-warden": {"rvisor-warden-gpuio", "rvisor-worker"},
+    "rvisor-warden-data": {"rvisor-infra-data", "rvisor-warden"},
+    "rvisor-warden-gpu": {"rvisor-warden-gpuio", "rvisor-worker"},
     "rvisor-worker": {"rvisor-infra-api", "rvisor-infra-scheduler"},
     "rvisor-worker-data": {"rvisor-warden-data"},
 }
 STACK = {"rvisor", "rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-infra-data"}
 WARDEN = {"rvisor-warden", "rvisor-conformance", "rvisor-bench", "rvisor-worker", "rvisor-infra-api", "rvisor-infra-scheduler"}
 GPU = {"rvisor-warden-gpu", "rvisor-warden-gpuio", "rvisor-warden", "rvisor-bench"}
-VIVID = {"rvisor-vivid"}
+VIVID = {"rvisor-vivid", "rvisor-guest"}
 EDGE = {"rvisor-infra-edge", "rvisor-worker-switch"}
 ALL = (True, "--workspace", "", True, True, True, True, True)
 
@@ -90,11 +100,13 @@ def plan(files):
     dirs, users = workspace()
     python, gpu_e2e, todo = False, False, []
     for f in files:
-        if f in GPU_E2E:
+        if f in GPU_E2E_FILES or f.startswith(GPU_E2E_PREFIXES):
             gpu_e2e = True
             continue
         if f.startswith(PYTHON):
             python = True
+            continue
+        if f.startswith(DASHBOARD) or f.startswith(EXAMPLES):
             continue
         crate = next((name for d, name in dirs.items() if f.startswith(d)), None)
         if crate is None or f.startswith(EVERYTHING):
@@ -106,6 +118,7 @@ def plan(files):
         if crate not in selected:
             selected.add(crate)
             todo.extend(users[crate])
+    cargo_selected = set(selected)
     selected |= {crate for crate, runs in RUNS.items() if runs & selected}
     # Always build with --workspace whenever any crate is selected so Cargo's
     # feature unification matches main's Swatinem/rust-cache (#1023), and use
@@ -121,8 +134,8 @@ def plan(files):
         test_filter,
         python or bool(selected & STACK),
         bool(selected & WARDEN),
-        gpu_e2e or bool(selected & GPU),
-        bool(selected & VIVID),
+        gpu_e2e or bool(cargo_selected & GPU),
+        bool(cargo_selected & VIVID),
         bool(selected & EDGE),
     )
 

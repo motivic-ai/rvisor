@@ -40,11 +40,17 @@ def revision(repo, run, api):
     return None
 
 
+def _workflow_path():
+    workflows = Path(__file__).parents[1] / "workflows"
+    active = workflows / "ci.yml"
+    return active if active.exists() else workflows / "ci.yml.old"
+
+
 def offer(repo, job, api):
     candidate = revision(repo, api(f"repos/{repo}/actions/runs/{int(job['run_id'])}"), api)
     if candidate is None:
         return None
-    local = (Path(__file__).parents[1] / "workflows/ci.yml").read_bytes()
+    local = _workflow_path().read_bytes()
     if hashlib.sha256(local).hexdigest() != WORKFLOW_SHA256:
         return None
     # Use the public immutable object without a token, checkout, git hooks or PR code on the controller.

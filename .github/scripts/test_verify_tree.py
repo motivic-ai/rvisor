@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("verify-tree.py")
-WORKFLOW = Path(__file__).parents[1] / "workflows" / "ci.yml"
+_ACTIVE_WORKFLOW = Path(__file__).parents[1] / "workflows" / "ci.yml"
+WORKFLOW = _ACTIVE_WORKFLOW if _ACTIVE_WORKFLOW.exists() else Path(__file__).parents[1] / "workflows" / "ci.yml.old"
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
 BLOB = "[0-9a-f]{40}"
 

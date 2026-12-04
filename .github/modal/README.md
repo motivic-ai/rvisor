@@ -1,5 +1,7 @@
 # Modal CI runners
 
+> **Status (Issue #2830):** Automatic GitHub Actions CI is currently disabled (`.github/workflows/ci.yml` has been archived as `.github/workflows/ci.yml.old`, `.github/workflows/ci-coordinator.yml` is dormant, and Trunk Merge Queue is retired). Merges currently run through local two-machine release trains (`x86_64` + `arm64` Linux), while `.github/scripts/ci-plan.py` remains active for change-impact selection and this directory is retained as the reference Modal runner harness if GHA CI is re-enabled.
+
 The Linux CI matrix uses native Ubuntu 24.04 Modal VMs by default while the repository coordinator is available. A supervisor with a Modal profile and a GitHub session with repository runner administration, Actions read, Variables read, and Pull requests read creates a just-in-time runner for each queued matrix job. Only its single-use GitHub configuration enters the VM. The supervisor keeps the credentials that can register runners. Run one supervisor per repository from a trusted checkout outside the build VMs. Publishing its heartbeat requires repository Actions-variable write access.
 
 Prepare fresh filesystem snapshots from a trusted checkout before the first job. They contain the Actions runner, the checked-in Rust toolchain, both musl targets, and cargo-nextest. Each job restores a clean snapshot. Each VM requests two physical cores and 16 GiB, can burst to 12 cores and 32 GiB, and expires after 45 minutes. The x86 job requests the performance-sensitive pool. The arm64 job requests a native Arm image in the standard pool.

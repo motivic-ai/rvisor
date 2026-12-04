@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 modal_dir = Path(__file__).parents[1] / 'modal'
-workflow = modal_dir.parent / 'workflows/ci.yml'
+_active_workflow = modal_dir.parent / 'workflows/ci.yml'
+workflow = _active_workflow if _active_workflow.exists() else modal_dir.parent / 'workflows/ci.yml.old'
 spec = importlib.util.spec_from_file_location('live_shards', modal_dir / 'live_shards.py')
 live = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(live)
