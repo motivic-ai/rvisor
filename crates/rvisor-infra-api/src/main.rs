@@ -9,7 +9,7 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,8 +21,9 @@ use rvisor_blob::LocalDirStore;
 use rvisor_infra_api::mtls::{ApiMtlsConfig, ApiMtlsConnector};
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, DEFAULT_APPS_DOMAIN, DEFAULT_BATCH_WINDOW, IngressDirectory,
-    MembershipApiBridge, MembershipApiBridgeConfig, MultiShardConfig, RingIngressRemoteSigner,
-    ShardEndpoint, SpecStore, parse_image_alias, probe_remote_log, probe_remote_log_with_mtls,
+    MIN_TUNNEL_TOKEN_KEY_LEN, MembershipApiBridge, MembershipApiBridgeConfig, MultiShardConfig,
+    RingIngressRemoteSigner, ShardEndpoint, SpecStore, parse_image_alias, probe_remote_log,
+    probe_remote_log_with_mtls,
 };
 use rvisor_infra_log::{LogMtlsConnector, ShardLog, SharedShardLog};
 use rvisor_infra_membership::MembershipMtlsConnector;
@@ -37,6 +38,7 @@ const DEFAULT_TLS_LOG_SHARD: &str = "shard-0";
 const PEM_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const ENV_API_KEY: &str = "RVISOR_API_KEY";
 const ENV_INGRESS_SIGNER_TOKEN: &str = "RVISOR_INGRESS_SIGNER_TOKEN";
+const MAX_TUNNEL_TOKEN_KEY_FILE_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TlsCliArgs {
@@ -71,6 +73,7 @@ struct CliArgs {
     api_key: Option<String>,
     api_key_file: Option<PathBuf>,
     peer_key_file: Option<PathBuf>,
+    tunnel_token_key_file: Option<PathBuf>,
     allow_unauthenticated: bool,
     enable_batch_tier: bool,
     ingress_signer_token: Option<String>,
@@ -107,6 +110,7 @@ fn usage() -> &'static str {
        --api-key <key>                    Require Authorization: Bearer <key> on /v1/* and RVRP (overrides RVISOR_API_KEY)\n\
        --api-key-file <path>              Read the API key from a file (trimmed; overrides RVISOR_API_KEY; not with --api-key)\n\
        --peer-key-file <path>             Key shared with workers that signs console requests (one token)\n\
+       --tunnel-token-key-file <path>     Key deriving sandbox tunnel tokens (regular file, not symlink, >= 32 bytes; random if omitted)\n\
        --allow-unauthenticated            Serve without a key on a non-loopback address (refused otherwise)\n\
        --ingress-signer-token <token>     Dedicated Bearer token for /v1/internal/ingress/{certs/fetch,sign} (overrides RVISOR_INGRESS_SIGNER_TOKEN)\n\
        --ready-timeout-ms <ms>            Default readiness/terminate wait timeout in milliseconds\n\
@@ -140,6 +144,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut api_key: Option<String> = None;
     let mut api_key_file: Option<PathBuf> = None;
     let mut peer_key_file: Option<PathBuf> = None;
+    let mut tunnel_token_key_file: Option<PathBuf> = None;
     let mut allow_unauthenticated = false;
     let mut enable_batch_tier = false;
     let mut ingress_signer_token: Option<String> = None;
@@ -219,6 +224,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             "--api-key" => api_key = Some(next_val()?),
             "--api-key-file" => api_key_file = Some(PathBuf::from(next_val()?)),
             "--peer-key-file" => peer_key_file = Some(PathBuf::from(next_val()?)),
+            "--tunnel-token-key-file" => tunnel_token_key_file = Some(PathBuf::from(next_val()?)),
             "--allow-unauthenticated" => allow_unauthenticated = true,
             "--enable-batch-tier" => enable_batch_tier = true,
             "--ingress-signer-token" => ingress_signer_token = Some(next_val()?),
@@ -354,6 +360,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         api_key,
         api_key_file,
         peer_key_file,
+        tunnel_token_key_file,
         allow_unauthenticated,
         enable_batch_tier,
         ingress_signer_token,
@@ -412,6 +419,89 @@ fn resolve_socket_addrs(raw: &str, label: &str) -> Result<Vec<SocketAddr>, Strin
     // retaining all resolved addresses for multi-family probing.
     addrs.sort_by_key(|a| a.is_ipv6());
     Ok(addrs)
+}
+
+/// Read and validate `--tunnel-token-key-file`: regular file, not a symlink, bounded size,
+/// single non-whitespace token of at least [`MIN_TUNNEL_TOKEN_KEY_LEN`] bytes. Errors name
+/// the flag and path, never the file contents.
+fn read_tunnel_token_key_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        format!(
+            "cannot stat --tunnel-token-key-file `{}`: {err}",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "--tunnel-token-key-file `{}` must not be a symlink",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "--tunnel-token-key-file `{}` must be a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_TUNNEL_TOKEN_KEY_FILE_BYTES {
+        return Err(format!(
+            "--tunnel-token-key-file `{}` exceeds {MAX_TUNNEL_TOKEN_KEY_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let file = fs::File::open(path).map_err(|err| {
+        format!(
+            "cannot read --tunnel-token-key-file `{}`: {err}",
+            path.display()
+        )
+    })?;
+    let opened_meta = file.metadata().map_err(|err| {
+        format!(
+            "cannot stat --tunnel-token-key-file `{}`: {err}",
+            path.display()
+        )
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(format!(
+            "--tunnel-token-key-file `{}` must be a regular file",
+            path.display()
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_TUNNEL_TOKEN_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            format!(
+                "cannot read --tunnel-token-key-file `{}`: {err}",
+                path.display()
+            )
+        })?;
+    if raw.len() as u64 > MAX_TUNNEL_TOKEN_KEY_FILE_BYTES {
+        return Err(format!(
+            "--tunnel-token-key-file `{}` exceeds {MAX_TUNNEL_TOKEN_KEY_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(raw).map_err(|_| {
+        format!(
+            "--tunnel-token-key-file `{}` must be valid UTF-8",
+            path.display()
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return Err(format!(
+            "--tunnel-token-key-file `{}` must hold one key without whitespace",
+            path.display()
+        ));
+    }
+    if trimmed.len() < MIN_TUNNEL_TOKEN_KEY_LEN {
+        return Err(format!(
+            "--tunnel-token-key-file `{}` must be at least {MIN_TUNNEL_TOKEN_KEY_LEN} bytes",
+            path.display()
+        ));
+    }
+    Ok(trimmed.as_bytes().to_vec())
 }
 
 fn resolve_api_key(cli_key: Option<&str>, env_key: Option<&str>) -> Option<String> {
@@ -785,6 +875,16 @@ fn main() {
             }
         },
     };
+    let tunnel_token_key = match cli.tunnel_token_key_file.as_deref() {
+        None => None,
+        Some(path) => match read_tunnel_token_key_file(path) {
+            Ok(key) => Some(key),
+            Err(msg) => {
+                eprintln!("rvisor-infra-api: {msg}");
+                std::process::exit(2);
+            }
+        },
+    };
     let rpc_addr = match cli
         .rpc_listen
         .as_deref()
@@ -816,6 +916,7 @@ fn main() {
     let mut config = ApiConfig::new(listen_addr, backend)
         .with_api_key(api_key)
         .with_peer_key(peer_key)
+        .with_tunnel_token_key(tunnel_token_key)
         .with_ingress_signer_token(ingress_signer_token)
         .with_ingress(ingress)
         .with_ingress_remote_signer(Arc::new(RingIngressRemoteSigner::new()));
@@ -1187,6 +1288,75 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn tunnel_token_key_file_validates_regular_non_symlink_and_min_len() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = env::temp_dir().join(format!(
+            "rvisor-api-tunnel-key-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(dir.clone());
+
+        // Valid regular file with trailing newline.
+        let good = dir.join("good.key");
+        let secret = "0123456789abcdef0123456789abcdef";
+        fs::write(&good, format!("{secret}\n")).unwrap();
+        assert_eq!(
+            read_tunnel_token_key_file(&good).unwrap(),
+            secret.as_bytes()
+        );
+
+        // Short key rejected without leaking contents.
+        let short_secret = "too-short-key-val";
+        let short = dir.join("short.key");
+        fs::write(&short, format!("{short_secret}\n")).unwrap();
+        let err = read_tunnel_token_key_file(&short).unwrap_err();
+        assert!(err.contains("--tunnel-token-key-file"), "{err}");
+        assert!(!err.contains(short_secret), "error leaked key: {err}");
+
+        // Internal whitespace rejected without leaking contents.
+        let ws_secret = "0123456789abcdef 0123456789abcdef";
+        let ws = dir.join("ws.key");
+        fs::write(&ws, ws_secret).unwrap();
+        let err = read_tunnel_token_key_file(&ws).unwrap_err();
+        assert!(!err.contains("0123456789abcdef"), "error leaked key: {err}");
+
+        // Directory rejected as non-regular file.
+        let err = read_tunnel_token_key_file(&dir).unwrap_err();
+        assert!(err.contains("regular file"), "{err}");
+
+        // Symlink rejected on Unix.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.key");
+            std::os::unix::fs::symlink(&good, &link).unwrap();
+            let err = read_tunnel_token_key_file(&link).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+        }
+
+        // CLI flag parsing.
+        let parsed = parse_args(&[
+            "--listen".into(),
+            "127.0.0.1:0".into(),
+            "--state-dir".into(),
+            "s".into(),
+            "--tunnel-token-key-file".into(),
+            good.to_string_lossy().into_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.tunnel_token_key_file, Some(good));
     }
 
     #[test]

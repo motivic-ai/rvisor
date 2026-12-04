@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, BalancingPolicy, DEFAULT_APPS_DOMAIN, ExposureMode,
-    IngressTarget, MultiShardConfig, ReplicaEndpoint, ReplicaState, ServiceAuthMode, ShardEndpoint,
-    TenantQuotaMode, TenantRecord, TenantRegistry,
+    IngressTarget, MultiShardConfig, ReplicaAddress, ReplicaEndpoint, ReplicaState,
+    ServiceAuthMode, ShardEndpoint, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{LogServer, ShardLog, SharedShardLog};
@@ -371,7 +371,7 @@ fn pool_of(tenant_id: u64, service_id: &str, jobs: &[JobId]) -> IngressTarget {
             .iter()
             .map(|&job_id| ReplicaEndpoint {
                 job_id,
-                endpoint: "10.0.0.7:8080".into(),
+                address: ReplicaAddress::Endpoint("10.0.0.7:8080".into()),
                 state: ReplicaState::Ready,
                 reported_load_score: 0,
             })

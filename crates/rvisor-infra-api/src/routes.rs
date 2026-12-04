@@ -48,6 +48,7 @@ use crate::tenancy::{
     AuthIdentity, QuotaDenial, QuotaReservation, TenantRegistry, constant_time_eq, encode_hex,
     fill_random_bytes, salted_key_hash, scope_request_id_for_tenant,
 };
+use crate::tunnels;
 use crate::worker_rpc::{send_snapshot_request, send_terminate_request};
 
 pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
@@ -131,6 +132,10 @@ pub(crate) struct ApiState {
     pub(crate) execs: crate::exec::ExecSlots,
     /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
     pub(crate) peer_key: Option<ring::hmac::Key>,
+    /// HMAC-SHA256 key deriving sandbox tunnel tokens (`--tunnel-token-key-file` or random).
+    pub(crate) tunnel_token_key: ring::hmac::Key,
+    /// Number of completed background tunnel reconciliation rounds.
+    pub(crate) tunnel_watch_rounds: AtomicU64,
     /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
     pub(crate) attach_ticket_issuer: Option<std::sync::Arc<AttachTicketIssuer>>,
     /// TTL (in ms) for issued attach tickets.
@@ -338,6 +343,11 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
             return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
         }
         if let Some((id_str, action)) = rest.split_once('/') {
+            if action == "tunnels" || action.starts_with("tunnels/") {
+                return tunnels::dispatch_sandbox_tunnels(
+                    id_str, action, req, auth, state, wants_json,
+                );
+            }
             if action.contains('/') {
                 return HttpResponse::error(
                     wants_json,

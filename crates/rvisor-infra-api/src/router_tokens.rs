@@ -443,6 +443,15 @@ fn handle_issue_router_token(
     req: &HttpRequest,
     state: &ApiState,
 ) -> HttpResponse {
+    if state.ingress.is_job_owned_service(service_id) {
+        return HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "route_owned_by_sandbox",
+            &format!("service `{service_id}` is owned by a sandbox tunnel"),
+        );
+    }
     let obj = if req.body.is_empty() {
         JsonObject::new()
     } else {
@@ -565,6 +574,15 @@ fn handle_list_router_tokens(
 }
 
 fn handle_revoke_router_token(service_id: &str, token_id: &str, state: &ApiState) -> HttpResponse {
+    if state.ingress.is_job_owned_service(service_id) {
+        return HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "route_owned_by_sandbox",
+            &format!("service `{service_id}` is owned by a sandbox tunnel"),
+        );
+    }
     if !state.router_tokens.revoke(service_id, token_id) {
         return HttpResponse::error(
             true,

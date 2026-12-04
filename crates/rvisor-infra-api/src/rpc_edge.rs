@@ -1476,6 +1476,8 @@ mod tests {
             attaches: crate::console::AttachSlots::new(1),
             execs: crate::exec::ExecSlots::new(1),
             peer_key: None,
+            tunnel_token_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[0x42u8; 32]),
+            tunnel_watch_rounds: std::sync::atomic::AtomicU64::new(0),
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
