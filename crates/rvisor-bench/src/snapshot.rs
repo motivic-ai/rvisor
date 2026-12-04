@@ -6,7 +6,7 @@
 //! 1. **Part A — Snapshot & Restore Scaling by Dirty Memory Size (`--sizes`):**
 //!    - `native`: N/A (native host process has no sandbox snapshot).
 //!    - `runsc`: rootless `unshare -Urm` OCI `checkpoint` + `restore --background=true --detach`.
-//!    - `rvisor`: `rvisor-warden --run <probe> --snapshot-roundtrip <blob-dir> -- snapshot <pages> <naps>`.
+//!    - `rvisor`: `rvisor-warden --control-socket` (`StartColdBoot` -> `Snapshot(Stop)` -> `StartFromManifest(Resume)`) running `probe snapshot <pages> <naps>`.
 //! 2. **Part B — Multi-Clone Density (`--clones`, `--density-size`):**
 //!    Unique host PSS and `Private_Dirty` across `N` concurrent live clones:
 //!    - `native`: `N` concurrent `probe snapshot` host processes.
@@ -37,7 +37,7 @@ use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
     SnapshotMode, SnapshotParts as ProtoParts, SpawnMode, WardenControlMessage, WardenSnapshot,
-    WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
 };
 
 use crate::drain::{
@@ -989,6 +989,172 @@ pub fn run_snapshot_scoreboard(cfg: &SnapshotBenchConfig) -> Result<SnapshotBenc
     })
 }
 
+/// Timing and size result of a live `rvisor-warden --control-socket` snapshot + restore roundtrip.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WardenSnapshotRoundtrip {
+    pub snapshot_ms: f64,
+    pub stw_ms: Option<f64>,
+    pub restore_ms: f64,
+    pub data_bytes: u64,
+    #[allow(dead_code)]
+    pub manifest_digest: [u8; 32],
+}
+
+#[cfg(any(unix, test))]
+fn stage_probe_cold_boot_spec(
+    blob_dir: &Path,
+    probe: &Path,
+    pages: usize,
+    naps: Option<u64>,
+) -> Result<(LocalDirStore, BlobId), String> {
+    fs::create_dir_all(blob_dir).map_err(|e| format!("create blob dir: {e}"))?;
+    let store = LocalDirStore::open(blob_dir).map_err(|e| format!("open blob store: {e}"))?;
+    let elf = fs::read(probe).map_err(|e| format!("read probe ELF `{}`: {e}", probe.display()))?;
+    let (image, _) = store
+        .put_data(&elf)
+        .map_err(|e| format!("store probe ELF: {e}"))?;
+    let probe_name = probe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("probe")
+        .to_owned();
+    let mut argv = vec![probe_name, "snapshot".to_owned(), pages.to_string()];
+    if let Some(naps) = naps {
+        argv.push(naps.to_string());
+    }
+    let spec = ColdBootSpec {
+        image,
+        argv,
+        env: Vec::new(),
+        tty: false,
+        options: Default::default(),
+    };
+    let (spec_blob, _) = store
+        .put_cold_boot_spec(&spec)
+        .map_err(|e| format!("store ColdBootSpec: {e}"))?;
+    Ok((store, spec_blob))
+}
+
+#[cfg(any(unix, test))]
+fn manifest_tree_bytes(store: &LocalDirStore, manifest: BlobId) -> u64 {
+    if manifest.is_zero() {
+        return 0;
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut total = 0u64;
+    queue.push_back(manifest);
+    while let Some(id) = queue.pop_front() {
+        if id.is_zero() || !visited.insert(id) {
+            continue;
+        }
+        if let Ok(Some(meta)) = store.head(&id) {
+            total = total.saturating_add(meta.size);
+        }
+        if id.tag.is_index()
+            && let Ok(env) = store.get_index(&id)
+        {
+            for child in env.refs {
+                if !child.is_zero() && !visited.contains(&child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    total
+}
+
+#[cfg(any(unix, test))]
+fn snapshot_data_bytes(store: &LocalDirStore, committed: &WardenSnapshotCommitted) -> u64 {
+    if committed.bytes_written > 0 {
+        committed.bytes_written
+    } else {
+        manifest_tree_bytes(store, committed.manifest)
+    }
+}
+
+#[cfg(unix)]
+fn control_run_dir(blob_dir: &Path) -> Result<TempDir, String> {
+    // Unix `sockaddr_un.sun_path` is 104 bytes on macOS and 108 bytes on Linux.
+    // Prefer a unique subdir under `blob_dir`, falling back to `std::env::temp_dir()`
+    // if the resulting socket path would exceed 96 bytes.
+    const MAX_SOCK_PATH_BYTES: usize = 96;
+    let candidate = TempDir::new_in(Some(blob_dir), "c")?;
+    if candidate.0.join("s2.sock").as_os_str().len() <= MAX_SOCK_PATH_BYTES {
+        return Ok(candidate);
+    }
+    drop(candidate);
+    TempDir::new_in(None, "rvc")
+}
+
+/// Run a live `rvisor-warden` stop-snapshot and lazy resume roundtrip over the
+/// production `--control-socket` protocol (`StartColdBoot` -> guest `ready` ->
+/// `Snapshot(Stop)` -> `Terminate` -> `StartFromManifest(Resume)` -> `Terminate`).
+#[cfg(unix)]
+pub(crate) fn run_warden_control_snapshot_roundtrip(
+    mut warden_cmd: impl FnMut() -> Command,
+    probe: &Path,
+    pages: usize,
+    naps: Option<u64>,
+    blob_dir: &Path,
+    timeout: Duration,
+) -> Result<WardenSnapshotRoundtrip, String> {
+    let (store, spec_blob) = stage_probe_cold_boot_spec(blob_dir, probe, pages, naps)?;
+    let lease_ms = u64::try_from(timeout.as_millis())
+        .unwrap_or(900_000)
+        .max(120_000);
+    let job_id = JobId::new(1, pages as u64 + 1);
+
+    let run_dir = control_run_dir(blob_dir)?;
+    let sock1 = run_dir.0.join("s1.sock");
+    let journal1 = run_dir.0.join("j1.jrn");
+    let sock2 = run_dir.0.join("s2.sock");
+    let journal2 = run_dir.0.join("j2.jrn");
+
+    let (committed, snapshot_ms) = {
+        let mut s1 =
+            CpuControlWardenSession::spawn_cmd(warden_cmd(), &sock1, blob_dir, &journal1, timeout)?;
+        let res = s1
+            .link
+            .drive_source_snapshot(job_id, spec_blob, lease_ms, timeout)?;
+        s1.finish()?;
+        res
+    };
+
+    let data_bytes = snapshot_data_bytes(&store, &committed);
+
+    let restore_ms = {
+        let mut s2 =
+            CpuControlWardenSession::spawn_cmd(warden_cmd(), &sock2, blob_dir, &journal2, timeout)?;
+        let res = s2
+            .link
+            .drive_restore_from_manifest(job_id, committed.manifest, lease_ms)?;
+        s2.finish()?;
+        res
+    };
+
+    Ok(WardenSnapshotRoundtrip {
+        snapshot_ms,
+        stw_ms: None,
+        restore_ms,
+        data_bytes,
+        manifest_digest: committed.manifest.digest,
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn run_warden_control_snapshot_roundtrip(
+    _warden_cmd: impl FnMut() -> Command,
+    _probe: &Path,
+    _pages: usize,
+    _naps: Option<u64>,
+    _blob_dir: &Path,
+    _timeout: Duration,
+) -> Result<WardenSnapshotRoundtrip, String> {
+    Err("control-socket snapshot requires Unix".to_owned())
+}
+
 fn measure_warden_scaling_once(
     warden_bin: &Path,
     platform: &str,
@@ -998,35 +1164,30 @@ fn measure_warden_scaling_once(
     blob_dir: &Path,
     timeout: Duration,
 ) -> Result<RvisorScalingSample, String> {
-    let mut cmd = Command::new(warden_bin);
-    if platform == "auto" {
-        cmd.env_remove("RVISOR_PLATFORM");
-    } else {
-        cmd.env("RVISOR_PLATFORM", platform);
-    }
-    cmd.arg("--run")
-        .arg(probe)
-        .arg("--snapshot-roundtrip")
-        .arg(blob_dir)
-        .arg("--")
-        .arg("snapshot")
-        .arg(pages.to_string())
-        .arg(naps.to_string());
-
-    let (stdout, _) = run_cmd_capture(cmd, timeout)?;
-    let snapshot_ms = parse_kv_f64(&stdout, "snapshot_ms=")
-        .ok_or_else(|| format!("missing snapshot_ms in warden output: {}", stdout.trim()))?;
-    let stw_ms = parse_kv_f64(&stdout, "stw_ms=").unwrap_or(0.0);
-    let restore_ms = parse_kv_f64(&stdout, "restore_ms=")
-        .ok_or_else(|| format!("missing restore_ms in warden output: {}", stdout.trim()))?;
-    let data_bytes = parse_kv_f64(&stdout, "data_bytes=").unwrap_or(0.0) as u64;
+    let warden_cmd = || {
+        let mut cmd = Command::new(warden_bin);
+        if platform == "auto" {
+            cmd.env_remove("RVISOR_PLATFORM");
+        } else {
+            cmd.env("RVISOR_PLATFORM", platform);
+        }
+        cmd
+    };
+    let sample = run_warden_control_snapshot_roundtrip(
+        warden_cmd,
+        probe,
+        pages,
+        Some(naps),
+        blob_dir,
+        timeout,
+    )?;
     Ok(RvisorScalingSample {
-        snapshot_ms,
-        stw_ms: Some(stw_ms),
-        restore_ms,
+        snapshot_ms: sample.snapshot_ms,
+        stw_ms: sample.stw_ms,
+        restore_ms: sample.restore_ms,
         restore_verified_ms: None,
         scan_ms: None,
-        data_kib: data_bytes / 1024,
+        data_kib: sample.data_bytes / 1024,
         pre_restore_residency: None,
         restore_read_bytes: None,
     })
@@ -1435,126 +1596,42 @@ fn read_proc_io_read_bytes(pid: u32) -> Option<u64> {
 }
 
 #[cfg(unix)]
-struct CpuControlWardenSession {
-    child: ChildGuard,
+struct ControlLink {
     conn: std::os::unix::net::UnixStream,
-    stdin: Option<std::process::ChildStdin>,
     stdout_rx: Receiver<String>,
     stderr_lines: Arc<Mutex<Vec<String>>>,
 }
 
 #[cfg(unix)]
-impl CpuControlWardenSession {
-    fn spawn(
-        warden: &Path,
-        platform: &str,
-        control_sock: &Path,
-        blob_dir: &Path,
-        exit_journal: &Path,
+impl ControlLink {
+    fn handshake(
+        conn: std::os::unix::net::UnixStream,
+        stdout_rx: Receiver<String>,
+        stderr_lines: Arc<Mutex<Vec<String>>>,
         timeout: Duration,
     ) -> Result<Self, String> {
-        let mut cmd = Command::new(warden);
-        if platform == "auto" {
-            cmd.env_remove("RVISOR_PLATFORM");
-        } else {
-            cmd.env("RVISOR_PLATFORM", platform);
-        }
-        cmd.args([
-            "--control-socket",
-            control_sock.to_str().ok_or("non-UTF8 control_sock")?,
-            "--blob-dir",
-            blob_dir.to_str().ok_or("non-UTF8 blob_dir")?,
-            "--exit-journal",
-            exit_journal.to_str().ok_or("non-UTF8 exit_journal")?,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn `{}`: {e}", warden.display()))?;
-        let mut guard = ChildGuard::new(child);
-        let stdin = guard.inner_mut().stdin.take();
-        let stdout = guard
-            .inner_mut()
-            .stdout
-            .take()
-            .ok_or("missing warden stdout")?;
-        let stderr = guard
-            .inner_mut()
-            .stderr
-            .take()
-            .ok_or("missing warden stderr")?;
-
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let _ = tx.send(line);
-            }
-        });
-        let stderr_lines = Arc::new(Mutex::new(Vec::new()));
-        let stderr_clone = Arc::clone(&stderr_lines);
-        thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Ok(mut g) = stderr_clone.lock()
-                    && g.len() < 128
-                {
-                    g.push(line);
-                }
-            }
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let conn = loop {
-            match std::os::unix::net::UnixStream::connect(control_sock) {
-                Ok(s) => break s,
-                Err(_) if Instant::now() < deadline => {
-                    if let Ok(Some(st)) = guard.inner_mut().try_wait() {
-                        guard.mark_reaped();
-                        let err_tail = stderr_lines
-                            .lock()
-                            .map(|g| g.join(" | "))
-                            .unwrap_or_default();
-                        return Err(format!(
-                            "rvisor-warden exited before control socket ready ({st}): {err_tail}"
-                        ));
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "connect to control socket `{}` failed: {e}",
-                        control_sock.display()
-                    ));
-                }
-            }
-        };
         let _ = conn.set_read_timeout(Some(timeout));
         let _ = conn.set_write_timeout(Some(timeout));
-
-        let mut session = Self {
-            child: guard,
+        let mut link = Self {
             conn,
-            stdin,
-            stdout_rx: rx,
+            stdout_rx,
             stderr_lines,
         };
-        session.send(
+        link.send(
             &WardenControlMessage::Hello {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
             0,
         )?;
-        match session.recv()? {
-            WardenControlMessage::HelloAck { .. } => Ok(session),
+        match link.recv()? {
+            WardenControlMessage::HelloAck { .. } => Ok(link),
+            WardenControlMessage::Error { code, message } => Err(format!(
+                "control Hello failed ({code}): {message} (stderr: {})",
+                link.stderr_summary()
+            )),
             other => Err(format!("control Hello expected HelloAck, got {other:?}")),
         }
-    }
-
-    fn pid(&mut self) -> u32 {
-        self.child.inner_mut().id()
     }
 
     fn stderr_summary(&self) -> String {
@@ -1602,6 +1679,27 @@ impl CpuControlWardenSession {
             .map_err(|e| format!("decode control message: {e}"))
     }
 
+    fn recv_ready(&mut self, context: &str) -> Result<(), String> {
+        loop {
+            match self.recv()? {
+                WardenControlMessage::Ready => return Ok(()),
+                WardenControlMessage::GuestReady => continue,
+                WardenControlMessage::Error { code, message } => {
+                    return Err(format!(
+                        "{context} failed ({code}): {message} (stderr: {})",
+                        self.stderr_summary()
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "{context} expected Ready, got {other:?} (stderr: {})",
+                        self.stderr_summary()
+                    ));
+                }
+            }
+        }
+    }
+
     fn wait_stdout_line<F>(&self, pred: F, timeout: Duration) -> Result<String, String>
     where
         F: Fn(&str) -> bool,
@@ -1639,16 +1737,6 @@ impl CpuControlWardenSession {
         }
     }
 
-    fn write_stdin_line(&mut self) -> Result<(), String> {
-        let Some(ref mut stdin) = self.stdin else {
-            return Err("warden stdin unavailable".to_owned());
-        };
-        stdin
-            .write_all(b"\n")
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("write trigger to warden stdin: {e}"))
-    }
-
     fn wait_exited(&mut self) -> Result<ExitRecord, String> {
         loop {
             match self.recv()? {
@@ -1669,20 +1757,274 @@ impl CpuControlWardenSession {
         }
     }
 
-    fn finish(mut self) -> Result<(), String> {
-        drop(self.stdin.take());
+    fn drive_source_snapshot(
+        &mut self,
+        job_id: JobId,
+        spec_blob: BlobId,
+        lease_ms: u64,
+        timeout: Duration,
+    ) -> Result<(WardenSnapshotCommitted, f64), String> {
+        self.send(
+            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+                spec_blob,
+                lease_deadline_ms: lease_ms,
+            }),
+            1,
+        )?;
+        self.recv_ready("source StartColdBoot")?;
+        self.wait_stdout_line(|l| l == "ready" || l.starts_with("ready "), timeout)?;
+
+        let t_snap = Instant::now();
+        self.send(
+            &WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch: PlacementEpoch(1),
+                mode: SnapshotMode::Stop,
+                parts: ProtoParts::FS_AND_MEMORY,
+            }),
+            2,
+        )?;
+        let committed = loop {
+            match self.recv()? {
+                WardenControlMessage::SnapshotCommitted(c) => break c,
+                WardenControlMessage::GuestReady => continue,
+                WardenControlMessage::Error { code, message } => {
+                    return Err(format!(
+                        "Stop snapshot failed ({code}): {message} (stderr: {})",
+                        self.stderr_summary()
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected Stop snapshot reply: {other:?} (stderr: {})",
+                        self.stderr_summary()
+                    ));
+                }
+            }
+        };
+        let snapshot_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
+
+        self.send(
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            3,
+        )?;
+        let exit1 = self.wait_exited()?;
+        if exit1.reason != ExitReason::Moved {
+            return Err(format!(
+                "source warden after Stop snapshot expected Moved, got {:?}",
+                exit1.reason
+            ));
+        }
+        Ok((committed, snapshot_ms))
+    }
+
+    fn drive_restore_from_manifest(
+        &mut self,
+        job_id: JobId,
+        manifest: BlobId,
+        lease_ms: u64,
+    ) -> Result<f64, String> {
+        let t_restore = Instant::now();
+        self.send(
+            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+                job_id,
+                worker_id: 2,
+                attempt: Attempt(2),
+                epoch: PlacementEpoch(2),
+                manifest,
+                spec_blob: BlobId::ZERO,
+                mode: SpawnMode::Resume,
+                lease_deadline_ms: lease_ms,
+            }),
+            1,
+        )?;
+        self.recv_ready("StartFromManifest restore")?;
+        let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+
+        self.send(
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            2,
+        )?;
+        let _ = self.wait_exited()?;
+        Ok(restore_ms)
+    }
+}
+
+#[cfg(unix)]
+struct CpuControlWardenSession {
+    child: ChildGuard,
+    link: ControlLink,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+#[cfg(unix)]
+impl CpuControlWardenSession {
+    fn spawn(
+        warden: &Path,
+        platform: &str,
+        control_sock: &Path,
+        blob_dir: &Path,
+        exit_journal: &Path,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(warden);
+        if platform == "auto" {
+            cmd.env_remove("RVISOR_PLATFORM");
+        } else {
+            cmd.env("RVISOR_PLATFORM", platform);
+        }
+        Self::spawn_cmd(cmd, control_sock, blob_dir, exit_journal, timeout)
+    }
+
+    fn spawn_cmd(
+        mut cmd: Command,
+        control_sock: &Path,
+        blob_dir: &Path,
+        exit_journal: &Path,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let prog = cmd.get_program().to_string_lossy().into_owned();
+        cmd.args([
+            "--control-socket",
+            control_sock.to_str().ok_or("non-UTF8 control_sock")?,
+            "--blob-dir",
+            blob_dir.to_str().ok_or("non-UTF8 blob_dir")?,
+            "--exit-journal",
+            exit_journal.to_str().ok_or("non-UTF8 exit_journal")?,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn `{prog}`: {e}"))?;
+        let mut guard = ChildGuard::new(child);
+        let stdin = guard.inner_mut().stdin.take();
+        let stdout = guard
+            .inner_mut()
+            .stdout
+            .take()
+            .ok_or("missing warden stdout")?;
+        let stderr = guard
+            .inner_mut()
+            .stderr
+            .take()
+            .ok_or("missing warden stderr")?;
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let stderr_lines = Arc::new(Mutex::new(Vec::new()));
+        let stderr_clone = Arc::clone(&stderr_lines);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut g) = stderr_clone.lock()
+                    && g.len() < 128
+                {
+                    g.push(line);
+                }
+            }
+        });
+
+        let connect_wait = timeout.min(Duration::from_secs(10));
+        let deadline = Instant::now() + connect_wait;
+        let conn = loop {
+            match std::os::unix::net::UnixStream::connect(control_sock) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => {
+                    if let Ok(Some(st)) = guard.inner_mut().try_wait() {
+                        guard.mark_reaped();
+                        let err_tail = stderr_lines
+                            .lock()
+                            .map(|g| g.join(" | "))
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "rvisor-warden exited before control socket ready ({st}): {err_tail}"
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "connect to control socket `{}` failed: {e}",
+                        control_sock.display()
+                    ));
+                }
+            }
+        };
+
+        let link = ControlLink::handshake(conn, rx, stderr_lines, timeout)?;
+        Ok(Self {
+            child: guard,
+            link,
+            stdin,
+        })
+    }
+
+    fn pid(&mut self) -> u32 {
+        self.child.inner_mut().id()
+    }
+
+    fn stderr_summary(&self) -> String {
+        self.link.stderr_summary()
+    }
+
+    fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
+        self.link.send(msg, seq)
+    }
+
+    fn recv(&mut self) -> Result<WardenControlMessage, String> {
+        self.link.recv()
+    }
+
+    fn wait_stdout_line<F>(&self, pred: F, timeout: Duration) -> Result<String, String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        self.link.wait_stdout_line(pred, timeout)
+    }
+
+    fn write_stdin_line(&mut self) -> Result<(), String> {
+        let Some(ref mut stdin) = self.stdin else {
+            return Err("warden stdin unavailable".to_owned());
+        };
+        stdin
+            .write_all(b"\n")
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("write trigger to warden stdin: {e}"))
+    }
+
+    fn wait_exited(&mut self) -> Result<ExitRecord, String> {
+        self.link.wait_exited()
+    }
+
+    fn finish(self) -> Result<(), String> {
+        let Self {
+            mut child,
+            link,
+            stdin,
+        } = self;
+        drop(stdin);
+        drop(link);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            match self.child.inner_mut().try_wait() {
+            match child.inner_mut().try_wait() {
                 Ok(Some(_)) => {
-                    self.child.mark_reaped();
+                    child.mark_reaped();
                     return Ok(());
                 }
                 Err(e) => return Err(format!("wait warden exit: {e}")),
                 Ok(None) => {}
             }
             if Instant::now() >= deadline {
-                let _ = self.child.kill_and_wait_for(Duration::from_secs(5));
+                let _ = child.kill_and_wait_for(Duration::from_secs(5));
                 return Err("warden did not exit within 30s".to_owned());
             }
             thread::sleep(Duration::from_millis(5));
@@ -3170,5 +3512,357 @@ mod tests {
             ver_line.starts_with("verified pages=64 mismatches=0 checksum="),
             "ver_line={ver_line:?}"
         );
+    }
+
+    #[cfg(unix)]
+    fn read_mock_frame(stream: &mut std::os::unix::net::UnixStream) -> (u64, WardenControlMessage) {
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        stream.read_exact(&mut hdr).expect("read mock header");
+        let len = FrameHeader::decode(&hdr)
+            .expect("decode mock header")
+            .payload_len as usize;
+        let mut full = hdr.to_vec();
+        full.resize(FrameHeader::WIRE_LEN + len, 0);
+        stream
+            .read_exact(&mut full[FrameHeader::WIRE_LEN..])
+            .expect("read mock payload");
+        let (header, msg) = WardenControlMessage::decode_frame(&full).expect("decode mock frame");
+        (header.correlation_id, msg)
+    }
+
+    #[cfg(unix)]
+    fn write_mock_frame(
+        stream: &mut std::os::unix::net::UnixStream,
+        seq: u64,
+        msg: &WardenControlMessage,
+    ) {
+        let frame = msg
+            .encode_frame_with_version(PROTOCOL_VERSION, seq)
+            .expect("encode mock frame");
+        stream.write_all(&frame).expect("write mock frame");
+    }
+
+    #[cfg(unix)]
+    fn mock_exit_record(
+        job_id: JobId,
+        worker_id: u64,
+        epoch: u64,
+        attempt: u32,
+        reason: ExitReason,
+    ) -> ExitRecord {
+        ExitRecord {
+            record_version: rvisor_protocol::RECORD_VERSION,
+            job_id,
+            reason,
+            worker_id,
+            epoch: PlacementEpoch(epoch),
+            attempt: Attempt(attempt),
+            exit_code: 0,
+            exited_at_unix_ms: 1,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_snapshot_roundtrip_happy_path_over_unix_socket() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let tmp = TempDir::new_in(None, "rvc-test").expect("temp dir");
+        let probe_path = tmp.0.join("fake-probe");
+        let fake_elf = b"\x7fELFmock-probe-binary";
+        fs::write(&probe_path, fake_elf).expect("write fake probe");
+        let blob_dir = tmp.0.join("blobs");
+
+        let (store, spec_blob) = stage_probe_cold_boot_spec(&blob_dir, &probe_path, 16, Some(120))
+            .expect("stage ColdBootSpec");
+        let decoded_spec = store
+            .get_cold_boot_spec(&spec_blob)
+            .expect("read ColdBootSpec");
+        assert_eq!(
+            decoded_spec.argv,
+            vec!["fake-probe", "snapshot", "16", "120"]
+        );
+        assert!(!decoded_spec.tty);
+        assert!(decoded_spec.env.is_empty());
+
+        let (data_blob, _) = store.put_data(&[0x5Au8; 8192]).expect("put data blob");
+        let manifest_env = rvisor_blob::IndexEnvelope::new(
+            rvisor_blob::IndexKind::Manifest,
+            vec![data_blob],
+            b"mock-manifest".to_vec(),
+        );
+        let (manifest_id, _) = store.put_index(&manifest_env).expect("put manifest");
+
+        let job_id = JobId::new(1, 17);
+        let lease_ms = 120_000;
+        let timeout = Duration::from_secs(5);
+
+        let sock1 = tmp.0.join("s1.sock");
+        let listener1 = UnixListener::bind(&sock1).expect("bind mock src socket");
+        let (stdout_tx1, stdout_rx1) = mpsc::channel();
+        let src_server = thread::spawn(move || {
+            let (mut conn, _) = listener1.accept().expect("accept src");
+            let (seq, msg) = read_mock_frame(&mut conn);
+            assert!(matches!(msg, WardenControlMessage::Hello { .. }));
+            write_mock_frame(
+                &mut conn,
+                seq,
+                &WardenControlMessage::HelloAck {
+                    negotiated_protocol_version: PROTOCOL_VERSION,
+                },
+            );
+
+            let (seq, msg) = read_mock_frame(&mut conn);
+            match msg {
+                WardenControlMessage::StartColdBoot(req) => {
+                    assert_eq!(req.job_id, job_id);
+                    assert_eq!(req.spec_blob, spec_blob);
+                    assert_eq!(req.attempt, Attempt(1));
+                    assert_eq!(req.epoch, PlacementEpoch(1));
+                }
+                other => panic!("expected StartColdBoot, got {other:?}"),
+            }
+            write_mock_frame(&mut conn, seq, &WardenControlMessage::Ready);
+            stdout_tx1
+                .send("ready pages=16".to_owned())
+                .expect("send guest ready");
+
+            let (seq, msg) = read_mock_frame(&mut conn);
+            match msg {
+                WardenControlMessage::Snapshot(snap) => {
+                    assert_eq!(snap.mode, SnapshotMode::Stop);
+                    assert_eq!(snap.parts, ProtoParts::FS_AND_MEMORY);
+                }
+                other => panic!("expected Snapshot, got {other:?}"),
+            }
+            write_mock_frame(
+                &mut conn,
+                seq,
+                &WardenControlMessage::SnapshotCommitted(WardenSnapshotCommitted {
+                    manifest: manifest_id,
+                    captured_parts: ProtoParts::FS_AND_MEMORY,
+                    bytes_written: 65_536,
+                }),
+            );
+
+            let (seq, msg) = read_mock_frame(&mut conn);
+            assert!(matches!(msg, WardenControlMessage::Terminate(_)));
+            write_mock_frame(
+                &mut conn,
+                seq,
+                &WardenControlMessage::Exited(mock_exit_record(job_id, 1, 1, 1, ExitReason::Moved)),
+            );
+        });
+
+        let mut link1 = ControlLink::handshake(
+            UnixStream::connect(&sock1).expect("connect src"),
+            stdout_rx1,
+            Arc::new(Mutex::new(Vec::new())),
+            timeout,
+        )
+        .expect("src handshake");
+        let (committed, snapshot_ms) = link1
+            .drive_source_snapshot(job_id, spec_blob, lease_ms, timeout)
+            .expect("drive_source_snapshot");
+        src_server.join().expect("join src server");
+
+        let data_bytes = snapshot_data_bytes(&store, &committed);
+        assert_eq!(data_bytes, 65_536);
+        assert_eq!(committed.manifest, manifest_id);
+
+        let sock2 = tmp.0.join("s2.sock");
+        let listener2 = UnixListener::bind(&sock2).expect("bind mock dst socket");
+        let (_stdout_tx2, stdout_rx2) = mpsc::channel();
+        let dst_server = thread::spawn(move || {
+            let (mut conn, _) = listener2.accept().expect("accept dst");
+            let (seq, msg) = read_mock_frame(&mut conn);
+            assert!(matches!(msg, WardenControlMessage::Hello { .. }));
+            write_mock_frame(
+                &mut conn,
+                seq,
+                &WardenControlMessage::HelloAck {
+                    negotiated_protocol_version: PROTOCOL_VERSION,
+                },
+            );
+
+            let (seq, msg) = read_mock_frame(&mut conn);
+            match msg {
+                WardenControlMessage::StartFromManifest(req) => {
+                    assert_eq!(req.job_id, job_id);
+                    assert_eq!(req.manifest, manifest_id);
+                    assert_eq!(req.mode, SpawnMode::Resume);
+                    assert_eq!(req.attempt, Attempt(2));
+                    assert_eq!(req.epoch, PlacementEpoch(2));
+                }
+                other => panic!("expected StartFromManifest, got {other:?}"),
+            }
+            write_mock_frame(&mut conn, seq, &WardenControlMessage::Ready);
+
+            let (seq, msg) = read_mock_frame(&mut conn);
+            assert!(matches!(msg, WardenControlMessage::Terminate(_)));
+            write_mock_frame(
+                &mut conn,
+                seq,
+                &WardenControlMessage::Exited(mock_exit_record(
+                    job_id,
+                    2,
+                    2,
+                    2,
+                    ExitReason::Terminated,
+                )),
+            );
+        });
+
+        let mut link2 = ControlLink::handshake(
+            UnixStream::connect(&sock2).expect("connect dst"),
+            stdout_rx2,
+            Arc::new(Mutex::new(Vec::new())),
+            timeout,
+        )
+        .expect("dst handshake");
+        let restore_ms = link2
+            .drive_restore_from_manifest(job_id, committed.manifest, lease_ms)
+            .expect("drive_restore_from_manifest");
+        dst_server.join().expect("join dst server");
+
+        let roundtrip = WardenSnapshotRoundtrip {
+            snapshot_ms,
+            stw_ms: None,
+            restore_ms,
+            data_bytes,
+            manifest_digest: committed.manifest.digest,
+        };
+        assert!(roundtrip.snapshot_ms >= 0.0);
+        assert!(roundtrip.restore_ms >= 0.0);
+        assert_eq!(roundtrip.stw_ms, None);
+        assert_eq!(roundtrip.data_bytes, 65_536);
+        assert_eq!(roundtrip.manifest_digest, manifest_id.digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_snapshot_propagates_early_error_frames() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let tmp = TempDir::new_in(None, "rvc-err").expect("temp dir");
+        let job_id = JobId::new(1, 99);
+        let timeout = Duration::from_secs(5);
+
+        // 1. Error on StartColdBoot
+        let sock1 = tmp.0.join("e1.sock");
+        let listener1 = UnixListener::bind(&sock1).expect("bind e1");
+        let (_tx1, rx1) = mpsc::channel();
+        let h1 = thread::spawn(move || {
+            let (mut conn, _) = listener1.accept().expect("accept e1");
+            let (seq, _) = read_mock_frame(&mut conn);
+            write_mock_frame(
+                &mut conn,
+                seq,
+                &WardenControlMessage::HelloAck {
+                    negotiated_protocol_version: PROTOCOL_VERSION,
+                },
+            );
+            let (seq, _) = read_mock_frame(&mut conn);
+            write_mock_frame(
+                &mut conn,
+                seq,
+                &WardenControlMessage::Error {
+                    code: -22,
+                    message: "bad cold boot spec".to_owned(),
+                },
+            );
+        });
+        let mut link1 = ControlLink::handshake(
+            UnixStream::connect(&sock1).expect("connect e1"),
+            rx1,
+            Arc::new(Mutex::new(Vec::new())),
+            timeout,
+        )
+        .expect("handshake e1");
+        let err1 = link1
+            .drive_source_snapshot(job_id, BlobId::ZERO, 120_000, timeout)
+            .expect_err("expected StartColdBoot error");
+        assert!(
+            err1.contains("-22") && err1.contains("bad cold boot spec"),
+            "err1={err1}"
+        );
+        h1.join().expect("join h1");
+
+        // 2. Error on StartFromManifest
+        let sock2 = tmp.0.join("e2.sock");
+        let listener2 = UnixListener::bind(&sock2).expect("bind e2");
+        let (_tx2, rx2) = mpsc::channel();
+        let h2 = thread::spawn(move || {
+            let (mut conn, _) = listener2.accept().expect("accept e2");
+            let (seq, _) = read_mock_frame(&mut conn);
+            write_mock_frame(
+                &mut conn,
+                seq,
+                &WardenControlMessage::HelloAck {
+                    negotiated_protocol_version: PROTOCOL_VERSION,
+                },
+            );
+            let (seq, _) = read_mock_frame(&mut conn);
+            write_mock_frame(
+                &mut conn,
+                seq,
+                &WardenControlMessage::Error {
+                    code: -5,
+                    message: "corrupt manifest".to_owned(),
+                },
+            );
+        });
+        let mut link2 = ControlLink::handshake(
+            UnixStream::connect(&sock2).expect("connect e2"),
+            rx2,
+            Arc::new(Mutex::new(Vec::new())),
+            timeout,
+        )
+        .expect("handshake e2");
+        let err2 = link2
+            .drive_restore_from_manifest(job_id, BlobId::ZERO, 120_000)
+            .expect_err("expected StartFromManifest error");
+        assert!(
+            err2.contains("-5") && err2.contains("corrupt manifest"),
+            "err2={err2}"
+        );
+        h2.join().expect("join h2");
+    }
+
+    #[test]
+    fn snapshot_data_bytes_uses_wire_bytes_or_manifest_tree_fallback() {
+        let tmp = TempDir::new_in(None, "rvc-bytes").expect("temp dir");
+        let store = LocalDirStore::open(&tmp.0).expect("open store");
+        let (d1, m1) = store.put_data(&[1u8; 4096]).expect("put d1");
+        let (d2, m2) = store.put_data(&[2u8; 12_288]).expect("put d2");
+        let child_env = rvisor_blob::IndexEnvelope::new(
+            rvisor_blob::IndexKind::ExtentTreeNode,
+            vec![d1, d2, d1],
+            b"extent-node".to_vec(),
+        );
+        let (child_id, child_meta) = store.put_index(&child_env).expect("put child index");
+        let manifest_env = rvisor_blob::IndexEnvelope::new(
+            rvisor_blob::IndexKind::Manifest,
+            vec![child_id, d2],
+            b"manifest-payload".to_vec(),
+        );
+        let (manifest_id, manifest_meta) = store.put_index(&manifest_env).expect("put manifest");
+
+        let reported = WardenSnapshotCommitted {
+            manifest: manifest_id,
+            captured_parts: ProtoParts::FS_AND_MEMORY,
+            bytes_written: 99_999,
+        };
+        assert_eq!(snapshot_data_bytes(&store, &reported), 99_999);
+
+        let fallback = WardenSnapshotCommitted {
+            manifest: manifest_id,
+            captured_parts: ProtoParts::FS_AND_MEMORY,
+            bytes_written: 0,
+        };
+        let expected = manifest_meta.size + child_meta.size + m1.size + m2.size;
+        assert_eq!(snapshot_data_bytes(&store, &fallback), expected);
     }
 }

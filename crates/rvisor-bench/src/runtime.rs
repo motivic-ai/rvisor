@@ -2652,11 +2652,12 @@ echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS ckpt_bytes=$CKPT_BYTES"
     Ok(out)
 }
 
-/// Measure live `rvisor-warden` snapshot and lazy restore via
-/// `rvisor-warden --run <probe> --snapshot-roundtrip <blob-dir> -- snapshot <pages>`.
+/// Measure live `rvisor-warden` snapshot and lazy restore via the production
+/// `--control-socket` protocol (`StartColdBoot` -> `Snapshot(Stop)` ->
+/// `StartFromManifest(Resume)`).
 ///
-/// Falls back cleanly to empty cells with an explicit reason if the supplied `rvisor-warden`
-/// binary does not support `--snapshot-roundtrip` yet.
+/// Falls back cleanly to empty cells with an explicit reason if the control-socket
+/// roundtrip fails.
 fn measure_rvisor_snapshot_restore(
     warden_cmd: impl Fn() -> Command,
     probe: &ProbeArtifact,
@@ -2669,7 +2670,6 @@ fn measure_rvisor_snapshot_restore(
     };
 
     let pages = cfg.pagefault_pages;
-    let pages_s = pages.to_string();
     let mut snap_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
     let mut rest_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
     let mut stw_samples = Vec::with_capacity(SNAPSHOT_BENCH_TRIALS);
@@ -2677,42 +2677,27 @@ fn measure_rvisor_snapshot_restore(
 
     for trial in 0..SNAPSHOT_BENCH_TRIALS {
         let blob_dir = tmp_dir.join(format!("warden-ckpt-t{trial}"));
-        let mut cmd = warden_cmd();
-        cmd.arg("--run")
-            .arg(bin_path)
-            .arg("--snapshot-roundtrip")
-            .arg(&blob_dir)
-            .arg("--")
-            .arg("snapshot")
-            .arg(&pages_s);
-
-        match run_cmd_capture(cmd, Duration::from_secs(30)) {
-            Ok((stdout, _)) => {
-                let s_ms = parse_kv_f64(&stdout, "snapshot_ms=");
-                let r_ms = parse_kv_f64(&stdout, "restore_ms=");
-                match (s_ms, r_ms) {
-                    (Some(s), Some(r)) => {
-                        snap_samples.push(s);
-                        rest_samples.push(r);
-                        if let Some(stw) = parse_kv_f64(&stdout, "stw_ms=") {
-                            stw_samples.push(stw);
-                        }
-                        if let Some(b) = parse_kv_f64(&stdout, "data_bytes=") {
-                            last_data_bytes = b as u64;
-                        }
-                    }
-                    _ => {
-                        let msg = format!(
-                            "unexpected warden --snapshot-roundtrip output: {}",
-                            stdout.trim()
-                        );
-                        return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
-                    }
+        let res = crate::snapshot::run_warden_control_snapshot_roundtrip(
+            &warden_cmd,
+            bin_path,
+            pages,
+            None,
+            &blob_dir,
+            Duration::from_secs(30),
+        );
+        let _ = fs::remove_dir_all(&blob_dir);
+        match res {
+            Ok(sample) => {
+                snap_samples.push(sample.snapshot_ms);
+                rest_samples.push(sample.restore_ms);
+                if let Some(stw) = sample.stw_ms {
+                    stw_samples.push(stw);
                 }
+                last_data_bytes = sample.data_bytes;
             }
             Err(err) => {
                 let short = err.lines().next().unwrap_or(&err);
-                let msg = format!("warden snapshot CLI unavailable ({short})");
+                let msg = format!("warden control-socket snapshot unavailable ({short})");
                 return (MetricCell::empty(msg.clone()), MetricCell::empty(msg));
             }
         }
