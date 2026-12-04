@@ -1,7 +1,6 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -152,31 +151,11 @@ fn ensure_test_host() {
 // RAII TempDir, LocalDirStore Bridge & RingVolumePeer Metadata Service
 // ---------------------------------------------------------------------------
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    pub fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vfs-bench-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vfs-bench-{label}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 struct LocalDirBlobBridge {
@@ -965,7 +944,7 @@ impl BenchVolumeService {
 }
 
 struct VolumeBackendHarness {
-    _tmp: TempDir,
+    _tmp: tempfile::TempDir,
     service: Arc<BenchVolumeService>,
     transport: Arc<RingVolumeTransport>,
     peer_thread: Option<JoinHandle<()>>,
@@ -980,7 +959,7 @@ struct VolumeBackendHarness {
 
 impl VolumeBackendHarness {
     pub fn new(label: &str, volume_id: VolumeId, use_dir_lease: bool) -> Self {
-        let tmp = TempDir::new(label);
+        let tmp = temp_dir(label);
         let blob_dir = tmp.path().join("blobs");
         fs::create_dir_all(&blob_dir).expect("create blob dir");
         let store = Arc::new(LocalDirStore::open(&blob_dir).expect("open LocalDirStore"));

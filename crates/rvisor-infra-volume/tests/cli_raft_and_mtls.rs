@@ -27,9 +27,9 @@ use rvisor_infra_svid::{
 };
 use rvisor_infra_volume::{
     ExtentBacking, ExtentDelta, InodeId, LeaseMode, ROOT_INODE, RaftVolumeLog, SystemClock,
-    VolumeClient, VolumeConfig, VolumeError, VolumeId, VolumeLog, VolumeRaftMtlsConfig,
-    VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeService,
-    VolumeServiceConfig, load_svid_from_pem_files,
+    VOLUME_PROTO_VERSION, VolumeClient, VolumeConfig, VolumeError, VolumeId, VolumeLog,
+    VolumeRaftMtlsConfig, VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope,
+    VolumeResponse, VolumeService, VolumeServiceConfig, load_svid_from_pem_files,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 
@@ -39,29 +39,11 @@ const ELECTION_TIMEOUT: Duration = Duration::from_secs(12);
 const CATCHUP_TIMEOUT: Duration = Duration::from_secs(12);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vol-cli-raft-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vol-cli-raft-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -85,32 +67,8 @@ impl Drop for ChildGuard {
     }
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 fn encode_pem(label: &str, der: &[u8]) -> String {
-    let b64 = encode_base64(der);
+    let b64 = rvisor_common::base64::encode_std(der);
     let mut out = format!("-----BEGIN {label}-----\n");
     for line in b64.as_bytes().chunks(64) {
         out.push_str(std::str::from_utf8(line).expect("ascii base64"));
@@ -240,7 +198,7 @@ fn call_any_leader(
 
 #[test]
 fn svid_pem_loader_validates_chain_key_and_trust_domain() {
-    let dir = TempDir::new("pem-loader");
+    let dir = temp_dir("pem-loader");
     let now = now_unix_secs();
     let authority = new_authority(now);
     let other_authority = new_authority(now);
@@ -307,7 +265,7 @@ fn svid_pem_loader_validates_chain_key_and_trust_domain() {
 
 #[test]
 fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejection() {
-    let dir = TempDir::new("raft-peer-mtls");
+    let dir = temp_dir("raft-peer-mtls");
     let now = now_unix_secs();
     let authority = new_authority(now);
     let trust_bundle: TrustBundleStore = authority.trust_bundle_store();
@@ -692,7 +650,7 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
 
 #[test]
 fn cli_three_node_raft_cluster_compaction_leader_failover_and_restart() {
-    let dir = TempDir::new("cli-3node-raft");
+    let dir = temp_dir("cli-3node-raft");
     let blob_dir = dir.path().join("blobs");
     fs::create_dir_all(&blob_dir).unwrap();
     let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
@@ -1004,7 +962,7 @@ fn cli_three_node_raft_cluster_compaction_leader_failover_and_restart() {
 
 #[test]
 fn cli_three_node_raft_cluster_with_end_to_end_svid_mtls() {
-    let dir = TempDir::new("cli-3node-mtls");
+    let dir = temp_dir("cli-3node-mtls");
     let blob_dir = dir.path().join("blobs");
     let pki_dir = dir.path().join("pki");
     fs::create_dir_all(&blob_dir).unwrap();
@@ -1360,7 +1318,7 @@ fn volume_client_tls_handshake_bounds_trickling_and_eof_peers() {
 
 #[test]
 fn cli_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotation() {
-    let dir = TempDir::new("mtls-live-reload");
+    let dir = temp_dir("mtls-live-reload");
     let now = now_unix_secs();
     let mut authority = new_authority(now);
 
@@ -1679,7 +1637,7 @@ fn wait_stderr_occurrences(stderr_path: &Path, needle: &str, min_count: usize, t
 #[cfg(unix)]
 #[test]
 fn cli_three_node_mtls_raft_sighup_rotation_and_fail_safe() {
-    let dir = TempDir::new("cli-3node-sighup");
+    let dir = temp_dir("cli-3node-sighup");
     let blob_dir = dir.path().join("blobs");
     fs::create_dir_all(&blob_dir).unwrap();
     let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
@@ -2052,7 +2010,7 @@ fn cli_three_node_mtls_raft_sighup_rotation_and_fail_safe() {
 
 #[test]
 fn raft_cli_refuses_v1_wal_state_dir_at_startup_before_listening() {
-    let tmp = TempDir::new("raft-v1-wal-refuse");
+    let tmp = temp_dir("raft-v1-wal-refuse");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("state");
     let raft_dir = state_dir.join("raft");
@@ -2152,4 +2110,97 @@ fn raft_cli_refuses_v1_wal_state_dir_at_startup_before_listening() {
         stderr.contains("index 1") && stderr.contains("version 1"),
         "stderr must name index 1 and version 1, got: {stderr:?}"
     );
+}
+
+#[test]
+fn cli_raft_node_without_state_dir_fails_closed_unless_durability_memory() {
+    let dir = temp_dir("raft-no-state-dir");
+    let blob_dir = dir.path().join("blobs");
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+
+    // 1. --raft-node-id without --state-dir and without --durability memory must fail closed.
+    let out = Command::new(bin)
+        .arg("--blob-dir")
+        .arg(&blob_dir)
+        .arg("--raft-node-id")
+        .arg("1")
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--raft-listen")
+        .arg("127.0.0.1:0")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run rvisor-infra-volume without --state-dir");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit when --state-dir is omitted without --durability memory, got {:?}",
+        out.status
+    );
+    assert!(
+        stderr.contains("--state-dir") && stderr.contains("--durability memory"),
+        "stderr must explain --state-dir / --durability memory requirement, got: {stderr:?}"
+    );
+
+    // 2. Passing --durability memory explicitly allows Raft mode without --state-dir to start cleanly.
+    let addr_file = dir.path().join("listen.addr");
+    let raft_addr_file = dir.path().join("raft.addr");
+    let _child = ChildGuard::new(
+        Command::new(bin)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--raft-node-id")
+            .arg("1")
+            .arg("--durability")
+            .arg("memory")
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--addr-file")
+            .arg(&addr_file)
+            .arg("--raft-listen")
+            .arg("127.0.0.1:0")
+            .arg("--raft-addr-file")
+            .arg(&raft_addr_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn rvisor-infra-volume with --durability memory"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let listen_addr: SocketAddr = loop {
+        if let Ok(text) = fs::read_to_string(&addr_file)
+            && let Ok(addr) = text.trim().parse::<SocketAddr>()
+        {
+            break addr;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for --durability memory Raft server addr file"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let mut client = VolumeClient::connect_tcp(listen_addr).expect("connect to memory raft server");
+    assert_eq!(client.handshake().unwrap(), VOLUME_PROTO_VERSION);
+    let create_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match client.call(
+            0,
+            0,
+            VolumeRequest::CreateVolume {
+                volume_id: 501,
+                config: VolumeConfig::default(),
+            },
+        ) {
+            Ok(VolumeResponse::VolumeCreated { .. }) => break,
+            Err(VolumeError::NotLeader { .. }) if Instant::now() < create_deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            other => {
+                panic!("unexpected CreateVolume result on --durability memory Raft node: {other:?}")
+            }
+        }
+    }
 }

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Warden client side of shared volumes (`rvisor-warden-volume`, M9 V2 + V3).
+//! Warden client side of shared volumes (`rvisor-warden-volume`).
 //!
 //! Implements close-to-open shared-volume mounting for sandboxes with zero `unsafe` code
 //! and zero external dependencies beyond `rvisor-protocol`, `rvisor-ring`, and

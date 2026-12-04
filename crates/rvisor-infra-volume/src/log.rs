@@ -607,44 +607,14 @@ impl<L: ReplicatedLog + ?Sized> VolumeLog for RaftVolumeLog<L> {
     }
 }
 
-/// Pure-Rust CRC32C (Castagnoli) table generated at compile time.
-const CRC32C_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0x82F6_3B78;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-pub(crate) fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    crc = !crc;
-    for &b in bytes {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
-    }
-    !crc
-}
-
 fn record_crc(kind: u8, index: u64, term: u64, payload: &[u8]) -> u32 {
     let mut header = [0u8; 21];
     header[0] = kind;
     header[1..9].copy_from_slice(&index.to_le_bytes());
     header[9..17].copy_from_slice(&term.to_le_bytes());
     header[17..21].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    let crc = crc32c_update(0, &header);
-    crc32c_update(crc, payload)
+    let crc = rvisor_common::crc32c::crc32c_append(0, &header);
+    rvisor_common::crc32c::crc32c_append(crc, payload)
 }
 
 fn encode_wal_file_header() -> [u8; WAL_FILE_HEADER_LEN] {
@@ -1063,143 +1033,5 @@ impl VolumeLog for LocalWalVolumeLog {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("rvisor-vol-log-{label}-{}-{n}", std::process::id()));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn wal_append_replay_compact_and_reopen() {
-        let dir = TempDir::new("reopen");
-        {
-            let log = LocalWalVolumeLog::open(&dir.0).expect("open wal");
-            assert_eq!(log.leader_term(), LeaderTerm(1));
-            assert_eq!(log.last_index(), 0);
-            assert_eq!(log.append(b"cmd-1").unwrap(), 1);
-            assert_eq!(log.append(b"cmd-2").unwrap(), 2);
-            assert_eq!(log.advance_term(), LeaderTerm(2));
-            assert_eq!(log.append(b"cmd-3").unwrap(), 3);
-
-            let entries = log.replay_from(2).unwrap();
-            assert_eq!(entries.len(), 2);
-            assert_eq!(entries[0].index, 2);
-            assert_eq!(entries[0].term, LeaderTerm(1));
-            assert_eq!(entries[1].index, 3);
-            assert_eq!(entries[1].term, LeaderTerm(2));
-        }
-
-        // Reopen and verify all entries and term survived.
-        {
-            let log = LocalWalVolumeLog::open(&dir.0).expect("reopen wal");
-            assert_eq!(log.leader_term(), LeaderTerm(2));
-            assert_eq!(log.last_index(), 3);
-            let all = log.replay_from(1).unwrap();
-            assert_eq!(all.len(), 3);
-            assert_eq!(all[0].payload, b"cmd-1");
-            assert_eq!(all[2].payload, b"cmd-3");
-
-            // Compact up to 2, then append 4.
-            log.compact_up_to(2).unwrap();
-            assert_eq!(log.replay_from(1).unwrap().len(), 1);
-            assert_eq!(log.append(b"cmd-4").unwrap(), 4);
-        }
-
-        // Reopen after compaction and verify continuity.
-        {
-            let log = LocalWalVolumeLog::open(&dir.0).expect("reopen compacted wal");
-            assert_eq!(log.leader_term(), LeaderTerm(2));
-            assert_eq!(log.last_index(), 4);
-            assert_eq!(log.compacted_up_to(), 2);
-            let remaining = log.replay_from(1).unwrap();
-            assert_eq!(remaining.len(), 2);
-            assert_eq!(remaining[0].index, 3);
-            assert_eq!(remaining[1].index, 4);
-            assert_eq!(log.append(b"cmd-5").unwrap(), 5);
-        }
-    }
-
-    #[test]
-    fn wal_detects_crc_corruption() {
-        let dir = TempDir::new("corrupt");
-        {
-            let log = LocalWalVolumeLog::open(&dir.0).unwrap();
-            log.append(b"hello-world").unwrap();
-        }
-        let wal_path = dir.0.join("volume.wal");
-        let mut bytes = fs::read(&wal_path).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0x55;
-        fs::write(&wal_path, &bytes).unwrap();
-
-        let err = LocalWalVolumeLog::open(&dir.0).unwrap_err();
-        assert!(matches!(err, VolumeError::CorruptLog(_)));
-    }
-
-    #[test]
-    fn map_raft_error_covers_all_variants() {
-        assert!(matches!(
-            map_raft_error(RaftError::NotLeader {
-                leader_hint: Some(2),
-                current_term: LeaderTerm(4),
-            }),
-            VolumeError::NotLeader {
-                leader_hint: Some(ref h),
-                term: LeaderTerm(4),
-            } if h == "node-2"
-        ));
-        assert!(matches!(
-            map_raft_error(RaftError::StaleLeaderTerm {
-                expected: LeaderTerm(2),
-                actual: LeaderTerm(5),
-            }),
-            VolumeError::NotLeader {
-                leader_hint: None,
-                term: LeaderTerm(5),
-            }
-        ));
-        assert!(matches!(
-            map_raft_error(RaftError::Timeout),
-            VolumeError::Io(ref e) if e.kind() == ErrorKind::TimedOut
-        ));
-        assert!(matches!(
-            map_raft_error(RaftError::OutcomeUnknown {
-                leader_hint: Some(3),
-                current_term: LeaderTerm(6),
-            }),
-            VolumeError::Io(ref e) if e.kind() == ErrorKind::TimedOut
-        ));
-        assert!(matches!(
-            map_raft_error(RaftError::Corruption("bad crc".into())),
-            VolumeError::CorruptLog(ref m) if m == "bad crc"
-        ));
-        assert!(matches!(
-            map_raft_error(RaftError::InvalidConfig("bad cfg".into())),
-            VolumeError::InvalidArgument(ref m) if m == "bad cfg"
-        ));
-        assert!(matches!(
-            map_raft_error(RaftError::Io("disk full".into())),
-            VolumeError::Io(_)
-        ));
-        assert!(matches!(
-            map_raft_error(RaftError::NodeStopped),
-            VolumeError::Io(_)
-        ));
-    }
-}
+#[path = "log_test.rs"]
+mod tests;

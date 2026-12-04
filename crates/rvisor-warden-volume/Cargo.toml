@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-common = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-kernel-abi = { workspace = true }
@@ -16,6 +17,7 @@ rvisor-kernel-fs = { workspace = true }
 rvisor-kernel-table = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-kernel-frames = { workspace = true }
 

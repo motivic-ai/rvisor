@@ -10,7 +10,6 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,29 +29,11 @@ use rvisor_worker_pager::{
     PagerClient, PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vol-relay-seam-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vol-relay-seam-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -106,7 +87,7 @@ impl BlobReader for PagerBlobBridge {
 
 #[test]
 fn warden_volume_mount_through_pager_relay_to_real_volume_process() {
-    let tmp = TempDir::new("e2e");
+    let tmp = temp_dir("e2e");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("vol-state");
     let cache_dir = tmp.path().join("pager-cache");
@@ -299,7 +280,7 @@ fn warden_volume_mount_through_pager_relay_to_real_volume_process() {
 
 #[test]
 fn warden_volume_rename_through_pager_relay_to_real_volume_process() {
-    let tmp = TempDir::new("e2e-rename");
+    let tmp = temp_dir("e2e-rename");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("vol-state");
     let cache_dir = tmp.path().join("pager-cache");
@@ -528,7 +509,7 @@ fn warden_volume_rename_through_pager_relay_to_real_volume_process() {
 
 #[test]
 fn warden_volume_rename_edge_cases_through_pager_relay_to_real_volume_process() {
-    let tmp = TempDir::new("e2e-rename-edges");
+    let tmp = temp_dir("e2e-rename-edges");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("vol-state");
     let cache_dir = tmp.path().join("pager-cache");
@@ -792,7 +773,7 @@ impl VolumeLog for FollowerOrLeaderLog {
 
 #[test]
 fn volume_log_default_advance_term_and_not_leader_wire_mapping() {
-    let tmp = TempDir::new("raft-seam");
+    let tmp = temp_dir("raft-seam");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let follower_log = Arc::new(FollowerOrLeaderLog {
         is_leader: false,
@@ -853,7 +834,7 @@ fn volume_service_over_real_three_node_raft_cluster_replicates_and_fails_over() 
         }
     }
 
-    let tmp = TempDir::new("raft-3node-vol");
+    let tmp = temp_dir("raft-3node-vol");
     let shared_blobs = Arc::new(LocalDirStore::open(tmp.path().join("shared-blobs")).unwrap());
 
     let ids: [NodeId; 3] = [1, 2, 3];
@@ -1054,7 +1035,7 @@ fn binary_reports_monotonic_version_tag() {
 
 #[test]
 fn relay_enforces_tenant_isolation_against_real_volume_process() {
-    let tmp = TempDir::new("relay-tenant");
+    let tmp = temp_dir("relay-tenant");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("state");
     let cache_dir = tmp.path().join("cache");
@@ -1580,7 +1561,7 @@ impl BlobReader for NoopBlobStore {
 
 #[test]
 fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once() {
-    let tmp = TempDir::new("dropped-reply-e2e");
+    let tmp = temp_dir("dropped-reply-e2e");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("vol-state");
     fs::create_dir_all(&blob_dir).unwrap();
@@ -1757,7 +1738,7 @@ fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once(
 
 #[test]
 fn oversized_extents_publish_and_readback_through_pager_relay() {
-    let tmp = TempDir::new("oversized-extents");
+    let tmp = temp_dir("oversized-extents");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("vol-state");
     let cache_dir = tmp.path().join("pager-cache");
@@ -2171,7 +2152,7 @@ fn volume_fs_recall_retry_end_to_end_through_pager_relay_and_real_volume_process
 
     ensure_seam_test_host();
 
-    let tmp = TempDir::new("vfs-recall-retry");
+    let tmp = temp_dir("vfs-recall-retry");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("vol-state");
     let cache_dir = tmp.path().join("pager-cache");

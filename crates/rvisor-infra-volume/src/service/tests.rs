@@ -1867,3 +1867,249 @@ fn log_command_rejects_v5_and_roundtrips_v6_deterministic_fields() {
         Err(VolumeError::Wire(WireError::UnsupportedVersion(5)))
     ));
 }
+
+#[test]
+fn stale_file_and_dir_lease_epochs_rejected_across_raft_snapshot_restore() {
+    let log = Arc::new(ToggleLeaderLog::new());
+    let store = Arc::new(MemoryStore::new());
+    let clock = Arc::new(ManualClock::new(10_000));
+    let open = || {
+        VolumeService::open(
+            store.clone(),
+            log.clone(),
+            clock.clone(),
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap()
+    };
+
+    let svc = open();
+    svc.create_volume(1, VolumeConfig::default()).unwrap();
+    let (s1, _, _) = svc
+        .open_session(1, 0, JobId::new(1, 1), PlacementEpoch(1), vec![])
+        .unwrap();
+    let (s2, _, _) = svc
+        .open_session(1, 0, JobId::new(1, 2), PlacementEpoch(1), vec![])
+        .unwrap();
+
+    // Create a file and a directory, then acquire and release leases on s1 to establish epoch 1.
+    let VolumeResponse::Attr { attr: f_attr } = svc
+        .execute(VolumeRequestEnvelope {
+            session_id: s1,
+            seq: 1,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "f".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        })
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let VolumeResponse::Attr { attr: d_attr } = svc
+        .execute(VolumeRequestEnvelope {
+            session_id: s1,
+            seq: 2,
+            request: VolumeRequest::Mkdir {
+                parent: ROOT_INODE,
+                name: "d".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        })
+        .unwrap()
+    else {
+        unreachable!();
+    };
+
+    let VolumeResponse::LeaseGranted { epoch: f_ep1, .. } = svc
+        .execute(VolumeRequestEnvelope {
+            session_id: s1,
+            seq: 3,
+            request: VolumeRequest::AcquireLease {
+                inode: f_attr.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let VolumeResponse::DirLeaseGranted { epoch: d_ep1, .. } = svc
+        .execute(VolumeRequestEnvelope {
+            session_id: s1,
+            seq: 4,
+            request: VolumeRequest::AcquireDirLease {
+                dir_inode: d_attr.inode,
+                reserved_ino_count: 4,
+            },
+        })
+        .unwrap()
+    else {
+        unreachable!();
+    };
+
+    // Release on s1 and re-acquire on s2 so epochs advance to f_ep2 > f_ep1 and d_ep2 > d_ep1.
+    svc.execute(VolumeRequestEnvelope {
+        session_id: s1,
+        seq: 5,
+        request: VolumeRequest::ReleaseLease {
+            inode: f_attr.inode,
+            epoch: f_ep1,
+        },
+    })
+    .unwrap();
+    svc.execute(VolumeRequestEnvelope {
+        session_id: s1,
+        seq: 6,
+        request: VolumeRequest::ReleaseDirLease {
+            dir_inode: d_attr.inode,
+            epoch: d_ep1,
+        },
+    })
+    .unwrap();
+
+    let VolumeResponse::LeaseGranted { epoch: f_ep2, .. } = svc
+        .execute(VolumeRequestEnvelope {
+            session_id: s2,
+            seq: 1,
+            request: VolumeRequest::AcquireLease {
+                inode: f_attr.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let VolumeResponse::DirLeaseGranted {
+        epoch: d_ep2,
+        ino_start,
+        ..
+    } = svc
+        .execute(VolumeRequestEnvelope {
+            session_id: s2,
+            seq: 2,
+            request: VolumeRequest::AcquireDirLease {
+                dir_inode: d_attr.inode,
+                reserved_ino_count: 4,
+            },
+        })
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    assert!(f_ep2 > f_ep1);
+    assert!(d_ep2 > d_ep1);
+
+    // Snapshot and compact the log so reopen restores purely from the RVVR Raft snapshot.
+    let snap_index = {
+        let state = svc.state.lock().unwrap();
+        let idx = state.last_applied_index;
+        let bytes = encode_service_snapshot(&state, idx, log.leader_term()).unwrap();
+        log.snapshot.set((idx, bytes)).unwrap();
+        idx
+    };
+    log.compact_up_to(snap_index).unwrap();
+    drop(svc);
+
+    let restored = open();
+
+    // Stale file lease epoch must be rejected after snapshot restore.
+    let stale_file = restored.execute(VolumeRequestEnvelope {
+        session_id: s2,
+        seq: 3,
+        request: VolumeRequest::Publish {
+            inode: f_attr.inode,
+            lease_epoch: f_ep1,
+            deltas: vec![],
+            mtime_unix_ms: 11_000,
+            expected_base_versions: None,
+        },
+    });
+    assert!(
+        matches!(
+            stale_file,
+            Err(VolumeError::StaleLeaseEpoch {
+                inode,
+                expected: Some(exp),
+                provided,
+            }) if inode == f_attr.inode && exp == f_ep2 && provided == f_ep1
+        ),
+        "expected StaleLeaseEpoch for file after snapshot restore, got {stale_file:?}"
+    );
+
+    // Stale directory lease epoch must be rejected after snapshot restore.
+    let stale_dir = restored.execute(VolumeRequestEnvelope {
+        session_id: s2,
+        seq: 4,
+        request: VolumeRequest::PublishDirBatch {
+            dir_inode: d_attr.inode,
+            epoch: d_ep1,
+            ops: vec![DirBatchOp::CreateFile {
+                parent: d_attr.inode,
+                inode: ino_start,
+                name: "stale.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                mtime_unix_ms: 11_000,
+                extents: vec![],
+            }],
+        },
+    });
+    assert!(
+        matches!(
+            stale_dir,
+            Err(VolumeError::StaleLeaseEpoch {
+                inode,
+                expected: Some(exp),
+                provided,
+            }) if inode == d_attr.inode && exp == d_ep2 && provided == d_ep1
+        ),
+        "expected StaleLeaseEpoch for dir after snapshot restore, got {stale_dir:?}"
+    );
+
+    // Current file and dir lease epochs must still succeed after snapshot restore.
+    restored
+        .execute(VolumeRequestEnvelope {
+            session_id: s2,
+            seq: 5,
+            request: VolumeRequest::Publish {
+                inode: f_attr.inode,
+                lease_epoch: f_ep2,
+                deltas: vec![],
+                mtime_unix_ms: 12_000,
+                expected_base_versions: None,
+            },
+        })
+        .unwrap();
+    restored
+        .execute(VolumeRequestEnvelope {
+            session_id: s2,
+            seq: 6,
+            request: VolumeRequest::PublishDirBatch {
+                dir_inode: d_attr.inode,
+                epoch: d_ep2,
+                ops: vec![DirBatchOp::CreateFile {
+                    parent: d_attr.inode,
+                    inode: ino_start,
+                    name: "fresh.txt".into(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    mtime_unix_ms: 12_000,
+                    extents: vec![],
+                }],
+            },
+        })
+        .unwrap();
+}

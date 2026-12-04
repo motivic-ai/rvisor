@@ -1,4 +1,4 @@
-//! Per-volume replicated metadata state machine (`V1`, `V3`, `V4`, `V5`, `V6`).
+//! Per-volume replicated metadata state machine.
 //!
 //! All state mutations pass through [`VolumeLog`] before updating in-memory state so restarts
 //! and leader failovers replay deterministically. Copy-on-write [`VolumeTreeNode`](rvisor_blob::IndexKind::VolumeTreeNode)

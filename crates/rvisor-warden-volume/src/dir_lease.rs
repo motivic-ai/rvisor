@@ -1,4 +1,4 @@
-//! Client-side directory lease manager with batched namespace mutations (V3, `B:F15.2`).
+//! Client-side directory lease manager with batched namespace mutations (`B:F15.2`).
 //!
 //! Acquires directory leases carrying a reserved inode range `[ino_start .. ino_start + count)`,
 //! executes local `create`, `mkdir`, and `unlink` operations (including nested subdirectories

@@ -1,4 +1,4 @@
-//! Volume-level extent compaction driver (`V4` / `V5`).
+//! Volume-level extent compaction driver.
 //!
 //! Walks a volume's live directory tree iteratively (never recursing on directory depth), finds
 //! fragmented regular files, packs contiguous extent runs into bounded `BlobStore` data blobs
