@@ -252,6 +252,12 @@ impl WorkerMtlsListener {
         listener: TcpListener,
         config: WorkerMtlsConfig,
     ) -> Result<Self, WorkerMtlsError> {
+        if config.region.trim().is_empty() {
+            return Err(WorkerMtlsError::RegionMismatch {
+                expected: "<non-empty region>".to_owned(),
+                actual: config.region,
+            });
+        }
         let trust_domain = config.trust_domain.clone();
         let region = config.region.clone();
         let allowed_roles = config.allowed_roles.clone();
@@ -440,6 +446,12 @@ impl WorkerMtlsConnector {
     ) -> Result<Self, WorkerMtlsError> {
         let trust_domain = trust_domain.into();
         let region = region.into();
+        if region.trim().is_empty() {
+            return Err(WorkerMtlsError::RegionMismatch {
+                expected: "<non-empty region>".to_owned(),
+                actual: region,
+            });
+        }
         let build = |role: SvidRoleKind, label: &'static str| {
             ServiceMtlsConnector::new(ServiceMtlsClientConfig::new(
                 &trust_domain,
@@ -571,9 +583,12 @@ impl WorkerMtlsConnector {
     where
         F: FnMut(i64) -> Result<LeafSvid, SvidError> + Send + 'static,
     {
-        Ok(self
-            .scheduler
-            .spawn_rotation_worker(initial_leaf, interval, issue_fn)?)
+        self.spawn_rotation_worker_with_clock(
+            interval,
+            initial_leaf,
+            rvisor_infra_svid::now_unix_secs,
+            issue_fn,
+        )
     }
 
     /// Spawns a background [`SvidRotationWorker`] using an explicit clock closure (for deterministic tests).
