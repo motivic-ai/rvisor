@@ -2235,7 +2235,7 @@ class _StubSdk:
         self.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: self._LockRes(1)
         self.ring_read_fn = lambda reader, from_seq, max_items, timeout: []
 
-    def DataClient(self, *, url: str, timeout: float = 10.0) -> object:
+    def DataClient(self, *, url: str, timeout: float = 10.0, max_retries: int = 0) -> object:
         sdk = self
 
         class _Client:

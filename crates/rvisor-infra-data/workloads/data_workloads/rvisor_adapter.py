@@ -122,7 +122,7 @@ class RvisorAdapter:
         self._clients: list[Any] = []
         self._url_to_idx: dict[str, int] = {}
         for idx, raw_url in enumerate(raw_urls):
-            client = sdk.DataClient(url=raw_url, timeout=float(timeout))
+            client = sdk.DataClient(url=raw_url, timeout=float(timeout), max_retries=0)
             self._clients.append(client)
             self._url_to_idx[client.url] = idx
             for candidate in (raw_url, str(client.url)):
