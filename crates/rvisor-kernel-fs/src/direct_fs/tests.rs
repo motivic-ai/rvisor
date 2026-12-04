@@ -295,6 +295,27 @@ fn recursive_rm_does_not_follow_symlinks() {
                 .unwrap(),
             b"safe"
         );
+
+        // Final `.` or `..` components MUST be rejected before recursing into `/` or parent dirs.
+        for dangerous in ["/.", "/..", ".", "..", "/keep/.", "/keep/..", "/keep/./"] {
+            assert_eq!(
+                fs.rm(
+                    dangerous,
+                    DirectRmOptions {
+                        recursive: true,
+                        force: true,
+                        as_root: false,
+                    },
+                ),
+                Err(Errno::EINVAL),
+                "expected EINVAL for rm({dangerous:?})"
+            );
+        }
+        assert_eq!(
+            fs.read_all("/keep/precious.txt", 64, DirectFsOptions::default())
+                .unwrap(),
+            b"safe"
+        );
     });
 }
 

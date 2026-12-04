@@ -303,7 +303,7 @@ impl DirectFsHandle {
                 thread,
                 fs_ctx,
                 path_bytes,
-                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY | OpenFlags::NOFOLLOW,
                 0,
                 cred,
             )?;
@@ -424,6 +424,10 @@ impl DirectFsHandle {
         if trimmed.is_empty() {
             return Err(Errno::EBUSY);
         }
+        let final_component = trimmed.rsplit('/').next().unwrap_or("");
+        if final_component == "." || final_component == ".." {
+            return Err(Errno::EINVAL);
+        }
         self.with_root_ctx(|thread, fs_ctx| {
             let st = match self.vfs.lstat_with_cred(thread, fs_ctx, path_bytes, cred) {
                 Ok(st) => st,
@@ -464,7 +468,7 @@ impl DirectFsHandle {
             thread,
             fs_ctx,
             dir_path.as_bytes(),
-            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY | OpenFlags::NOFOLLOW,
             0,
             cred,
         ) {
