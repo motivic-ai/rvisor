@@ -8,6 +8,7 @@
 //! flat, fixed-layout inode/dirent/extent tables with image-local inode IDs (`1..=N`, root `1`).
 
 pub mod build;
+pub mod cache_mount;
 pub mod context_upload;
 pub mod corpus;
 pub mod delta;
@@ -20,9 +21,11 @@ pub mod format;
 pub mod gpu_layer;
 pub mod ingest;
 pub mod json;
+pub mod mounts;
 pub mod overlay;
 pub mod reader;
 pub mod receipt;
+pub mod recipe;
 pub mod registry;
 pub mod spec;
 pub mod vivid_disk;
@@ -32,9 +35,11 @@ pub use build::{
     BuildContext, BuildIndex, BuildOptions, BuildPlan, BuildStagePlan, BuildStep, BuildStepKind,
     CopyFrom, CopySourceFs, MAX_PLAN_RETAINED_BYTES, MAX_STAGE_ARG_BYTES, MAX_STAGE_ARGS,
     MAX_STAGE_ENV_BYTES, MAX_STAGE_ENV_VARS, MAX_STAGE_WORKDIR_BYTES, MIN_BUILD_INDEX_VERSION,
-    STEP_CACHE_KEY_DOMAIN, StepCacheKey, StepParent, compute_step_cache_key, ingest_build_context,
+    STEP_CACHE_KEY_DOMAIN, StepCacheKey, StepParent, compute_step_cache_key,
+    compute_step_cache_key_with_bind_sources, ingest_build_context,
     ingest_build_context_with_ignore,
 };
+pub use cache_mount::{BuildCacheStore, CacheMountKey, CacheMountLease};
 pub use context_upload::{
     CommitResult, ContextEntry, ContextEntryKind, ContextReceiver, ContextUploadError,
     ContextUploadOptions, CountingStore, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS,
@@ -81,6 +86,10 @@ pub use ingest::{
     ingest_oci_dir, ingest_oci_tar, ingest_rootfs_tar, ingest_rootfs_tar_profiled,
     ingest_single_binary,
 };
+pub use mounts::{
+    BindMountSpec, CacheMountSpec, CacheSharing, RunMount, TmpfsMountSpec, canonical_mount_string,
+    parse_run_mount, parse_run_mounts,
+};
 pub use overlay::{
     ImageOverlay, OverlayCommitResult, OverlayExtentPatch, OverlayMetadataPatch, OverlayNodeMeta,
     OverlayPatchData, apply_overlay_to_image,
@@ -89,6 +98,10 @@ pub use reader::{DirEntryRef, ImageReader, MAX_SYMLINK_DEPTH, ResolvedExtent};
 pub use receipt::{
     IMAGE_BUILD_RECEIPT_MAGIC, IMAGE_BUILD_RECEIPT_PAYLOAD_LEN, IMAGE_BUILD_RECEIPT_VERSION,
     ImageBuildReceipt, MIN_IMAGE_BUILD_RECEIPT_VERSION, is_image_build_receipt,
+};
+pub use recipe::{
+    ImageBase, ImageRecipe, ImageStage, RVISOR_BLOB_BASE_PREFIX, RVISOR_IMAGE_BASE_PREFIX,
+    RVISOR_SNAP_ID_BASE_PREFIX, RVISOR_SNAP_NAME_BASE_PREFIX, RecipeStep,
 };
 pub use registry::{
     HttpRegistryTransport, ImageRef, ImageReference, OciRegistryClient, PullOptions, PullResult,

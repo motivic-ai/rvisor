@@ -17,13 +17,15 @@ use tar::{Archive, EntryType};
 
 use crate::build::{
     BuildIndex, BuildPlan, BuildStep, BuildStepKind, CopyFrom, CopySourceFs, ResolvedCopyEntry,
-    StepCacheKey, StepParent, check_stage_config_env, check_workdir_len, compute_step_cache_key,
-    dest_names_dir, resolve_copy_or_add_plan, resolve_workdir,
+    StepCacheKey, StepParent, check_stage_config_env, check_workdir_len,
+    compute_step_cache_key_with_bind_sources, dest_names_dir, resolve_copy_from,
+    resolve_copy_or_add_plan, resolve_workdir,
 };
 use crate::dockerfile::{CommandForm, CopySource, Dockerfile, Heredoc, StageBase};
 use crate::error::ImageError;
 use crate::format::{ImageConfig, ImageInodeId, InodeKind, MODE_PERM_MASK};
 use crate::ingest::{IngestOptions, sniff_archive};
+use crate::mounts::{CacheMountSpec, RunMount, parse_run_mounts};
 use crate::overlay::{
     ImageOverlay, OverlayNodeMeta, apply_overlay_to_image, note_extent_end, verify_extent_bounds,
 };
@@ -67,6 +69,24 @@ pub struct RunStepContext<'a> {
     pub network: Option<&'a str>,
     /// Optional `--security=...` flag (`sandbox`, `insecure`).
     pub security: Option<&'a str>,
+}
+
+impl RunStepContext<'_> {
+    /// Parse all raw `--mount=...` specs declared on this `RUN` step into typed [`RunMount`]s.
+    pub fn parsed_mounts(&self) -> Result<Vec<RunMount>, ImageError> {
+        parse_run_mounts(self.mounts)
+    }
+
+    /// Return all typed `type=cache` mount specifications declared on this `RUN` step.
+    pub fn cache_mounts(&self) -> Result<Vec<CacheMountSpec>, ImageError> {
+        let mut out = Vec::new();
+        for mount in self.parsed_mounts()? {
+            if let RunMount::Cache(spec) = mount {
+                out.push(spec);
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl std::fmt::Debug for RunStepContext<'_> {
@@ -503,6 +523,13 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
         let mut stage_base_workdirs: HashMap<usize, String> = HashMap::new();
         let mut verified_blob_presence: HashSet<BlobId> = HashSet::new();
 
+        let mut stage_name_map: HashMap<String, usize> = HashMap::new();
+        for stage in &plan.stages {
+            if let Some(ref name) = stage.name {
+                stage_name_map.insert(name.to_ascii_lowercase(), stage.stage_index);
+            }
+        }
+
         let mut step_records: Vec<ExecutedStepRecord> = Vec::new();
         let mut cache_hits = 0usize;
         let mut cache_misses = 0usize;
@@ -612,9 +639,76 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                     store: &active_store,
                 });
 
+                // Resolve bind mount source ImageReaders for `RUN --mount=type=bind,...` (#1763).
+                let mut bind_source_readers: BTreeMap<Option<String>, ImageReader> =
+                    BTreeMap::new();
+                if let BuildStepKind::Run { mounts, .. } = &step.kind
+                    && !mounts.is_empty()
+                {
+                    for mount in parse_run_mounts(mounts)? {
+                        let RunMount::Bind(bind) = mount else {
+                            continue;
+                        };
+                        if bind_source_readers.contains_key(&bind.from) {
+                            continue;
+                        }
+                        let reader = match &bind.from {
+                            None => context_reader.clone(),
+                            Some(from_ref) => match resolve_copy_from(
+                                from_ref,
+                                stage.stage_index,
+                                &stage_name_map,
+                            )? {
+                                CopyFrom::Context => context_reader.clone(),
+                                CopyFrom::Stage(dep_idx) => {
+                                    let (_, dep_reader) =
+                                        stage_outputs.get(&dep_idx).ok_or_else(|| {
+                                            ImageError::BuildPlan(format!(
+                                                "RUN --mount=type=bind,from={from_ref} references unexecuted stage {dep_idx}"
+                                            ))
+                                        })?;
+                                    dep_reader.clone()
+                                }
+                                CopyFrom::ExternalImage(ext_ref) => {
+                                    let (resolved, ext_reader) = self.resolve_and_load_base(
+                                        plain_resolver,
+                                        false,
+                                        &ext_ref,
+                                        &stage.platform,
+                                        &active_store,
+                                        &mut resolved_base_cache,
+                                        &mut verified_blob_presence,
+                                    )?;
+                                    output_build_index.add_base_image(resolved.image_id);
+                                    ext_reader
+                                }
+                            },
+                        };
+                        bind_source_readers.insert(bind.from, reader);
+                    }
+                }
+                let bind_sources: BTreeMap<Option<String>, CopySourceFs<'_, _>> =
+                    bind_source_readers
+                        .iter()
+                        .map(|(k, reader)| {
+                            (
+                                k.clone(),
+                                CopySourceFs {
+                                    reader,
+                                    store: &active_store,
+                                },
+                            )
+                        })
+                        .collect();
+
                 // Compute deterministic StepCacheKey.
-                let cache_key =
-                    compute_step_cache_key(&step_parent, &stage.platform, step, copy_source_fs)?;
+                let cache_key = compute_step_cache_key_with_bind_sources(
+                    &step_parent,
+                    &stage.platform,
+                    step,
+                    copy_source_fs,
+                    &bind_sources,
+                )?;
 
                 // Probe warm BuildIndex (unless `--no-cache`).
                 let cached_hit = if !spec.no_cache {
