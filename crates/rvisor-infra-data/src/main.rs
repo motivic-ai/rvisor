@@ -9,10 +9,10 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,8 @@ use rvisor_infra_data::{
     DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_SVID_RELOAD_INTERVAL_MS,
     DEFAULT_TLS_SERVER_NAME, DataLog, DataNodeMtlsConfig, DataRaftStateMachine, DataServer,
-    DataService, DataServiceConfig, DurabilityMode, ListenEndpoint, LocalWalDataLog, RaftDataLog,
-    SystemClock, parse_svid_role_list, parse_tls_server_name, write_addr_file,
+    DataService, DataServiceConfig, DurabilityMode, KeyRing, ListenEndpoint, LocalWalDataLog,
+    RaftDataLog, SystemClock, parse_svid_role_list, parse_tls_server_name, write_addr_file,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_LEASE_MARGIN_MS,
@@ -82,6 +82,7 @@ struct CliArgs {
     raft: Option<RaftArgs>,
     tls: Option<TlsArgs>,
     grant_keys: Option<PathBuf>,
+    encryption_key_file: Option<PathBuf>,
     remote_regions: HashMap<String, String>,
     blob_spill_threshold: usize,
     max_connections: usize,
@@ -109,6 +110,7 @@ fn usage() -> &'static str {
        --durability <mode>              WAL mode: memory | buffered | fdatasync (default: fdatasync if --state-dir, else memory in standalone mode; Raft mode requires --state-dir or explicit --durability memory)\n\
        --remote-region <name=addr>      Remote regional leader endpoint (repeatable)\n\
        --blob-spill-threshold <bytes>   Large-value blob spill threshold in bytes (default: 65536)\n\
+       --encryption-key-file <path>     Master AES-256-GCM key ring file (mode 0600 or stricter) enabling OBJ_FLAG_ENCRYPTED dicts; reloaded on Unix SIGHUP\n\
        --max-connections <count>        Maximum concurrent client connections (default: 1024)\n\
        --shutdown-timeout-ms <ms>       How long SIGTERM/SIGINT waits for connections to drain (default: 3000)\n\
        -V, --version                    Print version and exit\n\
@@ -208,6 +210,7 @@ fn parse_args(args: &[String]) -> Result<CliParseOutcome, String> {
     let mut tls_server_name: Option<String> = None;
     let mut tls_client_roles: Option<String> = None;
     let mut grant_keys: Option<PathBuf> = None;
+    let mut encryption_key_file: Option<PathBuf> = None;
     let mut tls_reload_interval_ms: Option<u64> = None;
     let mut remote_regions = HashMap::new();
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
@@ -342,6 +345,13 @@ fn parse_args(args: &[String]) -> Result<CliParseOutcome, String> {
             Long("tls-server-name") => tls_server_name = Some(next_val(&mut parser)?),
             Long("tls-client-roles") => tls_client_roles = Some(next_val(&mut parser)?),
             Long("data-grant-keys") => grant_keys = Some(PathBuf::from(next_val(&mut parser)?)),
+            Long("encryption-key-file") => {
+                let path = PathBuf::from(next_val(&mut parser)?);
+                if path.as_os_str().is_empty() {
+                    return Err("--encryption-key-file must not be empty".into());
+                }
+                encryption_key_file = Some(path);
+            }
             Long("tls-reload-interval-ms") => {
                 let v = next_val(&mut parser)?;
                 let ms = v
@@ -522,6 +532,7 @@ fn parse_args(args: &[String]) -> Result<CliParseOutcome, String> {
         raft,
         tls,
         grant_keys,
+        encryption_key_file,
         remote_regions,
         blob_spill_threshold,
         max_connections,
@@ -666,6 +677,63 @@ fn spawn_tls_reloader(
     .map_err(|e| format!("failed to start TLS SVID reloader: {e}"))
 }
 
+#[cfg(unix)]
+struct EncryptionKeyReloadGuard {
+    sig_id: signal_hook::SigId,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for EncryptionKeyReloadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        signal_hook::low_level::unregister(self.sig_id);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_encryption_key_reloader(
+    ring: Arc<RwLock<KeyRing>>,
+    path: PathBuf,
+) -> Result<EncryptionKeyReloadGuard, String> {
+    let pending = Arc::new(AtomicBool::new(false));
+    let sig_id = signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&pending))
+        .map_err(|e| format!("failed to install SIGHUP handler for encryption key reload: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let join = thread::Builder::new()
+        .name("rvisor-data-key-reload".into())
+        .spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if pending.swap(false, Ordering::AcqRel) {
+                    match KeyRing::reload_into(&ring, &path) {
+                        Ok(primary) => {
+                            eprintln!(
+                                "rvisor-infra-data: reloaded encryption key ring on SIGHUP (primary_key_id={primary})"
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "rvisor-infra-data: SIGHUP encryption key reload failed (retaining active ring): {err}"
+                            );
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        })
+        .map_err(|e| format!("failed to spawn encryption key reloader thread: {e}"))?;
+    Ok(EncryptionKeyReloadGuard {
+        sig_id,
+        stop,
+        join: Some(join),
+    })
+}
+
 /// First SIGTERM or SIGINT sets `stop`; a second one finds it set and exits at once. A watchdog
 /// exits once `limit` has passed since the first, whatever the drain is stuck on.
 #[cfg(unix)]
@@ -722,6 +790,19 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
+    let encryption_key_ring = match cli.encryption_key_file {
+        Some(ref path) => {
+            let ring = KeyRing::load_from_file(path).map_err(|e| {
+                format!(
+                    "failed to load --encryption-key-file {}: {e}",
+                    path.display()
+                )
+            })?;
+            Some(Arc::new(RwLock::new(ring)))
+        }
+        None => None,
+    };
+
     // Before anything is published: whoever learns the address may signal at once.
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
@@ -731,6 +812,14 @@ fn run() -> Result<(), String> {
         (Some(mtls), Some(tls)) => Some(spawn_tls_reloader(
             mtls.reloader().clone(),
             tls.reload_interval_ms,
+        )?),
+        _ => None,
+    };
+    #[cfg(unix)]
+    let key_reload_guard = match (&encryption_key_ring, &cli.encryption_key_file) {
+        (Some(ring), Some(path)) => Some(spawn_encryption_key_reloader(
+            Arc::clone(ring),
+            path.clone(),
         )?),
         _ => None,
     };
@@ -794,6 +883,7 @@ fn run() -> Result<(), String> {
         peer_tls_server_name,
         raft_compact_bytes: cli.raft_compact_bytes,
         raft_max_snapshot_bytes: cli.raft_max_snapshot_bytes,
+        encryption_key_ring,
         ..DataServiceConfig::default()
     };
 
@@ -865,6 +955,8 @@ fn run() -> Result<(), String> {
     let _ = io::stdout().flush();
 
     let served = server.serve_until(Arc::clone(&stop));
+    #[cfg(unix)]
+    drop(key_reload_guard);
     #[cfg(unix)]
     drop(pem_reload_guard);
     if let Some(raft_log) = &raft_log {

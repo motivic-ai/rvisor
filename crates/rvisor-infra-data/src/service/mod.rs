@@ -39,9 +39,9 @@ use crate::log::{DataLog, LocalWalDataLog, UnresolvedSync};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
     DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_GRANT, FLAG_STALE_OK,
-    FrameHeader, LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_OBJECT_SCAN_EXAMINED,
-    MAX_OBJECT_SCAN_LIMIT, MAX_SINGLE_ITEM_PAYLOAD_LEN, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode,
-    negotiate_data_version,
+    FrameHeader, KNOWN_OBJ_FLAGS_MASK, LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN,
+    MAX_OBJECT_SCAN_EXAMINED, MAX_OBJECT_SCAN_LIMIT, MAX_SINGLE_ITEM_PAYLOAD_LEN,
+    OBJ_FLAG_ENCRYPTED, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, negotiate_data_version,
 };
 use crate::queue::{FrozenQueue, QueueObject};
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog, Stopped};
@@ -49,6 +49,7 @@ use crate::replication::{
     DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth, RemoteRegionPool, is_connectivity_error,
 };
 use crate::ring::{AsyncRingWaiter, FrozenRing, MAX_LONG_POLL_WAIT_MS, RingObject};
+use crate::sealed::{ENVELOPE_OVERHEAD, KeyRing, build_entry_aad, seal, unseal};
 use crate::util::{
     Clock, FastBuildHasher, SystemClock, crc32c, generate_capability_token, generate_server_id,
 };
@@ -238,6 +239,10 @@ pub struct DataServiceConfig {
     /// Sum what durable writes spend waiting for an object's gate and in the log's commit
     /// ([`DataService::durable_timing`]). Off by default: two clock reads per gate and commit.
     pub time_durable_writes: bool,
+    /// Optional master encryption key ring enabling `OBJ_FLAG_ENCRYPTED` at-rest envelope
+    /// encryption for `Dict` objects (`#2896`, `#1555`). When `None`, creating or operating on an
+    /// encrypted dict fails closed with `InvalidArgument`.
+    pub encryption_key_ring: Option<Arc<RwLock<KeyRing>>>,
 }
 
 impl Default for DataServiceConfig {
@@ -257,6 +262,7 @@ impl Default for DataServiceConfig {
             blackout_failure_threshold: DEFAULT_BLACKOUT_FAILURE_THRESHOLD,
             dict_scan_index_idle_ms: DEFAULT_DICT_SCAN_INDEX_IDLE_MS,
             time_durable_writes: false,
+            encryption_key_ring: None,
         }
     }
 }
@@ -778,7 +784,7 @@ impl DataService {
             let is_cacheable_read = matches!(
                 opcode,
                 Opcode::DictGet | Opcode::DictKeys | Opcode::DictLen | Opcode::CounterGet
-            );
+            ) && !(entry.meta.encrypted && opcode == Opcode::DictGet);
             if !(stale_ok && is_cacheable_read) {
                 return true;
             }

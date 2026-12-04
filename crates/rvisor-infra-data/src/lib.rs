@@ -23,6 +23,7 @@ pub mod raft_log;
 pub mod replication;
 pub mod ring;
 pub mod rpc;
+pub mod sealed;
 pub mod server;
 pub mod service;
 #[cfg(test)]
@@ -61,14 +62,21 @@ pub use proto::{
     LockRenewResp, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT,
     MAX_DICT_SCAN_PREVIEW_BYTES, MAX_OBJECT_SCAN_EXAMINED, MAX_OBJECT_SCAN_LIMIT,
     MAX_QUEUE_PEEK_LIMIT, MAX_QUEUE_PEEK_PREVIEW_BYTES, MAX_SINGLE_ITEM_PAYLOAD_LEN,
-    MIN_DATA_PROTO_VERSION, OBJ_FLAG_SINGLE_READER, ObjectKind, ObjectScanEntry, ObjectScanResp,
-    ObjectSummary, Opcode, QueueDelivery, QueuePeekEntry, QueuePeekResp, QueuePeekState,
-    QueuePutResp, QueueStatsResp, RawFrameHeader, RingAppendResp, RingFetchItem, RingFetchResp,
-    RingSeekResp, RingStatsResp, is_supported_data_version, negotiate_data_version,
+    MIN_DATA_PROTO_VERSION, OBJ_FLAG_ENCRYPTED, OBJ_FLAG_SINGLE_READER, ObjectKind,
+    ObjectScanEntry, ObjectScanResp, ObjectSummary, Opcode, QueueDelivery, QueuePeekEntry,
+    QueuePeekResp, QueuePeekState, QueuePutResp, QueueStatsResp, RawFrameHeader, RingAppendResp,
+    RingFetchItem, RingFetchResp, RingSeekResp, RingStatsResp, is_supported_data_version,
+    negotiate_data_version,
 };
 pub use raft_log::{DataRaftStateMachine, RaftDataLog};
 pub use replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth};
 pub use rpc::{DataRpcHandler, DataRpcServer};
+pub use sealed::{
+    ENTRY_AAD_DOMAIN, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_NONCE_LEN, ENVELOPE_OVERHEAD,
+    ENVELOPE_TAG_LEN, ENVELOPE_VERSION, KeyRing, MasterKey, SECRET_RECORD_MAGIC,
+    SECRET_RECORD_VERSION, SECRET_SCOPE_BODY, SECRET_SCOPE_HEADERS, SecretMountMode, SecretRecord,
+    SecretSubstitutionScope, build_entry_aad, envelope_key_id, rewrap, seal, unseal,
+};
 pub use server::{
     BoundAddress, DEFAULT_MAX_CONNECTIONS, DataServer, DataServerHandle, ListenEndpoint,
     MAX_GRANTS_PER_CONNECTION, write_addr_file,

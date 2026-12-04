@@ -871,6 +871,7 @@ pub struct ObjectMeta {
     pub standalone_expires_at_ms: Option<u64>,
     pub consistency: Consistency,
     pub durable_default: bool,
+    pub encrypted: bool,
     pub home_region: String,
     pub remote_object_id: Option<u64>,
 }

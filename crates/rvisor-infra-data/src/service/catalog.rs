@@ -320,6 +320,31 @@ impl DataService {
                 "bounded counters (min_val / max_val) require Consistency::Global".into(),
             ));
         }
+        if (req.obj_flags & !KNOWN_OBJ_FLAGS_MASK) != 0 {
+            return Err(DataError::InvalidArgument(format!(
+                "unknown obj_flags bits: {:#010x}",
+                req.obj_flags & !KNOWN_OBJ_FLAGS_MASK
+            )));
+        }
+        if (req.obj_flags & OBJ_FLAG_SINGLE_READER) != 0 && req.kind != ObjectKind::Queue {
+            return Err(DataError::InvalidArgument(
+                "OBJ_FLAG_SINGLE_READER is only valid for ObjectKind::Queue".into(),
+            ));
+        }
+        let requested_encrypted = (req.obj_flags & OBJ_FLAG_ENCRYPTED) != 0;
+        if requested_encrypted {
+            if req.kind != ObjectKind::Dict {
+                return Err(DataError::InvalidArgument(
+                    "OBJ_FLAG_ENCRYPTED is only valid for ObjectKind::Dict".into(),
+                ));
+            }
+            if self.cfg.encryption_key_ring.is_none() {
+                return Err(DataError::InvalidArgument(
+                    "OBJ_FLAG_ENCRYPTED requires server encryption key ring (--encryption-key-file)"
+                        .into(),
+                ));
+            }
+        }
 
         let ephemeral = req.name.is_empty();
         if ephemeral && is_reserved_namespace(&req.namespace) {
@@ -355,6 +380,26 @@ impl DataService {
                     "object '{}/{}' already exists with kind {:?}, requested {:?}",
                     req.namespace, req.name, entry.meta.kind, req.kind
                 ));
+                return Err(if home_answered {
+                    DataError::Timeout(format!(
+                        "home answered CREATE before the local open failed: {err}"
+                    ))
+                } else {
+                    err
+                });
+            }
+            if entry.meta.encrypted != requested_encrypted {
+                let err = if entry.meta.encrypted {
+                    DataError::InvalidArgument(format!(
+                        "cannot open encrypted dict '{}/{}' without OBJ_FLAG_ENCRYPTED",
+                        req.namespace, req.name
+                    ))
+                } else {
+                    DataError::InvalidArgument(format!(
+                        "cannot open plaintext dict '{}/{}' with OBJ_FLAG_ENCRYPTED",
+                        req.namespace, req.name
+                    ))
+                };
                 return Err(if home_answered {
                     DataError::Timeout(format!(
                         "home answered CREATE before the local open failed: {err}"
@@ -548,6 +593,7 @@ impl DataService {
                 standalone_expires_at_ms,
                 consistency: req.consistency,
                 durable_default,
+                encrypted: requested_encrypted,
                 home_region: req.home_region.clone(),
                 remote_object_id,
             };

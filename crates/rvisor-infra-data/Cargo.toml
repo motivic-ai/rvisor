@@ -18,6 +18,7 @@ rvisor-blob = { workspace = true }
 rvisor-infra-log = { workspace = true }
 rvisor-infra-svid = { workspace = true }
 rvisor-rpc = { workspace = true }
+ring = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 

@@ -5,6 +5,38 @@ impl DataService {
     // Dict (0x03xx)
     // -----------------------------------------------------------------------
 
+    pub(super) fn seal_dict_value(
+        &self,
+        entry: &ObjectEntry,
+        key: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, DataError> {
+        let Some(ref lock) = self.cfg.encryption_key_ring else {
+            return Err(DataError::InvalidArgument(
+                "encrypted dict operation requires server encryption key ring".into(),
+            ));
+        };
+        let aad = build_entry_aad(&entry.meta.namespace, &entry.meta.name, key);
+        let ring = lock.read().unwrap_or_else(|e| e.into_inner());
+        seal(&ring, &aad, plaintext)
+    }
+
+    pub(super) fn unseal_dict_value(
+        &self,
+        entry: &ObjectEntry,
+        key: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, DataError> {
+        let Some(ref lock) = self.cfg.encryption_key_ring else {
+            return Err(DataError::InvalidArgument(
+                "encrypted dict operation requires server encryption key ring".into(),
+            ));
+        };
+        let aad = build_entry_aad(&entry.meta.namespace, &entry.meta.name, key);
+        let ring = lock.read().unwrap_or_else(|e| e.into_inner());
+        unseal(&ring, &aad, ciphertext)
+    }
+
     pub(super) fn handle_dict_get(
         &self,
         ctx: &mut RequestCtx,
@@ -29,22 +61,24 @@ impl DataService {
             unreachable!();
         };
 
-        if entry.is_remote_global(&self.cfg.region_name) && !stale_ok {
+        if entry.is_remote_global(&self.cfg.region_name) && (entry.meta.encrypted || !stale_ok) {
             let resp = self.forward_object_op(ctx, &entry, Opcode::DictGet, flags, payload)?;
-            // Refresh local cache from authoritative home-leader response.
-            let mut rr = BinReader::new(&resp);
-            if let Ok(rcount) = rr.read_checked_count(1)
-                && rcount == keys.len()
-            {
-                for &k in &keys {
-                    if let Ok(present) = rr.read_u8() {
-                        if present == 1
-                            && let (Ok(ver), Ok(val)) = (rr.read_u64(), rr.read_bytes_slice())
-                            && let Ok(sv) = self.spiller.store_slice(val)
-                        {
-                            dict.apply_cache_put(k.to_vec(), sv, ver);
-                        } else if present == 0 {
-                            dict.apply_cache_delete(k);
+            if !entry.meta.encrypted {
+                // Refresh local cache from authoritative home-leader response.
+                let mut rr = BinReader::new(&resp);
+                if let Ok(rcount) = rr.read_checked_count(1)
+                    && rcount == keys.len()
+                {
+                    for &k in &keys {
+                        if let Ok(present) = rr.read_u8() {
+                            if present == 1
+                                && let (Ok(ver), Ok(val)) = (rr.read_u64(), rr.read_bytes_slice())
+                                && let Ok(sv) = self.spiller.store_slice(val)
+                            {
+                                dict.apply_cache_put(k.to_vec(), sv, ver);
+                            } else if present == 0 {
+                                dict.apply_cache_delete(k);
+                            }
                         }
                     }
                 }
@@ -54,6 +88,41 @@ impl DataService {
         }
 
         self.wait_replicated_read_applies(&entry, stale_ok)?;
+        if entry.meta.encrypted {
+            let max_frame = MAX_DATA_FRAME_LEN as usize;
+            let raw = dict.get_batch_raw(&keys);
+            let start_len = out.len();
+            out.write_u32(raw.len() as u32);
+            for (k, item) in keys.iter().zip(raw) {
+                match item {
+                    Some((ver, val)) => {
+                        let ciphertext = self.spiller.resolve_to_vec(&val)?;
+                        let plaintext = self.unseal_dict_value(&entry, k, &ciphertext)?;
+                        let next_wire = (out.len() - start_len)
+                            .saturating_add(13)
+                            .saturating_add(plaintext.len());
+                        if next_wire > max_frame {
+                            return Err(DataError::InvalidFrame(format!(
+                                "DictGet response exceeds max frame size {MAX_DATA_FRAME_LEN}"
+                            )));
+                        }
+                        out.write_u8(1);
+                        out.write_u64(ver);
+                        out.write_bytes(&plaintext);
+                    }
+                    None => {
+                        let next_wire = (out.len() - start_len).saturating_add(1);
+                        if next_wire > max_frame {
+                            return Err(DataError::InvalidFrame(format!(
+                                "DictGet response exceeds max frame size {MAX_DATA_FRAME_LEN}"
+                            )));
+                        }
+                        out.write_u8(0);
+                    }
+                }
+            }
+            return Ok(());
+        }
         dict.get_batch_into_writer(&keys, &self.spiller, out)
     }
 
@@ -91,11 +160,13 @@ impl DataService {
 
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(ctx, &entry, Opcode::DictPut, flags, payload)?;
-            let mut rr = BinReader::new(&resp);
-            if let Ok(ver) = rr.read_u64() {
-                for (k, v) in raw_pairs {
-                    if let Ok(sv) = self.spiller.store_slice(v) {
-                        dict.apply_cache_put(k.to_vec(), sv, ver);
+            if !entry.meta.encrypted {
+                let mut rr = BinReader::new(&resp);
+                if let Ok(ver) = rr.read_u64() {
+                    for (k, v) in raw_pairs {
+                        if let Ok(sv) = self.spiller.store_slice(v) {
+                            dict.apply_cache_put(k.to_vec(), sv, ver);
+                        }
                     }
                 }
             }
@@ -104,8 +175,23 @@ impl DataService {
         }
 
         let mut pairs = Vec::with_capacity(raw_pairs.len());
-        for (k, v) in raw_pairs {
-            pairs.push((k.to_vec(), self.spiller.store_slice(v)?));
+        if entry.meta.encrypted {
+            let max_encrypted = MAX_SINGLE_ITEM_PAYLOAD_LEN - ENVELOPE_OVERHEAD;
+            for &(_, v) in &raw_pairs {
+                if v.len() > max_encrypted {
+                    return Err(DataError::InvalidArgument(format!(
+                        "encrypted DictPut value exceeds max payload size {max_encrypted}"
+                    )));
+                }
+            }
+            for (k, v) in raw_pairs {
+                let sealed = self.seal_dict_value(&entry, k, v)?;
+                pairs.push((k.to_vec(), self.spiller.store_owned(sealed)?));
+            }
+        } else {
+            for (k, v) in raw_pairs {
+                pairs.push((k.to_vec(), self.spiller.store_slice(v)?));
+            }
         }
 
         let now_ms = self.clock.now_unix_ms();
@@ -247,44 +333,64 @@ impl DataService {
 
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(ctx, &entry, Opcode::DictCas, flags, payload)?;
-            let mut rr = BinReader::new(&resp);
-            if let (Ok(swapped), Ok(ver)) = (rr.read_u8(), rr.read_u64())
-                && swapped == 1
-            {
-                match &new_value {
-                    Some(v) => {
-                        if let Ok(sv) = self.spiller.store_slice(v) {
-                            dict.apply_cache_put(key, sv, ver);
+            if !entry.meta.encrypted {
+                let mut rr = BinReader::new(&resp);
+                if let (Ok(swapped), Ok(ver)) = (rr.read_u8(), rr.read_u64())
+                    && swapped == 1
+                {
+                    match &new_value {
+                        Some(v) => {
+                            if let Ok(sv) = self.spiller.store_slice(v) {
+                                dict.apply_cache_put(key, sv, ver);
+                            }
                         }
+                        None => dict.apply_cache_delete(&key),
                     }
-                    None => dict.apply_cache_delete(&key),
                 }
             }
             out.write_raw(&resp);
             return Ok(());
         }
 
-        // Pre-spill candidate value ONCE (avoids double spilling on durable CAS!).
-        let stored_new = match &new_value {
-            Some(bytes) => Some(self.spiller.store_slice(bytes)?),
-            None => None,
-        };
-
         let now_ms = self.clock.now_unix_ms();
         let durable = durable_flag || entry.meta.durable_default;
-        let resp = if durable {
-            let mut gate = self.durable_gate(ctx, &entry)?;
-            entry.pending_applies.wait_empty(self)?;
-            match dict.preview_cas(&key, expected.as_deref(), &self.spiller)? {
-                DictCasPreview::Mismatch { version, current } => {
+        let resp = if entry.meta.encrypted {
+            let max_encrypted = MAX_SINGLE_ITEM_PAYLOAD_LEN - ENVELOPE_OVERHEAD;
+            if new_value.as_ref().is_some_and(|v| v.len() > max_encrypted) {
+                return Err(DataError::InvalidArgument(format!(
+                    "encrypted DictCas value exceeds max payload size {max_encrypted}"
+                )));
+            }
+            if durable {
+                let mut gate = self.durable_gate(ctx, &entry)?;
+                entry.pending_applies.wait_empty(self)?;
+                let (cur_pt, cur_ver) = match dict.get_raw(&key) {
+                    Some((ver, sv)) => {
+                        let ct = self.spiller.resolve_to_vec(&sv)?;
+                        (Some(self.unseal_dict_value(&entry, &key, &ct)?), ver)
+                    }
+                    None => (None, 0),
+                };
+                let matches = match (cur_pt.as_deref(), expected.as_deref()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                if !matches {
                     ctx.observed = true;
                     crate::proto::DictCasResp {
                         swapped: false,
-                        version,
-                        current,
+                        version: cur_ver,
+                        current: cur_pt,
                     }
-                }
-                DictCasPreview::Match => {
+                } else {
+                    let stored_new = match &new_value {
+                        Some(bytes) => {
+                            let sealed = self.seal_dict_value(&entry, &key, bytes)?;
+                            Some(self.spiller.store_owned(sealed)?)
+                        }
+                        None => None,
+                    };
                     self.ensure_object_logged(ctx, &entry)?;
                     let mut w = BinWriter::with_capacity(64);
                     match &stored_new {
@@ -318,17 +424,98 @@ impl DataService {
                         current: new_value,
                     }
                 }
+            } else {
+                let stored_new = match &new_value {
+                    Some(bytes) => {
+                        let sealed = self.seal_dict_value(&entry, &key, bytes)?;
+                        Some(self.spiller.store_owned(sealed)?)
+                    }
+                    None => None,
+                };
+                let key_for_aad = key.clone();
+                dict.cas_with_stored_and_unseal_checked(
+                    self.mutation_check(caller),
+                    key,
+                    expected.as_deref(),
+                    stored_new,
+                    new_value,
+                    now_ms,
+                    &self.spiller,
+                    |ct| self.unseal_dict_value(&entry, &key_for_aad, ct),
+                )?
             }
         } else {
-            dict.cas_with_stored_checked(
-                self.mutation_check(caller),
-                key,
-                expected.as_deref(),
-                stored_new,
-                new_value,
-                now_ms,
-                &self.spiller,
-            )?
+            // Pre-spill candidate value ONCE (avoids double spilling on durable CAS!).
+            let stored_new = match &new_value {
+                Some(bytes) => Some(self.spiller.store_slice(bytes)?),
+                None => None,
+            };
+            if durable {
+                let mut gate = self.durable_gate(ctx, &entry)?;
+                entry.pending_applies.wait_empty(self)?;
+                match dict.preview_cas(&key, expected.as_deref(), &self.spiller)? {
+                    DictCasPreview::Mismatch { version, current } => {
+                        ctx.observed = true;
+                        crate::proto::DictCasResp {
+                            swapped: false,
+                            version,
+                            current,
+                        }
+                    }
+                    DictCasPreview::Match => {
+                        self.ensure_object_logged(ctx, &entry)?;
+                        let mut w = BinWriter::with_capacity(64);
+                        match &stored_new {
+                            Some(sv) => {
+                                w.write_u8(WAL_CMD_DICT_PUT);
+                                w.write_u64(object_id);
+                                w.write_u64(now_ms);
+                                w.write_u32(1);
+                                w.write_bytes(&key);
+                                self.spiller.encode_wal_value(
+                                    sv,
+                                    self.inline_wal_values(),
+                                    &mut w,
+                                )?;
+                            }
+                            None => {
+                                w.write_u8(WAL_CMD_DICT_DELETE);
+                                w.write_u64(object_id);
+                                w.write_u64(now_ms);
+                                w.write_u32(1);
+                                w.write_bytes(&key);
+                            }
+                        }
+                        let version = self.commit_serial(
+                            ctx,
+                            &entry,
+                            &mut gate,
+                            w.as_slice(),
+                            move |body| {
+                                let PrimitiveBody::Dict(dict) = body else {
+                                    unreachable!()
+                                };
+                                dict.apply_cas_swap(key, stored_new, now_ms)
+                            },
+                        )?;
+                        crate::proto::DictCasResp {
+                            swapped: true,
+                            version,
+                            current: new_value,
+                        }
+                    }
+                }
+            } else {
+                dict.cas_with_stored_checked(
+                    self.mutation_check(caller),
+                    key,
+                    expected.as_deref(),
+                    stored_new,
+                    new_value,
+                    now_ms,
+                    &self.spiller,
+                )?
+            }
         };
 
         out.write_u8(u8::from(resp.swapped));
@@ -404,11 +591,17 @@ impl DataService {
             unreachable!();
         };
         let now_ms = self.clock.now_unix_ms();
+        // Encrypted dicts never expose value bytes in scan previews.
+        let effective_preview_bytes = if entry.meta.encrypted {
+            0
+        } else {
+            preview_bytes
+        };
         let res = dict.scan_into_writer(
             prefix,
             after_key,
             limit,
-            preview_bytes,
+            effective_preview_bytes,
             now_ms,
             &self.spiller,
             out,
@@ -477,18 +670,20 @@ impl DataService {
 
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(ctx, &entry, Opcode::DictTx, flags, payload)?;
-            let mut rr = BinReader::new(&resp);
-            if let (Ok(committed), Ok(ver)) = (rr.read_u8(), rr.read_u64())
-                && committed == 1
-            {
-                for (key, maybe_val) in raw_writes {
-                    match maybe_val {
-                        Some(val) => {
-                            if let Ok(sv) = self.spiller.store_slice(val) {
-                                dict.apply_cache_put(key.to_vec(), sv, ver);
+            if !entry.meta.encrypted {
+                let mut rr = BinReader::new(&resp);
+                if let (Ok(committed), Ok(ver)) = (rr.read_u8(), rr.read_u64())
+                    && committed == 1
+                {
+                    for (key, maybe_val) in raw_writes {
+                        match maybe_val {
+                            Some(val) => {
+                                if let Ok(sv) = self.spiller.store_slice(val) {
+                                    dict.apply_cache_put(key.to_vec(), sv, ver);
+                                }
                             }
+                            None => dict.apply_cache_delete(key),
                         }
-                        None => dict.apply_cache_delete(key),
                     }
                 }
             }
@@ -498,15 +693,40 @@ impl DataService {
 
         // Pre-spill all Put values ONCE (avoids double spilling for WAL + memory!).
         let mut prepared = Vec::with_capacity(raw_writes.len());
-        for (key, maybe_val) in raw_writes {
-            match maybe_val {
-                Some(val) => {
-                    prepared.push(PreparedDictTxWrite::Put(
-                        key.to_vec(),
-                        self.spiller.store_slice(val)?,
-                    ));
+        if entry.meta.encrypted {
+            let max_encrypted = MAX_SINGLE_ITEM_PAYLOAD_LEN - ENVELOPE_OVERHEAD;
+            for &(_, maybe_val) in &raw_writes {
+                if let Some(val) = maybe_val
+                    && val.len() > max_encrypted
+                {
+                    return Err(DataError::InvalidArgument(format!(
+                        "encrypted DictTx value exceeds max payload size {max_encrypted}"
+                    )));
                 }
-                None => prepared.push(PreparedDictTxWrite::Delete(key.to_vec())),
+            }
+            for (key, maybe_val) in raw_writes {
+                match maybe_val {
+                    Some(val) => {
+                        let sealed = self.seal_dict_value(&entry, key, val)?;
+                        prepared.push(PreparedDictTxWrite::Put(
+                            key.to_vec(),
+                            self.spiller.store_owned(sealed)?,
+                        ));
+                    }
+                    None => prepared.push(PreparedDictTxWrite::Delete(key.to_vec())),
+                }
+            }
+        } else {
+            for (key, maybe_val) in raw_writes {
+                match maybe_val {
+                    Some(val) => {
+                        prepared.push(PreparedDictTxWrite::Put(
+                            key.to_vec(),
+                            self.spiller.store_slice(val)?,
+                        ));
+                    }
+                    None => prepared.push(PreparedDictTxWrite::Delete(key.to_vec())),
+                }
             }
         }
 
