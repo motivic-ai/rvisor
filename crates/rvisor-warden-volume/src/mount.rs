@@ -188,9 +188,10 @@ struct UploadedBatchFile {
     committed: Vec<CommittedExtent>,
     new_size: u64,
     mtime_unix_ms: u64,
-    /// `true` when `CreateFile` carried only a frame-bounded prefix of the file's dirty extents
-    /// and the remaining pages (and/or trailing size) must be published via continuation `Publish`
-    /// RPCs immediately after `PublishDirBatch` commits.
+    /// `true` when `CreateFile` created the inode empty (`extents = []`, `size = 0`) because its
+    /// coalesced extent list exceeded one `PublishDirBatch` frame, so all dirty pages (and any
+    /// trailing size extension) must be published via continuation `Publish` RPCs immediately
+    /// after `PublishDirBatch` commits.
     split: bool,
 }
 
@@ -850,6 +851,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     if let Some(new_size) = size {
                         entry.truncate_local(new_size);
                         entry.unpublished_size = false;
+                        entry.pending_trailing_truncate = false;
                     } else if !entry.has_unpublished_state() {
                         entry.local_size = attr.size;
                     }
@@ -1312,6 +1314,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                                     .any(|uf| uf.inode == *inode && uf.split);
                                 if !is_split {
                                     entry.unpublished_size = false;
+                                    entry.pending_trailing_truncate = false;
                                 }
                                 entry.drop_unreferenced_unlinked_dirty();
                                 if !entry.has_unpublished_state() {
@@ -1326,7 +1329,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                             if let Some(entry) = cache.inodes.get_mut(&uf.inode) {
                                 if uf.split {
                                     entry.attr.size = uf.new_size;
-                                    entry.unpublished_size = entry.local_size > uf.new_size;
+                                    let needs_tail = entry.local_size > uf.new_size;
+                                    entry.unpublished_size = needs_tail;
+                                    entry.pending_trailing_truncate = needs_tail;
                                 }
                                 entry.mark_published(uf.committed, uf.new_size, uf.mtime_unix_ms);
                             }
@@ -2334,6 +2339,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 if let Some(entry) = cache.inodes.get_mut(&inode) {
                     entry.truncate_local(new_size);
                     entry.unpublished_size = false;
+                    entry.pending_trailing_truncate = false;
                     entry.attr = attr.clone();
                     entry.local_size = new_size;
                 }
@@ -3653,7 +3659,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             (
                 entry.needs_publish(),
                 entry.has_dirty_data(),
-                entry.unpublished_size && entry.local_size > entry.attr.size,
+                entry.pending_trailing_truncate && entry.local_size > entry.attr.size,
                 entry.lease.map(|l| l.epoch),
             )
         };
@@ -3952,7 +3958,10 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         let pending_truncate = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.inodes.get(&inode).and_then(|entry| {
-                if entry.unpublished_size && entry.local_size > entry.attr.size && !entry.unlinked {
+                if entry.pending_trailing_truncate
+                    && entry.local_size > entry.attr.size
+                    && !entry.unlinked
+                {
                     Some((
                         entry.local_size,
                         entry.dirty_mtime_unix_ms.unwrap_or_else(now_unix_ms),
@@ -3976,6 +3985,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         entry.local_size = entry.local_size.max(entry.attr.size);
                         if entry.local_size == entry.attr.size {
                             entry.unpublished_size = false;
+                            entry.pending_trailing_truncate = false;
                         }
                         if !entry.has_unpublished_state() {
                             entry.dirty_mtime_unix_ms = None;

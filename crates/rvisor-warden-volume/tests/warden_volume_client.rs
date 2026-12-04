@@ -15802,7 +15802,7 @@ fn contiguous_2200_page_leased_create_coalesces_to_single_extent_and_splits_on_o
     assert_eq!(mount_a.flush_dir_batch(ROOT_INODE).unwrap(), 1);
     mount_a.close(h).unwrap();
 
-    // Must have coalesced all 2,200 contiguous pages into 1 ExtentDelta in 1 PublishDirBatch frame.
+    // Must have coalesced all 2,200 contiguous pages into 2 blob-cap-bounded ExtentDeltas in 1 PublishDirBatch frame.
     let batch_rpcs: Vec<_> = server
         .rpc_log()
         .into_iter()
@@ -16017,7 +16017,7 @@ fn sparse_2200_page_leased_create_mid_continuation_failure_retries_with_zero_dat
     let trailing_size = last_dirty_end + 8192;
     mount_a.truncate(ino, trailing_size).unwrap();
 
-    // First flush commits CreateFile prefix, then fails on the first continuation Publish.
+    // First flush commits the empty CreateFile, then fails on the first continuation Publish.
     assert!(matches!(
         mount_a.flush_dir_batch(ROOT_INODE),
         Err(VolumeClientError::Remote {
@@ -16131,5 +16131,154 @@ fn sparse_2200_page_unleased_publish_with_expected_base_versions_chunks_within_r
             vec![(i % 239) as u8; 4096]
         );
     }
+    mount_b.close(hb).unwrap();
+}
+
+#[test]
+fn dir_lease_lost_size_only_file_returns_inconsistent_state_without_rpcs() {
+    let server = MockVolumeServer::new(14);
+    let blobs = MockBlobStore::new();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(14, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let ino = mount
+        .create(ROOT_INODE, "size_only_lost.bin", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    // Extend local_size > attr.size (4096 > 0) with zero dirty pages, setting unpublished_size.
+    mount.truncate(ino, 4096).unwrap();
+
+    // Force-revoke the directory lease on the server before CreateFile ever publishes, then
+    // trigger stale-epoch detection via flush_dir_batch.
+    server.force_revoke_dir_lease(ROOT_INODE);
+    assert!(matches!(
+        mount.flush_dir_batch(ROOT_INODE),
+        Err(VolumeClientError::StaleLeaseEpoch { .. })
+    ));
+
+    let rpcs_before = server.rpc_log().len();
+    assert!(matches!(
+        mount.publish_dirty(ino),
+        Err(VolumeClientError::InconsistentState(_))
+    ));
+    let new_rpcs = &server.rpc_log()[rpcs_before..];
+    assert!(
+        new_rpcs.iter().all(|c| !matches!(
+            c.request,
+            VolumeRequest::AcquireLease { .. } | VolumeRequest::Truncate { .. }
+        )),
+        "dir-lease-lost size-only inode must not send AcquireLease or Truncate RPCs: {new_rpcs:?}"
+    );
+}
+
+#[test]
+fn sparse_2200_page_leased_create_trailing_truncate_failure_retries_via_sync_mount() {
+    let server = MockVolumeServer::new(15);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&server));
+    let failed_trunc = Arc::new(AtomicBool::new(false));
+    let failed_trunc_cb = Arc::clone(&failed_trunc);
+    transport_a.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+        if matches!(req, VolumeRequest::Truncate { .. })
+            && !failed_trunc_cb.swap(true, Ordering::SeqCst)
+        {
+            Some((
+                FaultMode::BeforeApply,
+                VolumeClientError::Remote {
+                    code: wire_code::IO,
+                    message: "injected trailing truncate failure".into(),
+                },
+            ))
+        } else {
+            None
+        }
+    }));
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(15, JobId::new(0, 1), PlacementEpoch(1)).with_max_reconnect_retries(0),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(15, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let ino = mount_a
+        .create(ROOT_INODE, "sparse_trunc_retry.bin", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    let h = mount_a.open(ino, OpenFlags::WRITE_ONLY).unwrap();
+    let num_pages = 2200usize;
+    for i in 0..num_pages {
+        let off = (i as u64) * 8192;
+        mount_a.write(h, off, &[(i % 233) as u8; 4096]).unwrap();
+    }
+    let last_dirty_end = ((num_pages - 1) as u64) * 8192 + 4096;
+    let trailing_size = last_dirty_end + 12288;
+    mount_a.truncate(ino, trailing_size).unwrap();
+
+    // CreateFile + all continuation Publish chunks commit; only the final trailing Truncate fails.
+    assert!(matches!(
+        mount_a.flush_dir_batch(ROOT_INODE),
+        Err(VolumeClientError::Remote {
+            code: wire_code::IO,
+            ..
+        })
+    ));
+    assert!(failed_trunc.load(Ordering::SeqCst));
+    assert_eq!(mount_a.pending_dir_ops(ROOT_INODE), 0);
+    assert!(
+        mount_a.has_unpublished_state(ino),
+        "pending trailing truncate must keep inode marked unpublished"
+    );
+
+    // Retry via sync_mount issues the trailing Truncate without re-publishing clean extents.
+    let publish_count_before = server
+        .rpc_log()
+        .iter()
+        .filter(|c| matches!(c.request, VolumeRequest::Publish { .. }))
+        .count();
+    mount_a.sync_mount().unwrap();
+    assert!(!mount_a.has_unpublished_state(ino));
+    let publish_count_after = server
+        .rpc_log()
+        .iter()
+        .filter(|c| matches!(c.request, VolumeRequest::Publish { .. }))
+        .count();
+    assert_eq!(
+        publish_count_after, publish_count_before,
+        "retry should only send trailing Truncate, not re-publish already-clean extents"
+    );
+    mount_a.close(h).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    let attr_b = mount_b
+        .lookup(ROOT_INODE, "sparse_trunc_retry.bin")
+        .unwrap();
+    assert_eq!(attr_b.size, trailing_size);
+    let hb = mount_b.open(attr_b.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        mount_b.read(hb, last_dirty_end, 12288).unwrap(),
+        vec![0u8; 12288]
+    );
+    assert_eq!(
+        mount_b
+            .read(hb, ((num_pages - 1) as u64) * 8192, 4096)
+            .unwrap(),
+        vec![((num_pages - 1) % 233) as u8; 4096]
+    );
     mount_b.close(hb).unwrap();
 }

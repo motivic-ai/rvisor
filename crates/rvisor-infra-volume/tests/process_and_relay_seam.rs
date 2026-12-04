@@ -1623,7 +1623,7 @@ fn oversized_extents_publish_and_readback_through_pager_relay() {
     let mount_a = make_mount(job_a, ExtentConflictPolicy::FailClosed);
     let mount_b = make_mount(job_b, ExtentConflictPolicy::FailClosed);
 
-    // Case 1: 2,200-page contiguous leased create (coalesces to 1 ExtentDelta).
+    // Case 1: 2,200-page contiguous leased create (coalesces to 2 blob-cap-bounded ExtentDeltas).
     mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
     let contig_attr = mount_a
         .create(ROOT_INODE, "contig_2200.bin", 0o644, 0, 0)

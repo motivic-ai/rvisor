@@ -187,6 +187,12 @@ pub struct InodeCacheEntry {
     /// `true` when the guest set this file's size locally (via local-only `truncate` on a file
     /// pending in a directory-lease batch) and no publish has carried that size yet.
     pub unpublished_size: bool,
+    /// `true` ONLY after a split `CreateFile` actually committed on the service with size `0`
+    /// while `local_size > attr.size`, authorizing `publish_inode_internal` to finish the
+    /// trailing size extension via `VolumeRequest::Truncate` (kept separate from
+    /// `unpublished_size` so a never-published file that lost its directory lease still fails
+    /// closed with `InconsistentState` without issuing RPCs).
+    pub pending_trailing_truncate: bool,
     pub writable_shared_mmaps: u32,
     pub shared_mmap_revoked: bool,
     pub open_read_handles: u32,
@@ -210,6 +216,7 @@ impl InodeCacheEntry {
             unlinked: false,
             created_under_dir_lease: None,
             unpublished_size: false,
+            pending_trailing_truncate: false,
             writable_shared_mmaps: 0,
             shared_mmap_revoked: false,
             open_read_handles: 0,
@@ -287,9 +294,11 @@ impl InodeCacheEntry {
         if self.unlinked && self.is_unreferenced() {
             let dropped = !self.dirty_pages.is_empty()
                 || self.unpublished_size
+                || self.pending_trailing_truncate
                 || self.dirty_mtime_unix_ms.is_some();
             self.dirty_pages.clear();
             self.unpublished_size = false;
+            self.pending_trailing_truncate = false;
             self.dirty_mtime_unix_ms = None;
             self.local_size = self.attr.size;
             dropped
@@ -668,6 +677,7 @@ impl InodeCacheEntry {
 
         if new_size == self.local_size {
             self.unpublished_size = false;
+            self.pending_trailing_truncate = false;
         }
 
         if !self.has_unpublished_state() {
