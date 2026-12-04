@@ -10,7 +10,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -33,31 +33,6 @@ use rvisor_worker_pager::{
 
 const TRUST_DOMAIN: &str = "rvisor.internal";
 const REGION: &str = "us-west-2";
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-pager-relay-mtls-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn new_authority(now: i64) -> TwoLoopAuthority {
     TwoLoopAuthority::new(
@@ -557,7 +532,7 @@ fn handle_mock_conn(
 
 #[test]
 fn svid_pem_loader_and_cli_tls_validation() {
-    let dir = TempDir::new("pem-cli");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let now = now_unix_secs();
     let auth1 = new_authority(now);
     let auth2 = new_authority(now);

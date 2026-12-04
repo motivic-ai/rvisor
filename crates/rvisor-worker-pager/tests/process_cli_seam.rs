@@ -13,43 +13,20 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobStore, LocalDirStore};
+use rvisor_blob::{BlobStore, LocalDirStore, MockS3Server, S3Config, S3Credentials, S3Store};
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_warden_volume::{
     VOLUME_PROTO_VERSION, VolumeFrameHeader, VolumeMessage, VolumeRequest, VolumeRequestEnvelope,
     VolumeResponse,
 };
 use rvisor_worker_pager::{PagerAdminClient, PagerClient, PagerError};
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        // Keep path short so Unix socket paths stay well under macOS's 104-byte `sun_path` cap.
-        let path = std::env::temp_dir().join(format!("rvpg-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct ChildGuard(Child);
 
@@ -76,7 +53,7 @@ impl Drop for ThreadStopGuard {
 
 #[test]
 fn pager_binary_stays_alive_on_null_stdin_and_enforces_admin_and_relay_isolation() {
-    let tmp = TempDir::new("cli");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let blob_dir = tmp.path().join("b");
     let cache_dir = tmp.path().join("c");
     let sock_path = tmp.path().join("p.sock");
@@ -423,7 +400,7 @@ fn connect_admin_until_ready(admin_sock: &Path, child: &mut Child) -> PagerAdmin
 
 #[test]
 fn hold_sandbox_socket_delays_bind_until_ready_and_applies_replayed_registrations() {
-    let tmp = TempDir::new("hold");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let blob_dir = tmp.path().join("b");
     let cache_dir = tmp.path().join("c");
     let sock_path = tmp.path().join("p.sock");
@@ -570,7 +547,7 @@ fn hold_sandbox_socket_delays_bind_until_ready_and_applies_replayed_registration
 
 #[test]
 fn hold_sandbox_socket_never_released_keeps_sandbox_closed() {
-    let tmp = TempDir::new("hold-stop");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let cache_dir = tmp.path().join("c");
     let sock_path = tmp.path().join("p.sock");
     let admin_sock = tmp.path().join("a.sock");
@@ -639,7 +616,7 @@ fn hold_sandbox_socket_never_released_keeps_sandbox_closed() {
 
 #[test]
 fn not_held_opens_sandbox_socket_immediately_and_accepts_ready_noop() {
-    let tmp = TempDir::new("no-hold");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let blob_dir = tmp.path().join("b");
     let cache_dir = tmp.path().join("c");
     let sock_path = tmp.path().join("p.sock");
@@ -715,7 +692,7 @@ fn not_held_opens_sandbox_socket_immediately_and_accepts_ready_noop() {
 
 #[test]
 fn hold_sandbox_socket_without_admin_socket_refused_at_start() {
-    let tmp = TempDir::new("hold-no-admin");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let cache_dir = tmp.path().join("c");
     let sock_path = tmp.path().join("p.sock");
 
@@ -749,7 +726,7 @@ fn hold_sandbox_socket_without_admin_socket_refused_at_start() {
 
 #[test]
 fn hold_sandbox_socket_ready_succeeds_when_stdout_pipe_closed() {
-    let tmp = TempDir::new("hold-epipe");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let blob_dir = tmp.path().join("b");
     let cache_dir = tmp.path().join("c");
     let sock_path = tmp.path().join("p.sock");
@@ -825,7 +802,7 @@ fn hold_sandbox_socket_ready_succeeds_when_stdout_pipe_closed() {
 
 #[test]
 fn hold_sandbox_socket_removes_stale_addr_file_at_start() {
-    let tmp = TempDir::new("hold-addr");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let cache_dir = tmp.path().join("c");
     let sock_path = tmp.path().join("p.sock");
     let admin_sock = tmp.path().join("a.sock");
@@ -878,7 +855,7 @@ fn hold_sandbox_socket_removes_stale_addr_file_at_start() {
 
 #[test]
 fn hold_sandbox_socket_without_socket_refused_at_start() {
-    let tmp = TempDir::new("hold-no-sock");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let cache_dir = tmp.path().join("c");
     let admin_sock = tmp.path().join("a.sock");
 
@@ -907,5 +884,181 @@ fn hold_sandbox_socket_without_socket_refused_at_start() {
     assert!(
         !admin_sock.exists(),
         "admin socket must not be created when startup is refused"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_exits_cleanly_and_cleans_up_unix_sockets() {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let cache_dir = tmp.path().join("c");
+    let sock_path = tmp.path().join("p.sock");
+    let admin_sock = tmp.path().join("a.sock");
+
+    let bin = env!("CARGO_BIN_EXE_rvisor-worker-pager");
+    let mut child = Command::new(bin)
+        .args([
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--admin-socket",
+            admin_sock.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-worker-pager for SIGTERM test");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    assert_eq!(
+        line.trim().strip_prefix("listening="),
+        Some(sock_path.to_str().unwrap())
+    );
+
+    let mut admin = connect_admin_until_ready(&admin_sock, &mut guard.0);
+    admin.ping().expect("admin PING before SIGTERM");
+    drop(admin);
+
+    assert!(
+        sock_path.exists(),
+        "sandbox socket must exist while running"
+    );
+    assert!(admin_sock.exists(), "admin socket must exist while running");
+
+    // Give the main thread a moment after printing `listening=` to finish registering SIGTERM.
+    thread::sleep(Duration::from_millis(50));
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&guard.0),
+        rustix::process::Signal::TERM,
+    )
+    .expect("send SIGTERM to rvisor-worker-pager");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = guard.0.try_wait().expect("poll pager exit after SIGTERM") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "rvisor-worker-pager did not exit within 5s after SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    assert!(
+        status.success(),
+        "rvisor-worker-pager must exit 0 on SIGTERM, got {status}"
+    );
+    assert!(
+        !sock_path.exists(),
+        "sandbox Unix socket must be removed on clean SIGTERM shutdown"
+    );
+    assert!(
+        !admin_sock.exists(),
+        "admin Unix socket must be removed on clean SIGTERM shutdown"
+    );
+}
+
+#[test]
+fn s3_credentials_file_authenticates_against_mock_s3_and_resolves_blob() {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let cache_dir = tmp.path().join("c");
+    let sock_path = tmp.path().join("p.sock");
+    let admin_sock = tmp.path().join("a.sock");
+    let creds_path = tmp.path().join("s3.creds");
+
+    let bucket = "pager-creds-test";
+    let region = "us-east-1";
+    let access_key = "pager-test-ak";
+    let secret_key = "pager-test-sk";
+
+    let s3 = MockS3Server::start_with_bucket(bucket, false).expect("start MockS3Server");
+    s3.set_require_auth(true);
+    s3.add_credentials(S3Credentials::new(access_key, secret_key));
+
+    let seed_store = S3Store::new(S3Config::new(
+        s3.endpoint(),
+        region,
+        bucket,
+        access_key,
+        secret_key,
+    ))
+    .expect("construct seed S3Store");
+    let payload = b"authenticated via --s3-credentials-file!".repeat(1024);
+    let (blob_id, _) = seed_store.put_data(&payload).expect("seed blob in MockS3");
+    s3.reset_request_count();
+
+    fs::write(
+        &creds_path,
+        format!("# pager S3 credentials\nAWS_ACCESS_KEY_ID={access_key}\nAWS_SECRET_ACCESS_KEY={secret_key}\n"),
+    )
+    .expect("write s3 credentials file");
+
+    let bin = env!("CARGO_BIN_EXE_rvisor-worker-pager");
+    let mut child = Command::new(bin)
+        .args([
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--admin-socket",
+            admin_sock.to_str().unwrap(),
+            "--s3-endpoint",
+            &s3.endpoint(),
+            "--s3-bucket",
+            bucket,
+            "--s3-region",
+            region,
+            "--s3-credentials-file",
+            creds_path.to_str().unwrap(),
+        ])
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-worker-pager with --s3-credentials-file");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    assert_eq!(
+        line.trim().strip_prefix("listening="),
+        Some(sock_path.to_str().unwrap())
+    );
+
+    let job_id = JobId::new(3, 99);
+    let mut admin = connect_admin_until_ready(&admin_sock, &mut guard.0);
+    admin
+        .register_sandbox(job_id, 42, PlacementEpoch(1), &[])
+        .expect("register sandbox");
+
+    let mut client = PagerClient::connect_unix(job_id, &sock_path).expect("connect pager client");
+    let resolved = client
+        .resolve_blob(blob_id, 0, payload.len() as u64)
+        .expect("resolve blob authenticated via --s3-credentials-file");
+    assert_eq!(resolved.total_len, payload.len() as u64);
+
+    let mut got = vec![0u8; payload.len()];
+    resolved
+        .file
+        .read_exact_at(&mut got, 0)
+        .expect("read resolved blob bytes");
+    assert_eq!(got, payload);
+    assert!(
+        s3.request_count() > 0,
+        "expected authenticated S3 requests against MockS3Server"
     );
 }

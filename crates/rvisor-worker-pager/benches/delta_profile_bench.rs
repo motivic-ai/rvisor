@@ -68,7 +68,7 @@ fn bench_1_delta_write_amp_and_false_dirt() {
             let false_dirt_every = 5usize; // 20% rewritten with identical bytes
 
             for _ in 0..runs {
-                let tmp = TempDir::new("b1");
+                let tmp = tempfile::tempdir().expect("create temp dir");
                 let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
                 let (base_tree, _) =
                     ExtentTree::write_full(&store, &base, DEFAULT_BLOB_CAP, &[]).unwrap();
@@ -160,7 +160,7 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
         64usize
     }; // 256 KiB working set across distinct pages/deltas
 
-    let tmp = TempDir::new("b2");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let local_store = LocalDirStore::open(tmp.path().join("local-blobs")).unwrap();
     let mock_s3 = MockS3Server::start_with_bucket("bench", false).unwrap();
     let s3_reqs = Arc::new(AtomicU64::new(0));
@@ -307,7 +307,7 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
                 let mut last_bytes = 0u64;
 
                 // For warm cache, pre-populate one shared PagerCache once outside the timed loop.
-                let warm_dir = TempDir::new("warm");
+                let warm_dir = tempfile::tempdir().expect("create temp dir");
                 let (warm_store, warm_reads): (Arc<dyn PagerBlobStore>, Arc<AtomicU64>) = if is_s3 {
                     let s3 = S3Store::with_transport(
                         S3Config::new(
@@ -372,7 +372,7 @@ fn bench_2_restore_depth_1_10_100_vs_full_and_blob_profile() {
                     ) = if cache_mode == "warm" {
                         (Arc::clone(&warm_cache), Arc::clone(&warm_reads), None)
                     } else {
-                        let cdir = TempDir::new("cold");
+                        let cdir = tempfile::tempdir().expect("create temp dir");
                         let (store_arc, rc): (Arc<dyn PagerBlobStore>, Arc<AtomicU64>) = if is_s3 {
                             let s3 = S3Store::with_transport(
                                 S3Config::new(
@@ -565,7 +565,7 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
         let mut times = Vec::new();
         let mut last_reqs = 0u64;
         for _ in 0..runs {
-            let w2_dir = TempDir::new("w2");
+            let w2_dir = tempfile::tempdir().expect("create temp dir");
             let s3_w2 = S3Store::with_transport(
                 S3Config::new(
                     mock_s3.endpoint(),
@@ -679,8 +679,8 @@ fn bench_3_and_4_cross_worker_function_profile_and_copy_out() {
 
         // Isolate `plain` and `profile-layout` into separate fresh arenas per run so neither
         // warms the other's shared store or host dentry cache.
-        let build_arena_snapshot = |label: &str| -> (TempDir, FamilyArenaStore, FamilyId, BlobId) {
-            let ctmp = TempDir::new(label);
+        let build_arena_snapshot = |_label: &str| -> (TempDir, FamilyArenaStore, FamilyId, BlobId) {
+            let ctmp = tempfile::tempdir().expect("create temp dir");
             let arena = FamilyArenaStore::open(ctmp.path().join("arena")).unwrap();
             let fid = FamilyId::new(11);
             let overlay = arena.overlay_store(fid).unwrap();

@@ -24,33 +24,6 @@ use rvisor_worker_pager::{PagerError, build_peer_stream_mtls_configs, load_svid_
 const TRUST_DOMAIN: &str = "rvisor.test";
 const REGION: &str = "us-east-1";
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rv-pager-peer-cli-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create unique temp dir");
-        Self(dir)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
@@ -141,9 +114,9 @@ fn wait_socket_addr_file(path: &Path) -> SocketAddr {
 
 #[test]
 fn cli_peer_listen_validates_args_and_serves_plaintext() {
-    let tmp = TempDir::new("plaintext");
-    let cache_dir = tmp.join("cache");
-    let peer_addr_file = tmp.join("peer.addr");
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let cache_dir = tmp.path().join("cache");
+    let peer_addr_file = tmp.path().join("peer.addr");
 
     // --peer-addr-file without --peer-listen fails closed.
     let bad_missing = Command::new(env!("CARGO_BIN_EXE_rvisor-worker-pager"))
@@ -279,10 +252,10 @@ fn cli_peer_listen_enforces_svid_mtls_worker_policy() {
         )
         .expect("issue wrong-region worker leaf");
 
-    let tmp = TempDir::new("mtls");
-    let cache_dir = tmp.join("cache");
-    let peer_addr_file = tmp.join("peer.addr");
-    let pem_dir = tmp.join("pems");
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let cache_dir = tmp.path().join("cache");
+    let peer_addr_file = tmp.path().join("peer.addr");
+    let pem_dir = tmp.path().join("pems");
     fs::create_dir_all(&pem_dir).unwrap();
     let (cert_pem, key_pem, bundle_pem) =
         write_svid_pems(&pem_dir, "pager", &server_worker_leaf, &bundle_ders);
@@ -383,7 +356,7 @@ fn cli_peer_listen_enforces_svid_mtls_worker_policy() {
 
 #[test]
 fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_rotation() {
-    let dir = TempDir::new("mtls-live-reload");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let now = now_unix_secs();
     let mut authority = TwoLoopAuthority::new(
         TRUST_DOMAIN,
@@ -421,7 +394,7 @@ fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_ro
     .expect("build G1 client TLS");
 
     let (cert_pem, key_pem, bundle_pem) =
-        write_svid_pems(&dir.0, "pager", &srv_leaf_g1, &g1_bundle_ders);
+        write_svid_pems(dir.path(), "pager", &srv_leaf_g1, &g1_bundle_ders);
 
     // Direct API checks: Duration::ZERO rejected; wrong-identity reload rejected fail-closed.
     let direct_mat =
@@ -440,13 +413,18 @@ fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_ro
     let wrong_leaf_check = authority
         .issue_leaf(&wrong_worker_id, now, DEFAULT_LEAF_TTL_SECS)
         .unwrap();
-    let (wc, wk, wb) = write_svid_pems(&dir.0, "wrong-check", &wrong_leaf_check, &g1_bundle_ders);
+    let (wc, wk, wb) = write_svid_pems(
+        dir.path(),
+        "wrong-check",
+        &wrong_leaf_check,
+        &g1_bundle_ders,
+    );
     assert!(
         direct_mat.reload_from_pem_files(&wc, &wk, &wb).is_err(),
         "reload_from_pem_files must reject changed SPIFFE identity"
     );
-    let cache_dir = dir.join("cache");
-    let peer_addr_file = dir.join("peer.addr");
+    let cache_dir = dir.path().join("cache");
+    let peer_addr_file = dir.path().join("peer.addr");
 
     // Partial TLS (--tls-reload-interval-ms alone) must fail closed.
     let bad_status = Command::new(env!("CARGO_BIN_EXE_rvisor-worker-pager"))
@@ -530,7 +508,7 @@ fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_ro
     let wrong_leaf = authority
         .issue_leaf(&wrong_worker_id, now, DEFAULT_LEAF_TTL_SECS)
         .unwrap();
-    let _ = write_svid_pems(&dir.0, "pager", &wrong_leaf, &g1_bundle_ders);
+    let _ = write_svid_pems(dir.path(), "pager", &wrong_leaf, &g1_bundle_ders);
     thread::sleep(Duration::from_millis(80));
     let err = g1_client
         .release(42, "unknown-transfer", &PeerTransferToken::new([0x33; 32]))
@@ -569,7 +547,7 @@ fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_ro
         .with_timeout(Duration::from_secs(2))
         .with_tls_config(sni, g2_client_tls);
 
-    let _ = write_svid_pems(&dir.0, "pager", &srv_leaf_g2, &g2_bundle_ders);
+    let _ = write_svid_pems(dir.path(), "pager", &srv_leaf_g2, &g2_bundle_ders);
 
     // Poll until the running pager hot-reloads G2 (reaches RVPM Unauthorized instead of Io error).
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -844,7 +822,7 @@ mod sighup_tests {
 
     #[test]
     fn cli_pager_mtls_sighup_rotation_peer_and_volume_relay() {
-        let dir = TempDir::new("sighup");
+        let dir = tempfile::tempdir().expect("create temp dir");
         let now = now_unix_secs();
         let mut authority = TwoLoopAuthority::new(
             TRUST_DOMAIN,
@@ -893,13 +871,13 @@ mod sighup_tests {
         let vol_srv = MockMtlsVolumeServer::start(vol_server_tls);
 
         let (cert_pem, key_pem, bundle_pem) =
-            write_svid_pems(&dir.0, "pager", &pager_leaf_g1, &g1_bundle_ders);
+            write_svid_pems(dir.path(), "pager", &pager_leaf_g1, &g1_bundle_ders);
 
-        let cache_dir = dir.join("c");
-        let sock_path = dir.join("p.sock");
-        let admin_sock = dir.join("a.sock");
-        let peer_addr_file = dir.join("peer.addr");
-        let stderr_file = dir.join("pager.stderr");
+        let cache_dir = dir.path().join("c");
+        let sock_path = dir.path().join("p.sock");
+        let admin_sock = dir.path().join("a.sock");
+        let peer_addr_file = dir.path().join("peer.addr");
+        let stderr_file = dir.path().join("pager.stderr");
 
         let stderr_handle = fs::File::create(&stderr_file).expect("create stderr file");
         let mut pager_guard = ChildGuard(Some(

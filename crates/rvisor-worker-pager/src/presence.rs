@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{BlobClass, BlobId, BlobTag, HashAlgorithm, hex_decode_32, hex_encode};
+use rvisor_common::fs::atomic_write_file;
 
 use crate::error::PagerError;
 
@@ -356,11 +357,11 @@ pub fn check_or_reset_boot_marker(
                     Err(e) => return Err(PagerError::Io(e)),
                 }
             }
-            write_file_atomic(cache_dir, &marker_path, current.as_bytes())?;
+            atomic_write_file(&marker_path, current.as_bytes())?;
             discarded = true;
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            write_file_atomic(cache_dir, &marker_path, current.as_bytes())?;
+            atomic_write_file(&marker_path, current.as_bytes())?;
         }
         Err(e) => return Err(PagerError::Io(e)),
     }
@@ -368,7 +369,7 @@ pub fn check_or_reset_boot_marker(
     Ok(discarded)
 }
 
-/// Remove any leftover `.tmp-*` staging files inside `dir` (safe on startup recovery).
+/// Remove any leftover staging temp files inside `dir` (safe on startup recovery).
 pub(crate) fn cleanup_tmp_files(dir: &Path) -> io::Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -378,18 +379,12 @@ pub(crate) fn cleanup_tmp_files(dir: &Path) -> io::Result<()> {
     for entry in entries {
         let entry = entry?;
         if let Some(name) = entry.file_name().to_str()
-            && name.starts_with(".tmp-")
+            && (name.starts_with(".tmp-") || (name.starts_with('.') && name.contains(".tmp.")))
         {
             let _ = fs::remove_file(entry.path());
         }
     }
     Ok(())
-}
-
-/// Atomically write `data` to `final_path` by creating a unique temporary file in `dir` and
-/// renaming it into place.
-pub(crate) fn write_file_atomic(dir: &Path, final_path: &Path, data: &[u8]) -> io::Result<()> {
-    stage_file(dir, data)?.rename_to(final_path)
 }
 
 pub(crate) fn stage_file(dir: &Path, data: &[u8]) -> io::Result<TempFileGuard> {
@@ -444,87 +439,5 @@ impl Drop for TempFileGuard {
 use crate::peer::crc32_ieee;
 
 #[cfg(test)]
-mod tests {
-    use rvisor_blob::hash_data;
-
-    use super::*;
-
-    #[test]
-    fn presence_record_bitmap_and_roundtrip() {
-        let id = hash_data(b"presence test");
-        let unit = 256 * 1024;
-        // 3 full units + 1 partial unit (1000 bytes)
-        let total = 3 * u64::from(unit) + 1000;
-        let file_dev = 0x1122_3344_5566_7788;
-        let file_ino = 0x99aa_bbcc_ddee_ff01;
-        let mut rec = PresenceRecord::new(id, unit, total, file_dev, file_ino).unwrap();
-        assert_eq!(rec.unit_count, 4);
-        assert_eq!(rec.file_dev, file_dev);
-        assert_eq!(rec.file_ino, file_ino);
-        assert_eq!(rec.committed_bytes(), 0);
-
-        assert!(rec.set_present(0));
-        assert!(!rec.set_present(0));
-        assert!(rec.set_present(3));
-        assert!(rec.is_present(0));
-        assert!(!rec.is_present(1));
-        assert!(!rec.is_present(2));
-        assert!(rec.is_present(3));
-        assert_eq!(rec.present_unit_count(), 2);
-        assert_eq!(rec.committed_bytes(), u64::from(unit) + 1000);
-
-        let encoded = rec.encode();
-        assert_eq!(
-            encoded.len(),
-            PRESENCE_HEADER_LEN + 1 + PRESENCE_CHECKSUM_LEN
-        );
-        let decoded = PresenceRecord::decode(&encoded).unwrap();
-        assert_eq!(decoded, rec);
-        assert_eq!((decoded.file_dev, decoded.file_ino), (file_dev, file_ino));
-
-        // Corrupt a bitmap byte -> checksum failure
-        let mut corrupt = encoded.clone();
-        corrupt[PRESENCE_HEADER_LEN] ^= 0x01;
-        assert!(PresenceRecord::decode(&corrupt).is_err());
-
-        // Corrupt a byte in file_dev / file_ino -> checksum failure
-        let mut corrupt_ino = encoded;
-        corrupt_ino[72] ^= 0x01;
-        assert!(PresenceRecord::decode(&corrupt_ino).is_err());
-    }
-
-    #[test]
-    fn presence_record_rejects_earlier_versions_and_truncated_buffers() {
-        let id = hash_data(b"presence version test");
-        let rec = PresenceRecord::new(id, 256 * 1024, 512 * 1024, 7, 42).unwrap();
-
-        for old_version in [1u16, 2u16] {
-            let err = PresenceRecord::decode(&rec.encode_as(old_version)).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    PagerError::UnsupportedVersion {
-                        found,
-                        min: PRESENCE_VERSION,
-                        max: PRESENCE_VERSION,
-                    } if found == old_version
-                ),
-                "expected UnsupportedVersion for v{old_version}, got {err:?}"
-            );
-        }
-
-        // A v2-sized buffer (64-byte header + 1-byte bitmap + 4-byte CRC) is rejected as too short.
-        let truncated = vec![0u8; 64 + 1 + PRESENCE_CHECKSUM_LEN];
-        assert!(PresenceRecord::decode(&truncated).is_err());
-    }
-
-    #[test]
-    fn blob_filename_roundtrip() {
-        let id = hash_data(b"abc");
-        let stem = format_blob_filename(&id).unwrap();
-        assert!(stem.starts_with("d-"));
-        assert_eq!(stem.len(), 66);
-        assert_eq!(parse_blob_filename(&stem), Some(id));
-        assert_eq!(parse_blob_filename("x-notvalid"), None);
-    }
-}
+#[path = "presence_test.rs"]
+mod tests;

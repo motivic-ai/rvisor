@@ -1,7 +1,6 @@
 use std::fs::{self, File};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,6 +9,7 @@ use rvisor_blob::{
     LocalDirStore, MemoryStore,
 };
 use rvisor_protocol::JobId;
+use tempfile::TempDir;
 
 use crate::error::PagerError;
 use crate::presence::PresenceRecord;
@@ -20,28 +20,6 @@ use super::*;
 
 const UNIT: u64 = JOB_CHARGE_UNIT;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-pager-cache-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn cache_with_blob(dir: &TempDir, units: u64) -> (PagerCache, BlobId, Vec<u8>) {
     let data: Vec<u8> = (0..units * UNIT)
         .map(|i| (i * 7 + i / 4093) as u8)
@@ -51,7 +29,7 @@ fn cache_with_blob(dir: &TempDir, units: u64) -> (PagerCache, BlobId, Vec<u8>) {
     let store = MemoryStore::new();
     store.put(&blob, &data).unwrap();
     store.put_leaf_manifest(&blob, &manifest).unwrap();
-    let mut cfg = CacheConfig::new(dir.0.join("cache"));
+    let mut cfg = CacheConfig::new(dir.path().join("cache"));
     cfg.fetch_unit_bytes = UNIT as usize;
     cfg.boot_id_override = Some("boot".into());
     (PagerCache::open(cfg, Arc::new(store)).unwrap(), blob, data)
@@ -80,7 +58,7 @@ fn read(file: &File, offset: u64, len: u64) -> Vec<u8> {
 
 #[test]
 fn a_unit_written_into_a_quarantined_file_is_written_again() {
-    let dir = TempDir::new("quarantine");
+    let dir = tempfile::tempdir().unwrap();
     let (cache, blob, data) = cache_with_blob(&dir, 2);
     let job = JobId::new(1, 1);
     drop(cache.resolve(job, blob, 0, 4096).unwrap());
@@ -101,7 +79,7 @@ fn a_unit_written_into_a_quarantined_file_is_written_again() {
 
 #[test]
 fn a_file_replaced_under_a_resolve_is_resolved_again_a_bounded_number_of_times() {
-    let dir = TempDir::new("replaced");
+    let dir = tempfile::tempdir().unwrap();
     let (cache, blob, data) = cache_with_blob(&dir, 1);
     let job = JobId::new(1, 2);
     drop(cache.resolve(job, blob, 0, 4096).unwrap());
@@ -122,7 +100,7 @@ fn a_file_replaced_under_a_resolve_is_resolved_again_a_bounded_number_of_times()
 
 #[test]
 fn a_file_replaced_after_its_units_were_seen_present_is_filled_again() {
-    let dir = TempDir::new("replaced-present");
+    let dir = tempfile::tempdir().unwrap();
     let (cache, blob, data) = cache_with_blob(&dir, 2);
     let cache = Arc::new(cache);
     let (job, other) = (JobId::new(1, 6), JobId::new(1, 7));
@@ -149,7 +127,7 @@ fn a_file_replaced_after_its_units_were_seen_present_is_filled_again() {
 
 #[test]
 fn detach_leased_file_with_none_does_not_evict_committed_entry() {
-    let dir = TempDir::new("detach-none");
+    let dir = tempfile::tempdir().unwrap();
     let (cache, blob, _) = cache_with_blob(&dir, 1);
     let job = JobId::new(1, 3);
     let first = cache.resolve(job, blob, 0, 4096).unwrap();
@@ -167,7 +145,7 @@ fn detach_leased_file_with_none_does_not_evict_committed_entry() {
 
 #[test]
 fn an_empty_request_at_the_end_of_a_blob_resolves_its_last_unit() {
-    let dir = TempDir::new("empty-at-end");
+    let dir = tempfile::tempdir().unwrap();
     let (cache, blob, data) = cache_with_blob(&dir, 2);
     let job = JobId::new(1, 8);
     // Cold, then warm.
@@ -194,7 +172,7 @@ fn an_empty_request_at_the_end_of_a_blob_resolves_its_last_unit() {
         .unwrap()
         .unwrap();
     assert_eq!((present.present_offset, present.present_len), (UNIT, UNIT));
-    let other_dir = TempDir::new("empty-at-end-unit-0");
+    let other_dir = tempfile::tempdir().unwrap();
     let (other, blob, _) = cache_with_blob(&other_dir, 2);
     drop(other.resolve(job, blob, 0, 4096).unwrap());
     assert!(
@@ -207,7 +185,7 @@ fn an_empty_request_at_the_end_of_a_blob_resolves_its_last_unit() {
 
 #[test]
 fn mid_resolve_quarantine_charges_job_once() {
-    let dir = TempDir::new("quarantine-charge");
+    let dir = tempfile::tempdir().unwrap();
     let (cache, blob, _) = cache_with_blob(&dir, 2);
     let seeder = JobId::new(1, 4);
     let victim = JobId::new(1, 5);
@@ -231,7 +209,7 @@ fn mid_resolve_quarantine_charges_job_once() {
 
 #[test]
 fn unlinked_fd_retains_tenant_charge_across_detach_until_release_job() {
-    let dir = TempDir::new("tenant-unlinked-fd");
+    let dir = tempfile::tempdir().unwrap();
     let data: Vec<u8> = (0..4 * UNIT).map(|i| (i * 13 + 5) as u8).collect();
     let (blob, manifest) =
         LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
@@ -239,7 +217,7 @@ fn unlinked_fd_retains_tenant_charge_across_detach_until_release_job() {
     store.put(&blob, &data).unwrap();
     store.put_leaf_manifest(&blob, &manifest).unwrap();
 
-    let mut cfg = CacheConfig::new(dir.0.join("cache"));
+    let mut cfg = CacheConfig::new(dir.path().join("cache"));
     cfg.boot_id_override = Some("boot".into());
     cfg.max_tenant_bytes = Some(8 * UNIT);
     let cache = PagerCache::open(cfg, Arc::new(store)).unwrap();
@@ -282,8 +260,8 @@ fn unlinked_fd_retains_tenant_charge_across_detach_until_release_job() {
 }
 
 fn whole_get_store(dir: &TempDir) -> (Arc<LocalDirStore>, CacheConfig) {
-    let store = LocalDirStore::open(dir.0.join("store")).unwrap();
-    let mut config = CacheConfig::new(dir.0.join("cache"));
+    let store = LocalDirStore::open(dir.path().join("store")).unwrap();
+    let mut config = CacheConfig::new(dir.path().join("cache"));
     config.fetch_unit_bytes = UNIT as usize;
     config.max_job_bytes = Some(u64::MAX);
     (Arc::new(store), config)
@@ -298,7 +276,7 @@ fn put_raw(store: &LocalDirStore, units: u64, byte: u8) -> BlobId {
 
 #[test]
 fn published_metadata_shares_whole_get_until_resolves_return() {
-    let dir = TempDir::new("whole-lifetime");
+    let dir = tempfile::tempdir().unwrap();
     let (store, config) = whole_get_store(&dir);
     let id = put_raw(&store, 3, 19);
     let cache = Arc::new(PagerCache::open(config, store).unwrap());
@@ -326,7 +304,7 @@ fn published_metadata_shares_whole_get_until_resolves_return() {
 #[test]
 fn partial_whole_get_prefetch_leaves_other_units_unchargeable() {
     for limit in [UNIT, file_charge(UNIT, UNIT), file_charge(3 * UNIT, UNIT)] {
-        let dir = TempDir::new("whole-query");
+        let dir = tempfile::tempdir().unwrap();
         let (store, mut config) = whole_get_store(&dir);
         config.max_job_bytes = Some(limit);
         let id = put_raw(&store, 3, 19);
@@ -348,7 +326,7 @@ fn partial_whole_get_prefetch_leaves_other_units_unchargeable() {
 
 #[test]
 fn partial_whole_get_leaves_room_for_another_jobs_reopen() {
-    let dir = TempDir::new("whole-reopen");
+    let dir = tempfile::tempdir().unwrap();
     let (store, mut config) = whole_get_store(&dir);
     config.max_cache_bytes = 3 * UNIT;
     config.max_job_bytes = Some(794_624);
@@ -372,7 +350,7 @@ fn partial_whole_get_leaves_room_for_another_jobs_reopen() {
 
 #[test]
 fn partial_whole_get_accounts_and_records_one_unit() {
-    let dir = TempDir::new("whole-one-record");
+    let dir = tempfile::tempdir().unwrap();
     let (store, mut config) = whole_get_store(&dir);
     config.max_cache_bytes = 3 * UNIT;
     let id = put_raw(&store, 3, 19);
@@ -389,7 +367,7 @@ fn partial_whole_get_accounts_and_records_one_unit() {
 
 #[test]
 fn whole_get_prefetched_unit_fits_the_job_limit() {
-    let dir = TempDir::new("whole-prefetch");
+    let dir = tempfile::tempdir().unwrap();
     let (store, mut config) = whole_get_store(&dir);
     let id = put_raw(&store, 3, 19);
     config.accounting_mode = CacheAccountingMode::PresentUnits;
@@ -408,7 +386,7 @@ fn whole_get_prefetched_unit_fits_the_job_limit() {
 
 #[test]
 fn whole_get_fits_beside_a_late_charge_to_the_same_job() {
-    let dir = TempDir::new("whole-late-job");
+    let dir = tempfile::tempdir().unwrap();
     let (store, mut config) = whole_get_store(&dir);
     let id = put_raw(&store, 3, 19);
     let other = put_raw(&store, 2, 23);
@@ -432,7 +410,7 @@ fn whole_get_fits_beside_a_late_charge_to_the_same_job() {
 
 #[test]
 fn whole_get_evicts_between_requested_unit_writes() {
-    let dir = TempDir::new("whole-unit-eviction");
+    let dir = tempfile::tempdir().unwrap();
     let (store, mut config) = whole_get_store(&dir);
     let id = put_raw(&store, 3, 19);
     let victim = put_raw(&store, 2, 23);
@@ -457,7 +435,7 @@ fn whole_get_evicts_between_requested_unit_writes() {
 
 #[test]
 fn whole_get_reuses_a_held_inode_without_a_presence_record() {
-    let dir = TempDir::new("whole-held");
+    let dir = tempfile::tempdir().unwrap();
     let (store, config) = whole_get_store(&dir);
     let id = put_raw(&store, 3, 19);
     let cache = PagerCache::open(config.clone(), store.clone()).unwrap();
@@ -480,7 +458,7 @@ fn whole_get_reuses_a_held_inode_without_a_presence_record() {
 
 #[test]
 fn whole_get_keeps_an_unpinned_victim_when_only_one_unit_fits() {
-    let dir = TempDir::new("whole-free-room");
+    let dir = tempfile::tempdir().unwrap();
     let (store, mut config) = whole_get_store(&dir);
     let id = put_raw(&store, 3, 19);
     let victim = put_raw(&store, 2, 23);
@@ -500,12 +478,12 @@ fn whole_get_keeps_an_unpinned_victim_when_only_one_unit_fits() {
 
 #[test]
 fn a_replaced_whole_get_write_records_only_the_retry() {
-    let dir = TempDir::new("whole-replaced");
-    let store = LocalDirStore::open(dir.0.join("store")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalDirStore::open(dir.path().join("store")).unwrap();
     let data: Vec<_> = (0..3 * UNIT).map(|n| (n / 311 + n) as u8).collect();
     let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
     store.put(&id, &data).unwrap();
-    let mut config = CacheConfig::new(dir.0.join("cache"));
+    let mut config = CacheConfig::new(dir.path().join("cache"));
     config.fetch_unit_bytes = UNIT as usize;
     let cache = PagerCache::open(config, Arc::new(store)).unwrap();
     let path = cache.blob_file_path(&id).unwrap();
@@ -528,8 +506,8 @@ fn a_replaced_whole_get_write_records_only_the_retry() {
 
 #[test]
 fn quarantine_cannot_publish_a_stale_whole_blob_bitmap() {
-    let dir = TempDir::new("whole-quarantine-record");
-    let mut config = CacheConfig::new(&dir.0);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = CacheConfig::new(dir.path());
     config.fetch_unit_bytes = UNIT as usize;
     let cache = PagerCache::open(config, Arc::new(MemoryStore::new())).unwrap();
     let data = vec![17; (2 * UNIT as usize) + 19];
@@ -560,13 +538,13 @@ fn default_cache_with_blob(dir: &TempDir, len: usize) -> (PagerCache, BlobId, Ve
     let store = MemoryStore::new();
     store.put(&blob, &data).unwrap();
     store.put_leaf_manifest(&blob, &manifest).unwrap();
-    let cfg = CacheConfig::new(dir.0.join("cache"));
+    let cfg = CacheConfig::new(dir.path().join("cache"));
     (PagerCache::open(cfg, Arc::new(store)).unwrap(), blob, data)
 }
 
 #[test]
 fn a_record_of_an_earlier_presence_version_is_not_recovered() {
-    let dir = TempDir::new("old-presence");
+    let dir = tempfile::tempdir().unwrap();
     let data: Vec<u8> = (0..2 * UNIT).map(|i| (i * 13 + i / 509) as u8).collect();
     let (blob, manifest) =
         LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
@@ -574,8 +552,13 @@ fn a_record_of_an_earlier_presence_version_is_not_recovered() {
     store.put(&blob, &data).unwrap();
     store.put_leaf_manifest(&blob, &manifest).unwrap();
     let store: Arc<dyn PagerBlobStore> = Arc::new(store);
-    let open =
-        || PagerCache::open(CacheConfig::new(dir.0.join("cache")), Arc::clone(&store)).unwrap();
+    let open = || {
+        PagerCache::open(
+            CacheConfig::new(dir.path().join("cache")),
+            Arc::clone(&store),
+        )
+        .unwrap()
+    };
     let job = JobId::new(1, 30);
 
     let cache = open();
@@ -597,14 +580,19 @@ fn a_record_of_an_earlier_presence_version_is_not_recovered() {
 
 #[test]
 fn an_empty_blobs_file_that_outlived_its_record_is_emptied() {
-    let dir = TempDir::new("held-empty");
+    let dir = tempfile::tempdir().unwrap();
     let (blob, manifest) = LeafManifest::compute(BlobClass::Data, &[], DEFAULT_LEAF_SIZE).unwrap();
     let store = MemoryStore::new();
     store.put(&blob, &[]).unwrap();
     store.put_leaf_manifest(&blob, &manifest).unwrap();
     let store: Arc<dyn PagerBlobStore> = Arc::new(store);
-    let open =
-        || PagerCache::open(CacheConfig::new(dir.0.join("cache")), Arc::clone(&store)).unwrap();
+    let open = || {
+        PagerCache::open(
+            CacheConfig::new(dir.path().join("cache")),
+            Arc::clone(&store),
+        )
+        .unwrap()
+    };
     let job = JobId::new(1, 31);
 
     let cache = open();
@@ -629,7 +617,7 @@ fn an_empty_blobs_file_that_outlived_its_record_is_emptied() {
 
 #[test]
 fn by_default_a_blob_is_one_upstream_read_that_ends_at_its_length() {
-    let dir = TempDir::new("default-fill");
+    let dir = tempfile::tempdir().unwrap();
     let len = 3 * UNIT + 4096;
     let (cache, blob, data) = default_cache_with_blob(&dir, len as usize);
     let job = JobId::new(1, 20);
@@ -657,7 +645,7 @@ fn by_default_a_blob_is_one_upstream_read_that_ends_at_its_length() {
 
 #[test]
 fn by_default_a_blob_past_the_fill_unit_is_read_in_units_counted_from_its_first_byte() {
-    let dir = TempDir::new("default-fill-long");
+    let dir = tempfile::tempdir().unwrap();
     let unit = DEFAULT_FILL_UNIT as u64;
     let len = unit + UNIT;
     let (cache, blob, data) = default_cache_with_blob(&dir, len as usize);
@@ -686,7 +674,7 @@ fn by_default_a_blob_past_the_fill_unit_is_read_in_units_counted_from_its_first_
 
 #[test]
 fn stale_presence_record_for_replaced_inode_is_discarded_on_restart() {
-    let dir = TempDir::new("stale-presence-inode");
+    let dir = tempfile::tempdir().unwrap();
     let data: Vec<u8> = (0..2 * UNIT)
         .map(|i| ((i * 17 + i / 503) % 251 + 1) as u8)
         .collect();
@@ -697,7 +685,7 @@ fn stale_presence_record_for_replaced_inode_is_discarded_on_restart() {
     store.put_leaf_manifest(&blob, &manifest).unwrap();
     let store: Arc<dyn PagerBlobStore> = Arc::new(store);
     let open = || {
-        let mut cfg = CacheConfig::new(dir.0.join("cache"));
+        let mut cfg = CacheConfig::new(dir.path().join("cache"));
         cfg.fetch_unit_bytes = UNIT as usize;
         cfg.boot_id_override = Some("boot".into());
         PagerCache::open(cfg, Arc::clone(&store)).unwrap()
@@ -762,7 +750,7 @@ fn stale_presence_record_for_replaced_inode_is_discarded_on_restart() {
 
 #[test]
 fn quarantine_and_replace_at_presence_staged_survives_restart() {
-    let dir = TempDir::new("presence-staged-replace-restart");
+    let dir = tempfile::tempdir().unwrap();
     let data: Vec<u8> = (0..2 * UNIT)
         .map(|i| ((i * 23 + i / 499) % 251 + 1) as u8)
         .collect();
@@ -773,7 +761,7 @@ fn quarantine_and_replace_at_presence_staged_survives_restart() {
     store.put_leaf_manifest(&blob, &manifest).unwrap();
     let store: Arc<dyn PagerBlobStore> = Arc::new(store);
     let open = || {
-        let mut cfg = CacheConfig::new(dir.0.join("cache"));
+        let mut cfg = CacheConfig::new(dir.path().join("cache"));
         cfg.fetch_unit_bytes = UNIT as usize;
         cfg.boot_id_override = Some("boot".into());
         PagerCache::open(cfg, Arc::clone(&store)).unwrap()

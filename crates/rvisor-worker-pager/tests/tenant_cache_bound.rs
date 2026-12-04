@@ -2,8 +2,6 @@
 
 use std::fs;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -18,32 +16,6 @@ use rvisor_worker_pager::{
 
 const MIB: u64 = 1024 * 1024;
 const UNIT: u64 = DEFAULT_FETCH_UNIT as u64;
-
-struct UniqueTempDir(PathBuf);
-
-impl UniqueTempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-pager-tenant-bound-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for UniqueTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn make_blob(store: &MemoryStore, seed: u8, len: usize) -> (BlobId, Vec<u8>) {
     let data: Vec<u8> = (0..len)
@@ -66,7 +38,7 @@ fn read_at(file: &fs::File, offset: u64, len: usize) -> Vec<u8> {
 
 #[test]
 fn warm_pool_dedup_charges_shared_blob_once_per_tenant() {
-    let tmp = UniqueTempDir::new("warm-pool-dedup");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = Arc::new(MemoryStore::new());
     let (blob, data) = make_blob(&store, 0x11, MIB as usize);
 
@@ -119,7 +91,7 @@ fn warm_pool_dedup_charges_shared_blob_once_per_tenant() {
 
 #[test]
 fn distinct_blob_tenant_bound_enforced_without_starving_other_tenant() {
-    let tmp = UniqueTempDir::new("distinct-bound");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = Arc::new(MemoryStore::new());
     let (blob_a1, _) = make_blob(&store, 0x21, MIB as usize);
     let (blob_a2, _) = make_blob(&store, 0x22, MIB as usize);
@@ -169,7 +141,7 @@ fn distinct_blob_tenant_bound_enforced_without_starving_other_tenant() {
 
 #[test]
 fn refcount_release_only_refunds_when_last_job_of_tenant_releases() {
-    let tmp = UniqueTempDir::new("refcount-release");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = Arc::new(MemoryStore::new());
     let (blob1, _) = make_blob(&store, 0x41, MIB as usize);
     let (blob2, data2) = make_blob(&store, 0x42, MIB as usize);
@@ -216,7 +188,7 @@ fn refcount_release_only_refunds_when_last_job_of_tenant_releases() {
 
 #[test]
 fn evicted_generation_stays_charged_to_tenant_until_holding_job_releases() {
-    let tmp = UniqueTempDir::new("evicted-gen-retention");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = Arc::new(MemoryStore::new());
     let (blob1, _) = make_blob(&store, 0x51, MIB as usize);
     let (filler, _) = make_blob(&store, 0x52, MIB as usize);
@@ -284,7 +256,7 @@ fn evicted_generation_stays_charged_to_tenant_until_holding_job_releases() {
 
 #[test]
 fn sparse_present_units_accounting_and_concurrent_fault_dedup_and_restart_recovery() {
-    let tmp = UniqueTempDir::new("sparse-present-units");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = Arc::new(MemoryStore::new());
     // 16 MiB sparse blob (64 fetch units of 256 KiB).
     let (big_blob, big_data) = make_blob(&store, 0x61, (16 * MIB) as usize);
@@ -423,7 +395,7 @@ fn sparse_present_units_accounting_and_concurrent_fault_dedup_and_restart_recove
 
 #[test]
 fn pager_daemon_end_to_end_tenant_bound_and_admin_stats() {
-    let tmp = UniqueTempDir::new("daemon-e2e");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = Arc::new(MemoryStore::new());
     let (blob1, data1) = make_blob(&store, 0x71, MIB as usize);
     let (blob2, data2) = make_blob(&store, 0x72, MIB as usize);
@@ -521,7 +493,7 @@ fn pager_daemon_end_to_end_tenant_bound_and_admin_stats() {
 
 #[test]
 fn cli_flag_parsing_max_tenant_bytes_and_sparse_accounting() {
-    let tmp = UniqueTempDir::new("cli-flags");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let cache_dir = tmp.path().join("cache").display().to_string();
 
     // Valid flags: --max-tenant-bytes + --sparse-accounting.
@@ -564,7 +536,7 @@ fn cli_flag_parsing_max_tenant_bytes_and_sparse_accounting() {
 
 #[test]
 fn present_units_partial_tail_unit_caps_at_blob_size_without_overcharge() {
-    let tmp = UniqueTempDir::new("present-units-partial-tail");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = Arc::new(MemoryStore::new());
     let tail_len = 4096u64;
     let partial_blob_len = UNIT + tail_len;
@@ -617,7 +589,7 @@ fn present_units_partial_tail_unit_caps_at_blob_size_without_overcharge() {
 
 #[test]
 fn late_register_job_tenant_preserves_shared_refcount_and_exact_costs() {
-    let tmp = UniqueTempDir::new("late-register-tenant");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = Arc::new(MemoryStore::new());
     let shared_len = MIB;
     // Non-unit-aligned length so `total_len != file_charge(total_len, UNIT)`.
@@ -691,7 +663,7 @@ fn late_register_job_tenant_preserves_shared_refcount_and_exact_costs() {
 fn migrate_job_tenant_transfers_exact_bytes_across_modes_and_detached_gens() {
     // 1. FullBlob mode with both a live blob and a detached non-unit-aligned blob.
     {
-        let tmp = UniqueTempDir::new("migrate-fullblob");
+        let tmp = tempfile::tempdir().expect("create temp dir");
         let store = Arc::new(MemoryStore::new());
         let detached_len = UNIT + 4096;
         let live_len = MIB;
@@ -741,7 +713,7 @@ fn migrate_job_tenant_transfers_exact_bytes_across_modes_and_detached_gens() {
 
     // 2. PresentUnits mode with both a sparsely faulted live blob and a detached sparse blob.
     {
-        let tmp = UniqueTempDir::new("migrate-present-units");
+        let tmp = tempfile::tempdir().expect("create temp dir");
         let store = Arc::new(MemoryStore::new());
         let (blob_detached, _) = make_blob(&store, 0xb1, (2 * MIB) as usize);
         let (blob_live, _) = make_blob(&store, 0xb2, (4 * MIB) as usize);

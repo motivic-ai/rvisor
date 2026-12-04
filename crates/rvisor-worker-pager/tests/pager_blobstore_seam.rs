@@ -5,10 +5,7 @@
 //! interoperability with `rvisor-blob` (`ExtentTree`, `SnapshotManifest`, `FamilyArenaStore`,
 //! `FamilyOverlayStore`) and `rvisor-worker-pager` (`BlobProfile`, `HotSetHintIndex`).
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{
     BlobError, BlobStore, DEFAULT_BLOB_CAP, ExtentTree, FamilyArenaStore, FamilyId,
@@ -21,32 +18,6 @@ use rvisor_worker_pager::{
     PagerCache, PagerCacheBlobStore, PagerClient, PagerClientBlobStore, PagerConfig, PagerDaemon,
     ProfileTrigger, SandboxRegistration,
 };
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-pager-adapter-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
     let mut out = vec![0u8; len];
@@ -62,7 +33,7 @@ fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
 
 #[test]
 fn pager_client_blobstore_roundtrip_and_local_span_hit_caching() {
-    let tmp = TempDir::new("client-rt");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store_dir = tmp.path().join("store");
     let cache_dir = tmp.path().join("cache");
     let sock_path = tmp.path().join("pager.sock");
@@ -159,7 +130,7 @@ fn pager_client_blobstore_roundtrip_and_local_span_hit_caching() {
 
 #[test]
 fn extent_tree_snapshot_manifest_blob_profile_and_family_overlay_over_pager_client() {
-    let tmp = TempDir::new("snap-pager");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let arena = FamilyArenaStore::open(tmp.path().join("arena")).expect("open arena");
     let cache_dir = tmp.path().join("cache");
     let sock_path = tmp.path().join("pager.sock");
@@ -332,7 +303,7 @@ fn extent_tree_snapshot_manifest_blob_profile_and_family_overlay_over_pager_clie
 
 #[test]
 fn pager_cache_blobstore_direct_in_process_roundtrip() {
-    let tmp = TempDir::new("cache-rt");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let backing = Arc::new(LocalDirStore::open(tmp.path().join("store")).expect("open"));
     let cache = Arc::new(
         PagerCache::open(

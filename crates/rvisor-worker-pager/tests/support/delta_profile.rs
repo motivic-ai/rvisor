@@ -1,6 +1,4 @@
-use std::fs;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -13,28 +11,8 @@ use rvisor_blob::{
 use rvisor_protocol::JobId;
 use rvisor_worker_pager::{PagerBlobStore, PagerCache, PlainBlobStore};
 
-pub struct TempDir(pub PathBuf);
-
-impl TempDir {
-    pub fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rv-i100-pager-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[allow(unused_imports)]
+pub use tempfile::TempDir;
 
 /// Counting + latency-injecting `HttpTransport` wrapping `PlainHttpTransport` for realistic
 /// object-store RTT measurements without mocking away HTTP/SigV4/S3 framing.

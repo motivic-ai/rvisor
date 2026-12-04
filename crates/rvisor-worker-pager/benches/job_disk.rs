@@ -14,8 +14,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobId, EXTENT_PAGE_SIZE, ExtentTree, LocalDirStore};
@@ -28,34 +27,6 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 const COMPARE_ROUNDS: usize = 8;
 const QUICK_COMPARE_ROUNDS: usize = 2;
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-bench-job-disk-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create bench temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 struct LocalDirRangeSource<'a>(&'a LocalDirStore);
 
@@ -245,7 +216,7 @@ fn run_disk_suite(
     capture_sizes: &[u64],
     rows: &mut Vec<Row>,
 ) {
-    let tmp = TempDir::new(label);
+    let tmp = tempfile::tempdir().expect("create bench temp dir");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let src_path = tmp.path().join("source.img");
     let src_file = make_sparse_disk(&src_path, logical_bytes, data_bytes);

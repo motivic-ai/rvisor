@@ -16,12 +16,13 @@ use rvisor_blob::{
     BlobError, BlobId, DEFAULT_LEAF_SIZE, FRAMED_MAGIC, FramedHeader, LeafManifest,
     decode_framed_header,
 };
+use rvisor_common::fs::atomic_write_file;
 use rvisor_protocol::{JobId, TenantId};
 
 use crate::error::{ErrorCode, PagerError};
 use crate::presence::{
     PresenceRecord, check_or_reset_boot_marker, cleanup_tmp_files, format_blob_filename,
-    parse_blob_filename, write_file_atomic,
+    parse_blob_filename,
 };
 
 use super::inflight::{InflightOp, LazyVerifier};
@@ -596,7 +597,7 @@ impl PagerCache {
                     self.verify_failures.fetch_add(1, Ordering::Relaxed);
                     return Err(PagerError::VerificationFailed(err.to_string()));
                 }
-                let _ = write_file_atomic(&self.manifests_dir, &lm_path, &manifest.encode());
+                let _ = atomic_write_file(&lm_path, &manifest.encode());
                 let layout = self.detect_layout_with_manifest(&blob_id, &manifest)?;
                 return Ok(BlobMetadata {
                     total_len: manifest.raw_len,
@@ -632,8 +633,7 @@ impl PagerCache {
                 if let Ok(header) = self.read_framed_header(&blob_id, prefix, head.size)
                     && header.manifest.verify_id(&blob_id).is_ok()
                 {
-                    let _ =
-                        write_file_atomic(&self.manifests_dir, &lm_path, &header.manifest.encode());
+                    let _ = atomic_write_file(&lm_path, &header.manifest.encode());
                     return Ok(BlobMetadata {
                         total_len: header.manifest.raw_len,
                         manifest: Some(Arc::new(header.manifest.clone())),
@@ -659,7 +659,7 @@ impl PagerCache {
                 "blob id mismatch deriving manifest: expected {blob_id:?}, got {computed_id:?}"
             )));
         }
-        let _ = write_file_atomic(&self.manifests_dir, &lm_path, &manifest.encode());
+        let _ = atomic_write_file(&lm_path, &manifest.encode());
         *whole = Some(raw);
         Ok(BlobMetadata {
             total_len: manifest.raw_len,
@@ -788,8 +788,7 @@ impl PagerCache {
                     return Err(e);
                 }
             };
-            if let Err(e) = write_file_atomic(&self.presence_dir, presence_path, &presence.encode())
-            {
+            if let Err(e) = atomic_write_file(presence_path, &presence.encode()) {
                 drop(file);
                 if let Some((dev, ino)) = created_id {
                     self.remove_orphan_blob_file(blob_id, blob_path, dev, ino);
@@ -958,7 +957,7 @@ fn recover_from_disk(
                     blob_meta.dev(),
                     blob_meta.ino(),
                 )?;
-                let _ = write_file_atomic(presence_dir, &path, &reset.encode());
+                let _ = atomic_write_file(&path, &reset.encode());
                 reset
             };
 

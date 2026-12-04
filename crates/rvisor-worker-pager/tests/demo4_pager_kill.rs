@@ -45,25 +45,6 @@ const MAX_FAILURE_LATENCY: Duration = Duration::from_secs(2);
 const BLOCK_SLACK: u64 = 4096;
 const BUCKET: &str = "demo4";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvpg-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct ChildGuard(Child);
 
 impl ChildGuard {
@@ -529,7 +510,7 @@ fn demo_4_sigkill_real_pager_mid_fetch_under_budget() {
         .unwrap_or(DEFAULT_KILLS);
     eprintln!("demo4 seed={seed} kills={kills}");
 
-    let tmp = TempDir::new("demo4");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let s3 = MockS3Server::start_with_bucket(BUCKET, false).unwrap();
     let store = S3Store::new(S3Config::new(
         s3.endpoint(),
@@ -551,9 +532,9 @@ fn demo_4_sigkill_real_pager_mid_fetch_under_budget() {
     s3.set_latency(LATENCY);
 
     let env = Arc::new(Env {
-        cache_dir: tmp.0.join("cache"),
-        sock: tmp.0.join("p.sock"),
-        admin_sock: tmp.0.join("a.sock"),
+        cache_dir: tmp.path().join("cache"),
+        sock: tmp.path().join("p.sock"),
+        admin_sock: tmp.path().join("a.sock"),
         s3_endpoint: s3.endpoint(),
         by_id: blobs.iter().enumerate().map(|(i, b)| (b.id, i)).collect(),
         blobs,

@@ -12,9 +12,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rvisor_blob::split::{
@@ -33,25 +31,6 @@ use rvisor_worker_pager::{
     PagerRequest, PagerResponse, WardenBuildFetcher, decode_request, decode_response,
     default_pager_ring_config, encode_request, format_blob_filename, negotiate_version,
 };
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvpg-m8-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn read_all_from_file(file: &File, len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
@@ -131,16 +110,16 @@ fn rvpg_protocol_version_negotiation_and_live_daemon_rejection() {
 
     // Live PagerDaemon test: unsupported v0, v1, and future (N+1) handshakes and raw v1 frames
     // are cleanly rejected while keeping the daemon healthy for subsequent valid v2 clients.
-    let tmp = TempDir::new("rvpg-compat");
-    let backing = Arc::new(LocalDirStore::open(tmp.0.join("store")).expect("open store"));
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let backing = Arc::new(LocalDirStore::open(tmp.path().join("store")).expect("open store"));
     let (blob_id, _) = backing.put_data(&vec![0x5Au8; 4096]).expect("put data");
     let store: Arc<dyn PagerBlobStore> = backing;
 
-    let mut cfg = PagerConfig::new(tmp.0.join("cache"));
+    let mut cfg = PagerConfig::new(tmp.path().join("cache"));
     cfg.fetch_unit_bytes = 64 * 1024;
     let daemon = PagerDaemon::new(cfg, store).expect("new daemon");
-    let sock = tmp.0.join("pager.sock");
-    let admin_sock = tmp.0.join("admin.sock");
+    let sock = tmp.path().join("pager.sock");
+    let admin_sock = tmp.path().join("admin.sock");
     daemon.bind_unix(&sock).expect("bind unix");
     daemon.bind_admin_unix(&admin_sock).expect("bind admin");
 
@@ -315,12 +294,12 @@ fn pager_restart_and_scm_rights_pin_continuity_under_eviction_pressure() {
     // (64 KiB) for Job B's eviction pressure.
     const BUDGET: u64 = 3 * BLOB_LEN as u64;
 
-    let tmp = TempDir::new("restart-scm-rights");
-    let cache_dir = tmp.0.join("cache");
-    let sock = tmp.0.join("pager.sock");
-    let admin_sock = tmp.0.join("admin.sock");
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let cache_dir = tmp.path().join("cache");
+    let sock = tmp.path().join("pager.sock");
+    let admin_sock = tmp.path().join("admin.sock");
 
-    let backing = Arc::new(LocalDirStore::open(tmp.0.join("store")).expect("open store"));
+    let backing = Arc::new(LocalDirStore::open(tmp.path().join("store")).expect("open store"));
     let data_a1 = vec![0x11u8; BLOB_LEN];
     let data_a2 = vec![0x22u8; BLOB_LEN];
     let data_a3 = vec![0x33u8; BLOB_LEN];
@@ -469,8 +448,8 @@ fn pager_restart_and_scm_rights_pin_continuity_under_eviction_pressure() {
 
 #[test]
 fn warden_build_fetcher_over_pager_client_blob_store_key_rotation_and_atomic_install() {
-    let tmp = TempDir::new("build-fetch-e2e");
-    let backing = Arc::new(LocalDirStore::open(tmp.0.join("store")).expect("open store"));
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let backing = Arc::new(LocalDirStore::open(tmp.path().join("store")).expect("open store"));
 
     let signer_v1 = WardenBuildSigner::generate("key-v1").unwrap();
     let signer_v2 = WardenBuildSigner::generate("key-v2").unwrap();
@@ -559,12 +538,12 @@ fn warden_build_fetcher_over_pager_client_blob_store_key_rotation_and_atomic_ins
         .unwrap();
 
     // Start real PagerDaemon + PagerClientBlobStore.
-    let mut cfg = PagerConfig::new(tmp.0.join("cache"));
+    let mut cfg = PagerConfig::new(tmp.path().join("cache"));
     cfg.fetch_unit_bytes = 64 * 1024;
     let daemon = PagerDaemon::new(cfg, Arc::clone(&backing) as Arc<dyn PagerBlobStore>)
         .expect("start daemon");
-    let sock = tmp.0.join("pager.sock");
-    let admin_sock = tmp.0.join("admin.sock");
+    let sock = tmp.path().join("pager.sock");
+    let admin_sock = tmp.path().join("admin.sock");
     daemon.bind_unix(&sock).unwrap();
     daemon.bind_admin_unix(&admin_sock).unwrap();
 
@@ -584,7 +563,7 @@ fn warden_build_fetcher_over_pager_client_blob_store_key_rotation_and_atomic_ins
         .unwrap();
     let fetcher = WardenBuildFetcher::new(pager_store, Arc::new(trust.clone()));
 
-    let install_dir = tmp.0.join("bin");
+    let install_dir = tmp.path().join("bin");
     let dest_path = install_dir.join("rvisor-warden");
 
     // 1. Install signed v1 atomically.

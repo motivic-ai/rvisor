@@ -37,6 +37,7 @@ use rvisor_worker_pager::{
     BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, LazyJobDisk, PagerClient,
     PagerConfig, PagerDaemon, PagerError, ResolvedRange, SandboxRegistration, write_disk_tree,
 };
+use tempfile::TempDir;
 
 const PAGE: u64 = EXTENT_PAGE_SIZE;
 const MIB: u64 = 1024 * 1024;
@@ -45,28 +46,6 @@ const READ_BYTES: usize = 64 * 1024;
 const RANDOM_OPS: u64 = 8192;
 const COLD_REPEATS: usize = 3;
 const ROUNDS: usize = 8;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-bench-lazy-disk-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create bench temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// How a disk reaches its base's blobs.
 enum Source {
@@ -119,21 +98,21 @@ struct Worker {
 
 impl Worker {
     fn new(store: &Arc<LocalDirStore>, unit: Option<usize>) -> Self {
-        let dir = TempDir::new("worker");
+        let dir = tempfile::tempdir().expect("create bench temp dir");
         let pager = unit.map(|unit| {
-            let mut cfg = PagerConfig::new(dir.0.join("pager-cache"));
+            let mut cfg = PagerConfig::new(dir.path().join("pager-cache"));
             cfg.max_cache_bytes = 8 * GIB;
             cfg.fetch_unit_bytes = unit;
             let origin = Arc::new(CountingStore::new(Arc::clone(store)));
             let daemon = PagerDaemon::new(cfg, origin.clone()).expect("start pager");
-            let sock = dir.0.join("pager.sock");
+            let sock = dir.path().join("pager.sock");
             daemon.bind_unix(&sock).expect("bind pager socket");
             (daemon, sock, origin)
         });
         Self {
             store: Arc::clone(store),
             pager,
-            bases: BaseDiskCache::new(dir.0.join("bases")),
+            bases: BaseDiskCache::new(dir.path().join("bases")),
             dir,
         }
     }
@@ -158,7 +137,7 @@ impl Worker {
     fn path(&self, name: &str) -> PathBuf {
         static FILES: AtomicU64 = AtomicU64::new(0);
         self.dir
-            .0
+            .path()
             .join(format!("{name}-{}", FILES.fetch_add(1, Ordering::Relaxed)))
     }
 }
@@ -247,8 +226,8 @@ fn base(
     logical: u64,
     data: u64,
 ) -> (ExtentTree, Vec<(u64, u64)>) {
-    let dir = TempDir::new("image");
-    let path = dir.0.join("source.img");
+    let dir = tempfile::tempdir().expect("create bench temp dir");
+    let path = dir.path().join("source.img");
     let file = File::create_new(&path).expect("create image");
     file.set_len(logical).expect("set_len");
     let stride = logical / 16 / PAGE * PAGE;
@@ -476,7 +455,7 @@ fn run(
     let mut rows: Vec<Row> = ops.iter().map(|_| Row::default()).collect();
     let (mut at_start, mut allocated, mut captured) = ([0u64; 2], [0u64; 2], [0u64; 2]);
     let mut lazy_stats = None;
-    let capture_dir = TempDir::new("captures");
+    let capture_dir = tempfile::tempdir().expect("create bench temp dir");
 
     for round in 0..rounds {
         let order = [round % 2 != 0, round % 2 == 0];
@@ -494,7 +473,7 @@ fn run(
             for lazy in order {
                 let disk = disks[usize::from(lazy)].as_ref().expect("disk started");
                 let capture_store = || {
-                    let dir = capture_dir.0.join(format!("{round}-{op}-{lazy}"));
+                    let dir = capture_dir.path().join(format!("{round}-{op}-{lazy}"));
                     LocalDirStore::open(dir).expect("open capture store")
                 };
                 let d = match op {
@@ -540,7 +519,7 @@ fn run(
                 lazy_stats = Some(disk.stats());
             }
         }
-        let _ = fs::remove_dir_all(&capture_dir.0);
+        let _ = fs::remove_dir_all(capture_dir.path());
     }
 
     for (op, row) in ops.iter().zip(&rows) {
@@ -589,8 +568,9 @@ fn main() {
         "record,disk,fetch_unit_bytes,repeat,disk_mode,milestone,sidecar_reads,sidecar_bytes,heads,gets,get_bytes,ranges,range_bytes"
     );
     for &(label, logical, data) in disks {
-        let store_dir = TempDir::new("store");
-        let store = Arc::new(LocalDirStore::open(store_dir.0.join("store")).expect("open store"));
+        let store_dir = tempfile::tempdir().expect("create bench temp dir");
+        let store =
+            Arc::new(LocalDirStore::open(store_dir.path().join("store")).expect("open store"));
         let (tree, regions) = base(label, &store, logical, data);
         for unit in [
             None,

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Signed `vN` warden build fetcher and atomic executable installer (`M8 U5`).
+//! Signed `vN` warden build fetcher and atomic executable installer.
 //!
 //! Fetches and verifies `RVWB` signed warden build manifests stored in any [`BlobStore`]
 //! (`LocalDirStore`, `PagerClientBlobStore`, `PagerCacheBlobStore`, `S3Store`, etc.), enforces

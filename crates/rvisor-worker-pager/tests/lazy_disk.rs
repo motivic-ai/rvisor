@@ -26,36 +26,11 @@ use rvisor_worker_pager::{
     PagerClient, PagerConfig, PagerDaemon, PagerError, ResolvedRange, SPAN_CACHE_BLOBS,
     SandboxRegistration, write_disk_tree,
 };
+use tempfile::TempDir;
 
 const PAGE: u64 = EXTENT_PAGE_SIZE;
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-lazy-disk-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 /// A deterministic stream of 64-bit values.
 struct Rng(u64);
@@ -222,7 +197,7 @@ fn lazy_disk_is_send_and_sync() {
 
 #[test]
 fn reads_before_any_write_are_the_base_and_resolve_only_the_blobs_they_touch() {
-    let tmp = TempDir::new("reads");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
     let disk = base.lazy(tmp.path().join("job.upper"));
     assert_eq!(disk.len(), 8 * MIB);
@@ -269,7 +244,7 @@ fn reads_before_any_write_are_the_base_and_resolve_only_the_blobs_they_touch() {
 
 #[test]
 fn a_write_of_whole_pages_copies_nothing_and_a_partial_first_write_copies_one_page() {
-    let tmp = TempDir::new("copy-up");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
     let disk = base.lazy(tmp.path().join("job.upper"));
     let mut model = base.bytes.clone();
@@ -329,7 +304,7 @@ fn a_write_of_whole_pages_copies_nothing_and_a_partial_first_write_copies_one_pa
 #[test]
 fn the_same_operations_on_a_copied_disk_and_a_lazy_disk_read_and_capture_the_same() {
     for seed in [1u64, 2, 3] {
-        let tmp = TempDir::new("differential");
+        let tmp = tempfile::tempdir().expect("create test temp dir");
         let base = Base::patterned(&tmp);
         let lazy = base.lazy(tmp.path().join("lazy.upper"));
         let copied = JobDisk::create(&base.image, base.tree.clone(), tmp.path().join("copy.img"))
@@ -392,7 +367,7 @@ fn the_same_operations_on_a_copied_disk_and_a_lazy_disk_read_and_capture_the_sam
 
 #[test]
 fn a_capture_with_no_writes_is_the_base_and_reads_nothing() {
-    let tmp = TempDir::new("capture-clean");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
     let disk = base.lazy(tmp.path().join("job.upper"));
     let (tree, stats) = disk.capture(base.store.as_ref()).expect("capture");
@@ -403,7 +378,7 @@ fn a_capture_with_no_writes_is_the_base_and_reads_nothing() {
 
 #[test]
 fn two_disks_over_one_base_do_not_see_each_others_writes_and_the_base_is_unchanged() {
-    let tmp = TempDir::new("siblings");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
     let (a, b) = (
         base.lazy(tmp.path().join("a.upper")),
@@ -441,7 +416,7 @@ fn concurrent_first_writes_to_one_page_keep_every_writers_bytes() {
     const WRITERS: u64 = 8;
     const SECTOR: u64 = 512;
     const PAGES: u64 = 96;
-    let tmp = TempDir::new("concurrent");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::new(&tmp, PAGES * PAGE, &[(0, PAGES * PAGE)], 256 * KIB as usize);
     let disk = base.lazy(tmp.path().join("job.upper"));
 
@@ -489,7 +464,7 @@ fn concurrent_first_writes_to_one_page_keep_every_writers_bytes() {
 
 #[test]
 fn a_failed_resolve_is_an_error_that_marks_nothing_and_the_disk_stays_usable() {
-    let tmp = TempDir::new("resolve-fails");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
     let disk = base.lazy(tmp.path().join("job.upper"));
 
@@ -513,7 +488,7 @@ fn a_failed_resolve_is_an_error_that_marks_nothing_and_the_disk_stays_usable() {
 
 #[test]
 fn a_resolved_span_that_does_not_cover_the_request_is_refused() {
-    let tmp = TempDir::new("narrow");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
     let disk = base.lazy(tmp.path().join("job.upper"));
     base.switches.narrow.store(true, Ordering::Relaxed);
@@ -535,7 +510,7 @@ fn a_resolved_span_that_does_not_cover_the_request_is_refused() {
 
 #[test]
 fn what_resolves_found_present_in_a_blobs_file_is_kept_until_the_file_changes() {
-    let tmp = TempDir::new("present-ranges");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     // One 256 KiB blob, reported present 64 KiB at a time.
     let base = Base::new(&tmp, 256 * KIB, &[(0, 256 * KIB)], 256 * KIB as usize);
     let disk = base.lazy(tmp.path().join("job.upper"));
@@ -575,7 +550,7 @@ fn what_resolves_found_present_in_a_blobs_file_is_kept_until_the_file_changes() 
 
 #[test]
 fn the_descriptors_a_disk_holds_are_bounded_and_dropped_ones_are_resolved_again() {
-    let tmp = TempDir::new("span-cache");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     // One blob per page.
     let pages = SPAN_CACHE_BLOBS as u64 + 40;
     let base = Base::new(&tmp, pages * PAGE, &[(0, pages * PAGE)], PAGE as usize);
@@ -603,7 +578,7 @@ fn the_descriptors_a_disk_holds_are_bounded_and_dropped_ones_are_resolved_again(
 
 #[test]
 fn out_of_range_requests_are_refused_and_empty_ones_do_nothing() {
-    let tmp = TempDir::new("bounds");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
     let disk = base.lazy(tmp.path().join("job.upper"));
     let len = disk.len();
@@ -627,7 +602,7 @@ fn out_of_range_requests_are_refused_and_empty_ones_do_nothing() {
 
 #[test]
 fn create_refuses_an_existing_path_and_the_upper_is_removed_on_drop_unless_kept() {
-    let tmp = TempDir::new("lifecycle");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
     let path = tmp.path().join("job.upper");
 
@@ -692,7 +667,7 @@ fn cold_pager_disk(
 
 #[test]
 fn a_lazy_disk_reads_its_base_through_the_pager_daemon_and_matches_a_materialised_copy() {
-    let tmp = TempDir::new("daemon");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
 
     let mut cfg = PagerConfig::new(tmp.path().join("pager-cache"));
@@ -747,7 +722,7 @@ fn a_lazy_disk_reads_its_base_through_the_pager_daemon_and_matches_a_materialise
 
 #[test]
 fn a_cold_page_of_a_written_tree_costs_its_sidecar_and_one_unit_through_the_pager() {
-    let tmp = TempDir::new("sidecar");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::new(
         &tmp,
         8 * MIB,
@@ -779,7 +754,7 @@ fn a_cold_page_of_a_written_tree_costs_its_sidecar_and_one_unit_through_the_page
 
     // The same page with an empty worker cache once the writer's sidecars are gone.
     fs::remove_dir_all(base.store.root().join("lm")).expect("remove the sidecars");
-    let cold = TempDir::new("no-sidecars");
+    let cold = tempfile::tempdir().expect("create test temp dir");
     let (_cold_daemon, cold_store, cold_disk) = cold_pager_disk(&base, &cold);
     assert_eq!(read(&cold_disk, at, PAGE), page);
     let without = cold_store.reads();
@@ -789,7 +764,7 @@ fn a_cold_page_of_a_written_tree_costs_its_sidecar_and_one_unit_through_the_page
 
 #[test]
 fn lazy_disk_capture_writes_verified_sidecars_for_new_delta_blobs() {
-    let tmp = TempDir::new("lazy-capture-sidecars");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::patterned(&tmp);
     let base_blobs: HashSet<BlobId> = base
         .tree
@@ -901,7 +876,7 @@ fn lazy_disk_capture_writes_verified_sidecars_for_new_delta_blobs() {
 
 #[test]
 fn a_cold_page_of_a_captured_delta_costs_its_sidecar_and_one_unit_through_the_pager() {
-    let tmp = TempDir::new("delta-cold-pager");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let base = Base::new(&tmp, 8 * MIB, &[(0, 256 * KIB)], 256 * KIB as usize);
     let writer_disk = base.lazy(tmp.path().join("writer.upper"));
 
@@ -925,7 +900,7 @@ fn a_cold_page_of_a_captured_delta_costs_its_sidecar_and_one_unit_through_the_pa
         rvisor_blob::LEAF_MANIFEST_HEADER_LEN as u64 + (delta_len / (64 * KIB)) * 32;
 
     // 64 KiB fetch unit: 0 whole-blob GETs, reads the sidecar, fetches only one 64 KiB unit.
-    let cold_64k = TempDir::new("delta-cold-64k");
+    let cold_64k = tempfile::tempdir().expect("create test temp dir");
     let (_daemon_64k, store_64k, disk_64k) =
         cold_pager_disk_for_tree(&base.store, &delta_tree, &cold_64k, Some(64 * KIB as usize));
     assert_eq!(read(&disk_64k, at, PAGE), expected_page);
@@ -944,7 +919,7 @@ fn a_cold_page_of_a_captured_delta_costs_its_sidecar_and_one_unit_through_the_pa
     );
 
     // Default 8 MiB fetch unit: still 0 whole-blob GETs, reads the sidecar, fetches one range unit.
-    let cold_default = TempDir::new("delta-cold-default");
+    let cold_default = tempfile::tempdir().expect("create test temp dir");
     let (_daemon_default, store_default, disk_default) =
         cold_pager_disk_for_tree(&base.store, &delta_tree, &cold_default, None);
     assert_eq!(read(&disk_default, at, PAGE), expected_page);
@@ -964,7 +939,7 @@ fn a_cold_page_of_a_captured_delta_costs_its_sidecar_and_one_unit_through_the_pa
 
     // Control check: once the captured sidecars are removed, a cold read falls back to a whole GET.
     fs::remove_dir_all(base.store.root().join("lm")).expect("remove sidecars");
-    let cold_no_lm = TempDir::new("delta-cold-no-sidecars");
+    let cold_no_lm = tempfile::tempdir().expect("create test temp dir");
     let (_daemon_no_lm, store_no_lm, disk_no_lm) = cold_pager_disk_for_tree(
         &base.store,
         &delta_tree,
