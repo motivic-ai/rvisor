@@ -1302,7 +1302,6 @@ name = "rvisor-kernel-frames"
 version = "0.1.0"
 dependencies = [
  "rvisor-kernel-core",
- "rvisor-kernel-table",
 ]
 
 [[package]]
