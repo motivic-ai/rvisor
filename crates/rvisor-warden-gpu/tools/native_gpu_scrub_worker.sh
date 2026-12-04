@@ -110,7 +110,9 @@
 # Environment: SCRUB_CMD (default: native_gpu_scrub.sh next to this script), BIN_DIR,
 # GPU_KIND (optional override for the --gpu <kind> selector, 1..=16 ASCII graphic bytes matching
 # the host card's model; derived from nvidia-smi's model name when unset),
-# SCRUB_TIMEOUT_MS (the timeout case only, 1000 to 99999), CUDA_HOME (default /usr/local/cuda).
+# SCRUB_TIMEOUT_MS (the timeout case only, 1000 to 99999),
+# RESUME_MIB (the resume case only, 1 to 16384 MiB of device memory, default 64),
+# CUDA_HOME (default /usr/local/cuda).
 # Needs x86_64 Linux with cgroup v2, python3 3.9 or later, one NVIDIA card with nvidia-smi, what
 # native_gpu_scrub.sh needs, for the clean case cc, ldd and ldconfig, for the held case cc and
 # the CUDA toolkit, and for the resume case those, nvcc, ldd and ldconfig.
@@ -209,6 +211,19 @@ def derive_gpu_kind(card_model, override=None):
         raise ValueError(f"no token <= 16 bytes in card model {card_model!r}; set GPU_KIND")
     return validate_gpu_kind(chosen, card_model)
 
+def parse_resume_mib(raw):
+    text = "64" if raw is None or raw == "" else raw
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", text):
+        raise ValueError(f"RESUME_MIB must be an integer from 1 to 16384, got {raw!r}")
+    mib = int(text)
+    if not (1 <= mib <= 16384):
+        raise ValueError(f"RESUME_MIB must be an integer from 1 to 16384, got {raw!r}")
+    return mib
+
+def resume_guest_memory_mib(resume_mib):
+    # Size guest RAM for cuda-checkpoint's host-RAM copy of device memory plus CUDA runtime overhead.
+    return max(2048, resume_mib * 2 + 1024)
+
 def parse_hardware_output(text):
     rows = [line.strip() for line in text.splitlines() if line.strip()]
     if len(rows) != 1:
@@ -272,7 +287,23 @@ def run_self_test(tools_dir):
         except ValueError:
             pass
 
-    # 2. Hardware output parsing.
+    # 2. RESUME_MIB validation and guest RAM sizing.
+    assert parse_resume_mib(None) == 64
+    assert parse_resume_mib("") == 64
+    assert parse_resume_mib("64") == 64
+    assert parse_resume_mib("4096") == 4096
+    assert parse_resume_mib("16384") == 16384
+    assert resume_guest_memory_mib(64) == 2048
+    assert resume_guest_memory_mib(1024) == 3072
+    assert resume_guest_memory_mib(4096) == 9216
+    for bad_mib in ("0", "-1", "16385", "64m", "064"):
+        try:
+            parse_resume_mib(bad_mib)
+            raise AssertionError(f"expected parse_resume_mib to reject {bad_mib!r}")
+        except ValueError:
+            pass
+
+    # 3. Hardware output parsing.
     sample_uuid = "GPU-11111111-2222-3333-4444-555555555555"
     assert parse_hardware_output(f"NVIDIA GeForce RTX 5090, {sample_uuid}, 580.178.04\n") == (
         "NVIDIA GeForce RTX 5090", sample_uuid, "580.178.04"
@@ -372,6 +403,7 @@ interrupted = None
 uuid = ""
 env = {k: v for k, v in os.environ.items() if not k.startswith("RVISOR_")}
 env["LC_ALL"] = "C"
+resume_mib = parse_resume_mib(os.environ.get("RESUME_MIB")) if case == "resume" else 64
 expected = {
     "clean": ["first scrub line clean, one mark",
               "CPU job without --gpu admitted",
@@ -389,7 +421,7 @@ expected = {
                 "no compute process on card before the script stops the worker",
                 "no compute process on card after worker exit and cgroup removal"],
     "resume": ["first scrub line clean, one mark", "CUDA job admitted",
-               "guest ready with 64 MiB of device memory",
+               f"guest ready with {resume_mib} MiB of device memory",
                "stop snapshot answered with the GPU part",
                "job stopped with that snapshot",
                "second scrub line clean, one mark",
@@ -754,7 +786,8 @@ def stage_cuda_guest():
            libs={name: str(found) for name, found in sorted(libs.items())})
     command("import", [binaries / "rvisor-image", "import", rootfs, "--format", "dir",
                        "--blob-dir", out / "blobs", "--env", "PATH=/bench:/usr/local/bin:/usr/bin:/bin",
-                       "--env", "CKPT_PTX=/bench/ckpt_kernel.ptx", "--", "/bench/ckpt", "hold", "64"],
+                       "--env", "CKPT_PTX=/bench/ckpt_kernel.ptx", "--", "/bench/ckpt", "hold",
+                       str(resume_mib)],
             timeout=180)
 
 def group_members(pgid):
@@ -1080,11 +1113,13 @@ try:
         clean_scrub(3)  # Let the second GPU job's release finish before shutdown.
     elif case == "resume":
         observed("first scrub line clean, one mark", clean_scrub(1))
-        job, line = submit(1, "Admitted", 1000, 2048, gpu_kind=gpu_kind)
-        observed("CUDA job admitted", f"gpu={gpu_kind} | {line}")
-        ready = ask("output-ready", ["output", job], r"^READY pid=(\d+) mib=64\r?$", 90)
+        guest_mem = resume_guest_memory_mib(resume_mib)
+        job, line = submit(1, "Admitted", 1000, guest_mem, gpu_kind=gpu_kind)
+        observed("CUDA job admitted", f"gpu={gpu_kind} mib={resume_mib} ram_mib={guest_mem} | {line}")
+        ready = ask("output-ready", ["output", job], rf"^READY pid=(\d+) mib={resume_mib}\r?$", 180)
         first = ask("get-first", ["get", job], r"^epoch: (\d+)$", 30)
-        observed("guest ready with 64 MiB of device memory", f"{job} epoch={first[1]} {ready[0].strip()}")
+        observed(f"guest ready with {resume_mib} MiB of device memory",
+                 f"{job} epoch={first[1]} {ready[0].strip()}")
         began = time.monotonic()
         command("snapshot", [cli, "--url", api_url, "--request-timeout-ms", "60000", "snapshot", job,
                              "--mode", "stop"], timeout=70)
@@ -1097,7 +1132,9 @@ try:
                  f"{job} manifest={manifest[1]} captured_parts=7 answered_in_ms={took * 1000:.0f}")
         ask("get-stopped", ["get", job], r"^state: stopped$", 30)
         text = contents("get-stopped.stdout")
-        gone = re.search(r"^exit: reason=moved exit_code=0 .*", text, re.M)
+        # After a committed Stop snapshot, finish_stop() sends grace-0 terminate (-9) if the
+        # warden has not yet closed its control socket while tearing down large guest memory.
+        gone = re.search(r"^exit: reason=moved exit_code=(?:0|-9) .*", text, re.M)
         if not gone or not re.search(rf"^last_snapshot: {manifest[1]}$", text, re.M):
             raise RuntimeError(f"stopped job's record not as expected: {text!r}")
         observed("job stopped with that snapshot", f"{job} state: stopped | {gone[0]}")
@@ -1105,20 +1142,22 @@ try:
         took = "rvisor-warden: GPU checkpoint resume took "
         if worker_lines(took):
             raise RuntimeError("a GPU resume line before the resume was asked for")
+        resume_began = time.monotonic()
         observed("resume of the same job, submitted after that line, admitted", resume(job, manifest[1]))
         ask("get-running", ["get", job], r"^state: running$", 300)
+        resume_wall_ms = (time.monotonic() - resume_began) * 1000
         again = re.search(r"^epoch: (\d+)$", contents("get-running.stdout"), re.M)
         lines = worker_lines(took)
         if not again or again[1] == first[1] or len(lines) != 1 or not re.fullmatch(took + r"\d+ ms", lines[0]):
             raise RuntimeError(f"resumed job's epoch or the warden's resume lines not as expected: {lines}")
         observed("job running under another epoch, one GPU resume line from the warden",
-                 f"{job} epoch={again[1]} | {lines[0]}")
+                 f"{job} epoch={again[1]} wall_to_running_ms={resume_wall_ms:.0f} | {lines[0]}")
         state = ask("exec-state", ["exec", job, "--timeout-ms", "10000", "--", "/bench/ckpt", "state", ready[1]],
                     r"^state=running \(\d+\)\r?$", 30)
         observed("ckpt state in the guest reports the restored process running", f"pid={ready[1]} {state[0].strip()}")
         command("attach", [cli, "--url", api_url, "attach", job, "--no-tty"], checked=False, timeout=70,
                 feed=b"verify\n")
-        verified = ask("output-verify", ["output", job], r"^VERIFY ok mismatches=0\r?$", 60)
+        verified = ask("output-verify", ["output", job], r"^VERIFY ok mismatches=0\r?$", 120)
         if "READY" in contents("output-verify.stdout") or len(worker_lines(took)) != 1:
             raise RuntimeError("the resumed job printed READY again, or the warden resumed twice")
         observed("restored guest verified its device memory after one more launch, no second READY",
