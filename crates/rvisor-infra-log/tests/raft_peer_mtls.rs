@@ -3,8 +3,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,38 +26,17 @@ const REGION: &str = "us-west";
 const SHARD_0: &str = "shard-0";
 const SHARD_1: &str = "shard-1";
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
+fn tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-raft-peer-mtls-{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-raft-peer-mtls-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn child(&self, name: &str) -> PathBuf {
-        let p = self.path.join(name);
-        fs::create_dir_all(&p).expect("create child dir");
-        p
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn child_dir(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+    let p = dir.path().join(name);
+    fs::create_dir_all(&p).expect("create child dir");
+    p
 }
 
 fn bootstrap_authority(trust_domain: &str, now: i64) -> TwoLoopAuthority {
@@ -233,7 +211,7 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn mtls_three_node_cluster_end_to_end_snapshot_learner_and_partition_heal() {
-    let dir = TempDirGuard::new("e2e");
+    let dir = tempdir("e2e");
     let now = now_unix_secs();
     let auth = bootstrap_authority(TRUST_DOMAIN, now);
 
@@ -254,7 +232,12 @@ fn mtls_three_node_cluster_end_to_end_snapshot_learner_and_partition_heal() {
 
     let mut nodes = Vec::new();
     for ((id, b), mtls) in bound.into_iter().zip(mtls_cfgs) {
-        let cfg = fast_raft_config(id, cluster.clone(), dir.child(&format!("n{id}")), mtls);
+        let cfg = fast_raft_config(
+            id,
+            cluster.clone(),
+            child_dir(&dir, &format!("n{id}")),
+            mtls,
+        );
         let node = RaftNode::spawn(cfg, LogVecStateMachine::default(), Some(b))
             .expect("spawn mTLS RaftNode");
         nodes.push(node);
@@ -302,7 +285,7 @@ fn mtls_three_node_cluster_end_to_end_snapshot_learner_and_partition_heal() {
     let b4 = BoundRaftNode::<LogVecStateMachine>::bind_ephemeral_with_mtls(mtls4.clone())
         .expect("bind mTLS learner");
     let addr4 = b4.addr;
-    let cfg4 = fast_raft_config(4, cluster.clone(), dir.child("n4"), mtls4);
+    let cfg4 = fast_raft_config(4, cluster.clone(), child_dir(&dir, "n4"), mtls4);
     let node4 =
         RaftNode::spawn(cfg4, LogVecStateMachine::default(), Some(b4)).expect("spawn mTLS learner");
     guard.push(node4);
@@ -553,7 +536,7 @@ fn raft_node_spawn_fails_closed_on_mtls_config_with_plaintext_bound_node() {
 
 #[test]
 fn mtls_zero_downtime_leaf_svid_rotation_continues_replication() {
-    let dir = TempDirGuard::new("rotation");
+    let dir = tempdir("rotation");
     let now = now_unix_secs();
     let auth = bootstrap_authority(TRUST_DOMAIN, now);
 
@@ -577,7 +560,12 @@ fn mtls_zero_downtime_leaf_svid_rotation_continues_replication() {
 
     let mut nodes = Vec::new();
     for ((id, b), mtls) in bound.into_iter().zip(mtls_cfgs) {
-        let cfg = fast_raft_config(id, cluster.clone(), dir.child(&format!("n{id}")), mtls);
+        let cfg = fast_raft_config(
+            id,
+            cluster.clone(),
+            child_dir(&dir, &format!("n{id}")),
+            mtls,
+        );
         nodes.push(
             RaftNode::spawn(cfg, LogVecStateMachine::default(), Some(b)).expect("spawn mTLS node"),
         );
@@ -632,7 +620,7 @@ fn mtls_zero_downtime_leaf_svid_rotation_continues_replication() {
 
 #[test]
 fn mtls_replicated_shard_log_admits_learner_over_tls_and_fails_closed_in_plaintext() {
-    let dir = TempDirGuard::new("shard-mtls-learner");
+    let dir = tempdir("shard-mtls-learner");
     let now = now_unix_secs();
     let auth = bootstrap_authority(TRUST_DOMAIN, now);
     let shard_id: ShardId = 0;
@@ -653,7 +641,12 @@ fn mtls_replicated_shard_log_admits_learner_over_tls_and_fails_closed_in_plainte
 
     let mut shards = Vec::new();
     for ((id, b), mtls) in bound.into_iter().zip(mtls_cfgs) {
-        let cfg = fast_raft_config(id, cluster.clone(), dir.child(&format!("s{id}")), mtls);
+        let cfg = fast_raft_config(
+            id,
+            cluster.clone(),
+            child_dir(&dir, &format!("s{id}")),
+            mtls,
+        );
         let shard = ReplicatedShardLog::spawn(shard_id, cfg, Some(b))
             .expect("spawn mTLS ReplicatedShardLog");
         shards.push(shard);
@@ -692,7 +685,7 @@ fn mtls_replicated_shard_log_admits_learner_over_tls_and_fails_closed_in_plainte
     cluster4.addrs.push((4, addr4));
     let learner = ReplicatedShardLog::spawn(
         shard_id,
-        fast_raft_config(4, cluster4, dir.child("s4"), mtls4),
+        fast_raft_config(4, cluster4, child_dir(&dir, "s4"), mtls4),
         Some(bound4),
     )
     .expect("spawn mTLS learner");

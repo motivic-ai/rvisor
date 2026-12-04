@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,25 +16,11 @@ use rvisor_infra_log::raft::{
 };
 use rvisor_protocol::LeaderTerm;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-raft-async-snap-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-raft-async-snap-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn assert_no_tmp_files(dir: &Path) {
@@ -250,7 +236,7 @@ fn heartbeat_liveness_under_slow_async_compaction() {
     let slow_sleep = Duration::from_millis(500);
     assert!(slow_sleep.as_millis() as u64 > DEFAULT_ELECTION_TIMEOUT_MIN_MS * 3);
 
-    let root = TempDir::new("heartbeat-liveness");
+    let root = tempdir("heartbeat-liveness");
     let b1 = BoundRaftNode::<AsyncTestSm>::bind_ephemeral().expect("bind 1");
     let b2 = BoundRaftNode::<AsyncTestSm>::bind_ephemeral().expect("bind 2");
     let b3 = BoundRaftNode::<AsyncTestSm>::bind_ephemeral().expect("bind 3");
@@ -278,7 +264,7 @@ fn heartbeat_liveness_under_slow_async_compaction() {
             id,
             cfg.clone(),
             WalDurability::Fdatasync,
-            Some(root.0.join(format!("node-{id}"))),
+            Some(root.path().join(format!("node-{id}"))),
         );
         rcfg.default_timeout = Duration::from_secs(10);
         let sm = AsyncTestSm::new(
@@ -364,7 +350,7 @@ fn heartbeat_liveness_under_slow_async_compaction() {
         "log entries <= snapshot_index ({snap_idx}) must be truncated"
     );
 
-    let leader_dir = root.0.join(format!("node-{leader_id}"));
+    let leader_dir = root.path().join(format!("node-{leader_id}"));
     assert!(leader_dir.join("raft.snap").is_file());
     assert_no_tmp_files(&leader_dir);
 
@@ -376,7 +362,7 @@ fn heartbeat_liveness_under_slow_async_compaction() {
 
     // Add a blank lagging learner (node 4) and verify it catches up cleanly via
     // InstallSnapshot + post-compaction tail, and survives restart from `raft.snap`.
-    let learner_dir = root.0.join("node-4");
+    let learner_dir = root.path().join("node-4");
     let b4 = BoundRaftNode::<AsyncTestSm>::bind_ephemeral().expect("bind learner 4");
     let addr4 = b4.addr;
     let mut cfg4 = RaftConfig::new(
@@ -448,8 +434,8 @@ fn heartbeat_liveness_under_slow_async_compaction() {
 
 #[test]
 fn overlapping_async_compaction_guard_and_graceful_shutdown() {
-    let root = TempDir::new("overlap-guard");
-    let node_dir = root.0.join("node-1");
+    let root = tempdir("overlap-guard");
+    let node_dir = root.path().join("node-1");
     let b1 = BoundRaftNode::<AsyncTestSm>::bind_ephemeral().expect("bind 1");
     let cfg = ClusterConfig::voters_only(vec![(1, b1.addr)]);
 
@@ -552,7 +538,7 @@ fn overlapping_async_compaction_guard_and_graceful_shutdown() {
 
 #[test]
 fn stale_async_snapshot_discarded_without_overwriting_newer_raft_snap() {
-    let root = TempDir::new("stale-discard");
+    let root = tempdir("stale-discard");
     let b1 = BoundRaftNode::<AsyncTestSm>::bind_ephemeral().expect("bind 1");
     let b2 = BoundRaftNode::<AsyncTestSm>::bind_ephemeral().expect("bind 2");
     let b3 = BoundRaftNode::<AsyncTestSm>::bind_ephemeral().expect("bind 3");
@@ -580,7 +566,7 @@ fn stale_async_snapshot_discarded_without_overwriting_newer_raft_snap() {
             id,
             cfg.clone(),
             WalDurability::Fdatasync,
-            Some(root.0.join(format!("node-{id}"))),
+            Some(root.path().join(format!("node-{id}"))),
         );
         rcfg.default_timeout = Duration::from_secs(10);
         let sm = AsyncTestSm::new(
@@ -601,7 +587,7 @@ fn stale_async_snapshot_discarded_without_overwriting_newer_raft_snap() {
     let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5));
     let follower_idx = (leader_idx + 1) % 3;
     let follower_id = nodes[follower_idx].node_id();
-    let follower_dir = root.0.join(format!("node-{follower_id}"));
+    let follower_dir = root.path().join(format!("node-{follower_id}"));
 
     // Let leader's compactions proceed without blocking.
     gates[leader_idx].release_all();
@@ -714,8 +700,8 @@ fn stale_async_snapshot_discarded_without_overwriting_newer_raft_snap() {
 
 #[test]
 fn sync_fallback_unchanged_when_begin_async_snapshot_returns_none() {
-    let root = TempDir::new("sync-fallback");
-    let node_dir = root.0.join("node-1");
+    let root = tempdir("sync-fallback");
+    let node_dir = root.path().join("node-1");
     let b1 = BoundRaftNode::<SyncOnlySm>::bind_ephemeral().expect("bind 1");
     let cfg = ClusterConfig::voters_only(vec![(1, b1.addr)]);
 

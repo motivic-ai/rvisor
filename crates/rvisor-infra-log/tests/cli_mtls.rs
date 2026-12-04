@@ -6,10 +6,9 @@
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,26 +29,11 @@ use rvisor_protocol::{
 const TRUST_DOMAIN: &str = "rvisor.internal";
 const REGION: &str = "us-west";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -155,7 +139,7 @@ fn wait_for_addr_file(path: &Path, timeout: Duration) -> SocketAddr {
 
 #[test]
 fn mtls_log_server_and_client_roundtrip_authz_and_live_rotation() {
-    let tmp = TempDir::new("rvisor-log-mtls-inproc");
+    let tmp = tempdir("rvisor-log-mtls-inproc");
     let now = now_unix_secs();
     let auth = bootstrap_authority(now);
     let bundle_store = auth.trust_bundle_store();
@@ -336,7 +320,7 @@ fn mtls_log_server_and_client_roundtrip_authz_and_live_rotation() {
 
 #[test]
 fn cli_binary_mtls_and_sighup_rotation() {
-    let tmp = TempDir::new("rvisor-log-cli-mtls");
+    let tmp = tempdir("rvisor-log-cli-mtls");
     let state_dir = tmp.path().join("state");
     let addr_file = tmp.path().join("log.addr");
 
@@ -467,7 +451,7 @@ fn cli_binary_mtls_and_sighup_rotation() {
 
 #[test]
 fn cli_binary_rejects_partial_tls_flags() {
-    let tmp = TempDir::new("rvisor-log-cli-partial-tls");
+    let tmp = tempdir("rvisor-log-cli-partial-tls");
     let state_dir = tmp.path().join("state");
 
     let output = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-log"))
@@ -497,7 +481,7 @@ fn cli_binary_rejects_partial_tls_flags() {
 
 #[test]
 fn cli_binary_rejects_tls_shard_without_tls_flags() {
-    let tmp = TempDir::new("rvisor-log-cli-shard-only");
+    let tmp = tempdir("rvisor-log-cli-shard-only");
     let state_dir = tmp.path().join("state");
 
     let output = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-log"))
@@ -525,7 +509,7 @@ fn cli_binary_rejects_tls_shard_without_tls_flags() {
 
 #[test]
 fn cli_binary_rejects_non_log_leaf_svid() {
-    let tmp = TempDir::new("rvisor-log-cli-wrong-role");
+    let tmp = tempdir("rvisor-log-cli-wrong-role");
     let state_dir = tmp.path().join("state");
 
     let now = now_unix_secs();

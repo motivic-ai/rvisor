@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -30,29 +29,11 @@ use rvisor_protocol::{
 
 // --- Isolation helpers ---
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-raft-cluster-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-raft-cluster-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn now_unix_ms() -> u64 {
@@ -116,12 +97,12 @@ struct ShardCluster {
     shard_id: ShardId,
     durability: WalDurability,
     nodes: HashMap<NodeId, Arc<ReplicatedShardLog>>,
-    temp_dir: TempDirGuard,
+    temp_dir: tempfile::TempDir,
 }
 
 impl ShardCluster {
     fn start_3node(label: &str, shard_id: ShardId, durability: WalDurability) -> Self {
-        let temp_dir = TempDirGuard::new(label);
+        let temp_dir = tempdir(label);
         let ids: [NodeId; 3] = [1, 2, 3];
         let mut bounds: Vec<BoundRaftNode<ShardStateMachine>> = Vec::with_capacity(3);
         let mut addrs: Vec<(NodeId, SocketAddr)> = Vec::with_capacity(3);
@@ -756,7 +737,7 @@ fn cluster_compaction_and_install_snapshot_to_new_learner() {
 
 #[test]
 fn cluster_linearizable_read_index_replay_from_and_partitioned_leader_rejection() {
-    let dir = TempDirGuard::new("replicated-log");
+    let dir = tempdir("replicated-log");
     let ids: [NodeId; 3] = [1, 2, 3];
     let mut bounds: Vec<BoundRaftNode<NoopStateMachine>> = Vec::with_capacity(3);
     let mut addrs: Vec<(NodeId, SocketAddr)> = Vec::with_capacity(3);
@@ -1006,7 +987,7 @@ fn cluster_safety_wal_error_halts_node_and_bad_snapshot_never_acks() {
     // 1. Blocker #3 + Major #2: WAL persistence error halts node cleanly & fails pending waiters;
     //    oversized proposals (> MAX_PROPOSAL_BYTES) are rejected cleanly without breaking the node.
     {
-        let dir = TempDirGuard::new("wal-halt");
+        let dir = tempdir("wal-halt");
         let state_dir = dir.path().join("node-1");
         let bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().expect("bind");
         let cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
@@ -1057,7 +1038,7 @@ fn cluster_safety_wal_error_halts_node_and_bad_snapshot_never_acks() {
     // 2. Blocker #5: Wrong-shard `InstallSnapshot` fails restore, halts node cleanly,
     //    never writes `raft.snap`, and NEVER sends `InstallSnapshotResp { success: true }`.
     {
-        let dir = TempDirGuard::new("bad-snap");
+        let dir = tempdir("bad-snap");
         let state_dir = dir.path().join("node-2");
 
         // Mock peer 1 listener to capture any RPC replies sent by node 2.
@@ -1394,7 +1375,7 @@ fn cluster_leadership_transfer_is_fast_and_resumes_after_timeout() {
 
 /// Three current voters on fresh state directories, the leader, and the group's configuration.
 fn fresh_voters(
-    temp_dir: &TempDirGuard,
+    temp_dir: &tempfile::TempDir,
     shard_id: ShardId,
     learner: Option<(NodeId, SocketAddr)>,
 ) -> (
@@ -1461,7 +1442,7 @@ fn add_learner_once_ready(leader: &ReplicatedShardLog, id: NodeId, addr: SocketA
 /// A fresh group admits and promotes a learner and replicates owner records across all four voters.
 #[test]
 fn a_fresh_group_admits_and_promotes_a_learner_and_replicates_owner_records() {
-    let temp_dir = TempDirGuard::new("learner-version");
+    let temp_dir = tempdir("learner-version");
     let shard_id: ShardId = 3;
     let (mut nodes, leader, cluster_cfg) = fresh_voters(&temp_dir, shard_id, None);
 
@@ -1525,7 +1506,7 @@ fn a_fresh_group_admits_and_promotes_a_learner_and_replicates_owner_records() {
 /// voters in its configuration. All of them still run at one version and hold the same jobs.
 #[test]
 fn a_group_grown_from_one_voter_holds_the_same_jobs_on_every_voter() {
-    let temp_dir = TempDirGuard::new("grown-group");
+    let temp_dir = tempdir("grown-group");
     let shard_id: ShardId = 15;
     let spawn = |id: NodeId, cfg: ClusterConfig, bound| {
         let raft_cfg = RaftConfig::new(
@@ -1645,7 +1626,7 @@ fn a_group_grown_from_one_voter_holds_the_same_jobs_on_every_voter() {
 /// voter, so a stop and an owner record need no version record before them.
 #[test]
 fn a_fresh_group_of_three_voters_starts_at_its_supported_version_and_keeps_it_across_failover() {
-    let temp_dir = TempDirGuard::new("homogeneous_v2_auto_failover");
+    let temp_dir = tempdir("homogeneous_v2_auto_failover");
     let shard_id: ShardId = 14;
     let ids: [NodeId; 3] = [1, 2, 3];
     let mut bounds = Vec::with_capacity(3);

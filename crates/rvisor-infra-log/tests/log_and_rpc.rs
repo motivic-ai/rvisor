@@ -6,8 +6,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor as IoCursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use std::time::Duration;
@@ -31,22 +29,11 @@ use rvisor_protocol::{
     WorkerMessage,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateRequest {
@@ -522,7 +509,7 @@ fn resume_wrong_shard_and_idempotent_resume_retry() {
 
 #[test]
 fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
-    let tmp = TempDir::new("rvisor-n1-wal");
+    let tmp = tempdir("rvisor-n1-wal");
     let shard = 2;
     let term1 = LeaderTerm(1);
 
@@ -531,7 +518,7 @@ fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
     let req_long = make_create([0xD3; 16], 20_000);
 
     let (s1, s2, s3) = {
-        let mut log = ShardLog::open(&tmp.0, shard, term1).unwrap();
+        let mut log = ShardLog::open(tmp.path(), shard, term1).unwrap();
         let s1 = log.append_create(term1, req_short, 1_000).unwrap().job_id;
         let s2 = log.append_create(term1, req_exact, 1_000).unwrap().job_id;
         let s3 = log.append_create(term1, req_long, 1_000).unwrap().job_id;
@@ -570,7 +557,7 @@ fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
 
     // Simulate crash & reopen from WAL alone (no snapshot yet).
     {
-        let mut log = ShardLog::open(&tmp.0, shard, LeaderTerm(99)).unwrap();
+        let mut log = ShardLog::open(tmp.path(), shard, LeaderTerm(99)).unwrap();
         // Persisted leader term wins over initial_leader_term on recovery.
         assert_eq!(log.leader_term(), term1);
         assert_eq!(log.next_sequence(), 4);
@@ -607,7 +594,7 @@ fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
 
     // Reopen after snapshot + post-compaction WAL tail.
     {
-        let mut log = ShardLog::open(&tmp.0, shard, LeaderTerm(1)).unwrap();
+        let mut log = ShardLog::open(tmp.path(), shard, LeaderTerm(1)).unwrap();
         assert_eq!(log.leader_term(), LeaderTerm(2));
         assert_eq!(log.job_count(), 4);
         assert_eq!(log.open_move_intent(s2), None);
@@ -641,11 +628,11 @@ fn wal_crash_recovery_reopen_and_compaction_dedup_retention() {
 
 #[test]
 fn wal_recovers_from_torn_tail_and_detects_crc_corruption() {
-    let tmp = TempDir::new("rvisor-n1-torn");
+    let tmp = tempdir("rvisor-n1-torn");
     let term = LeaderTerm(1);
 
     {
-        let mut cfg = ShardLogConfig::persistent(&tmp.0, 0, term);
+        let mut cfg = ShardLogConfig::persistent(tmp.path(), 0, term);
         cfg.sync_mode = SyncMode::Buffered;
         let mut log = ShardLog::open_with_config(cfg).unwrap();
         log.append_create(term, make_create([0xE1; 16], 10_000), 1_000)
@@ -656,7 +643,7 @@ fn wal_recovers_from_torn_tail_and_detects_crc_corruption() {
     }
 
     // Append a torn partial WAL frame (valid length prefix but truncated body).
-    let wal_path = tmp.0.join("wal.log");
+    let wal_path = tmp.path().join("wal.log");
     let valid_len = fs::metadata(&wal_path).unwrap().len();
     {
         let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
@@ -668,7 +655,7 @@ fn wal_recovers_from_torn_tail_and_detects_crc_corruption() {
 
     // Reopen truncates torn tail and recovers both committed records intact.
     {
-        let mut log = ShardLog::open(&tmp.0, 0, term).unwrap();
+        let mut log = ShardLog::open(tmp.path(), 0, term).unwrap();
         assert_eq!(log.job_count(), 2);
         assert_eq!(fs::metadata(&wal_path).unwrap().len(), valid_len);
         // Subsequent appends continue seamlessly.
@@ -685,7 +672,7 @@ fn wal_recovers_from_torn_tail_and_detects_crc_corruption() {
         data[mid] ^= 0xFF;
         fs::write(&wal_path, &data).unwrap();
     }
-    let err = ShardLog::open(&tmp.0, 0, term).err().unwrap();
+    let err = ShardLog::open(tmp.path(), 0, term).err().unwrap();
     assert!(
         matches!(err, LogError::Corruption(_)),
         "expected Corruption, got: {err:?}"
@@ -694,10 +681,10 @@ fn wal_recovers_from_torn_tail_and_detects_crc_corruption() {
 
 #[test]
 fn wal_reopen_skips_entries_already_in_snapshot_if_wal_not_rotated() {
-    let tmp = TempDir::new("rvisor-n1-crash-window");
+    let tmp = tempdir("rvisor-n1-crash-window");
     let term = LeaderTerm(1);
 
-    let mut log = ShardLog::open(&tmp.0, 0, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), 0, term).unwrap();
     log.append_create(term, make_create([0xF1; 16], 10_000), 1_000)
         .unwrap();
     log.append_create(term, make_create([0xF2; 16], 10_000), 1_000)
@@ -707,9 +694,9 @@ fn wal_reopen_skips_entries_already_in_snapshot_if_wal_not_rotated() {
     // keep the unrotated wal.log with entries 1..=2 alongside snapshot.bin at log_index=2.
     let snap_bytes = log.encode_snapshot().unwrap();
     drop(log);
-    fs::write(tmp.0.join("snapshot.bin"), &snap_bytes).unwrap();
+    fs::write(tmp.path().join("snapshot.bin"), &snap_bytes).unwrap();
 
-    let recovered = ShardLog::open(&tmp.0, 0, term).unwrap();
+    let recovered = ShardLog::open(tmp.path(), 0, term).unwrap();
     assert_eq!(recovered.log_index(), 2);
     assert_eq!(recovered.job_count(), 2);
     assert_eq!(recovered.next_sequence(), 3);
@@ -1288,12 +1275,12 @@ fn leader_term_future_and_non_monotonic_advance_rejected() {
 
 #[test]
 fn snapshot_corruption_wrong_shard_and_buffered_drop_flush() {
-    let tmp = TempDir::new("rvisor-n1-snap-err");
+    let tmp = tempdir("rvisor-n1-snap-err");
     let term = LeaderTerm(1);
 
     // Buffered mode flushes on drop so reopening recovers committed records.
     {
-        let mut cfg = ShardLogConfig::persistent(&tmp.0, 3, term);
+        let mut cfg = ShardLogConfig::persistent(tmp.path(), 3, term);
         cfg.sync_mode = SyncMode::Buffered;
         let mut log = ShardLog::open_with_config(cfg).unwrap();
         log.append_create(term, make_create([0x61; 16], 10_000), 1_000)
@@ -1302,7 +1289,7 @@ fn snapshot_corruption_wrong_shard_and_buffered_drop_flush() {
     }
 
     // Wrong shard rejected on reopen.
-    let wrong = ShardLog::open(&tmp.0, 4, term).err().unwrap();
+    let wrong = ShardLog::open(tmp.path(), 4, term).err().unwrap();
     assert!(matches!(
         wrong,
         LogError::WrongShard {
@@ -1312,7 +1299,7 @@ fn snapshot_corruption_wrong_shard_and_buffered_drop_flush() {
     ));
 
     // Correct shard recovers the dropped buffered record.
-    let log = ShardLog::open(&tmp.0, 3, term).unwrap();
+    let log = ShardLog::open(tmp.path(), 3, term).unwrap();
     assert_eq!(log.job_count(), 1);
     let snap = log.encode_snapshot().unwrap();
     drop(log);
@@ -1636,25 +1623,25 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
 
     // 1. WAL record with log_index == 0 rejected unconditionally.
     {
-        let tmp = TempDir::new("rvisor-critic6-wal-zero");
+        let tmp = tempdir("rvisor-critic6-wal-zero");
         let wal = build_wal(shard, 1, &[(0, 4, 2u64.to_le_bytes().to_vec())]);
-        fs::write(tmp.0.join("wal.log"), wal).unwrap();
+        fs::write(tmp.path().join("wal.log"), wal).unwrap();
         assert!(matches!(
-            ShardLog::open(&tmp.0, shard, term).err().unwrap(),
+            ShardLog::open(tmp.path(), shard, term).err().unwrap(),
             LogError::Corruption(_)
         ));
     }
 
     // 2. Non-monotonic skipped WAL records (<= snapshot_index) rejected.
     {
-        let tmp = TempDir::new("rvisor-critic6-wal-nonmono-skip");
+        let tmp = tempdir("rvisor-critic6-wal-nonmono-skip");
         let mut log = ShardLog::in_memory(shard, term);
         log.append_create(term, make_create([0x31; 16], 10_000), 1_000)
             .unwrap();
         log.append_create(term, make_create([0x32; 16], 10_000), 1_000)
             .unwrap();
         let snap = log.encode_snapshot().unwrap();
-        fs::write(tmp.0.join("snapshot.bin"), snap).unwrap();
+        fs::write(tmp.path().join("snapshot.bin"), snap).unwrap();
 
         // Two WAL records <= snapshot_index(2), but out of order: index 2 then index 1.
         let wal = build_wal(
@@ -1665,23 +1652,23 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
                 (1, 4, 3u64.to_le_bytes().to_vec()),
             ],
         );
-        fs::write(tmp.0.join("wal.log"), wal).unwrap();
+        fs::write(tmp.path().join("wal.log"), wal).unwrap();
         assert!(matches!(
-            ShardLog::open(&tmp.0, shard, term).err().unwrap(),
+            ShardLog::open(tmp.path(), shard, term).err().unwrap(),
             LogError::Corruption(_)
         ));
     }
 
     // 3. WAL record <= snapshot_index AFTER a post-snapshot record rejected.
     {
-        let tmp = TempDir::new("rvisor-critic6-wal-late-skip");
+        let tmp = tempdir("rvisor-critic6-wal-late-skip");
         let mut log = ShardLog::in_memory(shard, term);
         log.append_create(term, make_create([0x33; 16], 10_000), 1_000)
             .unwrap();
         log.append_create(term, make_create([0x34; 16], 10_000), 1_000)
             .unwrap();
         let snap = log.encode_snapshot().unwrap();
-        fs::write(tmp.0.join("snapshot.bin"), snap).unwrap();
+        fs::write(tmp.path().join("snapshot.bin"), snap).unwrap();
 
         let wal = build_wal(
             shard,
@@ -1691,16 +1678,16 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
                 (2, 4, 3u64.to_le_bytes().to_vec()),
             ],
         );
-        fs::write(tmp.0.join("wal.log"), wal).unwrap();
+        fs::write(tmp.path().join("wal.log"), wal).unwrap();
         assert!(matches!(
-            ShardLog::open(&tmp.0, shard, term).err().unwrap(),
+            ShardLog::open(tmp.path(), shard, term).err().unwrap(),
             LogError::Corruption(_)
         ));
     }
 
     // 4. WAL Placement record for wrong shard rejected.
     {
-        let tmp = TempDir::new("rvisor-critic6-wal-place-shard");
+        let tmp = tempdir("rvisor-critic6-wal-place-shard");
         let mut create_payload = Vec::new();
         create_payload.extend_from_slice(&JobId::new(shard, 1).to_le_bytes());
         create_payload.extend_from_slice(&make_create([0x35; 16], 10_000).encode().unwrap());
@@ -1717,9 +1704,9 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
         .unwrap()
         .to_vec();
         let wal = build_wal(shard, 1, &[(1, 1, create_payload), (2, 2, bad_place)]);
-        fs::write(tmp.0.join("wal.log"), wal).unwrap();
+        fs::write(tmp.path().join("wal.log"), wal).unwrap();
         assert!(matches!(
-            ShardLog::open(&tmp.0, shard, term).err().unwrap(),
+            ShardLog::open(tmp.path(), shard, term).err().unwrap(),
             LogError::Corruption(_)
         ));
     }
@@ -1757,7 +1744,7 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
             },
         ),
     ] {
-        let tmp = TempDir::new(&format!("rvisor-critic6-wal-exit-{label}"));
+        let tmp = tempdir(&format!("rvisor-critic6-wal-exit-{label}"));
         let mut create_payload = Vec::new();
         create_payload.extend_from_slice(&JobId::new(shard, 1).to_le_bytes());
         create_payload.extend_from_slice(&make_create([0x36; 16], 10_000).encode().unwrap());
@@ -1780,8 +1767,8 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
             1,
             &[(1, 1, create_payload), (2, 2, place), (3, 3, bad_exit)],
         );
-        fs::write(tmp.0.join("wal.log"), wal).unwrap();
-        match ShardLog::open(&tmp.0, shard, term).err().unwrap() {
+        fs::write(tmp.path().join("wal.log"), wal).unwrap();
+        match ShardLog::open(tmp.path(), shard, term).err().unwrap() {
             LogError::Corruption(msg) => assert!(
                 !msg.contains("payload"),
                 "WAL exit case {label} must fail in replay, not on its length: {msg}"
@@ -2369,7 +2356,7 @@ fn image_build_job_kind_create_and_cross_kind_resume_mismatch() {
 
 #[test]
 fn stop_leaves_job_stopped_resumable_once_and_cancellable_across_wal_and_snapshot() {
-    let tmp = TempDir::new("rvisor-log-stop-resume");
+    let tmp = tempdir("rvisor-log-stop-resume");
     let shard = 3u16;
     let term = LeaderTerm(1);
     let exit = |reason, epoch| ExitRecord {
@@ -2400,7 +2387,7 @@ fn stop_leaves_job_stopped_resumable_once_and_cancellable_across_wal_and_snapsho
         .unwrap();
     };
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let job = log
         .append_create(term, make_create([0x51; 16], 10_000), 1_000)
         .unwrap()
@@ -2481,14 +2468,14 @@ fn stop_leaves_job_stopped_resumable_once_and_cancellable_across_wal_and_snapsho
     log.sync().unwrap();
     drop(log);
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let e = log.job(job).unwrap();
     assert_eq!(e.last_exit.map(|x| x.reason), Some(ExitReason::Killed));
     assert_eq!((e.exit_count, e.total_exits), (1, 2));
     log.compact(1_400).unwrap();
     drop(log);
 
-    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let e2 = log.job(job2).unwrap();
     assert_eq!(e2.state, JobState::Exited);
     assert_eq!(e2.last_exit.map(|x| x.reason), Some(ExitReason::Moved));
@@ -2496,12 +2483,12 @@ fn stop_leaves_job_stopped_resumable_once_and_cancellable_across_wal_and_snapsho
 
 #[test]
 fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
-    let tmp = TempDir::new("rvisor-log-manifest-owner");
+    let tmp = tempdir("rvisor-log-manifest-owner");
     let shard = 3u16;
     let term = LeaderTerm(1);
     let (m1, m2) = ([0xA1; 32], [0xA2; 32]);
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let job_a = log
         .append_create(term, make_create([0x61; 16], 10_000), 1_000)
         .unwrap()
@@ -2558,11 +2545,11 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
     let expected = [true, false, true, true, false];
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(owners(&log), expected);
     log.compact(1_100).unwrap();
     drop(log);
-    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(owners(&log), expected);
     let snap = log.encode_snapshot().unwrap();
     assert_eq!(owners(&ShardLog::from_snapshot(&snap).unwrap()), expected);
@@ -2623,7 +2610,7 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
 
 #[test]
 fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
-    let tmp = TempDir::new("rvisor-log-claims-manifest");
+    let tmp = tempdir("rvisor-log-claims-manifest");
     let (shard, term, m1) = (3u16, LeaderTerm(1), [0xB1; 32]);
     let claim = |request_id: u8, tenant_id| JobCreateRequest {
         tenant_id,
@@ -2634,7 +2621,7 @@ fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
         ..make_create([request_id; 16], 10_000)
     };
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let other = log
         .append_create(term, make_create([0x60; 16], 10_000), 1_000)
         .unwrap()
@@ -2723,12 +2710,12 @@ fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
     assert_eq!(owners(&log), [false, true]);
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(owners(&log), [false, true]);
     assert_eq!(made(&log, child.job_id), resumed_twice);
     log.compact(1_100).unwrap();
     drop(log);
-    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(owners(&log), [false, true]);
     assert_eq!(made(&log, child.job_id), resumed_twice);
 
@@ -2830,13 +2817,13 @@ fn rvsc_shard_capabilities_tcp_roundtrip_and_disconnect_returns_none() {
 
 #[test]
 fn record_manifest_owner_persists_last_snapshot_across_wal_and_snapshot() {
-    let tmp = TempDir::new("rvisor-log-last-snapshot");
+    let tmp = tempdir("rvisor-log-last-snapshot");
     let shard = 4u16;
     let term = LeaderTerm(1);
     let m1 = [0xD1; 32];
     let m2 = [0xD2; 32];
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let job1 = log
         .append_create(term, make_create([0x81; 16], 50_000), 1_000)
         .unwrap()
@@ -2874,14 +2861,14 @@ fn record_manifest_owner_persists_last_snapshot_across_wal_and_snapshot() {
     // WAL replay preserves last_snapshot on both jobs.
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(log.job(job1).unwrap().last_snapshot, Some(m2));
     assert_eq!(log.job(job2).unwrap().last_snapshot, Some(m1));
 
     // Compaction + snapshot recovery preserves last_snapshot on both jobs.
     log.compact(2_000).unwrap();
     drop(log);
-    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(log.job(job1).unwrap().last_snapshot, Some(m2));
     assert_eq!(log.job(job2).unwrap().last_snapshot, Some(m1));
 
@@ -3321,14 +3308,14 @@ fn live_job_roots_includes_stopped_jobs_and_owner_recorded_manifests() {
 
 #[test]
 fn remove_manifest_owner_clears_ownership_last_snapshot_and_roots_with_tenant_isolation() {
-    let tmp = TempDir::new("rvisor-log-remove-manifest-owner");
+    let tmp = tempdir("rvisor-log-remove-manifest-owner");
     let shard = 6u16;
     let term = LeaderTerm(1);
     let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
     let m_a_only = [0xE1; 32];
     let m_shared = [0xE2; 32];
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
 
     // Validation errors: stale term and zero digest.
     assert!(matches!(
@@ -3406,7 +3393,7 @@ fn remove_manifest_owner_clears_ownership_last_snapshot_and_roots_with_tenant_is
     // WAL replay preserves the removals and tenant isolation.
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert!(!log.manifest_owned(10, &m_a_only));
     assert!(!log.manifest_owned(10, &m_shared));
     assert!(log.manifest_owned(20, &m_shared));
@@ -3423,7 +3410,7 @@ fn remove_manifest_owner_clears_ownership_last_snapshot_and_roots_with_tenant_is
     // Compaction + snapshot recovery preserves the fully cleared state.
     log.compact(3_000).unwrap();
     drop(log);
-    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert!(!log.manifest_owned(20, &m_shared));
     assert_eq!(log.job(job_b1).unwrap().last_snapshot, None);
     assert!(log.live_job_roots().is_empty());
@@ -3687,7 +3674,7 @@ fn from_snapshot_rejects_a_result_on_a_job_that_has_not_exited() {
 
 #[test]
 fn append_exit_with_result_survives_wal_replay_snapshot_resume_and_live_job_roots() {
-    let tmp = TempDir::new("rvisor-log-job-result");
+    let tmp = tempdir("rvisor-log-job-result");
     let shard = 6u16;
     let term = LeaderTerm(1);
     let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
@@ -3696,7 +3683,7 @@ fn append_exit_with_result_survives_wal_replay_snapshot_resume_and_live_job_root
     let r_stop = BlobId::new(tag, [0x53; 32]);
     let m_stop = [0x61; 32];
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
 
     // Job 1: exits normally with result r1, then resumes and exits with r2.
     let mut req1 = make_image_build_create([0xD1; 16], 50_000);
@@ -3789,7 +3776,7 @@ fn append_exit_with_result_survives_wal_replay_snapshot_resume_and_live_job_root
     // Survives WAL replay (reopen persistent log without compaction).
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(log.job(job1).unwrap().result, Some(r1));
     assert_eq!(log.job(job2).unwrap().result, Some(r_stop));
 
@@ -3802,7 +3789,7 @@ fn append_exit_with_result_survives_wal_replay_snapshot_resume_and_live_job_root
     // Survives compaction + persistent reopen.
     log.compact(3_000).unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(log.job(job1).unwrap().result, Some(r1));
     assert_eq!(log.job(job2).unwrap().result, Some(r_stop));
 
@@ -3840,7 +3827,7 @@ fn append_exit_with_result_survives_wal_replay_snapshot_resume_and_live_job_root
     // WAL replay preserves the cleared-then-replaced result across resume.
     log.sync().unwrap();
     drop(log);
-    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(log.job(job1).unwrap().result, Some(r2));
 }
 
@@ -4030,9 +4017,9 @@ fn place_and_stop(log: &mut ShardLog, job_id: JobId, manifest: Option<BlobId>) {
 
 #[test]
 fn a_late_owner_record_that_changes_nothing_is_not_written() {
-    let tmp = TempDir::new("rvisor-log-repeat-delayed-owner");
+    let tmp = tempdir("rvisor-log-repeat-delayed-owner");
     let term = LeaderTerm(1);
-    let mut log = ShardLog::open(&tmp.0, 3, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), 3, term).unwrap();
     let create = make_create([1; 16], 50_000);
     let tenant = create.tenant_id;
     let stop = BlobId::new(create.blob_tag, [0xA1; 32]);
@@ -4042,7 +4029,7 @@ fn a_late_owner_record_that_changes_nothing_is_not_written() {
     resume.manifest_digest = stop.digest;
     log.append_create(term, resume, 2_500).unwrap();
 
-    let wal_len = || fs::metadata(tmp.0.join("wal.log")).unwrap().len();
+    let wal_len = || fs::metadata(tmp.path().join("wal.log")).unwrap().len();
     let pointer = |log: &ShardLog| {
         let entry = log.job(job).unwrap();
         (
@@ -4103,13 +4090,13 @@ fn a_zero_or_future_capture_incarnation_never_moves_the_pointer() {
 
 #[test]
 fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malformed() {
-    let tmp = TempDir::new("rvisor-log-last-snap-incarnation");
+    let tmp = tempdir("rvisor-log-last-snap-incarnation");
     let shard = 3u16;
     let term = LeaderTerm(1);
     let m1 = [0xA1; 32];
     let m2 = [0xA2; 32];
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let job_id = log
         .append_create(term, make_create([0x11; 16], 50_000), 1_000)
         .unwrap()
@@ -4167,7 +4154,7 @@ fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malfo
     // WAL replay right after resume preserves (incarnation=2, last_snapshot=m1, tag=1).
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(snap_state(&log), (2, Some(m1), 1));
 
     assert!(log.manifest_owned(99, &late));
@@ -4189,7 +4176,7 @@ fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malfo
     // WAL replay of "create, snapshot, stop, resume, snapshot" matches live path.
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(snap_state(&log), (2, Some(m2), 2));
 
     // Stop, resume to incarnation 3, and record the SAME digest m2 -> tag advances to 3.
@@ -4225,11 +4212,11 @@ fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malfo
     // Reopen via WAL, then compact and reopen via snapshot.
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(snap_state(&log), (3, Some(m2), 3));
     log.compact(4_000).unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(snap_state(&log), (3, Some(m2), 3));
 
     // remove_manifest_owner clears both last_snapshot and last_snapshot_incarnation.
@@ -4301,7 +4288,7 @@ fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malfo
 fn v2_records_survive_wal_and_snapshot_reopen_byte_for_byte() {
     use rvisor_protocol::MESH_ID_BIT;
 
-    let tmp = TempDir::new("rvisor-log-v2-roundtrip");
+    let tmp = tempdir("rvisor-log-v2-roundtrip");
     let shard = 3;
     let term = LeaderTerm(1);
 
@@ -4319,7 +4306,7 @@ fn v2_records_survive_wal_and_snapshot_reopen_byte_for_byte() {
     ];
     let expected_create_wire = req.encode().unwrap();
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let job_id = log.append_create(term, req, 1_000).unwrap().job_id;
     let placement = PlacementRecord::assigned(
         job_id,
@@ -4351,7 +4338,7 @@ fn v2_records_survive_wal_and_snapshot_reopen_byte_for_byte() {
     drop(log);
 
     // Reopen from WAL only and verify every encoded byte matches.
-    let mut from_wal = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut from_wal = ShardLog::open(tmp.path(), shard, term).unwrap();
     let entry_wal = from_wal.job(job_id).unwrap();
     assert_eq!(entry_wal.create_request, req);
     assert_eq!(
@@ -4385,7 +4372,7 @@ fn v2_records_survive_wal_and_snapshot_reopen_byte_for_byte() {
     from_wal.compact(2_000).unwrap();
     drop(from_wal);
 
-    let from_snap = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let from_snap = ShardLog::open(tmp.path(), shard, term).unwrap();
     let entry_snap = from_snap.job(job_id).unwrap();
     assert_eq!(entry_snap.create_request, req);
     assert_eq!(
@@ -4409,15 +4396,15 @@ fn v2_records_survive_wal_and_snapshot_reopen_byte_for_byte() {
 #[test]
 fn old_wal_v1_and_old_snapshot_v1_v2_are_refused_at_open() {
     // 1. Old WAL format version 1 refused at ShardLog::open with explicit error message.
-    let tmp_wal = TempDir::new("rvisor-log-old-wal-v1");
+    let tmp_wal = tempdir("rvisor-log-old-wal-v1");
     let mut old_wal = Vec::new();
     old_wal.extend_from_slice(b"RVWL");
     old_wal.extend_from_slice(&1u16.to_le_bytes()); // old WAL format version 1
     old_wal.extend_from_slice(&0u16.to_le_bytes()); // shard_id
     old_wal.extend_from_slice(&1u64.to_le_bytes()); // initial_leader_term
-    fs::write(tmp_wal.0.join("wal.log"), &old_wal).unwrap();
+    fs::write(tmp_wal.path().join("wal.log"), &old_wal).unwrap();
 
-    let err = ShardLog::open(&tmp_wal.0, 0, LeaderTerm(1))
+    let err = ShardLog::open(tmp_wal.path(), 0, LeaderTerm(1))
         .err()
         .expect("v1 WAL must be refused");
     match err {
@@ -4432,13 +4419,13 @@ fn old_wal_v1_and_old_snapshot_v1_v2_are_refused_at_open() {
 
     // 2. Old snapshot format versions 1 and 2 refused at ShardLog::open with explicit error message.
     for old_ver in [1u16, 2u16] {
-        let tmp_snap = TempDir::new(&format!("rvisor-log-old-snap-v{old_ver}"));
+        let tmp_snap = tempdir(&format!("rvisor-log-old-snap-v{old_ver}"));
         let mut old_snap = vec![0u8; 24];
         old_snap[0..4].copy_from_slice(b"RVSS");
         old_snap[4..6].copy_from_slice(&old_ver.to_le_bytes());
-        fs::write(tmp_snap.0.join("snapshot.bin"), &old_snap).unwrap();
+        fs::write(tmp_snap.path().join("snapshot.bin"), &old_snap).unwrap();
 
-        let err = ShardLog::open(&tmp_snap.0, 0, LeaderTerm(1))
+        let err = ShardLog::open(tmp_snap.path(), 0, LeaderTerm(1))
             .err()
             .expect("old snapshot must be refused");
         match err {
@@ -4455,7 +4442,7 @@ fn old_wal_v1_and_old_snapshot_v1_v2_are_refused_at_open() {
 
 #[test]
 fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically() {
-    let tmp = TempDir::new("rvisor-log-sandbox-stop-manifest");
+    let tmp = tempdir("rvisor-log-sandbox-stop-manifest");
     let shard = 9u16;
     let term = LeaderTerm(1);
     let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
@@ -4467,7 +4454,7 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
     let bad_alg = BlobId::new(BlobTag(9), [0x45; 32]);
     let zero_digest = BlobId::new(idx_tag, [0u8; 32]);
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let req = make_create([0xE1; 16], 50_000);
     let tenant_id = req.tenant_id;
     let job_id = log.append_create(term, req, 1_000).unwrap().job_id;
@@ -4644,7 +4631,7 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
     // Survives single-node reopen (WAL replay without compaction).
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let entry = log.job(job_id).unwrap();
     assert_eq!(entry.state, JobState::Exited);
     assert_eq!(entry.last_exit, Some(base_exit));
@@ -4656,7 +4643,7 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
     // Survives compaction + reopen.
     log.compact(3_000).unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let entry = log.job(job_id).unwrap();
     assert_eq!(entry.state, JobState::Exited);
     assert_eq!(entry.last_snapshot, Some(m2.digest));
@@ -4757,9 +4744,9 @@ fn from_snapshot_and_open_reject_stored_result_with_wrong_tag() {
         other => panic!("expected Corruption, got {other:?}"),
     }
 
-    let tmp = TempDir::new("rvisor-log-snap-bad-result-tag");
-    std::fs::write(tmp.0.join("snapshot.bin"), &snap_wrong_class).unwrap();
-    match ShardLog::open(&tmp.0, shard, term).err().unwrap() {
+    let tmp = tempdir("rvisor-log-snap-bad-result-tag");
+    std::fs::write(tmp.path().join("snapshot.bin"), &snap_wrong_class).unwrap();
+    match ShardLog::open(tmp.path(), shard, term).err().unwrap() {
         LogError::Corruption(msg) => {
             assert!(
                 msg.contains("invalid result blob in snapshot")
@@ -4870,14 +4857,14 @@ fn stale_sandbox_moved_exit_with_manifest_rejected_without_recording_manifest() 
 
 #[test]
 fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapshot() {
-    let tmp = TempDir::new("rvisor-log-late-owner-after-exit");
+    let tmp = tempdir("rvisor-log-late-owner-after-exit");
     let shard = 9u16;
     let term = LeaderTerm(1);
     let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
     let m1 = [0x81; 32];
     let m2 = BlobId::new(idx_tag, [0x82; 32]);
 
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     let req = make_create([0xE4; 16], 50_000);
     let tenant_id = req.tenant_id;
     let job_id = log.append_create(term, req, 1_000).unwrap().job_id;
@@ -4930,7 +4917,7 @@ fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapsh
     // WAL replay agrees (does not move last_snapshot to M1).
     log.sync().unwrap();
     drop(log);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert!(log.manifest_owned(tenant_id, &m1));
     assert!(log.manifest_owned(tenant_id, &m2.digest));
     let entry = log.job(job_id).unwrap();
@@ -4940,7 +4927,7 @@ fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapsh
     // Compaction + reopen agrees.
     log.compact(3_000).unwrap();
     drop(log);
-    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let log = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert!(log.manifest_owned(tenant_id, &m1));
     assert!(log.manifest_owned(tenant_id, &m2.digest));
     let entry = log.job(job_id).unwrap();
@@ -4950,10 +4937,10 @@ fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapsh
 
 #[test]
 fn repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
-    let tmp = TempDir::new("rvisor-log-repeat-unusable-result");
+    let tmp = tempdir("rvisor-log-repeat-unusable-result");
     let shard = 6u16;
     let term = LeaderTerm(1);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
 
     let job_id = log
         .append_create(term, make_image_build_create([0xE1; 16], 50_000), 1_000)
@@ -4984,7 +4971,7 @@ fn repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
     log.sync().unwrap();
 
     let idx_after_killed = log.log_index();
-    let wal_len_after_killed = std::fs::metadata(tmp.0.join("wal.log")).unwrap().len();
+    let wal_len_after_killed = std::fs::metadata(tmp.path().join("wal.log")).unwrap().len();
 
     let wrong_class = BlobId::new(
         BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
@@ -5016,7 +5003,7 @@ fn repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
     log.sync().unwrap();
     assert_eq!(log.log_index(), idx_after_killed);
     assert_eq!(
-        std::fs::metadata(tmp.0.join("wal.log")).unwrap().len(),
+        std::fs::metadata(tmp.path().join("wal.log")).unwrap().len(),
         wal_len_after_killed,
         "deduplicated repeats must not append to the WAL"
     );
@@ -5026,7 +5013,7 @@ fn repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
     assert_eq!(entry.result, None);
 
     drop(log);
-    let reopened = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let reopened = ShardLog::open(tmp.path(), shard, term).unwrap();
     assert_eq!(reopened.log_index(), idx_after_killed);
     let entry = reopened.job(job_id).unwrap();
     assert_eq!(entry.state, JobState::Exited);
@@ -5036,10 +5023,10 @@ fn repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
 
 #[test]
 fn terminal_exit_cancelling_stop_refuses_unusable_result_without_wal_write() {
-    let tmp = TempDir::new("rvisor-log-stop-cancel-bad-result");
+    let tmp = tempdir("rvisor-log-stop-cancel-bad-result");
     let shard = 6u16;
     let term = LeaderTerm(1);
-    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let mut log = ShardLog::open(tmp.path(), shard, term).unwrap();
 
     let idx_tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
     let m2 = BlobId::new(idx_tag, [0xE3; 32]);
@@ -5076,7 +5063,7 @@ fn terminal_exit_cancelling_stop_refuses_unusable_result_without_wal_write() {
         .unwrap();
     log.sync().unwrap();
     let idx_sb = log.log_index();
-    let wal_len_sb = std::fs::metadata(tmp.0.join("wal.log")).unwrap().len();
+    let wal_len_sb = std::fs::metadata(tmp.path().join("wal.log")).unwrap().len();
 
     let sb_cancel = ExitRecord {
         reason: ExitReason::Killed,
@@ -5099,7 +5086,7 @@ fn terminal_exit_cancelling_stop_refuses_unusable_result_without_wal_write() {
     log.sync().unwrap();
     assert_eq!(log.log_index(), idx_sb);
     assert_eq!(
-        std::fs::metadata(tmp.0.join("wal.log")).unwrap().len(),
+        std::fs::metadata(tmp.path().join("wal.log")).unwrap().len(),
         wal_len_sb
     );
     let sb_entry = log.job(sb).unwrap();
@@ -5124,7 +5111,7 @@ fn terminal_exit_cancelling_stop_refuses_unusable_result_without_wal_write() {
         .unwrap();
     log.sync().unwrap();
     let idx_ib = log.log_index();
-    let wal_len_ib = std::fs::metadata(tmp.0.join("wal.log")).unwrap().len();
+    let wal_len_ib = std::fs::metadata(tmp.path().join("wal.log")).unwrap().len();
 
     let ib_cancel = ExitRecord {
         reason: ExitReason::Exited,
@@ -5143,7 +5130,7 @@ fn terminal_exit_cancelling_stop_refuses_unusable_result_without_wal_write() {
     log.sync().unwrap();
     assert_eq!(log.log_index(), idx_ib);
     assert_eq!(
-        std::fs::metadata(tmp.0.join("wal.log")).unwrap().len(),
+        std::fs::metadata(tmp.path().join("wal.log")).unwrap().len(),
         wal_len_ib
     );
     let ib_entry = log.job(ib).unwrap();
@@ -5213,11 +5200,11 @@ fn from_snapshot_rejects_unexpected_result_on_exited_sandbox() {
             Ok(_) => panic!("expected Corruption for sandbox {reason:?} with result, got Ok"),
         }
 
-        let tmp = TempDir::new("rvisor-log-snap-unexpected-sandbox-result");
-        std::fs::write(tmp.0.join("snapshot.bin"), &snap).unwrap();
+        let tmp = tempdir("rvisor-log-snap-unexpected-sandbox-result");
+        std::fs::write(tmp.path().join("snapshot.bin"), &snap).unwrap();
         assert!(
             matches!(
-                ShardLog::open(&tmp.0, shard, term),
+                ShardLog::open(tmp.path(), shard, term),
                 Err(LogError::Corruption(_))
             ),
             "{reason:?}: ShardLog::open must reject corrupt snapshot"

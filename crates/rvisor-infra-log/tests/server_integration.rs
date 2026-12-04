@@ -6,9 +6,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,22 +20,11 @@ use rvisor_protocol::{
     LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -109,10 +96,10 @@ fn make_resume(
 
 #[test]
 fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
-    let tmp = TempDir::new("rvisor-log-tcp-e2e");
+    let tmp = tempdir("rvisor-log-tcp-e2e");
     let shard_id = 4;
     let term = LeaderTerm(1);
-    let log = ShardLog::open(&tmp.0, shard_id, term).unwrap();
+    let log = ShardLog::open(tmp.path(), shard_id, term).unwrap();
     let shared = SharedShardLog::new(log);
     let server = LogServer::bind("127.0.0.1:0", shared).unwrap();
     let addr = server.local_addr();
@@ -470,9 +457,9 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
 
 #[test]
 fn standalone_binary_serves_ephemeral_port_writes_addr_file_and_persists() {
-    let tmp = TempDir::new("rvisor-log-bin-e2e");
-    let state_dir = tmp.0.join("state");
-    let addr_file = tmp.0.join("log.addr");
+    let tmp = tempdir("rvisor-log-bin-e2e");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("log.addr");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-log"))
         .arg("--listen")

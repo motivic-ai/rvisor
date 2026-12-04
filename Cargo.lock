@@ -1229,9 +1229,11 @@ dependencies = [
 name = "rvisor-infra-log"
 version = "0.1.0"
 dependencies = [
+ "rvisor-common",
  "rvisor-infra-svid",
  "rvisor-protocol",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

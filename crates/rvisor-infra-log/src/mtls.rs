@@ -1,16 +1,16 @@
 //! Mutual TLS 1.3 transport and SPIFFE peer authorization for `rvisor-infra-log`.
 //!
-//! Wraps [`rvisor_infra_svid::transport`] (`MtlsTcpAcceptor`, `MtlsTcpConnector`,
-//! `LeafRotationSchedule`, `SvidRotationWorker`) with log-specific SPIFFE identity
-//! verification:
-//! - Enforces trust domain, region, and allowed [`LogPeerRole`] sets at the TLS 1.3
-//!   handshake via [`PeerPolicy::roles_in_region`].
-//! - Performs post-handshake [`verify_log_peer`] validation to extract typed
-//!   [`VerifiedLogPeer`] metadata and enforce exact shard matching for `Log` peers
-//!   when `expected_shard` is configured (preventing cross-shard Raft replication
-//!   spoofing).
+//! Wraps [`rvisor_infra_svid::service`] (`ServiceMtlsListener`, `ServiceMtlsConnector`,
+//! `ServiceMtlsServerConfig`, `ServiceMtlsClientConfig`, `VerifiedPeer`) with log-specific
+//! SPIFFE identity verification:
+//! - Enforces trust domain, fail-closed non-empty region, and allowed [`LogPeerRole`] sets
+//!   at the TLS 1.3 handshake via [`PeerPolicy::roles_in_region`].
+//! - Performs post-handshake peer validation to extract typed [`VerifiedLogPeer`] metadata
+//!   and enforce exact shard matching for `Log` peers when `expected_shard` is configured
+//!   (preventing cross-shard Raft replication spoofing).
 //! - Supports zero-downtime Loop 2 leaf SVID rotation via [`RotatingSvidStore`] and
-//!   [`SvidRotationWorker`] without restarting listeners or dropping open streams.
+//!   [`SvidRotationWorker`] with custom [`LeafRotationSchedule`] without restarting listeners
+//!   or dropping open streams.
 
 use std::fmt;
 use std::io;
@@ -19,11 +19,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use rvisor_infra_svid::service::{
+    ServiceMtlsClientConfig, ServiceMtlsConnector, ServiceMtlsError, ServiceMtlsListener,
+    ServiceMtlsServerConfig, VerifiedPeer,
+};
 use rvisor_infra_svid::{
-    LeafRotationSchedule, LeafSvid, MtlsClientStream, MtlsServerStream, MtlsTcpAcceptor,
-    MtlsTcpConnector, MtlsTransportError, PeerPolicy, RotatingSvidStore, SvidError, SvidId,
-    SvidRole, SvidRoleKind, SvidRotationWorker, TrustBundleStore, build_mtls_client_config,
-    build_mtls_server_config, now_unix_secs,
+    LeafRotationSchedule, LeafSvid, MtlsClientStream, MtlsServerStream, MtlsTransportError,
+    PeerPolicy, RotatingSvidStore, SvidError, SvidId, SvidRole, SvidRoleKind, SvidRotationWorker,
+    TrustBundleStore, now_unix_secs,
 };
 
 /// Default timeout applied during synchronous TLS 1.3 mTLS handshakes.
@@ -254,6 +257,85 @@ pub struct VerifiedLogPeer {
     pub trust_domain: String,
 }
 
+fn require_non_empty_region(region: &str) -> Result<(), LogMtlsError> {
+    if region.is_empty() {
+        return Err(LogMtlsError::Svid(SvidError::TlsConfig(
+            "log mTLS region must not be empty".to_owned(),
+        )));
+    }
+    Ok(())
+}
+
+fn shard_validator(
+    expected_shard: String,
+) -> impl Fn(&VerifiedPeer) -> Result<(), String> + Send + Sync + 'static {
+    move |peer: &VerifiedPeer| {
+        if peer.role_kind == SvidRoleKind::Log {
+            let actual = peer.shard().unwrap_or("");
+            if actual != expected_shard {
+                return Err(actual.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verified_log_peer_from_service(peer: VerifiedPeer) -> Result<VerifiedLogPeer, LogMtlsError> {
+    let Some(role) = LogPeerRole::from_svid_role_kind(peer.role_kind) else {
+        return Err(LogMtlsError::InvalidPeerRole {
+            spiffe_uri: peer.spiffe_uri,
+            reason: format!("role {:?} is not permitted for log peers", peer.role_kind),
+        });
+    };
+    let shard = peer.shard().map(str::to_owned);
+    let trust_domain = peer.spiffe_id.trust_domain.clone();
+    Ok(VerifiedLogPeer {
+        spiffe_id: peer.spiffe_id,
+        spiffe_uri: peer.spiffe_uri,
+        role,
+        peer_id: peer.peer_id,
+        shard,
+        region: peer.region,
+        trust_domain,
+    })
+}
+
+fn map_service_error(err: ServiceMtlsError, expected_shard: Option<&str>) -> LogMtlsError {
+    match err {
+        ServiceMtlsError::Io(e) => LogMtlsError::Io(e),
+        ServiceMtlsError::Svid(e) => LogMtlsError::Svid(e),
+        ServiceMtlsError::Transport(e) => LogMtlsError::Transport(e),
+        ServiceMtlsError::Pem(e) => LogMtlsError::Io(io::Error::other(e.to_string())),
+        ServiceMtlsError::TrustDomainMismatch { expected, actual } => {
+            LogMtlsError::TrustDomainMismatch { expected, actual }
+        }
+        ServiceMtlsError::RegionMismatch { expected, actual } => {
+            LogMtlsError::RegionMismatch { expected, actual }
+        }
+        ServiceMtlsError::InvalidPeerRole(e) => LogMtlsError::InvalidPeerRole {
+            spiffe_uri: String::new(),
+            reason: e.to_string(),
+        },
+        ServiceMtlsError::UnauthorizedRole { peer, role } => {
+            match LogPeerRole::from_svid_role_kind(role) {
+                Some(role) => LogMtlsError::UnauthorizedRole {
+                    spiffe_uri: peer,
+                    role,
+                },
+                None => LogMtlsError::InvalidPeerRole {
+                    spiffe_uri: peer,
+                    reason: format!("role {role:?} is not permitted for log peers"),
+                },
+            }
+        }
+        ServiceMtlsError::PeerRejected(actual) => LogMtlsError::ShardMismatch {
+            expected: expected_shard.unwrap_or_default().to_owned(),
+            actual,
+        },
+        ServiceMtlsError::EmptyAllowedRoles => LogMtlsError::EmptyAllowedRoles,
+    }
+}
+
 /// Validates an authenticated peer's [`SvidId`] against the expected trust domain,
 /// region, optional shard constraint (for `Log` peers), and allowed role list.
 pub fn verify_log_peer(
@@ -338,7 +420,7 @@ pub fn verify_log_peer(
 pub struct LogMtlsConfig {
     /// Expected SPIFFE trust domain for all connecting peers.
     pub trust_domain: String,
-    /// Expected region for all connecting peers.
+    /// Expected region for all connecting peers (must be non-empty).
     pub region: String,
     /// Optional shard constraint: when `Some(s)`, any connecting `Log` peer MUST
     /// belong to shard `s` (preventing cross-shard Raft replication spoofing).
@@ -416,6 +498,7 @@ impl LogMtlsConfig {
         if self.allowed_roles.is_empty() {
             return Err(LogMtlsError::EmptyAllowedRoles);
         }
+        require_non_empty_region(&self.region)?;
         Ok(PeerPolicy::roles_in_region(
             &self.trust_domain,
             &self.region,
@@ -426,20 +509,20 @@ impl LogMtlsConfig {
 
 /// Server-side mTLS 1.3 TCP listener for `rvisor-infra-log`.
 ///
-/// Enforces [`PeerPolicy::roles_in_region`] during the TLS 1.3 handshake and runs
-/// [`verify_log_peer`] post-handshake to enforce shard isolation for `Log` peers
-/// and produce [`VerifiedLogPeer`] metadata.
+/// Backed by [`ServiceMtlsListener`]: enforces [`PeerPolicy::roles_in_region`] during the
+/// TLS 1.3 handshake, validates shard isolation for `Log` peers post-handshake, and produces
+/// [`VerifiedLogPeer`] metadata.
 pub struct LogMtlsListener {
-    listener: TcpListener,
-    acceptor: MtlsTcpAcceptor,
+    tcp_listener: TcpListener,
+    inner: ServiceMtlsListener,
     config: LogMtlsConfig,
-    leaf_rotations: Arc<AtomicU64>,
+    extra_rotations: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for LogMtlsListener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LogMtlsListener")
-            .field("local_addr", &self.listener.local_addr().ok())
+            .field("local_addr", &self.tcp_listener.local_addr().ok())
             .field("trust_domain", &self.config.trust_domain)
             .field("region", &self.config.region)
             .field("expected_shard", &self.config.expected_shard)
@@ -461,30 +544,49 @@ impl LogMtlsListener {
         listener: TcpListener,
         config: LogMtlsConfig,
     ) -> Result<Self, LogMtlsError> {
-        let policy = config.peer_policy()?;
-        let server_cfg = build_mtls_server_config(
+        if config.allowed_roles.is_empty() {
+            return Err(LogMtlsError::EmptyAllowedRoles);
+        }
+        // Fail closed: ServiceMtlsListener treats empty region as wildcard, which log mTLS forbids.
+        require_non_empty_region(&config.region)?;
+
+        let tcp_listener = listener.try_clone()?;
+        let allowed_roles: Vec<SvidRoleKind> = config
+            .allowed_roles
+            .iter()
+            .map(|r| r.to_svid_role_kind())
+            .collect();
+        let mut service_cfg = ServiceMtlsServerConfig::new(
+            config.trust_domain.clone(),
+            config.region.clone(),
+            allowed_roles,
             Arc::clone(&config.resolver),
             config.trust_bundle.clone(),
-            policy,
-        )?;
-        let acceptor =
-            MtlsTcpAcceptor::new(server_cfg).with_handshake_timeout(config.handshake_timeout);
+        )
+        .with_handshake_timeout(Some(config.handshake_timeout))
+        .with_rotation_schedule(config.rotation_schedule);
+        if let Some(ref shard) = config.expected_shard {
+            service_cfg = service_cfg.with_peer_validator(shard_validator(shard.clone()));
+        }
+
+        let inner = ServiceMtlsListener::from_listener(listener, service_cfg)
+            .map_err(|err| map_service_error(err, config.expected_shard.as_deref()))?;
         Ok(Self {
-            listener,
-            acceptor,
+            tcp_listener,
+            inner,
             config,
-            leaf_rotations: Arc::new(AtomicU64::new(0)),
+            extra_rotations: Arc::new(AtomicU64::new(0)),
         })
     }
 
     /// Returns the bound local socket address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.inner.local_addr()
     }
 
     /// Returns a shared reference to the underlying [`TcpListener`].
     pub fn tcp_listener(&self) -> &TcpListener {
-        &self.listener
+        &self.tcp_listener
     }
 
     /// Returns a shared reference to the listener's [`LogMtlsConfig`].
@@ -494,51 +596,48 @@ impl LogMtlsListener {
 
     /// Returns the hot-swappable leaf SVID resolver backing this listener.
     pub fn resolver(&self) -> &Arc<RotatingSvidStore> {
-        &self.config.resolver
+        self.inner.resolver()
     }
 
     /// Returns the live trust bundle store backing this listener.
     pub fn trust_bundle(&self) -> &TrustBundleStore {
-        &self.config.trust_bundle
+        self.inner.trust_bundle()
     }
 
     /// Accepts a single incoming TCP connection, performs the mTLS 1.3 handshake,
     /// verifies the peer identity (including shard match for `Log` peers), and returns
     /// the authenticated stream, peer metadata, and remote socket address.
     pub fn accept(&self) -> Result<(MtlsServerStream, VerifiedLogPeer, SocketAddr), LogMtlsError> {
-        let (tcp, addr) = self.listener.accept()?;
+        let (tcp, addr) = self.tcp_listener.accept()?;
         let (stream, peer) = self.accept_stream(tcp)?;
         Ok((stream, peer, addr))
     }
 
-    /// Performs the mTLS 1.3 handshake and [`verify_log_peer`] check on an
-    /// already-accepted [`TcpStream`].
+    /// Performs the mTLS 1.3 handshake and peer authorization on an already-accepted
+    /// [`TcpStream`].
     pub fn accept_stream(
         &self,
         stream: TcpStream,
     ) -> Result<(MtlsServerStream, VerifiedLogPeer), LogMtlsError> {
-        let tls = self.acceptor.accept(stream)?;
-        let verified = verify_log_peer(
-            tls.peer_svid(),
-            &self.config.trust_domain,
-            &self.config.region,
-            self.config.expected_shard.as_deref(),
-            &self.config.allowed_roles,
-        )?;
+        let (tls, peer) = self
+            .inner
+            .accept_stream(stream)
+            .map_err(|err| map_service_error(err, self.config.expected_shard.as_deref()))?;
+        let verified = verified_log_peer_from_service(peer)?;
         Ok((tls, verified))
     }
 
     /// Atomically installs a newly issued leaf SVID for all subsequent handshakes
     /// without interrupting existing connections.
     pub fn rotate_leaf(&self, next_leaf: &LeafSvid) -> Result<(), LogMtlsError> {
-        self.config.resolver.update(next_leaf)?;
-        self.leaf_rotations.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        self.inner
+            .install_leaf(next_leaf)
+            .map_err(|err| map_service_error(err, self.config.expected_shard.as_deref()))
     }
 
     /// Returns the number of successful leaf SVID rotations performed on this listener.
     pub fn leaf_rotations(&self) -> u64 {
-        self.leaf_rotations.load(Ordering::Acquire)
+        self.inner.leaf_rotations() + self.extra_rotations.load(Ordering::Acquire)
     }
 
     /// Spawns a background [`SvidRotationWorker`] using wall-clock UTC time
@@ -552,7 +651,9 @@ impl LogMtlsListener {
     where
         F: FnMut(i64) -> Result<LeafSvid, SvidError> + Send + 'static,
     {
-        self.spawn_rotation_worker_with_clock(initial_leaf, check_interval, now_unix_secs, issue_fn)
+        self.inner
+            .spawn_rotation_worker(initial_leaf, check_interval, issue_fn)
+            .map_err(LogMtlsError::Io)
     }
 
     /// Spawns a background [`SvidRotationWorker`] using a custom `clock` closure
@@ -570,8 +671,8 @@ impl LogMtlsListener {
     {
         spawn_leaf_rotation_worker(
             self.config.rotation_schedule,
-            Arc::clone(&self.config.resolver),
-            Arc::clone(&self.leaf_rotations),
+            Arc::clone(self.inner.resolver()),
+            Arc::clone(&self.extra_rotations),
             initial_leaf,
             check_interval,
             clock,
@@ -582,19 +683,20 @@ impl LogMtlsListener {
 
 /// Outbound mTLS 1.3 TCP connector targeting a `rvisor-infra-log` server.
 ///
-/// Enforces that the remote server presents a valid `SvidRole::Log` X.509-SVID in the
-/// configured `(trust_domain, region)` and, when `expected_shard` is `Some`, matching
-/// that exact shard before returning `(MtlsClientStream, VerifiedLogPeer)`.
+/// Backed by [`ServiceMtlsConnector`]: enforces that the remote server presents a valid
+/// `SvidRole::Log` X.509-SVID in the configured `(trust_domain, region)` and, when
+/// `expected_shard` is `Some`, matching that exact shard before returning
+/// `(MtlsClientStream, VerifiedLogPeer)`.
 #[derive(Clone)]
 pub struct LogMtlsConnector {
-    connector: MtlsTcpConnector,
+    inner: ServiceMtlsConnector,
     trust_domain: String,
     region: String,
     expected_shard: Option<String>,
-    resolver: Arc<RotatingSvidStore>,
-    trust_bundle: TrustBundleStore,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
     rotation_schedule: LeafRotationSchedule,
-    leaf_rotations: Arc<AtomicU64>,
+    extra_rotations: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for LogMtlsConnector {
@@ -632,33 +734,44 @@ impl LogMtlsConnector {
     ) -> Result<Self, LogMtlsError> {
         let trust_domain = trust_domain.into();
         let region = region.into();
-        let policy = PeerPolicy::roles_in_region(&trust_domain, &region, [SvidRoleKind::Log]);
-        let client_cfg =
-            build_mtls_client_config(Arc::clone(&resolver), trust_bundle.clone(), policy)?;
-        let connector = MtlsTcpConnector::new(client_cfg)
-            .with_connect_timeout(DEFAULT_HANDSHAKE_TIMEOUT)
-            .with_handshake_timeout(DEFAULT_HANDSHAKE_TIMEOUT);
+        require_non_empty_region(&region)?;
+
+        let mut client_cfg = ServiceMtlsClientConfig::new(
+            trust_domain.clone(),
+            Some(region.clone()),
+            vec![SvidRoleKind::Log],
+            resolver,
+            trust_bundle,
+        )
+        .with_timeout(DEFAULT_HANDSHAKE_TIMEOUT);
+        if let Some(ref shard) = expected_shard {
+            client_cfg = client_cfg.with_peer_validator(shard_validator(shard.clone()));
+        }
+
+        let inner = ServiceMtlsConnector::new(client_cfg)
+            .map_err(|err| map_service_error(err, expected_shard.as_deref()))?;
         Ok(Self {
-            connector,
+            inner,
             trust_domain,
             region,
             expected_shard,
-            resolver,
-            trust_bundle,
+            connect_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             rotation_schedule: LeafRotationSchedule::default(),
-            leaf_rotations: Arc::new(AtomicU64::new(0)),
+            extra_rotations: Arc::new(AtomicU64::new(0)),
         })
     }
 
     /// Configures the TCP connect timeout used by [`Self::connect`].
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connector = self.connector.with_connect_timeout(timeout);
+        self.connect_timeout = timeout;
         self
     }
 
     /// Configures the TLS 1.3 handshake timeout.
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.connector = self.connector.with_handshake_timeout(timeout);
+        self.handshake_timeout = timeout;
+        self.inner = self.inner.with_timeout(timeout);
         self
     }
 
@@ -685,12 +798,12 @@ impl LogMtlsConnector {
 
     /// Returns the hot-swappable leaf SVID resolver backing this connector.
     pub fn resolver(&self) -> &Arc<RotatingSvidStore> {
-        &self.resolver
+        self.inner.resolver()
     }
 
     /// Returns the live trust bundle store backing this connector.
     pub fn trust_bundle(&self) -> &TrustBundleStore {
-        &self.trust_bundle
+        self.inner.trust_bundle()
     }
 
     /// Connects to `addr` over TCP, performs the mTLS 1.3 handshake using the configured
@@ -711,9 +824,8 @@ impl LogMtlsConnector {
         addr: SocketAddr,
         server_name: &str,
     ) -> Result<(MtlsClientStream, VerifiedLogPeer), LogMtlsError> {
-        let stream = self.connector.connect(addr, server_name)?;
-        let verified = self.verify_server_peer(stream.peer_svid())?;
-        Ok((stream, verified))
+        let tcp = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
+        self.wrap_with_server_name(tcp, server_name)
     }
 
     /// Wraps an already-connected [`TcpStream`] in a TLS 1.3 mTLS handshake using the
@@ -734,32 +846,28 @@ impl LogMtlsConnector {
         stream: TcpStream,
         server_name: &str,
     ) -> Result<(MtlsClientStream, VerifiedLogPeer), LogMtlsError> {
-        let tls = self.connector.wrap(stream, server_name)?;
-        let verified = self.verify_server_peer(tls.peer_svid())?;
+        let (tls, peer) = self
+            .inner
+            .clone()
+            .with_server_name(server_name)
+            .with_timeout(self.handshake_timeout)
+            .connect_stream(stream)
+            .map_err(|err| map_service_error(err, self.expected_shard.as_deref()))?;
+        let verified = verified_log_peer_from_service(peer)?;
         Ok((tls, verified))
-    }
-
-    fn verify_server_peer(&self, peer_svid: &SvidId) -> Result<VerifiedLogPeer, LogMtlsError> {
-        verify_log_peer(
-            peer_svid,
-            &self.trust_domain,
-            &self.region,
-            self.expected_shard.as_deref(),
-            &[LogPeerRole::Log],
-        )
     }
 
     /// Atomically installs a newly issued leaf SVID for all subsequent outbound handshakes
     /// without interrupting existing connections.
     pub fn rotate_leaf(&self, next_leaf: &LeafSvid) -> Result<(), LogMtlsError> {
-        self.resolver.update(next_leaf)?;
-        self.leaf_rotations.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        self.inner
+            .install_leaf(next_leaf)
+            .map_err(|err| map_service_error(err, self.expected_shard.as_deref()))
     }
 
     /// Returns the number of successful leaf SVID rotations performed on this connector.
     pub fn leaf_rotations(&self) -> u64 {
-        self.leaf_rotations.load(Ordering::Acquire)
+        self.inner.leaf_rotations() + self.extra_rotations.load(Ordering::Acquire)
     }
 
     /// Spawns a background [`SvidRotationWorker`] using wall-clock UTC time
@@ -791,8 +899,8 @@ impl LogMtlsConnector {
     {
         spawn_leaf_rotation_worker(
             self.rotation_schedule,
-            Arc::clone(&self.resolver),
-            Arc::clone(&self.leaf_rotations),
+            Arc::clone(self.inner.resolver()),
+            Arc::clone(&self.extra_rotations),
             initial_leaf,
             check_interval,
             clock,

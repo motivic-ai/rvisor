@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn same_batch_refused_exit_result_fails_without_wal_record_beside_valid_create() {
-    let dir = TempWalDir::new("refused-exit-beside-create");
+    let dir = temp_wal_dir("refused-exit-beside-create");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let job_id = shared
@@ -172,7 +172,7 @@ fn run_stop_manifest_post_wal_panic_case(
     panic_between_write_and_sync: bool,
     apply_hook: Option<BatchApplyHook>,
 ) {
-    let dir = TempWalDir::new(label);
+    let dir = temp_wal_dir(label);
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let job_id = shared
@@ -283,7 +283,7 @@ fn run_stop_manifest_post_wal_panic_case(
 
     drop(shared);
     let reopened = SharedShardLog::new(
-        ShardLog::open(&dir.0, 0, LeaderTerm(1))
+        ShardLog::open(dir.path(), 0, LeaderTerm(1))
             .expect("reopen after poisoned stop-exit panic must succeed"),
     );
 
@@ -352,7 +352,7 @@ pub(super) fn placed_exit(shared: &SharedShardLog, n: u8) -> ExitRecord {
 
 #[test]
 fn deduplicated_exit_in_a_failed_wal_group_returns_io() {
-    let dir = TempWalDir::new("dedup-failed-wal");
+    let dir = temp_wal_dir("dedup-failed-wal");
     let log = SharedShardLog::new(open_durable_shard_log(&dir));
     let rec = placed_exit(&log, 1);
     let first = log.submit_exit(LeaderTerm(1), rec, None);
@@ -367,7 +367,7 @@ fn deduplicated_exit_in_a_failed_wal_group_returns_io() {
 
 #[test]
 fn same_batch_repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
-    let dir = TempWalDir::new("repeat-exit-unusable-result");
+    let dir = temp_wal_dir("repeat-exit-unusable-result");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let killed = placed_exit(&shared, 1);
@@ -513,7 +513,7 @@ fn format_slow_wal_lines_include_all_fields_and_suppressed() {
 
 #[test]
 fn slow_write_batch_emits_once_with_record_op_and_waiting_counts() {
-    let dir = TempWalDir::new("slow-batch");
+    let dir = temp_wal_dir("slow-batch");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
     shared.set_slow_write_bound(Duration::from_secs(60));
 
@@ -614,7 +614,7 @@ fn slow_write_batch_emits_once_with_record_op_and_waiting_counts() {
 
 #[test]
 fn slow_solo_write_emits_once_naming_operation() {
-    let dir = TempWalDir::new("slow-solo");
+    let dir = temp_wal_dir("slow-solo");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -659,7 +659,7 @@ fn slow_solo_write_emits_once_naming_operation() {
 /// bound of one nanosecond and no rate limit, every one that reaches the WAL prints.
 #[test]
 fn every_solo_write_is_timed_under_its_name() {
-    let dir = TempWalDir::new("slow-solo-each");
+    let dir = temp_wal_dir("slow-solo-each");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
     let job_id = shared
         .append_create(None, make_create(1), 1)
@@ -709,7 +709,7 @@ fn every_solo_write_is_timed_under_its_name() {
 
 #[test]
 fn diagnostic_sink_receives_slow_wal_writes_and_wal_poison_notices() {
-    let dir = TempWalDir::new("diagnostic-sink-2348");
+    let dir = temp_wal_dir("diagnostic-sink-2348");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
     assert!(!shared.has_diagnostic_sink());
 

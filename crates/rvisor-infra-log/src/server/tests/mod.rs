@@ -1,5 +1,4 @@
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
 use rvisor_protocol::{
@@ -23,29 +22,15 @@ use crate::error::LogError;
 use crate::log::ExitOutcome;
 use group_commit_diagnostics::placed_exit;
 
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempWalDir(PathBuf);
-
-impl TempWalDir {
-    fn new(label: &str) -> Self {
-        let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-log-gc-{label}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp wal dir");
-        Self(path)
-    }
+fn temp_wal_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-log-gc-{label}-"))
+        .tempdir()
+        .expect("create temp wal dir")
 }
 
-impl Drop for TempWalDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn open_durable_shard_log(dir: &TempWalDir) -> ShardLog {
-    ShardLog::open(&dir.0, 0, LeaderTerm(1)).expect("open durable shard log")
+fn open_durable_shard_log(dir: &tempfile::TempDir) -> ShardLog {
+    ShardLog::open(dir.path(), 0, LeaderTerm(1)).expect("open durable shard log")
 }
 
 fn make_create(req_byte: u8) -> JobCreateRequest {
@@ -89,7 +74,7 @@ fn make_create(req_byte: u8) -> JobCreateRequest {
 
 #[test]
 fn readers_do_not_block_on_wal_sync_and_see_no_uncommitted_write() {
-    let dir = TempWalDir::new("readers");
+    let dir = temp_wal_dir("readers");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let enter = Arc::new(Barrier::new(2));
@@ -137,7 +122,7 @@ fn readers_do_not_block_on_wal_sync_and_see_no_uncommitted_write() {
 
 #[test]
 fn concurrent_writes_coalesce_into_single_wal_sync() {
-    let dir = TempWalDir::new("coalesce");
+    let dir = temp_wal_dir("coalesce");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     // Pre-create three jobs so concurrent placements and an exit can share the batch.
@@ -263,7 +248,7 @@ fn concurrent_writes_coalesce_into_single_wal_sync() {
 
 #[test]
 fn wal_sync_failure_rolls_back_entire_group_commit_batch() {
-    let dir = TempWalDir::new("rollback");
+    let dir = temp_wal_dir("rollback");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let enter = Arc::new(Barrier::new(2));
@@ -331,7 +316,7 @@ fn wal_sync_failure_rolls_back_entire_group_commit_batch() {
 
 #[test]
 fn failed_group_write_converts_errors_derived_from_rolled_back_staged_state_to_io_error() {
-    let dir = TempWalDir::new("failed-staged-err");
+    let dir = temp_wal_dir("failed-staged-err");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
     let _ = shared
         .advance_leader_term(LeaderTerm(2))
@@ -503,7 +488,7 @@ fn failed_group_write_converts_errors_derived_from_rolled_back_staged_state_to_i
 
 #[test]
 fn leader_panic_answers_follower_placement_batch_with_per_item_errors_and_recovers() {
-    let dir = TempWalDir::new("leader-panic");
+    let dir = temp_wal_dir("leader-panic");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let mut group_a = Vec::new();
@@ -628,7 +613,7 @@ fn leader_panic_answers_follower_placement_batch_with_per_item_errors_and_recove
 
 #[test]
 fn submitted_exits_share_a_sync_and_match_serial_appends() {
-    let dir = TempWalDir::new("submitted");
+    let dir = temp_wal_dir("submitted");
     let log = SharedShardLog::new(open_durable_shard_log(&dir));
     let serial = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let [a, b, abandoned, unclaimed] = [1, 2, 3, 4].map(|n| {
@@ -659,7 +644,7 @@ fn submitted_exits_share_a_sync_and_match_serial_appends() {
 
 #[test]
 fn same_batch_conflicting_placements_reject_second_with_stale_epoch() {
-    let dir = TempWalDir::new("overlay-conflict-place");
+    let dir = temp_wal_dir("overlay-conflict-place");
     let shared = SharedShardLog::new(open_durable_shard_log(&dir));
 
     let job_id = shared
@@ -733,9 +718,9 @@ fn same_batch_conflicting_placements_reject_second_with_stale_epoch() {
 
 #[test]
 fn same_batch_placement_and_exit_match_separate_batches() {
-    let dir_batched = TempWalDir::new("overlay-place-exit-batched");
+    let dir_batched = temp_wal_dir("overlay-place-exit-batched");
     let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
-    let dir_sep = TempWalDir::new("overlay-place-exit-separate");
+    let dir_sep = temp_wal_dir("overlay-place-exit-separate");
     let separate = SharedShardLog::new(open_durable_shard_log(&dir_sep));
 
     let job_batched = batched

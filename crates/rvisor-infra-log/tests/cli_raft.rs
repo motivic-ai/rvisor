@@ -12,10 +12,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,26 +35,11 @@ use rvisor_protocol::{
 const TRUST_DOMAIN: &str = "rvisor.internal";
 const REGION: &str = "us-west";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -280,7 +264,7 @@ fn peer_leaf_serial(connector: &LogMtlsConnector, addr: SocketAddr) -> Vec<u8> {
 
 #[test]
 fn cli_raft_three_process_leader_kill_failover() {
-    let tmp = TempDir::new("rvisor-log-cli-raft-plain");
+    let tmp = tempdir("rvisor-log-cli-raft-plain");
     let ports = reserve_distinct_loopback_addrs(6);
     let raft_addrs = [ports[0], ports[1], ports[2]];
     let rpc_addrs = [ports[3], ports[4], ports[5]];
@@ -519,7 +503,7 @@ fn cli_raft_three_process_leader_kill_failover() {
 
 #[test]
 fn cli_raft_three_process_mtls_rotation_and_leader_kill() {
-    let tmp = TempDir::new("rvisor-log-cli-raft-mtls");
+    let tmp = tempdir("rvisor-log-cli-raft-mtls");
     let now = now_unix_secs();
     let auth = bootstrap_authority(now);
     let bundle_store = auth.trust_bundle_store();
@@ -824,7 +808,7 @@ fn cli_raft_three_process_mtls_rotation_and_leader_kill() {
 
 #[test]
 fn cli_raft_binary_rejects_partial_and_conflicting_raft_flags() {
-    let tmp = TempDir::new("rvisor-log-cli-raft-invalid");
+    let tmp = tempdir("rvisor-log-cli-raft-invalid");
     let state_dir = tmp.path().join("state");
 
     let partial = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-log"))

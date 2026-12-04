@@ -27,9 +27,7 @@
 mod remote;
 
 use std::collections::HashMap;
-use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -44,29 +42,11 @@ use rvisor_protocol::{
     LeaderTerm, PreemptionOutcome, RECORD_VERSION, RequestId, ShardId,
 };
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-bench-raft-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create bench temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-bench-raft-{label}-"))
+        .tempdir()
+        .expect("create bench temp dir")
 }
 
 fn now_unix_ms() -> u64 {
@@ -258,12 +238,12 @@ fn start_clusters(
 
 struct InProcessCluster {
     nodes: HashMap<NodeId, Arc<ReplicatedShardLog>>,
-    _temp_dir: TempDirGuard,
+    _temp_dir: tempfile::TempDir,
 }
 
 impl InProcessCluster {
     fn start_3node(shard_id: ShardId, durability: WalDurability) -> Self {
-        let temp_dir = TempDirGuard::new(&format!("s{shard_id}-{}", durability.as_str()));
+        let temp_dir = tempdir(&format!("s{shard_id}-{}", durability.as_str()));
         let ids: [NodeId; 3] = [1, 2, 3];
         let mut bounds: Vec<BoundRaftNode<ShardStateMachine>> = Vec::with_capacity(3);
         let mut addrs: Vec<(NodeId, SocketAddr)> = Vec::with_capacity(3);

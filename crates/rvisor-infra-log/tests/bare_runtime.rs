@@ -3,8 +3,6 @@
 //! A job keeps its runtime across resumes: a finished `bare` job cannot come back as `rvisor`.
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_infra_log::{LogError, ShardLog};
 use rvisor_protocol::{
@@ -110,22 +108,11 @@ fn resume_must_keep_the_runtime_the_job_was_created_with() {
     );
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -148,19 +135,19 @@ fn wal_replay_refuses_a_resume_with_another_runtime() {
     const FRAME_PREFIX_LEN: usize = 8;
     const RUNTIME_OFFSET: usize = 146;
 
-    let tmp = TempDir::new("rvisor-log-bare-replay");
+    let tmp = tempdir("rvisor-log-bare-replay");
     let term = LeaderTerm(1);
     {
-        let mut log = ShardLog::open(&tmp.0, 0, term).unwrap();
+        let mut log = ShardLog::open(tmp.path(), 0, term).unwrap();
         let jid = stopped_job(&mut log, JobRuntime::Rvisor);
         let mut resume = resume_of(jid, JobRuntime::Rvisor);
         resume.manifest_digest = [0x33; 32];
         log.append_create(term, resume, 3_000).unwrap();
         log.sync().unwrap();
     }
-    assert!(ShardLog::open(&tmp.0, 0, term).is_ok());
+    assert!(ShardLog::open(tmp.path(), 0, term).is_ok());
 
-    let wal_path = tmp.0.join("wal.log");
+    let wal_path = tmp.path().join("wal.log");
     let mut wal = fs::read(&wal_path).unwrap();
     let body_len = u32::from_le_bytes(wal[WAL_HEADER_LEN..WAL_HEADER_LEN + 4].try_into().unwrap());
     let body_start = WAL_HEADER_LEN + FRAME_PREFIX_LEN;
@@ -178,7 +165,7 @@ fn wal_replay_refuses_a_resume_with_another_runtime() {
     wal[WAL_HEADER_LEN + 4..body_start].copy_from_slice(&crc.to_le_bytes());
     fs::write(&wal_path, &wal).unwrap();
 
-    match ShardLog::open(&tmp.0, 0, term) {
+    match ShardLog::open(tmp.path(), 0, term) {
         Err(LogError::Corruption(msg)) => assert!(msg.contains("runtime mismatch"), "{msg}"),
         Err(other) => panic!("expected Corruption, got {other:?}"),
         Ok(_) => panic!("replay accepted a resume with another runtime"),
