@@ -17,6 +17,9 @@ use std::time::Duration;
 
 use rvisor_sdk::{JsonObject, JsonValue, MAX_TUNNELS_PER_SANDBOX, parse_json};
 
+const TEST_JOB_ID: &str = "job-0000000000000001";
+const MISSING_JOB_ID: &str = "job-00000000000000z7";
+
 fn rvisor_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor")
 }
@@ -196,7 +199,7 @@ fn dispatch(
         return (404, "Not Found", err_obj("not_found", "unknown path"));
     }
     let jid = parts[0].to_owned();
-    if jid != "0:1" {
+    if jid != TEST_JOB_ID {
         return (404, "Not Found", err_obj("not_found", "sandbox not found"));
     }
 
@@ -352,27 +355,47 @@ fn dispatch(
             return (404, "Not Found", err_obj("not_found", "tunnel not found"));
         };
         if existing.tunnel_id != req_tid {
-            return (409, "Conflict", err_obj("tunnel_stale", "id mismatch"));
+            return (404, "Not Found", err_obj("not_found", "tunnel not found"));
+        }
+        if existing.auth != "token" {
+            return (
+                409,
+                "Conflict",
+                err_obj("tunnel_not_token_auth", "cannot rotate a public tunnel"),
+            );
         }
         if existing.generation == from_gen {
             existing.generation = from_gen + 1;
-            if existing.auth == "token" {
-                existing.token = Some(format!(
-                    "rvt_cli_secret_{}_g{}",
-                    &existing.tunnel_id[..12],
-                    existing.generation
-                ));
-            }
+            existing.token = Some(format!(
+                "rvt_cli_secret_{}_g{}",
+                &existing.tunnel_id[..12],
+                existing.generation
+            ));
             return (200, "OK", existing.to_json());
         }
         if existing.generation == from_gen + 1 {
             return (200, "OK", existing.to_json());
         }
-        return (
-            409,
-            "Conflict",
-            err_obj("tunnel_generation_conflict", "stale gen"),
+        let mut cur = JsonObject::new();
+        cur.insert(
+            "tunnel_id".into(),
+            JsonValue::from(existing.tunnel_id.as_str()),
         );
+        cur.insert("generation".into(), JsonValue::from(existing.generation));
+        let mut err = JsonObject::new();
+        err.insert(
+            "error".into(),
+            JsonValue::from("tunnel_generation_conflict"),
+        );
+        err.insert(
+            "message".into(),
+            JsonValue::from(format!(
+                "tunnel generation is {}, expected {from_gen}",
+                existing.generation
+            )),
+        );
+        err.insert("current".into(), JsonValue::Object(cur));
+        return (409, "Conflict", JsonValue::Object(err));
     }
 
     (404, "Not Found", err_obj("not_found", "unknown route"))
@@ -402,12 +425,12 @@ fn cli_tunnel_tunnels_rotate_untunnel_outputs_and_exit_codes() {
     let url = srv.url();
 
     // 1. Empty list prints `(no tunnels)`.
-    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnels", "0:1"]);
+    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnels", TEST_JOB_ID]);
     assert_eq!(code, 0, "stderr={stderr}");
     assert_eq!(stdout.trim(), "(no tunnels)");
 
     // 2. Create token tunnel: prints URL and token once, on its own labelled line.
-    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnel", "0:1", "8080"]);
+    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnel", TEST_JOB_ID, "8080"]);
     assert_eq!(code, 0, "stderr={stderr}");
     let url_lines: Vec<&str> = stdout.lines().filter(|l| l.starts_with("url: ")).collect();
     let tok_lines: Vec<&str> = stdout
@@ -422,13 +445,17 @@ fn cli_tunnel_tunnels_rotate_untunnel_outputs_and_exit_codes() {
     assert_eq!(stdout.matches(&token_g1).count(), 1, "stdout={stdout}");
 
     // 3. Create public tunnel: prints URL and NO token line; `--json` emits JSON object.
-    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnel", "0:1", "9090", "--public"]);
+    let (code, stdout, stderr) = run_cli(
+        &url,
+        &["sandbox", "tunnel", TEST_JOB_ID, "9090", "--public"],
+    );
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(stdout.contains("auth: public"), "stdout={stdout}");
     assert!(stdout.contains("url: https://"), "stdout={stdout}");
     assert!(!stdout.contains("token:"), "stdout={stdout}");
 
-    let (code, stdout, stderr) = run_cli(&url, &["--json", "sandbox", "tunnel", "0:1", "8080"]);
+    let (code, stdout, stderr) =
+        run_cli(&url, &["--json", "sandbox", "tunnel", TEST_JOB_ID, "8080"]);
     assert_eq!(code, 0, "stderr={stderr}");
     let tun_json = parse_json(stdout.trim()).unwrap();
     assert_eq!(tun_json.get("port").and_then(JsonValue::as_u64), Some(8080));
@@ -438,7 +465,7 @@ fn cli_tunnel_tunnels_rotate_untunnel_outputs_and_exit_codes() {
     );
 
     // 4. `tunnels` without `--show-tokens` NEVER prints tokens (human AND `--json`).
-    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnels", "0:1"]);
+    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnels", TEST_JOB_ID]);
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(stdout.contains("PORT"), "stdout={stdout}");
     assert!(stdout.contains("8080"), "stdout={stdout}");
@@ -448,7 +475,7 @@ fn cli_tunnel_tunnels_rotate_untunnel_outputs_and_exit_codes() {
         "token leaked in tunnels: {stdout}"
     );
 
-    let (code, stdout, stderr) = run_cli(&url, &["--json", "sandbox", "tunnels", "0:1"]);
+    let (code, stdout, stderr) = run_cli(&url, &["--json", "sandbox", "tunnels", TEST_JOB_ID]);
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(
         !stdout.contains(&token_g1),
@@ -465,26 +492,30 @@ fn cli_tunnel_tunnels_rotate_untunnel_outputs_and_exit_codes() {
     );
 
     // 5. `tunnels --show-tokens` prints tokens (human AND `--json`).
-    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnels", "0:1", "--show-tokens"]);
+    let (code, stdout, stderr) =
+        run_cli(&url, &["sandbox", "tunnels", TEST_JOB_ID, "--show-tokens"]);
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(stdout.contains("TOKEN"), "stdout={stdout}");
     assert!(stdout.contains(&token_g1), "stdout={stdout}");
 
     let (code, stdout, stderr) = run_cli(
         &url,
-        &["--json", "sandbox", "tunnels", "0:1", "--show-tokens"],
+        &["--json", "sandbox", "tunnels", TEST_JOB_ID, "--show-tokens"],
     );
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(stdout.contains(&token_g1), "stdout={stdout}");
 
     // 6. Conflicting exposure returns EXIT_ERROR (1) without leaking token.
-    let (code, _stdout, stderr) = run_cli(&url, &["sandbox", "tunnel", "0:1", "8080", "--public"]);
+    let (code, _stdout, stderr) = run_cli(
+        &url,
+        &["sandbox", "tunnel", TEST_JOB_ID, "8080", "--public"],
+    );
     assert_eq!(code, 1, "stderr={stderr}");
     assert!(stderr.contains("tunnel conflict"), "stderr={stderr}");
     assert!(!stderr.contains(&token_g1), "stderr={stderr}");
 
     // 7. `tunnel-rotate` advances generation to 2 and prints the new token.
-    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnel-rotate", "0:1", "8080"]);
+    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "tunnel-rotate", TEST_JOB_ID, "8080"]);
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(stdout.contains("generation: 2"), "stdout={stdout}");
     let tok_g2 = stdout
@@ -494,8 +525,10 @@ fn cli_tunnel_tunnels_rotate_untunnel_outputs_and_exit_codes() {
     assert_ne!(tok_g2, token_g1);
 
     // 8. `tunnel-rotate --json` works and advances to gen 3.
-    let (code, stdout, stderr) =
-        run_cli(&url, &["--json", "sandbox", "tunnel-rotate", "0:1", "8080"]);
+    let (code, stdout, stderr) = run_cli(
+        &url,
+        &["--json", "sandbox", "tunnel-rotate", TEST_JOB_ID, "8080"],
+    );
     assert_eq!(code, 0, "stderr={stderr}");
     let rot_json = parse_json(stdout.trim()).unwrap();
     assert_eq!(
@@ -503,12 +536,23 @@ fn cli_tunnel_tunnels_rotate_untunnel_outputs_and_exit_codes() {
         Some(3)
     );
 
+    // 8b. `tunnel-rotate` on public tunnel returns EXIT_ERROR (1) with tunnel_not_token_auth.
+    let (code, _stdout, stderr) = run_cli(&url, &["sandbox", "tunnel-rotate", TEST_JOB_ID, "9090"]);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(
+        stderr.contains("not token-authenticated"),
+        "stderr={stderr}"
+    );
+
     // 9. `untunnel` removes the port (`removed: true`), second call is quiet (`removed: false`).
-    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "untunnel", "0:1", "8080"]);
+    let (code, stdout, stderr) = run_cli(&url, &["sandbox", "untunnel", TEST_JOB_ID, "8080"]);
     assert_eq!(code, 0, "stderr={stderr}");
     assert_eq!(stdout.trim(), "removed: true");
 
-    let (code, stdout, stderr) = run_cli(&url, &["--json", "sandbox", "untunnel", "0:1", "8080"]);
+    let (code, stdout, stderr) = run_cli(
+        &url,
+        &["--json", "sandbox", "untunnel", TEST_JOB_ID, "8080"],
+    );
     assert_eq!(code, 0, "stderr={stderr}");
     let del_json = parse_json(stdout.trim()).unwrap();
     assert_eq!(
@@ -517,21 +561,21 @@ fn cli_tunnel_tunnels_rotate_untunnel_outputs_and_exit_codes() {
     );
 
     // 10. `tunnel-rotate` on empty port -> 404 -> EXIT_NOT_FOUND (3).
-    let (code, _stdout, stderr) = run_cli(&url, &["sandbox", "tunnel-rotate", "0:1", "8080"]);
+    let (code, _stdout, stderr) = run_cli(&url, &["sandbox", "tunnel-rotate", TEST_JOB_ID, "8080"]);
     assert_eq!(code, 3, "stderr={stderr}");
 
     // 11. Invalid ports -> EXIT_USAGE (2).
     for bad_port in ["0", "65536", "notaport"] {
-        let (code, _stdout, stderr) = run_cli(&url, &["sandbox", "tunnel", "0:1", bad_port]);
+        let (code, _stdout, stderr) = run_cli(&url, &["sandbox", "tunnel", TEST_JOB_ID, bad_port]);
         assert_eq!(code, 2, "bad_port={bad_port}, stderr={stderr}");
     }
 
     // 12. Unknown sandbox -> 404 -> EXIT_NOT_FOUND (3).
-    let (code, _stdout, _stderr) = run_cli(&url, &["sandbox", "tunnels", "0:999"]);
+    let (code, _stdout, _stderr) = run_cli(&url, &["sandbox", "tunnels", MISSING_JOB_ID]);
     assert_eq!(code, 3);
 
     // 13. 501 Not Implemented -> EXIT_NOT_IMPLEMENTED (4).
     srv.state.lock().unwrap().return_501 = true;
-    let (code, _stdout, _stderr) = run_cli(&url, &["sandbox", "tunnels", "0:1"]);
+    let (code, _stdout, _stderr) = run_cli(&url, &["sandbox", "tunnels", TEST_JOB_ID]);
     assert_eq!(code, 4);
 }

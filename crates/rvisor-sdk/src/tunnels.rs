@@ -1,11 +1,11 @@
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rvisor_protocol::JobId;
 
 use crate::client::{Client, ensure_success};
 use crate::error::{Error, Result};
 use crate::json::{JsonObject, JsonValue, parse_json};
-use crate::types::format_job_id;
 
 /// Maximum active tunnels permitted per sandbox.
 pub const MAX_TUNNELS_PER_SANDBOX: usize = 16;
@@ -154,6 +154,55 @@ impl TunnelCurrent {
         let auth = TunnelAuth::parse(raw_auth)
             .map_err(|e| Error::Protocol(format!("invalid `auth` in tunnel `current`: {e}")))?;
         Ok(Self { tunnel_id, auth })
+    }
+}
+
+/// Current tunnel generation summary attached to `HTTP 409 tunnel_generation_conflict`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TunnelGenerationCurrent {
+    pub tunnel_id: String,
+    pub generation: u64,
+}
+
+impl TunnelGenerationCurrent {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("tunnel_id".into(), JsonValue::from(self.tunnel_id.as_str()));
+        obj.insert("generation".into(), JsonValue::from(self.generation));
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for tunnel generation conflict `current`".into())
+        })?;
+        let raw_id = obj
+            .get("tunnel_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                Error::Protocol(
+                    "missing `tunnel_id` in tunnel generation conflict `current`".into(),
+                )
+            })?;
+        let tunnel_id = validate_tunnel_id(raw_id).map_err(|e| {
+            Error::Protocol(format!(
+                "invalid `tunnel_id` in tunnel generation conflict `current`: {e}"
+            ))
+        })?;
+        let generation = obj
+            .get("generation")
+            .and_then(JsonValue::as_u64)
+            .filter(|&g| g >= 1)
+            .ok_or_else(|| {
+                Error::Protocol(
+                    "missing or invalid `generation` (>= 1) in tunnel generation conflict `current`"
+                        .into(),
+                )
+            })?;
+        Ok(Self {
+            tunnel_id,
+            generation,
+        })
     }
 }
 
@@ -402,12 +451,13 @@ pub struct Tunnel<'a> {
     client: &'a Client,
     job_id: JobId,
     info: TunnelInfo,
+    stopped: AtomicBool,
 }
 
 impl fmt::Debug for Tunnel<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tunnel")
-            .field("job_id", &format_job_id(self.job_id))
+            .field("job_id", &self.job_id.to_string())
             .field("info", &self.info)
             .finish()
     }
@@ -420,6 +470,7 @@ impl<'a> Tunnel<'a> {
             client,
             job_id,
             info,
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -463,71 +514,81 @@ impl<'a> Tunnel<'a> {
         self.info.created_at_unix_ms
     }
 
+    fn gone_error(&self, replaced_by: Option<String>) -> Error {
+        let message = match &replaced_by {
+            Some(replaced) => format!(
+                "tunnel {} on {}:{} was replaced by {replaced}",
+                self.info.tunnel_id, self.job_id, self.info.port
+            ),
+            None => format!(
+                "tunnel {} on {}:{} is no longer live",
+                self.info.tunnel_id, self.job_id, self.info.port
+            ),
+        };
+        Error::TunnelGone {
+            job_id: self.job_id,
+            port: self.info.port,
+            tunnel_id: self.info.tunnel_id.clone(),
+            replaced_by,
+            message,
+        }
+    }
+
     /// Stop this specific tunnel by its own `tunnel_id`.
     ///
     /// Succeeds quietly and returns `Ok(false)` when this tunnel is no longer live.
     pub fn stop(&self) -> Result<bool> {
-        match self
-            .client
-            .delete_tunnel(self.job_id, self.info.port, Some(&self.info.tunnel_id))
-        {
-            Ok(resp) => Ok(resp.removed),
-            Err(Error::NotFound { .. }) => Ok(false),
-            Err(err) => Err(err),
-        }
+        let removed =
+            match self
+                .client
+                .delete_tunnel(self.job_id, self.info.port, Some(&self.info.tunnel_id))
+            {
+                Ok(resp) => resp.removed,
+                Err(Error::NotFound { .. }) => false,
+                Err(err) => return Err(err),
+            };
+        self.stopped.store(true, Ordering::Release);
+        Ok(removed)
     }
 
     /// Rotate this tunnel's token using its own `tunnel_id` and `generation`,
     /// updating this handle in place.
+    ///
+    /// Returns [`Error::TunnelGone`] when this handle was already stopped or the tunnel
+    /// is no longer live on the server.
     pub fn rotate(&mut self) -> Result<&TunnelInfo> {
-        let updated = self.client.rotate_tunnel(
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(self.gone_error(None));
+        }
+        let updated = match self.client.rotate_tunnel(
             self.job_id,
             self.info.port,
             &self.info.tunnel_id,
             self.info.generation,
-        )?;
+        ) {
+            Ok(info) => info,
+            Err(Error::NotFound { .. }) => return Err(self.gone_error(None)),
+            Err(err) => return Err(err),
+        };
         self.info = updated;
         Ok(&self.info)
     }
 
     /// Re-read this port from the API and update this handle in place.
     ///
-    /// Returns [`Error::TunnelGone`] when the port has no tunnel or holds a tunnel
-    /// with a different `tunnel_id`.
+    /// Returns [`Error::TunnelGone`] when this handle was stopped, the port has no tunnel,
+    /// or the port holds a tunnel with a different `tunnel_id`.
     pub fn refresh(&mut self) -> Result<&TunnelInfo> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(self.gone_error(None));
+        }
         let updated = match self.client.get_tunnel(self.job_id, self.info.port) {
             Ok(info) => info,
-            Err(Error::NotFound { .. }) => {
-                return Err(Error::TunnelGone {
-                    job_id: self.job_id,
-                    port: self.info.port,
-                    tunnel_id: self.info.tunnel_id.clone(),
-                    replaced_by: None,
-                    message: format!(
-                        "tunnel {} on {}:{} is no longer live",
-                        self.info.tunnel_id,
-                        format_job_id(self.job_id),
-                        self.info.port
-                    ),
-                });
-            }
+            Err(Error::NotFound { .. }) => return Err(self.gone_error(None)),
             Err(err) => return Err(err),
         };
         if updated.tunnel_id != self.info.tunnel_id {
-            let replaced = updated.tunnel_id;
-            return Err(Error::TunnelGone {
-                job_id: self.job_id,
-                port: self.info.port,
-                tunnel_id: self.info.tunnel_id.clone(),
-                replaced_by: Some(replaced.clone()),
-                message: format!(
-                    "tunnel {} on {}:{} was replaced by {}",
-                    self.info.tunnel_id,
-                    format_job_id(self.job_id),
-                    self.info.port,
-                    replaced
-                ),
-            });
+            return Err(self.gone_error(Some(updated.tunnel_id)));
         }
         self.info = updated;
         Ok(&self.info)
@@ -540,7 +601,7 @@ impl Client {
     /// Does not wait for the guest to listen on `port`.
     pub fn create_tunnel(&self, id: JobId, port: u16, auth: TunnelAuth) -> Result<TunnelInfo> {
         let port = validate_tunnel_port(port)?;
-        let path = format!("/v1/sandboxes/{}/tunnels/{port}", format_job_id(id));
+        let path = format!("/v1/sandboxes/{id}/tunnels/{port}");
         let mut req_obj = JsonObject::new();
         req_obj.insert("auth".into(), JsonValue::from(auth.as_str()));
         let payload = JsonValue::Object(req_obj).to_json_string();
@@ -571,7 +632,7 @@ impl Client {
 
     /// `GET /v1/sandboxes/<id>/tunnels` — list active tunnels for a sandbox.
     pub fn list_tunnels(&self, id: JobId) -> Result<TunnelList> {
-        let path = format!("/v1/sandboxes/{}/tunnels", format_job_id(id));
+        let path = format!("/v1/sandboxes/{id}/tunnels");
         let resp = self
             .http()?
             .request_retry_lost_response("GET", &path, &[], None)?;
@@ -583,7 +644,7 @@ impl Client {
     /// `GET /v1/sandboxes/<id>/tunnels/<port>` — fetch one active tunnel.
     pub fn get_tunnel(&self, id: JobId, port: u16) -> Result<TunnelInfo> {
         let port = validate_tunnel_port(port)?;
-        let path = format!("/v1/sandboxes/{}/tunnels/{port}", format_job_id(id));
+        let path = format!("/v1/sandboxes/{id}/tunnels/{port}");
         let resp = self
             .http()?
             .request_retry_lost_response("GET", &path, &[], None)?;
@@ -607,7 +668,7 @@ impl Client {
         tunnel_id: Option<&str>,
     ) -> Result<DeleteTunnelResponse> {
         let port = validate_tunnel_port(port)?;
-        let mut path = format!("/v1/sandboxes/{}/tunnels/{port}", format_job_id(id));
+        let mut path = format!("/v1/sandboxes/{id}/tunnels/{port}");
         if let Some(tid) = tunnel_id {
             let valid = validate_tunnel_id(tid)?;
             path.push_str("?tunnel_id=");
@@ -636,7 +697,7 @@ impl Client {
                 "`from_generation` must be between 1 and u64::MAX - 1".into(),
             ));
         }
-        let path = format!("/v1/sandboxes/{}/tunnels/{port}/rotate", format_job_id(id));
+        let path = format!("/v1/sandboxes/{id}/tunnels/{port}/rotate");
         let mut req_obj = JsonObject::new();
         req_obj.insert("tunnel_id".into(), JsonValue::from(valid_tid.as_str()));
         req_obj.insert("from_generation".into(), JsonValue::from(from_generation));

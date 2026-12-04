@@ -269,7 +269,10 @@ class E2EComputeApiTests(unittest.TestCase):
                 by_name = {r.name: r for r in results}
                 res = by_name["tunnel_get_or_create_stop_and_rotate"]
                 self.assertEqual(res.status, "skip", res)
-                self.assertIn("tunnel routes are not on main (#1616)", res.detail)
+                self.assertIn(
+                    "control plane does not implement /v1/sandboxes/<id>/tunnels",
+                    res.detail,
+                )
                 # Nothing left behind: created sandbox was terminated.
                 self.assertEqual(srv.sandboxes, {})
                 self.assertEqual(srv.tunnels, {})

@@ -3,8 +3,7 @@ use std::io;
 
 use rvisor_protocol::JobId;
 
-use crate::tunnels::TunnelCurrent;
-use crate::types::format_job_id;
+use crate::tunnels::{TunnelCurrent, TunnelGenerationCurrent};
 
 /// Convenient result alias for [`rvisor_sdk`](crate) operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -36,6 +35,15 @@ pub enum Error {
         message: String,
         current: TunnelCurrent,
     },
+    /// Tunnel rotation generation conflict (`HTTP 409` with `error: "tunnel_generation_conflict"`).
+    TunnelGenerationConflict {
+        path: String,
+        message: String,
+        current: TunnelGenerationCurrent,
+    },
+    /// Attempted to rotate a public (non-token-authenticated) tunnel
+    /// (`HTTP 409` with `error: "tunnel_not_token_auth"`).
+    TunnelNotTokenAuth { path: String, message: String },
     /// Tunnel no longer exists on its sandbox port or was replaced by another tunnel ID.
     TunnelGone {
         job_id: JobId,
@@ -44,7 +52,9 @@ pub enum Error {
         replaced_by: Option<String>,
         message: String,
     },
-    /// Per-sandbox tunnel limit exceeded (`MAX_TUNNELS_PER_SANDBOX = 16`).
+    /// Tunnel limit exceeded (`HTTP 409` with `error: "too_many_tunnels"`):
+    /// either the per-sandbox limit (`MAX_TUNNELS_PER_SANDBOX = 16`) or the
+    /// server-wide limit (16,384 active tunnels).
     TunnelLimit {
         path: String,
         status: u16,
@@ -115,12 +125,23 @@ impl Error {
         matches!(self, Self::TunnelConflict { .. })
     }
 
+    /// Returns `true` if this error is an `HTTP 409 tunnel_generation_conflict`.
+    pub fn is_tunnel_generation_conflict(&self) -> bool {
+        matches!(self, Self::TunnelGenerationConflict { .. })
+    }
+
+    /// Returns `true` if this error is an `HTTP 409 tunnel_not_token_auth`.
+    pub fn is_tunnel_not_token_auth(&self) -> bool {
+        matches!(self, Self::TunnelNotTokenAuth { .. })
+    }
+
     /// Returns `true` if this error indicates a tunnel is gone or replaced.
     pub fn is_tunnel_gone(&self) -> bool {
         matches!(self, Self::TunnelGone { .. })
     }
 
-    /// Returns `true` if this error indicates the per-sandbox tunnel limit was reached.
+    /// Returns `true` if this error indicates a tunnel limit (per-sandbox 16 or server-wide 16,384)
+    /// was reached.
     pub fn is_tunnel_limit(&self) -> bool {
         matches!(self, Self::TunnelLimit { .. })
     }
@@ -164,7 +185,10 @@ impl Error {
     pub fn status_code(&self) -> Option<u16> {
         match self {
             Self::NotFound { .. } => Some(404),
-            Self::RevisionConflict { .. } | Self::TunnelConflict { .. } => Some(409),
+            Self::RevisionConflict { .. }
+            | Self::TunnelConflict { .. }
+            | Self::TunnelGenerationConflict { .. }
+            | Self::TunnelNotTokenAuth { .. } => Some(409),
             Self::TunnelLimit { status, .. } => Some(*status),
             Self::NotImplemented { .. } => Some(501),
             Self::ExecTimeout { status, .. }
@@ -187,6 +211,10 @@ impl Error {
             | Self::ExecBusy { code, .. }
             | Self::HttpStatus { error: code, .. } => code.as_deref(),
             Self::RevisionConflict { .. } => Some("revision_conflict"),
+            Self::TunnelConflict { .. } => Some("tunnel_conflict"),
+            Self::TunnelGenerationConflict { .. } => Some("tunnel_generation_conflict"),
+            Self::TunnelNotTokenAuth { .. } => Some("tunnel_not_token_auth"),
+            Self::TunnelLimit { error, .. } => Some(error.as_str()),
             _ => None,
         }
     }
@@ -264,6 +292,35 @@ impl fmt::Display for Error {
                     )
                 }
             }
+            Self::TunnelGenerationConflict {
+                path,
+                message,
+                current,
+            } => {
+                if message.is_empty() {
+                    write!(
+                        f,
+                        "tunnel generation conflict (409) on {path} (current: tunnel_id={}, generation={})",
+                        current.tunnel_id, current.generation
+                    )
+                } else {
+                    write!(
+                        f,
+                        "tunnel generation conflict (409) on {path}: {message} (current: tunnel_id={}, generation={})",
+                        current.tunnel_id, current.generation
+                    )
+                }
+            }
+            Self::TunnelNotTokenAuth { path, message } => {
+                if message.is_empty() {
+                    write!(f, "tunnel is not token-authenticated (409) on {path}")
+                } else {
+                    write!(
+                        f,
+                        "tunnel is not token-authenticated (409) on {path}: {message}"
+                    )
+                }
+            }
             Self::TunnelGone {
                 job_id,
                 port,
@@ -272,11 +329,7 @@ impl fmt::Display for Error {
                 ..
             } => {
                 if message.is_empty() {
-                    write!(
-                        f,
-                        "tunnel gone ({tunnel_id} on {}:{port})",
-                        format_job_id(*job_id)
-                    )
+                    write!(f, "tunnel gone ({tunnel_id} on {job_id}:{port})")
                 } else {
                     write!(f, "tunnel gone: {message}")
                 }

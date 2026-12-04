@@ -25,14 +25,20 @@ from rvisor import (
     TunnelAuth,
     TunnelConflictError,
     TunnelCurrent,
+    TunnelGenerationConflictError,
+    TunnelGenerationCurrent,
     TunnelGoneError,
     TunnelInfo,
     TunnelLimitError,
     TunnelList,
+    TunnelNotTokenAuthError,
     errors as rvisor_errors,
     validate_tunnel_id,
     validate_tunnel_port,
 )
+from rvisor.ids import format_job_id
+
+TEST_JOB_ID = "job-0000000000000001"
 
 
 def _read_http_request(conn: socket.socket) -> tuple[str, str, dict[str, str], bytes] | None:
@@ -91,7 +97,9 @@ class _FakeTunnelApiServer:
 
     def __init__(self, *, limit_error_status: int = 409, limit_error_code: str = "too_many_tunnels") -> None:
         self._lock = threading.Lock()
-        self.sandboxes: dict[str, dict[str, Any]] = {"0:1": {"job_id": "0:1", "state": "running"}}
+        self.sandboxes: dict[str, dict[str, Any]] = {
+            TEST_JOB_ID: {"job_id": TEST_JOB_ID, "state": "running"}
+        }
         # (job_id, port) -> tunnel dict
         self.tunnels: dict[tuple[str, int], dict[str, Any]] = {}
         self.requests: list[tuple[str, str, int]] = []  # (method, target, status_or_0_if_dropped)
@@ -287,7 +295,7 @@ class _FakeTunnelApiServer:
                 return 200, "OK", {"status": "ok"}
 
             if method == "POST" and path == "/v1/sandboxes":
-                jid = f"0:{len(self.sandboxes) + 10}"
+                jid = format_job_id(0, len(self.sandboxes) + 10)
                 rec = {"job_id": jid, "state": "running"}
                 self.sandboxes[jid] = rec
                 return 201, "Created", rec
@@ -414,12 +422,20 @@ class _FakeTunnelApiServer:
                 req_tid = body.get("tunnel_id")
                 from_gen = body.get("from_generation")
                 if req_tid != existing["tunnel_id"]:
-                    return 409, "Conflict", {"error": "tunnel_stale", "message": "tunnel_id mismatch"}
+                    return 404, "Not Found", {"error": "not_found", "message": "tunnel not found"}
+                if existing["auth"] != "token":
+                    return (
+                        409,
+                        "Conflict",
+                        {
+                            "error": "tunnel_not_token_auth",
+                            "message": "cannot rotate a public tunnel",
+                        },
+                    )
                 if existing["generation"] == from_gen:
                     new_gen = from_gen + 1
                     existing["generation"] = new_gen
-                    if existing["auth"] == "token":
-                        existing["token"] = self._new_token(existing["tunnel_id"], new_gen)
+                    existing["token"] = self._new_token(existing["tunnel_id"], new_gen)
                     return 200, "OK", dict(existing)
                 if existing["generation"] == from_gen + 1:
                     return 200, "OK", dict(existing)
@@ -428,7 +444,11 @@ class _FakeTunnelApiServer:
                     "Conflict",
                     {
                         "error": "tunnel_generation_conflict",
-                        "message": f"generation {from_gen} is stale (current {existing['generation']})",
+                        "message": f"tunnel generation is {existing['generation']}, expected {from_gen}",
+                        "current": {
+                            "tunnel_id": existing["tunnel_id"],
+                            "generation": existing["generation"],
+                        },
                     },
                 )
 
@@ -441,8 +461,8 @@ class TunnelSdkTests(unittest.TestCase):
             c1 = Client(url=srv.url)
             c2 = Client(url=srv.url)
             try:
-                sb1 = Sandbox.from_id("0:1", client=c1)
-                sb2 = Sandbox.from_id("0:1", client=c2)
+                sb1 = Sandbox.from_id(TEST_JOB_ID, client=c1)
+                sb2 = Sandbox.from_id(TEST_JOB_ID, client=c2)
 
                 t1 = sb1.tunnel(8080)
                 t2 = sb1.tunnel(8080)
@@ -476,7 +496,7 @@ class TunnelSdkTests(unittest.TestCase):
         with _FakeTunnelApiServer() as srv:
             c = Client(url=srv.url)
             try:
-                sb = Sandbox.from_id("0:1", client=c)
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c)
                 tok_t = sb.tunnel(8080, public=False)
                 with self.assertRaises(TunnelConflictError) as ctx:
                     sb.tunnel(8080, public=True)
@@ -486,7 +506,7 @@ class TunnelSdkTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.current.auth, TunnelAuth.TOKEN)
 
                 # Existing tunnel is unchanged.
-                still = c.get_tunnel("0:1", 8080)
+                still = c.get_tunnel(TEST_JOB_ID, 8080)
                 self.assertEqual(still.tunnel_id, tok_t.tunnel_id)
                 self.assertEqual(still.auth, TunnelAuth.TOKEN)
                 self.assertEqual(still.token, tok_t.token)
@@ -506,7 +526,7 @@ class TunnelSdkTests(unittest.TestCase):
             # 1) Fresh connection drops on create, rotate, and stop.
             c_fresh = Client(url=srv.url, keep_alive=False)
             try:
-                sb = Sandbox.from_id("0:1", client=c_fresh)
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c_fresh)
                 srv.drop_after_act.append(("PUT", "/tunnels/8001", False))
                 t = sb.tunnel(8001)
                 self.assertEqual(t.port, 8001)
@@ -527,14 +547,14 @@ class TunnelSdkTests(unittest.TestCase):
                 srv.drop_after_act.append(("DELETE", "/tunnels/8001", False))
                 res = t.stop()
                 self.assertFalse(res)
-                self.assertNotIn(("0:1", 8001), srv.tunnels)
+                self.assertNotIn((TEST_JOB_ID, 8001), srv.tunnels)
             finally:
                 c_fresh.close()
 
             # 2) Reused keep-alive connection drops on create, rotate, and stop.
             c_reused = Client(url=srv.url, keep_alive=True)
             try:
-                sb = Sandbox.from_id("0:1", client=c_reused)
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c_reused)
                 # Warm up the pooled keep-alive socket.
                 self.assertTrue(c_reused.health().ok)
                 srv.drop_after_act.append(("PUT", "/tunnels/8002", True))
@@ -557,16 +577,16 @@ class TunnelSdkTests(unittest.TestCase):
                 # Warm pool again, then drop reused socket on GET list and GET single.
                 self.assertTrue(c_reused.health().ok)
                 srv.drop_after_act.append(("GET", "/tunnels/8002", True))
-                self.assertEqual(c_reused.get_tunnel("0:1", 8002).tunnel_id, t2.tunnel_id)
+                self.assertEqual(c_reused.get_tunnel(TEST_JOB_ID, 8002).tunnel_id, t2.tunnel_id)
                 self.assertTrue(c_reused.health().ok)
-                srv.drop_after_act.append(("GET", "/v1/sandboxes/0:1/tunnels", True))
+                srv.drop_after_act.append(("GET", f"/v1/sandboxes/{TEST_JOB_ID}/tunnels", True))
                 self.assertEqual(len(sb.tunnels()), 1)
 
                 # Warm pool again, then drop reused socket on stop.
                 self.assertTrue(c_reused.health().ok)
                 srv.drop_after_act.append(("DELETE", "/tunnels/8002", True))
                 self.assertFalse(t2.stop())
-                self.assertNotIn(("0:1", 8002), srv.tunnels)
+                self.assertNotIn((TEST_JOB_ID, 8002), srv.tunnels)
             finally:
                 c_reused.close()
 
@@ -574,12 +594,13 @@ class TunnelSdkTests(unittest.TestCase):
         with _FakeTunnelApiServer() as srv:
             c = Client(url=srv.url)
             try:
-                sb = Sandbox.from_id("0:1", client=c)
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c)
                 t_old = sb.tunnel(8080)
+                t_old_other = sb.tunnel(8080)
                 self.assertTrue(t_old.stop())
                 # Stopping again returns False quietly.
                 self.assertFalse(t_old.stop())
-                # Refresh on empty port raises TunnelGoneError.
+                # Refresh on stopped handle raises TunnelGoneError.
                 with self.assertRaises(TunnelGoneError) as gone_empty:
                     t_old.refresh()
                 self.assertIsNone(gone_empty.exception.replaced_by)
@@ -590,12 +611,16 @@ class TunnelSdkTests(unittest.TestCase):
 
                 # Stale handle's stop() returns False and leaves new tunnel live!
                 self.assertFalse(t_old.stop())
-                self.assertEqual(c.get_tunnel("0:1", 8080).tunnel_id, t_new.tunnel_id)
+                self.assertEqual(c.get_tunnel(TEST_JOB_ID, 8080).tunnel_id, t_new.tunnel_id)
 
-                # Stale handle's refresh() raises TunnelGoneError with replaced_by.
+                # Another unstopped stale handle's refresh() raises TunnelGoneError with replaced_by.
                 with self.assertRaises(TunnelGoneError) as gone_replaced:
-                    t_old.refresh()
+                    t_old_other.refresh()
                 self.assertEqual(gone_replaced.exception.replaced_by, t_new.tunnel_id)
+
+                # And its rotate() against the replaced tunnel (server 404) raises TunnelGoneError.
+                with self.assertRaises(TunnelGoneError):
+                    t_old_other.rotate()
 
                 # untunnel stops whoever owns the port, and is quiet when empty.
                 self.assertTrue(sb.untunnel(8080))
@@ -609,15 +634,15 @@ class TunnelSdkTests(unittest.TestCase):
             c1 = Client(url=srv.url)
             c2 = Client(url=srv.url)
             try:
-                sb1 = Sandbox.from_id("0:1", client=c1)
-                sb2 = Sandbox.from_id("0:1", client=c2)
+                sb1 = Sandbox.from_id(TEST_JOB_ID, client=c1)
+                sb2 = Sandbox.from_id(TEST_JOB_ID, client=c2)
                 t1 = sb1.tunnel(8080)
                 t2 = sb2.tunnel(8080)
                 orig_token = t1.token
 
                 # Direct idempotent replay of rotate(from_generation=1) rotates ONCE.
-                r1 = c1.rotate_tunnel("0:1", 8080, t1.tunnel_id, 1)
-                r2 = c1.rotate_tunnel("0:1", 8080, t1.tunnel_id, 1)
+                r1 = c1.rotate_tunnel(TEST_JOB_ID, 8080, t1.tunnel_id, 1)
+                r2 = c1.rotate_tunnel(TEST_JOB_ID, 8080, t1.tunnel_id, 1)
                 self.assertEqual(r1.generation, 2)
                 self.assertEqual(r2.generation, 2)
                 self.assertEqual(r1.token, r2.token)
@@ -632,10 +657,13 @@ class TunnelSdkTests(unittest.TestCase):
                 t2.rotate()
                 self.assertEqual(t2.generation, 3)
 
-                # Rotating from stale generation 1 (while current is 3) returns 409!
-                with self.assertRaises(ApiError) as stale_exc:
+                # Rotating from stale generation 1 (while current is 3) returns 409 tunnel_generation_conflict!
+                with self.assertRaises(TunnelGenerationConflictError) as stale_exc:
                     t1.rotate()
                 self.assertEqual(stale_exc.exception.status, 409)
+                self.assertEqual(stale_exc.exception.code, "tunnel_generation_conflict")
+                self.assertEqual(stale_exc.exception.current.tunnel_id, t1.tunnel_id)
+                self.assertEqual(stale_exc.exception.current.generation, 3)
                 self.assertEqual(t1.generation, 1)
 
                 # t1 refreshes and catches up to generation 3.
@@ -656,7 +684,7 @@ class TunnelSdkTests(unittest.TestCase):
             with _FakeTunnelApiServer(limit_error_status=status, limit_error_code=code) as srv:
                 c = Client(url=srv.url)
                 try:
-                    sb = Sandbox.from_id("0:1", client=c)
+                    sb = Sandbox.from_id(TEST_JOB_ID, client=c)
                     for i in range(MAX_TUNNELS_PER_SANDBOX):
                         sb.tunnel(8000 + i)
                     with self.assertRaises(ApiError) as ctx:
@@ -788,10 +816,10 @@ class TunnelSdkTests(unittest.TestCase):
         with _FakeTunnelApiServer() as srv:
             c = Client(url=srv.url)
             try:
-                sb = Sandbox.from_id("0:1", client=c)
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c)
                 t = sb.tunnel(8080)
                 # Replace server's token with a known sentinel so we can assert absence everywhere.
-                srv.tunnels[("0:1", 8080)]["token"] = secret
+                srv.tunnels[(TEST_JOB_ID, 8080)]["token"] = secret
                 t.refresh()
                 self.assertEqual(t.token, secret)
 
@@ -799,7 +827,7 @@ class TunnelSdkTests(unittest.TestCase):
                 self.assertNotIn(secret, str(t))
                 self.assertNotIn(secret, repr(t.info))
                 self.assertNotIn(secret, str(t.info))
-                listing = c.list_tunnels("0:1")
+                listing = c.list_tunnels(TEST_JOB_ID)
                 self.assertNotIn(secret, repr(listing))
                 self.assertNotIn(secret, str(listing))
 
@@ -861,7 +889,7 @@ class TunnelSdkTests(unittest.TestCase):
         c = Client(url=f"http://127.0.0.1:{port}")
         try:
             with self.assertRaises(ValueError):
-                c.create_tunnel("0:1", 8080)
+                c.create_tunnel(TEST_JOB_ID, 8080)
         finally:
             c.close()
             t.join(timeout=5.0)
@@ -888,7 +916,7 @@ class TunnelSdkTests(unittest.TestCase):
         duplicates = {name: n for name, n in counts.items() if n > 1}
         self.assertEqual(duplicates, {})
 
-        gone = TunnelGoneError("0:1", 8080, "a" * 32)
+        gone = TunnelGoneError(TEST_JOB_ID, 8080, "a" * 32)
         self.assertIn("is no longer live", gone.message)
         self.assertIn("is no longer live", str(gone))
 
@@ -896,7 +924,7 @@ class TunnelSdkTests(unittest.TestCase):
         with _FakeTunnelApiServer() as srv:
             c = Client(url=srv.url)
             try:
-                sb = Sandbox.from_id("0:1", client=c)
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c)
                 t = sb.tunnel(8080)
                 orig_token = t.token
 
@@ -944,12 +972,12 @@ class TunnelSdkTests(unittest.TestCase):
         with _FakeTunnelApiServer() as srv:
             c = Client(url=srv.url, keep_alive=True)
             try:
-                c.create_tunnel("0:1", 8080)
+                c.create_tunnel(TEST_JOB_ID, 8080)
                 srv.raw_responses.append(
                     ("GET", "/tunnels/8080", True, b"GARBAGE NOT-HTTP\r\n\r\n")
                 )
                 with self.assertRaises(TransportError):
-                    c.get_tunnel("0:1", 8080)
+                    c.get_tunnel(TEST_JOB_ID, 8080)
                 get_reqs = [
                     r for r in srv.requests if r[0] == "GET" and "/tunnels/8080" in r[1]
                 ]
@@ -961,7 +989,7 @@ class TunnelSdkTests(unittest.TestCase):
         with _FakeTunnelApiServer() as srv:
             c = Client(url=srv.url, keep_alive=False)
             try:
-                sb = Sandbox.from_id("0:1", client=c)
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c)
                 srv.drop_after_act.append(("PUT", "/tunnels/8010", None))
                 srv.drop_after_act.append(("PUT", "/tunnels/8010", None))
                 with self.assertRaises(TransportError):
@@ -977,7 +1005,7 @@ class TunnelSdkTests(unittest.TestCase):
         with _FakeTunnelApiServer() as srv:
             c = Client(url=srv.url)
             try:
-                sb = Sandbox.from_id("0:1", client=c)
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c)
                 srv.truncate_body.append(("PUT", "/tunnels/8011"))
                 t = sb.tunnel(8011)
                 self.assertEqual(t.port, 8011)
@@ -993,19 +1021,24 @@ class TunnelSdkTests(unittest.TestCase):
         with _FakeTunnelApiServer() as srv:
             c = Client(url=srv.url)
             try:
-                sb = Sandbox.from_id("0:1", client=c)
-                t = sb.tunnel(8080)
-                del srv.sandboxes["0:1"]
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c)
+                t_stop = sb.tunnel(8080)
+                t_live = sb.tunnel(8080)
+                del srv.sandboxes[TEST_JOB_ID]
 
-                self.assertFalse(t.stop())
+                self.assertFalse(t_stop.stop())
 
                 with self.assertRaises(TunnelGoneError) as gone_ctx:
-                    t.refresh()
+                    t_live.refresh()
                 self.assertIsNone(gone_ctx.exception.replaced_by)
                 self.assertIn("is no longer live", str(gone_ctx.exception))
 
+                # High-level Tunnel.rotate converts 404 to TunnelGoneError;
+                # low-level Client.rotate_tunnel still raises NotFoundError.
+                with self.assertRaises(TunnelGoneError):
+                    t_live.rotate()
                 with self.assertRaises(NotFoundError):
-                    t.rotate()
+                    c.rotate_tunnel(TEST_JOB_ID, 8080, t_live.tunnel_id, t_live.generation)
             finally:
                 c.close()
 
@@ -1037,33 +1070,33 @@ class TunnelSdkTests(unittest.TestCase):
                 # create_tunnel: mismatched port
                 srv.response_overrides.append(("PUT", "/tunnels/8080", 201, make_rec(port=9090)))
                 with self.assertRaises(ValueError):
-                    c.create_tunnel("0:1", 8080, auth=TunnelAuth.TOKEN)
+                    c.create_tunnel(TEST_JOB_ID, 8080, auth=TunnelAuth.TOKEN)
 
                 # create_tunnel: mismatched auth
                 srv.response_overrides.append(
                     ("PUT", "/tunnels/8080", 201, make_rec(auth="public"))
                 )
                 with self.assertRaises(ValueError):
-                    c.create_tunnel("0:1", 8080, auth=TunnelAuth.TOKEN)
+                    c.create_tunnel(TEST_JOB_ID, 8080, auth=TunnelAuth.TOKEN)
 
                 # get_tunnel: mismatched port
                 srv.response_overrides.append(("GET", "/tunnels/8080", 200, make_rec(port=9090)))
                 with self.assertRaises(ValueError):
-                    c.get_tunnel("0:1", 8080)
+                    c.get_tunnel(TEST_JOB_ID, 8080)
 
                 # rotate_tunnel: mismatched port
                 srv.response_overrides.append(
                     ("POST", "/tunnels/8080/rotate", 200, make_rec(port=9090, generation=2))
                 )
                 with self.assertRaises(ValueError):
-                    c.rotate_tunnel("0:1", 8080, tid_a, 1)
+                    c.rotate_tunnel(TEST_JOB_ID, 8080, tid_a, 1)
 
                 # rotate_tunnel: mismatched tunnel_id
                 srv.response_overrides.append(
                     ("POST", "/tunnels/8080/rotate", 200, make_rec(tunnel_id=tid_b, generation=2))
                 )
                 with self.assertRaises(ValueError):
-                    c.rotate_tunnel("0:1", 8080, tid_a, 1)
+                    c.rotate_tunnel(TEST_JOB_ID, 8080, tid_a, 1)
 
                 # rotate_tunnel: generation != n + 1 (both n and n + 2)
                 for bad_gen in (1, 3):
@@ -1071,7 +1104,7 @@ class TunnelSdkTests(unittest.TestCase):
                         ("POST", "/tunnels/8080/rotate", 200, make_rec(generation=bad_gen))
                     )
                     with self.assertRaises(ValueError):
-                        c.rotate_tunnel("0:1", 8080, tid_a, 1)
+                        c.rotate_tunnel(TEST_JOB_ID, 8080, tid_a, 1)
             finally:
                 c.close()
 
@@ -1080,23 +1113,162 @@ class TunnelSdkTests(unittest.TestCase):
         with _FakeTunnelApiServer() as srv:
             c = Client(url=srv.url)
             try:
-                t = c.create_tunnel("0:1", 8080)
+                t = c.create_tunnel(TEST_JOB_ID, 8080)
                 before = len(srv.requests)
 
                 with self.assertRaises(ValueError):
-                    c.rotate_tunnel("0:1", 8080, t.tunnel_id, 0)
+                    c.rotate_tunnel(TEST_JOB_ID, 8080, t.tunnel_id, 0)
                 with self.assertRaises(ValueError):
-                    c.rotate_tunnel("0:1", 8080, t.tunnel_id, u64_max)
+                    c.rotate_tunnel(TEST_JOB_ID, 8080, t.tunnel_id, u64_max)
                 with self.assertRaises(ValueError):
-                    c.rotate_tunnel("0:1", 8080, t.tunnel_id, u64_max + 1)
+                    c.rotate_tunnel(TEST_JOB_ID, 8080, t.tunnel_id, u64_max + 1)
                 self.assertEqual(len(srv.requests), before)
 
                 # u64_max - 1 advances cleanly to u64_max without overflow.
-                srv.tunnels[("0:1", 8080)]["generation"] = u64_max - 1
-                rotated = c.rotate_tunnel("0:1", 8080, t.tunnel_id, u64_max - 1)
+                srv.tunnels[(TEST_JOB_ID, 8080)]["generation"] = u64_max - 1
+                rotated = c.rotate_tunnel(TEST_JOB_ID, 8080, t.tunnel_id, u64_max - 1)
                 self.assertEqual(rotated.generation, u64_max)
             finally:
                 c.close()
+
+    def test_stopped_handle_refuses_refresh_and_rotate_and_races_with_in_flight_calls(self) -> None:
+        with _FakeTunnelApiServer() as srv:
+            c = Client(url=srv.url)
+            try:
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c)
+                t = sb.tunnel(8080)
+                self.assertTrue(t.stop())
+                reqs_after_stop = len(srv.requests)
+
+                with self.assertRaises(TunnelGoneError):
+                    t.refresh()
+                with self.assertRaises(TunnelGoneError):
+                    t.rotate()
+                # Stopped handle must not hit the server.
+                self.assertEqual(len(srv.requests), reqs_after_stop)
+
+                # Concurrent in-flight refresh() racing with stop() raises TunnelGoneError
+                # and does NOT overwrite _info.
+                t_race = sb.tunnel(8081)
+                orig_info = t_race.info
+                srv.tunnels[(TEST_JOB_ID, 8081)]["generation"] = 5
+                entered = threading.Event()
+                release = threading.Event()
+                srv.hold_responses.append(("GET", "/tunnels/8081", entered, release))
+                errors: list[BaseException] = []
+
+                def do_refresh() -> None:
+                    try:
+                        t_race.refresh()
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                th = threading.Thread(target=do_refresh)
+                th.start()
+                try:
+                    self.assertTrue(entered.wait(timeout=5.0))
+                    self.assertTrue(t_race.stop())
+                finally:
+                    release.set()
+                    th.join(timeout=5.0)
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], TunnelGoneError)
+                self.assertEqual(t_race.info, orig_info)
+
+                # Concurrent in-flight rotate() racing with stop() raises TunnelGoneError
+                # and does NOT overwrite _info.
+                t_race2 = sb.tunnel(8082)
+                orig_info2 = t_race2.info
+                entered2 = threading.Event()
+                release2 = threading.Event()
+                srv.hold_responses.append(("POST", "/tunnels/8082/rotate", entered2, release2))
+                errors2: list[BaseException] = []
+
+                def do_rotate() -> None:
+                    try:
+                        t_race2.rotate()
+                    except BaseException as exc:
+                        errors2.append(exc)
+
+                th2 = threading.Thread(target=do_rotate)
+                th2.start()
+                try:
+                    self.assertTrue(entered2.wait(timeout=5.0))
+                    self.assertTrue(t_race2.stop())
+                finally:
+                    release2.set()
+                    th2.join(timeout=5.0)
+                self.assertEqual(len(errors2), 1)
+                self.assertIsInstance(errors2[0], TunnelGoneError)
+                self.assertEqual(t_race2.info, orig_info2)
+            finally:
+                c.close()
+
+    def test_rotate_public_tunnel_raises_tunnel_not_token_auth(self) -> None:
+        with _FakeTunnelApiServer() as srv:
+            c = Client(url=srv.url)
+            try:
+                sb = Sandbox.from_id(TEST_JOB_ID, client=c)
+                pub = sb.tunnel(9090, public=True)
+                with self.assertRaises(TunnelNotTokenAuthError) as ctx:
+                    pub.rotate()
+                self.assertEqual(ctx.exception.status, 409)
+                self.assertEqual(ctx.exception.code, "tunnel_not_token_auth")
+                self.assertIsInstance(ctx.exception, ApiError)
+
+                with self.assertRaises(TunnelNotTokenAuthError):
+                    c.rotate_tunnel(TEST_JOB_ID, 9090, pub.tunnel_id, pub.generation)
+            finally:
+                c.close()
+
+    def test_tunnel_generation_conflict_parsing_and_malformed_current_rejected(self) -> None:
+        valid = TunnelGenerationCurrent.from_dict({"tunnel_id": "a" * 32, "generation": 4})
+        self.assertEqual(valid.tunnel_id, "a" * 32)
+        self.assertEqual(valid.generation, 4)
+        self.assertEqual(valid.to_dict(), {"tunnel_id": "a" * 32, "generation": 4})
+
+        for bad in (
+            {"tunnel_id": "short", "generation": 2},
+            {"tunnel_id": "A" * 32, "generation": 2},
+            {"tunnel_id": "a" * 32, "generation": 0},
+            {"tunnel_id": "a" * 32, "generation": True},
+            {"tunnel_id": "a" * 32},
+            {"generation": 2},
+        ):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                TunnelGenerationCurrent.from_dict(bad)
+
+        for payload in (
+            {"error": "tunnel_generation_conflict", "message": "missing current"},
+            {
+                "error": "tunnel_generation_conflict",
+                "message": "bad current",
+                "current": {"tunnel_id": "a" * 32, "generation": 0},
+            },
+        ):
+            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(4)
+            port = srv_sock.getsockname()[1]
+
+            def serve_once(p: dict[str, Any] = payload) -> None:
+                conn, _ = srv_sock.accept()
+                try:
+                    _read_http_request(conn)
+                    _send_http_json(conn, 409, "Conflict", p, keep_alive=False)
+                finally:
+                    conn.close()
+
+            th = threading.Thread(target=serve_once, daemon=True)
+            th.start()
+            c = Client(url=f"http://127.0.0.1:{port}")
+            try:
+                with self.assertRaises(ValueError):
+                    c.rotate_tunnel(TEST_JOB_ID, 8080, "a" * 32, 1)
+            finally:
+                c.close()
+                th.join(timeout=5.0)
+                srv_sock.close()
 
 
 if __name__ == "__main__":

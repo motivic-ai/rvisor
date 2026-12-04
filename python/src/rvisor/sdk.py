@@ -110,8 +110,10 @@ from .errors import (
     TimeoutError,
     TransportError,
     TunnelConflictError,
+    TunnelGenerationConflictError,
     TunnelGoneError,
     TunnelLimitError,
+    TunnelNotTokenAuthError,
     TxConflictError,
     UnsupportedOperationError,
 )
@@ -178,6 +180,7 @@ from .types import (
     TierQuotaUsage,
     TunnelAuth,
     TunnelCurrent,
+    TunnelGenerationCurrent,
     TunnelInfo,
     TunnelList,
     WorkerInfo,
@@ -595,6 +598,7 @@ class Tunnel:
         self._client = client
         self._job_id = validate_job_id(job_id)
         self._info = info
+        self._stopped = False
         self._lock = threading.Lock()
 
     @property
@@ -660,22 +664,39 @@ class Tunnel:
                 info.port,
                 tunnel_id=info.tunnel_id,
             )
-            return resp.removed
+            removed = resp.removed
         except NotFoundError:
-            return False
+            removed = False
+        with self._lock:
+            self._stopped = True
+        return removed
 
     def rotate(self) -> Tunnel:
         """Rotate this tunnel's token using its own `tunnel_id` and `generation`,
-        updating this handle in place."""
+        updating this handle in place.
+
+        Raises `TunnelGoneError` when this handle was stopped or the tunnel is no longer live.
+        """
         with self._lock:
             info = self._info
-        updated = self._client.rotate_tunnel(
-            self._job_id,
-            info.port,
-            info.tunnel_id,
-            info.generation,
-        )
+            if self._stopped:
+                raise TunnelGoneError(self._job_id, info.port, info.tunnel_id)
+        try:
+            updated = self._client.rotate_tunnel(
+                self._job_id,
+                info.port,
+                info.tunnel_id,
+                info.generation,
+            )
+        except NotFoundError as exc:
+            raise TunnelGoneError(
+                self._job_id,
+                info.port,
+                info.tunnel_id,
+            ) from exc
         with self._lock:
+            if self._stopped:
+                raise TunnelGoneError(self._job_id, info.port, info.tunnel_id)
             if updated.generation >= self._info.generation:
                 self._info = updated
         return self
@@ -683,11 +704,13 @@ class Tunnel:
     def refresh(self) -> Tunnel:
         """Re-read the port and update this handle in place.
 
-        Raises `TunnelGoneError` when the port has no tunnel or holds a tunnel
-        with a different `tunnel_id`.
+        Raises `TunnelGoneError` when this handle was stopped, the port has no tunnel,
+        or the port holds a tunnel with a different `tunnel_id`.
         """
         with self._lock:
             info = self._info
+            if self._stopped:
+                raise TunnelGoneError(self._job_id, info.port, info.tunnel_id)
         try:
             updated = self._client.get_tunnel(self._job_id, info.port)
         except NotFoundError as exc:
@@ -704,6 +727,8 @@ class Tunnel:
                 replaced_by=updated.tunnel_id,
             )
         with self._lock:
+            if self._stopped:
+                raise TunnelGoneError(self._job_id, info.port, info.tunnel_id)
             if updated.generation >= self._info.generation:
                 self._info = updated
         return self
@@ -1894,6 +1919,7 @@ class _RvisorNamespace:
     Tunnel = Tunnel
     TunnelAuth = TunnelAuth
     TunnelCurrent = TunnelCurrent
+    TunnelGenerationCurrent = TunnelGenerationCurrent
     TunnelInfo = TunnelInfo
     TunnelList = TunnelList
     DeleteTunnelResponse = DeleteTunnelResponse
@@ -2021,8 +2047,10 @@ class _RvisorNamespace:
     NotFoundError = NotFoundError
     RevisionConflictError = RevisionConflictError
     TunnelConflictError = TunnelConflictError
+    TunnelGenerationConflictError = TunnelGenerationConflictError
     TunnelGoneError = TunnelGoneError
     TunnelLimitError = TunnelLimitError
+    TunnelNotTokenAuthError = TunnelNotTokenAuthError
     UnsupportedOperationError = UnsupportedOperationError
     TimeoutError = TimeoutError
     ExecTimeoutError = ExecTimeoutError

@@ -1320,12 +1320,10 @@ fn cmd_tunnel(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
         i += 1;
     }
 
-    let id_str = id_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor sandbox tunnel <shard:sequence> <port> [--public]")
-    })?;
-    let port_str = port_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor sandbox tunnel <shard:sequence> <port> [--public]")
-    })?;
+    let id_str = id_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel <job_id> <port> [--public]"))?;
+    let port_str = port_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel <job_id> <port> [--public]"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let port = parse_tunnel_port_arg(&port_str)?;
     let auth = if public {
@@ -1372,9 +1370,8 @@ fn cmd_tunnels(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
         i += 1;
     }
 
-    let id_str = id_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor sandbox tunnels <shard:sequence> [--show-tokens]")
-    })?;
+    let id_str = id_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnels <job_id> [--show-tokens]"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let client = global.build_client()?;
     let listing = client.list_tunnels(id).map_err(CliExit::from_sdk)?;
@@ -1447,10 +1444,10 @@ fn cmd_untunnel(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
         i += 1;
     }
 
-    let id_str = id_arg
-        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox untunnel <shard:sequence> <port>"))?;
-    let port_str = port_arg
-        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox untunnel <shard:sequence> <port>"))?;
+    let id_str =
+        id_arg.ok_or_else(|| CliExit::usage("usage: rvisor sandbox untunnel <job_id> <port>"))?;
+    let port_str =
+        port_arg.ok_or_else(|| CliExit::usage("usage: rvisor sandbox untunnel <job_id> <port>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let port = parse_tunnel_port_arg(&port_str)?;
 
@@ -1499,12 +1496,10 @@ fn cmd_tunnel_rotate(global: &mut GlobalOpts, args: &[String]) -> Result<i32, Cl
         i += 1;
     }
 
-    let id_str = id_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor sandbox tunnel-rotate <shard:sequence> <port>")
-    })?;
-    let port_str = port_arg.ok_or_else(|| {
-        CliExit::usage("usage: rvisor sandbox tunnel-rotate <shard:sequence> <port>")
-    })?;
+    let id_str = id_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel-rotate <job_id> <port>"))?;
+    let port_str = port_arg
+        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel-rotate <job_id> <port>"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let port = parse_tunnel_port_arg(&port_str)?;
 
@@ -6019,21 +6014,21 @@ fn print_subcommand_help(cmd: &str) {
              Prints target_addr, target_kind, session_id, expires_at_unix_ms, fallback_attach_url, and ticket."
         ),
         "tunnel" => println!(
-            "Usage: rvisor sandbox tunnel <shard:sequence> <port> [--public] [--json]\n\n\
+            "Usage: rvisor sandbox tunnel <job_id> <port> [--public] [--json]\n\n\
              Gets or creates a tunnel exposing <port> (PUT /v1/sandboxes/<id>/tunnels/<port>).\n\
              Defaults to token auth; pass --public for unauthenticated exposure."
         ),
         "tunnels" => println!(
-            "Usage: rvisor sandbox tunnels <shard:sequence> [--show-tokens] [--json]\n\n\
+            "Usage: rvisor sandbox tunnels <job_id> [--show-tokens] [--json]\n\n\
              Lists active tunnels on a sandbox (GET /v1/sandboxes/<id>/tunnels).\n\
              Tokens are hidden unless --show-tokens is passed."
         ),
         "untunnel" => println!(
-            "Usage: rvisor sandbox untunnel <shard:sequence> <port> [--json]\n\n\
+            "Usage: rvisor sandbox untunnel <job_id> <port> [--json]\n\n\
              Removes whatever tunnel is currently on <port> (DELETE /v1/sandboxes/<id>/tunnels/<port>)."
         ),
         "tunnel-rotate" => println!(
-            "Usage: rvisor sandbox tunnel-rotate <shard:sequence> <port> [--json]\n\n\
+            "Usage: rvisor sandbox tunnel-rotate <job_id> <port> [--json]\n\n\
              Rotates the token of the active tunnel on <port> (POST /v1/sandboxes/<id>/tunnels/<port>/rotate)."
         ),
         "output" => println!(

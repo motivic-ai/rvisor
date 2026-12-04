@@ -1821,6 +1821,20 @@ fn ensure_success_with(
                 current,
             })
         }
+        409 if error_code.as_deref() == Some("tunnel_generation_conflict") => {
+            let current = extract_tunnel_generation_conflict_current(&raw_body)?;
+            Err(Error::TunnelGenerationConflict {
+                path: path.to_owned(),
+                message,
+                current,
+            })
+        }
+        409 if error_code.as_deref() == Some("tunnel_not_token_auth") => {
+            Err(Error::TunnelNotTokenAuth {
+                path: path.to_owned(),
+                message,
+            })
+        }
         409 if error_code.as_deref() == Some("too_many_tunnels") => Err(Error::TunnelLimit {
             path: path.to_owned(),
             status: 409,
@@ -1860,6 +1874,26 @@ fn extract_tunnel_conflict_current(body: &str) -> Result<crate::tunnels::TunnelC
         Error::Protocol("HTTP 409 tunnel_conflict response missing `current` object".into())
     })?;
     crate::tunnels::TunnelCurrent::from_json_value(raw_current)
+}
+
+fn extract_tunnel_generation_conflict_current(
+    body: &str,
+) -> Result<crate::tunnels::TunnelGenerationCurrent> {
+    if !body.starts_with('{') {
+        return Err(Error::Protocol(
+            "HTTP 409 tunnel_generation_conflict response missing JSON body with `current`".into(),
+        ));
+    }
+    let val = parse_json(body)?;
+    let obj = val.as_object().ok_or_else(|| {
+        Error::Protocol("HTTP 409 tunnel_generation_conflict response must be a JSON object".into())
+    })?;
+    let raw_current = obj.get("current").ok_or_else(|| {
+        Error::Protocol(
+            "HTTP 409 tunnel_generation_conflict response missing `current` object".into(),
+        )
+    })?;
+    crate::tunnels::TunnelGenerationCurrent::from_json_value(raw_current)
 }
 
 fn extract_conflict_next_revision(body: &str, message: &str) -> Option<u64> {

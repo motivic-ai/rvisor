@@ -21,9 +21,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_sdk::{
     Client, ClientConfig, DeleteTunnelResponse, Error, JobId, JsonObject, JsonValue,
-    MAX_TUNNELS_PER_SANDBOX, TunnelAuth, TunnelCurrent, TunnelInfo, TunnelList, TunnelToken,
-    parse_json, validate_tunnel_id, validate_tunnel_port,
+    MAX_TUNNELS_PER_SANDBOX, TunnelAuth, TunnelCurrent, TunnelGenerationCurrent, TunnelInfo,
+    TunnelList, TunnelToken, parse_json, validate_tunnel_id, validate_tunnel_port,
 };
+
+const TEST_JOB_ID: &str = "job-0000000000000001";
 
 #[derive(Clone)]
 struct FakeTunnelRec {
@@ -346,7 +348,7 @@ fn dispatch_request(
         return (404, "Not Found", err_json("not_found", "unknown path"));
     }
     let jid = parts[0].to_owned();
-    if jid != "0:1" || st.sandbox_gone {
+    if jid != TEST_JOB_ID || st.sandbox_gone {
         return (404, "Not Found", err_json("not_found", "sandbox not found"));
     }
 
@@ -511,10 +513,13 @@ fn dispatch_request(
             return (404, "Not Found", err_json("not_found", "tunnel not found"));
         };
         if existing.tunnel_id != req_tid {
+            return (404, "Not Found", err_json("not_found", "tunnel not found"));
+        }
+        if existing.auth != "token" {
             return (
                 409,
                 "Conflict",
-                err_json("tunnel_stale", "tunnel_id mismatch"),
+                err_json("tunnel_not_token_auth", "cannot rotate a public tunnel"),
             );
         }
         let Some(next_gen) = from_gen.checked_add(1) else {
@@ -526,23 +531,36 @@ fn dispatch_request(
         };
         if existing.generation == from_gen {
             existing.generation = next_gen;
-            if existing.auth == "token" {
-                existing.token = Some(format!(
-                    "rvt_rust_{}_g{}",
-                    &existing.tunnel_id[..12],
-                    existing.generation
-                ));
-            }
+            existing.token = Some(format!(
+                "rvt_rust_{}_g{}",
+                &existing.tunnel_id[..12],
+                existing.generation
+            ));
             return (200, "OK", existing.to_json_value());
         }
         if existing.generation == next_gen {
             return (200, "OK", existing.to_json_value());
         }
-        return (
-            409,
-            "Conflict",
-            err_json("tunnel_generation_conflict", "generation is stale"),
+        let mut cur = JsonObject::new();
+        cur.insert(
+            "tunnel_id".into(),
+            JsonValue::from(existing.tunnel_id.as_str()),
         );
+        cur.insert("generation".into(), JsonValue::from(existing.generation));
+        let mut err = JsonObject::new();
+        err.insert(
+            "error".into(),
+            JsonValue::from("tunnel_generation_conflict"),
+        );
+        err.insert(
+            "message".into(),
+            JsonValue::from(format!(
+                "tunnel generation is {}, expected {from_gen}",
+                existing.generation
+            )),
+        );
+        err.insert("current".into(), JsonValue::Object(cur));
+        return (409, "Conflict", JsonValue::Object(err));
     }
 
     (
@@ -650,7 +668,7 @@ fn lost_response_on_create_stop_rotate_fresh_and_reused_converges() {
             .lock()
             .unwrap()
             .tunnels
-            .contains_key(&("0:1".into(), 8001))
+            .contains_key(&(TEST_JOB_ID.into(), 8001))
     );
 
     // 2. Reused keep-alive connections (keep_alive = true)
@@ -676,7 +694,11 @@ fn lost_response_on_create_stop_rotate_fresh_and_reused_converges() {
     );
 
     assert!(c_reused.health().unwrap().is_ok());
-    srv.push_drop("GET", "/v1/sandboxes/0:1/tunnels", Some(true));
+    srv.push_drop(
+        "GET",
+        "/v1/sandboxes/job-0000000000000001/tunnels",
+        Some(true),
+    );
     assert_eq!(c_reused.tunnels(id).unwrap().len(), 1);
 
     assert!(c_reused.health().unwrap().is_ok());
@@ -687,7 +709,7 @@ fn lost_response_on_create_stop_rotate_fresh_and_reused_converges() {
             .lock()
             .unwrap()
             .tunnels
-            .contains_key(&("0:1".into(), 8002))
+            .contains_key(&(TEST_JOB_ID.into(), 8002))
     );
 }
 
@@ -698,6 +720,7 @@ fn stale_handle_stop_and_refresh_and_untunnel() {
     let id = JobId::new(0, 1);
 
     let mut t_old = c.tunnel(id, 8080, false).unwrap();
+    let mut t_old_other = c.tunnel(id, 8080, false).unwrap();
     assert!(t_old.stop().unwrap());
     assert!(!t_old.stop().unwrap());
     let err_empty = t_old.refresh().unwrap_err();
@@ -715,14 +738,20 @@ fn stale_handle_stop_and_refresh_and_untunnel() {
     assert!(!t_old.stop().unwrap());
     assert_eq!(c.get_tunnel(id, 8080).unwrap().tunnel_id, t_new.tunnel_id());
 
-    // Stale handle refresh returns TunnelGone with replaced_by.
-    let err_rep = t_old.refresh().unwrap_err();
+    // Another unstopped stale handle refresh returns TunnelGone with replaced_by.
+    let err_rep = t_old_other.refresh().unwrap_err();
     match err_rep {
         Error::TunnelGone { replaced_by, .. } => {
             assert_eq!(replaced_by.as_deref(), Some(t_new.tunnel_id()));
         }
         other => panic!("expected Error::TunnelGone, got {other:?}"),
     }
+    // Stale handle rotate against the replaced tunnel (server 404) returns TunnelGone.
+    let err_rot = t_old_other.rotate().unwrap_err();
+    assert!(
+        err_rot.is_tunnel_gone(),
+        "expected TunnelGone, got {err_rot:?}"
+    );
 
     // untunnel stops whoever owns the port, and is quiet when none exists.
     assert!(c.untunnel(id, 8080).unwrap());
@@ -758,9 +787,18 @@ fn retried_rotate_stale_generation_409_and_other_holder_refresh() {
     t2.rotate().unwrap();
     assert_eq!(t2.generation(), 3);
 
-    // Stale generation 1 rotate from t1 returns HTTP 409.
+    // Stale generation 1 rotate from t1 returns HTTP 409 tunnel_generation_conflict with current.
     let stale_err = t1.rotate().unwrap_err();
+    assert!(stale_err.is_tunnel_generation_conflict());
     assert_eq!(stale_err.status_code(), Some(409));
+    assert_eq!(stale_err.error_code(), Some("tunnel_generation_conflict"));
+    match stale_err {
+        Error::TunnelGenerationConflict { current, .. } => {
+            assert_eq!(current.tunnel_id, t1.tunnel_id());
+            assert_eq!(current.generation, 3);
+        }
+        other => panic!("expected Error::TunnelGenerationConflict, got {other:?}"),
+    }
     assert_eq!(t1.generation(), 1);
 
     // t1 refreshes to gen 3.
@@ -930,7 +968,7 @@ fn token_is_absent_from_debug_display_and_error_messages() {
         .lock()
         .unwrap()
         .tunnels
-        .get_mut(&("0:1".into(), 8080))
+        .get_mut(&(TEST_JOB_ID.into(), 8080))
         .unwrap()
         .token = Some(secret.to_owned());
     t.refresh().unwrap();
@@ -1039,12 +1077,13 @@ fn handle_operations_after_sandbox_is_gone_404() {
     let c = Client::connect(srv.url()).unwrap();
     let id = JobId::new(0, 1);
 
-    let mut t = c.tunnel(id, 8080, false).unwrap();
+    let t_stop = c.tunnel(id, 8080, false).unwrap();
+    let mut t_live = c.tunnel(id, 8080, false).unwrap();
     srv.state.lock().unwrap().sandbox_gone = true;
 
-    assert!(!t.stop().unwrap());
+    assert!(!t_stop.stop().unwrap());
 
-    let refresh_err = t.refresh().unwrap_err();
+    let refresh_err = t_live.refresh().unwrap_err();
     assert!(
         matches!(
             refresh_err,
@@ -1056,10 +1095,24 @@ fn handle_operations_after_sandbox_is_gone_404() {
         "expected TunnelGone, got {refresh_err:?}"
     );
 
-    let rotate_err = t.rotate().unwrap_err();
+    // High-level Tunnel::rotate maps 404 to TunnelGone; low-level Client::rotate_tunnel stays NotFound.
+    let rotate_err = t_live.rotate().unwrap_err();
     assert!(
-        rotate_err.is_not_found(),
-        "expected NotFound on rotate after sandbox 404, got {rotate_err:?}"
+        matches!(
+            rotate_err,
+            Error::TunnelGone {
+                replaced_by: None,
+                ..
+            }
+        ),
+        "expected TunnelGone on Tunnel::rotate after sandbox 404, got {rotate_err:?}"
+    );
+    let raw_rotate_err = c
+        .rotate_tunnel(id, 8080, t_live.tunnel_id(), t_live.generation())
+        .unwrap_err();
+    assert!(
+        raw_rotate_err.is_not_found(),
+        "expected NotFound on Client::rotate_tunnel after sandbox 404, got {raw_rotate_err:?}"
     );
 }
 
@@ -1189,11 +1242,119 @@ fn rotate_from_generation_bounds_and_u64_max_no_overflow() {
         .lock()
         .unwrap()
         .tunnels
-        .get_mut(&("0:1".into(), 8080))
+        .get_mut(&(TEST_JOB_ID.into(), 8080))
         .unwrap()
         .generation = u64::MAX - 1;
     let rotated = c
         .rotate_tunnel(id, 8080, &t.tunnel_id, u64::MAX - 1)
         .unwrap();
     assert_eq!(rotated.generation, u64::MAX);
+}
+
+#[test]
+fn stopped_handle_refuses_refresh_and_rotate_without_network_calls() {
+    let srv = FakeTunnelServer::start();
+    let c = Client::connect(srv.url()).unwrap();
+    let id = JobId::new(0, 1);
+
+    let mut t = c.tunnel(id, 8080, false).unwrap();
+    assert!(t.stop().unwrap());
+
+    let reqs_after_stop = srv.state.lock().unwrap().requests.len();
+    let refresh_err = t.refresh().unwrap_err();
+    assert!(
+        matches!(
+            refresh_err,
+            Error::TunnelGone {
+                replaced_by: None,
+                ..
+            }
+        ),
+        "expected TunnelGone, got {refresh_err:?}"
+    );
+    let rotate_err = t.rotate().unwrap_err();
+    assert!(
+        matches!(
+            rotate_err,
+            Error::TunnelGone {
+                replaced_by: None,
+                ..
+            }
+        ),
+        "expected TunnelGone, got {rotate_err:?}"
+    );
+    assert_eq!(
+        srv.state.lock().unwrap().requests.len(),
+        reqs_after_stop,
+        "stopped handle must not issue network calls on refresh/rotate"
+    );
+}
+
+#[test]
+fn rotate_public_tunnel_returns_tunnel_not_token_auth() {
+    let srv = FakeTunnelServer::start();
+    let c = Client::connect(srv.url()).unwrap();
+    let id = JobId::new(0, 1);
+
+    let mut pub_t = c.tunnel(id, 9090, true).unwrap();
+    let err = pub_t.rotate().unwrap_err();
+    assert!(err.is_tunnel_not_token_auth(), "got {err:?}");
+    assert_eq!(err.status_code(), Some(409));
+    assert_eq!(err.error_code(), Some("tunnel_not_token_auth"));
+
+    let raw_err = c
+        .rotate_tunnel(id, 9090, pub_t.tunnel_id(), pub_t.generation())
+        .unwrap_err();
+    assert!(raw_err.is_tunnel_not_token_auth(), "got {raw_err:?}");
+}
+
+#[test]
+fn malformed_tunnel_generation_conflict_current_is_rejected() {
+    let valid = TunnelGenerationCurrent::from_json_value(
+        &parse_json(r#"{"tunnel_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":3}"#).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(valid.generation, 3);
+    assert_eq!(valid.tunnel_id, "a".repeat(32));
+
+    for bad_json in [
+        r#"{"tunnel_id":"short","generation":2}"#,
+        r#"{"tunnel_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":0}"#,
+        r#"{"tunnel_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        r#"{"generation":2}"#,
+    ] {
+        assert!(
+            TunnelGenerationCurrent::from_json_value(&parse_json(bad_json).unwrap()).is_err(),
+            "expected error for {bad_json}"
+        );
+    }
+
+    for body in [
+        r#"{"error":"tunnel_generation_conflict","message":"missing current"}"#,
+        r#"{"error":"tunnel_generation_conflict","message":"zero gen","current":{"tunnel_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":0}}"#,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_owned = body.to_owned();
+        let h = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = read_http_request(&mut reader);
+            let resp = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_owned.len(),
+                body_owned
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let client = Client::connect(format!("http://{addr}")).unwrap();
+        let err = client
+            .rotate_tunnel(JobId::new(0, 1), 8080, &"a".repeat(32), 1)
+            .unwrap_err();
+        h.join().unwrap();
+        assert!(
+            matches!(err, Error::Protocol(_)),
+            "expected Protocol for {body}, got {err:?}"
+        );
+    }
 }

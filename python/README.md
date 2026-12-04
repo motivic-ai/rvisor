@@ -45,14 +45,14 @@ A sandbox can expose up to 16 of its ports at public URLs (`/v1/sandboxes/<id>/t
   - `t.stop() -> bool` — deletes by this handle's own `tunnel_id`; returns `False` quietly when the tunnel is already gone or replaced.
   - `t.rotate()` — rotates the token from `(t.tunnel_id, t.generation)` to `generation + 1` and updates `t` in place.
   - `t.refresh()` — re-reads the port and updates `t` in place, or raises `TunnelGoneError` when the port has no tunnel or holds another `tunnel_id`.
-- Low-level equivalents live on `Client`: `create_tunnel`, `list_tunnels`, `get_tunnel`, `delete_tunnel`, `rotate_tunnel`. Exceeding a limit (16 tunnels per sandbox, or the server's total) raises `TunnelLimitError` (`409 too_many_tunnels`).
+- Low-level equivalents live on `Client`: `create_tunnel`, `list_tunnels`, `get_tunnel`, `delete_tunnel`, `rotate_tunnel`. Exceeding a limit (16 tunnels per sandbox, or 16,384 server-wide) raises `TunnelLimitError` (`409 too_many_tunnels`).
 
 ### Concurrency and Races
 
 - **Lost response:** Every tunnel call is end-to-end idempotent. If the socket drops after the server has acted — whether on a fresh connection or a reused keep-alive connection — the SDK automatically retries once on a fresh socket and converges to the same tunnel, removal result, or `generation + 1` token.
 - **Two clients:** Calling `sb.tunnel(port)` concurrently from two callers with the same exposure returns the same `tunnel_id`, `url`, and `token` (the first gets HTTP `201`, the second `200`). If the exposures differ (`public=False` vs `public=True`), the second call raises `TunnelConflictError` carrying `.current` (`tunnel_id`, `auth`) and leaves the existing tunnel untouched.
 - **Stale handle:** If tunnel A is stopped and a new tunnel B is later created on the same port, A's `stop()` sends `?tunnel_id=<A>`, returns `False`, and leaves B live. Calling A's `refresh()` raises `TunnelGoneError` instead of silently adopting B. Use `sb.untunnel(port)` when you intentionally want to remove whoever owns the port.
-- **Rotation:** `rotate()` sends `{"tunnel_id": t.tunnel_id, "from_generation": t.generation}`: a retried rotation sees the tunnel already at `n + 1` and returns it unchanged, whereas rotating from a stale generation raises `ApiError` (HTTP `409`). Another holder picks up the new token by calling `t2.refresh()`.
+- **Rotation:** `rotate()` sends `{"tunnel_id": t.tunnel_id, "from_generation": t.generation}`: a retried rotation sees the tunnel already at `n + 1` and returns it unchanged, whereas rotating from a stale generation raises `TunnelGenerationConflictError` (HTTP `409 tunnel_generation_conflict`, carrying `.current` with `tunnel_id` and `generation`), rotating a public tunnel raises `TunnelNotTokenAuthError` (HTTP `409 tunnel_not_token_auth`), and rotating a stopped or deleted tunnel raises `TunnelGoneError`. Another holder picks up the new token by calling `t2.refresh()`.
 
 ## Running Unit Tests
 

@@ -3032,6 +3032,7 @@ def run_compute_tier(*, strict: bool, spec_digest: str | None = None) -> list[Ca
 
         def case_tunnel_get_or_create_stop_and_rotate() -> str:
             port = 8080
+            public_port = 8081
             with rvisor.Client.from_env() as client:
                 try:
                     sb_info = client.create_sandbox(request_id=secrets.token_hex(16))
@@ -3044,6 +3045,8 @@ def run_compute_tier(*, strict: bool, spec_digest: str | None = None) -> list[Ca
                 sb = rvisor.Sandbox(client=client, _info=sb_info, _track=False)
                 tunnel_created = False
                 tunnel_stopped = False
+                public_tunnel_created = False
+                public_tunnel_stopped = False
                 try:
                     try:
                         t1 = sb.tunnel(port)
@@ -3051,7 +3054,7 @@ def run_compute_tier(*, strict: bool, spec_digest: str | None = None) -> list[Ca
                         if exc.status in (404, 405):
                             raise rvisor.UnsupportedOperationError(
                                 501,
-                                "tunnel routes are not on main (#1616)",
+                                "control plane does not implement /v1/sandboxes/<id>/tunnels",
                             ) from exc
                         raise
                     tunnel_created = True
@@ -3104,6 +3107,37 @@ def run_compute_tier(*, strict: bool, spec_digest: str | None = None) -> list[Ca
                             f"refresh did not pick up rotated token: {t2!r}"
                         )
 
+                    # Rotating from a mismatched generation raises TunnelGenerationConflictError with current.
+                    try:
+                        client.rotate_tunnel(sb.id, port, t1.tunnel_id, 99)
+                    except rvisor.TunnelGenerationConflictError as exc:
+                        if (
+                            exc.current.tunnel_id != t1.tunnel_id
+                            or exc.current.generation != 2
+                        ):
+                            raise AssertionError(
+                                f"unexpected TunnelGenerationConflictError.current: {exc.current!r}"
+                            ) from exc
+                    else:
+                        raise AssertionError(
+                            "expected TunnelGenerationConflictError on mismatched generation rotate"
+                        )
+
+                    # Rotating a public tunnel raises TunnelNotTokenAuthError.
+                    pub_t = sb.tunnel(public_port, public=True)
+                    public_tunnel_created = True
+                    try:
+                        pub_t.rotate()
+                    except rvisor.TunnelNotTokenAuthError:
+                        pass
+                    else:
+                        raise AssertionError(
+                            "expected TunnelNotTokenAuthError when rotating a public tunnel"
+                        )
+                    if not pub_t.stop():
+                        raise AssertionError(f"expected pub_t.stop() == True for {pub_t!r}")
+                    public_tunnel_stopped = True
+
                     # Stop removes the tunnel; stale handle stop() is False and refresh() raises TunnelGoneError.
                     if not t1.stop():
                         raise AssertionError(f"expected t1.stop() == True for {t1!r}")
@@ -3130,14 +3164,18 @@ def run_compute_tier(*, strict: bool, spec_digest: str | None = None) -> list[Ca
                     )
                 finally:
                     cleanup_errors: list[str] = []
-                    if tunnel_created and not tunnel_stopped:
-                        try:
-                            sb.untunnel(port)
-                        except rvisor.ApiError as exc:
-                            if exc.status not in (404, 405, 501):
-                                cleanup_errors.append(f"untunnel({port}): {exc}")
-                        except Exception as exc:
-                            cleanup_errors.append(f"untunnel({port}): {exc}")
+                    for created, stopped, p in (
+                        (tunnel_created, tunnel_stopped, port),
+                        (public_tunnel_created, public_tunnel_stopped, public_port),
+                    ):
+                        if created and not stopped:
+                            try:
+                                sb.untunnel(p)
+                            except rvisor.ApiError as exc:
+                                if exc.status not in (404, 405, 501):
+                                    cleanup_errors.append(f"untunnel({p}): {exc}")
+                            except Exception as exc:
+                                cleanup_errors.append(f"untunnel({p}): {exc}")
                     try:
                         sb.terminate(grace_ms=1000)
                     except rvisor.NotFoundError:

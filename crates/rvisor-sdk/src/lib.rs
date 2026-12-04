@@ -68,8 +68,9 @@ pub use rvisor_protocol::{
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 pub use tunnels::{
-    DeleteTunnelResponse, MAX_TUNNELS_PER_SANDBOX, Tunnel, TunnelAuth, TunnelCurrent, TunnelInfo,
-    TunnelList, TunnelToken, validate_tunnel_id, validate_tunnel_port,
+    DeleteTunnelResponse, MAX_TUNNELS_PER_SANDBOX, Tunnel, TunnelAuth, TunnelCurrent,
+    TunnelGenerationCurrent, TunnelInfo, TunnelList, TunnelToken, validate_tunnel_id,
+    validate_tunnel_port,
 };
 pub use types::{
     AliasBinding, AliasListResponse, ApiDeletedSnapshot, ApiKeyMetadata, ApiVersionInfo,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .types import TunnelCurrent
+    from .types import TunnelCurrent, TunnelGenerationCurrent
 
 
 class RvisorError(Exception):
@@ -82,8 +82,29 @@ class TunnelConflictError(ApiError):
         super().__init__(status, message, code=code, body=body)
 
 
+class TunnelGenerationConflictError(ApiError):
+    """HTTP 409 tunnel rotation generation conflict (`error == 'tunnel_generation_conflict'`)."""
+
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        current: TunnelGenerationCurrent,
+        code: str | None = "tunnel_generation_conflict",
+        body: str | None = None,
+    ) -> None:
+        self.current = current
+        super().__init__(status, message, code=code, body=body)
+
+
+class TunnelNotTokenAuthError(ApiError):
+    """HTTP 409 attempt to rotate a public tunnel (`error == 'tunnel_not_token_auth'`)."""
+
+
 class TunnelLimitError(ApiError):
-    """Per-sandbox tunnel limit exceeded (at most 16 tunnels per sandbox)."""
+    """Tunnel limit exceeded (`409 too_many_tunnels`): either the per-sandbox limit
+    (16 active tunnels) or the server-wide limit (16,384 active tunnels)."""
 
 
 class TunnelGoneError(RvisorError):

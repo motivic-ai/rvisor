@@ -2620,6 +2620,28 @@ class TunnelCurrent:
 
 
 @dataclass(frozen=True)
+class TunnelGenerationCurrent:
+    """Current tunnel generation summary attached to HTTP `409 tunnel_generation_conflict`."""
+
+    tunnel_id: str
+    generation: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TunnelGenerationCurrent:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for tunnel generation conflict 'current'")
+        tunnel_id = validate_tunnel_id(_strict_str(data, "tunnel_id", non_empty=True))
+        generation = _strict_u64(data, "generation", non_zero=True)
+        return cls(tunnel_id=tunnel_id, generation=generation)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tunnel_id": self.tunnel_id,
+            "generation": self.generation,
+        }
+
+
+@dataclass(frozen=True)
 class TunnelInfo:
     """Wire tunnel record returned by `/v1/sandboxes/<id>/tunnels*`.
 

@@ -23,7 +23,9 @@ from .errors import (
     TimeoutError as RvisorTimeoutError,
     TransportError,
     TunnelConflictError,
+    TunnelGenerationConflictError,
     TunnelLimitError,
+    TunnelNotTokenAuthError,
     UnsupportedOperationError,
 )
 from .rpc import ENV_RPC_URL, RpcTransport, is_rpc_url, resolve_rpc_url
@@ -92,6 +94,7 @@ from .types import (
     TerminateResponse,
     TunnelAuth,
     TunnelCurrent,
+    TunnelGenerationCurrent,
     TunnelInfo,
     TunnelList,
     VERSION_ENDPOINT_PATH,
@@ -512,6 +515,22 @@ class Client(WorkflowsMixin):
                 code=code,
                 body=raw_text,
             )
+        if resp.status == 409 and code == "tunnel_generation_conflict":
+            raw_current = payload_dict.get("current") if payload_dict is not None else None
+            if not isinstance(raw_current, Mapping):
+                raise ValueError(
+                    "HTTP 409 tunnel_generation_conflict response missing 'current' object"
+                )
+            current = TunnelGenerationCurrent.from_dict(raw_current)
+            raise TunnelGenerationConflictError(
+                resp.status,
+                message,
+                current=current,
+                code=code,
+                body=raw_text,
+            )
+        if resp.status == 409 and code == "tunnel_not_token_auth":
+            raise TunnelNotTokenAuthError(resp.status, message, code=code, body=raw_text)
         if resp.status == 409 and code == "too_many_tunnels":
             raise TunnelLimitError(resp.status, message, code=code, body=raw_text)
         if is_exec and resp.status == 413:
