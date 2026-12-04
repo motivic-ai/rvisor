@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+test-hooks = []
+
 [dependencies]
 libc = { workspace = true }
 rvisor-protocol = { workspace = true }

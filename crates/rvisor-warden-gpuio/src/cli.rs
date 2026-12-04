@@ -9,7 +9,7 @@ use std::os::fd::{OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rvisor_protocol::JobId;
+use rvisor_protocol::{BINARY_VERSION_TAG, JobId};
 
 #[cfg(not(target_os = "linux"))]
 use crate::error::BrokerError;
@@ -94,12 +94,40 @@ Options:
   --allow-prefix <prefix>    Allowed device path prefix; repeatable (default: /dev)
   --require-char-devices     Refuse OpenDevice targets that are not character devices
   --ready-fd <fd>            Write readiness line to inherited FD and close it (default: stdout)
+  -V, --version              Show version and exit
   -h, --help                 Show this help message and exit";
 
-/// Parses CLI arguments (excluding `argv[0]`).
-///
-/// Returns `Ok(None)` if `--help` / `-h` was requested.
-pub fn parse_cli_args<I, S>(args: I) -> std::result::Result<Option<CliOptions>, String>
+#[derive(Clone, Debug)]
+enum CliAction {
+    Run(CliOptions),
+    Help,
+    Version,
+}
+
+fn split_long_flag(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--")
+        && let Some((flag, val)) = arg.split_once('=')
+    {
+        (flag, Some(val))
+    } else {
+        (arg, None)
+    }
+}
+
+fn take_value(
+    flag: &str,
+    inline_val: Option<&str>,
+    iter: &mut impl Iterator<Item = String>,
+) -> std::result::Result<String, String> {
+    match inline_val {
+        Some(val) => Ok(val.to_owned()),
+        None => iter
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}")),
+    }
+}
+
+fn parse_cli_action<I, S>(args: I) -> std::result::Result<CliAction, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -116,66 +144,67 @@ where
     let mut ready_fd: Option<RawFd> = None;
 
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(None),
+        let (flag, inline_val) = split_long_flag(&arg);
+        match flag {
+            "-h" | "--help" => {
+                if inline_val.is_some() {
+                    return Err(format!("{flag} does not take a value\n\n{USAGE}"));
+                }
+                return Ok(CliAction::Help);
+            }
+            "-V" | "--version" => {
+                if inline_val.is_some() {
+                    return Err(format!("{flag} does not take a value\n\n{USAGE}"));
+                }
+                return Ok(CliAction::Version);
+            }
             "--socket" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --socket".to_owned())?;
+                let val = take_value("--socket", inline_val, &mut iter)?;
                 socket_path = Some(PathBuf::from(val));
             }
             "--job-id" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --job-id".to_owned())?;
+                let val = take_value("--job-id", inline_val, &mut iter)?;
                 job_id = val
                     .parse::<JobId>()
                     .map_err(|e| format!("invalid --job-id `{val}`: {e}"))?;
             }
             "--arena-size" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --arena-size".to_owned())?;
+                let val = take_value("--arena-size", inline_val, &mut iter)?;
                 arena_size = parse_u64_flexible(&val)
                     .and_then(|v| usize::try_from(v).map_err(|_| "overflow".to_owned()))
                     .map_err(|e| format!("invalid --arena-size `{val}`: {e}"))?;
             }
             "--arena-base" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --arena-base".to_owned())?;
+                let val = take_value("--arena-base", inline_val, &mut iter)?;
                 arena_base = parse_u64_flexible(&val)
                     .map_err(|e| format!("invalid --arena-base `{val}`: {e}"))?;
             }
             "--workers" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --workers".to_owned())?;
+                let val = take_value("--workers", inline_val, &mut iter)?;
                 workers = val
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --workers `{val}`: {e}"))?;
             }
             "--max-ioctl-param" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --max-ioctl-param".to_owned())?;
+                let val = take_value("--max-ioctl-param", inline_val, &mut iter)?;
                 max_ioctl_param_len = parse_u64_flexible(&val)
                     .and_then(|v| u32::try_from(v).map_err(|_| "overflow".to_owned()))
                     .map_err(|e| format!("invalid --max-ioctl-param `{val}`: {e}"))?;
             }
             "--allow-prefix" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --allow-prefix".to_owned())?;
+                let val = take_value("--allow-prefix", inline_val, &mut iter)?;
                 allowed_prefixes.push(PathBuf::from(val));
             }
             "--require-char-devices" => {
+                if inline_val.is_some() {
+                    return Err(format!(
+                        "--require-char-devices does not take a value\n\n{USAGE}"
+                    ));
+                }
                 require_char_devices = true;
             }
             "--ready-fd" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --ready-fd".to_owned())?;
+                let val = take_value("--ready-fd", inline_val, &mut iter)?;
                 let fd = val
                     .parse::<RawFd>()
                     .map_err(|e| format!("invalid --ready-fd `{val}`: {e}"))?;
@@ -184,8 +213,8 @@ where
                 }
                 ready_fd = Some(fd);
             }
-            other => {
-                return Err(format!("unknown argument `{other}`\n\n{USAGE}"));
+            _ => {
+                return Err(format!("unknown argument `{arg}`\n\n{USAGE}"));
             }
         }
     }
@@ -198,7 +227,7 @@ where
         allowed_prefixes.push(PathBuf::from("/dev"));
     }
 
-    Ok(Some(CliOptions {
+    Ok(CliAction::Run(CliOptions {
         config: BrokerConfig {
             socket_path,
             job_id,
@@ -213,6 +242,20 @@ where
         },
         ready_fd,
     }))
+}
+
+/// Parses CLI arguments (excluding `argv[0]`).
+///
+/// Returns `Ok(None)` if `--help` / `-h` or `--version` / `-V` was requested.
+pub fn parse_cli_args<I, S>(args: I) -> std::result::Result<Option<CliOptions>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    match parse_cli_action(args)? {
+        CliAction::Run(opts) => Ok(Some(opts)),
+        CliAction::Help | CliAction::Version => Ok(None),
+    }
 }
 
 fn parse_u64_flexible(s: &str) -> std::result::Result<u64, String> {
@@ -269,10 +312,14 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let opts = match parse_cli_args(args) {
-        Ok(Some(opts)) => opts,
-        Ok(None) => {
+    let opts = match parse_cli_action(args) {
+        Ok(CliAction::Run(opts)) => opts,
+        Ok(CliAction::Help) => {
             println!("{USAGE}");
+            return 0;
+        }
+        Ok(CliAction::Version) => {
+            println!("rvisor-warden-gpuio {BINARY_VERSION_TAG}");
             return 0;
         }
         Err(msg) => {
@@ -366,7 +413,68 @@ mod tests {
         assert_eq!(custom.ready_fd, Some(5));
 
         assert!(parse_cli_args(["--help"]).unwrap().is_none());
+        assert!(parse_cli_args(["-h"]).unwrap().is_none());
+        assert!(parse_cli_args(["--version"]).unwrap().is_none());
+        assert!(parse_cli_args(["-V"]).unwrap().is_none());
         assert!(parse_cli_args(Vec::<&str>::new()).is_err());
+    }
+
+    #[test]
+    fn parse_cli_args_supports_equals_syntax_version_and_rejects_bool_values() {
+        assert!(matches!(parse_cli_action(["-V"]), Ok(CliAction::Version)));
+        assert!(matches!(
+            parse_cli_action(["--version"]),
+            Ok(CliAction::Version)
+        ));
+        assert!(USAGE.contains("-V, --version"));
+
+        let custom = parse_cli_args([
+            "--socket=/run/gpuio.sock",
+            &format!("--job-id={}", JobId::ZERO),
+            "--arena-size=2097152",
+            "--arena-base=0x320000000000",
+            "--workers=4",
+            "--max-ioctl-param=65536",
+            "--allow-prefix=/dev",
+            "--allow-prefix=/var/tmp/test",
+            "--require-char-devices",
+            "--ready-fd=5",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(custom.config.socket_path, PathBuf::from("/run/gpuio.sock"));
+        assert_eq!(custom.config.job_id, JobId::ZERO);
+        assert_eq!(custom.config.arena_size, 2 * 1024 * 1024);
+        assert_eq!(custom.config.arena_base, 0x3200_0000_0000);
+        assert_eq!(custom.config.workers, 4);
+        assert_eq!(custom.config.max_ioctl_param_len, 65_536);
+        assert_eq!(
+            custom.config.allowed_prefixes,
+            vec![PathBuf::from("/dev"), PathBuf::from("/var/tmp/test")]
+        );
+        assert!(custom.config.require_char_devices);
+        assert_eq!(custom.ready_fd, Some(5));
+
+        for bad in [
+            vec!["--socket=/run/gpuio.sock", "--require-char-devices=true"],
+            vec!["--socket=/run/gpuio.sock", "--require-char-devices=false"],
+            vec!["--help=1"],
+            vec!["--version=1"],
+            vec!["-h=1"],
+            vec!["-V=1"],
+        ] {
+            assert!(
+                parse_cli_args(&bad).is_err(),
+                "expected usage error for {bad:?}"
+            );
+        }
+
+        assert_eq!(run_broker_cli(["-V"]), 0);
+        assert_eq!(run_broker_cli(["--version"]), 0);
+        assert_eq!(
+            run_broker_cli(["--socket=/tmp/x", "--require-char-devices=true"]),
+            2
+        );
     }
 
     #[cfg(not(target_os = "linux"))]

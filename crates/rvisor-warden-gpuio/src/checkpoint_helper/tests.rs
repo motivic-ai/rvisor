@@ -1,0 +1,1656 @@
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::fs;
+#[cfg(all(unix, feature = "test-hooks"))]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+#[cfg(all(unix, feature = "test-hooks"))]
+use std::thread;
+
+use super::test_hooks::ScriptedCallee;
+use super::*;
+use crate::checkpoint_caller::{CheckpointOp, MAX_UUID_PAIRS};
+#[cfg(all(unix, feature = "test-hooks"))]
+use crate::checkpoint_caller::{Request, RequestKind};
+use crate::cuda_checkpoint::CUDA_ERROR_UNKNOWN;
+
+static PANIC_NEXT_OP: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+pub(super) struct TestHooks {
+    pub record_ops: bool,
+    pub ops: Vec<(CheckpointOp, i32)>,
+    pub get_state_errors: BTreeMap<i32, CudaCheckpointError>,
+    pub lock_errors: BTreeMap<i32, CudaCheckpointError>,
+    pub checkpoint_errors: BTreeMap<i32, CudaCheckpointError>,
+    pub restore_errors: BTreeMap<i32, CudaCheckpointError>,
+    pub unlock_errors: BTreeMap<i32, CudaCheckpointError>,
+    pub interrupt_on: Option<(CheckpointOp, i32, Arc<AtomicBool>)>,
+    pub panic_on: Vec<(CheckpointOp, i32, String)>,
+}
+
+impl TestHooks {
+    pub(super) fn on_op(&mut self, op: CheckpointOp, pid: i32) {
+        if self.record_ops {
+            self.ops.push((op, pid));
+        }
+        if let Some((target_op, target_pid, flag)) = &self.interrupt_on
+            && *target_op == op
+            && *target_pid == pid
+        {
+            flag.store(true, Ordering::Release);
+        }
+        if PANIC_NEXT_OP.swap(false, Ordering::AcqRel) {
+            panic!("serve-scripted-panic");
+        }
+        if let Some((_, _, msg)) = self
+            .panic_on
+            .iter()
+            .find(|(target_op, target_pid, _)| *target_op == op && *target_pid == pid)
+        {
+            panic!("{msg}");
+        }
+    }
+}
+
+impl ScriptedCallee {
+    fn for_test(timeout_pid: Option<i32>) -> Self {
+        let mut s = Self::new(timeout_pid, None, None);
+        s.record_remaps = true;
+        s.hooks.record_ops = true;
+        s
+    }
+}
+
+const PLAIN_MAPS: &str = "\
+200400000-200600000 rw-s 00000000 00:07 567                              /dev/nvidia0
+200600000-203600000 rw-s 00000000 00:07 566                              /dev/nvidiactl
+206800000-206a00000 rw-s 206800000 00:07 568                             /dev/nvidia-uvm
+7f18f0000000-7f18f01b1000 r--p 00000000 103:03 52396                     /usr/lib/x86_64-linux-gnu/libcuda.so.615.71.09
+";
+
+const MANAGED_MAPS: &str = "\
+206800000-206a00000 rw-s 206800000 00:07 568                             /dev/nvidia-uvm
+757760000000-757764000000 rw-s 757760000000 00:07 568                    /dev/nvidia-uvm
+";
+
+const NO_UVM_MAPS: &str = "\
+7485509ce000-7485509cf000 r--s 00000000 00:07 566                        /dev/nvidiactl
+";
+
+fn assert_bounded_single_line(line: &str) {
+    assert!(!line.is_empty());
+    assert!(
+        !line.chars().any(char::is_control),
+        "line contained control character: {line:?}"
+    );
+    assert!(
+        line.len() < MAX_STDOUT_LINE_BYTES,
+        "line + LF length {} exceeds {MAX_STDOUT_LINE_BYTES}: {line:?}",
+        line.len() + 1
+    );
+}
+
+#[test]
+fn uvm_maps_rule_accepts_known_plain_and_rejects_managed_or_malformed() {
+    assert_eq!(
+        check_uvm_maps(PLAIN_MAPS),
+        UvmCheck::Allowed {
+            mappings: 1,
+            total_bytes: 2048 * 1024,
+        }
+    );
+    assert_eq!(
+        check_uvm_maps(NO_UVM_MAPS),
+        UvmCheck::Allowed {
+            mappings: 0,
+            total_bytes: 0,
+        }
+    );
+    assert_eq!(
+        check_uvm_maps(MANAGED_MAPS),
+        UvmCheck::Rejected {
+            mappings: 2,
+            total_bytes: 67584 * 1024,
+        }
+    );
+    let small_managed = "\
+206800000-206a00000 rw-s 206800000 00:07 568                             /dev/nvidia-uvm
+7f80a0000000-7f80a0200000 rw-s 7f80a0000000 00:07 568                    /dev/nvidia-uvm
+";
+    assert_eq!(
+        check_uvm_maps(small_managed),
+        UvmCheck::Rejected {
+            mappings: 2,
+            total_bytes: 4096 * 1024,
+        }
+    );
+    let oversized_single = "206800000-206c00000 rw-s 206800000 00:07 568 /dev/nvidia-uvm\n";
+    assert_eq!(
+        check_uvm_maps(oversized_single),
+        UvmCheck::Rejected {
+            mappings: 1,
+            total_bytes: 4096 * 1024,
+        }
+    );
+    let tools_only = "206800000-206c00000 rw-s 0 00:07 569 /dev/nvidia-uvm-tools\n";
+    assert_eq!(
+        check_uvm_maps(tools_only),
+        UvmCheck::Allowed {
+            mappings: 0,
+            total_bytes: 0,
+        }
+    );
+    let deleted_extra = "\
+206800000-206a00000 rw-s 206800000 00:07 568 /dev/nvidia-uvm
+7f0000000000-7f0000200000 rw-s 0 00:07 568 /dev/nvidia-uvm (deleted)
+";
+    assert_eq!(
+        check_uvm_maps(deleted_extra),
+        UvmCheck::Rejected {
+            mappings: 2,
+            total_bytes: 4096 * 1024,
+        }
+    );
+    assert_eq!(
+        check_uvm_maps("not-hex rw-s 0 00:07 568 /dev/nvidia-uvm\n"),
+        UvmCheck::Malformed
+    );
+    assert_eq!(
+        check_uvm_maps("206a00000-206800000 rw-s 0 00:07 568 /dev/nvidia-uvm\n"),
+        UvmCheck::Malformed
+    );
+    assert_eq!(
+        check_uvm_maps("broken /dev/nvidia-uvm\n"),
+        UvmCheck::Malformed
+    );
+}
+
+#[test]
+fn quiesce_zero_processes_and_non_cuda_discovery_exit_ok() {
+    let mut callee = ScriptedCallee::for_test(None);
+    let flag = AtomicBool::new(false);
+    let out = quiesce_with(
+        &[],
+        false,
+        5000,
+        &mut callee,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out.exit_code, EXIT_OK);
+    assert_bounded_single_line(&out.line);
+    assert!(callee.hooks.ops.is_empty());
+
+    callee.hooks.get_state_errors.insert(
+        50,
+        CudaCheckpointError::DriverError {
+            code: CUDA_ERROR_NOT_INITIALIZED,
+            op: "cuCheckpointProcessGetState",
+        },
+    );
+    let out2 = quiesce_with(
+        &[50],
+        false,
+        5000,
+        &mut callee,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out2.exit_code, EXIT_OK);
+    assert_bounded_single_line(&out2.line);
+    assert_eq!(callee.hooks.ops, vec![(CheckpointOp::GetState, 50)]);
+}
+
+#[test]
+fn quiesce_succeeds_in_stable_order_and_resume_restores_and_unlocks() {
+    let mut callee = ScriptedCallee::for_test(None);
+    let flag = AtomicBool::new(false);
+
+    let q = quiesce_with(
+        &[300, 100, 200, 100],
+        true,
+        5000,
+        &mut callee,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(q.exit_code, EXIT_OK);
+    assert_bounded_single_line(&q.line);
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::GetState, 300),
+            (CheckpointOp::Lock, 100),
+            (CheckpointOp::Lock, 200),
+            (CheckpointOp::Lock, 300),
+            (CheckpointOp::Checkpoint, 100),
+            (CheckpointOp::Checkpoint, 200),
+            (CheckpointOp::Checkpoint, 300),
+        ]
+    );
+    for pid in [100, 200, 300] {
+        assert_eq!(callee.current_state(pid), CuCheckpointState::Checkpointed);
+    }
+
+    callee.hooks.ops.clear();
+    let pair = ([0x11u8; 16], [0x22u8; 16]);
+    let r = resume_with(&[300, 100, 200], true, &[pair], &mut callee, |_| true);
+    assert_eq!(r.exit_code, EXIT_OK);
+    assert_bounded_single_line(&r.line);
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::GetState, 300),
+            (CheckpointOp::Restore, 100),
+            (CheckpointOp::Restore, 200),
+            (CheckpointOp::Restore, 300),
+            (CheckpointOp::Unlock, 100),
+            (CheckpointOp::Unlock, 200),
+            (CheckpointOp::Unlock, 300),
+        ]
+    );
+    for pid in [100, 200, 300] {
+        assert_eq!(callee.current_state(pid), CuCheckpointState::Running);
+    }
+    assert_eq!(callee.recorded_remaps.len(), 3);
+    assert!(callee.recorded_remaps.iter().all(|(_, p)| p == &[pair]));
+}
+
+#[test]
+fn quiesce_managed_memory_refuses_not_supported_with_zero_locks() {
+    let mut callee = ScriptedCallee::for_test(None);
+    let flag = AtomicBool::new(false);
+    let out = quiesce_with(
+        &[100, 200, 300],
+        true,
+        5000,
+        &mut callee,
+        |pid| {
+            if pid == 200 {
+                Ok(MANAGED_MAPS.into())
+            } else {
+                Ok(PLAIN_MAPS.into())
+            }
+        },
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out.exit_code, EXIT_NOT_SUPPORTED);
+    assert!(
+        out.line.contains("cannot rule out managed memory"),
+        "line: {}",
+        out.line
+    );
+    assert_bounded_single_line(&out.line);
+    assert!(
+        !callee
+            .hooks
+            .ops
+            .iter()
+            .any(|(op, _)| *op == CheckpointOp::Lock)
+    );
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::GetState, 300),
+        ]
+    );
+
+    callee.hooks.ops.clear();
+    let unreadable = quiesce_with(
+        &[100, 200],
+        true,
+        5000,
+        &mut callee,
+        |pid| {
+            if pid == 200 {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            } else {
+                Ok(PLAIN_MAPS.into())
+            }
+        },
+        |_| true,
+        &flag,
+    );
+    assert_eq!(unreadable.exit_code, EXIT_NOT_SUPPORTED);
+    assert_bounded_single_line(&unreadable.line);
+    assert!(
+        !callee
+            .hooks
+            .ops
+            .iter()
+            .any(|(op, _)| *op == CheckpointOp::Lock)
+    );
+}
+
+#[test]
+fn quiesce_post_lock_maps_check_catches_late_managed_memory_and_unlocks() {
+    let mut callee = ScriptedCallee::for_test(None);
+    let flag = AtomicBool::new(false);
+    let mut reads: BTreeMap<i32, usize> = BTreeMap::new();
+    let out = quiesce_with(
+        &[100, 200],
+        true,
+        5000,
+        &mut callee,
+        |pid| {
+            let n = reads.entry(pid).or_insert(0);
+            *n += 1;
+            if pid == 200 && *n >= 2 {
+                Ok(MANAGED_MAPS.into())
+            } else {
+                Ok(PLAIN_MAPS.into())
+            }
+        },
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out.exit_code, EXIT_NOT_SUPPORTED);
+    assert!(
+        out.line.contains("cannot rule out managed memory"),
+        "line: {}",
+        out.line
+    );
+    assert_bounded_single_line(&out.line);
+    assert!(
+        !callee
+            .hooks
+            .ops
+            .iter()
+            .any(|(op, _)| *op == CheckpointOp::Checkpoint)
+    );
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::Lock, 100),
+            (CheckpointOp::Lock, 200),
+            (CheckpointOp::Unlock, 200),
+            (CheckpointOp::Unlock, 100),
+        ]
+    );
+    assert_eq!(callee.current_state(100), CuCheckpointState::Running);
+    assert_eq!(callee.current_state(200), CuCheckpointState::Running);
+}
+
+#[test]
+fn quiesce_vanished_process_between_state_and_maps_discovery_vs_explicit() {
+    let flag = AtomicBool::new(false);
+
+    let mut disc = ScriptedCallee::for_test(None);
+    let out_disc = quiesce_with(
+        &[100, 200],
+        false,
+        5000,
+        &mut disc,
+        |pid| {
+            if pid == 100 {
+                Err(io::Error::new(io::ErrorKind::NotFound, "no such process"))
+            } else {
+                Ok(PLAIN_MAPS.into())
+            }
+        },
+        |pid| pid != 100,
+        &flag,
+    );
+    assert_eq!(out_disc.exit_code, EXIT_OK);
+    assert_bounded_single_line(&out_disc.line);
+    assert_eq!(disc.current_state(100), CuCheckpointState::Running);
+    assert_eq!(disc.current_state(200), CuCheckpointState::Checkpointed);
+    assert_eq!(
+        disc.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::Lock, 200),
+            (CheckpointOp::Checkpoint, 200),
+        ]
+    );
+
+    let mut disc_all = ScriptedCallee::for_test(None);
+    let out_empty = quiesce_with(
+        &[100],
+        false,
+        5000,
+        &mut disc_all,
+        |_| Err(io::Error::new(io::ErrorKind::NotFound, "no such process")),
+        |_| false,
+        &flag,
+    );
+    assert_eq!(out_empty.exit_code, EXIT_OK);
+    assert_eq!(out_empty.line, "ok: quiesce 0 processes");
+    assert_eq!(disc_all.hooks.ops, vec![(CheckpointOp::GetState, 100)]);
+
+    let mut explicit = ScriptedCallee::for_test(None);
+    let out_explicit = quiesce_with(
+        &[100, 200],
+        true,
+        5000,
+        &mut explicit,
+        |pid| {
+            if pid == 200 {
+                Err(io::Error::new(io::ErrorKind::NotFound, "no such process"))
+            } else {
+                Ok(PLAIN_MAPS.into())
+            }
+        },
+        |pid| pid != 200,
+        &flag,
+    );
+    assert_eq!(out_explicit.exit_code, EXIT_FAILED);
+    assert_bounded_single_line(&out_explicit.line);
+    assert!(
+        !explicit
+            .hooks
+            .ops
+            .iter()
+            .any(|(op, _)| *op == CheckpointOp::Lock)
+    );
+}
+
+#[test]
+fn quiesce_undo_when_second_of_three_fails_at_lock() {
+    let mut callee = ScriptedCallee::for_test(Some(200));
+    let flag = AtomicBool::new(false);
+    let out = quiesce_with(
+        &[100, 200, 300],
+        true,
+        1000,
+        &mut callee,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out.exit_code, EXIT_LOCK_TIMEOUT);
+    assert_bounded_single_line(&out.line);
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::GetState, 300),
+            (CheckpointOp::Lock, 100),
+            (CheckpointOp::Lock, 200),
+            (CheckpointOp::Unlock, 100),
+        ]
+    );
+    for pid in [100, 200, 300] {
+        assert_eq!(callee.current_state(pid), CuCheckpointState::Running);
+    }
+
+    let mut callee2 = ScriptedCallee::for_test(None);
+    callee2.hooks.lock_errors.insert(
+        200,
+        CudaCheckpointError::DriverError {
+            code: CUDA_ERROR_UNKNOWN,
+            op: "cuCheckpointProcessLock",
+        },
+    );
+    let out2 = quiesce_with(
+        &[100, 200, 300],
+        true,
+        1000,
+        &mut callee2,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out2.exit_code, EXIT_FAILED);
+    assert_bounded_single_line(&out2.line);
+    assert_eq!(callee2.current_state(100), CuCheckpointState::Running);
+    assert_eq!(callee2.current_state(200), CuCheckpointState::Running);
+    assert_eq!(callee2.current_state(300), CuCheckpointState::Running);
+}
+
+#[test]
+fn quiesce_undo_order_and_completeness_when_second_of_three_fails_at_checkpoint() {
+    let mut callee = ScriptedCallee::for_test(None);
+    callee.hooks.checkpoint_errors.insert(
+        200,
+        CudaCheckpointError::DriverError {
+            code: CUDA_ERROR_UNKNOWN,
+            op: "cuCheckpointProcessCheckpoint",
+        },
+    );
+    let flag = AtomicBool::new(false);
+    let out = quiesce_with(
+        &[100, 200, 300],
+        true,
+        1000,
+        &mut callee,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out.exit_code, EXIT_FAILED);
+    assert_bounded_single_line(&out.line);
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::GetState, 300),
+            (CheckpointOp::Lock, 100),
+            (CheckpointOp::Lock, 200),
+            (CheckpointOp::Lock, 300),
+            (CheckpointOp::Checkpoint, 100),
+            (CheckpointOp::Checkpoint, 200),
+            (CheckpointOp::Restore, 100),
+            (CheckpointOp::Unlock, 300),
+            (CheckpointOp::Unlock, 200),
+            (CheckpointOp::Unlock, 100),
+        ]
+    );
+    for pid in [100, 200, 300] {
+        assert_eq!(callee.current_state(pid), CuCheckpointState::Running);
+    }
+}
+
+#[test]
+fn quiesce_undo_restores_in_reverse_order_when_third_of_three_fails_at_checkpoint() {
+    let mut callee = ScriptedCallee::for_test(None);
+    callee.hooks.checkpoint_errors.insert(
+        300,
+        CudaCheckpointError::DriverError {
+            code: CUDA_ERROR_UNKNOWN,
+            op: "cuCheckpointProcessCheckpoint",
+        },
+    );
+    let flag = AtomicBool::new(false);
+    let out = quiesce_with(
+        &[100, 200, 300],
+        true,
+        1000,
+        &mut callee,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out.exit_code, EXIT_FAILED);
+    assert_bounded_single_line(&out.line);
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::GetState, 300),
+            (CheckpointOp::Lock, 100),
+            (CheckpointOp::Lock, 200),
+            (CheckpointOp::Lock, 300),
+            (CheckpointOp::Checkpoint, 100),
+            (CheckpointOp::Checkpoint, 200),
+            (CheckpointOp::Checkpoint, 300),
+            (CheckpointOp::Restore, 200),
+            (CheckpointOp::Restore, 100),
+            (CheckpointOp::Unlock, 300),
+            (CheckpointOp::Unlock, 200),
+            (CheckpointOp::Unlock, 100),
+        ]
+    );
+    for pid in [100, 200, 300] {
+        assert_eq!(callee.current_state(pid), CuCheckpointState::Running);
+    }
+}
+
+#[test]
+fn quiesce_undo_failure_tries_remaining_processes_and_escalates_exit_code() {
+    let mut callee = ScriptedCallee::for_test(None);
+    callee
+        .hooks
+        .checkpoint_errors
+        .insert(200, CudaCheckpointError::NotSupported);
+    callee.hooks.unlock_errors.insert(
+        300,
+        CudaCheckpointError::DriverError {
+            code: CUDA_ERROR_UNKNOWN,
+            op: "cuCheckpointProcessUnlock",
+        },
+    );
+    let flag = AtomicBool::new(false);
+    let out = quiesce_with(
+        &[100, 200, 300],
+        true,
+        1000,
+        &mut callee,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out.exit_code, EXIT_FAILED);
+    assert!(out.line.contains("undo failed"), "line: {}", out.line);
+    assert_bounded_single_line(&out.line);
+    assert_eq!(callee.current_state(100), CuCheckpointState::Running);
+    assert_eq!(callee.current_state(200), CuCheckpointState::Running);
+    assert_eq!(callee.current_state(300), CuCheckpointState::Locked);
+
+    let mut callee2 = ScriptedCallee::for_test(None);
+    callee2
+        .hooks
+        .checkpoint_errors
+        .insert(200, CudaCheckpointError::NotSupported);
+    callee2.hooks.restore_errors.insert(
+        100,
+        CudaCheckpointError::DriverError {
+            code: CUDA_ERROR_UNKNOWN,
+            op: "cuCheckpointProcessRestore",
+        },
+    );
+    let out2 = quiesce_with(
+        &[100, 200, 300],
+        true,
+        1000,
+        &mut callee2,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out2.exit_code, EXIT_FAILED);
+    assert!(out2.line.contains("undo failed"), "line: {}", out2.line);
+    assert_eq!(callee2.current_state(100), CuCheckpointState::Checkpointed);
+    assert_eq!(callee2.current_state(200), CuCheckpointState::Running);
+    assert_eq!(callee2.current_state(300), CuCheckpointState::Running);
+}
+
+#[test]
+fn quiesce_signal_interrupt_undoes_and_exits_failed() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut callee = ScriptedCallee::for_test(None);
+    callee.hooks.interrupt_on = Some((CheckpointOp::Checkpoint, 100, Arc::clone(&flag)));
+
+    let out = quiesce_with(
+        &[100, 200],
+        true,
+        1000,
+        &mut callee,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out.exit_code, EXIT_FAILED);
+    assert!(out.line.contains("interrupted"), "line: {}", out.line);
+    assert_bounded_single_line(&out.line);
+    assert_eq!(callee.current_state(100), CuCheckpointState::Running);
+    assert_eq!(callee.current_state(200), CuCheckpointState::Running);
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::Lock, 100),
+            (CheckpointOp::Lock, 200),
+            (CheckpointOp::Checkpoint, 100),
+            (CheckpointOp::Restore, 100),
+            (CheckpointOp::Unlock, 200),
+            (CheckpointOp::Unlock, 100),
+        ]
+    );
+}
+
+#[test]
+fn quiesce_covers_unexpected_state_and_api_not_supported() {
+    let flag = AtomicBool::new(false);
+
+    let mut locked = ScriptedCallee::for_test(None);
+    locked.states.insert(100, CuCheckpointState::Locked);
+    let out_locked = quiesce_with(
+        &[100],
+        true,
+        1000,
+        &mut locked,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out_locked.exit_code, EXIT_FAILED);
+    assert_bounded_single_line(&out_locked.line);
+    assert!(
+        !locked
+            .hooks
+            .ops
+            .iter()
+            .any(|(op, _)| *op == CheckpointOp::Lock)
+    );
+
+    let mut ns = ScriptedCallee::for_test(None);
+    ns.hooks.get_state_errors.insert(
+        100,
+        CudaCheckpointError::LibraryUnavailable("no libcuda".into()),
+    );
+    let out_ns = quiesce_with(
+        &[100],
+        true,
+        1000,
+        &mut ns,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out_ns.exit_code, EXIT_NOT_SUPPORTED);
+    assert_bounded_single_line(&out_ns.line);
+
+    let mut ckpt_ns = ScriptedCallee::for_test(None);
+    ckpt_ns
+        .hooks
+        .checkpoint_errors
+        .insert(200, CudaCheckpointError::NotSupported);
+    let out_ckpt_ns = quiesce_with(
+        &[100, 200],
+        true,
+        1000,
+        &mut ckpt_ns,
+        |_| Ok(PLAIN_MAPS.into()),
+        |_| true,
+        &flag,
+    );
+    assert_eq!(out_ckpt_ns.exit_code, EXIT_NOT_SUPPORTED);
+    assert_bounded_single_line(&out_ckpt_ns.line);
+    assert_eq!(ckpt_ns.current_state(100), CuCheckpointState::Running);
+    assert_eq!(ckpt_ns.current_state(200), CuCheckpointState::Running);
+}
+
+#[test]
+fn resume_restores_only_checkpointed_and_unlocks_locked_and_skips_running() {
+    let mut callee = ScriptedCallee::for_test(None);
+    callee.states.insert(100, CuCheckpointState::Checkpointed);
+    callee.states.insert(200, CuCheckpointState::Locked);
+    callee.states.insert(300, CuCheckpointState::Running);
+
+    let out = resume_with(&[300, 200, 100], true, &[], &mut callee, |_| true);
+    assert_eq!(out.exit_code, EXIT_OK);
+    assert_bounded_single_line(&out.line);
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::GetState, 300),
+            (CheckpointOp::Restore, 100),
+            (CheckpointOp::Unlock, 100),
+            (CheckpointOp::Unlock, 200),
+        ]
+    );
+    for pid in [100, 200, 300] {
+        assert_eq!(callee.current_state(pid), CuCheckpointState::Running);
+    }
+}
+
+#[test]
+fn resume_covers_zero_failed_and_not_supported_exit_codes() {
+    let mut callee = ScriptedCallee::for_test(None);
+    assert_eq!(
+        resume_with(&[], false, &[], &mut callee, |_| true).exit_code,
+        EXIT_OK
+    );
+
+    callee.states.insert(100, CuCheckpointState::Checkpointed);
+    callee.states.insert(200, CuCheckpointState::Locked);
+    callee.hooks.restore_errors.insert(
+        100,
+        CudaCheckpointError::DriverError {
+            code: CUDA_ERROR_UNKNOWN,
+            op: "cuCheckpointProcessRestore",
+        },
+    );
+    let failed = resume_with(&[100, 200], true, &[], &mut callee, |_| true);
+    assert_eq!(failed.exit_code, EXIT_FAILED);
+    assert_bounded_single_line(&failed.line);
+    assert_eq!(callee.current_state(200), CuCheckpointState::Running);
+
+    let mut ns = ScriptedCallee::for_test(None);
+    ns.hooks
+        .get_state_errors
+        .insert(100, CudaCheckpointError::NotSupported);
+    let out_ns = resume_with(&[100], true, &[], &mut ns, |_| true);
+    assert_eq!(out_ns.exit_code, EXIT_NOT_SUPPORTED);
+    assert_bounded_single_line(&out_ns.line);
+}
+
+#[test]
+fn cli_and_map_parsing_valid_and_malformed_inputs() {
+    assert_eq!(parse_args(["--help"]).unwrap(), Command::Help);
+    assert_eq!(parse_args(["quiesce", "--help"]).unwrap(), Command::Help);
+    assert_eq!(
+        parse_args([
+            "quiesce",
+            "--timeout-ms",
+            "2500",
+            "--pid",
+            "20",
+            "--pid",
+            "10",
+            "--pid",
+            "20"
+        ])
+        .unwrap(),
+        Command::Quiesce {
+            timeout_ms: 2500,
+            pids: vec![10, 20],
+        }
+    );
+
+    let u1 = "GPU-00112233-4455-6677-8899-aabbccddeeff";
+    let u2 = "GPU-ffeeddcc-bbaa-9988-7766-554433221100";
+    let u3 = "11111111-2222-3333-4444-555555555555";
+    let u4 = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    let parsed = parse_args([
+        "resume",
+        "--map",
+        &format!("{u1}={u2}"),
+        "--map",
+        &format!("{u3}={u4}"),
+        "--pid",
+        "42",
+    ])
+    .unwrap();
+    assert_eq!(
+        parsed,
+        Command::Resume {
+            uuid_pairs: vec![
+                (
+                    [
+                        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+                        0xcc, 0xdd, 0xee, 0xff
+                    ],
+                    [
+                        0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44,
+                        0x33, 0x22, 0x11, 0x00
+                    ],
+                ),
+                (
+                    [
+                        0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55,
+                        0x55, 0x55, 0x55, 0x55
+                    ],
+                    [
+                        0xaa, 0xaa, 0xaa, 0xaa, 0xbb, 0xbb, 0xcc, 0xcc, 0xdd, 0xdd, 0xee, 0xee,
+                        0xee, 0xee, 0xee, 0xee
+                    ],
+                ),
+            ],
+            pids: vec![42],
+        }
+    );
+
+    for bad in [
+        vec![],
+        vec!["bogus"],
+        vec!["quiesce"],
+        vec!["quiesce", "--timeout-ms"],
+        vec!["quiesce", "--timeout-ms", "-1"],
+        vec!["quiesce", "--timeout-ms", "10", "--pid", "0"],
+        vec!["quiesce", "--timeout-ms", "10", "--pid", "-5"],
+        vec!["quiesce", "--timeout-ms", "10", "--unknown"],
+        vec!["resume", "--map"],
+        vec!["resume", "--map", u1],
+        vec!["resume", "--map", &format!("{u1}={u2}={u3}")],
+        vec!["resume", "--map", &format!("={u2}")],
+        vec!["resume", "--map", &format!("{u1}=")],
+        vec![
+            "resume",
+            "--map",
+            "MIG-00112233-4455-6677-8899-aabbccddeeff=GPU-00112233-4455-6677-8899-aabbccddeeff",
+        ],
+        vec![
+            "resume",
+            "--map",
+            "GPU-zzzzzzzz-4455-6677-8899-aabbccddeeff=GPU-00112233-4455-6677-8899-aabbccddeeff",
+        ],
+        vec![
+            "resume",
+            "--map",
+            "GPU-00112233445566778899aabbccddeeff=GPU-00112233-4455-6677-8899-aabbccddeeff",
+        ],
+        vec![
+            "resume",
+            "--map",
+            &format!("{u1}={u2}"),
+            "--map",
+            &format!("{u1}={u3}"),
+        ],
+        vec!["serve"],
+        vec!["serve", "--exit-on-op", "bogus", "--self-test"],
+    ] {
+        assert!(parse_args(&bad).is_err(), "expected error for {bad:?}");
+    }
+
+    let mut too_many = vec!["resume".to_owned()];
+    for i in 0..=MAX_UUID_PAIRS {
+        too_many.push("--map".to_owned());
+        too_many.push(format!(
+            "GPU-{i:08x}-0000-0000-0000-000000000000=GPU-{i:08x}-1111-1111-1111-111111111111"
+        ));
+    }
+    assert!(parse_args(&too_many).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = OsStr::from_bytes(b"bad\xff.sock");
+        let err = parse_args([OsStr::new("serve"), OsStr::new("--socket"), bad]).unwrap_err();
+        assert!(err.contains("non-UTF-8"), "unexpected err: {err}");
+    }
+
+    assert_eq!(run_cli(["bogus"]), EXIT_USAGE);
+    assert_eq!(run_cli(["--help"]), EXIT_OK);
+}
+
+#[test]
+fn cli_supports_version_equals_syntax_and_rejects_bool_values() {
+    assert!(USAGE.contains("-V, --version"));
+    for args in [
+        vec!["-V"],
+        vec!["--version"],
+        vec!["quiesce", "-V"],
+        vec!["quiesce", "--version"],
+        vec!["resume", "-V"],
+        vec!["resume", "--version"],
+        vec!["serve", "-V"],
+        vec!["serve", "--version"],
+    ] {
+        assert_eq!(
+            parse_args(&args).unwrap(),
+            Command::Version,
+            "args={args:?}"
+        );
+    }
+    assert_eq!(run_cli(["-V"]), EXIT_OK);
+    assert_eq!(run_cli(["--version"]), EXIT_OK);
+
+    assert_eq!(
+        parse_args(["quiesce", "--timeout-ms=2500", "--pid=20", "--pid=10"]).unwrap(),
+        Command::Quiesce {
+            timeout_ms: 2500,
+            pids: vec![10, 20],
+        }
+    );
+
+    let u1 = "GPU-00112233-4455-6677-8899-aabbccddeeff";
+    let u2 = "GPU-ffeeddcc-bbaa-9988-7766-554433221100";
+    assert_eq!(
+        parse_args(["resume", &format!("--map={u1}={u2}"), "--pid=42"]).unwrap(),
+        Command::Resume {
+            uuid_pairs: vec![(
+                parse_gpu_uuid_bytes(u1).unwrap(),
+                parse_gpu_uuid_bytes(u2).unwrap(),
+            )],
+            pids: vec![42],
+        }
+    );
+
+    match parse_args(["serve", "--socket=/tmp/ckpt.sock"]).unwrap() {
+        Command::Serve(ServeArgs::Socket { socket, .. }) => {
+            assert_eq!(socket, std::path::PathBuf::from("/tmp/ckpt.sock"));
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+
+    for bad in [
+        vec!["--help=1"],
+        vec!["--version=1"],
+        vec!["-h=1"],
+        vec!["-V=1"],
+        vec!["quiesce", "--help=1"],
+        vec!["quiesce", "--version=1"],
+        vec!["resume", "--help=1"],
+        vec!["resume", "--version=1"],
+        vec!["serve", "--self-test=true"],
+        vec!["serve", "--help=1"],
+        vec!["serve", "--version=1"],
+    ] {
+        assert!(
+            parse_args(&bad).is_err(),
+            "expected usage error for {bad:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[test]
+fn production_cli_omits_and_rejects_test_hooks_flags() {
+    for hidden in [
+        "--scripted",
+        "--once",
+        "--timeout-pid",
+        "--exit-on-op",
+        "--record-file",
+    ] {
+        assert!(
+            !USAGE.contains(hidden),
+            "production USAGE must not mention `{hidden}`:\n{USAGE}"
+        );
+    }
+    for bad in [
+        vec!["serve", "--socket", "/tmp/x", "--scripted"],
+        vec!["serve", "--socket=/tmp/x", "--once"],
+        vec!["serve", "--socket", "/tmp/x", "--timeout-pid", "1"],
+        vec!["serve", "--socket", "/tmp/x", "--timeout-pid=1"],
+        vec!["serve", "--socket", "/tmp/x", "--exit-on-op", "lock"],
+        vec!["serve", "--socket", "/tmp/x", "--exit-on-op=lock"],
+        vec!["serve", "--socket", "/tmp/x", "--record-file", "/tmp/r"],
+        vec!["serve", "--socket", "/tmp/x", "--record-file=/tmp/r"],
+    ] {
+        assert!(
+            parse_args(&bad).is_err(),
+            "production parser must reject {bad:?}"
+        );
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_hooks_cli_parses_fault_injection_flags_and_equals_syntax() {
+    for flag in [
+        "--scripted",
+        "--once",
+        "--timeout-pid",
+        "--exit-on-op",
+        "--record-file",
+    ] {
+        assert!(
+            USAGE.contains(flag),
+            "test-hooks USAGE should mention `{flag}`:\n{USAGE}"
+        );
+    }
+    assert_eq!(
+        parse_args([
+            "serve",
+            "--socket=/tmp/ckpt.sock",
+            "--scripted",
+            "--once",
+            "--timeout-pid=7",
+            "--exit-on-op=lock",
+            "--record-file=/tmp/rec.log",
+        ])
+        .unwrap(),
+        Command::Serve(ServeArgs::Socket {
+            socket: std::path::PathBuf::from("/tmp/ckpt.sock"),
+            scripted: true,
+            once: true,
+            timeout_pid: Some(7),
+            exit_on_op: Some(CheckpointOp::Lock),
+            record_file: Some(std::path::PathBuf::from("/tmp/rec.log")),
+        })
+    );
+    for bad in [
+        vec!["serve", "--socket=/tmp/x", "--scripted=true"],
+        vec!["serve", "--socket=/tmp/x", "--once=1"],
+    ] {
+        assert!(
+            parse_args(&bad).is_err(),
+            "expected usage error for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn stdout_line_strips_all_control_characters_and_bounds_length() {
+    let dirty = "line1\nline2\r\n\x1b[31m\x07\x08\t\x7f\u{0085}end";
+    let formatted = format_bounded_line(dirty);
+    assert_bounded_single_line(&formatted);
+    assert_eq!(formatted, "line1 line2   [31m     end");
+
+    let huge = "é".repeat(500);
+    let truncated = format_bounded_line(&huge);
+    assert_bounded_single_line(&truncated);
+    assert!(truncated.ends_with("..."));
+}
+
+#[test]
+fn panic_boundary_emits_bounded_single_line_and_exits_failed() {
+    let mut out_str = None;
+    let code1 = run_catching_panics(
+        || panic!("boom\nline2\x1b[31m"),
+        |o| {
+            out_str = Some(o.clone());
+            o.exit_code
+        },
+    );
+    assert_eq!(code1, EXIT_FAILED);
+    let o1 = out_str.unwrap();
+    assert_bounded_single_line(&o1.line);
+    assert!(o1.line.starts_with("failed: internal panic: "));
+    assert!(o1.line.contains("boom line2"));
+
+    let mut out_fmt = None;
+    let code2 = run_catching_panics(
+        || panic!("code={}", 99),
+        |o| {
+            out_fmt = Some(o.clone());
+            o.exit_code
+        },
+    );
+    assert_eq!(code2, EXIT_FAILED);
+    assert_bounded_single_line(&out_fmt.unwrap().line);
+
+    let mut out_any = None;
+    let code3 = run_catching_panics(
+        || panic::panic_any(42usize),
+        |o| {
+            out_any = Some(o.clone());
+            o.exit_code
+        },
+    );
+    assert_eq!(code3, EXIT_FAILED);
+    assert_bounded_single_line(&out_any.unwrap().line);
+}
+
+fn driver_err(op: &'static str) -> CudaCheckpointError {
+    CudaCheckpointError::DriverError {
+        code: CUDA_ERROR_UNKNOWN,
+        op,
+    }
+}
+
+fn run_quiesce_panic(callee: &mut ScriptedCallee, pids: &[i32], flag: &AtomicBool) -> String {
+    let mut out = None;
+    let code = run_catching_panics(
+        panic::AssertUnwindSafe(|| {
+            quiesce_with(
+                pids,
+                true,
+                1000,
+                callee,
+                |_| Ok(PLAIN_MAPS.into()),
+                |_| true,
+                flag,
+            )
+            .exit_code
+        }),
+        |o| {
+            out = Some(o.clone());
+            o.exit_code
+        },
+    );
+    assert_eq!(code, EXIT_FAILED);
+    let o = out.expect("expected panic outcome");
+    assert_bounded_single_line(&o.line);
+    o.line
+}
+
+fn run_test_subprocess(test_name: &str, env_var: &str) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(env_var, "1")
+        .output()
+        .expect("spawn test subprocess")
+}
+
+#[cfg(unix)]
+struct TestDir(PathBuf);
+
+#[cfg(unix)]
+impl TestDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn quiesce_panic_during_checkpoint_undoes_and_reports_status() {
+    let flag = AtomicBool::new(false);
+
+    let mut callee = ScriptedCallee::for_test(None);
+    callee
+        .hooks
+        .panic_on
+        .push((CheckpointOp::Checkpoint, 200, "ckpt-boom".into()));
+    let line = run_quiesce_panic(&mut callee, &[100, 200, 300], &flag);
+    assert!(
+        line.starts_with("failed: internal panic; undo ok: "),
+        "{line}"
+    );
+    assert_eq!(
+        callee.hooks.ops,
+        vec![
+            (CheckpointOp::GetState, 100),
+            (CheckpointOp::GetState, 200),
+            (CheckpointOp::GetState, 300),
+            (CheckpointOp::Lock, 100),
+            (CheckpointOp::Lock, 200),
+            (CheckpointOp::Lock, 300),
+            (CheckpointOp::Checkpoint, 100),
+            (CheckpointOp::Checkpoint, 200),
+            (CheckpointOp::Restore, 100),
+            (CheckpointOp::Unlock, 300),
+            (CheckpointOp::Unlock, 200),
+            (CheckpointOp::Unlock, 100),
+        ]
+    );
+    for pid in [100, 200, 300] {
+        assert_eq!(callee.current_state(pid), CuCheckpointState::Running);
+    }
+
+    let mut callee2 = ScriptedCallee::for_test(None);
+    callee2
+        .hooks
+        .panic_on
+        .push((CheckpointOp::Checkpoint, 200, "ckpt-boom".into()));
+    callee2
+        .hooks
+        .unlock_errors
+        .insert(300, driver_err("cuCheckpointProcessUnlock"));
+    let line2 = run_quiesce_panic(&mut callee2, &[100, 200, 300], &flag);
+    assert!(
+        line2.starts_with("failed: internal panic; undo failed: "),
+        "{line2}"
+    );
+    assert_eq!(callee2.current_state(100), CuCheckpointState::Running);
+    assert_eq!(callee2.current_state(200), CuCheckpointState::Running);
+    assert_eq!(callee2.current_state(300), CuCheckpointState::Locked);
+}
+
+#[test]
+fn quiesce_panic_undo_status_survives_long_message_and_error_list() {
+    let flag = AtomicBool::new(false);
+    let long_msg = "x".repeat(300);
+
+    for (fail_unlock, expected_status) in [(false, "undo ok"), (true, "undo failed")] {
+        let mut callee = ScriptedCallee::for_test(None);
+        callee
+            .hooks
+            .panic_on
+            .push((CheckpointOp::Checkpoint, 200, long_msg.clone()));
+        if fail_unlock {
+            callee
+                .hooks
+                .unlock_errors
+                .insert(300, driver_err("cuCheckpointProcessUnlock"));
+        }
+        let line = run_quiesce_panic(&mut callee, &[100, 200, 300], &flag);
+        assert!(
+            line.contains(expected_status) && line.ends_with("..."),
+            "{line}"
+        );
+    }
+
+    let pids: Vec<i32> = (100..110).collect();
+    let mut callee_many = ScriptedCallee::for_test(None);
+    callee_many
+        .hooks
+        .panic_on
+        .push((CheckpointOp::Checkpoint, 109, "boom".into()));
+    for &pid in &pids {
+        callee_many
+            .hooks
+            .unlock_errors
+            .insert(pid, driver_err("cuCheckpointProcessUnlock"));
+    }
+    let line_many = run_quiesce_panic(&mut callee_many, &pids, &flag);
+    assert!(
+        line_many.starts_with("failed: internal panic; undo failed: ")
+            && line_many.ends_with("..."),
+        "{line_many}"
+    );
+}
+
+#[test]
+fn quiesce_panic_during_undo_reports_undo_failed_without_abort() {
+    let pids = [100, 200, 300];
+    let flag = AtomicBool::new(false);
+
+    for (undo_op, undo_pid, fail_pid, interrupt_pid, expected_undo, stuck_state) in [
+        (
+            CheckpointOp::Unlock,
+            300,
+            200,
+            100,
+            "pid 300 unlock: panic during undo",
+            CuCheckpointState::Locked,
+        ),
+        (
+            CheckpointOp::Restore,
+            200,
+            300,
+            200,
+            "pid 200 restore: panic during undo",
+            CuCheckpointState::Checkpointed,
+        ),
+    ] {
+        let check_states = |callee: &ScriptedCallee| {
+            for pid in pids {
+                let expected = if pid == undo_pid {
+                    stuck_state
+                } else {
+                    CuCheckpointState::Running
+                };
+                assert_eq!(callee.current_state(pid), expected, "pid {pid}");
+            }
+            if undo_op == CheckpointOp::Restore {
+                assert!(callee.hooks.ops.contains(&(CheckpointOp::Restore, 100)));
+                assert!(!callee.hooks.ops.contains(&(CheckpointOp::Unlock, undo_pid)));
+            }
+        };
+
+        let mut callee_drop = ScriptedCallee::for_test(None);
+        callee_drop.hooks.panic_on = vec![
+            (CheckpointOp::Checkpoint, fail_pid, "ckpt-boom".into()),
+            (undo_op, undo_pid, "undo-boom".into()),
+        ];
+        let line_drop = run_quiesce_panic(&mut callee_drop, &pids, &flag);
+        assert_eq!(
+            line_drop,
+            format!("failed: internal panic; undo failed: {expected_undo}: ckpt-boom")
+        );
+        check_states(&callee_drop);
+
+        let err = driver_err("cuCheckpointProcessCheckpoint");
+        let mut callee_op = ScriptedCallee::for_test(None);
+        callee_op
+            .hooks
+            .checkpoint_errors
+            .insert(fail_pid, err.clone());
+        callee_op
+            .hooks
+            .panic_on
+            .push((undo_op, undo_pid, "undo-boom".into()));
+        let out_op = quiesce_with(
+            &pids,
+            true,
+            1000,
+            &mut callee_op,
+            |_| Ok(PLAIN_MAPS.into()),
+            |_| true,
+            &flag,
+        );
+        assert_eq!(out_op.exit_code, EXIT_FAILED);
+        assert_bounded_single_line(&out_op.line);
+        assert_eq!(
+            out_op.line,
+            format!("failed: pid {fail_pid} checkpoint: {err}; undo failed: {expected_undo}")
+        );
+        check_states(&callee_op);
+
+        let sig_flag = Arc::new(AtomicBool::new(false));
+        let mut callee_fail = ScriptedCallee::for_test(None);
+        callee_fail.hooks.interrupt_on = Some((
+            CheckpointOp::Checkpoint,
+            interrupt_pid,
+            Arc::clone(&sig_flag),
+        ));
+        callee_fail
+            .hooks
+            .panic_on
+            .push((undo_op, undo_pid, "undo-boom".into()));
+        let out_fail = quiesce_with(
+            &pids,
+            true,
+            1000,
+            &mut callee_fail,
+            |_| Ok(PLAIN_MAPS.into()),
+            |_| true,
+            &sig_flag,
+        );
+        assert_eq!(out_fail.exit_code, EXIT_FAILED);
+        assert_bounded_single_line(&out_fail.line);
+        assert_eq!(
+            out_fail.line,
+            format!("failed: interrupted by signal; undo failed: {expected_undo}")
+        );
+        check_states(&callee_fail);
+    }
+}
+
+#[test]
+fn panic_hook_preserves_original_location_when_undo_panics() {
+    const CHILD_ENV: &str = "RVISOR_TEST_PANIC_UNDO_LOC_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        use std::sync::atomic::AtomicU32;
+        install_quiet_panic_hook();
+        let flag = AtomicBool::new(false);
+        let mut callee = ScriptedCallee::for_test(None);
+        callee
+            .hooks
+            .panic_on
+            .push((CheckpointOp::Unlock, 200, "undo-boom".into()));
+        let panic_line = AtomicU32::new(0);
+        let mut reads = 0usize;
+        let code = run_catching_panics(
+            panic::AssertUnwindSafe(|| {
+                quiesce_with(
+                    &[100, 200],
+                    true,
+                    1000,
+                    &mut callee,
+                    |_| {
+                        reads += 1;
+                        if reads == 3 {
+                            panic_line.store(line!() + 1, Ordering::Relaxed);
+                            panic!("orig-boom");
+                        }
+                        Ok(PLAIN_MAPS.into())
+                    },
+                    |_| true,
+                    &flag,
+                )
+                .exit_code
+            }),
+            |o| {
+                let expected = format!(
+                    "failed: internal panic; undo failed: pid 200 unlock: panic during undo: tests.rs:{}: orig-boom",
+                    panic_line.load(Ordering::Relaxed)
+                );
+                assert_eq!(o.line, expected);
+                emit_outcome(o)
+            },
+        );
+        assert_eq!(callee.current_state(100), CuCheckpointState::Running);
+        assert_eq!(callee.current_state(200), CuCheckpointState::Locked);
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        std::process::exit(code);
+    }
+
+    let out = run_test_subprocess(
+        "checkpoint_helper::tests::panic_hook_preserves_original_location_when_undo_panics",
+        CHILD_ENV,
+    );
+    assert_eq!(out.status.code(), Some(EXIT_FAILED));
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let line = stdout
+        .lines()
+        .find(|l| {
+            l.starts_with(
+                "failed: internal panic; undo failed: pid 200 unlock: panic during undo: tests.rs:",
+            )
+        })
+        .unwrap_or_else(|| panic!("missing panic outcome line in stdout:\n{stdout}"));
+    assert_bounded_single_line(line);
+    assert!(line.ends_with(": orig-boom"), "unexpected line {line:?}");
+}
+
+#[test]
+fn panic_hook_records_location_and_silences_stderr() {
+    const CHILD_ENV: &str = "RVISOR_TEST_PANIC_LOC_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        use std::sync::atomic::AtomicU32;
+        let init = run_main(["quiesce", "--timeout-ms", "1000", "--pid", "2147483647"]);
+        assert!(
+            init == EXIT_FAILED || init == EXIT_NOT_SUPPORTED,
+            "unexpected quiesce exit code {init}"
+        );
+        let panic_line = AtomicU32::new(0);
+        let code = run_catching_panics(
+            || {
+                panic_line.store(line!() + 1, Ordering::Relaxed);
+                panic!("loc-boom");
+            },
+            |o| {
+                let expected = format!(
+                    "failed: internal panic: tests.rs:{}: loc-boom",
+                    panic_line.load(Ordering::Relaxed)
+                );
+                assert_eq!(o.line, expected);
+                emit_outcome(o)
+            },
+        );
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        std::process::exit(code);
+    }
+
+    let out = run_test_subprocess(
+        "checkpoint_helper::tests::panic_hook_records_location_and_silences_stderr",
+        CHILD_ENV,
+    );
+    assert_eq!(out.status.code(), Some(EXIT_FAILED));
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("failed: internal panic: "))
+        .unwrap_or_else(|| panic!("missing panic outcome line in stdout:\n{stdout}"));
+    assert_bounded_single_line(line);
+    assert!(!line.contains('/'), "path leaked in {line:?}");
+    assert!(line.ends_with(": loc-boom"), "unexpected line {line:?}");
+}
+
+#[cfg(all(unix, feature = "test-hooks"))]
+#[test]
+fn serve_keeps_stderr_on_panic() {
+    const CHILD_ENV: &str = "RVISOR_TEST_SERVE_PANIC_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let dir = TestDir::new("rvisor-gpu-ckpt-serve-panic");
+        let sock = dir.0.join("serve.sock");
+        let client_sock = sock.clone();
+        let client = thread::spawn(move || {
+            for _ in 0..200 {
+                if let Ok(mut s) = UnixStream::connect(&client_sock) {
+                    let bytes = Request {
+                        seq: 1,
+                        pid: 77,
+                        kind: RequestKind::GetState,
+                    }
+                    .encode()
+                    .unwrap();
+                    let _ = s.write_all(&bytes);
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        PANIC_NEXT_OP.store(true, Ordering::Release);
+        let panicked = panic::catch_unwind(|| {
+            run_main([
+                OsStr::new("serve"),
+                OsStr::new("--socket"),
+                sock.as_os_str(),
+                OsStr::new("--scripted"),
+                OsStr::new("--once"),
+            ])
+        })
+        .is_err();
+        let _ = client.join();
+        drop(dir);
+        assert!(panicked, "expected run_serve to unwind on panic");
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        std::process::exit(0);
+    }
+
+    let out = run_test_subprocess(
+        "checkpoint_helper::tests::serve_keeps_stderr_on_panic",
+        CHILD_ENV,
+    );
+    assert!(
+        out.status.success(),
+        "child failed: status={:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("READY"),
+        "missing READY on stdout: {stdout:?}"
+    );
+    assert!(!stdout.contains("failed: internal panic"));
+    assert!(
+        stderr.contains("serve-scripted-panic"),
+        "missing panic on stderr: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("tests.rs:"),
+        "missing file:line on stderr: {stderr:?}"
+    );
+}
+
+#[test]
+fn scripted_callee_serve_mode_does_not_accumulate_history() {
+    let mut callee = ScriptedCallee::new(None, None, None);
+    callee.get_state(77).unwrap();
+    callee.lock(77, 1000).unwrap();
+    callee.checkpoint(77).unwrap();
+    callee.restore(77, &[([1u8; 16], [2u8; 16])]).unwrap();
+    callee.unlock(77).unwrap();
+    assert!(callee.hooks.ops.is_empty());
+    assert!(callee.recorded_remaps.is_empty());
+    assert!(callee.states.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn proc_discovery_and_serve_self_test() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new("rvisor-gpu-ckpt-proc");
+    let proc = &dir.0;
+
+    fs::create_dir_all(proc.join("10/fd")).unwrap();
+    symlink("/dev/nvidiactl", proc.join("10/fd/3")).unwrap();
+
+    fs::create_dir_all(proc.join("20/fd")).unwrap();
+    symlink("/dev/null", proc.join("20/fd/3")).unwrap();
+    fs::write(proc.join("20/maps"), PLAIN_MAPS).unwrap();
+
+    fs::create_dir_all(proc.join("30/fd")).unwrap();
+    symlink("/dev/nvidia0", proc.join("30/fd/4")).unwrap();
+
+    fs::create_dir_all(proc.join("40/fd")).unwrap();
+    symlink("/dev/null", proc.join("40/fd/0")).unwrap();
+    fs::write(
+        proc.join("40/maps"),
+        "00400000-00401000 r--p 0 00:01 1 /bin/sh\n",
+    )
+    .unwrap();
+
+    assert_eq!(discover_nvidia_pids(proc, 30, false), vec![10]);
+    assert_eq!(discover_nvidia_pids(proc, 999, false), vec![10, 30]);
+    assert_eq!(discover_nvidia_pids(proc, 999, true), vec![10, 20, 30]);
+
+    run_serve_self_test().unwrap();
+}

@@ -76,6 +76,8 @@ fn callee_binary() -> &'static Path {
                     "--quiet",
                     "-p",
                     "rvisor-warden-gpuio",
+                    "--features",
+                    "test-hooks",
                     "--bin",
                     "rvisor-gpu-checkpoint",
                     "--message-format=json",

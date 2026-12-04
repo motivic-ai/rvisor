@@ -593,17 +593,54 @@ pub fn decode_gpu_uuid_binary(buf: &[u8; GPU_UUID_PARAMS_SIZE]) -> Option<[u8; 1
     uuid_reply_bytes(buf)?.try_into().ok()
 }
 
+/// Parses a canonical 8-4-4-4-12 hexadecimal GPU UUID into its 16 raw bytes.
+///
+/// When `require_gpu_prefix` is `true`, `text` must begin with `"GPU-"`;
+/// when `false`, a leading `"GPU-"` prefix is optional.
+pub(crate) fn parse_gpu_uuid(text: &str, require_gpu_prefix: bool) -> Option<[u8; 16]> {
+    let body = if require_gpu_prefix {
+        text.strip_prefix("GPU-")?
+    } else {
+        text.strip_prefix("GPU-").unwrap_or(text)
+    };
+    let raw = body.as_bytes();
+    if raw.len() != 36 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let mut out_idx = 0usize;
+    let mut i = 0usize;
+    while i < 36 {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if raw[i] != b'-' {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        let hi = hex_nibble(raw[i])?;
+        let lo = hex_nibble(raw[i + 1])?;
+        out[out_idx] = (hi << 4) | lo;
+        out_idx += 1;
+        i += 2;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub fn decode_gpu_uuid_ascii(buf: &[u8; GPU_UUID_PARAMS_SIZE]) -> Option<&str> {
     let bytes = uuid_reply_bytes(buf)?;
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     let uuid = std::str::from_utf8(bytes).ok()?;
-    let digits = uuid.strip_prefix("GPU-")?.as_bytes();
-    (digits.len() == 36
-        && digits.iter().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => *b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        }))
-    .then_some(uuid)
+    parse_gpu_uuid(uuid, true).map(|_| uuid)
 }
 
 /// Fills `dst`, one of [`GPU_INFO_V2_SIZES`] long, with a request for the MIG mode alone.

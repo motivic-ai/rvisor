@@ -1,32 +1,26 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-struct Reaped(Child);
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
+use rvisor_protocol::BINARY_VERSION_TAG;
 use rvisor_warden_gpuio::checkpoint_helper::{EXIT_OK, EXIT_USAGE, MAX_STDOUT_LINE_BYTES};
 
 #[cfg(unix)]
 use rvisor_warden_gpuio::checkpoint_caller::{
-    FRAME_HEADER_LEN, FrameHeader, Request, RequestKind, Response, ResponseBody,
+    CudaCheckpointCallee, FRAME_HEADER_LEN, FrameHeader, Request, RequestKind, Response,
+    ResponseBody, serve,
 };
 #[cfg(unix)]
-use rvisor_warden_gpuio::cuda_checkpoint::CuCheckpointState;
+use rvisor_warden_gpuio::cuda_checkpoint::{CuCheckpointState, CudaCheckpointError};
 #[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::thread;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -53,7 +47,7 @@ fn bin() -> &'static str {
 }
 
 #[test]
-fn help_lists_subcommands_and_exit_codes() {
+fn help_and_version_flags() {
     let out = Command::new(bin())
         .arg("--help")
         .output()
@@ -61,11 +55,78 @@ fn help_lists_subcommands_and_exit_codes() {
     assert_eq!(out.status.code(), Some(EXIT_OK));
     let text = String::from_utf8(out.stdout).expect("utf8 help");
     for needle in [
-        "quiesce", "resume", "serve", "0  ", "1  ", "2  ", "3  ", "4  ",
+        "quiesce",
+        "resume",
+        "serve",
+        "-V, --version",
+        "0  ",
+        "1  ",
+        "2  ",
+        "3  ",
+        "4  ",
     ] {
         assert!(text.contains(needle), "help missing `{needle}`:\n{text}");
     }
     assert!(out.stderr.is_empty(), "unexpected stderr");
+
+    for flag in ["-V", "--version"] {
+        let ver = Command::new(bin())
+            .arg(flag)
+            .output()
+            .expect("run version flag");
+        assert_eq!(ver.status.code(), Some(EXIT_OK), "flag={flag}");
+        assert!(ver.stderr.is_empty(), "unexpected stderr for {flag}");
+        assert_eq!(
+            String::from_utf8(ver.stdout).expect("utf8 version"),
+            format!("rvisor-gpu-checkpoint {BINARY_VERSION_TAG}\n")
+        );
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[test]
+fn production_binary_omits_and_rejects_test_hooks_flags() {
+    let help = Command::new(bin())
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert_eq!(help.status.code(), Some(EXIT_OK));
+    let text = String::from_utf8(help.stdout).expect("utf8 help");
+    for hidden in [
+        "--scripted",
+        "--once",
+        "--timeout-pid",
+        "--exit-on-op",
+        "--record-file",
+    ] {
+        assert!(
+            !text.contains(hidden),
+            "production --help must omit `{hidden}`:\n{text}"
+        );
+    }
+
+    for args in [
+        vec!["serve", "--socket", "/tmp/x", "--scripted"],
+        vec!["serve", "--socket", "/tmp/x", "--once"],
+        vec!["serve", "--socket", "/tmp/x", "--timeout-pid", "1"],
+        vec!["serve", "--socket", "/tmp/x", "--exit-on-op", "lock"],
+        vec!["serve", "--socket", "/tmp/x", "--record-file", "/tmp/r"],
+    ] {
+        let out = Command::new(bin())
+            .args(&args)
+            .output()
+            .expect("run rejected test-hook flag");
+        assert_eq!(
+            out.status.code(),
+            Some(EXIT_USAGE),
+            "production binary must reject {args:?}"
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "args={args:?} wrote to stderr: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]
@@ -135,8 +196,6 @@ fn non_utf8_argument_exits_usage_with_single_line() {
             OsStr::new("serve").to_os_string(),
             OsStr::new("--socket").to_os_string(),
             bad_sock,
-            OsStr::new("--scripted").to_os_string(),
-            OsStr::new("--once").to_os_string(),
         ],
     ] {
         let out = Command::new(bin())
@@ -166,8 +225,42 @@ fn non_utf8_argument_exits_usage_with_single_line() {
 }
 
 #[cfg(unix)]
+struct StubCallee;
+
+#[cfg(unix)]
+impl CudaCheckpointCallee for StubCallee {
+    fn get_state(&mut self, _pid: i32) -> Result<CuCheckpointState, CudaCheckpointError> {
+        Ok(CuCheckpointState::Running)
+    }
+
+    fn get_restore_tid(&mut self, pid: i32) -> Result<Option<u32>, CudaCheckpointError> {
+        Ok(Some((pid as u32).saturating_add(10_000).max(1)))
+    }
+
+    fn lock(&mut self, _pid: i32, _timeout_ms: u32) -> Result<(), CudaCheckpointError> {
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, _pid: i32) -> Result<(), CudaCheckpointError> {
+        Ok(())
+    }
+
+    fn restore(
+        &mut self,
+        _pid: i32,
+        _uuid_pairs: &[([u8; 16], [u8; 16])],
+    ) -> Result<(), CudaCheckpointError> {
+        Ok(())
+    }
+
+    fn unlock(&mut self, _pid: i32) -> Result<(), CudaCheckpointError> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 #[test]
-fn serve_self_test_and_scripted_once_socket() {
+fn serve_self_test_and_unix_socket_round_trip() {
     let self_test = Command::new(bin())
         .args(["serve", "--self-test"])
         .output()
@@ -176,22 +269,13 @@ fn serve_self_test_and_scripted_once_socket() {
 
     let dir = TempDir::new("ckpt-helper-serve");
     let sock = dir.0.join("ckpt.sock");
-    let mut child = Reaped(
-        Command::new(bin())
-            .args(["serve", "--socket"])
-            .arg(&sock)
-            .args(["--scripted", "--once"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn serve --scripted --once"),
-    );
-
-    let mut ready = String::new();
-    let stdout = child.0.stdout.take().expect("stdout");
-    BufReader::new(stdout).read_line(&mut ready).unwrap();
-    assert_eq!(ready.trim(), "READY");
+    let listener = UnixListener::bind(&sock).expect("bind unix socket");
+    let server = thread::spawn(move || {
+        let (mut reader, _) = listener.accept().expect("accept client");
+        let mut writer = reader.try_clone().expect("clone stream");
+        let mut callee = StubCallee;
+        serve(&mut reader, &mut writer, &mut callee).expect("serve rvgc");
+    });
 
     let mut stream = UnixStream::connect(&sock).expect("connect");
     let resp = send_and_recv(
@@ -205,6 +289,5 @@ fn serve_self_test_and_scripted_once_socket() {
     assert_eq!(resp.body, ResponseBody::State(CuCheckpointState::Running));
     drop(stream);
 
-    let status = child.0.wait().expect("wait serve child");
-    assert_eq!(status.code(), Some(EXIT_OK));
+    server.join().expect("join server thread");
 }
