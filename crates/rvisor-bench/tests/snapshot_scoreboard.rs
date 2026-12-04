@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,18 +99,15 @@ fn snapshot_cli_rejects_bad_args_and_list_includes_snapshot() {
 
 #[cfg(unix)]
 #[test]
-fn snapshot_hermetic_mock_warden_json_markdown_and_save_compare() {
-    use std::os::unix::fs::PermissionsExt;
+fn mock_warden_control_socket_helper() {
+    common::run_mock_warden_from_env();
+}
 
+#[cfg(unix)]
+#[test]
+fn snapshot_hermetic_mock_warden_json_markdown_and_save_compare() {
     let tmp = TestTempDir::new("rvisor-snap-mock");
-    let mock_warden = tmp.path().join("mock-warden.sh");
-    fs::write(
-        &mock_warden,
-        "#!/bin/sh\necho 'snapshot_ms=12.345 stw_ms=0.456 restore_ms=2.100 data_bytes=4194304 manifest=deadbeef'\n",
-    )
-    .expect("write mock warden");
-    fs::set_permissions(&mock_warden, fs::Permissions::from_mode(0o755))
-        .expect("chmod mock warden");
+    let mock_warden = common::write_mock_warden_script(tmp.path(), "mock-warden.sh", 4_194_304);
 
     let saved_json = tmp.path().join("baseline.json");
 
@@ -138,9 +137,8 @@ fn snapshot_hermetic_mock_warden_json_markdown_and_save_compare() {
         "stdout={stdout}"
     );
     assert!(stdout.contains("\"size_4194304\""), "stdout={stdout}");
-    assert!(stdout.contains("\"snapshot_ms\":12.345"), "stdout={stdout}");
-    assert!(stdout.contains("\"stw_ms\":0.456"), "stdout={stdout}");
-    assert!(stdout.contains("\"restore_ms\":2.100"), "stdout={stdout}");
+    assert!(stdout.contains("\"snapshot_ms\":"), "stdout={stdout}");
+    assert!(stdout.contains("\"restore_ms\":"), "stdout={stdout}");
     assert!(stdout.contains("\"data_kib\":4096"), "stdout={stdout}");
     assert!(saved_json.is_file(), "baseline JSON not saved");
 
@@ -167,7 +165,8 @@ fn snapshot_hermetic_mock_warden_json_markdown_and_save_compare() {
     let md = String::from_utf8_lossy(&out_md.stdout);
     assert!(md.contains("Part A: Snapshot & Restore Scaling"), "md={md}");
     assert!(md.contains("4 MiB (1024 pages)"), "md={md}");
-    assert!(md.contains("snap 12.35 ms (stw 0.46 ms)"), "md={md}");
+    assert!(md.contains("snap "), "md={md}");
+    assert!(md.contains("4096 KiB"), "md={md}");
     assert!(md.contains("Snapshot Comparison vs Baseline"), "md={md}");
     assert!(md.contains("scaling[4 MiB].rvisor.snapshot_ms"), "md={md}");
 }

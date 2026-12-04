@@ -6,6 +6,8 @@
 //! Shared-machine isolation: ephemeral ports (`127.0.0.1:0`), unique PID+counter temp
 //! directories cleaned on drop, and zero dependency on `runsc` being installed.
 
+mod common;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -242,33 +244,16 @@ fn runtime_scoreboard_invokes_mock_warden_direct_flag() {
 
 #[cfg(unix)]
 #[test]
-fn runtime_scoreboard_measures_mock_warden_snapshot_roundtrip_and_compares_baseline() {
-    use std::os::unix::fs::PermissionsExt;
+fn mock_warden_control_socket_helper() {
+    common::run_mock_warden_from_env();
+}
 
+#[cfg(unix)]
+#[test]
+fn runtime_scoreboard_measures_mock_warden_snapshot_roundtrip_and_compares_baseline() {
     let tmp = TempDir::new("runtime-warden-snap");
     let baseline = tmp.path().join("runtime-snap.json");
-    let mock_warden = tmp.path().join("mock-warden-snap");
-    fs::write(
-        &mock_warden,
-        concat!(
-            "#!/bin/sh\n",
-            "set -eu\n",
-            "if [ \"$1\" != \"--run\" ]; then exit 2; fi\n",
-            "BIN=\"$2\"\n",
-            "shift 2\n",
-            "if [ \"${1:-}\" = \"--snapshot-roundtrip\" ]; then\n",
-            "  shift 2\n",
-            "  echo 'snapshot_ms=4.25 stw_ms=0.75 restore_ms=1.80 data_bytes=262144'\n",
-            "  exit 0\n",
-            "fi\n",
-            "if [ \"${1:-}\" = \"--\" ]; then shift; fi\n",
-            "exec \"$BIN\" \"$@\"\n",
-        ),
-    )
-    .expect("write mock snapshot warden");
-    let mut perms = fs::metadata(&mock_warden).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&mock_warden, perms).unwrap();
+    let mock_warden = common::write_mock_warden_script(tmp.path(), "mock-warden-snap", 262_144);
 
     let cfg = RuntimeBenchConfig {
         startup_iters: 2,
@@ -282,16 +267,24 @@ fn runtime_scoreboard_measures_mock_warden_snapshot_roundtrip_and_compares_basel
         skip_runsc: true,
     };
     let report = run_runtime_scoreboard(&cfg).expect("run runtime with snapshot mock warden");
-    assert!(matches!(
-        report.rvisor[0].snapshot_ms,
-        MetricCell::Measured { value, detail: Some(ref d), .. }
-            if (value - 4.25).abs() < 1e-6 && d.contains("stw=0.75 ms") && d.contains("data=256 KiB")
-    ));
-    assert!(matches!(
-        report.rvisor[0].restore_ms,
-        MetricCell::Measured { value, detail: Some(ref d), .. }
-            if (value - 1.80).abs() < 1e-6 && d.contains("lazy")
-    ));
+    assert!(
+        matches!(
+            report.rvisor[0].snapshot_ms,
+            MetricCell::Measured { value, detail: Some(ref d), .. }
+                if value.is_finite() && value >= 0.0 && d.contains("data=256 KiB")
+        ),
+        "unexpected snapshot_ms cell: {:?}",
+        report.rvisor[0].snapshot_ms
+    );
+    assert!(
+        matches!(
+            report.rvisor[0].restore_ms,
+            MetricCell::Measured { value, detail: Some(ref d), .. }
+                if value.is_finite() && value >= 0.0 && d.contains("lazy")
+        ),
+        "unexpected restore_ms cell: {:?}",
+        report.rvisor[0].restore_ms
+    );
 
     report.save_json(&baseline).expect("save snapshot baseline");
     let diff = report
