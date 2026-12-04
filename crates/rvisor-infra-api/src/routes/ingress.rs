@@ -14,6 +14,7 @@ use crate::tenancy::AuthIdentity;
 
 use super::auth::{
     is_admin_identity, require_admin, require_authenticated, resolve_caller_tenant_id,
+    resolve_caller_tenant_id_allow_platform,
 };
 use super::create_parse::get_non_null;
 use super::parse_helpers::{
@@ -127,7 +128,7 @@ pub(crate) fn dispatch_ingress(
         return match req.method.as_str() {
             "POST" | "PUT" => handle_ingress_store_cert(req, auth, state),
             "GET" | "HEAD" => {
-                let tid = match resolve_caller_tenant_id(auth, req, None) {
+                let tid = match resolve_caller_tenant_id_allow_platform(auth, req) {
                     Ok(t) => t,
                     Err(resp) => return resp,
                 };
@@ -163,7 +164,7 @@ pub(crate) fn dispatch_ingress(
                 "cert_id must be a u64",
             );
         };
-        let tid = match resolve_caller_tenant_id(auth, req, None) {
+        let tid = match resolve_caller_tenant_id_allow_platform(auth, req) {
             Ok(t) => t,
             Err(resp) => return resp,
         };

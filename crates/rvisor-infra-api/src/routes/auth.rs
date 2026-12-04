@@ -185,11 +185,33 @@ pub(super) fn resolve_caller_tenant_id(
     }
 }
 
-pub(super) fn parse_tenant_id(raw: &str) -> Result<TenantId, String> {
-    let tid = raw
-        .trim()
+pub(super) fn resolve_caller_tenant_id_allow_platform(
+    auth: AuthIdentity,
+    req: &HttpRequest,
+) -> Result<TenantId, HttpResponse> {
+    match auth {
+        AuthIdentity::Tenant(tid) => Ok(tid),
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => match req.query_param("tenant_id") {
+            Some(raw) => parse_tenant_id_allow_zero(raw).map_err(|msg| {
+                HttpResponse::error(true, 400, "Bad Request", "invalid_tenant_id", &msg)
+            }),
+            None => Ok(DEFAULT_TENANT_ID),
+        },
+    }
+}
+
+fn parse_tenant_id_allow_zero(raw: &str) -> Result<TenantId, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid tenant_id `{raw}`"));
+    }
+    trimmed
         .parse::<u64>()
-        .map_err(|_| format!("invalid tenant_id `{raw}`"))?;
+        .map_err(|_| format!("invalid tenant_id `{raw}`"))
+}
+
+pub(super) fn parse_tenant_id(raw: &str) -> Result<TenantId, String> {
+    let tid = parse_tenant_id_allow_zero(raw)?;
     if tid == 0 {
         return Err("tenant_id must be non-zero".to_owned());
     }

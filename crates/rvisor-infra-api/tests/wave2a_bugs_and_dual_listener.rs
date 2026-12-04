@@ -157,6 +157,78 @@ fn malformed_tenant_id_query_returns_400_instead_of_silent_default() {
         "",
     );
     assert_eq!(bad_zero.status, 400, "body={}", bad_zero.body);
+
+    let bad_route_zero = http_send(
+        addr,
+        "GET",
+        "/v1/ingress/routes?tenant_id=0",
+        &[("Authorization", "Bearer admin-secret")],
+        "",
+    );
+    assert_eq!(bad_route_zero.status, 400, "body={}", bad_route_zero.body);
+
+    // Ingress certificate admin lookup routes allow `tenant_id=0`
+    // (`PLATFORM_WILDCARD_TENANT_ID`) while still rejecting malformed values.
+    let store_wild = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/certs",
+        &[
+            ("Authorization", "Bearer admin-secret"),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"cert_id":202,"is_wildcard":true,"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----","private_key":"secret-key-material"}"#,
+    );
+    assert_eq!(store_wild.status, 201, "body={}", store_wild.body);
+    assert!(
+        !store_wild.body.contains("private_key"),
+        "cert metadata must omit private_key: {}",
+        store_wild.body
+    );
+
+    let list_wild = http_send(
+        addr,
+        "GET",
+        "/v1/ingress/certs?tenant_id=0",
+        &[("Authorization", "Bearer admin-secret")],
+        "",
+    );
+    assert_eq!(list_wild.status, 200, "body={}", list_wild.body);
+    assert!(list_wild.body.contains("\"tenant_id\":0"));
+    assert!(list_wild.body.contains("\"cert_id\":202"));
+
+    let get_wild = http_send(
+        addr,
+        "GET",
+        "/v1/ingress/certs/202?tenant_id=0",
+        &[("Authorization", "Bearer admin-secret")],
+        "",
+    );
+    assert_eq!(get_wild.status, 200, "body={}", get_wild.body);
+    assert!(get_wild.body.contains("\"tenant_id\":0"));
+    assert!(get_wild.body.contains("\"is_wildcard\":true"));
+
+    let bad_cert_alpha = http_send(
+        addr,
+        "GET",
+        "/v1/ingress/certs?tenant_id=abc",
+        &[("Authorization", "Bearer admin-secret")],
+        "",
+    );
+    assert_eq!(bad_cert_alpha.status, 400, "body={}", bad_cert_alpha.body);
+
+    let bad_cert_get_alpha = http_send(
+        addr,
+        "GET",
+        "/v1/ingress/certs/202?tenant_id=abc",
+        &[("Authorization", "Bearer admin-secret")],
+        "",
+    );
+    assert_eq!(
+        bad_cert_get_alpha.status, 400,
+        "body={}",
+        bad_cert_get_alpha.body
+    );
 }
 
 #[test]
