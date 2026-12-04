@@ -176,10 +176,10 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
         ),
         "function" => println!(
             "USAGE:\n\
-             \x20 rvisor function create <name> [OPTIONS]\n\
+             \x20 rvisor function create <name> --queue-object-id <ID> [--image <REF>] [--max-concurrency <N>] [OPTIONS]\n\
              \x20 rvisor function ls [--tenant-id <N>] [--json]\n\
              \x20 rvisor function get <name> [--tenant-id <N>] [--json]\n\
-             \x20 rvisor function update <name> [OPTIONS]\n\
+             \x20 rvisor function update <name> [--expected-revision <N>] [--max-concurrency <N>] [OPTIONS]\n\
              \x20 rvisor function status <name> [--tenant-id <N>] [--json]\n\
              \x20 rvisor function rollback <name> --revision <N> [--tenant-id <N>] [--json]\n\
              \x20 rvisor function retire <name> --revision <N> [--tenant-id <N>] [--json]\n\
@@ -191,7 +191,11 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
         ),
         "cron" => println!(
             "USAGE:\n\
-             \x20 rvisor cron <create|ls|get|update|rm> [ARGS...]"
+             \x20 rvisor cron create <name> --schedule <EXPR> --target-function <FN> [OPTIONS]\n\
+             \x20 rvisor cron ls [--tenant-id <N>] [--json]\n\
+             \x20 rvisor cron get <name> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor cron update <name> [OPTIONS]\n\
+             \x20 rvisor cron rm <name> [--tenant-id <N>] [--json]"
         ),
         "domain" => println!(
             "USAGE:\n\

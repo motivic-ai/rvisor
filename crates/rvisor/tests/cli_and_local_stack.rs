@@ -1420,7 +1420,7 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
     assert!(String::from_utf8_lossy(&cloned_text.stdout).contains("job_id:"));
 
     // 3. Stop-mode snapshot transitions sandbox to `stopped`, then `resume` restores same job_id.
-    let stop = ["--json", "snapshot", &job_id, "--mode", "stop"];
+    let stop = ["--json", "snapshot", "create", &job_id, "--mode", "stop"];
     let snap_stop = run_cli(&url, None, &stop);
     assert!(
         snap_stop.status.success(),

@@ -115,6 +115,10 @@ pub(crate) fn parse_create_args(
 ) -> Result<Option<CreateSandboxRequest>, CliExit> {
     let mut req = CreateSandboxRequest::new();
     let mut cf = CreateConstraintFlags::default();
+    let mut cpu_set_by_uniform = false;
+    let mut cpu_set_by_vcpus = false;
+    let mut mem_set_by_uniform = false;
+    let mut mem_set_by_ram = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -168,13 +172,23 @@ pub(crate) fn parse_create_args(
                     Some(parse_preemption_outcome(&raw).map_err(CliExit::from_sdk)?);
             }
             "--cpu" => {
+                if cpu_set_by_vcpus {
+                    return Err(CliExit::usage("cannot specify both `--cpu` and `--vcpus`"));
+                }
                 let raw = next_value(args, &mut i, "--cpu")?;
                 cf.vcpus_millis = Some(parse_cpu_millis(&raw, "--cpu")?);
+                cpu_set_by_uniform = true;
                 cf.any_set = true;
             }
             "--memory" => {
+                if mem_set_by_ram {
+                    return Err(CliExit::usage(
+                        "cannot specify both `--memory` and `--ram-mib`",
+                    ));
+                }
                 let raw = next_value(args, &mut i, "--memory")?;
                 cf.ram_mib = Some(u64::from(parse_size_mib(&raw, "--memory")?));
+                mem_set_by_uniform = true;
                 cf.any_set = true;
             }
             "--disk" => {
@@ -244,8 +258,12 @@ pub(crate) fn parse_create_args(
                 cf.any_set = true;
             }
             "--vcpus" => {
+                if cpu_set_by_uniform {
+                    return Err(CliExit::usage("cannot specify both `--cpu` and `--vcpus`"));
+                }
                 let raw = next_value(args, &mut i, "--vcpus")?;
                 cf.vcpus_millis = Some(parse_vcpus_millis(&raw, "--vcpus")?);
+                cpu_set_by_vcpus = true;
                 cf.any_set = true;
             }
             "--vcpus-limit" => {
@@ -254,8 +272,14 @@ pub(crate) fn parse_create_args(
                 cf.any_set = true;
             }
             "--ram-mib" => {
+                if mem_set_by_uniform {
+                    return Err(CliExit::usage(
+                        "cannot specify both `--memory` and `--ram-mib`",
+                    ));
+                }
                 let raw = next_value(args, &mut i, "--ram-mib")?;
                 cf.ram_mib = Some(parse_u64(&raw, "--ram-mib")?);
+                mem_set_by_ram = true;
                 cf.any_set = true;
             }
             "--ram-mib-limit" => {

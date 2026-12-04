@@ -1614,11 +1614,29 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         fields.cpu_millis = obj
             .get("cpu_millis")
             .and_then(JsonValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
+            .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| {
+                obj.get("vcpus").and_then(|v| match v {
+                    JsonValue::Number(n) => {
+                        let f = n.as_f64();
+                        if f.is_finite() && f > 0.0 {
+                            Some((f * 1000.0).round() as u32)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+            });
         fields.memory_mib = obj
             .get("memory_mib")
             .and_then(JsonValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
+            .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| {
+                obj.get("ram_mib")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+            });
         fields.shape_class = obj
             .get("shape_class")
             .and_then(JsonValue::as_u64)
