@@ -381,7 +381,23 @@ impl GuestFs {
         kind: MaintenanceKind,
         deadline_ns: u64,
     ) -> Result<u64, Errno> {
-        self.maintenance.publish(id, kind, deadline_ns)?;
+        self.publish_maintenance_with_reason(id, kind, deadline_ns, None)
+    }
+
+    /// Publish or update a maintenance event with an absolute monotonic `deadline_ns`
+    /// (`Host::monotonic_nanos()`) and an optional single-token `reason` (e.g.,
+    /// `"quota_exhausted"`), bumping `events.maintenance`, waking `/run/rvisor/events`
+    /// pollers, and dispatching any registered `/run/rvisor/signal` signal for
+    /// [`EventKey::Maintenance`].
+    pub fn publish_maintenance_with_reason(
+        &self,
+        id: impl Into<String>,
+        kind: MaintenanceKind,
+        deadline_ns: u64,
+        reason: Option<String>,
+    ) -> Result<u64, Errno> {
+        self.maintenance
+            .publish_with_reason(id, kind, deadline_ns, reason)?;
         let count = self.events.bump(EventKey::Maintenance);
         self.signals.dispatch(EventKey::Maintenance);
         Ok(count)

@@ -1592,11 +1592,21 @@ struct TerminationState {
     ending: Arc<SandboxEnding>,
     sigterm_sent: bool,
     kill_deadline_ns: Option<u64>,
+    reason: Option<String>,
     forced_kill: bool,
 }
 
 impl TerminationState {
     fn apply_terminate(&mut self, sandbox: &RunningSandbox, grace_ms: u32) {
+        self.apply_terminate_with_reason(sandbox, grace_ms, None);
+    }
+
+    fn apply_terminate_with_reason(
+        &mut self,
+        sandbox: &RunningSandbox,
+        grace_ms: u32,
+        reason: Option<&str>,
+    ) {
         self.ending.request();
         sandbox.guestfs().set_ready_sink(None);
         if self.forced_kill {
@@ -1613,19 +1623,40 @@ impl TerminationState {
             return;
         }
 
+        let grace_ns = u64::from(grace_ms).saturating_mul(1_000_000);
+        let candidate = monotonic_nanos().saturating_add(grace_ns);
+        let deadline_ns = match self.kill_deadline_ns {
+            Some(existing) => existing.min(candidate),
+            None => candidate,
+        };
+        let deadline_tightened = self.kill_deadline_ns.is_none_or(|prev| deadline_ns < prev);
+        self.kill_deadline_ns = Some(deadline_ns);
+        let reason_updated = if let Some(new_reason) = reason {
+            let changed = self.reason.as_deref() != Some(new_reason);
+            self.reason = Some(new_reason.to_owned());
+            changed
+        } else {
+            false
+        };
+
+        // Publish the `/run/rvisor/maintenance` termination notice BEFORE sending
+        // `SIGTERM` so any guest `on_exit` handler waking on `SIGTERM`, `/run/rvisor/signal`,
+        // or `/run/rvisor/events` immediately observes the deadline and reason.
+        if !self.sigterm_sent || deadline_tightened || reason_updated {
+            let _ = sandbox.publish_maintenance_notice_with_reason(
+                "terminate",
+                rvisor_warden_guestfs::MaintenanceKind::Terminate,
+                deadline_ns,
+                self.reason.clone(),
+            );
+        }
+
         if !self.sigterm_sent {
             self.sigterm_sent = true;
             let _ = sandbox.send_sigterm();
         }
         // On duplicate non-zero Terminate calls, only tighten `kill_deadline_ns`
-        // below without re-delivering SIGTERM (preserving `SA_RESETHAND` handlers).
-
-        let grace_ns = u64::from(grace_ms).saturating_mul(1_000_000);
-        let candidate = monotonic_nanos().saturating_add(grace_ns);
-        self.kill_deadline_ns = Some(match self.kill_deadline_ns {
-            Some(existing) => existing.min(candidate),
-            None => candidate,
-        });
+        // above without re-delivering SIGTERM (preserving `SA_RESETHAND` handlers).
     }
 
     fn enforce_deadline(&mut self, sandbox: &RunningSandbox) {
