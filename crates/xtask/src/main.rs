@@ -18,7 +18,7 @@
 //! - `e2e [args...]`: runs the Python SDK and bench workload unit tests and `e2e/run_e2e.py`
 //! - `dashboard-test [--python-only] [--js-only]`: runs the dashboard Python unit tests and
 //!   Vitest suite (`npm test` when `npm` and `dashboard/node_modules` are present)
-//! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd]`: builds the
+//! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd] [--vivid-desktop]`: builds the
 //!   musl-static gate test binaries under `target/fixtures/` and fetches a pinned static musl
 //!   `busybox`; `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem;
 //!   `--vivid` builds the x86-64 and/or arm64 Vivid guest kernel (`vmlinux`/`bzImage` on x86-64,
@@ -43,6 +43,7 @@ mod policy;
 mod test_runner;
 mod untar;
 mod util;
+mod vivid_desktop;
 mod vivid_fixture;
 
 #[cfg(test)]
@@ -116,7 +117,7 @@ fn print_usage() {
          \x20 e2e [--no-build] [args...]             Run Python SDK + bench unit tests and `e2e/run_e2e.py`\n\
          \x20 dashboard-test [--python-only] [--js-only]\n\
          \x20                                        Run dashboard Python unit tests and Vitest suite\n\
-         \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd]\n\
+         \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd] [--vivid-desktop]\n\
          \x20                                        Build musl-static gate test fixtures; with --ubuntu, also\n\
          \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem;\n\
          \x20                                        with --vivid, build the x86-64 and/or arm64 Vivid guest kernel\n\

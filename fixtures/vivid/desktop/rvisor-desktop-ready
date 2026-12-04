@@ -1,0 +1,80 @@
+#!/bin/sh
+# Readiness probe for the Vivid desktop stack.
+# Waits until X11 (xdotool), noVNC/websockify, and Chromium CDP are all ready.
+set -eu
+
+TIMEOUT=30
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --timeout)
+            shift
+            [ "$#" -gt 0 ] || { printf 'rvisor-desktop-ready: --timeout requires a value\n' >&2; exit 2; }
+            TIMEOUT="$1"
+            ;;
+        --timeout=*)
+            TIMEOUT="${1#--timeout=}"
+            ;;
+        *)
+            printf 'usage: %s [--timeout <secs>]\n' "$0" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+DISPLAY_NUM="${RVISOR_DESKTOP_DISPLAY:-:99}"
+VNC_PORT="${RVISOR_VNC_PORT:-6080}"
+CDP_PORT="${RVISOR_CDP_PORT:-9222}"
+RUN_DIR="/run/rvisor-desktop"
+
+now_secs() {
+    date +%s
+}
+
+deadline=$(($(now_secs) + TIMEOUT))
+geom=""
+vnc_ok=0
+cdp_json=""
+
+while :; do
+    geom=""
+    if raw_geom=$(DISPLAY="$DISPLAY_NUM" xdotool getdisplaygeometry 2>/dev/null); then
+        geom=$(printf '%s' "$raw_geom" | tr '\n\r\t' '   ' | sed 's/^ *//; s/ *$//; s/  */ /g')
+    fi
+
+    vnc_ok=0
+    if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${VNC_PORT}/vnc.html" 2>/dev/null; then
+        vnc_ok=1
+    fi
+
+    cdp_json=""
+    if raw_cdp=$(curl -fsS --max-time 2 "http://127.0.0.1:${CDP_PORT}/json/version" 2>/dev/null); then
+        case "$raw_cdp" in
+            *'"webSocketDebuggerUrl"'*)
+                cdp_json=$(printf '%s' "$raw_cdp" | tr -d '\n\r')
+                ;;
+        esac
+    fi
+
+    if [ -n "$geom" ] && [ "$vnc_ok" -eq 1 ] && [ -n "$cdp_json" ]; then
+        printf '{"display":"%s","geometry":"%s","vnc_port":%s,"cdp_port":%s,"cdp_version":%s}\n' \
+            "$DISPLAY_NUM" "$geom" "$VNC_PORT" "$CDP_PORT" "$cdp_json"
+        exit 0
+    fi
+
+    if [ "$(now_secs)" -ge "$deadline" ]; then
+        printf 'rvisor-desktop-ready: timed out after %ss (x11=%s vnc=%s cdp=%s)\n' \
+            "$TIMEOUT" \
+            "$([ -n "$geom" ] && printf ok || printf pending)" \
+            "$([ "$vnc_ok" -eq 1 ] && printf ok || printf pending)" \
+            "$([ -n "$cdp_json" ] && printf ok || printf pending)" >&2
+        for log in "$RUN_DIR"/*.log; do
+            [ -f "$log" ] || continue
+            printf '--- %s ---\n' "$log" >&2
+            tail -n 20 "$log" >&2 || true
+        done
+        exit 1
+    fi
+
+    sleep 0.5
+done
