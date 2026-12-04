@@ -1,7 +1,9 @@
 //! Per-connection mTLS 1.3 X.509-SVID transport helpers for `rvisor-infra-edge` internal links
 //! (Phase 2 Step 6, Issues #685, #687, #799).
 //!
-//! Pure-Rust, `#![forbid(unsafe_code)]`, built directly on `rvisor-infra-svid` and `rustls`.
+//! Pure-Rust, `#![forbid(unsafe_code)]`, built on centralized `rvisor-infra-svid::service`
+//! and `rvisor-infra-svid::transport` helpers (`MtlsTcpConnector`, `MtlsTcpAcceptor`,
+//! `ServiceMtlsListener`, `ServiceMtlsConnector`, `ServicePemBootstrap`).
 //!
 //! Provides:
 //! 1. Canonical SPIFFE [`PeerPolicy`] constructors matching Issue #799:
@@ -25,10 +27,16 @@ use std::time::Duration;
 
 use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::ServerName;
+use rvisor_common::bin::{BinReader, BinWriter};
+pub use rvisor_infra_svid::service::{
+    DEFAULT_SERVICE_MTLS_TIMEOUT, LoadedServicePem, ServiceMtlsClientConfig, ServiceMtlsConnector,
+    ServiceMtlsError, ServiceMtlsListener, ServiceMtlsServerConfig, ServicePemBootstrap,
+    VerifiedPeer,
+};
 use rvisor_infra_svid::{
-    PeerPolicy, RotatingSvidStore, SvidError, SvidId, SvidRoleKind, TrustBundleStore,
-    build_mtls_client_config, build_mtls_server_config, peer_svid_from_client_conn,
-    peer_svid_from_server_conn,
+    MtlsTcpAcceptor, MtlsTcpConnector, MtlsTransportError, PeerPolicy, RotatingSvidStore,
+    SvidError, SvidId, SvidRoleKind, TrustBundleStore, build_mtls_client_config,
+    build_mtls_server_config,
 };
 
 /// Default SNI placeholder used on internal SPIFFE mTLS 1.3 links (peer authentication is
@@ -49,8 +57,6 @@ const RVTN_ACK_FRAME_LEN: usize = 20;
 
 const RVTN_ACK_STATUS_OK: u8 = 0;
 const RVTN_ACK_STATUS_REJECTED: u8 = 1;
-
-const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ===========================================================================
 // 1. Canonical SPIFFE Peer Policies (Issue #799)
@@ -163,6 +169,33 @@ impl From<rustls::Error> for SvidMtlsError {
     }
 }
 
+impl From<MtlsTransportError> for SvidMtlsError {
+    fn from(err: MtlsTransportError) -> Self {
+        match err {
+            MtlsTransportError::Io(e) => Self::Io(e),
+            MtlsTransportError::Tls(e) => Self::Tls(e),
+            MtlsTransportError::Svid(e) => Self::Svid(e),
+            MtlsTransportError::MissingPeerSvid => {
+                Self::Protocol("peer completed TLS handshake without an SVID".into())
+            }
+            MtlsTransportError::InvalidServerName(name) => {
+                Self::Svid(SvidError::TlsConfig(format!("invalid SNI: {name}")))
+            }
+        }
+    }
+}
+
+impl From<ServiceMtlsError> for SvidMtlsError {
+    fn from(err: ServiceMtlsError) -> Self {
+        match err {
+            ServiceMtlsError::Io(e) => Self::Io(e),
+            ServiceMtlsError::Svid(e) | ServiceMtlsError::InvalidPeerRole(e) => Self::Svid(e),
+            ServiceMtlsError::Transport(e) => Self::from(e),
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+}
+
 /// Safe, zero-`unsafe` buffer wipe with a compiler fence and `black_box` to inhibit
 /// dead-store elimination on sensitive key material.
 #[inline]
@@ -193,7 +226,7 @@ impl<const N: usize> Drop for ZeroizingArray<N> {
 // ===========================================================================
 
 /// Reusable TLS 1.3 mTLS client backed by `rvisor-infra-svid` (`RotatingSvidStore` +
-/// `TrustBundleStore` + `PeerPolicy`).
+/// `TrustBundleStore` + `PeerPolicy`) and delegating handshakes to [`MtlsTcpConnector`].
 ///
 /// Rotating leaf SVIDs via [`RotatingSvidStore::update`] or CA trust anchors via
 /// [`TrustBundleStore::update`] takes effect automatically on the very next connection
@@ -201,6 +234,7 @@ impl<const N: usize> Drop for ZeroizingArray<N> {
 #[derive(Clone)]
 pub struct SvidMtlsClient {
     client_config: Arc<ClientConfig>,
+    connector: MtlsTcpConnector,
     server_name: String,
 }
 
@@ -222,10 +256,19 @@ impl SvidMtlsClient {
     ) -> Result<Self, SvidError> {
         let server_name = trust_bundle.current().trust_domain().to_owned();
         let client_config = build_mtls_client_config(resolver, trust_bundle, peer_policy)?;
-        Ok(Self {
-            client_config,
-            server_name,
-        })
+        Ok(Self::from_config(client_config, server_name))
+    }
+
+    /// Builds a TLS 1.3 mTLS client from a [`LoadedServicePem`] loaded via [`ServicePemBootstrap`].
+    pub fn from_service_pem(
+        pem: &LoadedServicePem,
+        peer_policy: PeerPolicy,
+    ) -> Result<Self, SvidError> {
+        Self::new(
+            Arc::clone(&pem.resolver),
+            pem.trust_bundle.clone(),
+            peer_policy,
+        )
     }
 
     /// Convenience constructor for Edge -> API links enforcing [`api_server_peer_policy`].
@@ -237,17 +280,34 @@ impl SvidMtlsClient {
         let td = trust_domain.into();
         let policy = api_server_peer_policy(td.clone());
         let client_config = build_mtls_client_config(resolver, trust_bundle, policy)?;
-        Ok(Self {
-            client_config,
-            server_name: td,
-        })
+        Ok(Self::from_config(client_config, td))
+    }
+
+    /// Builds a centralized [`ServiceMtlsConnector`] targeting API servers in `trust_domain`
+    /// (optionally pinned to `region`).
+    pub fn service_connector_for_api(
+        resolver: Arc<RotatingSvidStore>,
+        trust_bundle: TrustBundleStore,
+        trust_domain: impl Into<String>,
+        region: Option<String>,
+    ) -> Result<ServiceMtlsConnector, ServiceMtlsError> {
+        let cfg = ServiceMtlsClientConfig::new(
+            trust_domain,
+            region,
+            vec![SvidRoleKind::Api],
+            resolver,
+            trust_bundle,
+        );
+        ServiceMtlsConnector::new(cfg)
     }
 
     /// Wraps a pre-built `rustls::ClientConfig` (for example from
     /// `rvisor_infra_svid::build_mtls_client_config_with_verifier`).
     pub fn from_config(client_config: Arc<ClientConfig>, server_name: impl Into<String>) -> Self {
+        let connector = MtlsTcpConnector::new(Arc::clone(&client_config));
         Self {
             client_config,
+            connector,
             server_name: server_name.into(),
         }
     }
@@ -260,6 +320,14 @@ impl SvidMtlsClient {
     /// Returns the SNI string sent in `ClientHello`.
     pub fn server_name(&self) -> &str {
         &self.server_name
+    }
+
+    fn effective_sni(&self) -> &str {
+        if ServerName::try_from(self.server_name.as_str()).is_ok() {
+            &self.server_name
+        } else {
+            DEFAULT_INTERNAL_SNI
+        }
     }
 
     /// Connects to `addr` over TCP and eagerly completes the TLS 1.3 mTLS handshake,
@@ -284,31 +352,23 @@ impl SvidMtlsClient {
     /// handshake, returning the encrypted stream and verified server [`SvidId`].
     pub fn wrap_stream(
         &self,
-        mut tcp: TcpStream,
+        tcp: TcpStream,
     ) -> Result<(StreamOwned<ClientConnection, TcpStream>, SvidId), SvidMtlsError> {
-        let sni = ServerName::try_from(self.server_name.clone())
-            .or_else(|_| ServerName::try_from(DEFAULT_INTERNAL_SNI.to_owned()))
-            .map_err(|e| SvidError::TlsConfig(format!("invalid SNI: {e}")))?;
-        let mut conn = ClientConnection::new(Arc::clone(&self.client_config), sni)?;
-        while conn.is_handshaking() {
-            match conn.complete_io(&mut tcp) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(SvidMtlsError::Io(e)),
-            }
-        }
-        let peer_svid = peer_svid_from_client_conn(&conn)?;
-        Ok((StreamOwned::new(conn, tcp), peer_svid))
+        let stream = self.connector.wrap(tcp, self.effective_sni())?;
+        let peer_svid = stream.peer_svid().clone();
+        let (conn, sock) = stream.into_inner();
+        Ok((StreamOwned::new(conn, sock), peer_svid))
     }
 }
 
 /// Reusable TLS 1.3 mTLS server backed by `rvisor-infra-svid` (`RotatingSvidStore` +
-/// `TrustBundleStore` + `PeerPolicy`).
+/// `TrustBundleStore` + `PeerPolicy`) and delegating handshakes to [`MtlsTcpAcceptor`].
 ///
 /// Supports zero-downtime two-loop leaf SVID and CA rotation without restarting listeners.
 #[derive(Clone)]
 pub struct SvidMtlsServer {
     server_config: Arc<ServerConfig>,
+    acceptor: MtlsTcpAcceptor,
 }
 
 impl fmt::Debug for SvidMtlsServer {
@@ -326,12 +386,36 @@ impl SvidMtlsServer {
         peer_policy: PeerPolicy,
     ) -> Result<Self, SvidError> {
         let server_config = build_mtls_server_config(resolver, trust_bundle, peer_policy)?;
-        Ok(Self { server_config })
+        Ok(Self::from_config(server_config))
+    }
+
+    /// Builds a TLS 1.3 mTLS server from a [`LoadedServicePem`] loaded via [`ServicePemBootstrap`].
+    pub fn from_service_pem(
+        pem: &LoadedServicePem,
+        peer_policy: PeerPolicy,
+    ) -> Result<Self, SvidError> {
+        Self::new(
+            Arc::clone(&pem.resolver),
+            pem.trust_bundle.clone(),
+            peer_policy,
+        )
+    }
+
+    /// Binds a centralized [`ServiceMtlsListener`] for inbound edge/worker/switch peers.
+    pub fn bind_service_listener(
+        bind_addr: SocketAddr,
+        config: ServiceMtlsServerConfig,
+    ) -> Result<ServiceMtlsListener, ServiceMtlsError> {
+        ServiceMtlsListener::bind(bind_addr, config)
     }
 
     /// Wraps a pre-built `rustls::ServerConfig`.
     pub fn from_config(server_config: Arc<ServerConfig>) -> Self {
-        Self { server_config }
+        let acceptor = MtlsTcpAcceptor::new(Arc::clone(&server_config));
+        Self {
+            server_config,
+            acceptor,
+        }
     }
 
     /// Returns the underlying `Arc<rustls::ServerConfig>`.
@@ -346,24 +430,18 @@ impl SvidMtlsServer {
     /// data is read.
     pub fn accept_stream(
         &self,
-        mut tcp: TcpStream,
+        tcp: TcpStream,
         handshake_timeout: Option<Duration>,
     ) -> Result<(StreamOwned<ServerConnection, TcpStream>, SvidId), SvidMtlsError> {
         let _ = tcp.set_nodelay(true);
-        if let Some(t) = handshake_timeout {
-            tcp.set_read_timeout(Some(t))?;
-            tcp.set_write_timeout(Some(t))?;
-        }
-        let mut conn = ServerConnection::new(Arc::clone(&self.server_config))?;
-        while conn.is_handshaking() {
-            match conn.complete_io(&mut tcp) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(SvidMtlsError::Io(e)),
-            }
-        }
-        let peer_svid = peer_svid_from_server_conn(&conn)?;
-        Ok((StreamOwned::new(conn, tcp), peer_svid))
+        let acceptor = match handshake_timeout {
+            Some(t) => self.acceptor.clone().with_handshake_timeout(t),
+            None => self.acceptor.clone(),
+        };
+        let stream = acceptor.accept(tcp)?;
+        let peer_svid = stream.peer_svid().clone();
+        let (conn, sock) = stream.into_inner();
+        Ok((StreamOwned::new(conn, sock), peer_svid))
     }
 }
 
@@ -406,7 +484,7 @@ impl SvidMtlsTransportConfig {
             server,
             client,
             connect_timeout: Duration::from_secs(2),
-            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            handshake_timeout: DEFAULT_SERVICE_MTLS_TIMEOUT,
         })
     }
 
@@ -477,41 +555,64 @@ impl RvtnKeyMaterial {
         &self.rx_key
     }
 
-    fn encode_push_into(&self, out: &mut [u8; RVTN_PUSH_FRAME_LEN]) {
-        out[0..4].copy_from_slice(&RVTN_KEY_ROTATION_MAGIC);
-        out[4] = RVTN_KEY_ROTATION_VERSION;
-        out[5] = RVTN_MSG_KEY_PUSH;
-        out[6..8].copy_from_slice(&self.region_id.to_le_bytes());
-        out[8..10].copy_from_slice(&self.key_id.to_le_bytes());
-        out[10..12].copy_from_slice(&0u16.to_le_bytes());
-        out[12..20].copy_from_slice(&self.epoch.to_le_bytes());
-        out[20..52].copy_from_slice(&self.tx_key);
-        out[52..84].copy_from_slice(&self.rx_key);
+    pub(crate) fn encode_push_into(&self, out: &mut [u8; RVTN_PUSH_FRAME_LEN]) {
+        let mut w = BinWriter::with_capacity(RVTN_PUSH_FRAME_LEN);
+        w.put_bytes(&RVTN_KEY_ROTATION_MAGIC);
+        w.put_u8(RVTN_KEY_ROTATION_VERSION);
+        w.put_u8(RVTN_MSG_KEY_PUSH);
+        w.put_u16(self.region_id);
+        w.put_u16(self.key_id);
+        w.put_u16(0);
+        w.put_u64(self.epoch);
+        w.put_bytes(&self.tx_key);
+        w.put_bytes(&self.rx_key);
+        let mut encoded = w.into_vec();
+        out.copy_from_slice(&encoded);
+        zeroize_bytes(&mut encoded);
     }
 
-    fn decode_push(buf: &[u8; RVTN_PUSH_FRAME_LEN]) -> Result<Self, SvidMtlsError> {
-        if buf[0..4] != RVTN_KEY_ROTATION_MAGIC {
+    pub(crate) fn decode_push(buf: &[u8; RVTN_PUSH_FRAME_LEN]) -> Result<Self, SvidMtlsError> {
+        let mut r = BinReader::new(buf);
+        let magic = r
+            .get_exact::<4>()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        if magic != RVTN_KEY_ROTATION_MAGIC {
             return Err(SvidMtlsError::Protocol("invalid RVKR magic".into()));
         }
-        if buf[4] != RVTN_KEY_ROTATION_VERSION {
+        let version = r
+            .get_u8()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        if version != RVTN_KEY_ROTATION_VERSION {
             return Err(SvidMtlsError::Protocol(format!(
-                "unsupported RVKR version {}",
-                buf[4]
+                "unsupported RVKR version {version}"
             )));
         }
-        if buf[5] != RVTN_MSG_KEY_PUSH {
+        let msg_type = r
+            .get_u8()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        if msg_type != RVTN_MSG_KEY_PUSH {
             return Err(SvidMtlsError::Protocol(format!(
-                "unexpected RVKR message type {}",
-                buf[5]
+                "unexpected RVKR message type {msg_type}"
             )));
         }
-        let region_id = u16::from_le_bytes([buf[6], buf[7]]);
-        let key_id = u16::from_le_bytes([buf[8], buf[9]]);
-        let epoch = u64::from_le_bytes(buf[12..20].try_into().unwrap());
-        let mut tx_key = [0u8; 32];
-        let mut rx_key = [0u8; 32];
-        tx_key.copy_from_slice(&buf[20..52]);
-        rx_key.copy_from_slice(&buf[52..84]);
+        let region_id = r
+            .get_u16()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        let key_id = r
+            .get_u16()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        let _reserved = r
+            .get_u16()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        let epoch = r
+            .get_u64()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        let tx_key = r
+            .get_exact::<32>()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        let rx_key = r
+            .get_exact::<32>()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
         Ok(Self {
             key_id,
             region_id,
@@ -588,15 +689,17 @@ fn encode_ack_frame(
     epoch: u64,
     status: u8,
 ) -> [u8; RVTN_ACK_FRAME_LEN] {
+    let mut w = BinWriter::with_capacity(RVTN_ACK_FRAME_LEN);
+    w.put_bytes(&RVTN_KEY_ROTATION_MAGIC);
+    w.put_u8(RVTN_KEY_ROTATION_VERSION);
+    w.put_u8(RVTN_MSG_KEY_ACK);
+    w.put_u16(region_id);
+    w.put_u16(key_id);
+    w.put_u8(status);
+    w.put_u8(0);
+    w.put_u64(epoch);
     let mut out = [0u8; RVTN_ACK_FRAME_LEN];
-    out[0..4].copy_from_slice(&RVTN_KEY_ROTATION_MAGIC);
-    out[4] = RVTN_KEY_ROTATION_VERSION;
-    out[5] = RVTN_MSG_KEY_ACK;
-    out[6..8].copy_from_slice(&region_id.to_le_bytes());
-    out[8..10].copy_from_slice(&key_id.to_le_bytes());
-    out[10] = status;
-    out[11] = 0;
-    out[12..20].copy_from_slice(&epoch.to_le_bytes());
+    out.copy_from_slice(w.as_slice());
     out
 }
 
@@ -742,13 +845,19 @@ fn handle_key_rotation_conn<F>(
 ) where
     F: Fn(RvtnKeyRotationEvent) -> Result<(), String>,
 {
-    let (mut tls, peer_svid) = match server.accept_stream(tcp, Some(DEFAULT_HANDSHAKE_TIMEOUT)) {
+    let (mut tls, peer_svid) = match server.accept_stream(tcp, Some(DEFAULT_SERVICE_MTLS_TIMEOUT)) {
         Ok(pair) => pair,
         Err(_) => {
             counters.rejected_handshakes.fetch_add(1, Ordering::Release);
             return;
         }
     };
+    let _ = tls
+        .sock
+        .set_read_timeout(Some(DEFAULT_SERVICE_MTLS_TIMEOUT));
+    let _ = tls
+        .sock
+        .set_write_timeout(Some(DEFAULT_SERVICE_MTLS_TIMEOUT));
 
     let mut frame_buf = ZeroizingArray::<RVTN_PUSH_FRAME_LEN>::new();
     if tls.read_exact(&mut frame_buf.0).is_err() {
@@ -794,7 +903,7 @@ impl RvtnKeyRotationClient {
         Self {
             client,
             connect_timeout: Duration::from_secs(2),
-            io_timeout: Duration::from_secs(5),
+            io_timeout: DEFAULT_SERVICE_MTLS_TIMEOUT,
         }
     }
 
@@ -826,25 +935,44 @@ impl RvtnKeyRotationClient {
         let mut ack = [0u8; RVTN_ACK_FRAME_LEN];
         tls.read_exact(&mut ack)?;
 
-        if ack[0..4] != RVTN_KEY_ROTATION_MAGIC {
+        let mut r = BinReader::new(&ack);
+        let magic = r
+            .get_exact::<4>()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        if magic != RVTN_KEY_ROTATION_MAGIC {
             return Err(SvidMtlsError::Protocol("invalid RVKR ack magic".into()));
         }
-        if ack[4] != RVTN_KEY_ROTATION_VERSION {
+        let version = r
+            .get_u8()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        if version != RVTN_KEY_ROTATION_VERSION {
             return Err(SvidMtlsError::Protocol(format!(
-                "unsupported RVKR ack version {}",
-                ack[4]
+                "unsupported RVKR ack version {version}"
             )));
         }
-        if ack[5] != RVTN_MSG_KEY_ACK {
+        let msg_type = r
+            .get_u8()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        if msg_type != RVTN_MSG_KEY_ACK {
             return Err(SvidMtlsError::Protocol(format!(
-                "unexpected RVKR ack message type {}",
-                ack[5]
+                "unexpected RVKR ack message type {msg_type}"
             )));
         }
-        let ack_region = u16::from_le_bytes([ack[6], ack[7]]);
-        let ack_key_id = u16::from_le_bytes([ack[8], ack[9]]);
-        let status = ack[10];
-        let ack_epoch = u64::from_le_bytes(ack[12..20].try_into().unwrap());
+        let ack_region = r
+            .get_u16()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        let ack_key_id = r
+            .get_u16()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        let status = r
+            .get_u8()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        let _reserved = r
+            .get_u8()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
+        let ack_epoch = r
+            .get_u64()
+            .map_err(|e| SvidMtlsError::Protocol(e.to_string()))?;
 
         if ack_region != key.region_id || ack_key_id != key.key_id || ack_epoch != key.epoch {
             return Err(SvidMtlsError::Protocol(format!(
@@ -861,3 +989,7 @@ impl RvtnKeyRotationClient {
         Ok(server_svid)
     }
 }
+
+#[cfg(test)]
+#[path = "svid_mtls_test.rs"]
+mod tests;

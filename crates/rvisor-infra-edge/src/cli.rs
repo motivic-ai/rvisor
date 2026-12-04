@@ -835,22 +835,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
-    let s = hex.trim();
-    if !s.len().is_multiple_of(2) {
-        return Err(format!("hex string `{s}` has odd length"));
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        let hi = (pair[0] as char)
-            .to_digit(16)
-            .ok_or_else(|| format!("invalid hex byte `{}`", pair[0] as char))?;
-        let lo = (pair[1] as char)
-            .to_digit(16)
-            .ok_or_else(|| format!("invalid hex byte `{}`", pair[1] as char))?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    Ok(out)
+    rvisor_common::hex::decode(hex.trim()).map_err(|e| e.to_string())
 }
 
 fn parse_ticket_pubkey_arg(raw: &str) -> Result<rvisor_infra_svid::AttachTicketPublicKey, String> {
@@ -1038,59 +1023,5 @@ fn print_usage() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_all_secret_argv_flags_with_file_and_env_hint() {
-        for flag in [
-            "--api-token",
-            "--router-token",
-            "--bearer-token",
-            "--wakeup-token",
-            "--warden-auth-key",
-        ] {
-            let err = rejected_secret_argv_error(flag).expect("flag must be rejected");
-            assert!(err.contains(flag), "error missing flag {flag}: {err}");
-            assert!(
-                err.contains("-file"),
-                "error missing *-file guidance for {flag}: {err}"
-            );
-            assert!(
-                err.contains("RVISOR_"),
-                "error missing env var guidance for {flag}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn service_router_options_rejects_secret_argv_without_echoing_value() {
-        const SECRET: &str = "super_secret_value_123";
-        for flag in [
-            "--api-token",
-            "--router-token",
-            "--bearer-token",
-            "--wakeup-token",
-            "--warden-auth-key",
-        ] {
-            for args in [
-                vec![flag.to_owned(), SECRET.to_owned()],
-                vec![format!("{flag}={SECRET}")],
-                vec![flag.to_owned()],
-            ] {
-                let err = service_router_options(&args).unwrap_err();
-                assert!(err.contains(flag), "missing {flag} in {err}");
-                assert!(
-                    !err.contains(SECRET),
-                    "secret leaked into error for {flag}: {err}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn run_cli_version_flag_succeeds() {
-        run_cli(&["-V".to_owned()]).unwrap();
-        run_cli(&["--version".to_owned()]).unwrap();
-    }
-}
+#[path = "cli_test.rs"]
+mod tests;

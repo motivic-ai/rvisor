@@ -16,14 +16,14 @@
 //!    derivation/extraction for both data (`fd00:7276:0000::/48`) and control
 //!    (`fd00:7276:0001::/48`) prefixes, plus `O(1)` home-region hint extraction.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::{JobId, RequestId};
 
-use crate::api_client::json::{self, JsonValue};
+use crate::api_client::json::{self, Map as JsonMap, Value as JsonValue};
 use crate::control_stream::{DEFAULT_CONTROL_PREFIX_48, derive_control_ipv6};
 use crate::port_blocks::{
     IpDrainStatus, PortBlockAllocator, ReplicatedAllocatorError, ReplicatedPortBlockGroup,
@@ -174,7 +174,7 @@ pub fn parse_region_status_list_json(
 }
 
 fn parse_event_object(
-    obj: &BTreeMap<String, JsonValue>,
+    obj: &JsonMap<String, JsonValue>,
 ) -> Result<RegionStatusEvent, BlackoutParseError> {
     let region_id_u64 = obj
         .get("region_id")

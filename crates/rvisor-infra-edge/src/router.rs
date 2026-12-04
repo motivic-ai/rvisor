@@ -25,9 +25,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
+use rustix::net::sockopt;
 use rustix::net::{AddressFamily, RecvFlags, SocketType, ipproto};
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
-use socket2::SockRef;
 
 use crate::blackout::{
     BlackoutAction, BlackoutCounters, BlackoutCountersSnapshot, BlackoutError,
@@ -110,7 +110,7 @@ const RX_SLOT: usize = 65_536;
 
 /// Best-effort configuration of `SO_RCVBUF` and `SO_SNDBUF` on a standard [`UdpSocket`].
 ///
-/// Requests `recv_bytes` and `send_bytes` (when non-zero) via [`socket2::SockRef`].
+/// Requests `recv_bytes` and `send_bytes` (when non-zero) via [`rustix::net::sockopt`].
 /// Never fails socket creation if the kernel clamps or rejects large buffer sizes
 /// (for example inside restricted containers). On platforms that return `ENOBUFS`
 /// instead of clamping, steps down by halves down to `256 KiB` so the socket still
@@ -123,11 +123,14 @@ pub fn configure_udp_socket_buffers(
     recv_bytes: usize,
     send_bytes: usize,
 ) -> (usize, usize) {
-    let sock_ref = SockRef::from(sock);
-    apply_udp_buf_best_effort(recv_bytes, |sz| sock_ref.set_recv_buffer_size(sz));
-    apply_udp_buf_best_effort(send_bytes, |sz| sock_ref.set_send_buffer_size(sz));
-    let effective_recv = sock_ref.recv_buffer_size().unwrap_or(0);
-    let effective_send = sock_ref.send_buffer_size().unwrap_or(0);
+    apply_udp_buf_best_effort(recv_bytes, |sz| {
+        sockopt::set_socket_recv_buffer_size(sock, sz).map_err(io::Error::from)
+    });
+    apply_udp_buf_best_effort(send_bytes, |sz| {
+        sockopt::set_socket_send_buffer_size(sock, sz).map_err(io::Error::from)
+    });
+    let effective_recv = sockopt::socket_recv_buffer_size(sock).unwrap_or(0);
+    let effective_send = sockopt::socket_send_buffer_size(sock).unwrap_or(0);
     (effective_recv, effective_send)
 }
 

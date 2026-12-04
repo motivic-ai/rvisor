@@ -474,9 +474,7 @@ fn peer_forward_reset_closes_idle_client() {
         let mut down = [0; 4];
         (&client).read_exact(&mut down).unwrap();
         assert_eq!(&down, b"down");
-        socket2::SockRef::from(&peer)
-            .set_linger(Some(Duration::ZERO))
-            .unwrap();
+        rustix::net::sockopt::set_socket_linger(&peer, Some(Duration::ZERO)).unwrap();
         drop(peer);
         assert_closed(&client);
         assert_eq!(result.recv_timeout(HANG).unwrap(), (2, 4));

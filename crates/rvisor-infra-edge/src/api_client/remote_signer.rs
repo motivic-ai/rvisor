@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
@@ -179,28 +179,19 @@ impl RemoteSignBackend for HttpRemoteSignBackend {
 
         let normalized_host = normalize_cache_key(&request.hostname)
             .ok_or_else(|| SignPoolError::BackendFailed("empty hostname in SignRequest".into()))?;
-        let mut obj = BTreeMap::new();
-        obj.insert(
-            "hostname".to_owned(),
-            json::JsonValue::String(normalized_host),
-        );
-        obj.insert(
-            "tenant_id".to_owned(),
-            json::JsonValue::Number(json::JsonNumber::Uint(request.tenant_id)),
-        );
-        obj.insert(
-            "cert_id".to_owned(),
-            json::JsonValue::Number(json::JsonNumber::Uint(request.cert_id)),
-        );
+        let mut obj = json::Map::new();
+        obj.insert("hostname".to_owned(), json::Value::String(normalized_host));
+        obj.insert("tenant_id".to_owned(), json::Value::from(request.tenant_id));
+        obj.insert("cert_id".to_owned(), json::Value::from(request.cert_id));
         obj.insert(
             "scheme".to_owned(),
-            json::JsonValue::String(request.scheme.as_wire_str().to_owned()),
+            json::Value::String(request.scheme.as_wire_str().to_owned()),
         );
         obj.insert(
             "payload_b64".to_owned(),
-            json::JsonValue::String(base64_encode(&request.payload)),
+            json::Value::String(base64_encode(&request.payload)),
         );
-        let body = json::JsonValue::Object(obj).to_json_string();
+        let body = json::to_string(&json::Value::Object(obj));
         let token = self
             .config
             .signer_token

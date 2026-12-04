@@ -15,7 +15,11 @@ use crate::crypto::{
 };
 
 pub use rvisor_protocol::wire::rvtn::{
-    AEAD_TAG_LEN, HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN, TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION,
+    AEAD_TAG_LEN, FLAG_AUTHENTICATED, FLAG_CONTROL_ENDPOINT, FLAG_DEDICATED_INGRESS,
+    FLAG_EDGE_INGRESS, FLAG_EGRESS_OUTBOUND, FLAG_EGRESS_RETURN, FLAG_ENCRYPTED,
+    FLAG_HAIRPIN_OUTBOUND, FLAG_HAIRPIN_RETURN, HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN,
+    MOVED_PAYLOAD_LEN, MSG_TYPE_DATA, MSG_TYPE_HAIRPIN_ENCAP, MSG_TYPE_MOVED,
+    MSG_TYPE_UNKNOWN_SANDBOX, TUNNEL_HEADER_LEN, TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION,
 };
 
 /// Convenience alias for [`TUNNEL_PROTOCOL_VERSION`].
@@ -56,23 +60,23 @@ impl TunnelFlags {
     /// No optional flags set.
     pub const NONE: Self = Self(0);
     /// Packet came from or goes to a dedicated public address.
-    pub const DEDICATED_INGRESS: Self = Self(1 << 0);
+    pub const DEDICATED_INGRESS: Self = Self(FLAG_DEDICATED_INGRESS);
     /// Packet is an egress port-block return packet (edge -> switch).
-    pub const EGRESS_RETURN: Self = Self(1 << 1);
+    pub const EGRESS_RETURN: Self = Self(FLAG_EGRESS_RETURN);
     /// Packet is routed to the warden's dedicated control-plane prefix (`fd00:7276:0001::/48`).
-    pub const CONTROL_ENDPOINT: Self = Self(1 << 2);
+    pub const CONTROL_ENDPOINT: Self = Self(FLAG_CONTROL_ENDPOINT);
     /// L10 hairpin relay: return traffic from origin region to remote worker region.
-    pub const HAIRPIN_RETURN: Self = Self(1 << 3);
+    pub const HAIRPIN_RETURN: Self = Self(FLAG_HAIRPIN_RETURN);
     /// L10 hairpin relay: outbound reply from remote worker region back to origin region.
-    pub const HAIRPIN_OUTBOUND: Self = Self(1 << 4);
+    pub const HAIRPIN_OUTBOUND: Self = Self(FLAG_HAIRPIN_OUTBOUND);
     /// Outbound internet egress packet (switch -> edge).
-    pub const EGRESS_OUTBOUND: Self = Self(1 << 5);
+    pub const EGRESS_OUTBOUND: Self = Self(FLAG_EGRESS_OUTBOUND);
     /// Payload is encrypted & authenticated with RFC 8439 ChaCha20-Poly1305 AEAD.
-    pub const ENCRYPTED: Self = Self(1 << 6);
+    pub const ENCRYPTED: Self = Self(FLAG_ENCRYPTED);
     /// Header + payload are authenticated with a 32-byte intra-region HMAC-SHA256 trailer.
-    pub const AUTHENTICATED: Self = Self(1 << 7);
+    pub const AUTHENTICATED: Self = Self(FLAG_AUTHENTICATED);
     /// Edge-initiated ingress packet (edge -> switch) or its reply (switch -> edge).
-    pub const EDGE_INGRESS: Self = Self(1 << 8);
+    pub const EDGE_INGRESS: Self = Self(FLAG_EDGE_INGRESS);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -90,37 +94,18 @@ impl TunnelFlags {
     }
 }
 
-/// Packet came from or goes to a dedicated public address (`1 << 0`).
-pub const TUNNEL_FLAG_DEDICATED_IP: u16 = TunnelFlags::DEDICATED_INGRESS.0;
-/// Packet is an egress port-block return packet (`1 << 1`).
-pub const TUNNEL_FLAG_EGRESS_RETURN: u16 = TunnelFlags::EGRESS_RETURN.0;
-/// Packet is routed to the warden's dedicated control-plane prefix (`1 << 2`).
-pub const TUNNEL_FLAG_CONTROL_PLANE: u16 = TunnelFlags::CONTROL_ENDPOINT.0;
-/// L10 hairpin relay: return traffic from origin region to remote worker region (`1 << 3`).
-pub const TUNNEL_FLAG_HAIRPIN_RETURN: u16 = TunnelFlags::HAIRPIN_RETURN.0;
-/// L10 hairpin relay: outbound reply from remote worker region back to origin region (`1 << 4`).
-pub const TUNNEL_FLAG_HAIRPIN_OUTBOUND: u16 = TunnelFlags::HAIRPIN_OUTBOUND.0;
-/// Outbound internet egress packet (`1 << 5`).
-pub const TUNNEL_FLAG_EGRESS_OUTBOUND: u16 = TunnelFlags::EGRESS_OUTBOUND.0;
-/// Payload is protected by the canonical ChaCha20-Poly1305 AEAD envelope (`1 << 6`).
-pub const TUNNEL_FLAG_ENCRYPTED: u16 = TunnelFlags::ENCRYPTED.0;
-/// Header + payload carry a 32-byte intra-region HMAC-SHA256 trailer (`1 << 7`).
-pub const TUNNEL_FLAG_AUTHENTICATED: u16 = TunnelFlags::AUTHENTICATED.0;
-/// Edge-initiated ingress packet or its reply (`1 << 8`).
-pub const TUNNEL_FLAG_EDGE_INGRESS: u16 = TunnelFlags::EDGE_INGRESS.0;
-
 /// Discriminant for canonical UDP tunnel frames (`TunnelHeader` byte 5).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
 pub enum TunnelMessageType {
     /// Encapsulated inner IPv4/IPv6 packet between edge and worker switch.
-    Data = 0,
+    Data = MSG_TYPE_DATA,
     /// Worker switch notification that a sandbox moved to a newer `(worker, epoch)`.
-    Moved = 1,
+    Moved = MSG_TYPE_MOVED,
     /// Worker switch notification that the sandbox is not hosted on this worker.
-    UnknownSandbox = 2,
+    UnknownSandbox = MSG_TYPE_UNKNOWN_SANDBOX,
     /// L10 authenticated and encrypted cross-region hairpin relay frame.
-    HairpinEncap = 3,
+    HairpinEncap = MSG_TYPE_HAIRPIN_ENCAP,
 }
 
 impl TunnelMessageType {
@@ -128,10 +113,10 @@ impl TunnelMessageType {
     #[inline]
     pub const fn from_u8(v: u8) -> Result<Self, WireError> {
         match v {
-            0 => Ok(Self::Data),
-            1 => Ok(Self::Moved),
-            2 => Ok(Self::UnknownSandbox),
-            3 => Ok(Self::HairpinEncap),
+            MSG_TYPE_DATA => Ok(Self::Data),
+            MSG_TYPE_MOVED => Ok(Self::Moved),
+            MSG_TYPE_UNKNOWN_SANDBOX => Ok(Self::UnknownSandbox),
+            MSG_TYPE_HAIRPIN_ENCAP => Ok(Self::HairpinEncap),
             other => Err(WireError::InvalidDiscriminant {
                 field: "tunnel_header.msg_type",
                 value: other as u64,
@@ -171,7 +156,7 @@ pub struct TunnelHeader {
 
 impl TunnelHeader {
     /// Fixed wire size in bytes.
-    pub const WIRE_LEN: usize = 48;
+    pub const WIRE_LEN: usize = TUNNEL_HEADER_LEN;
 
     /// Construct a `Data` tunnel header at the current protocol version (`N = 2`).
     pub const fn data(
@@ -376,7 +361,7 @@ pub struct MovedPayload {
 
 impl MovedPayload {
     /// Fixed wire size in bytes.
-    pub const WIRE_LEN: usize = 40;
+    pub const WIRE_LEN: usize = MOVED_PAYLOAD_LEN;
 
     /// Encode this `Moved` payload into 40 little-endian bytes.
     pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
@@ -749,166 +734,5 @@ pub(crate) fn open_relay_payload(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn intra_region_mac_key_fixed_vector() {
-        let tunnel_key = std::array::from_fn(|i| i as u8);
-        assert_eq!(
-            intra_region_mac_key(&tunnel_key),
-            [
-                0xbe, 0x8c, 0x3c, 0xbf, 0x86, 0x30, 0x33, 0xdb, 0x51, 0x64, 0x9b, 0x1f, 0xc8, 0x91,
-                0xa1, 0x36, 0x4b, 0x13, 0x57, 0x52, 0x27, 0x81, 0xd5, 0xf1, 0x67, 0xfb, 0x63, 0xf1,
-                0x9f, 0x45, 0xac, 0xfb
-            ]
-        );
-    }
-
-    #[test]
-    fn intra_region_mac_key_matches_switch_and_separates_primitives() {
-        for tunnel_key in [[0; 32], [0x42; 32], [0xff; 32]] {
-            let mac_key = intra_region_mac_key(&tunnel_key);
-            assert_eq!(
-                mac_key,
-                rvisor_worker_switch::intra_region_mac_key(&tunnel_key)
-            );
-            assert_ne!(mac_key, tunnel_key);
-            assert_ne!(
-                mac_key,
-                rvisor_worker_switch::derive_subkey(
-                    &tunnel_key,
-                    b"rvisor-worker switch policy tokens"
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn tunnel_header_v2_only_and_moved_roundtrip() {
-        assert!(!is_supported_tunnel_version(0));
-        assert!(!is_supported_tunnel_version(1));
-        assert!(is_supported_tunnel_version(2));
-        assert!(!is_supported_tunnel_version(3));
-
-        let hdr = TunnelHeader::data(
-            JobId::new(7, 42),
-            999,
-            PlacementEpoch(12),
-            1,
-            2,
-            TunnelFlags::EGRESS_RETURN,
-            128,
-        );
-        let raw = hdr.encode().unwrap();
-        assert_eq!(raw.len(), 48);
-        assert_eq!(TunnelHeader::decode(&raw).unwrap(), hdr);
-
-        // Version 1 is rejected (pre-1.0 single-version RVTN v2).
-        let mut hdr_v1 = hdr;
-        hdr_v1.version = 1;
-        assert_eq!(hdr_v1.encode(), Err(WireError::UnsupportedVersion(1)));
-        let mut raw_v1 = raw;
-        raw_v1[4] = 1;
-        assert_eq!(
-            TunnelHeader::decode(&raw_v1),
-            Err(WireError::UnsupportedVersion(1))
-        );
-
-        let moved = MovedPayload {
-            new_worker_id: 55,
-            new_epoch: PlacementEpoch(13),
-            new_region_id: 2,
-            new_worker_addr: "127.0.0.1:45678".parse().unwrap(),
-        };
-        let frame = encode_moved_frame(JobId::new(7, 42), 999, 1, 2, &moved).unwrap();
-        let dec_hdr = TunnelHeader::decode(&frame).unwrap();
-        assert_eq!(dec_hdr.msg_type, TunnelMessageType::Moved);
-        let dec_moved = MovedPayload::decode(&frame[TunnelHeader::WIRE_LEN..]).unwrap();
-        assert_eq!(dec_moved, moved);
-    }
-
-    #[test]
-    fn intra_region_hmac_roundtrip_and_tamper_rejection() {
-        let key = [0x99u8; 32];
-        let hdr = TunnelHeader::data(
-            JobId::new(2, 10),
-            77,
-            PlacementEpoch(4),
-            1,
-            1,
-            TunnelFlags::EGRESS_RETURN,
-            0,
-        );
-        let payload = b"intra-region-authenticated-ip-packet";
-        let mut out = Vec::new();
-        encode_intra_region_frame_into(&hdr, payload, Some(&key), &mut out).unwrap();
-        assert_eq!(
-            out.len(),
-            TunnelHeader::WIRE_LEN + payload.len() + HMAC_TRAILER_LEN
-        );
-
-        let (dec_hdr, dec_body) = decode_intra_region_frame(&out, Some(&key)).unwrap();
-        assert!(dec_hdr.flags.contains(TunnelFlags::AUTHENTICATED));
-        assert_eq!(dec_body, payload);
-
-        // Flip 1 header bit -> HMAC failure
-        let mut bad_hdr = out.clone();
-        bad_hdr[24] ^= 0x01;
-        assert_eq!(
-            decode_intra_region_frame(&bad_hdr, Some(&key)),
-            Err(IntraRegionFrameError::AuthenticationFailed)
-        );
-    }
-
-    #[test]
-    fn hairpin_aead_roundtrip_and_tamper_rejection() {
-        let key = crate::crypto::derive_relay_subkey(&[0x42; 32], 1, 2, 9, &[23; 16]);
-        let hdr = TunnelHeader::data(
-            JobId::new(3, 1001),
-            77,
-            PlacementEpoch(5),
-            1,
-            2,
-            TunnelFlags::HAIRPIN_RETURN,
-            0,
-        );
-        let payload = b"raw-ipv4-packet-payload-bytes";
-        let mut sealed = seal_hairpin_frame(
-            &hdr,
-            &key,
-            RelayEnvelopePrefix {
-                key_id: 9,
-                sender: [23; 16],
-                seq: 12345,
-            },
-            payload,
-        )
-        .unwrap();
-        assert_eq!(
-            sealed.len(),
-            TunnelHeader::WIRE_LEN + AEAD_ENVELOPE_OVERHEAD + payload.len()
-        );
-
-        assert_eq!(&sealed[48..50], &9u16.to_le_bytes());
-        assert_eq!(&sealed[50..66], &[23; 16]);
-        assert_eq!(&sealed[66..74], &12345u64.to_le_bytes());
-        let (meta, opened) = open_hairpin_frame(&sealed, &key).unwrap();
-        assert_eq!(
-            meta.prefix().nonce(),
-            [0, 0, 0, 0, 0x39, 0x30, 0, 0, 0, 0, 0, 0]
-        );
-        assert_eq!(meta.header.job_id, JobId::new(3, 1001));
-        assert!(meta.header.flags.contains(TunnelFlags::ENCRYPTED));
-        assert_eq!(meta.key_id, 9);
-        assert_eq!(meta.seq, 12345);
-        assert_eq!(opened, payload);
-
-        // Tamper AAD (epoch byte) -> rejected
-        sealed[32] ^= 0x01;
-        assert!(matches!(
-            open_hairpin_frame(&sealed, &key),
-            Err(HairpinError::Crypto(CryptoError::AuthenticationFailed))
-        ));
-    }
-}
+#[path = "tunnel_test.rs"]
+mod tests;
