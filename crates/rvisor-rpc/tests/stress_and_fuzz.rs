@@ -517,8 +517,8 @@ fn deterministic_frame_and_codec_decoder_fuzz_50k() {
 fn sandbox_record_requires_a_known_exit_reason_byte() {
     use rvisor_rpc::edge::SandboxExitReason::{Exited, Failed, Killed, Moved, None, Signaled};
 
-    let mut wire = vec![0; 94];
-    wire[..4].copy_from_slice(&90u32.to_le_bytes());
+    let mut wire = vec![0; 88];
+    wire[..4].copy_from_slice(&84u32.to_le_bytes());
     for (byte, reason) in [
         (0, None),
         (1, Exited),
@@ -527,25 +527,25 @@ fn sandbox_record_requires_a_known_exit_reason_byte() {
         (4, Killed),
         (5, Failed),
     ] {
-        wire[93] = byte;
+        wire[87] = byte;
         let record = SandboxRecord::decode(&wire).unwrap();
         assert_eq!(record.exit_reason, reason);
         assert_eq!(record.encode(), wire);
     }
-    wire[93] = 6;
+    wire[87] = 6;
     assert!(SandboxRecord::decode(&wire).is_err());
     wire.pop();
-    wire[..4].copy_from_slice(&89u32.to_le_bytes());
+    wire[..4].copy_from_slice(&83u32.to_le_bytes());
     assert!(SandboxRecord::decode(&wire).is_err());
 }
 
 #[test]
 fn restore_reply_contains_one_length_prefixed_sandbox_record() {
     use rvisor_rpc::edge::RestoreSandboxResponse;
-    let mut wire = vec![0; 99];
-    wire[..4].copy_from_slice(&95u32.to_le_bytes());
+    let mut wire = vec![0; 93];
+    wire[..4].copy_from_slice(&89u32.to_le_bytes());
     wire[4] = 1;
-    wire[5..9].copy_from_slice(&90u32.to_le_bytes());
+    wire[5..9].copy_from_slice(&84u32.to_le_bytes());
     let reply = RestoreSandboxResponse::decode(&wire).unwrap();
     assert!(reply.deduplicated);
     assert_eq!(reply.sandbox, SandboxRecord::decode(&wire[5..]).unwrap());
