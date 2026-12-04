@@ -61,6 +61,9 @@ pub struct JobGrant {
     grant: DataGrant,
     /// The job's cell and its count when this grant last stood at or above the job's fence.
     fence: Option<(Arc<FenceCell>, AtomicU64)>,
+    /// Log index of the raise this grant was admitted at or after: what the log ordered below
+    /// it is applied to an object before this grant reads the object.
+    raised_at: u64,
 }
 
 impl PartialEq for JobGrant {
@@ -73,13 +76,19 @@ impl Eq for JobGrant {}
 
 impl JobGrant {
     pub fn new(grant: DataGrant) -> Self {
-        Self { grant, fence: None }
-    }
-
-    /// A grant that stood at or above its job's fence when `cell` counted `moves`.
-    pub fn fenced(grant: DataGrant, cell: Arc<FenceCell>, moves: u64) -> Self {
         Self {
             grant,
+            fence: None,
+            raised_at: 0,
+        }
+    }
+
+    /// A grant that stood at or above its job's fence when `cell` counted `moves`, with the log
+    /// index `raised_at` of the record that last raised the job's committed fence.
+    pub fn fenced(grant: DataGrant, cell: Arc<FenceCell>, moves: u64, raised_at: u64) -> Self {
+        Self {
+            grant,
+            raised_at,
             fence: Some((cell, AtomicU64::new(moves))),
         }
     }
@@ -97,6 +106,11 @@ impl JobGrant {
         let (cell, seen) = self.fence.as_ref()?;
         let moves = cell.moves();
         (moves != seen.load(Ordering::Relaxed)).then_some(moves)
+    }
+
+    #[inline]
+    pub fn raised_at(&self) -> u64 {
+        self.raised_at
     }
 
     /// Records that the grant still stood at or above the fence when the cell counted `moves`.

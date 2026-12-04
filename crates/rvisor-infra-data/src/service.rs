@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError, Weak};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, TryLockError, Weak,
+};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
@@ -141,6 +143,17 @@ impl JobCallerGuard {
 impl Drop for JobCallerGuard {
     fn drop(&mut self) {
         JOB_CALLER.set(self.0);
+    }
+}
+
+struct SessionCloseGuard<'a> {
+    pending: &'a AtomicUsize,
+    _read: RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for SessionCloseGuard<'_> {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1253,6 +1266,8 @@ struct ObjectEntry {
     durable_gate: Mutex<DurableGate>,
     /// Ordered post-sync apply queue for local WAL group-commit and Raft pipelining.
     pending_applies: Arc<DurableApplyQueue>,
+    /// Every record ordered on this object below this log index has been applied.
+    settled_through: AtomicU64,
     body: PrimitiveBody,
 }
 
@@ -1290,6 +1305,7 @@ impl ObjectEntry {
             wal_create_mu: Mutex::new(logged),
             create_append_timed_out: AtomicBool::new(false),
             durable_gate: Mutex::default(),
+            settled_through: AtomicU64::new(0),
             body,
         });
         queues
@@ -1801,6 +1817,11 @@ pub struct DataService {
     /// Readers compare serving fences. Replacement owns the writer until its tail is applied.
     /// False after a failed replay over a replaced snapshot, until recovery completes.
     fences_ready: RwLock<bool>,
+    /// Held shared by in-flight `WAL_CMD_SESSION_CLOSE` commits through catalog/lock removal so
+    /// `settle_before` can wait for any session close ordered before a fence raise.
+    session_close_gate: RwLock<()>,
+    /// Number of in-flight `close_session` operations holding `session_close_gate`.
+    pending_session_closes: AtomicUsize,
     grant_refused_expired: AtomicU64,
     grant_refused_fenced: AtomicU64,
     remote_regions: RemoteRegionPool,
@@ -1880,6 +1901,8 @@ impl DataService {
             grant_check: OnceLock::new(),
             grant_fences: Mutex::new(HashMap::new()),
             fences_ready: RwLock::new(true),
+            session_close_gate: RwLock::new(()),
+            pending_session_closes: AtomicUsize::new(0),
             grant_refused_expired: AtomicU64::new(0),
             grant_refused_fenced: AtomicU64::new(0),
             remote_regions,
@@ -2120,7 +2143,7 @@ impl DataService {
             } else {
                 SessionReplayMode::LocalCompactedPrefix
             };
-            match self.apply_wal_command(&entry.payload, None, replay_mode) {
+            match self.apply_wal_command_at(entry.index, &entry.payload, None, replay_mode) {
                 Ok(()) | Err(WalApplyError::Rejected(_)) => {}
                 Err(WalApplyError::Decode(err)) => {
                     if let Some(base) = base {
@@ -3752,10 +3775,54 @@ impl DataService {
             }
             return Err(DataError::NotFound(format!("object {object_id} not found")));
         }
+        let entry = Arc::clone(entry);
+        drop(cat);
         if let Caller::Job(grant) = caller {
             self.check_granted_object(grant, opcode, &entry.meta)?;
+            let raised_at = grant.raised_at();
+            if entry.settled_through.load(Ordering::Acquire) < raised_at {
+                self.settle_before(&entry, raised_at)?;
+                // The grant may have expired or been superseded while waiting for prior
+                // writers to settle; re-check before handing the entry to the caller.
+                self.recheck_grant(caller)?;
+            }
         }
-        Ok(Arc::clone(entry))
+        Ok(entry)
+    }
+
+    /// A placement that took a job over sees what was ordered on the object before its fence
+    /// rose: a record the log took earlier may still be waiting to be applied, or an earlier
+    /// delete / session close may still be unlinking the object or releasing its locks.
+    #[cold]
+    fn settle_before(&self, entry: &Arc<ObjectEntry>, raised_at: u64) -> Result<(), DataError> {
+        drop(self.durable_gate(entry)?);
+        entry
+            .pending_applies
+            .wait_in_flight(self.log.is_replicated().then_some(self.log.as_ref()))?;
+        if self.pending_session_closes.load(Ordering::Acquire) != 0 {
+            drop(
+                self.session_close_gate
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+        {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            if !cat
+                .by_id
+                .get(&entry.meta.object_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, entry))
+            {
+                return Err(DataError::NotFound(format!(
+                    "object {} not found",
+                    entry.meta.object_id
+                )));
+            }
+        }
+        entry
+            .settled_through
+            .fetch_max(raised_at, Ordering::Release);
+        Ok(())
     }
 
     /// Whether the catalog still holds, under its number, the entry a by-name request resolved.
@@ -3868,11 +3935,12 @@ impl DataService {
         let _view = self.serving_fences()?;
         let cell = self.fence_cell(job_id);
         let order = cell.order.write().unwrap_or_else(|e| e.into_inner());
-        let (highest, committed, superseded_oids) = {
+        let (highest, committed, mut raised_at, superseded_oids) = {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             (
                 sessions.highest_fence(job_id),
                 sessions.committed_fence(job_id),
+                sessions.fence_raised_at(job_id),
                 sessions.superseded_ephemeral_objects(job_id, fence),
             )
         };
@@ -3895,25 +3963,29 @@ impl DataService {
                 w.write_u64(fence.epoch);
                 w.write_u64(now_ms);
                 let _term = (admitted_term != 0).then(|| AdmittedTerm::enter(admitted_term));
-                if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
-                    if err.outcome_unknown() {
-                        for entry in &entries {
-                            entry.retire_if_live(Retirement::DeleteUnconfirmed);
+                let index = match self.commit_wal_bytes(w.as_slice()) {
+                    Ok(index) => index,
+                    Err(err) => {
+                        if err.outcome_unknown() {
+                            for entry in &entries {
+                                entry.retire_if_live(Retirement::DeleteUnconfirmed);
+                            }
                         }
+                        if matches!(err, DataError::Timeout(_)) {
+                            self.mark_fence_unconfirmed(&cell, job_id, fence);
+                        }
+                        return Err(err);
                     }
-                    if matches!(err, DataError::Timeout(_)) {
-                        self.mark_fence_unconfirmed(&cell, job_id, fence);
-                    }
-                    return Err(err);
-                }
-                self.apply_fence_raise(&cell, job_id, fence, now_ms);
+                };
+                self.apply_fence_raise(&cell, job_id, fence, index, now_ms);
+                raised_at = index;
             }
         }
         #[cfg(test)]
         tests::before_grant_counter_sample();
         let moves = cell.moves();
         drop(order);
-        Ok(JobGrant::fenced(grant, cell, moves))
+        Ok(JobGrant::fenced(grant, cell, moves, raised_at))
     }
 
     fn fence_cell(&self, job_id: JobId) -> Arc<FenceCell> {
@@ -5736,19 +5808,22 @@ impl DataService {
         w.write_u64(fence.incarnation);
         w.write_u64(fence.epoch);
         w.write_u64(now_ms);
-        if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
-            if err.outcome_unknown() {
-                for entry in &entries {
-                    entry.retire_if_live(Retirement::DeleteUnconfirmed);
+        let index = match self.commit_wal_bytes(w.as_slice()) {
+            Ok(index) => index,
+            Err(err) => {
+                if err.outcome_unknown() {
+                    for entry in &entries {
+                        entry.retire_if_live(Retirement::DeleteUnconfirmed);
+                    }
                 }
+                if matches!(err, DataError::Timeout(_)) {
+                    self.mark_fence_unconfirmed(&cell, job_id, fence);
+                }
+                return Err(err);
             }
-            if matches!(err, DataError::Timeout(_)) {
-                self.mark_fence_unconfirmed(&cell, job_id, fence);
-            }
-            return Err(err);
-        }
+        };
 
-        self.apply_session_open_fenced(sid, eff_ttl_ms, exp, (job_id, fence, &cell), now_ms);
+        self.apply_session_open_fenced(sid, eff_ttl_ms, exp, (job_id, fence, &cell), index, now_ms);
 
         out.write_u64(sid);
         out.write_u64(exp);
@@ -5761,12 +5836,13 @@ impl DataService {
         ttl_ms: u64,
         expires_at_ms: u64,
         (job_id, fence, cell): (JobId, JobFence, &FenceCell),
+        raised_at: u64,
         now_ms: u64,
     ) {
         let (revoked, rose) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let revoked = sessions.revoke_superseded_sessions(job_id, fence);
-            let rose = sessions.raise_fence(job_id, fence);
+            let rose = sessions.raise_fence(job_id, fence, raised_at);
             sessions.insert_fenced(session_id, ttl_ms, expires_at_ms, job_id, fence);
             (revoked, rose)
         };
@@ -5791,11 +5867,18 @@ impl DataService {
     }
 
     /// Raises `job_id`'s fence without opening a session, revoking what a fenced open would.
-    fn apply_fence_raise(&self, cell: &FenceCell, job_id: JobId, fence: JobFence, now_ms: u64) {
+    fn apply_fence_raise(
+        &self,
+        cell: &FenceCell,
+        job_id: JobId,
+        fence: JobFence,
+        raised_at: u64,
+        now_ms: u64,
+    ) {
         let (revoked, rose) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let revoked = sessions.revoke_superseded_sessions(job_id, fence);
-            (revoked, sessions.raise_fence(job_id, fence))
+            (revoked, sessions.raise_fence(job_id, fence, raised_at))
         };
         if rose {
             cell.moved();
@@ -5896,6 +5979,18 @@ impl DataService {
         Ok(())
     }
 
+    fn enter_session_close(&self) -> SessionCloseGuard<'_> {
+        let read = self
+            .session_close_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        self.pending_session_closes.fetch_add(1, Ordering::Release);
+        SessionCloseGuard {
+            pending: &self.pending_session_closes,
+            _read: read,
+        }
+    }
+
     /// Close `session_id` and delete its ephemeral objects. In Raft mode one replicated
     /// `WAL_CMD_SESSION_CLOSE` covers the objects too.
     fn close_session(&self, session_id: u64) -> Result<u32, DataError> {
@@ -5913,6 +6008,7 @@ impl DataService {
                 session.ephemeral_objects.iter().copied().collect()
             };
             let entries = self.catalog_entries(&ephemeral_oids);
+            let _close = self.enter_session_close();
             if let Err(err) = self.log_session_close(session_id) {
                 if err.outcome_unknown() {
                     for entry in &entries {
@@ -5957,6 +6053,7 @@ impl DataService {
                     }
                     session.fencing.is_some()
                 };
+                let _close = is_fenced.then(|| self.enter_session_close());
                 if is_fenced {
                     self.log_session_close(session_id)
                         .map_err(|err| close_error(reaped, err))?;
@@ -6722,16 +6819,29 @@ impl DataService {
                 hook();
             }
         }
-        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-        let entry = cat
-            .get_by_name(namespace, name)
-            .and_then(|object_id| cat.by_id.get(&object_id))
-            .filter(|e| !self.creation_pending(e))
-            .ok_or_else(not_found)?;
-        if let Caller::Job(grant) = caller
-            && !grant.names_object(entry.meta.object_id, entry.meta.kind, &entry.meta.namespace)
-        {
-            return Err(not_found());
+        let entry = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            let entry = cat
+                .get_by_name(namespace, name)
+                .and_then(|object_id| cat.by_id.get(&object_id))
+                .filter(|e| !self.creation_pending(e))
+                .ok_or_else(not_found)?;
+            if let Caller::Job(grant) = caller
+                && !grant.names_object(entry.meta.object_id, entry.meta.kind, &entry.meta.namespace)
+            {
+                return Err(not_found());
+            }
+            Arc::clone(entry)
+        };
+        if let Caller::Job(grant) = caller {
+            let raised_at = grant.raised_at();
+            if entry.settled_through.load(Ordering::Acquire) < raised_at {
+                match self.settle_before(&entry, raised_at) {
+                    Ok(()) => {}
+                    Err(DataError::NotFound(_)) => return Err(not_found()),
+                    Err(err) => return Err(err),
+                }
+            }
         }
         if let Some(expected) = expected_kind
             && entry.meta.kind != expected
@@ -9872,7 +9982,7 @@ impl DataService {
                     incarnation: r.read_u64()?,
                     epoch: r.read_u64()?,
                 };
-                sessions.raise_fence(job_id, fence);
+                sessions.raise_fence(job_id, fence, 0);
             }
             let lock_count = r.read_checked_count(28)?;
             for _ in 0..lock_count {
@@ -9932,6 +10042,16 @@ impl DataService {
         new_term: Option<LeaderTerm>,
         replay_mode: SessionReplayMode<'_>,
     ) -> Result<(), WalApplyError> {
+        self.apply_wal_command_at(0, bytes, new_term, replay_mode)
+    }
+
+    pub(crate) fn apply_wal_command_at(
+        &self,
+        index: u64,
+        bytes: &[u8],
+        new_term: Option<LeaderTerm>,
+        replay_mode: SessionReplayMode<'_>,
+    ) -> Result<(), WalApplyError> {
         let mut r = BinReader::new(bytes);
         let mut cmd = r.read_u8()?;
         let mut expired = Vec::new();
@@ -9969,12 +10089,13 @@ impl DataService {
                     header.read_u64().unwrap_or_default()
                 )
             },
-            || self.apply_wal_body(cmd, r, &expired, new_term, replay_mode),
+            || self.apply_wal_body(index, cmd, r, &expired, new_term, replay_mode),
         )
     }
 
     fn apply_wal_body(
         &self,
+        index: u64,
         cmd: u8,
         mut r: BinReader<'_>,
         expired: &[u64],
@@ -10113,6 +10234,7 @@ impl DataService {
                     ttl_ms,
                     expires_at_ms,
                     (JobId::new(job_shard, job_seq), fence, &cell),
+                    index,
                     now_ms,
                 );
             }
@@ -10126,7 +10248,7 @@ impl DataService {
                 finish(r)?;
                 let cell = self.fence_cell(job_id);
                 let _order = cell.order.write().unwrap_or_else(|e| e.into_inner());
-                self.apply_fence_raise(&cell, job_id, fence, now_ms);
+                self.apply_fence_raise(&cell, job_id, fence, index, now_ms);
             }
             WAL_CMD_SESSION_ID_FLOOR => {
                 let floor = r.read_u64()?;

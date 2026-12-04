@@ -1172,6 +1172,9 @@ fn a_queue_get_blocked_by_a_wal_writer_leaves_the_message_when_its_grant_ends() 
         let mut api = node.api();
         let queue = named(&mut api, ObjectKind::Queue, NS, "q");
         let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        // Settle the placement's first-touch handoff barrier before pausing the writer so the
+        // QueueGet reaches handle_queue_get and registers its wait before blocking on durable_gate.
+        node.job(&grant).queue_stats(queue).unwrap();
         let mut writer = node.api();
         log.arm(WAL_CMD_QUEUE_PUT_V2);
         let put = std::thread::spawn(move || writer.queue_put_batch(queue, &[b"m"], true));
@@ -1203,6 +1206,14 @@ fn a_lock_acquire_blocked_by_a_wal_writer_leaves_the_lock_free_when_its_grant_en
             .lock_acquire(lock, "owner", LockMode::Exclusive, 600_000, 0)
             .unwrap();
         let grant = short_grant(&node, &[(lock, ObjectKind::Lock, DATA_GRANT_OP_BIT1)]);
+        // Settle the placement's first-touch handoff barrier before pausing the writer so the
+        // LockAcquire reaches handle_lock_acquire and registers its wait before blocking on
+        // durable_gate.
+        assert!(
+            node.job(&grant)
+                .lock_acquire(lock, "job", LockMode::Exclusive, 1_000, 0)
+                .is_err()
+        );
         let mut writer = node.api();
         log.arm(WAL_CMD_LOCK_RELEASE);
         let release =
@@ -1221,6 +1232,42 @@ fn a_lock_acquire_blocked_by_a_wal_writer_leaves_the_lock_free_when_its_grant_en
         assert_refused(&node, &mut worker, ended, refused);
         api.lock_acquire(lock, "other", LockMode::Exclusive, 1_000, 0)
             .unwrap();
+    }
+}
+
+#[test]
+fn a_first_touch_blocked_in_settle_before_is_refused_when_its_grant_ends() {
+    const WAL_CMD_QUEUE_PUT_V2: u8 = 25;
+    for ended in [Ended::Expired, Ended::Superseded] {
+        let log = Arc::new(PauseOnWalCmdLog::new());
+        let node = Node::start_arc(log.clone());
+        let mut api = node.api();
+        let queue = named(&mut api, ObjectKind::Queue, NS, "q");
+        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        let mut writer = node.api();
+        log.arm(WAL_CMD_QUEUE_PUT_V2);
+        let put = std::thread::spawn(move || writer.queue_put_batch(queue, &[b"m"], true));
+        log.wait_until_paused(Duration::from_secs(8));
+        // Present the grant while the writer holds durable_gate, then send a first-touch read
+        // (QueueStats) that blocks inside lookup_object::settle_before.
+        let mut worker = node.worker();
+        let handle = worker
+            .present_grant(&node.issuer.issue(&grant).unwrap())
+            .unwrap();
+        let mut frame = BinWriter::with_capacity(16);
+        frame.write_u64(queue);
+        frame.write_u32(handle);
+        worker
+            .send_pipelined(Opcode::QueueStats, FLAG_GRANT, frame.as_slice())
+            .unwrap();
+        worker.flush().unwrap();
+        // Give the server thread time to enter settle_before on durable_gate.
+        std::thread::sleep(Duration::from_millis(100));
+        let refused = ended.end(&node, &grant);
+        log.release();
+        put.join().unwrap().unwrap();
+        assert_refused(&node, &mut worker, ended, refused);
+        take_original(&mut api, queue);
     }
 }
 
