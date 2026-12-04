@@ -17,6 +17,7 @@ use rvisor_kernel_abi::signal::{SigSet, SignalStack};
 
 pub mod arm64;
 pub mod layout;
+pub(crate) mod le;
 pub mod stack;
 pub mod x86_64;
 
