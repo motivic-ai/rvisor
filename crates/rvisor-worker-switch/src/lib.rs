@@ -13,6 +13,7 @@ pub mod api_location;
 pub mod cli;
 pub mod crypto;
 pub mod dns;
+pub mod egress_proxy;
 pub mod gso;
 mod hold;
 pub mod location;
@@ -64,6 +65,14 @@ pub use dns::{
     SVC_PARAM_KEY_ECH, SystemUpstreamResolver, TcpDnsOutcome, TcpDnsTable, UdpUpstreamResolver,
     UpstreamResolver, build_dns_query, build_svcb_rdata, build_udp_dns_reply, encode_dns_name,
     parse_resolv_conf, strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
+};
+pub use egress_proxy::{
+    AllowHostPattern, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_WORKER_THREADS, EgressProxyConfig, EgressProxyError,
+    EgressProxyServer, EgressProxyStats, EgressSecretRule, EphemeralCa, MIN_PLACEHOLDER_SUFFIX_LEN,
+    MintedLeafCert, PLACEHOLDER_PREFIX, PROXY_AUTH_USERNAME, SandboxProxyHandle,
+    SecretInjectionScope, SubstitutionError, generate_placeholder, substitute_body,
+    substitute_headers,
 };
 pub use gso::{
     DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,

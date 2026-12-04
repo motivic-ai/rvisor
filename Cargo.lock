@@ -1740,16 +1740,26 @@ dependencies = [
 name = "rvisor-worker-switch"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "mio",
  "nix",
  "ring",
  "rustix",
+ "rustls",
+ "rustls-pki-types",
  "rvisor-common",
  "rvisor-kernel-net",
  "rvisor-protocol",
  "rvisor-ring",
  "socket2",
  "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]
