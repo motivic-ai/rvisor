@@ -705,6 +705,8 @@ impl RelayConn {
                             ))
                         } else if (flags & FLAG_RESPONSE) != 0 {
                             Some("unexpected FLAG_RESPONSE on guest request".to_owned())
+                        } else if (flags & FLAG_GRANT) != 0 {
+                            Some("unexpected FLAG_GRANT on guest request".to_owned())
                         } else if status != STATUS_OK {
                             Some(format!("non-zero status {status} on guest request"))
                         } else {
@@ -2903,5 +2905,38 @@ mod relay_outcome_tests {
                 "unknown flag bit {unknown_bit:#06x} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn guest_request_with_flag_grant_is_rejected_with_invalid_frame() {
+        let mut conn = RelayConn::new();
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        hdr[0..4].copy_from_slice(&DATA_FRAME_MAGIC);
+        hdr[4..6].copy_from_slice(&DATA_PROTO_VERSION.to_le_bytes());
+        hdr[6..8].copy_from_slice(&FLAG_GRANT.to_le_bytes());
+        hdr[8..10].copy_from_slice(&OP_PING.to_le_bytes());
+        hdr[12..20].copy_from_slice(&11u64.to_le_bytes());
+        let shared = Arc::new(RelayShared {
+            socket_path: PathBuf::from("/nonexistent/relay.sock"),
+            job_id: JobId::new(0, 1),
+            upstream_scope: None,
+            objects: RwLock::new(ObjectRegistry::default()),
+            client_pool: Mutex::new(Vec::new()),
+            client_pool_cv: Condvar::new(),
+            client_pool_limit: 1,
+            client_pool_open: AtomicUsize::new(0),
+            max_conns: 4,
+            open_conns: AtomicUsize::new(1),
+            detached: AtomicBool::new(false),
+            detach_gen: AtomicU64::new(0),
+            active_conns: Mutex::new(Vec::new()),
+        });
+        let (written, _) = conn.write_bytes(&shared, &hdr).unwrap();
+        assert_eq!(written, FRAME_HEADER_LEN);
+        let mut reply = [0u8; 256];
+        let (n, _) = conn.read_bytes(&mut reply).unwrap();
+        assert!(n >= FRAME_HEADER_LEN);
+        let status = u16::from_le_bytes([reply[10], reply[11]]);
+        assert_eq!(status, STATUS_INVALID_FRAME);
     }
 }

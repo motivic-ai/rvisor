@@ -63,6 +63,8 @@ pub const RVDT_STATUS_DRAINING: u16 = 20;
 
 /// `RVDT` opcode `Ping`, which the unsolicited drain notice carries with stream id `0`.
 const RVDT_OPCODE_PING: u16 = 0x0002;
+/// `RVDT` opcode `GrantPresent`, never permitted from untrusted relayed RVDR peers.
+const RVDT_OPCODE_GRANT_PRESENT: u16 = 0x000e;
 
 /// Default per-request socket read/write timeout.
 pub const DEFAULT_UPSTREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -778,12 +780,28 @@ fn validate_rvdt_request_frame(payload: &[u8]) -> Result<u16, WorkerDataError> {
         )));
     }
     let flags = u16::from_le_bytes([payload[6], payload[7]]);
+    if (flags & !RVDT_KNOWN_FLAGS) != 0 {
+        return Err(WorkerDataError::Protocol(format!(
+            "unknown RVDT request flags 0x{:04x}",
+            flags & !RVDT_KNOWN_FLAGS
+        )));
+    }
     if (flags & RVDT_FLAG_RESPONSE) != 0 {
         return Err(WorkerDataError::Protocol(
             "RVDT request frame must not set FLAG_RESPONSE".into(),
         ));
     }
+    if (flags & RVDT_FLAG_GRANT) != 0 {
+        return Err(WorkerDataError::Protocol(
+            "RVDT request frame must not set FLAG_GRANT".into(),
+        ));
+    }
     let opcode = u16::from_le_bytes([payload[8], payload[9]]);
+    if opcode == RVDT_OPCODE_GRANT_PRESENT {
+        return Err(WorkerDataError::Protocol(
+            "RVDT request frame must not relay GrantPresent".into(),
+        ));
+    }
     let payload_len =
         u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]) as usize;
     if payload_len > MAX_RVDT_FRAME_LEN {
@@ -1118,5 +1136,36 @@ mod tests {
                 "unexpected error for bit {unknown_bit:#06x}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn validate_rvdt_request_frame_rejects_flag_grant_unknown_flags_and_grant_present() {
+        let make_req = |flags: u16, opcode: u16| -> [u8; RVDT_HEADER_LEN] {
+            let mut hdr = [0u8; RVDT_HEADER_LEN];
+            hdr[0..4].copy_from_slice(&RVDT_MAGIC);
+            hdr[4..6].copy_from_slice(&RVDT_VERSION.to_le_bytes());
+            hdr[6..8].copy_from_slice(&flags.to_le_bytes());
+            hdr[8..10].copy_from_slice(&opcode.to_le_bytes());
+            hdr[12..20].copy_from_slice(&1u64.to_le_bytes());
+            hdr
+        };
+
+        assert_eq!(
+            validate_rvdt_request_frame(&make_req(0, RVDT_OPCODE_PING)).unwrap(),
+            RVDT_OPCODE_PING
+        );
+        for bad_flags in [RVDT_FLAG_GRANT, 0x0040u16, 0x8000u16] {
+            assert!(
+                matches!(
+                    validate_rvdt_request_frame(&make_req(bad_flags, RVDT_OPCODE_PING)),
+                    Err(WorkerDataError::Protocol(_))
+                ),
+                "request flags {bad_flags:#06x} must be rejected"
+            );
+        }
+        assert!(matches!(
+            validate_rvdt_request_frame(&make_req(0, RVDT_OPCODE_GRANT_PRESENT)),
+            Err(WorkerDataError::Protocol(_))
+        ));
     }
 }

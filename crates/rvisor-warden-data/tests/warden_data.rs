@@ -1635,7 +1635,7 @@ fn data_session_snapshot_v2_carries_the_whole_job_id_in_ten_bytes() {
     let bytes = snap.encode().unwrap();
     #[rustfmt::skip]
     let want: [u8; 28] = [
-        b'R', b'V', b'D', b'S',
+        b'R', b'V', b'W', b'S',
         0x02, 0x00,
         0x34, 0x12, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
         0, 0, 0, 0,

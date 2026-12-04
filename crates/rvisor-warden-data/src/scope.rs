@@ -993,7 +993,7 @@ impl ConnFilter {
         if magic != DATA_FRAME_MAGIC
             || version != DATA_PROTO_VERSION
             || (flags & !KNOWN_FLAGS_MASK) != 0
-            || (flags & FLAG_RESPONSE) != 0
+            || (flags & (FLAG_RESPONSE | FLAG_GRANT)) != 0
             || payload_len > MAX_DATA_FRAME_LEN
         {
             let sid = if magic == DATA_FRAME_MAGIC {
@@ -1547,7 +1547,7 @@ impl UpstreamFrameFilter {
         if magic != DATA_FRAME_MAGIC
             || version != DATA_PROTO_VERSION
             || (flags & !KNOWN_FLAGS_MASK) != 0
-            || (flags & FLAG_RESPONSE) != 0
+            || (flags & (FLAG_RESPONSE | FLAG_GRANT)) != 0
             || payload_len > MAX_DATA_FRAME_LEN as usize
             || FRAME_HEADER_LEN.checked_add(payload_len) != Some(raw_frame.len())
         {
@@ -1836,26 +1836,25 @@ mod tests {
     }
 
     #[test]
-    fn check_upstream_request_accepts_flag_grant_and_rejects_unknown_flags() {
+    fn check_upstream_request_rejects_flag_grant_and_unknown_flags() {
         assert_eq!(KNOWN_FLAGS_MASK, 0x003F);
         let scope = ScopeState::new(DataScope::new("tenant-a"));
 
         assert!(
-            UpstreamFrameFilter::check_upstream_request(&scope, &make_ping_request(FLAG_GRANT))
-                .is_ok(),
-            "FLAG_GRANT must be accepted by header flag validation"
+            UpstreamFrameFilter::check_upstream_request(&scope, &make_ping_request(0)).is_ok(),
+            "valid guest request flags must be accepted"
         );
 
-        for unknown_bit in [0x0040u16, 0x8000u16] {
+        for rejected_bit in [FLAG_GRANT, 0x0040u16, 0x8000u16] {
             let err_frame = UpstreamFrameFilter::check_upstream_request(
                 &scope,
-                &make_ping_request(unknown_bit),
+                &make_ping_request(rejected_bit),
             )
-            .expect_err("unknown flag bit must be rejected");
+            .expect_err("FLAG_GRANT and unknown flag bits must be rejected on guest requests");
             let status = u16::from_le_bytes([err_frame[10], err_frame[11]]);
             assert_eq!(
                 status, STATUS_INVALID_FRAME,
-                "unknown flag bit {unknown_bit:#06x} must return STATUS_INVALID_FRAME"
+                "flag bit {rejected_bit:#06x} must return STATUS_INVALID_FRAME"
             );
         }
     }

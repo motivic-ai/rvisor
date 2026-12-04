@@ -9712,6 +9712,8 @@ impl DataService {
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
+        authorize_sync(caller, Opcode::SyncDictDelta)?;
+
         let mut r = BinReader::new(payload);
         let namespace = r.read_string()?;
         let name = r.read_string()?;
@@ -9741,8 +9743,6 @@ impl DataService {
             });
         }
         r.finish()?;
-
-        authorize_sync(caller, Opcode::SyncDictDelta)?;
 
         if name.is_empty() {
             return Err(DataError::InvalidArgument(
@@ -9806,6 +9806,8 @@ impl DataService {
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
+        authorize_sync(caller, Opcode::SyncCounterDelta)?;
+
         let mut r = BinReader::new(payload);
         let namespace = r.read_string()?;
         let name = r.read_string()?;
@@ -9823,8 +9825,6 @@ impl DataService {
             });
         }
         r.finish()?;
-
-        authorize_sync(caller, Opcode::SyncCounterDelta)?;
 
         if name.is_empty() {
             return Err(DataError::InvalidArgument(
