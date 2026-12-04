@@ -601,6 +601,21 @@ impl ServicePool {
             .collect()
     }
 
+    /// Monotonic topology generation incremented on every replica add, remove, drain, or health update.
+    pub fn topology_generation(&self) -> u64 {
+        self.topology_gen.load(Ordering::Acquire)
+    }
+
+    /// Snapshot `(replica_id, addr)` for every replica currently tracked by the pool.
+    pub fn replica_addrs(&self) -> Vec<(JobId, SocketAddr)> {
+        self.replicas
+            .read()
+            .unwrap()
+            .iter()
+            .map(|r| (r.replica_id, r.addr))
+            .collect()
+    }
+
     /// Snapshot `(replica_id, addr)` for every currently eligible (Active & Healthy) replica.
     pub fn eligible_replicas(&self) -> Vec<(JobId, SocketAddr)> {
         self.replicas

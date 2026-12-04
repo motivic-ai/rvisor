@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,6 +13,31 @@ use super::client_hello::{
     DEFAULT_HELLO_READ_TIMEOUT, DEFAULT_MAX_CLIENT_HELLO_BYTES, read_client_hello_sni,
 };
 use super::proxy_v2::ProxyV2Header;
+
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < max).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 // ===========================================================================
 // Shared-IPv4 Port-443 SNI TCP Proxy Server with Bounded Graceful Drain
@@ -180,6 +205,8 @@ impl SniProxyServer {
         });
 
         let shared_bg = Arc::clone(&shared);
+        let active_permits = Arc::new(AtomicUsize::new(0));
+        let permits_bg = Arc::clone(&active_permits);
         let accept_thread = thread::Builder::new()
             .name("rvisor-sni-proxy-accept".into())
             .spawn(move || {
@@ -199,6 +226,12 @@ impl SniProxyServer {
                                 let _ = stream.shutdown(Shutdown::Both);
                                 break;
                             }
+                            let Some(permit) =
+                                ConnectionPermit::try_acquire(&permits_bg, DEFAULT_MAX_CONNECTIONS)
+                            else {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                continue;
+                            };
                             // BSD sockets can inherit O_NONBLOCK from the listener.
                             #[cfg(not(target_os = "linux"))]
                             if stream.set_nonblocking(false).is_err() {
@@ -233,6 +266,7 @@ impl SniProxyServer {
                                 config: config.clone(),
                                 directory: Arc::clone(&directory),
                                 shared: Arc::clone(&shared_bg),
+                                _permit: permit,
                             })
                             .is_err()
                             {
@@ -386,6 +420,7 @@ pub(super) struct SniConnection {
     config: SniProxyConfig,
     directory: Arc<dyn SniDirectory>,
     shared: Arc<ProxySharedState>,
+    _permit: ConnectionPermit,
 }
 
 impl SniConnection {
@@ -416,6 +451,7 @@ pub(super) fn handle_sni_connection(
         config,
         directory,
         shared,
+        _permit,
     } = conn;
     let _guard = ConnGuard {
         conn_id,
@@ -493,12 +529,14 @@ pub(super) fn handle_sni_connection(
             return;
         }
     };
+    let _ = backend.set_write_timeout(Some(config.backend_connect_timeout));
     if backend.write_all(&proxy_hdr).is_err() || backend.write_all(&raw_hello).is_err() {
         shared.metrics.lock().unwrap().connections_backend_failed += 1;
         let _ = client.shutdown(Shutdown::Both);
         let _ = backend.shutdown(Shutdown::Both);
         return;
     }
+    let _ = backend.set_write_timeout(None);
 
     {
         let mut m = shared.metrics.lock().unwrap();

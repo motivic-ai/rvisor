@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -10,6 +10,31 @@ use crate::sni_proxy::ProxyV2Header;
 use super::pool::{RequestContext, ServicePool};
 use super::scale_from_zero::format_http_503_retry_after;
 use super::server::splice_streams;
+
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < max).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 // ===========================================================================
 // 6. Client Address Preservation (L7 Headers & Per-Service Tenant Router)
@@ -138,6 +163,8 @@ impl PerServiceTenantRouter {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let active_bg = Arc::clone(&active_connections);
 
         let accept_thread = thread::Builder::new()
             .name("rvisor-tenant-router".into())
@@ -145,18 +172,31 @@ impl PerServiceTenantRouter {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            let Some(permit) =
+                                ConnectionPermit::try_acquire(&active_bg, DEFAULT_MAX_CONNECTIONS)
+                            else {
+                                drop(stream);
+                                continue;
+                            };
+                            let _ = stream.set_nonblocking(false);
                             let p = Arc::clone(&pool);
                             let m = mode.clone();
                             let _ = thread::Builder::new()
                                 .name("rvisor-tenant-router-conn".into())
                                 .spawn(move || {
+                                    let _permit = permit;
                                     handle_tenant_router_conn(stream, actual_addr, p, m);
                                 });
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(1));
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
                     }
                 }
             })?;
@@ -255,26 +295,22 @@ fn handle_tenant_router_conn(
                 }
             };
 
-            let header_text = String::from_utf8_lossy(&raw[..header_end]);
-            let mut lines = header_text.split("\r\n");
-            let Some(request_line) = lines.next() else {
+            let Ok((parsed_headers, out_req)) = parse_and_rewrite_l7_http_request(
+                &raw[..header_end],
+                &raw[header_end + 4..],
+                original_client.ip(),
+                authority.as_deref(),
+                &fwd_cfg,
+            ) else {
+                let _ = incoming.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = incoming.shutdown(Shutdown::Both);
                 return;
             };
-            let mut parsed_headers = Vec::new();
-            let mut host_hdr: Option<String> = None;
-            for line in lines {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim().to_owned();
-                    let val = v.trim().to_owned();
-                    if key.eq_ignore_ascii_case("host") {
-                        host_hdr = Some(val.clone());
-                    }
-                    parsed_headers.push((key, val));
-                }
-            }
 
             let mut ctx = RequestContext::from_client_addr(original_client);
-            ctx.headers = parsed_headers.clone();
+            ctx.headers = parsed_headers;
             let Some(lease) = pool.acquire_replica(&ctx) else {
                 let resp = format_http_503_retry_after(1, "no healthy replicas");
                 let _ = incoming.write_all(&resp);
@@ -290,6 +326,7 @@ fn handle_tenant_router_conn(
                 return;
             };
             let _ = backend.set_nodelay(true);
+            let _ = backend.set_write_timeout(Some(Duration::from_secs(3)));
             let _ = incoming.set_read_timeout(None);
 
             if fwd_cfg.emit_proxy_v2
@@ -303,32 +340,162 @@ fn handle_tenant_router_conn(
                 }
             }
 
-            let rewritten = inject_client_ip_headers(
-                &parsed_headers,
-                original_client.ip(),
-                "https",
-                host_hdr.as_deref().or(authority.as_deref()),
-                &fwd_cfg,
-            );
-            let mut out_req = Vec::with_capacity(raw.len() + 128);
-            out_req.extend_from_slice(request_line.as_bytes());
-            out_req.extend_from_slice(b"\r\n");
-            for (k, v) in rewritten {
-                out_req.extend_from_slice(k.as_bytes());
-                out_req.extend_from_slice(b": ");
-                out_req.extend_from_slice(v.as_bytes());
-                out_req.extend_from_slice(b"\r\n");
-            }
-            out_req.extend_from_slice(b"\r\n");
-            out_req.extend_from_slice(&raw[header_end + 4..]);
-
             if backend.write_all(&out_req).is_err() {
                 let _ = incoming.shutdown(Shutdown::Both);
                 let _ = backend.shutdown(Shutdown::Both);
                 return;
             }
+            let _ = backend.set_write_timeout(None);
             splice_streams(incoming, backend);
             drop(lease);
         }
+    }
+}
+
+type ParsedL7Request = (Vec<(String, String)>, Vec<u8>);
+
+/// Strictly parse and rewrite an HTTP/1.1 request head for `TenantRouterMode::HttpL7`:
+/// - Rejects any bare `\r` or `\n` in the request line or header names/values (header smuggling).
+/// - Strips client `Connection` / `Keep-Alive` headers and injects `Connection: close` so
+///   subsequent pipelined/keep-alive requests cannot bypass `inject_client_ip_headers`.
+fn parse_and_rewrite_l7_http_request(
+    header_bytes: &[u8],
+    body_prefix: &[u8],
+    client_ip: IpAddr,
+    authority: Option<&str>,
+    fwd_cfg: &ClientIpForwardingConfig,
+) -> Result<ParsedL7Request, &'static str> {
+    let header_text = std::str::from_utf8(header_bytes).map_err(|_| "non-utf8 headers")?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().ok_or("missing request line")?;
+    if request_line.is_empty() || request_line.contains('\r') || request_line.contains('\n') {
+        return Err("invalid request line");
+    }
+
+    let mut parsed_headers = Vec::new();
+    let mut host_hdr: Option<String> = None;
+    for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err("bare CR or LF in header line");
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err("malformed header line");
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty()
+            || key.contains('\r')
+            || key.contains('\n')
+            || val.contains('\r')
+            || val.contains('\n')
+        {
+            return Err("invalid header name or value");
+        }
+        // Strip client Connection / Keep-Alive so keep-alive / pipelining cannot bypass XFF injection.
+        if key.eq_ignore_ascii_case("connection") || key.eq_ignore_ascii_case("keep-alive") {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("host") {
+            host_hdr = Some(val.to_owned());
+        }
+        parsed_headers.push((key.to_owned(), val.to_owned()));
+    }
+
+    let mut rewritten = inject_client_ip_headers(
+        &parsed_headers,
+        client_ip,
+        "https",
+        host_hdr.as_deref().or(authority),
+        fwd_cfg,
+    );
+    rewritten.push(("Connection".to_owned(), "close".to_owned()));
+
+    let mut out_req = Vec::with_capacity(header_bytes.len() + body_prefix.len() + 128);
+    out_req.extend_from_slice(request_line.as_bytes());
+    out_req.extend_from_slice(b"\r\n");
+    for (k, v) in rewritten {
+        out_req.extend_from_slice(k.as_bytes());
+        out_req.extend_from_slice(b": ");
+        out_req.extend_from_slice(v.as_bytes());
+        out_req.extend_from_slice(b"\r\n");
+    }
+    out_req.extend_from_slice(b"\r\n");
+    out_req.extend_from_slice(body_prefix);
+    Ok((parsed_headers, out_req))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn tenant_router_l7_rejects_bare_cr_lf_and_enforces_connection_close() {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+        let cfg = ClientIpForwardingConfig::default();
+
+        // Bare LF in request line -> rejected.
+        assert!(
+            parse_and_rewrite_l7_http_request(
+                b"GET /ok HTTP/1.1\nHost: example.com",
+                b"",
+                ip,
+                None,
+                &cfg,
+            )
+            .is_err()
+        );
+
+        // Bare CR in header value -> rejected.
+        assert!(
+            parse_and_rewrite_l7_http_request(
+                b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX-Evil: a\rX-Forwarded-For: 1.2.3.4",
+                b"",
+                ip,
+                None,
+                &cfg,
+            )
+            .is_err()
+        );
+
+        // Bare LF in header value -> rejected.
+        assert!(
+            parse_and_rewrite_l7_http_request(
+                b"GET /ok HTTP/1.1\r\nHost: example.com\r\nX-Evil: a\nX-Forwarded-For: 1.2.3.4",
+                b"",
+                ip,
+                None,
+                &cfg,
+            )
+            .is_err()
+        );
+
+        // Valid request with `Connection: keep-alive` & `Keep-Alive: timeout=60` is rewritten to
+        // `Connection: close`, stripping keep-alive and spoofed X-Forwarded-For.
+        let (_headers, out) = parse_and_rewrite_l7_http_request(
+            b"GET /hello HTTP/1.1\r\nHost: app.example\r\nConnection: keep-alive\r\nKeep-Alive: timeout=60\r\nX-Forwarded-For: 9.9.9.9",
+            b"",
+            ip,
+            None,
+            &cfg,
+        )
+        .expect("valid request should succeed");
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(
+            text.contains("\r\nConnection: close\r\n"),
+            "expected Connection: close in rewritten request: {text:?}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains("keep-alive"),
+            "keep-alive must be stripped: {text:?}"
+        );
+        assert!(
+            text.contains("\r\nX-Forwarded-For: 198.51.100.42\r\n"),
+            "expected real client IP in XFF: {text:?}"
+        );
+        assert!(
+            !text.contains("9.9.9.9"),
+            "spoofed XFF must be stripped: {text:?}"
+        );
     }
 }
