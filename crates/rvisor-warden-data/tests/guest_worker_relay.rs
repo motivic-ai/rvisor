@@ -5,10 +5,8 @@
 //! guest `/run/rvisor/data` (`RVDT` v2) bridged directly over `rvisor_ring::RingPair` shared
 //! memory to `WorkerDataDaemon`.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,25 +36,11 @@ const ECONNREFUSED: Errno = Errno(111);
 /// cannot exhaust a default `ulimit -n 1024` FD limit.
 static MAX_CONNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-wdata-relay-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-wdata-relay-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn ensure_host() {
@@ -445,8 +429,8 @@ fn decode_u32_resp(body: &[u8]) -> u32 {
 
 #[test]
 fn two_sandboxes_exchange_ring_and_queue_over_ringpair_shm() {
-    let dir = TempDir::new("two-sbx");
-    let sock = dir.0.join("worker-data.sock");
+    let dir = temp_dir("two-sbx");
+    let sock = dir.path().join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
@@ -728,8 +712,8 @@ fn two_sandboxes_exchange_ring_and_queue_over_ringpair_shm() {
 
 #[test]
 fn namespace_isolation_and_delimiter_collision_resistance() {
-    let dir = TempDir::new("ns-iso");
-    let sock = dir.0.join("worker-data.sock");
+    let dir = temp_dir("ns-iso");
+    let sock = dir.path().join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
@@ -842,19 +826,19 @@ fn namespace_isolation_and_delimiter_collision_resistance() {
 
 #[test]
 fn framing_edge_cases_limits_and_detach_for_clone() {
-    let dir = TempDir::new("edge");
-    let missing_sock = dir.0.join("missing.sock");
+    let dir = temp_dir("edge");
+    let missing_sock = dir.path().join("missing.sock");
     let sbx_down = RelaySandbox::new(&missing_sock, JobId::new(0, 1), None);
     assert_eq!(sbx_down.try_open(), Err(Errno::ENOENT));
     assert_eq!(sbx_down.file.open_count(), 0);
 
-    let dead_sock = dir.0.join("dead.sock");
+    let dead_sock = dir.path().join("dead.sock");
     drop(std::os::unix::net::UnixListener::bind(&dead_sock).unwrap());
     let sbx_dead = RelaySandbox::new(&dead_sock, JobId::new(0, 1), None);
     assert_eq!(sbx_dead.try_open(), Err(ECONNREFUSED));
     assert_eq!(sbx_dead.file.open_count(), 0);
 
-    let sock = dir.0.join("worker-data.sock");
+    let sock = dir.path().join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
@@ -1080,8 +1064,8 @@ fn framing_edge_cases_limits_and_detach_for_clone() {
 
 #[test]
 fn wire_compatibility_with_infra_data_codecs() {
-    let dir = TempDir::new("wire-compat");
-    let sock = dir.0.join("worker-data.sock");
+    let dir = temp_dir("wire-compat");
+    let sock = dir.path().join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
@@ -1142,8 +1126,8 @@ fn wire_compatibility_with_infra_data_codecs() {
 
 #[test]
 fn poisoned_tx_returns_eof_after_error_reply_and_reports_pollerr_pollhup() {
-    let dir = TempDir::new("poisoned-tx");
-    let sock = dir.0.join("worker-data.sock");
+    let dir = temp_dir("poisoned-tx");
+    let sock = dir.path().join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
@@ -1228,8 +1212,8 @@ fn poisoned_tx_returns_eof_after_error_reply_and_reports_pollerr_pollhup() {
 
 #[test]
 fn queue_nack_rejects_flag_durable() {
-    let dir = TempDir::new("nack-durable");
-    let sock = dir.0.join("worker-data.sock");
+    let dir = temp_dir("nack-durable");
+    let sock = dir.path().join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
@@ -1295,8 +1279,8 @@ fn queue_nack_rejects_flag_durable() {
 
 #[test]
 fn queue_put_rejects_nonzero_max_wait_ms_on_local_shm_path() {
-    let dir = TempDir::new("put-max-wait-shm");
-    let sock = dir.0.join("worker-data.sock");
+    let dir = temp_dir("put-max-wait-shm");
+    let sock = dir.path().join("worker-data.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
@@ -1366,8 +1350,8 @@ fn queue_put_rejects_nonzero_max_wait_ms_on_local_shm_path() {
 
 #[test]
 fn worker_relay_data_file_recovers_open_guest_fd_across_daemon_restart() {
-    let dir = TempDir::new("p27-relay-restart");
-    let sock_path = dir.0.join("worker-data.sock");
+    let dir = temp_dir("p27-relay-restart");
+    let sock_path = dir.path().join("worker-data.sock");
 
     let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let h1 = v1.start_unix(&sock_path).unwrap();
@@ -1555,8 +1539,8 @@ fn worker_relay_data_file_recovers_open_guest_fd_across_daemon_restart() {
 
 #[test]
 fn worker_relay_data_file_side_by_side_upgrade_continuity() {
-    let dir = TempDir::new("p27-relay-upgrade");
-    let sock_path = dir.0.join("worker-data.sock");
+    let dir = temp_dir("p27-relay-upgrade");
+    let sock_path = dir.path().join("worker-data.sock");
 
     let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let h1 = v1.start_unix(&sock_path).unwrap();
@@ -1724,8 +1708,8 @@ fn worker_relay_data_file_side_by_side_upgrade_continuity() {
 
 #[test]
 fn worker_relay_data_file_rapid_restarts_and_detach_for_clone() {
-    let dir = TempDir::new("p27-rapid-restart");
-    let sock_path = dir.0.join("worker-data.sock");
+    let dir = temp_dir("p27-rapid-restart");
+    let sock_path = dir.path().join("worker-data.sock");
 
     let mut current_handle = WorkerDataDaemon::new(WorkerDataConfig::default())
         .unwrap()
@@ -1860,8 +1844,8 @@ fn worker_relay_data_file_max_conns_enforced_across_daemon_outage_and_restart() 
     let _cap_guard = MAX_CONNS_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let dir = TempDir::new("p27-max-conns-outage");
-    let sock_path = dir.0.join("worker-data.sock");
+    let dir = temp_dir("p27-max-conns-outage");
+    let sock_path = dir.path().join("worker-data.sock");
 
     let h1 = WorkerDataDaemon::new(WorkerDataConfig::default())
         .unwrap()

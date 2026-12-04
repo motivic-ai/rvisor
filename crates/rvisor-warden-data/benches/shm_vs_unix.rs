@@ -20,10 +20,8 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod bench {
-    use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -45,25 +43,11 @@ mod bench {
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "rvisor-wdata-shm-bench-{tag}-{}-{n}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(tag: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-wdata-shm-bench-{tag}-"))
+            .tempdir()
+            .expect("create temp dir")
     }
 
     fn ensure_host() {
@@ -668,9 +652,9 @@ mod bench {
     }
 
     pub(crate) fn bench_shm_vs_unix_same_run() {
-        let dir = TempDir::new("bench");
-        let shm_sock = dir.0.join("worker-data.sock");
-        let unix_sock = dir.0.join("infra-data.sock");
+        let dir = temp_dir("bench");
+        let shm_sock = dir.path().join("worker-data.sock");
+        let unix_sock = dir.path().join("infra-data.sock");
 
         let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
         let _daemon_handle = daemon.start_unix(&shm_sock).expect("start worker daemon");

@@ -15,10 +15,9 @@
 mod warden_data;
 
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,30 +34,11 @@ use warden_data::{
     SeekTarget as WardenSeekTarget, WardenDataClient, WardenDataError,
 };
 
-struct TempTestDir {
-    path: PathBuf,
-}
-
-impl TempTestDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-worker-data-{label}-{pid}-{n}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create unique test temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_test_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-worker-data-{label}-"))
+        .tempdir()
+        .expect("create unique test temp dir")
 }
 
 /// RAII child-process guard ensuring spawned daemon binaries are ALWAYS terminated and reaped even
@@ -454,7 +434,7 @@ impl UpstreamDataRelay for EchoUpstreamRelay {
 
 #[test]
 fn daemon_unix_socket_ring_queue_and_upstream_relay() {
-    let dir = TempTestDir::new("unix-ipc");
+    let dir = temp_test_dir("unix-ipc");
     let sock = dir.path().join("data.sock");
 
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
@@ -608,7 +588,7 @@ fn daemon_unix_socket_ring_queue_and_upstream_relay() {
 
 #[test]
 fn daemon_enforces_so_peercred_validator() {
-    let dir = TempTestDir::new("peercred");
+    let dir = temp_test_dir("peercred");
     let sock = dir.path().join("auth.sock");
 
     let cfg = WorkerDataConfig {
@@ -653,7 +633,7 @@ fn daemon_in_process_ringpair_attach_and_drop() {
 
 #[test]
 fn cross_process_worker_data_daemon_over_scm_rights_ringpair() {
-    let dir = TempTestDir::new("xproc");
+    let dir = temp_test_dir("xproc");
     let sock = dir.path().join("relay.sock");
     let listen_arg = format!("unix://{}", sock.display());
 
@@ -777,7 +757,7 @@ fn cli_run_data_relay_main_help_version_and_exit_after() {
         String::from_utf8_lossy(&help.stdout)
     );
 
-    let dir = TempTestDir::new("cli");
+    let dir = temp_test_dir("cli");
     let sock = dir.path().join("cli.sock");
     run_data_relay_main(&[
         "--listen".into(),
@@ -848,7 +828,7 @@ fn shm_queue_scm_rights_handover_attach() {
 
 #[test]
 fn end_to_end_resume_and_clone_ring_cursor_restoration() {
-    let dir = TempTestDir::new("snap-e2e");
+    let dir = temp_test_dir("snap-e2e");
     let sock = dir.path().join("snap.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let _handle = daemon.start_unix(&sock).unwrap();
@@ -1351,7 +1331,7 @@ fn b6_daemon_multi_queue_delivery_id_isolation() {
 
 #[test]
 fn m1_same_worker_clone_restore_does_not_clobber_parent_ring_cursor() {
-    let dir = TempTestDir::new("clone-cursor-iso");
+    let dir = temp_test_dir("clone-cursor-iso");
     let sock = dir.path().join("iso.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let _handle = daemon.start_unix(&sock).unwrap();
@@ -1585,7 +1565,7 @@ fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
     handle.shutdown();
 
     // 2) Shutdown MUST NOT hang if the Unix socket file was externally unlinked!
-    let dir = TempTestDir::new("unlink-shutdown");
+    let dir = temp_test_dir("unlink-shutdown");
     let sock = dir.path().join("ephemeral.sock");
     let daemon2 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let handle2 = daemon2.start_unix(&sock).unwrap();
@@ -1602,7 +1582,7 @@ fn m4_session_caps_hello_timeout_unlinked_socket_shutdown_and_client_timeout() {
     // 3) Client connect_unix_with_config respects timeout when peer stalls before SCM_RIGHTS!
     // The peer holds the stream until the client gives up (or 30 s), so only the timeout can
     // end the connect early.
-    let stall_dir = TempTestDir::new("stall-client");
+    let stall_dir = temp_test_dir("stall-client");
     let stall_sock = stall_dir.path().join("stall.sock");
     let listener = UnixListener::bind(&stall_sock).unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -1867,7 +1847,7 @@ fn m7_adversarial_malformed_rvdr_frames_against_daemon() {
 fn daemon_restart_inode_safe_unlink_and_zero_session_leak() {
     use std::sync::atomic::AtomicBool;
 
-    let tmp = TempTestDir::new("p27-inode-unlink");
+    let tmp = temp_test_dir("p27-inode-unlink");
     let sock_path = tmp.path().join("worker-data.sock");
 
     // Part A: Rebind at the same path while v1 is still running; shutting down v1 must NOT
@@ -1953,7 +1933,7 @@ fn daemon_restart_inode_safe_unlink_and_zero_session_leak() {
 
 #[test]
 fn daemon_side_by_side_upgrade_preserves_ring_and_queue_state() {
-    let tmp = TempTestDir::new("p27-state-handover");
+    let tmp = temp_test_dir("p27-state-handover");
     let sock_path = tmp.path().join("upgrade.sock");
 
     let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
@@ -2101,7 +2081,7 @@ fn colliding_folded_job_ids_isolate_ring_cursors_and_upstream_identity() {
     // Same sequence as job A on another shard: one key if the shard were dropped.
     let job_c = JobId::new(1, 1);
 
-    let dir = TempTestDir::new("job-id-collision");
+    let dir = temp_test_dir("job-id-collision");
     let sock = dir.path().join("relay.sock");
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default())
         .unwrap()

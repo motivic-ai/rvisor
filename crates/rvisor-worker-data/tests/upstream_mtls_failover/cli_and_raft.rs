@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn cli_validation_fails_closed() {
-    let dir = TempTestDir::new("cli-validation");
+    let dir = temp_test_dir("cli-validation");
 
     // 1. Multi --data-addr comma + repeated parsing, deduplication preserving order.
     let parsed = parse_cli_args(&s(&[
@@ -471,7 +471,7 @@ impl Drop for MtlsRaftCluster {
 
 #[test]
 fn upstream_relay_3node_mtls_raft_redirect_and_leader_failover() {
-    let dir = TempTestDir::new("raft-failover");
+    let dir = temp_test_dir("raft-failover");
     let mut cluster = MtlsRaftCluster::start_3node();
 
     let initial_leader = cluster

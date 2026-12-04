@@ -13,23 +13,23 @@ fn clock_system_and_manual_behavior() {
     assert!(t1 >= t0);
 
     let manual = Arc::new(ManualClock::new(100));
-    assert_eq!(manual.now(), 100);
+    assert_eq!(manual.now_ms(), 100);
     assert_eq!(manual.now_unix_ms(), 100);
     assert_eq!(manual.advance_ms(250), 350);
-    assert_eq!(manual.now(), 350);
-    manual.set(9_999);
-    assert_eq!(manual.now(), 9_999);
+    assert_eq!(manual.now_ms(), 350);
+    manual.set_ms(9_999);
+    assert_eq!(manual.now_ms(), 9_999);
     manual.set_ms(12_345);
-    assert_eq!(manual.now(), 12_345);
+    assert_eq!(manual.now_ms(), 12_345);
 
     // Works via dyn Clock + Arc<ManualClock>.
     let dyn_clock: Arc<dyn Clock> = manual.clone();
     assert_eq!(dyn_clock.now_unix_ms(), 12_345);
 
     // Saturation on overflow: never wraps around.
-    manual.set(u64::MAX - 5);
+    manual.set_ms(u64::MAX - 5);
     assert_eq!(manual.advance_ms(100), u64::MAX);
-    assert_eq!(manual.now(), u64::MAX);
+    assert_eq!(manual.now_ms(), u64::MAX);
 }
 
 // ---------------------------------------------------------------------------

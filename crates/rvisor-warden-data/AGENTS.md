@@ -13,19 +13,23 @@ hygiene for sandbox data sessions.
 
 - `src/guest_file.rs` — `DataFile`: guest-visible `/run/rvisor/data` character device forwarding
   `RVDT` frames to `rvisor-infra-data` over a host Unix socket with bounded connections and buffers.
-- `src/relay_file.rs` — `WorkerRelayDataFile`: `/run/rvisor/data` implementation backed by the
-  per-machine `rvisor-worker-data` relay and `DataScope`.
-- `src/scope.rs` — `DataScope`: sandbox identity, namespace scoping, grant/job binding, and
-  remote-global alias handle separation for guest requests.
+- `src/relay_file/` — `WorkerRelayDataFile` (`mod.rs`), object registry (`registry.rs`),
+  per-connection state & reconnect (`conn.rs`), frame routing & upstream relay (`dispatch.rs`),
+  local shared-memory ring/queue handlers (`handlers_ring.rs`, `handlers_queue.rs`), `RVDT` wire
+  helpers (`wire.rs`), and unit tests (`tests.rs`).
+- `src/scope/` — `DataScope` and `ScopeState` (`mod.rs`), upstream response observer &
+  `LeaseGuardian` capture (`rx.rs`), streaming connection filter (`conn_filter.rs`), synchronous
+  upstream frame filter (`upstream.rs`), and unit tests (`tests.rs`).
 - `src/client.rs` — `WardenDataClient`: `RVDR` binary client over `rvisor_ring::RingPair` with
   reusable TX/RX scratch buffers (zero per-RPC heap allocation on the hot path).
-- `src/guardian.rs` — `LeaseGuardian`: tracks held `Lock`/`RLock`/`RWLock` leases against
-  monotonic `Instant` deadlines, firing a guest freeze/stop callback strictly before server TTL
-  expiry (`now + safety_margin >= monotonic_deadline`).
+- `src/guardian/` — `LeaseGuardian`: tracks held `Lock`/`RLock`/`RWLock` leases against monotonic
+  `Instant` deadlines, firing a guest freeze/stop callback strictly before server TTL expiry
+  (`now + safety_margin >= monotonic_deadline`).
 - `src/snapshot.rs` — `DataSessionSnapshot`: versioned binary snapshot encode/decode with safe
   `restore_resume` (marks held leases for server verification) and `restore_clone` (strips 100% of
   held leases and in-flight queue claims while preserving read-only `Ring` cursors).
-- `src/proto.rs`, `src/error.rs` — `RVDR` client framing and error types.
+- `src/proto.rs`, `src/error.rs` — `RVDR` client framing (backed by `rvisor_common::bin::BinReader`
+  and `rvisor_protocol::wire::rvdr`) and error types.
 
 ## Core Invariants
 

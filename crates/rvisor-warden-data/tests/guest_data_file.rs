@@ -14,7 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use guest_harness::{TempDir, compile_guest, run_rvisor, systrap};
+use guest_harness::{compile_guest, run_rvisor, systrap, temp_dir};
 use rvisor_infra_data::{
     CreateOrOpenReq, DataClient, DataServer, DataService, ListenEndpoint, ObjectKind,
 };
@@ -62,11 +62,11 @@ fn guest_runs_data_ops_through_rvisor_data_file() {
             return;
         }
     };
-    let tmp = TempDir::new("rvisor-wdata-guest");
-    let guest = compile_guest(&tmp.0).expect("build data guest");
+    let tmp = temp_dir("rvisor-wdata-guest");
+    let guest = compile_guest(tmp.path()).expect("build data guest");
     let elf = std::fs::read(&guest).expect("read data guest");
 
-    let sock = tmp.0.join("data.sock");
+    let sock = tmp.path().join("data.sock");
     let server = DataServer::bind(
         ListenEndpoint::Unix(sock.clone()),
         Arc::new(DataService::in_memory()),
@@ -121,10 +121,10 @@ fn guest_blocked_in_read_is_parked_offline_and_killable() {
             return;
         }
     };
-    let tmp = TempDir::new("rvisor-wdata-blocked");
-    let guest = compile_guest(&tmp.0).expect("build data guest");
+    let tmp = temp_dir("rvisor-wdata-blocked");
+    let guest = compile_guest(tmp.path()).expect("build data guest");
     let elf = std::fs::read(&guest).expect("read data guest");
-    let sock = tmp.0.join("mute.sock");
+    let sock = tmp.path().join("mute.sock");
     let _listener = UnixListener::bind(&sock).expect("bind mute server");
 
     let err = run_bounded(platform, elf, "mute", sock, Duration::from_secs(3))

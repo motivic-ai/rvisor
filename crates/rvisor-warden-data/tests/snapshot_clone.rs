@@ -18,11 +18,10 @@
 //!    monotonic expiry enforcement with its original `FencingToken`), and cleanly rejects /
 //!    freezes without resurrection when the handover exceeds the lease TTL or server rejects it.
 
-use std::fs;
 use std::io::Read;
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,25 +49,11 @@ use rvisor_warden_data::{
 const WAIT: Duration = Duration::from_secs(10);
 const ECONNRESET: Errno = Errno(104);
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-wdata-snap-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-wdata-snap-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn ensure_host() {
@@ -399,8 +384,8 @@ fn join_timeout<T>(h: thread::JoinHandle<T>) -> T {
 
 #[test]
 fn clone_strips_fencing_token_and_unacked_queue_claim_while_preserving_ring_cursor() {
-    let dir = TempDir::new("clone-iso");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("clone-iso");
+    let sock = dir.path().join("data.sock");
     let svc = Arc::new(DataService::in_memory());
     let server = DataServer::bind(ListenEndpoint::Unix(sock.clone()), svc)
         .expect("start server")
@@ -611,8 +596,8 @@ fn clone_strips_fencing_token_and_unacked_queue_claim_while_preserving_ring_curs
 
 #[test]
 fn open_data_file_detaches_host_connections_and_wipes_scope_grants_on_clone() {
-    let dir = TempDir::new("detach-scoped");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("detach-scoped");
+    let sock = dir.path().join("data.sock");
     let svc = Arc::new(DataService::in_memory());
     let server = DataServer::bind(ListenEndpoint::Unix(sock.clone()), svc)
         .expect("start server")
@@ -746,8 +731,8 @@ fn open_data_file_detaches_host_connections_and_wipes_scope_grants_on_clone() {
 
 #[test]
 fn detach_for_clone_wakes_blocked_poller_and_severs_unscoped_host_socket() {
-    let dir = TempDir::new("detach-wake");
-    let sock = dir.0.join("spy.sock");
+    let dir = temp_dir("detach-wake");
+    let sock = dir.path().join("spy.sock");
     let listener = UnixListener::bind(&sock).expect("bind spy socket");
 
     let bytes_received = Arc::new(AtomicUsize::new(0));
@@ -816,8 +801,8 @@ fn detach_for_clone_wakes_blocked_poller_and_severs_unscoped_host_socket() {
 
 #[test]
 fn open_close_1000_fds_leaves_zero_leaked_connection_entries() {
-    let dir = TempDir::new("no-leak");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("no-leak");
+    let sock = dir.path().join("data.sock");
     let listener = UnixListener::bind(&sock).expect("bind");
     let stop = Arc::new(AtomicUsize::new(0));
     let stop_bg = Arc::clone(&stop);
@@ -855,8 +840,8 @@ fn open_close_1000_fds_leaves_zero_leaked_connection_entries() {
 
 #[test]
 fn warden_handover_preserves_active_lock_within_ttl_and_continues_monotonic_guard() {
-    let dir = TempDir::new("handover-ok");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("handover-ok");
+    let sock = dir.path().join("data.sock");
     let svc = Arc::new(DataService::in_memory());
     let server = DataServer::bind(ListenEndpoint::Unix(sock.clone()), svc)
         .expect("start server")
@@ -976,8 +961,8 @@ fn warden_handover_preserves_active_lock_within_ttl_and_continues_monotonic_guar
 
 #[test]
 fn warden_handover_rejects_expired_lock_without_resurrection() {
-    let dir = TempDir::new("handover-exp");
-    let sock = dir.0.join("data.sock");
+    let dir = temp_dir("handover-exp");
+    let sock = dir.path().join("data.sock");
     let svc = Arc::new(DataService::in_memory());
     let server = DataServer::bind(ListenEndpoint::Unix(sock.clone()), svc)
         .expect("start server")

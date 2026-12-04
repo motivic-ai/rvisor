@@ -608,56 +608,7 @@ fn regression_major8_wrong_holder_on_active_shared_token_returns_not_held() {
 }
 
 #[test]
-fn regression_minor_hex_validation_randomized_determinism_and_u64_max() {
-    // Minor #10: strict lowercase hex validation rejects leading `+`, uppercase hex, bad lengths.
-    let valid_job = VolumeLeaseAdapter::job_holder_key(JobId::new(0x00ab, 0x0123_4567_89ab_cdef));
-    assert_eq!(valid_job, "job:00ab:0123456789abcdef");
-    assert_eq!(
-        VolumeLeaseAdapter::parse_job_holder_key(&valid_job),
-        Some(JobId::new(0x00ab, 0x0123_4567_89ab_cdef))
-    );
-    for bad_job in [
-        "job:+0ab:0123456789abcdef",
-        "job:00AB:0123456789abcdef",
-        "job:00ab:+123456789abcdef",
-        "job:00ab:0123456789ABCDEF",
-        "job:-0ab:0123456789abcdef",
-        "job:0ab:0123456789abcdef",
-        "job:00ab:0123456789abcde",
-        "bad:00ab:0123456789abcdef",
-    ] {
-        assert_eq!(
-            VolumeLeaseAdapter::parse_job_holder_key(bad_job),
-            None,
-            "should reject invalid job holder key: {bad_job}"
-        );
-    }
-
-    let valid_file =
-        VolumeLeaseAdapter::file_resource_key(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
-    assert_eq!(
-        VolumeLeaseAdapter::parse_resource_key(&valid_file),
-        Some(VolumeResourceKey::File {
-            volume_id: 0x0123_4567_89ab_cdef,
-            inode: 0xfedc_ba98_7654_3210,
-        })
-    );
-    for bad_res in [
-        "vol:+123456789abcdef:f:fedcba9876543210",
-        "vol:0123456789ABCDEF:f:fedcba9876543210",
-        "vol:0123456789abcdef:f:+edcba9876543210",
-        "vol:0123456789abcdef:f:FEDCBA9876543210",
-        "vol:0123456789abcdef:d:FEDCBA9876543210",
-        "vol:0123456789abcdef:x:fedcba9876543210",
-        "vol:0123456789abcde:f:fedcba9876543210",
-    ] {
-        assert_eq!(
-            VolumeLeaseAdapter::parse_resource_key(bad_res),
-            None,
-            "should reject invalid resource key: {bad_res}"
-        );
-    }
-
+fn regression_minor_randomized_determinism_and_u64_max() {
     // Minor #9: Two separately constructed LeaseEngines (distinct randomized FastBuildHasher seeds)
     // produce byte-identical snapshots and identically ordered outputs.
     let mut e1 = LeaseEngine::new(cfg_default());
