@@ -28,7 +28,7 @@ use rvisor_infra_svid::{
     now_unix_secs,
 };
 use rvisor_protocol::{
-    Attempt, DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DataGrant,
+    Attempt, DATA_GRANT_OP_DELETE, DATA_GRANT_OP_READ, DATA_GRANT_OP_WRITE, DataGrant,
     DataGrantEntry, PlacementEpoch,
 };
 
@@ -294,10 +294,10 @@ fn grant_refuses_forwarded_operations_at_the_proxy() {
         (
             counter,
             ObjectKind::Counter,
-            DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1 | DATA_GRANT_OP_DELETE,
+            DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE | DATA_GRANT_OP_DELETE,
         ),
-        (queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0),
-        (dict, ObjectKind::Dict, DATA_GRANT_OP_BIT1),
+        (queue, ObjectKind::Queue, DATA_GRANT_OP_READ),
+        (dict, ObjectKind::Dict, DATA_GRANT_OP_WRITE),
     ]));
     let refused = |err: DataError| {
         assert!(
@@ -343,7 +343,7 @@ fn read_on_one_dict_reaches_neither_its_sibling_nor_a_write_nor_another_primitiv
     api.dict_put(granted, &[(b"k", b"v")], false).unwrap();
     api.dict_put(sibling, &[(b"k", b"v")], false).unwrap();
 
-    let mut job = node.job(&node.grant(&[(granted, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]));
+    let mut job = node.job(&node.grant(&[(granted, ObjectKind::Dict, DATA_GRANT_OP_READ)]));
 
     let got = job.dict_get(granted, &[b"k"], false).expect("granted read");
     assert_eq!(got[0].as_ref().unwrap().value, b"v");
@@ -381,7 +381,7 @@ fn a_grant_stops_at_its_expiry_without_being_presented_again() {
     let node = Node::start();
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
-    let mut job = node.job(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]));
+    let mut job = node.job(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)]));
     assert_eq!(job.dict_len(dict, false).unwrap(), 0);
 
     node.clock.advance_ms((HOUR_MS + 5_000) as i64);
@@ -394,7 +394,7 @@ fn a_grant_stops_at_its_expiry_without_being_presented_again() {
     // Nor is a grant past its expiry accepted at presentation.
     let stale = node
         .issuer
-        .issue(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]))
+        .issue(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)]))
         .unwrap();
     let err = node.worker().present_grant(&stale).unwrap_err();
     assert!(is_unauthorized(&err), "{err:?}");
@@ -406,7 +406,7 @@ fn a_job_opens_by_name_only_what_its_grant_names_and_creates_nothing() {
     let mut api = node.api();
     let granted = named(&mut api, ObjectKind::Queue, NS, "inbox");
     named(&mut api, ObjectKind::Queue, NS, "other");
-    let mut job = node.job(&node.grant(&[(granted, ObjectKind::Queue, DATA_GRANT_OP_BIT1)]));
+    let mut job = node.job(&node.grant(&[(granted, ObjectKind::Queue, DATA_GRANT_OP_WRITE)]));
 
     for opened in [
         job.create_or_open(&CreateOrOpenReq::named(ObjectKind::Queue, NS, "inbox")),
@@ -444,7 +444,7 @@ fn what_no_job_may_call_is_refused_under_any_grant() {
     let node = Node::start();
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
-    let all = DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1;
+    let all = DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE;
     let mut job = node.job(&node.grant(&[(dict, ObjectKind::Dict, all)]));
 
     assert!(is_unauthorized(&job.list_objects(NS, None).unwrap_err()));
@@ -472,7 +472,7 @@ fn a_worker_without_a_grant_reaches_no_object_and_only_a_worker_presents_one() {
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
     let signed = node
         .issuer
-        .issue(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]))
+        .issue(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)]))
         .unwrap();
 
     let mut worker = node.worker();
@@ -504,7 +504,7 @@ fn a_grant_is_refused_at_presentation_for_its_signature_audience_namespace_or_ag
     let node = Node::start();
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
-    let entries = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+    let entries = [(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)];
     let mut worker = node.worker();
 
     let mut tampered = node.issuer.issue(&node.grant(&entries)).unwrap();
@@ -548,7 +548,7 @@ fn a_grant_is_of_no_use_to_a_worker_other_than_its_holder() {
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
     api.dict_put(dict, &[(b"k", b"v")], false).unwrap();
-    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)];
 
     let first = node.grant(&read);
     assert_eq!(first.holder, worker_uri(REGION, WORKER));
@@ -591,7 +591,7 @@ fn a_grant_for_the_same_worker_name_in_another_trust_domain_is_refused() {
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
     api.dict_put(dict, &[(b"k", b"v")], false).unwrap();
-    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)];
 
     let first = node.grant(&read);
     let mut worker = node.job(&first);
@@ -621,7 +621,7 @@ fn the_holder_presents_its_grant_again_after_its_certificate_rotates() {
     api.dict_put(dict, &[(b"k", b"v")], false).unwrap();
     let signed = node
         .issuer
-        .issue(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]))
+        .issue(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)]))
         .unwrap();
 
     let svid = SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, WORKER)).unwrap();
@@ -663,11 +663,11 @@ fn a_newer_grant_for_a_job_takes_the_handle_and_an_older_one_is_refused() {
     let node = Node::start();
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
-    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)];
     let write = [(
         dict,
         ObjectKind::Dict,
-        DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1,
+        DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE,
     )];
 
     let mut worker = node.worker();
@@ -706,7 +706,7 @@ fn a_newer_placements_grant_stops_the_older_handle_on_another_connection() {
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
     api.dict_put(dict, &[(b"k", b"v")], false).unwrap();
-    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)];
 
     let older = node.grant(&read);
     let mut old_worker = node.job(&older);
@@ -767,7 +767,7 @@ fn a_later_incarnation_fences_every_epoch_of_the_one_before() {
     let node = Node::start();
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
-    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)];
 
     let mut before = node.grant(&read);
     before.epoch = PlacementEpoch(9);
@@ -824,7 +824,7 @@ fn a_request_refused_for_an_expired_grant_is_counted() {
     let node = Node::start();
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
-    let mut job = node.job(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]));
+    let mut job = node.job(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)]));
     job.dict_len(dict, false).unwrap();
     node.clock.advance_ms((HOUR_MS + 60_000) as i64);
     assert!(is_unauthorized(&job.dict_len(dict, false).unwrap_err()));
@@ -896,8 +896,8 @@ fn pipelined_durable_frames_each_run_under_their_own_grant() {
     let ring_a = named(&mut api, ObjectKind::Ring, NS, "a");
     let ring_b = named(&mut api, ObjectKind::Ring, NS, "b");
     let mut worker = node.worker();
-    let grant_a = node.grant(&[(ring_a, ObjectKind::Ring, DATA_GRANT_OP_BIT1)]);
-    let mut grant_b = node.grant(&[(ring_b, ObjectKind::Ring, DATA_GRANT_OP_BIT1)]);
+    let grant_a = node.grant(&[(ring_a, ObjectKind::Ring, DATA_GRANT_OP_WRITE)]);
+    let mut grant_b = node.grant(&[(ring_b, ObjectKind::Ring, DATA_GRANT_OP_WRITE)]);
     grant_b.job_id = JobId::new(0, 6);
     let h_a = worker
         .present_grant(&node.issuer.issue(&grant_a).unwrap())
@@ -943,13 +943,13 @@ fn a_later_incarnation_with_a_lower_epoch_takes_the_handle() {
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
     let mut worker = node.worker();
-    let mut held = node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]);
+    let mut held = node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)]);
     held.epoch = PlacementEpoch(2);
     let handle = worker
         .present_grant(&node.issuer.issue(&held).unwrap())
         .unwrap();
 
-    let mut next = node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]);
+    let mut next = node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)]);
     next.incarnation = 2;
     next.epoch = PlacementEpoch(1);
     let again = worker
@@ -971,14 +971,14 @@ fn a_futures_write_token_is_answered_only_with_bit_1() {
     let by_api = api.open_object(NS, "f", Some(ObjectKind::Future)).unwrap();
     assert!(by_api.read_token != 0 && by_api.write_token != 0);
 
-    let mut reader = node.job(&node.grant(&[(fut, ObjectKind::Future, DATA_GRANT_OP_BIT0)]));
+    let mut reader = node.job(&node.grant(&[(fut, ObjectKind::Future, DATA_GRANT_OP_READ)]));
     let opened = reader
         .open_object(NS, "f", Some(ObjectKind::Future))
         .unwrap();
     assert_eq!(opened.read_token, by_api.read_token);
     assert_eq!(opened.write_token, 0);
 
-    let mut writer = node.job(&node.grant(&[(fut, ObjectKind::Future, DATA_GRANT_OP_BIT1)]));
+    let mut writer = node.job(&node.grant(&[(fut, ObjectKind::Future, DATA_GRANT_OP_WRITE)]));
     let opened = writer
         .open_object(NS, "f", Some(ObjectKind::Future))
         .unwrap();
@@ -991,7 +991,7 @@ fn open_by_name_is_refused_under_a_grant_for_another_namespace() {
     let node = Node::start();
     let mut api = node.api();
     let dict = named(&mut api, ObjectKind::Dict, NS, "d");
-    let mut wrong_ns = node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]);
+    let mut wrong_ns = node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_READ)]);
     wrong_ns.namespace = "tenant-b".into();
     let mut job = node.job(&wrong_ns);
     assert!(is_not_found(&job.open_object(NS, "d", None).unwrap_err()));
@@ -1108,7 +1108,7 @@ fn a_lock_is_not_granted_to_a_waiter_whose_grant_ended_while_it_waited() {
         let held = api
             .lock_acquire(lock, "other", LockMode::Exclusive, 600_000, 0)
             .unwrap();
-        let grant = short_grant(&node, &[(lock, ObjectKind::Lock, DATA_GRANT_OP_BIT1)]);
+        let grant = short_grant(&node, &[(lock, ObjectKind::Lock, DATA_GRANT_OP_WRITE)]);
         let mut worker = wait_under_grant(
             &node,
             &grant,
@@ -1141,7 +1141,7 @@ fn a_message_is_not_removed_for_a_waiter_whose_grant_ended_while_it_waited() {
         let node = Node::start();
         let mut api = node.api();
         let queue = named(&mut api, ObjectKind::Queue, NS, "q");
-        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_READ)]);
         let mut worker = wait_under_grant(
             &node,
             &grant,
@@ -1171,7 +1171,7 @@ fn a_queue_get_blocked_by_a_wal_writer_leaves_the_message_when_its_grant_ends() 
         let node = Node::start_arc(log.clone());
         let mut api = node.api();
         let queue = named(&mut api, ObjectKind::Queue, NS, "q");
-        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_READ)]);
         // Settle the placement's first-touch handoff barrier before pausing the writer so the
         // QueueGet reaches handle_queue_get and registers its wait before blocking on durable_gate.
         node.job(&grant).queue_stats(queue).unwrap();
@@ -1205,7 +1205,7 @@ fn a_lock_acquire_blocked_by_a_wal_writer_leaves_the_lock_free_when_its_grant_en
         let held = api
             .lock_acquire(lock, "owner", LockMode::Exclusive, 600_000, 0)
             .unwrap();
-        let grant = short_grant(&node, &[(lock, ObjectKind::Lock, DATA_GRANT_OP_BIT1)]);
+        let grant = short_grant(&node, &[(lock, ObjectKind::Lock, DATA_GRANT_OP_WRITE)]);
         // Settle the placement's first-touch handoff barrier before pausing the writer so the
         // LockAcquire reaches handle_lock_acquire and registers its wait before blocking on
         // durable_gate.
@@ -1243,7 +1243,7 @@ fn a_first_touch_blocked_in_settle_before_is_refused_when_its_grant_ends() {
         let node = Node::start_arc(log.clone());
         let mut api = node.api();
         let queue = named(&mut api, ObjectKind::Queue, NS, "q");
-        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_READ)]);
         let mut writer = node.api();
         log.arm(WAL_CMD_QUEUE_PUT_V2);
         let put = std::thread::spawn(move || writer.queue_put_batch(queue, &[b"m"], true));
@@ -1279,7 +1279,7 @@ fn a_first_open_blocked_in_settle_before_is_refused_when_its_grant_ends() {
         let node = Node::start_arc(log.clone());
         let mut api = node.api();
         let queue = named(&mut api, ObjectKind::Queue, NS, "q");
-        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_READ)]);
         let mut writer = node.api();
         log.arm(WAL_CMD_QUEUE_PUT_V2);
         let put = std::thread::spawn(move || writer.queue_put_batch(queue, &[b"m"], true));
@@ -1316,7 +1316,7 @@ fn a_sleeping_get_whose_grant_ended_neither_removes_nor_claims_the_next_message(
             let node = Node::start();
             let mut api = node.api();
             let queue = named(&mut api, ObjectKind::Queue, NS, "q");
-            let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+            let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_READ)]);
             let mut worker = wait_under_grant(
                 &node,
                 &grant,
@@ -1340,7 +1340,7 @@ fn a_sleeping_get_whose_grant_ended_leaves_a_redelivery_for_another_consumer() {
     api.queue_put_batch(queue, &[b"m"], true).unwrap();
     let initial = api.queue_get(queue, "first", 1, 0, 30_000, false).unwrap();
     assert_eq!(initial[0].payload, b"m");
-    let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+    let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_READ)]);
     let mut worker = wait_under_grant(
         &node,
         &grant,
@@ -1368,13 +1368,13 @@ fn a_timed_out_queue_or_lock_waiter_is_refused_if_its_grant_expired() {
                 .unwrap();
             (
                 Opcode::LockAcquire,
-                DATA_GRANT_OP_BIT1,
+                DATA_GRANT_OP_WRITE,
                 lock_wait(id, 1_000),
             )
         } else {
             (
                 Opcode::QueueGet,
-                DATA_GRANT_OP_BIT0,
+                DATA_GRANT_OP_READ,
                 queue_wait(id, true, 1_000),
             )
         };
@@ -1390,7 +1390,7 @@ fn a_sleeping_ring_fetch_whose_grant_ended_leaves_the_reader_cursor_in_place() {
     let node = Node::start();
     let mut api = node.api();
     let ring = named(&mut api, ObjectKind::Ring, NS, "r");
-    let grant = short_grant(&node, &[(ring, ObjectKind::Ring, DATA_GRANT_OP_BIT0)]);
+    let grant = short_grant(&node, &[(ring, ObjectKind::Ring, DATA_GRANT_OP_READ)]);
     let mut frame = BinWriter::new();
     frame.write_u64(ring);
     frame.write_str("reader");
@@ -1416,7 +1416,7 @@ fn a_future_waiter_whose_grant_ended_is_refused_the_resolution() {
             .unwrap();
         let grant = short_grant(
             &node,
-            &[(fut.object_id, ObjectKind::Future, DATA_GRANT_OP_BIT0)],
+            &[(fut.object_id, ObjectKind::Future, DATA_GRANT_OP_READ)],
         );
         let mut frame = BinWriter::new();
         frame.write_u64(fut.object_id);
@@ -1437,7 +1437,7 @@ fn a_future_waiter_whose_grant_ended_is_refused_the_resolution() {
 fn failed_presentation_on_full_connection_does_not_fence_live_handle() {
     let node = Node::start();
     let counter = named(&mut node.api(), ObjectKind::Counter, NS, "full");
-    let mut grant = node.grant(&[(counter, ObjectKind::Counter, DATA_GRANT_OP_BIT0)]);
+    let mut grant = node.grant(&[(counter, ObjectKind::Counter, DATA_GRANT_OP_READ)]);
     let mut live = node.job(&grant);
     let mut full = node.worker();
     // Pipeline independent, unflagged presentations to fill all real handle slots.
@@ -1506,7 +1506,7 @@ fn a_committed_add_can_deliver_its_reply_after_the_raise() {
     let mut grant = node.grant(&[(
         counter,
         ObjectKind::Counter,
-        DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1,
+        DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE,
     )]);
     let mut old = node.worker();
     let handle = old

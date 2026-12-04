@@ -10,9 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    EXEC_REQUEST_WINDOW_MS, JobId, JobRuntime, LeaderTerm, LeaseTerm,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, RequestId,
-    WardenControlMessage as Msg, WardenExecResult, WorkerExecRequest,
+    EXEC_REQUEST_WINDOW_MS, JobId, JobRuntime, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
+    PlacementEpoch, RequestId, WardenControlMessage as Msg, WardenExecResult, WorkerExecRequest,
 };
 
 use rvisor_warden_control::error_codes;
@@ -313,7 +312,7 @@ fn execute(
         .map_err(transport_error)?;
     let mut reader = WardenFrameReader::new();
     let hello = Msg::Hello {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
     };
     write_warden_frame(&mut stream, &hello, 1)

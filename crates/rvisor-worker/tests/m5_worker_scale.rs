@@ -28,11 +28,10 @@ use rvisor_blob::{
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, ExitReason,
     ExitRecord, FrameHeader, HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm,
-    LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode,
-    SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    TelemetryBatch, TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus,
-    WorkerMessage,
+    LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome,
+    RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus,
+    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TelemetryBatch, TerminateRequest,
+    TerminateStatus, WardenControlMessage, WardenStatus, WorkerMessage,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer, WardenSnapshotCommitted};
 use rvisor_worker::{
@@ -329,19 +328,13 @@ fn run_v1_only_reattach_helper(sock_path: &str, blob_dir: &Path, exit_journal: &
                             let _ = fs::write(&job_pid_file, format!("{}\n", std::process::id()));
                             active_start = Some(s);
                             let frame = WardenControlMessage::Ready
-                                .encode_frame_with_version(
-                                    MIN_SUPPORTED_PROTOCOL_VERSION,
-                                    hdr.correlation_id,
-                                )
+                                .encode_frame_with_version(PROTOCOL_VERSION, hdr.correlation_id)
                                 .unwrap();
                             let _ = stream.write_all(&frame);
                         }
                         WardenControlMessage::QueryStatus => {
                             let frame = WardenControlMessage::Status(WardenStatus::Running)
-                                .encode_frame_with_version(
-                                    MIN_SUPPORTED_PROTOCOL_VERSION,
-                                    hdr.correlation_id,
-                                )
+                                .encode_frame_with_version(PROTOCOL_VERSION, hdr.correlation_id)
                                 .unwrap();
                             let _ = stream.write_all(&frame);
                         }
@@ -365,10 +358,7 @@ fn run_v1_only_reattach_helper(sock_path: &str, blob_dir: &Path, exit_journal: &
                                 };
                                 write_exit_journal_atomic(exit_journal, &rec);
                                 let frame = WardenControlMessage::Exited(rec)
-                                    .encode_frame_with_version(
-                                        MIN_SUPPORTED_PROTOCOL_VERSION,
-                                        hdr.correlation_id,
-                                    )
+                                    .encode_frame_with_version(PROTOCOL_VERSION, hdr.correlation_id)
                                     .unwrap();
                                 let _ = stream.write_all(&frame);
                                 thread::sleep(Duration::from_millis(15));
@@ -626,7 +616,7 @@ fn older_protocol_join_response_is_refused_by_worker() {
         assert_eq!(hdr.version, PROTOCOL_VERSION);
         match msg {
             WorkerMessage::JoinRequest(req) => {
-                assert_eq!(req.min_protocol_version, MIN_SUPPORTED_PROTOCOL_VERSION);
+                assert_eq!(req.min_protocol_version, PROTOCOL_VERSION);
                 assert_eq!(req.max_protocol_version, PROTOCOL_VERSION);
             }
             other => panic!("expected JoinRequest, got {other:?}"),

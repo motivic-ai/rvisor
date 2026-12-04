@@ -37,7 +37,7 @@ mod linux {
     use std::time::Duration;
 
     use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
-    use rvisor_protocol::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
+    use rvisor_protocol::{PROTOCOL_VERSION, RECORD_VERSION};
     use rvisor_vivid::monitor::{
         DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, OverlayDisks, probe_kvm, run_monitor,
     };
@@ -72,7 +72,7 @@ mod linux {
             }
             Ok(Action::WireVersion) => {
                 println!(
-                    "protocol={PROTOCOL_VERSION} min_protocol={MIN_SUPPORTED_PROTOCOL_VERSION} record={RECORD_VERSION}"
+                    "protocol={PROTOCOL_VERSION} min_protocol={PROTOCOL_VERSION} record={RECORD_VERSION}"
                 );
                 ExitCode::SUCCESS
             }

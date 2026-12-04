@@ -15,7 +15,7 @@ use crate::plugin::trace::{BatchDecisionTrace, FallbackReason};
 use crate::reservations::{ReservationTracker, ShardReservation};
 use crate::table::{WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable};
 
-const REPLAY_MAGIC: [u8; 4] = *b"RVRP";
+const REPLAY_MAGIC: [u8; 4] = rvisor_protocol::magic::SCHEDULER_REPLAY_MAGIC;
 const REPLAY_VERSION: u32 = 3;
 
 /// Error decoding a [`RecordedBatch`].

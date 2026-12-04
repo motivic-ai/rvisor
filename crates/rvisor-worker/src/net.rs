@@ -60,7 +60,7 @@ impl EgressUplinkMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetConfig {
     /// Tenant of a sandbox whose spawn push names none (a control plane older than
-    /// `SPAWN_TENANT_PROTOCOL_VERSION`).
+    /// `PROTOCOL_VERSION`).
     pub tenant_id: TenantId,
     /// Egress port blocks handed out one per sandbox (single machine: no port-block group).
     pub egress_blocks: Vec<(Ipv4Addr, u16, u16)>,
@@ -572,7 +572,7 @@ impl WorkerNet {
     }
 
     /// The tenant the control plane named for the job, or `--net-tenant` on a session
-    /// older than `SPAWN_TENANT_PROTOCOL_VERSION`, which names none.
+    /// older than `PROTOCOL_VERSION`, which names none.
     fn tenant_of(&self, pushed: Option<TenantId>) -> TenantId {
         pushed.unwrap_or(self.tenant_id)
     }

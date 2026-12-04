@@ -1215,9 +1215,8 @@ fn runsc_runner_reports_truthful_error_when_not_installed() {
 fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
     use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
     use rvisor_protocol::{
-        Attempt, ExitReason, ExitRecord, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION,
-        PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, WardenControlMessage,
-        WardenStartColdBoot, negotiate_protocol_version,
+        Attempt, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
+        RECORD_VERSION, WardenControlMessage, WardenStartColdBoot, negotiate_protocol_version,
     };
     use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -1317,7 +1316,7 @@ fn rvisor_runner_speaks_warden_control_protocol_against_mock_warden() {
     client
         .write_all(
             &WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             }
             .encode_frame(1)

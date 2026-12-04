@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore};
 use rvisor_kernel_abi::signal::{SIGKILL, SIGUSR1};
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage,
-    WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+    Attempt, BlobId, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
+    SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot,
+    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
 use rvisor_warden::cli::ControlSocketArgs;
 use rvisor_warden::control::run_control_socket_with_fs_launcher;
@@ -502,7 +502,7 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
         &mut before_write,
         10,
         &WardenControlMessage::Hello {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     );
@@ -542,7 +542,7 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
         &mut after_hello,
         20,
         &WardenControlMessage::Hello {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     );
@@ -607,7 +607,7 @@ fn reattach_replays_guest_ready_once_and_never_after_exit() {
         if after_exit
             .write_all(
                 &WardenControlMessage::Hello {
-                    min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                    min_protocol_version: PROTOCOL_VERSION,
                     max_protocol_version: PROTOCOL_VERSION,
                 }
                 .encode_frame(40)

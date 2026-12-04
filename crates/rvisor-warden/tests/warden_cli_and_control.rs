@@ -36,9 +36,8 @@ use rvisor_kernel_core::{
 };
 use rvisor_kernel_frames::PAGE_SIZE;
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, WardenControlMessage, WardenStartColdBoot, WardenStatus,
-    WardenTerminate,
+    Attempt, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
+    WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
 };
 use rvisor_warden::cli::{ControlSocketArgs, DirectRunArgs};
 use rvisor_warden::control::run_control_socket_with_launcher;
@@ -545,7 +544,7 @@ fn cli_info_flags_and_error_handling() {
     assert!(wire.status.success());
     let wire_out = String::from_utf8_lossy(&wire.stdout);
     assert!(wire_out.contains(&format!("protocol={PROTOCOL_VERSION}")));
-    assert!(wire_out.contains(&format!("min_protocol={MIN_SUPPORTED_PROTOCOL_VERSION}")));
+    assert!(wire_out.contains(&format!("min_protocol={PROTOCOL_VERSION}")));
     assert!(wire_out.contains(&format!("record={RECORD_VERSION}")));
 
     // Missing required flags exits with code 2.
@@ -679,7 +678,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
 
     // 2. Hello handshake negotiates protocol version cleanly.
     let hello = WardenControlMessage::Hello {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
     };
     conn.write_all(&hello.encode_frame(10).unwrap()).unwrap();
@@ -1745,7 +1744,7 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
         let mut conn = connect_with_retry(&sock_path, Duration::from_secs(3));
         conn.write_all(
             &WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             }
             .encode_frame(1)
@@ -1778,13 +1777,13 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
                 rows: 40,
                 cols: 120,
             }
-            .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, 3)
+            .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 3)
             .unwrap(),
         )
         .unwrap();
         conn.write_all(
             &WardenControlMessage::ConsoleResize { rows: 0, cols: 0 }
-                .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, 4)
+                .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 4)
                 .unwrap(),
         )
         .unwrap();

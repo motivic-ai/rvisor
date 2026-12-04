@@ -8,7 +8,7 @@ use rvisor_infra_svid::{
     TicketError, base64url, parse_data_grant_key_file,
 };
 use rvisor_protocol::{
-    Attempt, DATA_GRANT_DOMAIN, DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DATA_GRANT_SIGNATURE_LEN,
+    Attempt, DATA_GRANT_DOMAIN, DATA_GRANT_OP_READ, DATA_GRANT_OP_WRITE, DATA_GRANT_SIGNATURE_LEN,
     DataGrant, DataGrantEntry, JobId, MAX_DATA_GRANT_HOLDER_LEN, MAX_DATA_GRANT_LEN,
     PlacementEpoch, WireError,
 };
@@ -29,8 +29,8 @@ fn sample_grant(not_after_unix_ms: u64) -> DataGrant {
         namespace: "tenant.alpha".into(),
         holder: worker_identity("i-0abc1234def567890").to_spiffe_uri(),
         entries: vec![
-            DataGrantEntry::new(11, 1, DATA_GRANT_OP_BIT0),
-            DataGrantEntry::new(22, 3, DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1),
+            DataGrantEntry::new(11, 1, DATA_GRANT_OP_READ),
+            DataGrantEntry::new(22, 3, DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE),
         ],
     }
 }

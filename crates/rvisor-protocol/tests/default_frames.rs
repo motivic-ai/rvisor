@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Default frames are framed at protocol version 7 (`DEFAULT_FRAME_VERSION == PROTOCOL_VERSION == 7`)
+//! Default frames are framed at protocol version 7 (`PROTOCOL_VERSION == PROTOCOL_VERSION == 7`)
 //! and match `golden/default_frames_v7.txt` byte for byte; versions 1 through 6 are refused at
 //! header decode before any payload is touched.
 

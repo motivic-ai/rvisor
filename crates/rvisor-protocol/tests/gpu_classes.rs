@@ -4,12 +4,11 @@
 //! any version below 7 is refused with `WireError::UnsupportedVersion`.
 
 use rvisor_protocol::{
-    FrameHeader, GpuClass, GpuSlotClass, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION,
-    JoinRequest, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, WireError, WorkerMessage,
+    FrameHeader, GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest,
+    MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, PROTOCOL_VERSION, WireError, WorkerMessage,
 };
 
-const V: u16 = JOIN_GPU_CLASSES_VERSION;
+const V: u16 = PROTOCOL_VERSION;
 const MSG_JOIN_REQ: u16 = 1;
 const BAD: WireError = WireError::InvalidField("host_probe.gpu_classes");
 
@@ -42,7 +41,7 @@ fn mixed_host() -> Vec<GpuSlotClass> {
 
 fn join(gpu_classes: Vec<GpuSlotClass>) -> WorkerMessage {
     WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: "worker-gpu".into(),
         listen_addr: "127.0.0.1:0".into(),

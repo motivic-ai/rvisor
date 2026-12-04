@@ -272,7 +272,7 @@ fn run_warden(sock: &Path, journal: &Path, mode: &str, bulk: usize) {
                     mode != "resize_v2",
                     "v2-negotiated warden must never receive ConsoleResize"
                 );
-                assert_eq!(hdr.version, rvisor_protocol::CONSOLE_PROTOCOL_VERSION);
+                assert_eq!(hdr.version, rvisor_protocol::PROTOCOL_VERSION);
                 let mut f = OpenOptions::new()
                     .create(true)
                     .append(true)

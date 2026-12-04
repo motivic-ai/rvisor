@@ -41,10 +41,10 @@ mod linux_x86_64 {
     };
     use rvisor_kernel_arch::stack::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr};
     use rvisor_protocol::{
-        Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId,
-        MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, SnapshotMode,
-        SnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot, WardenStartColdBoot,
-        WardenStartFromManifest, WardenStatus, WardenTerminate,
+        Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION,
+        PlacementEpoch, SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage,
+        WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
+        WardenTerminate,
     };
 
     const PAGE_SIZE: usize = 4096;
@@ -174,7 +174,7 @@ mod linux_x86_64 {
 
             let t_hs = Instant::now();
             let hello = WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             };
             send_frame(&mut conn, &hello, 1);

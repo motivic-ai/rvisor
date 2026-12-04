@@ -56,7 +56,7 @@ use rvisor_infra_svid::{
     now_unix_secs,
 };
 use rvisor_protocol::{
-    Attempt, DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DataGrant, DataGrantEntry,
+    Attempt, DATA_GRANT_OP_READ, DATA_GRANT_OP_WRITE, DataGrant, DataGrantEntry,
     MAX_DATA_GRANT_ENTRIES, PlacementEpoch,
 };
 
@@ -182,7 +182,7 @@ impl Node {
 /// for objects that do not exist up to `entries` in all. The two real ids sort first, so a
 /// binary search over a padded grant takes its longest path to them.
 fn grant(sequence: u64, dict: u64, ring: u64, entries: usize) -> DataGrant {
-    let both = DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1;
+    let both = DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE;
     let mut list = vec![
         DataGrantEntry::new(dict, ObjectKind::Dict as u8, both),
         DataGrantEntry::new(ring, ObjectKind::Ring as u8, both),
@@ -593,7 +593,7 @@ fn counter(svc: &DataService, name: &str) -> u64 {
 
 /// One job's grant at `epoch`, naming `counters` with both bits, signed.
 fn placement(issuer: &DataGrantIssuer, epoch: u64, counters: &[u64]) -> Vec<u8> {
-    let both = DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1;
+    let both = DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE;
     let mut grant = grant(9_000_000, 0, 0, 1);
     grant.epoch = PlacementEpoch(epoch);
     grant.entries = counters

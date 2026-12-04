@@ -12,6 +12,9 @@ use crate::{ENVELOPE_MAGIC, ENVELOPE_VERSION, MIN_ENVELOPE_VERSION};
 /// Fixed binary header size of an [`IndexEnvelope`] (`magic + version + kind + ref_count + flags`).
 pub const ENVELOPE_HEADER_LEN: usize = 16;
 
+/// Fixed 4-byte payload magic for [`ColdBootSpec`] (`"RVCB"`).
+pub const COLD_BOOT_SPEC_MAGIC: [u8; 4] = rvisor_protocol::magic::COLD_BOOT_SPEC_MAGIC;
+
 /// The one payload version of a [`ColdBootSpec`]. Any other version is refused.
 pub const COLD_BOOT_SPEC_VERSION: u16 = 3;
 
@@ -332,6 +335,7 @@ impl ColdBootSpec {
             + u16::from(!options.volume_mounts.is_empty());
 
         let mut payload = Vec::new();
+        payload.extend_from_slice(&COLD_BOOT_SPEC_MAGIC);
         payload.extend_from_slice(&COLD_BOOT_SPEC_VERSION.to_le_bytes());
         payload.extend_from_slice(&0u32.to_le_bytes()); // image_ref_index = 0
         encode_string_list(&mut payload, &self.argv)?;
@@ -371,14 +375,22 @@ impl ColdBootSpec {
         }
 
         let payload = &env.payload;
-        if payload.len() < 6 {
+        if payload.len() < 10 {
             return Err(BlobError::BufferTooShort {
-                expected: 6,
+                expected: 10,
                 actual: payload.len(),
             });
         }
 
-        let version = u16::from_le_bytes([payload[0], payload[1]]);
+        let magic: [u8; 4] = payload[0..4].try_into().expect("4 bytes");
+        if magic != COLD_BOOT_SPEC_MAGIC {
+            return Err(BlobError::InvalidMagic {
+                expected: COLD_BOOT_SPEC_MAGIC,
+                actual: magic,
+            });
+        }
+
+        let version = u16::from_le_bytes([payload[4], payload[5]]);
         if version != COLD_BOOT_SPEC_VERSION {
             return Err(BlobError::UnsupportedVersion {
                 kind: "cold_boot_spec",
@@ -386,7 +398,7 @@ impl ColdBootSpec {
             });
         }
 
-        let image_ref_index = u32::from_le_bytes(payload[2..6].try_into().expect("4 bytes"));
+        let image_ref_index = u32::from_le_bytes(payload[6..10].try_into().expect("4 bytes"));
         let [image] = env.refs[..] else {
             return Err(BlobError::InvalidFormat(format!(
                 "cold_boot_spec has {} refs, expected the image alone",
@@ -400,7 +412,7 @@ impl ColdBootSpec {
         }
         validate_ref_id(&image)?;
 
-        let mut cursor = 6usize;
+        let mut cursor = 10usize;
         let argv = decode_string_list(payload, &mut cursor, "argv")?;
         let env_vars = decode_string_list(payload, &mut cursor, "env")?;
         let flags = read_u32(payload, &mut cursor)?;

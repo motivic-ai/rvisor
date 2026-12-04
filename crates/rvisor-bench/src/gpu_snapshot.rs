@@ -26,10 +26,10 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobClass, BlobId, BlobStore, ColdBootSpec, IndexKind, LocalDirStore};
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, SnapshotMode, SnapshotParts as ProtoParts, SpawnMode,
-    WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot, WardenSnapshotCommitted,
-    WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+    Attempt, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
+    SnapshotMode, SnapshotParts as ProtoParts, SpawnMode, WardenControlMessage, WardenExec,
+    WardenExecResult, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenTerminate,
 };
 use rvisor_warden_gpu::snapshot::{GPU_SNAPSHOT_MAGIC, GpuSnapshotImage};
 
@@ -2387,7 +2387,7 @@ impl ControlWardenSession {
         };
         session.send(
             &WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
             0,

@@ -79,12 +79,16 @@ use super::scope::{
     DataScope, ScopeState, UpstreamFrameFilter, is_guest_opcode, is_object_prefixed_opcode,
 };
 
-/// Fixed `RVDT` v2 frame header size in bytes.
-const FRAME_HEADER_LEN: usize = 24;
-const DATA_FRAME_MAGIC: [u8; 4] = *b"RVDT";
-const DATA_PROTO_VERSION: u16 = 2;
-/// Maximum permitted `RVDT` v2 frame payload length (16 MiB), checked before allocation.
-const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
+use rvisor_protocol::wire::rvdt::{
+    DATA_FRAME_MAGIC, DATA_OBJECT_ID_LOCAL_BIT as LOCAL_OBJECT_ID_BIT, DATA_PROTO_VERSION,
+    FLAG_DURABLE, FLAG_RESPONSE, FLAG_STREAM_END, FRAME_HEADER_LEN, KNOWN_FLAGS_MASK,
+    MAX_DATA_FRAME_LEN, OP_CREATE_OR_OPEN, OP_HELLO, OP_PING, OP_QUEUE_ACK, OP_QUEUE_GET,
+    OP_QUEUE_NACK, OP_QUEUE_PUT, OP_RING_APPEND, OP_RING_FETCH, OP_RING_SEEK, STATUS_DRAINING,
+    STATUS_FENCING_TOKEN_STALE, STATUS_INTERNAL_ERROR, STATUS_INVALID_ARGUMENT,
+    STATUS_INVALID_FRAME, STATUS_KIND_MISMATCH, STATUS_NOT_FOUND, STATUS_OK, STATUS_RING_LAGGED,
+    STATUS_TIMEOUT, STATUS_UNAUTHORIZED,
+};
+
 /// Maximum queued unread reply bytes per connection before `write(2)` returns `EAGAIN`.
 const MAX_RX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum tracked `(object_id -> spec)` or `(reader_name -> u64)` entries per sandbox file.
@@ -98,40 +102,6 @@ const RECONNECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default per-RPC timeout restored after a successful reconnect.
 const STEADY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-// `RVDT` v2 header flags.
-const FLAG_RESPONSE: u16 = 0x0001;
-const FLAG_DURABLE: u16 = 0x0002;
-const FLAG_STREAM_END: u16 = 0x0008;
-const KNOWN_FLAGS_MASK: u16 = 0x001F;
-
-// `RVDT` v2 status codes (`WIRE_PROTOCOL.md` Section 3).
-const STATUS_OK: u16 = 0;
-const STATUS_INVALID_FRAME: u16 = 1;
-const STATUS_INVALID_ARGUMENT: u16 = 2;
-const STATUS_NOT_FOUND: u16 = 3;
-const STATUS_KIND_MISMATCH: u16 = 4;
-const STATUS_RING_LAGGED: u16 = 6;
-const STATUS_UNAUTHORIZED: u16 = 12;
-const STATUS_TIMEOUT: u16 = 16;
-const STATUS_INTERNAL_ERROR: u16 = 19;
-const STATUS_DRAINING: u16 = 20;
-const STATUS_FENCING_TOKEN_STALE: u16 = 21;
-
-// `RVDT` v2 opcodes (`WIRE_PROTOCOL.md` Section 5).
-const OP_HELLO: u16 = 0x0001;
-const OP_PING: u16 = 0x0002;
-const OP_CREATE_OR_OPEN: u16 = 0x0006;
-const OP_RING_APPEND: u16 = 0x0101;
-const OP_RING_FETCH: u16 = 0x0102;
-const OP_RING_SEEK: u16 = 0x0103;
-const OP_QUEUE_PUT: u16 = 0x0201;
-const OP_QUEUE_GET: u16 = 0x0202;
-const OP_QUEUE_ACK: u16 = 0x0203;
-const OP_QUEUE_NACK: u16 = 0x0204;
-
-/// High-bit disjoint namespace for worker-local shared-memory guest object IDs so they never
-/// collide with upstream `rvisor-infra-data` object IDs (`1, 2, 3, ...`).
-const LOCAL_OBJECT_ID_BIT: u64 = 1u64 << 62;
 const LOCAL_OBJECT_ID_BASE: u64 = LOCAL_OBJECT_ID_BIT + 1;
 /// `RVDR` `UpstreamRelay` wire overhead (`RVDR_HEADER_LEN` + `object_id: u64` + `len: u32`).
 const RVDR_UPSTREAM_OVERHEAD: usize = RVDR_HEADER_LEN + 8 + 4;

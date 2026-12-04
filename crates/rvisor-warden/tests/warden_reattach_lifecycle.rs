@@ -58,8 +58,8 @@ mod linux_e2e {
     use rvisor_kernel_arch::stack::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr};
     use rvisor_kernel_frames::PAGE_SIZE;
     use rvisor_protocol::{
-        Attempt, ExitReason, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-        PlacementEpoch, WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
+        Attempt, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
+        WardenControlMessage, WardenStartColdBoot, WardenStatus, WardenTerminate,
     };
     use rvisor_warden_control::{ExitJournal, WardenJobDir};
 
@@ -364,7 +364,7 @@ mod linux_e2e {
             PROTOCOL_VERSION,
             1,
             &WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
         );
@@ -410,7 +410,7 @@ mod linux_e2e {
             PROTOCOL_VERSION,
             10,
             &WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
         );

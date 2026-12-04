@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_infra_svid::{SvidId, SvidRole, SvidRoleKind};
 use rvisor_protocol::{
-    DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DataGrant, DataGrantEntry,
+    DATA_GRANT_OP_DELETE, DATA_GRANT_OP_READ, DATA_GRANT_OP_WRITE, DataGrant, DataGrantEntry,
 };
 
 use crate::catalog::JobFence;
@@ -173,7 +173,7 @@ impl JobGrant {
             .ok_or_else(|| DataError::NotFound(format!("object {object_id} not found")))?;
         let allowed = match grant_rule(opcode) {
             GrantRule::Bit(bit) => entry.ops & bit != 0,
-            GrantRule::AnyBit => entry.ops & (DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1) != 0,
+            GrantRule::AnyBit => entry.ops & (DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE) != 0,
             GrantRule::Named => true,
             GrantRule::Free | GrantRule::Never => false,
         };
@@ -228,7 +228,7 @@ pub const fn grant_rule(opcode: Opcode) -> GrantRule {
         | Opcode::LockCheck
         | Opcode::FutureAwait
         | Opcode::FutureSubscribe
-        | Opcode::FutureAckNotification => GrantRule::Bit(DATA_GRANT_OP_BIT0),
+        | Opcode::FutureAckNotification => GrantRule::Bit(DATA_GRANT_OP_READ),
 
         Opcode::RingAppend
         | Opcode::QueuePut
@@ -243,7 +243,7 @@ pub const fn grant_rule(opcode: Opcode) -> GrantRule {
         | Opcode::LockAcquire
         | Opcode::LockRelease
         | Opcode::LockRenew
-        | Opcode::FutureResolve => GrantRule::Bit(DATA_GRANT_OP_BIT1),
+        | Opcode::FutureResolve => GrantRule::Bit(DATA_GRANT_OP_WRITE),
 
         // Sessions wait for the grant's fence; the rest is never a job's to call.
         Opcode::OpenSession
@@ -537,7 +537,7 @@ mod tests {
     #[test]
     fn every_opcode_has_its_grant_rule() {
         use GrantRule::{AnyBit, Bit, Free, Named, Never};
-        let (bit0, bit1) = (Bit(DATA_GRANT_OP_BIT0), Bit(DATA_GRANT_OP_BIT1));
+        let (bit0, bit1) = (Bit(DATA_GRANT_OP_READ), Bit(DATA_GRANT_OP_WRITE));
         let table: &[(Opcode, GrantRule)] = &[
             (Opcode::Hello, Free),
             (Opcode::Ping, Free),

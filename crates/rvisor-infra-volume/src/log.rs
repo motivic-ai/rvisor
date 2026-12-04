@@ -22,8 +22,8 @@ use crate::raft_sm::{VolumeRaftFatalHandle, VolumeRaftStateMachine};
 type SnapshotProvider = Arc<dyn Fn() -> Result<Option<(u64, Vec<u8>)>, VolumeError> + Send + Sync>;
 type CompactedIndexProvider = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// Binary magic bytes at the start of a local volume WAL file (`"RVWL"`).
-pub const WAL_MAGIC: [u8; 4] = *b"RVWL";
+/// Binary magic bytes at the start of a local volume WAL file (`"RVVW"`).
+pub const WAL_MAGIC: [u8; 4] = rvisor_protocol::magic::VOLUME_WAL_MAGIC;
 
 /// Current binary WAL file format version.
 pub const WAL_VERSION: u16 = 1;

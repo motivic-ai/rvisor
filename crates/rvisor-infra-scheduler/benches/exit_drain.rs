@@ -140,7 +140,7 @@ fn run(arm: Arm, trial: usize, serial: bool) -> (Duration, u64) {
     let mut stream = TcpStream::connect(sched.local_addr()).unwrap();
     stream.set_nodelay(true).unwrap();
     let join = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: "bench".into(),
         listen_addr: "127.0.0.1:0".into(),

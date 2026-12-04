@@ -44,7 +44,7 @@ pub use proto::{
     SeekTarget, WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION, is_supported_proto_version,
 };
 pub use relay_file::WorkerRelayDataFile;
-pub use rvisor_lease::FencingToken;
+pub use rvisor_protocol::FencingToken;
 pub use rvisor_protocol::JobId;
 pub use rvisor_ring::RingConfig;
 pub use scope::DataScope;

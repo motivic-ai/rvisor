@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::MemoryStore;
-use rvisor_guest::agent::{Client, ClientError};
 use rvisor_image::{build_root_lower, build_root_upper, ingest_single_binary};
+use rvisor_protocol::vivid_agent::{Client, ClientError};
 use rvisor_protocol::{LifecycleEvent, WardenExec, WardenExecResult};
 #[cfg(target_arch = "aarch64")]
 use rvisor_vivid::arm64::{

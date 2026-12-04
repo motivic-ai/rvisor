@@ -6,23 +6,10 @@
 
 use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
 
-/// Fixed 4-byte wire frame magic for volume metadata RPCs (`"RVVM"`).
-pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
-
-/// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 6;
-
-/// Oldest volume wire protocol version accepted by this build.
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 6;
-
-/// Maximum permitted wire frame payload size (16 MiB).
-pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
-
-/// Required extent alignment granularity in bytes (4 KiB).
-pub const EXTENT_ALIGN: u64 = 4096;
-
-/// Fixed root directory inode identifier in every volume.
-pub const ROOT_INODE: InodeId = 1;
+pub use rvisor_protocol::wire::rvvm::{
+    EXTENT_ALIGN, MAX_VOLUME_FRAME_LEN, MIN_VOLUME_PROTO_VERSION, ROOT_INODE, VOLUME_FRAME_MAGIC,
+    VOLUME_PROTO_VERSION,
+};
 
 /// Maximum single string length in wire messages (64 KiB).
 const MAX_WIRE_STRING_LEN: usize = 64 * 1024;

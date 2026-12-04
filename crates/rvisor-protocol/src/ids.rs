@@ -37,6 +37,39 @@ pub fn deterministic_cron_firing_id(schedule_id: u64, scheduled_unix_sec: u64) -
 /// Tenant identifier.
 pub type TenantId = u64;
 
+/// Monotonically increasing fencing token issued on each new lease/lock grant for a resource.
+///
+/// `FencingToken(0)` is the sentinel value indicating no grant has ever been issued; valid grants
+/// start at `FencingToken(1)` and strictly increase per resource across expiry, revocation,
+/// release, and leader changes.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(transparent)]
+pub struct FencingToken(pub u64);
+
+impl FencingToken {
+    /// Sentinel zero token (never granted to any holder).
+    pub const ZERO: Self = Self(0);
+
+    /// Raw numeric token value.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Return the next strictly greater token, or `None` on `u64::MAX` overflow.
+    pub const fn checked_next(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+}
+
+impl core::fmt::Display for FencingToken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "FencingToken({})", self.0)
+    }
+}
+
 /// Worker identifier assigned on `join`.
 pub type WorkerId = u64;
 

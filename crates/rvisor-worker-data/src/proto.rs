@@ -23,17 +23,15 @@ use rvisor_ring::{RingConfig, RingPairConfig};
 
 use crate::error::{StatusCode, WorkerDataError};
 
-/// Binary IPC magic for worker-local data rings (`"RVDR"`).
-pub const WORKER_DATA_MAGIC: [u8; 4] = *b"RVDR";
-
-/// Current `RVDR` wire protocol version.
-pub const WORKER_DATA_PROTO_VERSION: u16 = 3;
-
-/// Oldest `RVDR` wire protocol version supported.
-pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 3;
-
-/// Fixed byte length of the `RVDR` frame header.
-pub const RVDR_HEADER_LEN: usize = 20;
+pub use rvisor_protocol::wire::rvdr::{
+    MAX_BATCH_ITEMS, MAX_NAME_LEN, MIN_WORKER_DATA_PROTO_VERSION, MSG_KIND_REQUEST,
+    MSG_KIND_RESPONSE, OP_ERROR, OP_HELLO, OP_HELLO_ACK, OP_PING, OP_PONG, OP_QUEUE_ACK,
+    OP_QUEUE_ACKED, OP_QUEUE_CREATE_OR_OPEN, OP_QUEUE_DELIVERIES, OP_QUEUE_GET, OP_QUEUE_NACK,
+    OP_QUEUE_NACKED, OP_QUEUE_OPENED, OP_QUEUE_PUT_ACK, OP_QUEUE_PUT_BATCH, OP_RING_APPEND_BATCH,
+    OP_RING_APPENDED, OP_RING_CREATE_OR_OPEN, OP_RING_FETCH, OP_RING_FETCHED, OP_RING_LAGGED,
+    OP_RING_OPENED, OP_RING_SEEK, OP_RING_SEEKED, OP_UPSTREAM_RELAY, OP_UPSTREAM_RELAY_REPLY,
+    RVDR_HEADER_LEN, WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION,
+};
 
 /// Default shared-memory ring data-region capacity for data sessions (1 MiB).
 pub const DEFAULT_DATA_RING_CAPACITY: u32 = 1024 * 1024;
@@ -48,48 +46,6 @@ pub const DEFAULT_DATA_SPIN_ITERS: u32 = 1024;
 /// Default time-bounded pre-sleep spin budget on worker-data rings (20 µs, matching the pager
 /// client's budget and portable across x86_64/ARM64 `PAUSE`/`YIELD` speeds).
 pub const DEFAULT_DATA_SPIN_BUDGET: Duration = Duration::from_micros(20);
-
-/// Hard upper bound on item count in a single batch frame (defends against untrusted peers).
-pub const MAX_BATCH_ITEMS: usize = 65_536;
-
-/// Hard upper bound on object/ring/queue name length in bytes.
-pub const MAX_NAME_LEN: usize = 4096;
-
-/// Message kind byte for requests.
-pub const MSG_KIND_REQUEST: u8 = 1;
-
-/// Message kind byte for responses.
-pub const MSG_KIND_RESPONSE: u8 = 2;
-
-// Request opcodes.
-pub const OP_HELLO: u8 = 0x01;
-pub const OP_PING: u8 = 0x02;
-pub const OP_RING_CREATE_OR_OPEN: u8 = 0x10;
-pub const OP_RING_APPEND_BATCH: u8 = 0x11;
-pub const OP_RING_FETCH: u8 = 0x12;
-pub const OP_RING_SEEK: u8 = 0x13;
-pub const OP_QUEUE_CREATE_OR_OPEN: u8 = 0x20;
-pub const OP_QUEUE_PUT_BATCH: u8 = 0x21;
-pub const OP_QUEUE_GET: u8 = 0x22;
-pub const OP_QUEUE_ACK: u8 = 0x23;
-pub const OP_QUEUE_NACK: u8 = 0x24;
-pub const OP_UPSTREAM_RELAY: u8 = 0x30;
-
-// Response opcodes.
-pub const OP_HELLO_ACK: u8 = 0x81;
-pub const OP_PONG: u8 = 0x82;
-pub const OP_RING_OPENED: u8 = 0x83;
-pub const OP_RING_APPENDED: u8 = 0x84;
-pub const OP_RING_FETCHED: u8 = 0x85;
-pub const OP_RING_LAGGED: u8 = 0x86;
-pub const OP_RING_SEEKED: u8 = 0x87;
-pub const OP_QUEUE_OPENED: u8 = 0x88;
-pub const OP_QUEUE_PUT_ACK: u8 = 0x89;
-pub const OP_QUEUE_DELIVERIES: u8 = 0x8A;
-pub const OP_QUEUE_ACKED: u8 = 0x8B;
-pub const OP_QUEUE_NACKED: u8 = 0x8C;
-pub const OP_UPSTREAM_RELAY_REPLY: u8 = 0x8D;
-pub const OP_ERROR: u8 = 0xFF;
 
 /// Returns `true` if `version` is within the supported `RVDR` window.
 pub const fn is_supported_proto_version(version: u16) -> bool {

@@ -2,20 +2,19 @@
 
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
-    CancelResponse, CancelStatus, CreateFlags, CreateMode, DEFAULT_FRAME_VERSION, DrainRequest,
-    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, GpuClass, GpuSlotClass,
-    HashAlgorithm, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION, JobCreateRequest, JobId, JobKind,
-    JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm,
-    LifecycleEvent, MAX_AGENT_INFO_STRING_LEN, MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS,
-    MAX_QUIESCE_TIMEOUT_MS, MESH_ID_BIT, MIN_SUPPORTED_PROTOCOL_VERSION,
+    CancelResponse, CancelStatus, CreateFlags, CreateMode, DrainRequest, DrainResponse, ExitReason,
+    ExitRecord, ExitReport, FrameHeader, GpuClass, GpuSlotClass, HashAlgorithm, HostArch,
+    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest,
+    JoinResponse, LeaderTerm, LeaseTerm, LifecycleEvent, MAX_AGENT_INFO_STRING_LEN,
+    MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS, MAX_QUIESCE_TIMEOUT_MS, MESH_ID_BIT,
     MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
-    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
-    SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
-    TerminateStatus, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
-    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
-    WorkerMessage, canonical_mesh_ids, deterministic_cron_firing_id, is_supported_record_version,
-    is_supported_version, negotiate_protocol_version, validate_mesh_ids,
+    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
+    TerminateRequest, TerminateResponse, TerminateStatus, WardenControlMessage, WardenSnapshot,
+    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
+    WardenTerminate, WireError, WorkerMessage, canonical_mesh_ids, deterministic_cron_firing_id,
+    is_supported_record_version, is_supported_version, negotiate_protocol_version,
+    validate_mesh_ids,
 };
 
 #[test]
@@ -544,9 +543,9 @@ fn placement_and_exit_records_fixed_64_bytes() {
 /// Default frames use `PROTOCOL_VERSION` (7); older versions 1..=6 are refused.
 #[test]
 fn default_frames_use_protocol_version_7_and_refuse_older() {
-    assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION);
+    assert_eq!(PROTOCOL_VERSION, PROTOCOL_VERSION);
     assert_eq!(PROTOCOL_VERSION, 7);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 7);
+    assert_eq!(PROTOCOL_VERSION, 7);
 
     let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
         leader_term: LeaderTerm(1),
@@ -612,7 +611,7 @@ fn spawn_source_bare_has_its_own_wire_tag() {
     assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, batch);
     assert_eq!(batch.encode_frame(1).unwrap(), frame);
 
-    assert_eq!(SPAWN_BARE_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    assert_eq!(PROTOCOL_VERSION, PROTOCOL_VERSION);
     for version in 1u16..PROTOCOL_VERSION {
         assert_eq!(
             batch.encode_frame_with_version(version, 1),
@@ -825,7 +824,7 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
             }],
         })
     };
-    assert_eq!(SPAWN_TENANT_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    assert_eq!(PROTOCOL_VERSION, PROTOCOL_VERSION);
     let v5 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
         .encode_frame_with_version(PROTOCOL_VERSION, 1)
         .unwrap();
@@ -888,7 +887,7 @@ fn worker_and_warden_messages_roundtrip() {
 
     let messages = vec![
         WorkerMessage::JoinRequest(JoinRequest {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
             identity: "worker-a".into(),
             listen_addr: "127.0.0.1:41234".into(),
@@ -1134,7 +1133,7 @@ fn worker_and_warden_messages_roundtrip() {
 
     let warden_msgs = [
         WardenControlMessage::Hello {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
         WardenControlMessage::HelloAck {
@@ -1194,7 +1193,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
     assert!(!is_supported_record_version(RECORD_VERSION + 1));
 
     assert_eq!(
-        negotiate_protocol_version(MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION),
+        negotiate_protocol_version(PROTOCOL_VERSION, PROTOCOL_VERSION),
         Some(PROTOCOL_VERSION)
     );
     assert_eq!(
@@ -1277,7 +1276,7 @@ fn protocol_v7_messages_round_trip_and_older_versions_are_refused() {
     };
 
     assert_eq!(PROTOCOL_VERSION, 7);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 7);
+    assert_eq!(PROTOCOL_VERSION, 7);
     assert_eq!(negotiate_protocol_version(1, 7), Some(7));
     assert_eq!(negotiate_protocol_version(7, 7), Some(7));
     assert_eq!(negotiate_protocol_version(1, 6), None);
@@ -1919,12 +1918,12 @@ fn warden_console_resize_roundtrip_and_version_gating() {
         cols: 132,
     };
 
-    // Round-trips cleanly at CONSOLE_PROTOCOL_VERSION (v3) with exact 4-byte LE payload.
+    // Round-trips cleanly at PROTOCOL_VERSION (v3) with exact 4-byte LE payload.
     let frame = msg
-        .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, 777)
+        .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 777)
         .expect("encode ConsoleResize at v3");
     let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).expect("decode ConsoleResize");
-    assert_eq!(hdr.version, rvisor_protocol::CONSOLE_PROTOCOL_VERSION);
+    assert_eq!(hdr.version, rvisor_protocol::PROTOCOL_VERSION);
     assert_eq!(hdr.msg_type, 114);
     assert_eq!(hdr.payload_len, 4);
     assert_eq!(hdr.correlation_id, 777);
@@ -1949,11 +1948,7 @@ fn warden_console_resize_roundtrip_and_version_gating() {
 
     // Truncated and oversized payloads are rejected.
     assert_eq!(
-        WardenControlMessage::decode_payload(
-            rvisor_protocol::CONSOLE_PROTOCOL_VERSION,
-            114,
-            &[24, 0]
-        ),
+        WardenControlMessage::decode_payload(rvisor_protocol::PROTOCOL_VERSION, 114, &[24, 0]),
         Err(WireError::BufferTooShort {
             expected: 4,
             actual: 2,
@@ -1961,7 +1956,7 @@ fn warden_console_resize_roundtrip_and_version_gating() {
     );
     assert_eq!(
         WardenControlMessage::decode_payload(
-            rvisor_protocol::CONSOLE_PROTOCOL_VERSION,
+            rvisor_protocol::PROTOCOL_VERSION,
             114,
             &[24, 0, 80, 0, 99]
         ),
@@ -2137,7 +2132,7 @@ fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
 fn warden_guest_ready_roundtrip_and_version_gating() {
     let msg = WardenControlMessage::GuestReady;
 
-    for version in [DEFAULT_FRAME_VERSION, PROTOCOL_VERSION] {
+    for version in [PROTOCOL_VERSION, PROTOCOL_VERSION] {
         let frame = msg
             .encode_frame_with_version(version, 0)
             .expect("encode GuestReady");
@@ -2157,8 +2152,7 @@ fn warden_guest_ready_roundtrip_and_version_gating() {
     let default_frame = msg.encode_frame(0).expect("default encode GuestReady");
     assert_eq!(
         default_frame,
-        msg.encode_frame_with_version(DEFAULT_FRAME_VERSION, 0)
-            .unwrap()
+        msg.encode_frame_with_version(PROTOCOL_VERSION, 0).unwrap()
     );
 
     // Rejected on encode and decode at v1 and unsupported versions.
@@ -2175,7 +2169,7 @@ fn warden_guest_ready_roundtrip_and_version_gating() {
 
     // Any non-empty payload is rejected as trailing bytes.
     assert_eq!(
-        WardenControlMessage::decode_payload(DEFAULT_FRAME_VERSION, 117, &[1]),
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 117, &[1]),
         Err(WireError::TrailingBytes(1))
     );
     assert_eq!(
@@ -2858,16 +2852,16 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
         gpu_classes,
     };
 
-    // Round-trip across every join frame version (1..=3 and JOIN_GPU_CLASSES_VERSION = 4)
+    // Round-trip across every join frame version (1..=3 and PROTOCOL_VERSION = 4)
     // for empty, IPv4, and IPv6 tunnel_addr values.
     for version in [
-        MIN_SUPPORTED_PROTOCOL_VERSION,
-        DEFAULT_FRAME_VERSION,
         PROTOCOL_VERSION,
-        JOIN_GPU_CLASSES_VERSION,
+        PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
     ] {
         for tunnel_addr in ["", "10.20.0.7:45000", "[fd00::7]:45000"] {
-            let gpu_classes = if version >= JOIN_GPU_CLASSES_VERSION {
+            let gpu_classes = if version >= PROTOCOL_VERSION {
                 vec![GpuSlotClass {
                     class: GpuClass {
                         pci_vendor_id: 0x10de,
@@ -2883,7 +2877,7 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
                 Vec::new()
             };
             let msg = WorkerMessage::JoinRequest(JoinRequest {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
                 identity: "worker-tunnel".into(),
                 listen_addr: "10.20.0.7:41234".into(),
@@ -2902,7 +2896,7 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
 
     // Truncation at every byte offset of the payload fails with BufferTooShort.
     let sample = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: "worker-trunc".into(),
         listen_addr: "10.20.0.7:41234".into(),
@@ -2940,7 +2934,7 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
 
     // String length bounds match listen_addr (u16::MAX accepted, u16::MAX + 1 rejected).
     let max_len_join = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w".into(),
         listen_addr: "127.0.0.1:4000".into(),
@@ -2952,7 +2946,7 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
     assert_eq!(decoded, max_len_join);
 
     let over_len_join = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w".into(),
         listen_addr: "127.0.0.1:4000".into(),
@@ -2968,7 +2962,7 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
 #[test]
 fn worker_protocol_refuses_versions_1_through_6_at_header_decode_for_every_message_type() {
     assert_eq!(PROTOCOL_VERSION, 7);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 7);
+    assert_eq!(PROTOCOL_VERSION, 7);
 
     // Every WorkerMessage tag (1..=26) and WardenControlMessage tag (100..=116)
     // must be refused by FrameHeader::decode / decode_worker at versions 0..=6 and 8

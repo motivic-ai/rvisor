@@ -22,10 +22,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
-    HashAlgorithm, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION, JobId, JobLimits, JobRuntime,
-    JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, RECORD_VERSION, ReadyOutcome, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnSource, WardenControlMessage, WorkerMessage,
+    HashAlgorithm, HostArch, HostProbe, JobId, JobLimits, JobRuntime, JoinRequest, JoinResponse,
+    LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, RECORD_VERSION,
+    ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, WardenControlMessage,
+    WorkerMessage,
 };
 use rvisor_warden_gpu::inventory::{host_gpu_inventory, parse_gpu_uuid};
 use rvisor_warden_gpu::nvidia::PciLocation;
@@ -589,7 +589,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         "expected MIG A100 class: {classes:?}"
     );
 
-    // 1. Empty gpu_classes -> frame JoinRequest at MIN_SUPPORTED_PROTOCOL_VERSION (v1)
+    // 1. Empty gpu_classes -> frame JoinRequest at PROTOCOL_VERSION (v1)
     let probe_no_gpu = HostProbe {
         arch: HostArch::X86_64,
         cpu_feature_fingerprint: [0u8; 32],
@@ -609,10 +609,10 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         gpu_classes: Vec::new(),
     };
     let v_no_gpu = join_request_frame_version(&probe_no_gpu);
-    assert_eq!(v_no_gpu, MIN_SUPPORTED_PROTOCOL_VERSION);
+    assert_eq!(v_no_gpu, PROTOCOL_VERSION);
 
     let join_v1 = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w-cpu".into(),
         listen_addr: "127.0.0.1:9000".into(),
@@ -624,7 +624,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         .expect("encode v1 JoinRequest");
     let hdr_v1 =
         FrameHeader::decode_worker(&frame_v1[..FrameHeader::WIRE_LEN]).expect("decode hdr v1");
-    assert_eq!(hdr_v1.version, MIN_SUPPORTED_PROTOCOL_VERSION);
+    assert_eq!(hdr_v1.version, PROTOCOL_VERSION);
     let decoded_v1 = WorkerMessage::decode_payload(
         hdr_v1.version,
         hdr_v1.msg_type,
@@ -659,11 +659,11 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         gpu_classes: classes.clone(),
     };
     let v_with_gpu = join_request_frame_version(&probe_with_gpu);
-    assert_eq!(v_with_gpu, JOIN_GPU_CLASSES_VERSION);
+    assert_eq!(v_with_gpu, PROTOCOL_VERSION);
     assert_eq!(v_with_gpu, PROTOCOL_VERSION);
 
     let join_v4 = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w-gpu".into(),
         listen_addr: "127.0.0.1:9001".into(),
@@ -675,7 +675,7 @@ fn probe_gpu_classes_and_join_request_framing_v1_vs_v4() {
         .expect("encode v4 JoinRequest");
     let hdr_v4 =
         FrameHeader::decode_worker(&frame_v4[..FrameHeader::WIRE_LEN]).expect("decode hdr v4");
-    assert_eq!(hdr_v4.version, JOIN_GPU_CLASSES_VERSION);
+    assert_eq!(hdr_v4.version, PROTOCOL_VERSION);
     let decoded_v4 = WorkerMessage::decode_payload(
         hdr_v4.version,
         hdr_v4.msg_type,

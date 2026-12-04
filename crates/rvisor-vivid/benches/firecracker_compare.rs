@@ -43,9 +43,9 @@ mod bench {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use rvisor_guest::agent::Client;
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_platform::Kvm;
+    use rvisor_protocol::vivid_agent::Client;
     use rvisor_protocol::{WardenExec, WardenExecResult};
     use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
     use rvisor_vivid::console;

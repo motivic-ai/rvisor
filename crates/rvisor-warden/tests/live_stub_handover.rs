@@ -715,7 +715,7 @@ fn live_stub_handover_malformed_envelope_and_abi_digest_rejections() {
         extents: Vec::new(),
         external_fds: Vec::new(),
         manifest_id: None,
-        inline_payload: b"RVLS".to_vec(),
+        inline_payload: rvisor_protocol::magic::LIVE_STUB_EXPORT_MAGIC.to_vec(),
         expected_fd_count: 0,
     };
     send_prepare_and_expect_green_reject(truncated_env, Vec::new());

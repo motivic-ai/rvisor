@@ -26,10 +26,9 @@ use rvisor_infra_scheduler::{
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason,
     FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobRuntime,
-    JobTier, JoinRequest, JoinResponse, LeaderTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason,
-    SpawnAdmitReply, SpawnReadyEvent, TelemetryBatch, TerminateResponse, TerminateStatus,
-    WorkerMessage,
+    JobTier, JoinRequest, JoinResponse, LeaderTerm, PROTOCOL_VERSION, PreemptionOutcome,
+    RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnAdmitReply, SpawnReadyEvent, TelemetryBatch,
+    TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -147,7 +146,7 @@ fn join_worker(addr: SocketAddr, identity: &str, probe: HostProbe) -> (TcpStream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .expect("write timeout");
     let join = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),

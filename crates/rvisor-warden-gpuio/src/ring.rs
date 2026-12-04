@@ -37,8 +37,8 @@ use crate::sys;
 pub const IOCTL_RING_CAPACITY: usize = 64;
 const RING_MASK: usize = IOCTL_RING_CAPACITY - 1;
 
-/// Magic number stored in the ring header (`"RVGI"` little-endian).
-const RING_MAGIC: u32 = u32::from_le_bytes(*b"RVGI");
+/// Magic number stored in the ring header (`"RVGR"` little-endian).
+const RING_MAGIC: u32 = u32::from_le_bytes(rvisor_protocol::magic::GPUIO_RING_MAGIC);
 /// Ring ABI version 2 (decoupled submission queue + 64-bit completion slot bitmap).
 const RING_VERSION: u32 = 2;
 

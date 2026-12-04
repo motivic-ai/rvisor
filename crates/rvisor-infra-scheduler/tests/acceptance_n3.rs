@@ -177,7 +177,7 @@ fn join_mock_worker(
         .unwrap();
 
     let join_req = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),
@@ -233,7 +233,7 @@ fn n3_one_round_trip_join_and_worker_table_registration() {
         .unwrap();
 
     let join_req = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: "mock-worker-1".into(),
         listen_addr: "127.0.0.1:0".into(),

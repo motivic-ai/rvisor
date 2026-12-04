@@ -8,7 +8,7 @@ use crate::ids::{
 use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::{ExitRecord, JobRuntime, MAX_MESH_MEMBERSHIPS, validate_mesh_ids};
 use crate::{
-    DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, WireError, is_supported_version,
+    FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version,
 };
 
 /// Returns `true` if `version` is a supported worker frame version.
@@ -797,9 +797,9 @@ impl WorkerMessage {
     const MSG_AUTH_TERMINATE_REQ: u16 = 23;
     const MSG_AUTH_SNAPSHOT_REQ: u16 = 24;
 
-    /// Encode this message with a versioned [`FrameHeader`] at [`DEFAULT_FRAME_VERSION`].
+    /// Encode this message with a versioned [`FrameHeader`] at [`PROTOCOL_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
-        self.encode_frame_with_version(DEFAULT_FRAME_VERSION, correlation_id)
+        self.encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
     }
 
     /// Encode this message with an explicit supported wire protocol `version`.

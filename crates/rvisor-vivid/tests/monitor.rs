@@ -20,11 +20,10 @@ mod linux {
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
     use rvisor_protocol::{
-        Attempt, BlobId, CONSOLE_PROTOCOL_VERSION, ExitReason, FrameHeader, JobId,
-        MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
-        SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage, WardenExec, WardenExecResult,
-        WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
-        WardenTerminate,
+        Attempt, BlobId, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
+        RECORD_VERSION, SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage, WardenExec,
+        WardenExecResult, WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest,
+        WardenStatus, WardenTerminate,
     };
     use rvisor_vivid::monitor::{error_codes, probe_kvm};
     use rvisor_warden_control::{
@@ -468,7 +467,7 @@ mod linux {
             &mut client,
             1,
             &WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
         );
@@ -1321,7 +1320,7 @@ mod linux {
             &mut client,
             1,
             &WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
         );
@@ -1332,7 +1331,7 @@ mod linux {
         else {
             panic!("expected HelloAck, got {msg:?}");
         };
-        assert!(wire_ver >= CONSOLE_PROTOCOL_VERSION);
+        assert!(wire_ver >= PROTOCOL_VERSION);
 
         // StartFromManifest while Idle is refused by name and leaves monitor Idle.
         let manifest_start = WardenStartFromManifest {

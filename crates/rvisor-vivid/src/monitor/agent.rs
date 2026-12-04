@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_guest::agent::Client;
+use rvisor_protocol::vivid_agent::Client;
 use rvisor_protocol::{WardenControlMessage as Msg, WardenExec, WardenExecResult};
 use rvisor_warden_control::{ControlHandle, WardenControlServer, write_frame};
 

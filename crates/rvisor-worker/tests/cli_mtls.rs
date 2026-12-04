@@ -24,7 +24,7 @@ use rvisor_infra_svid::{
     build_mtls_client_config, build_mtls_server_config, now_unix_secs, write_svid_pem_files,
 };
 use rvisor_protocol::{
-    DEFAULT_FRAME_VERSION, JobId, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
+    JobId, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION,
     PlacementEpoch, TerminateRequest, TerminateStatus, WorkerMessage,
 };
 use rvisor_worker::wire::{read_worker_frame, write_worker_frame, write_worker_frame_with_version};
@@ -290,7 +290,7 @@ fn live_log_scheduler_worker_mtls_and_sighup_rotation() {
                 joins.fetch_add(1, Ordering::AcqRel);
 
                 let resp = WorkerMessage::JoinResponse(JoinResponse {
-                    negotiated_protocol_version: DEFAULT_FRAME_VERSION,
+                    negotiated_protocol_version: PROTOCOL_VERSION,
                     worker_id: 7,
                     lease_term: LeaseTerm(lease_seq),
                     lease_duration_ms: 1_200,
@@ -301,7 +301,7 @@ fn live_log_scheduler_worker_mtls_and_sighup_rotation() {
                 lease_seq += 1;
                 if write_worker_frame_with_version(
                     &mut mtls_stream,
-                    DEFAULT_FRAME_VERSION,
+                    PROTOCOL_VERSION,
                     &resp,
                     hdr.correlation_id,
                 )
@@ -328,7 +328,7 @@ fn live_log_scheduler_worker_mtls_and_sighup_rotation() {
                             });
                             if write_worker_frame_with_version(
                                 &mut mtls_stream,
-                                DEFAULT_FRAME_VERSION,
+                                PROTOCOL_VERSION,
                                 &reply,
                                 fhdr.correlation_id,
                             )
@@ -734,7 +734,7 @@ fn upgrade_handover_sock_mode_exchange_and_cleanup() {
                 return;
             };
             let resp = WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: DEFAULT_FRAME_VERSION,
+                negotiated_protocol_version: PROTOCOL_VERSION,
                 worker_id: 99,
                 lease_term: LeaseTerm(5),
                 lease_duration_ms: 5_000,
@@ -744,7 +744,7 @@ fn upgrade_handover_sock_mode_exchange_and_cleanup() {
             });
             if write_worker_frame_with_version(
                 &mut stream,
-                DEFAULT_FRAME_VERSION,
+                PROTOCOL_VERSION,
                 &resp,
                 hdr.correlation_id,
             )
@@ -764,7 +764,7 @@ fn upgrade_handover_sock_mode_exchange_and_cleanup() {
                         });
                         let _ = write_worker_frame_with_version(
                             &mut stream,
-                            DEFAULT_FRAME_VERSION,
+                            PROTOCOL_VERSION,
                             &reply,
                             fhdr.correlation_id,
                         );

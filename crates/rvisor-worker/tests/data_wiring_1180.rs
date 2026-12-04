@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
     HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
-    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SPAWN_TENANT_PROTOCOL_VERSION,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TenantId, WorkerMessage,
+    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SpawnBatch, SpawnItem,
+    SpawnMode, SpawnSource, TenantId, WorkerMessage,
 };
 use rvisor_warden_control::WardenControlMessage;
 use rvisor_worker::wire::{
@@ -505,7 +505,7 @@ fn worker_run_fails_closed_when_scheduler_negotiates_pre_tenant_protocol() {
     cfg.data_worker_socket = Some(data_worker_sock);
 
     let worker_handle = thread::spawn(move || rvisor_worker::worker::run(cfg));
-    let _cp = accept_and_join_with_version(&cp_listener, SPAWN_TENANT_PROTOCOL_VERSION - 1);
+    let _cp = accept_and_join_with_version(&cp_listener, PROTOCOL_VERSION - 1);
 
     let err = worker_handle
         .join()

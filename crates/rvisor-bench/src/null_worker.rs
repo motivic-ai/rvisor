@@ -1562,7 +1562,7 @@ fn run_null_worker_with_stderr(
     // 1. One-round-trip join.
     let join_start = Instant::now();
     let join_req = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: config.identity.clone(),
         listen_addr: bound_listen.clone(),

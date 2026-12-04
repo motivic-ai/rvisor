@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::diagnostics::Diagnostics;
 use rvisor_infra_svid::MtlsServerStream;
 use rvisor_protocol::{
-    DEFAULT_FRAME_VERSION, FRAME_MAGIC, FrameHeader, MAX_FRAME_PAYLOAD_LEN, WorkerMessage,
+    FRAME_MAGIC, FrameHeader, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WorkerMessage,
 };
 
 /// Maximum permitted payload length on a wire frame (16 MiB).
@@ -702,7 +702,7 @@ pub fn read_worker_frame_after_magic<R: Read>(
     Ok((hdr, msg))
 }
 
-/// Write a single [`WorkerMessage`] frame at [`DEFAULT_FRAME_VERSION`].
+/// Write a single [`WorkerMessage`] frame at [`PROTOCOL_VERSION`].
 #[allow(dead_code)]
 pub fn write_worker_frame<W: Write>(
     writer: &mut W,
@@ -710,7 +710,7 @@ pub fn write_worker_frame<W: Write>(
     correlation_id: u64,
 ) -> io::Result<()> {
     let bytes = msg
-        .encode_frame_with_version(DEFAULT_FRAME_VERSION, correlation_id)
+        .encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     write_all_retry(writer, &bytes)
 }
@@ -812,7 +812,7 @@ mod tests {
             epoch: PlacementEpoch(1),
         };
         (
-            Arc::new(WorkerOutbound::new(stream, DEFAULT_FRAME_VERSION)),
+            Arc::new(WorkerOutbound::new(stream, PROTOCOL_VERSION)),
             peer,
             ack,
         )
@@ -891,12 +891,9 @@ mod tests {
         let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, addr) = listener.accept().unwrap();
         let (diagnostics, lines) = Diagnostics::channel();
-        let (outbound, writer) = WorkerOutbound::spawn_with_diagnostics(
-            stream,
-            DEFAULT_FRAME_VERSION,
-            Some(diagnostics),
-        )
-        .unwrap();
+        let (outbound, writer) =
+            WorkerOutbound::spawn_with_diagnostics(stream, PROTOCOL_VERSION, Some(diagnostics))
+                .unwrap();
         let size = 16 * 1024 * 1024;
         outbound
             .queue
@@ -938,7 +935,7 @@ mod tests {
         // Craft an oversized payload_len header and verify immediate rejection without OOM.
         let mut bad = [0u8; FrameHeader::WIRE_LEN];
         bad[0..4].copy_from_slice(&FRAME_MAGIC);
-        bad[4..6].copy_from_slice(&DEFAULT_FRAME_VERSION.to_le_bytes());
+        bad[4..6].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
         bad[6..8].copy_from_slice(&1u16.to_le_bytes());
         bad[8..12].copy_from_slice(&(MAX_FRAME_PAYLOAD_LEN + 1).to_le_bytes());
         let mut bad_cursor = Cursor::new(&bad[4..]);

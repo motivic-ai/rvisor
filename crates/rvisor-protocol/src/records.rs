@@ -169,7 +169,7 @@ pub enum PreemptionOutcome {
 /// - bit `0`: mode (`0` = [`CreateMode::Create`], `1` = [`CreateMode::Resume`])
 /// - bit `1`: region pin (`1` = pinned to affinity region)
 /// - bit `2`: sensitive (`1` = non-bursting isolated NUMA-pool sandbox)
-/// - bit `3`: reserved. Older records may have this bit set.
+/// - bit `3`: reserved (must be `0`, matching `RESERVED_MASK`)
 /// - bit `4`: claims manifest (`1` on a [`CreateMode::Create`] = `manifest_digest`, which must be
 ///   non-zero, becomes the tenant's with this record: the log adds it to the tenant's owned
 ///   manifests in the step that applies the create, and touches no other job. On a

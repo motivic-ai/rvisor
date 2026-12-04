@@ -365,7 +365,7 @@ fn local_wal_delete_after_failed_lazy_create_returns_true_without_delete_record(
 #[test]
 fn superseded_grant_waiting_in_settle_pending_is_refused() {
     use rvisor_protocol::{
-        Attempt, DATA_GRANT_OP_BIT0, DataGrant, DataGrantEntry, JobId, PlacementEpoch,
+        Attempt, DATA_GRANT_OP_READ, DataGrant, DataGrantEntry, JobId, PlacementEpoch,
     };
     let wait = Duration::from_secs(5);
     let (nodes, leader_idx) = three_voters();
@@ -397,7 +397,7 @@ fn superseded_grant_waiting_in_settle_pending_is_refused() {
         entries: vec![DataGrantEntry::new(
             oid,
             ObjectKind::Counter as u8,
-            DATA_GRANT_OP_BIT0,
+            DATA_GRANT_OP_READ,
         )],
     };
 

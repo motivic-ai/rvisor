@@ -16,9 +16,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobClass, ColdBootOptions, ColdBootSpec, format_key, hash_index};
 use rvisor_protocol::{
-    BlobId, CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, JobRuntime,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION, ReadyOutcome, SpawnItem,
-    SpawnReadyEvent, SpawnSource, WorkerId, WorkerMessage, is_supported_version,
+    BlobId, ExitReason, ExitRecord, JobRuntime, PROTOCOL_VERSION, RECORD_VERSION, ReadyOutcome,
+    SpawnItem, SpawnReadyEvent, SpawnSource, WorkerId, WorkerMessage, is_supported_version,
 };
 use rvisor_warden_control::{
     WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
@@ -233,13 +232,13 @@ pub struct SandboxControl {
 
 impl Default for SandboxControl {
     fn default() -> Self {
-        Self::new_with_version(DEFAULT_FRAME_VERSION)
+        Self::new_with_version(PROTOCOL_VERSION)
     }
 }
 
 impl SandboxControl {
     pub fn new() -> Self {
-        Self::new_with_version(DEFAULT_FRAME_VERSION)
+        Self::new_with_version(PROTOCOL_VERSION)
     }
 
     pub fn new_with_version(warden_protocol_version: u16) -> Self {
@@ -258,7 +257,7 @@ impl SandboxControl {
     }
 
     pub fn with_stream(stream: UnixStream) -> Self {
-        Self::with_stream_and_version(stream, DEFAULT_FRAME_VERSION)
+        Self::with_stream_and_version(stream, PROTOCOL_VERSION)
     }
 
     pub fn with_stream_and_version(stream: UnixStream, warden_protocol_version: u16) -> Self {
@@ -280,9 +279,9 @@ impl SandboxControl {
     }
 
     /// Initiate `Hello` protocol-version negotiation on a warden control session
-    /// (framed at [`MIN_SUPPORTED_PROTOCOL_VERSION`]).
+    /// (framed at [`PROTOCOL_VERSION`]).
     pub fn send_hello_negotiate(&self, max_version: u16) -> bool {
-        let clamped_max = max_version.clamp(MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        let clamped_max = max_version.clamp(PROTOCOL_VERSION, PROTOCOL_VERSION);
         self.max_negotiable_version
             .store(clamped_max, Ordering::Release);
         if clamped_max < 2 {
@@ -298,10 +297,10 @@ impl SandboxControl {
         let _ = stream.set_write_timeout(Some(RENEW_WRITE_TIMEOUT));
         let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
         let msg = WardenControlMessage::Hello {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: clamped_max,
         };
-        write_warden_frame_with_version(stream, MIN_SUPPORTED_PROTOCOL_VERSION, &msg, corr).is_ok()
+        write_warden_frame_with_version(stream, PROTOCOL_VERSION, &msg, corr).is_ok()
     }
 
     /// Apply a warden-confirmed negotiated protocol version received via `HelloAck`.
@@ -478,10 +477,10 @@ impl SandboxControl {
     }
 
     /// Deliver any pending console resize to the warden once the control session
-    /// has negotiated wire protocol >= [`CONSOLE_PROTOCOL_VERSION`].
+    /// has negotiated wire protocol >= [`PROTOCOL_VERSION`].
     pub fn flush_pending_resize(&self) -> bool {
         let ver = self.protocol_version();
-        if ver < CONSOLE_PROTOCOL_VERSION {
+        if ver < PROTOCOL_VERSION {
             return false;
         }
         let packed = self.pending_resize.swap(0, Ordering::AcqRel);
@@ -762,7 +761,7 @@ pub enum RecoveryOutcome {
 /// unstarted `Idle` warden, reads the follow-up `Exited(ExitRecord)` frame /
 /// exit journal on `Exited`, or synthesizes a terminal failure/kill `ExitRecord`.
 pub fn probe_and_reattach(active: &ActiveSandboxRecord) -> RecoveryOutcome {
-    probe_and_reattach_with_version(active, DEFAULT_FRAME_VERSION)
+    probe_and_reattach_with_version(active, PROTOCOL_VERSION)
 }
 
 /// Inspect a persisted active sandbox after a worker restart using an explicit

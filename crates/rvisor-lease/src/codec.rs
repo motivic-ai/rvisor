@@ -19,8 +19,8 @@ use crate::types::{FencingToken, LeaseCommand, LeaseConfig, LeaseMode, MAX_KEY_L
 /// 4-byte magic prefix for encoded [`LeaseCommand`] records (`"RVLC"`).
 pub const COMMAND_MAGIC: [u8; 4] = *b"RVLC";
 
-/// 4-byte magic prefix for encoded [`LeaseEngine`] snapshots (`"RVLS"`).
-pub const SNAPSHOT_MAGIC: [u8; 4] = *b"RVLS";
+/// 4-byte magic prefix for encoded [`LeaseEngine`] snapshots (`"RVLE"`).
+pub const SNAPSHOT_MAGIC: [u8; 4] = rvisor_protocol::magic::LEASE_SNAPSHOT_MAGIC;
 
 /// Current binary codec schema version.
 pub const CODEC_VERSION: u16 = 1;

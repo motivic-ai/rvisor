@@ -1,15 +1,21 @@
-//! The host side of the agent's protocol: what a monitor originates itself.
+//! Host-side client for the Vivid guest agent control protocol (`rvisor-vivid-agent`).
+//!
+//! Speaks [`WardenControlMessage`] frames over any duplex `Read + Write` byte stream.
 
 use std::error::Error;
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::time::Duration;
 
-use rvisor_protocol::{
-    LifecycleEvent, PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExec, WardenExecResult,
+use crate::{
+    FrameHeader, LifecycleEvent, MAX_EXEC_OUTPUT_BYTES, PROTOCOL_VERSION,
+    WardenControlMessage as Msg, WardenExec, WardenExecResult,
 };
 
-use super::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, FrameReadError, read_frame};
+/// Default maximum incoming frame payload length for guest-agent frames.
+pub const DEFAULT_MAX_FRAME_PAYLOAD_LEN: usize = 2 * MAX_EXEC_OUTPUT_BYTES + 64;
+
+const READ_CHUNK_SIZE: usize = 8192;
 
 /// What an agent says about itself after `hello`. An agent built before the message says
 /// nothing.
@@ -137,8 +143,8 @@ impl<R: Read, W: Write> Client<R, W> {
     /// introduction is kept for [`agent_info`](Self::agent_info) and not returned.
     pub fn recv(&mut self) -> Result<(u64, Msg), ClientError> {
         loop {
-            match read_frame(&mut self.reader, DEFAULT_MAX_FRAME_PAYLOAD_LEN) {
-                Ok(Some((hdr, msg))) => match (hdr.correlation_id, msg) {
+            match read_frame(&mut self.reader, DEFAULT_MAX_FRAME_PAYLOAD_LEN)? {
+                Some((hdr, msg)) => match (hdr.correlation_id, msg) {
                     (
                         0,
                         Msg::AgentInfo {
@@ -155,12 +161,7 @@ impl<R: Read, W: Write> Client<R, W> {
                     }
                     frame => return Ok(frame),
                 },
-                Ok(None) => return Err(ClientError::Io(ErrorKind::UnexpectedEof.into())),
-                Err(FrameReadError::Io(e)) => return Err(ClientError::Io(e)),
-                Err(
-                    FrameReadError::Fatal { message, .. }
-                    | FrameReadError::InvalidPayload { message, .. },
-                ) => return Err(ClientError::Protocol(message)),
+                None => return Err(ClientError::Io(ErrorKind::UnexpectedEof.into())),
             }
         }
     }
@@ -246,6 +247,63 @@ impl<R: Read, W: Write> Client<R, W> {
     }
 }
 
+fn read_frame<R: Read>(
+    reader: &mut R,
+    max_payload: usize,
+) -> Result<Option<(FrameHeader, Msg)>, ClientError> {
+    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+    let mut read_so_far = 0usize;
+    while read_so_far < FrameHeader::WIRE_LEN {
+        match reader.read(&mut hdr_buf[read_so_far..]) {
+            Ok(0) if read_so_far == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(ClientError::Protocol(format!(
+                    "truncated frame: expected {} bytes, got {read_so_far}",
+                    FrameHeader::WIRE_LEN
+                )));
+            }
+            Ok(n) => read_so_far += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ClientError::Io(e)),
+        }
+    }
+
+    let hdr = FrameHeader::decode(&hdr_buf)
+        .map_err(|source| ClientError::Protocol(format!("invalid frame header: {source}")))?;
+
+    let Some(payload_len) = usize::try_from(hdr.payload_len)
+        .ok()
+        .filter(|&n| n <= max_payload)
+    else {
+        return Err(ClientError::Protocol(format!(
+            "frame payload length {} exceeds maximum {max_payload}",
+            hdr.payload_len
+        )));
+    };
+
+    let mut payload = Vec::with_capacity(payload_len.min(READ_CHUNK_SIZE));
+    let mut chunk = [0u8; READ_CHUNK_SIZE];
+    while payload.len() < payload_len {
+        let want = (payload_len - payload.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => {
+                return Err(ClientError::Protocol(format!(
+                    "truncated frame: expected {} bytes, got {}",
+                    FrameHeader::WIRE_LEN + payload_len,
+                    FrameHeader::WIRE_LEN + payload.len()
+                )));
+            }
+            Ok(n) => payload.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ClientError::Io(e)),
+        }
+    }
+
+    let msg = Msg::decode_payload(hdr.version, hdr.msg_type, &payload)
+        .map_err(|source| ClientError::Protocol(format!("invalid frame payload: {source}")))?;
+    Ok(Some((hdr, msg)))
+}
+
 fn unexpected(wanted: &str, got: &Msg) -> ClientError {
     ClientError::Protocol(format!("expected {wanted}, got {}", name(got)))
 }
@@ -257,4 +315,57 @@ fn name(msg: &Msg) -> String {
         .find(|c: char| !c.is_ascii_alphanumeric())
         .unwrap_or(debug.len());
     debug[..end].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn hello_captures_agent_info_and_handles_quiesce_lifecycle() {
+        let mut agent_out = Vec::new();
+        agent_out.extend_from_slice(
+            &Msg::HelloAck {
+                negotiated_protocol_version: PROTOCOL_VERSION,
+            }
+            .encode_frame_with_version(PROTOCOL_VERSION, 1)
+            .unwrap(),
+        );
+        agent_out.extend_from_slice(
+            &Msg::AgentInfo {
+                agent_version: "v1".to_owned(),
+                guest_os: "linux".to_owned(),
+                guest_arch: "x86_64".to_owned(),
+            }
+            .encode_frame_with_version(PROTOCOL_VERSION, 0)
+            .unwrap(),
+        );
+        agent_out.extend_from_slice(
+            &Msg::Quiesced
+                .encode_frame_with_version(PROTOCOL_VERSION, 2)
+                .unwrap(),
+        );
+        agent_out.extend_from_slice(
+            &Msg::LifecycleAck
+                .encode_frame_with_version(PROTOCOL_VERSION, 3)
+                .unwrap(),
+        );
+
+        let mut host_out = Vec::new();
+        let mut client = Client::hello(Cursor::new(agent_out), &mut host_out).unwrap();
+        assert!(client.agent_info().is_none());
+
+        client.quiesce(99, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            client.agent_info(),
+            Some(&AgentInfo {
+                agent_version: "v1".to_owned(),
+                guest_os: "linux".to_owned(),
+                guest_arch: "x86_64".to_owned(),
+            })
+        );
+        client.release(99).unwrap();
+    }
 }

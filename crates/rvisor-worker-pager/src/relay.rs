@@ -27,46 +27,23 @@ use crate::error::PagerError;
 use crate::external::SandboxRegistration;
 use crate::proto::MAX_VOLUME_RELAY_PAYLOAD;
 
-/// Fixed 4-byte wire frame magic for `rvisor-infra-volume` RPCs (`"RVVM"`).
-const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
-
-/// Supported `RVVM` wire protocol version range.
-const MIN_VOLUME_PROTO_VERSION: u16 = 6;
-const MAX_VOLUME_PROTO_VERSION: u16 = 6;
-
-/// Fixed 20-byte `VolumeFrameHeader` size (`magic(4) + version(2) + msg_type(2) + len(4) + corr(8)`).
-const VOLUME_FRAME_HEADER_LEN: usize = 20;
+use rvisor_protocol::wire::rvvm::{
+    MIN_VOLUME_PROTO_VERSION, MSG_HELLO, MSG_REQUEST, MSG_RESPONSE, REQ_ANNOUNCE_PAUSE,
+    REQ_CHECK_WRITABLE_SHARED_MMAP, REQ_GET_EXTENTS, REQ_LOOKUP, REQ_OPEN_SESSION,
+    REQ_POLL_RECALLS, REQ_REPORT_RECALL_PROGRESS, REQ_SYMLINK, RESP_SESSION_OPENED,
+    VOLUME_FRAME_HEADER_LEN, VOLUME_FRAME_MAGIC, VOLUME_PROTO_VERSION as MAX_VOLUME_PROTO_VERSION,
+    WIRE_CODE_NOT_LEADER,
+};
 
 /// Byte offset of the 8-byte `tenant_id` field inside an `RVVM` `OpenSession` request frame:
 /// 20-byte header + 18-byte request envelope (`session_id(8) + seq(8) + tag(2)`) + 8-byte `volume_id`.
 const OPEN_SESSION_TENANT_OFFSET: usize = VOLUME_FRAME_HEADER_LEN + 18 + 8;
-
-/// Top-level `VolumeMessage` frame kinds.
-const MSG_HELLO: u16 = 1;
-const MSG_REQUEST: u16 = 3;
-const MSG_RESPONSE: u16 = 4;
-
-/// `VolumeError::NotLeader` wire error code (from `rvisor-infra-volume`).
-const WIRE_CODE_NOT_LEADER: u16 = 27;
 
 /// Maximum full passes across configured volume cluster endpoints during Raft failover / election.
 const MAX_FAILOVER_ROUNDS: usize = 4;
 
 /// Base backoff between full cluster retry rounds when all endpoints report `NotLeader`.
 const FAILOVER_ROUND_BACKOFF_MS: u64 = 25;
-
-/// `VolumeRequest` wire discriminants (from `rvisor-infra-volume::proto`).
-const REQ_OPEN_SESSION: u16 = 3;
-const REQ_LOOKUP: u16 = 4;
-const REQ_REPORT_RECALL_PROGRESS: u16 = 21;
-const REQ_ANNOUNCE_PAUSE: u16 = 22;
-const REQ_POLL_RECALLS: u16 = 28;
-const REQ_CHECK_WRITABLE_SHARED_MMAP: u16 = 29;
-const REQ_SYMLINK: u16 = 31;
-const REQ_GET_EXTENTS: u16 = 32;
-
-/// `VolumeResponse::SessionOpened` wire discriminant.
-const RESP_SESSION_OPENED: u16 = 4;
 
 /// Maximum idle connections retained in the relay connection pool.
 const MAX_POOLED_CONNS: usize = 16;

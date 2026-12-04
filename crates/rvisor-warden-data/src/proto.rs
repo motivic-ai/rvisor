@@ -11,17 +11,18 @@ use rvisor_protocol::JobId;
 
 use super::error::WardenDataError;
 
-/// Binary IPC magic for worker-local data rings (`"RVDR"`).
-pub const WORKER_DATA_MAGIC: [u8; 4] = *b"RVDR";
-
-/// Current `RVDR` wire protocol version.
-pub const WORKER_DATA_PROTO_VERSION: u16 = 3;
-
-/// Oldest `RVDR` wire protocol version supported.
-pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 3;
-
-/// Fixed byte length of the `RVDR` frame header.
-pub const RVDR_HEADER_LEN: usize = 20;
+pub use rvisor_protocol::wire::rvdr::{
+    MAX_BATCH_ITEMS, MAX_NAME_LEN, MIN_WORKER_DATA_PROTO_VERSION, MSG_KIND_REQUEST,
+    MSG_KIND_RESPONSE, OP_ERROR, OP_HELLO, OP_HELLO_ACK, OP_PING, OP_PONG, OP_QUEUE_ACK,
+    OP_QUEUE_ACKED, OP_QUEUE_CREATE_OR_OPEN, OP_QUEUE_DELIVERIES, OP_QUEUE_GET, OP_QUEUE_NACK,
+    OP_QUEUE_NACKED, OP_QUEUE_OPENED, OP_QUEUE_PUT_ACK, OP_QUEUE_PUT_BATCH, OP_RING_APPEND_BATCH,
+    OP_RING_APPENDED, OP_RING_CREATE_OR_OPEN, OP_RING_FETCH, OP_RING_FETCHED, OP_RING_LAGGED,
+    OP_RING_OPENED, OP_RING_SEEK, OP_RING_SEEKED, OP_UPSTREAM_RELAY, OP_UPSTREAM_RELAY_REPLY,
+    RVDR_HEADER_LEN, STATUS_DELIVERY_NOT_FOUND, STATUS_INTERNAL, STATUS_INVALID_REQUEST,
+    STATUS_MESSAGE_TOO_LARGE, STATUS_NOT_FOUND, STATUS_OUTCOME_UNKNOWN, STATUS_PROTOCOL,
+    STATUS_QUEUE_FULL, STATUS_UNAUTHORIZED, STATUS_UNSUPPORTED_VERSION,
+    STATUS_UPSTREAM_UNAVAILABLE, WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION,
+};
 
 /// Default adaptive busy-spin count on warden-side attached rings (legacy count fallback;
 /// Unix-connected clients apply [`DEFAULT_WARDEN_SPIN_BUDGET`]).
@@ -30,28 +31,6 @@ pub const DEFAULT_WARDEN_SPIN_ITERS: u32 = 1024;
 /// Default time-bounded pre-sleep spin budget on warden-side attached rings (20 µs, matching the
 /// worker relay and pager client, portable across x86_64/ARM64 `PAUSE`/`YIELD` speeds).
 pub const DEFAULT_WARDEN_SPIN_BUDGET: Duration = Duration::from_micros(20);
-
-/// Hard cap on item count in a single decoded batch (guards against malicious peers).
-pub const MAX_BATCH_ITEMS: usize = 65_536;
-
-/// Hard cap on object name length in bytes.
-pub const MAX_NAME_LEN: usize = 4096;
-
-pub const MSG_KIND_REQUEST: u8 = 1;
-pub const MSG_KIND_RESPONSE: u8 = 2;
-
-// Wire `StatusCode` values (must stay identical with `rvisor-worker-data::error::StatusCode`).
-pub const STATUS_INVALID_REQUEST: u16 = 1;
-pub const STATUS_NOT_FOUND: u16 = 2;
-pub const STATUS_QUEUE_FULL: u16 = 3;
-pub const STATUS_DELIVERY_NOT_FOUND: u16 = 4;
-pub const STATUS_UNSUPPORTED_VERSION: u16 = 5;
-pub const STATUS_PROTOCOL: u16 = 6;
-pub const STATUS_UNAUTHORIZED: u16 = 7;
-pub const STATUS_UPSTREAM_UNAVAILABLE: u16 = 8;
-pub const STATUS_MESSAGE_TOO_LARGE: u16 = 9;
-pub const STATUS_INTERNAL: u16 = 10;
-pub const STATUS_OUTCOME_UNKNOWN: u16 = 11;
 
 /// Convert a [`Duration`] to milliseconds, rounding any non-zero sub-millisecond remainder UP so
 /// non-zero durations (`> 0`) never silently truncate to `0 ms`.
@@ -68,36 +47,6 @@ pub(crate) fn duration_to_ms_ceil(d: Duration) -> u64 {
     };
     u64::try_from(ceil_ms).unwrap_or(u64::MAX).max(1)
 }
-
-// Request opcodes (must stay byte-for-byte identical with `rvisor-worker-data::proto`).
-pub const OP_HELLO: u8 = 0x01;
-pub const OP_PING: u8 = 0x02;
-pub const OP_RING_CREATE_OR_OPEN: u8 = 0x10;
-pub const OP_RING_APPEND_BATCH: u8 = 0x11;
-pub const OP_RING_FETCH: u8 = 0x12;
-pub const OP_RING_SEEK: u8 = 0x13;
-pub const OP_QUEUE_CREATE_OR_OPEN: u8 = 0x20;
-pub const OP_QUEUE_PUT_BATCH: u8 = 0x21;
-pub const OP_QUEUE_GET: u8 = 0x22;
-pub const OP_QUEUE_ACK: u8 = 0x23;
-pub const OP_QUEUE_NACK: u8 = 0x24;
-pub const OP_UPSTREAM_RELAY: u8 = 0x30;
-
-// Response opcodes.
-pub const OP_HELLO_ACK: u8 = 0x81;
-pub const OP_PONG: u8 = 0x82;
-pub const OP_RING_OPENED: u8 = 0x83;
-pub const OP_RING_APPENDED: u8 = 0x84;
-pub const OP_RING_FETCHED: u8 = 0x85;
-pub const OP_RING_LAGGED: u8 = 0x86;
-pub const OP_RING_SEEKED: u8 = 0x87;
-pub const OP_QUEUE_OPENED: u8 = 0x88;
-pub const OP_QUEUE_PUT_ACK: u8 = 0x89;
-pub const OP_QUEUE_DELIVERIES: u8 = 0x8A;
-pub const OP_QUEUE_ACKED: u8 = 0x8B;
-pub const OP_QUEUE_NACKED: u8 = 0x8C;
-pub const OP_UPSTREAM_RELAY_REPLY: u8 = 0x8D;
-pub const OP_ERROR: u8 = 0xFF;
 
 /// Returns `true` if `version` is within the supported `RVDR` window.
 pub const fn is_supported_proto_version(version: u16) -> bool {
