@@ -1536,3 +1536,225 @@ fn a_committed_add_can_deliver_its_reply_after_the_raise() {
     assert_eq!(header.stream_id, stream);
     assert_eq!(reply, 7i64.to_le_bytes());
 }
+
+struct AdvanceClockOnBarrierLog {
+    inner: LocalWalDataLog,
+    clock: std::sync::Mutex<Option<Arc<SystemClock>>>,
+    advance_on_barrier_ms: AtomicU64,
+    advance_on_check_leader_ms: AtomicU64,
+}
+
+impl AdvanceClockOnBarrierLog {
+    fn new() -> Self {
+        let inner = LocalWalDataLog::in_memory();
+        inner
+            .advance_leader_term(rvisor_protocol::LeaderTerm(1))
+            .unwrap();
+        Self {
+            inner,
+            clock: std::sync::Mutex::new(None),
+            advance_on_barrier_ms: AtomicU64::new(0),
+            advance_on_check_leader_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn attach_clock(&self, clock: Arc<SystemClock>) {
+        *self.clock.lock().unwrap() = Some(clock);
+    }
+
+    fn arm_barrier(&self, advance_ms: u64) {
+        self.advance_on_barrier_ms
+            .store(advance_ms, Ordering::Release);
+    }
+
+    fn arm_check_leader(&self, advance_ms: u64) {
+        self.advance_on_check_leader_ms
+            .store(advance_ms, Ordering::Release);
+    }
+
+    fn fire(&self, slot: &AtomicU64) {
+        let ms = slot.swap(0, Ordering::AcqRel);
+        if ms != 0
+            && let Some(clock) = self.clock.lock().unwrap().as_ref()
+        {
+            clock.advance_ms(i64::try_from(ms).unwrap());
+        }
+    }
+}
+
+impl DataLog for AdvanceClockOnBarrierLog {
+    fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+        self.inner.append(payload)
+    }
+
+    fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+        self.inner.append_batch(payloads)
+    }
+
+    fn replay_from(
+        &self,
+        from_index: u64,
+    ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
+        self.inner.replay_from(from_index)
+    }
+
+    fn leader_term(&self) -> rvisor_protocol::LeaderTerm {
+        self.inner.leader_term()
+    }
+
+    fn advance_leader_term(
+        &self,
+        term: rvisor_protocol::LeaderTerm,
+    ) -> Result<rvisor_protocol::LeaderTerm, DataError> {
+        self.inner.advance_leader_term(term)
+    }
+
+    fn last_index(&self) -> u64 {
+        self.inner.last_index()
+    }
+
+    fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
+        self.inner.compact_up_to(up_to_index)
+    }
+
+    fn flush(&self) -> Result<(), DataError> {
+        self.inner.flush()
+    }
+
+    fn is_replicated(&self) -> bool {
+        true
+    }
+
+    fn check_leader(&self) -> Result<(), DataError> {
+        self.fire(&self.advance_on_check_leader_ms);
+        Ok(())
+    }
+
+    fn linearize_barrier(&self) -> Result<u64, DataError> {
+        self.fire(&self.advance_on_barrier_ms);
+        Ok(self.inner.last_index())
+    }
+}
+
+#[test]
+fn a_grant_that_expires_during_a_read_answers_unauthorized_for_both_existing_and_absent_ids() {
+    use rvisor_infra_data::Clock as _;
+
+    let log = Arc::new(AdvanceClockOnBarrierLog::new());
+    let node = Node::start_arc(Arc::clone(&log) as Arc<dyn DataLog>);
+    log.attach_clock(Arc::clone(&node.clock));
+
+    let mut api = node.api();
+    let existing_counter = named(&mut api, ObjectKind::Counter, NS, "unnamed-counter");
+    let existing_dict = named(&mut api, ObjectKind::Dict, NS, "unnamed-dict");
+    let absent_id = u64::MAX - 1;
+
+    let next_job = |id: u64| {
+        let mut grant = node.grant(&[]);
+        grant.job_id = JobId::new(10, id);
+        grant.not_after_unix_ms = node.clock.now_ms() + HOUR_MS;
+        node.job(&grant)
+    };
+
+    // CounterGet: existing unnamed id vs absent id.
+    for (idx, target) in [existing_counter, absent_id].into_iter().enumerate() {
+        let mut job = next_job(idx as u64);
+        let before = node.svc.grant_refusals().expired;
+        log.arm_barrier(HOUR_MS + 1);
+        let err = job.counter_get(target, false).unwrap_err();
+        assert_eq!(
+            log.advance_on_barrier_ms.load(Ordering::Acquire),
+            0,
+            "expiry must happen inside linearize_barrier"
+        );
+        assert!(
+            is_unauthorized(&err),
+            "CounterGet({target}) after mid-barrier expiry must answer Unauthorized, got {err:?}"
+        );
+        assert_eq!(node.svc.grant_refusals().expired, before + 1);
+    }
+
+    // DictGet: existing unnamed id vs absent id.
+    for (idx, target) in [existing_dict, absent_id].into_iter().enumerate() {
+        let mut job = next_job(10 + idx as u64);
+        let before = node.svc.grant_refusals().expired;
+        log.arm_barrier(HOUR_MS + 1);
+        let err = job.dict_get(target, &[b"k"], false).unwrap_err();
+        assert_eq!(log.advance_on_barrier_ms.load(Ordering::Acquire), 0);
+        assert!(
+            is_unauthorized(&err),
+            "DictGet({target}) after mid-barrier expiry must answer Unauthorized, got {err:?}"
+        );
+        assert_eq!(node.svc.grant_refusals().expired, before + 1);
+    }
+
+    // DeleteObject: existing unnamed id vs absent id.
+    for (idx, target) in [existing_counter, absent_id].into_iter().enumerate() {
+        let mut job = next_job(20 + idx as u64);
+        let before = node.svc.grant_refusals().expired;
+        log.arm_check_leader(HOUR_MS + 1);
+        let err = job.delete_object(target).unwrap_err();
+        assert_eq!(log.advance_on_check_leader_ms.load(Ordering::Acquire), 0);
+        assert!(
+            is_unauthorized(&err),
+            "DeleteObject({target}) after mid-dispatch expiry must answer Unauthorized, got {err:?}"
+        );
+        assert_eq!(node.svc.grant_refusals().expired, before + 1);
+    }
+}
+
+#[test]
+fn a_grant_that_expires_during_open_object_answers_unauthorized_for_both_existing_and_absent_names()
+{
+    use rvisor_infra_data::Clock as _;
+
+    let log = Arc::new(AdvanceClockOnBarrierLog::new());
+    let node = Node::start_arc(Arc::clone(&log) as Arc<dyn DataLog>);
+    log.attach_clock(Arc::clone(&node.clock));
+
+    let mut api = node.api();
+    let _existing = named(&mut api, ObjectKind::Counter, NS, "existing-unnamed");
+
+    let next_job = |id: u64| {
+        let mut grant = node.grant(&[]);
+        grant.job_id = JobId::new(11, id);
+        grant.not_after_unix_ms = node.clock.now_ms() + HOUR_MS;
+        node.job(&grant)
+    };
+
+    // OpenObject: existing unnamed name vs absent name.
+    for (idx, name) in ["existing-unnamed", "absent-name"].into_iter().enumerate() {
+        let mut job = next_job(idx as u64);
+        let before = node.svc.grant_refusals().expired;
+        log.arm_barrier(HOUR_MS + 1);
+        let err = job
+            .open_object(NS, name, Some(ObjectKind::Counter))
+            .unwrap_err();
+        assert_eq!(
+            log.advance_on_barrier_ms.load(Ordering::Acquire),
+            0,
+            "expiry must happen inside linearize_barrier"
+        );
+        assert!(
+            is_unauthorized(&err),
+            "OpenObject({name}) after mid-barrier expiry must answer Unauthorized, got {err:?}"
+        );
+        assert_eq!(node.svc.grant_refusals().expired, before + 1);
+    }
+
+    // CreateOrOpenObject by name under a grant also routes through open_named.
+    for (idx, name) in ["existing-unnamed", "absent-name"].into_iter().enumerate() {
+        let mut job = next_job(10 + idx as u64);
+        let before = node.svc.grant_refusals().expired;
+        log.arm_check_leader(HOUR_MS + 1);
+        let err = job
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, NS, name))
+            .unwrap_err();
+        assert_eq!(log.advance_on_check_leader_ms.load(Ordering::Acquire), 0);
+        assert!(
+            is_unauthorized(&err),
+            "CreateOrOpenObject({name}) after mid-dispatch expiry must answer Unauthorized, got {err:?}"
+        );
+        assert_eq!(node.svc.grant_refusals().expired, before + 1);
+    }
+}
