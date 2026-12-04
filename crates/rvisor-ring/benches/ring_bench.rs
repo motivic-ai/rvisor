@@ -2,7 +2,7 @@
 //!
 //! Run in release mode to get accurate numbers:
 //! ```sh
-//! cargo test -p rvisor-ring --release --test bench -- --ignored --nocapture
+//! cargo bench -p rvisor-ring --bench ring_bench
 //! ```
 //!
 //! Marked `#[ignore]` so default `cargo test --workspace` stays fast; iteration counts scale down
@@ -32,8 +32,6 @@ fn percentile_ns(sorted: &[u64], pct: f64) -> u64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-#[test]
-#[ignore = "benchmark: run with `cargo test -p rvisor-ring --release --test bench -- --ignored --nocapture`"]
 fn bench_spsc_throughput() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -89,8 +87,6 @@ fn bench_spsc_throughput() {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with `cargo test -p rvisor-ring --release --test bench -- --ignored --nocapture`"]
 fn bench_ping_pong_latency_spin_vs_eventfd() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -166,8 +162,6 @@ fn bench_ping_pong_latency_spin_vs_eventfd() {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with `cargo test -p rvisor-ring --release --test bench -- --ignored --nocapture`"]
 fn bench_scm_rights_fd_passing_latency() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -326,8 +320,6 @@ fn calibrate_spin_host() {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-ring --test bench bench_spin_policy_vs_service_time -- --ignored --nocapture --test-threads=1`"]
 fn bench_spin_policy_vs_service_time() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -468,6 +460,33 @@ fn bench_spin_policy_vs_service_time() {
                 wakes[wakes.len() - 1],
             );
             cell_idx += 1;
+        }
+    }
+}
+
+fn main() {
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let cases: [(&str, fn()); 4] = [
+        ("bench_spsc_throughput", bench_spsc_throughput),
+        (
+            "bench_ping_pong_latency_spin_vs_eventfd",
+            bench_ping_pong_latency_spin_vs_eventfd,
+        ),
+        (
+            "bench_scm_rights_fd_passing_latency",
+            bench_scm_rights_fd_passing_latency,
+        ),
+        (
+            "bench_spin_policy_vs_service_time",
+            bench_spin_policy_vs_service_time,
+        ),
+    ];
+    for (name, func) in cases {
+        if filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())) {
+            func();
         }
     }
 }
