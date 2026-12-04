@@ -655,6 +655,8 @@ fn populate_driver_details_with_takes_the_callers_query() {
         uuid_ascii: Some(UUID0.into()),
         uuid_binary: None,
         mig_mode: Some(MigMode::Disabled),
+        nvlink_active_links: 0,
+        fabric_probe: None,
     };
 
     let mut asked = None;

@@ -1,3 +1,4 @@
+use super::wire::{read_u32_le, write_u32_le, write_u64_le};
 use super::*;
 
 fn write_synthetic_card(
@@ -72,6 +73,8 @@ fn parse_card_info_table_and_bus_location() {
         uuid_ascii: None,
         uuid_binary: None,
         mig_mode: None,
+        nvlink_active_links: 0,
+        fabric_probe: None,
     };
     assert_eq!(q0.bus_location(), "0000:18:00.0");
 
@@ -86,6 +89,8 @@ fn parse_card_info_table_and_bus_location() {
         uuid_ascii: None,
         uuid_binary: None,
         mig_mode: None,
+        nvlink_active_links: 0,
+        fabric_probe: None,
     };
     assert_eq!(q1.bus_location(), "0001:3b:0a.2");
 }
@@ -235,6 +240,192 @@ fn gpu_id_info_v2_resolves_device_instance_distinct_from_minor() {
     // Mismatched gpuId or truncated buffer must fail closed.
     assert_eq!(decode_gpu_id_info_v2_instances(&buf, gpu_id + 1), None);
     assert_eq!(decode_gpu_id_info_v2_instances(&buf[..16], gpu_id), None);
+}
+
+#[test]
+fn p2p_caps_matrix_encode_and_decode_self_and_cross_groups() {
+    // Reject empty or oversized groups.
+    assert_eq!(encode_p2p_caps_matrix_req(&[], None), None);
+    assert_eq!(encode_p2p_caps_matrix_req(&[1; 9], None), None);
+    assert_eq!(encode_p2p_caps_matrix_req(&[1], Some(&[])), None);
+    assert_eq!(encode_p2p_caps_matrix_req(&[1], Some(&[2; 9])), None);
+
+    // Self-matrix encoding (`grp_b = None`).
+    let grp_a = [0x100, 0x200, 0x300];
+    let mut buf = encode_p2p_caps_matrix_req(&grp_a, None).expect("encode self-matrix");
+    assert_eq!(read_u32_le(&buf, 0), 3);
+    assert_eq!(read_u32_le(&buf, 4), 0);
+    assert_eq!(read_u32_le(&buf, 8), 0x100);
+    assert_eq!(read_u32_le(&buf, 12), 0x200);
+    assert_eq!(read_u32_le(&buf, 16), 0x300);
+    assert!(buf[40..].iter().all(|&b| b == 0));
+
+    // Populate p2pCaps[0][1] = NVLINK | WRITES | READS, p2pCaps[1][2] = INDIRECT_NVLINK,
+    // p2pCaps[0][2] = PCI | PCI_BAR1, p2pCaps[0][0] = LOOPBACK (must be skipped).
+    let set_cap = |b: &mut [u8; P2P_CAPS_MATRIX_SIZE], r: usize, c: usize, mask: u32| {
+        write_u32_le(b, 72 + (r * P2P_MATRIX_MAX_GROUP + c) * 4, mask);
+    };
+    set_cap(&mut buf, 0, 0, P2P_CAPS_LOOPBACK_SUPPORTED);
+    set_cap(
+        &mut buf,
+        0,
+        1,
+        P2P_CAPS_NVLINK_SUPPORTED | P2P_CAPS_WRITES_SUPPORTED | P2P_CAPS_READS_SUPPORTED,
+    );
+    set_cap(
+        &mut buf,
+        0,
+        2,
+        P2P_CAPS_PCI_SUPPORTED | P2P_CAPS_PCI_BAR1_SUPPORTED,
+    );
+    set_cap(&mut buf, 1, 2, P2P_CAPS_INDIRECT_NVLINK_SUPPORTED);
+
+    let pairs = decode_p2p_caps_matrix(&buf, &grp_a, None);
+    // 3x3 minus 3 diagonal self-pairs = 6 entries.
+    assert_eq!(pairs.len(), 6);
+    assert!(pairs.iter().all(|p| p.gpu_id_a != p.gpu_id_b));
+
+    let p01 = pairs
+        .iter()
+        .find(|p| p.gpu_id_a == 0x100 && p.gpu_id_b == 0x200)
+        .unwrap();
+    assert!(p01.has_nvlink());
+    assert!(!p01.has_indirect_nvlink());
+    assert!(p01.has_any_nvlink());
+    assert!(!p01.has_pcie_p2p());
+    assert!(!p01.has_c2c());
+
+    let p02 = pairs
+        .iter()
+        .find(|p| p.gpu_id_a == 0x100 && p.gpu_id_b == 0x300)
+        .unwrap();
+    assert!(!p02.has_any_nvlink());
+    assert!(p02.has_pcie_p2p());
+
+    let p12 = pairs
+        .iter()
+        .find(|p| p.gpu_id_a == 0x200 && p.gpu_id_b == 0x300)
+        .unwrap();
+    assert!(!p12.has_nvlink());
+    assert!(p12.has_indirect_nvlink());
+    assert!(p12.has_any_nvlink());
+
+    // Cross-group encoding (`grp_b = Some(...)`).
+    let grp_b = [0x400, 0x500];
+    let mut cross = encode_p2p_caps_matrix_req(&grp_a, Some(&grp_b)).expect("encode cross-group");
+    assert_eq!(read_u32_le(&cross, 0), 3);
+    assert_eq!(read_u32_le(&cross, 4), 2);
+    assert_eq!(read_u32_le(&cross, 40), 0x400);
+    assert_eq!(read_u32_le(&cross, 44), 0x500);
+    set_cap(&mut cross, 2, 1, P2P_CAPS_C2C_SUPPORTED);
+
+    let cross_pairs = decode_p2p_caps_matrix(&cross, &grp_a, Some(&grp_b));
+    assert_eq!(cross_pairs.len(), 6);
+    let p_c2c = cross_pairs
+        .iter()
+        .find(|p| p.gpu_id_a == 0x300 && p.gpu_id_b == 0x500)
+        .unwrap();
+    assert!(p_c2c.has_c2c());
+    assert!(!p_c2c.has_any_nvlink());
+}
+
+#[test]
+fn nvlink_status_decodes_active_link_count_across_all_five_sizes() {
+    assert_eq!(
+        NVLINK_STATUS_SIZES.iter().max(),
+        Some(&NVLINK_STATUS_MAX_SIZE)
+    );
+
+    // Unrecognized sizes return None.
+    assert_eq!(decode_nvlink_active_link_count(&[]), None);
+    let short_buf = vec![0u8; 5895];
+    let long_buf = vec![0u8; 27705];
+    assert_eq!(decode_nvlink_active_link_count(&short_buf), None);
+    assert_eq!(decode_nvlink_active_link_count(&long_buf), None);
+
+    // 550 (5896) and 570 (13320): use legacy enabledLinkMask at +0..4.
+    for size in [5896usize, 13320] {
+        let mut buf = vec![0u8; size];
+        assert_eq!(decode_nvlink_active_link_count(&buf), Some(0));
+        write_u32_le(&mut buf, 0, 0b0011_1111_1111_1111_1111); // 18 links
+        assert_eq!(decode_nvlink_active_link_count(&buf), Some(18));
+    }
+
+    // 580 (13344) and 595/615 (13864): wide mask at +16..24 takes precedence when non-zero;
+    // falls back to legacy enabledLinkMask when wide mask is zero.
+    for size in [13344usize, 13864] {
+        let mut buf = vec![0u8; size];
+        write_u32_le(&mut buf, 0, 0x0F); // 4 links in legacy mask
+        assert_eq!(decode_nvlink_active_link_count(&buf), Some(4));
+
+        buf[8] = 1; // len_masks
+        write_u64_le(&mut buf, 16, (1u64 << 18) - 1); // 18 links in wide mask
+        assert_eq!(decode_nvlink_active_link_count(&buf), Some(18));
+    }
+
+    // 620 (27704): wide masks at +16..24 and +24..32 are summed.
+    let mut buf = vec![0u8; 27704];
+    write_u32_le(&mut buf, 0, 0x03); // 2 links legacy fallback
+    assert_eq!(decode_nvlink_active_link_count(&buf), Some(2));
+    buf[8] = 2; // len_masks
+    write_u64_le(&mut buf, 16, 0xFFFF_FFFF_FFFF_FFFF); // 64 links
+    write_u64_le(&mut buf, 24, 0x0000_0000_0000_00FF); // +8 = 72 links
+    assert_eq!(decode_nvlink_active_link_count(&buf), Some(72));
+}
+
+#[test]
+fn gpu_fabric_probe_info_decodes_across_all_three_sizes_and_rejects_invalid() {
+    assert_eq!(
+        FABRIC_PROBE_INFO_SIZES.iter().max(),
+        Some(&FABRIC_PROBE_INFO_MAX_SIZE)
+    );
+
+    let uuid = [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
+        0x0f,
+    ];
+
+    for size in FABRIC_PROBE_INFO_SIZES {
+        let mut buf = vec![0u8; size];
+        buf[0] = FABRIC_PROBE_STATE_COMPLETE;
+        write_u32_le(&mut buf, 4, 0); // NV_OK
+        buf[8..24].copy_from_slice(&uuid);
+        buf[24..26].copy_from_slice(&7u16.to_le_bytes());
+        write_u64_le(&mut buf, 32, 0x0000_0001_0000_0003);
+        write_u32_le(&mut buf, 40, 42);
+
+        let info = decode_gpu_fabric_probe_info(&buf).expect("valid fabric probe");
+        assert_eq!(
+            info,
+            GpuFabricProbeInfo {
+                cluster_uuid: uuid,
+                fabric_partition_id: 7,
+                fabric_clique_id: 42,
+                fabric_caps: 0x0000_0001_0000_0003,
+            }
+        );
+
+        // Incomplete state -> None.
+        buf[0] = 2;
+        assert_eq!(decode_gpu_fabric_probe_info(&buf), None);
+        buf[0] = FABRIC_PROBE_STATE_COMPLETE;
+
+        // Non-zero RM status -> None.
+        write_u32_le(&mut buf, 4, 0x0000_0056);
+        assert_eq!(decode_gpu_fabric_probe_info(&buf), None);
+        write_u32_le(&mut buf, 4, 0);
+
+        // All-zero cluster UUID -> None.
+        buf[8..24].fill(0);
+        assert_eq!(decode_gpu_fabric_probe_info(&buf), None);
+    }
+
+    // Bad sizes -> None.
+    let mut bad = vec![0u8; 64];
+    bad[0] = FABRIC_PROBE_STATE_COMPLETE;
+    bad[8..24].copy_from_slice(&uuid);
+    assert_eq!(decode_gpu_fabric_probe_info(&bad), None);
+    assert_eq!(decode_gpu_fabric_probe_info(&bad[..47]), None);
 }
 
 #[test]
