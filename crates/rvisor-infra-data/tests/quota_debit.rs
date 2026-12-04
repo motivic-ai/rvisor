@@ -660,7 +660,8 @@ fn mtls_role_enforcement_on_billing_quotas_dict_debit() {
     assert_eq!(auto_err.status_code(), StatusCode::Unauthorized);
     assert!(auto_err.to_string().contains("autoscaler"));
 
-    // `worker` MUST be refused DictDebit on `rvisor.billing/quotas`!
+    // `worker` MUST be refused DictDebit on `rvisor.billing/quotas` (WIRE_PROTOCOL section 10:
+    // roles with no read access to `rvisor.*` receive `NotFound` to prevent object-ID probing).
     let worker_err = worker
         .dict_debit(
             obj.object_id,
@@ -668,8 +669,7 @@ fn mtls_role_enforcement_on_billing_quotas_dict_debit() {
             false,
         )
         .expect_err("worker must be refused DictDebit on reserved namespace");
-    assert_eq!(worker_err.status_code(), StatusCode::Unauthorized);
-    assert!(worker_err.to_string().contains("worker"));
+    assert_eq!(worker_err.status_code(), StatusCode::NotFound);
 
     // Balance remains untouched at 500.
     assert_eq!(
