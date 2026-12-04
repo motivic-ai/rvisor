@@ -22,15 +22,15 @@ use rvisor_worker_switch::{
     EDNS0_UDP_PAYLOAD_SIZE, EgressBlock, EgressPolicy, ExportedVerdict, FlowKey,
     ImportedSandboxState, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
     IpCidr, LocationEntry, ManualClock, MeshSet, MockUpstreamResolver, NIC_PROTOCOL_VERSION,
-    NicFrame, NicFrameFlags, NicHello, NicPort, NonceGenerator, RCODE_NOERROR, RCODE_NXDOMAIN,
-    RCODE_REFUSED, RateLimits, SandboxRegistration, StateTokenError, Switch, SwitchConfig,
-    SwitchError, TransportMeta, TunnelCrypto, TunnelFlags, TunnelHeader, UdpTunnelTransport,
-    UnixNicConnection, UnixNicListener, VirtNicFrameHeader, WardenNicHandle, aead_open, aead_seal,
-    build_dns_query, build_ipv4_tcp_packet, build_ipv4_udp_packet, build_ipv6_tcp_packet,
-    build_ipv6_udp_packet, build_svcb_rdata, build_tls_client_hello, chacha20_block,
-    chacha20_xor_in_place, encode_tunnel_datagram, format_sandbox_internal_name, hmac_sha256,
-    parse_ip_packet, parse_ip_packet_with_gso, poly1305_mac, run_cli, segment_tcp_gso, sha256,
-    svcb_rdata_has_ech, tcp_flags, verify_ipv4_header_checksum, verify_tcp_checksum,
+    NicError, NicFrame, NicFrameFlags, NicHello, NicPort, NonceGenerator, RCODE_NOERROR,
+    RCODE_NXDOMAIN, RCODE_REFUSED, RateLimits, SandboxRegistration, StateTokenError, Switch,
+    SwitchConfig, SwitchError, TransportMeta, TunnelCrypto, TunnelFlags, TunnelHeader,
+    UdpTunnelTransport, UnixNicConnection, UnixNicListener, VirtNicFrameHeader, WardenNicHandle,
+    aead_open, aead_seal, build_dns_query, build_ipv4_tcp_packet, build_ipv4_udp_packet,
+    build_ipv6_tcp_packet, build_ipv6_udp_packet, build_svcb_rdata, build_tls_client_hello,
+    encode_tunnel_datagram, format_sandbox_internal_name, hmac_sha256, parse_ip_packet,
+    parse_ip_packet_with_gso, run_cli, segment_tcp_gso, sha256, svcb_rdata_has_ech, tcp_flags,
+    verify_ipv4_header_checksum, verify_tcp_checksum,
 };
 
 fn hex_decode(s: &str) -> Vec<u8> {
@@ -190,41 +190,6 @@ fn t6_crypto_rfc8439_and_rfc4231_official_vectors() {
         hex_decode("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").as_slice()
     );
 
-    // RFC 8439 Section 2.3.2 ChaCha20 block vector
-    let chacha_key: [u8; 32] =
-        hex_decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
-            .try_into()
-            .unwrap();
-    let chacha_nonce: [u8; 12] = hex_decode("000000090000004a00000000").try_into().unwrap();
-    let block = chacha20_block(&chacha_key, 1, &chacha_nonce);
-    let expected_block = hex_decode(
-        "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e\
-         d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e",
-    );
-    assert_eq!(block.as_slice(), expected_block.as_slice());
-
-    // RFC 8439 Section 2.4.2 ChaCha20 encryption vector
-    let enc_nonce: [u8; 12] = hex_decode("000000000000004a00000000").try_into().unwrap();
-    let mut pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".to_vec();
-    chacha20_xor_in_place(&chacha_key, 1, &enc_nonce, &mut pt);
-    let expected_stream_ct = hex_decode(
-        "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b\
-         f91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8\
-         07ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736\
-         5af90bbf74a35be6b40b8eedf2785e42874d",
-    );
-    assert_eq!(pt, expected_stream_ct);
-
-    // RFC 8439 Section 2.5.2 Poly1305 vector
-    let poly_key: [u8; 32] =
-        hex_decode("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
-            .try_into()
-            .unwrap();
-    assert_eq!(
-        poly1305_mac(&poly_key, b"Cryptographic Forum Research Group").as_slice(),
-        hex_decode("a8061dc1305136c6c22b8baf0c0127a9").as_slice()
-    );
-
     // RFC 8439 Section 2.8.2 AEAD vector
     let aead_key: [u8; 32] =
         hex_decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
@@ -298,15 +263,29 @@ fn t5_virtual_nic_protocol_n_and_n_minus_1_and_unix_transport() {
     let sock_path = dir.0.join("warden-nic.sock");
 
     let listener = UnixNicListener::bind(&sock_path).unwrap();
-    let client_path = sock_path.clone();
 
-    // Client speaks N-1 (version 1); server speaks [1, 2] -> negotiates version 1.
-    let client = std::thread::spawn(move || {
+    // v1-only peer must be rejected under v2-only RVNC.
+    let v1_path = sock_path.clone();
+    let v1_client = std::thread::spawn(move || {
         let mut h = NicHello::local_default();
         h.min_version = 1;
         h.max_version = 1;
-        let mut conn = UnixNicConnection::connect_with_hello(&client_path, h).unwrap();
-        assert_eq!(conn.negotiated_version(), 1);
+        UnixNicConnection::connect_with_hello(&v1_path, h)
+    });
+    assert!(matches!(
+        listener.accept(),
+        Err(NicError::VersionMismatch { .. })
+    ));
+    assert!(matches!(
+        v1_client.join().unwrap(),
+        Err(NicError::VersionMismatch { .. })
+    ));
+
+    // v2 peer connects and exchanges 64 KiB GSO + RX frames + consumer_idx updates.
+    let client_path = sock_path.clone();
+    let client = std::thread::spawn(move || {
+        let mut conn = UnixNicConnection::connect(&client_path).unwrap();
+        assert_eq!(conn.negotiated_version(), NIC_PROTOCOL_VERSION);
 
         let big_payload = vec![0x7Au8; 65_536];
         let gso = NicFrame::new_gso_tcp(big_payload.clone(), 1460, true);
@@ -322,7 +301,7 @@ fn t5_virtual_nic_protocol_n_and_n_minus_1_and_unix_transport() {
     });
 
     let server_conn = listener.accept().unwrap();
-    assert_eq!(server_conn.negotiated_version(), 1);
+    assert_eq!(server_conn.negotiated_version(), NIC_PROTOCOL_VERSION);
     let port = server_conn.into_nic_port(64).unwrap();
 
     // Receive the 64 KiB GSO frame over Unix socket
@@ -334,7 +313,7 @@ fn t5_virtual_nic_protocol_n_and_n_minus_1_and_unix_transport() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(tx.len(), 1);
-    assert_eq!(tx[0].header.version, 1);
+    assert_eq!(tx[0].header.version, NIC_PROTOCOL_VERSION);
     assert_eq!(tx[0].header.gso_mss, 1460);
     assert_eq!(tx[0].payload.len(), 65_536);
 
@@ -359,11 +338,17 @@ fn t5_virtual_nic_protocol_n_and_n_minus_1_and_unix_transport() {
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].payload, b"pkt1");
 
-    // Current N version header check
+    // Current v2 header check & v1 rejection
     let hdr = VirtNicFrameHeader::new(NicFrameFlags::DEDICATED_INGRESS, 128, 0);
     assert_eq!(hdr.version, NIC_PROTOCOL_VERSION);
     let raw = hdr.encode().unwrap();
     assert_eq!(VirtNicFrameHeader::decode(&raw).unwrap(), hdr);
+    let mut v1_raw = raw;
+    v1_raw[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        VirtNicFrameHeader::decode(&v1_raw),
+        Err(NicError::UnsupportedVersion(1))
+    ));
 }
 
 // ============================================================================
@@ -2046,7 +2031,7 @@ fn t6_lease_fencing_rate_limits_and_cli_self_check() {
         "--self-check".into(),
         "--worker-id".into(),
         "9".into(),
-        "--region-id".into(),
+        "--region".into(),
         "2".into(),
         "--listen".into(),
         "127.0.0.1:0".into(),

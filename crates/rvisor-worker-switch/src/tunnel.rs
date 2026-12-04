@@ -1,6 +1,6 @@
 //! Canonical binary UDP tunnel wire protocol (`"RVTN"`) shared bit-for-bit
 //! between `rvisor-worker-switch` and `rvisor-infra-edge`, including:
-//! - Fixed 48-byte little-endian [`TunnelHeader`] (`N = 2` / `N - 1 = 1` negotiable)
+//! - Fixed 48-byte little-endian [`TunnelHeader`] (`RVTN` v2)
 //! - Fixed 40-byte [`MovedPayload`] for live-migration cutover notifications
 //! - `UnknownSandbox` control frames
 //! - Intra-region HMAC-SHA256 authentication trailer (32 bytes)
@@ -23,8 +23,7 @@ use crate::crypto::{
 };
 
 pub use rvisor_protocol::wire::rvtn::{
-    HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION, TUNNEL_MAGIC,
-    TUNNEL_PROTOCOL_VERSION,
+    HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN, TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION,
 };
 
 /// Fixed wire size of [`AeadEnvelopePrefix`] (`key_id: 2 + reserved: 2 + nonce_salt: 4 + seq: 8`).
@@ -200,49 +199,28 @@ impl From<io::Error> for TunnelError {
     }
 }
 
-/// Returns `true` if `version` is within `[N - 1, N]` (`1..=2`).
+/// Returns `true` if `version` is the supported tunnel protocol version (`v2`).
 #[inline]
 pub const fn is_supported_tunnel_version(version: u8) -> bool {
-    version >= MIN_TUNNEL_PROTOCOL_VERSION && version <= TUNNEL_PROTOCOL_VERSION
-}
-
-/// Negotiate the highest mutually supported tunnel protocol version between two endpoints.
-#[inline]
-pub const fn negotiate_tunnel_version(
-    local_min: u8,
-    local_max: u8,
-    peer_min: u8,
-    peer_max: u8,
-) -> Option<u8> {
-    let low = if local_min > peer_min {
-        local_min
-    } else {
-        peer_min
-    };
-    let high = if local_max < peer_max {
-        local_max
-    } else {
-        peer_max
-    };
-    if low <= high { Some(high) } else { None }
+    version == TUNNEL_PROTOCOL_VERSION
 }
 
 /// Fixed 48-byte canonical binary header for all cross-worker and worker-to-edge UDP tunnels.
 ///
 /// Layout (little-endian, naturally aligned, zero implicit padding):
 /// - `0..4`: `magic: [u8; 4]` (`"RVTN"`)
-/// - `4`: `version: u8` (`N = 2` current, `N - 1 = 1` accepted)
+/// - `4`: `version: u8` (`2` only)
 /// - `5`: `msg_type: u8` ([`TunnelMessageType`])
 /// - `6..8`: `flags: u16` ([`TunnelFlags`])
 /// - `8..10`: `job_id.shard: u16`
 /// - `10..12`: `src_region_id: u16`
 /// - `12..14`: `dst_region_id: u16`
-/// - `14..16`: `reserved0: u16` (`0` in version >= 2)
+/// - `14..16`: `reserved0: u16` (must be `0`)
 /// - `16..24`: `job_id.sequence: u64`
 /// - `24..32`: `network_id: u64`
 /// - `32..40`: `epoch: u64` ([`PlacementEpoch`])
 /// - `40..44`: `payload_len: u32` (inner payload byte length, `<= MAX_TUNNEL_PAYLOAD_LEN`)
-/// - `44..48`: `reserved1: u32` (`0` in version >= 2)
+/// - `44..48`: `reserved1: u32` (must be `0`)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TunnelHeader {
     pub version: u8,
@@ -382,7 +360,7 @@ impl TunnelHeader {
             return Err(TunnelError::UnsupportedVersion(version));
         }
         let msg_type = TunnelMessageType::from_u8(buf[5])?;
-        if version >= 2 && (buf[14..16] != [0, 0] || buf[44..48] != [0, 0, 0, 0]) {
+        if buf[14..16] != [0, 0] || buf[44..48] != [0, 0, 0, 0] {
             return Err(TunnelError::NonZeroReserved);
         }
         let flags = TunnelFlags(u16::from_le_bytes([buf[6], buf[7]]));
@@ -453,15 +431,18 @@ impl AeadEnvelopePrefix {
         out
     }
 
-    /// Decode from 16 little-endian bytes, enforcing zero reserved bytes for `version >= 2`.
+    /// Decode from 16 little-endian bytes, enforcing `version == 2` and zero reserved bytes.
     pub fn decode(buf: &[u8], version: u8) -> Result<Self, TunnelError> {
+        if !is_supported_tunnel_version(version) {
+            return Err(TunnelError::UnsupportedVersion(version));
+        }
         if buf.len() < Self::WIRE_LEN {
             return Err(TunnelError::BufferTooShort {
                 expected: Self::WIRE_LEN,
                 actual: buf.len(),
             });
         }
-        if version >= 2 && buf[2..4] != [0, 0] {
+        if buf[2..4] != [0, 0] {
             return Err(TunnelError::NonZeroReserved);
         }
         let key_id = u16::from_le_bytes([buf[0], buf[1]]);
@@ -1057,12 +1038,13 @@ mod tests {
     }
 
     #[test]
-    fn header_version_negotiation_and_n_minus_1_round_trip() {
-        assert_eq!(negotiate_tunnel_version(1, 2, 1, 1), Some(1));
-        assert_eq!(negotiate_tunnel_version(1, 2, 1, 2), Some(2));
-        assert_eq!(negotiate_tunnel_version(2, 2, 1, 1), None);
+    fn header_v2_only_round_trip_and_v1_rejection() {
+        assert!(!is_supported_tunnel_version(0));
+        assert!(!is_supported_tunnel_version(1));
+        assert!(is_supported_tunnel_version(TUNNEL_PROTOCOL_VERSION));
+        assert!(!is_supported_tunnel_version(3));
 
-        let mut hdr = TunnelHeader::data(
+        let hdr = TunnelHeader::data(
             JobId::new(7, 42),
             999,
             PlacementEpoch(12),
@@ -1071,10 +1053,25 @@ mod tests {
             TunnelFlags::EGRESS_RETURN,
             128,
         );
-        hdr.version = MIN_TUNNEL_PROTOCOL_VERSION;
         let raw = hdr.encode().unwrap();
         assert_eq!(raw.len(), 48);
         assert_eq!(TunnelHeader::decode(&raw).unwrap(), hdr);
+
+        // v1 and other non-v2 versions must be rejected on both encode and decode.
+        for bad_ver in [0u8, 1, 3] {
+            let mut bad_hdr = hdr;
+            bad_hdr.version = bad_ver;
+            assert!(matches!(
+                bad_hdr.encode(),
+                Err(TunnelError::UnsupportedVersion(v)) if v == bad_ver
+            ));
+            let mut bad_raw = raw;
+            bad_raw[4] = bad_ver;
+            assert!(matches!(
+                TunnelHeader::decode(&bad_raw),
+                Err(TunnelError::UnsupportedVersion(v)) if v == bad_ver
+            ));
+        }
     }
 
     #[test]

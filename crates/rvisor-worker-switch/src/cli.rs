@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use rustix::fs::OFlags;
+use rvisor_protocol::BINARY_VERSION_TAG;
 
 use crate::address::{AddressConfig, parse_ipv6_prefix48};
 use crate::crypto::{derive_subkey, intra_region_mac_key};
@@ -25,7 +26,7 @@ Per-machine virtual switch, tunneling, egress policy, and DNS proxy daemon.
 
 Options:
   --worker-id <u64>           Worker ID (default: 1)
-  --region-id <u16>           Region ID (default: 1)
+  --region <u16>              Region ID (default: 1)
   --listen <ip:port>          UDP tunnel bind address (default: 127.0.0.1:0)
   --private-prefix <ipv6/48>  Private sandbox /48 IPv6 prefix (default: fd00:7276::/48)
   --control-prefix <ipv6/48>  Control-endpoint /48 IPv6 prefix (default: fd00:7276:1::/48)
@@ -33,6 +34,125 @@ Options:
   --self-check                Bind, validate config, print bound address, and exit 0
   -V, --version               Print version and exit
   -h, --help                  Print this help message and exit";
+
+fn version_string() -> String {
+    format!("rvisor-worker-switch {BINARY_VERSION_TAG}")
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct CliOptions<'a> {
+    worker_id: u64,
+    region_id: u16,
+    listen_addr: SocketAddr,
+    addr_cfg: AddressConfig,
+    self_check: bool,
+    tunnel_key_file: Option<&'a Path>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum CliAction<'a> {
+    Help,
+    Version,
+    Run(CliOptions<'a>),
+}
+
+fn take_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    inline_val: Option<&'a str>,
+) -> Result<&'a str, String> {
+    let val = match inline_val {
+        Some(v) => {
+            *i += 1;
+            v
+        }
+        None => {
+            let v = args
+                .get(*i + 1)
+                .map(String::as_str)
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            *i += 2;
+            v
+        }
+    };
+    if val.is_empty() {
+        return Err(format!("missing value for {flag}"));
+    }
+    Ok(val)
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction<'_>, String> {
+    let mut worker_id: u64 = 1;
+    let mut region_id: u16 = 1;
+    let mut listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut addr_cfg = AddressConfig::default();
+    let mut self_check = false;
+    let mut tunnel_key_file = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline_val) = match raw.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw, None),
+        };
+        match flag {
+            "-h" | "--help" if inline_val.is_none() => return Ok(CliAction::Help),
+            "-V" | "--version" if inline_val.is_none() => return Ok(CliAction::Version),
+            "--self-check" if inline_val.is_none() => {
+                self_check = true;
+                i += 1;
+            }
+            "--worker-id" => {
+                let val = take_value(args, &mut i, "--worker-id", inline_val)?;
+                worker_id = val
+                    .parse()
+                    .map_err(|e| format!("invalid --worker-id `{val}`: {e}"))?;
+            }
+            "--tunnel-key-file" => {
+                let path = take_value(args, &mut i, "--tunnel-key-file", inline_val)?;
+                tunnel_key_file = Some(Path::new(path));
+            }
+            "--region" => {
+                let val = take_value(args, &mut i, "--region", inline_val)?;
+                region_id = val
+                    .parse()
+                    .map_err(|e| format!("invalid --region `{val}`: {e}"))?;
+            }
+            "--listen" => {
+                let val = take_value(args, &mut i, "--listen", inline_val)?;
+                listen_addr = val
+                    .parse()
+                    .map_err(|e| format!("invalid --listen `{val}`: {e}"))?;
+            }
+            "--private-prefix" => {
+                let val = take_value(args, &mut i, "--private-prefix", inline_val)?;
+                addr_cfg.private_prefix = parse_ipv6_prefix48(val)?;
+            }
+            "--control-prefix" => {
+                let val = take_value(args, &mut i, "--control-prefix", inline_val)?;
+                addr_cfg.control_prefix = parse_ipv6_prefix48(val)?;
+            }
+            _ => {
+                return Err(format!(
+                    "unknown argument `{raw}` (run with --help for usage)"
+                ));
+            }
+        }
+    }
+
+    addr_cfg.validate().map_err(str::to_owned)?;
+
+    Ok(CliAction::Run(CliOptions {
+        worker_id,
+        region_id,
+        listen_addr,
+        addr_cfg,
+        self_check,
+        tunnel_key_file,
+    }))
+}
 
 fn parse_tunnel_key(raw: &[u8]) -> Result<[u8; 32], &'static str> {
     let hex = raw.strip_suffix(b"\n").unwrap_or(raw);
@@ -105,91 +225,29 @@ fn build_switch_config(
 
 /// CLI entrypoint usable both from `src/main.rs` and from `rvisor-worker --personality switch`.
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let mut worker_id: u64 = 1;
-    let mut region_id: u16 = 1;
-    let mut listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let mut addr_cfg = AddressConfig::default();
-    let mut self_check = false;
-    let mut tunnel_key_file = None;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            "-V" | "--version" => {
-                println!("rvisor-worker-switch {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            "--self-check" => {
-                self_check = true;
-                i += 1;
-            }
-            "--worker-id" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --worker-id".to_owned())?;
-                worker_id = val
-                    .parse()
-                    .map_err(|e| format!("invalid --worker-id `{val}`: {e}"))?;
-                i += 2;
-            }
-            "--tunnel-key-file" => {
-                let path = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --tunnel-key-file".to_owned())?;
-                tunnel_key_file = Some(Path::new(path));
-                i += 2;
-            }
-            "--region-id" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --region-id".to_owned())?;
-                region_id = val
-                    .parse()
-                    .map_err(|e| format!("invalid --region-id `{val}`: {e}"))?;
-                i += 2;
-            }
-            "--listen" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --listen".to_owned())?;
-                listen_addr = val
-                    .parse()
-                    .map_err(|e| format!("invalid --listen `{val}`: {e}"))?;
-                i += 2;
-            }
-            "--private-prefix" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --private-prefix".to_owned())?;
-                addr_cfg.private_prefix = parse_ipv6_prefix48(val)?;
-                i += 2;
-            }
-            "--control-prefix" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --control-prefix".to_owned())?;
-                addr_cfg.control_prefix = parse_ipv6_prefix48(val)?;
-                i += 2;
-            }
-            other => {
-                return Err(format!(
-                    "unknown argument `{other}` (run with --help for usage)"
-                ));
-            }
+    let opts = match parse_cli_args(args)? {
+        CliAction::Help => {
+            println!("{USAGE}");
+            return Ok(());
         }
-    }
+        CliAction::Version => {
+            println!("{}", version_string());
+            return Ok(());
+        }
+        CliAction::Run(opts) => opts,
+    };
 
-    addr_cfg.validate().map_err(str::to_owned)?;
-
-    let cfg = build_switch_config(worker_id, region_id, addr_cfg, tunnel_key_file, self_check)?;
+    let cfg = build_switch_config(
+        opts.worker_id,
+        opts.region_id,
+        opts.addr_cfg,
+        opts.tunnel_key_file,
+        opts.self_check,
+    )?;
 
     let transport = Arc::new(
-        UdpTunnelTransport::bind(listen_addr)
-            .map_err(|e| format!("failed to bind UDP tunnel socket {listen_addr}: {e}"))?,
+        UdpTunnelTransport::bind(opts.listen_addr)
+            .map_err(|e| format!("failed to bind UDP tunnel socket {}: {e}", opts.listen_addr))?,
     );
     let bound = transport.local_addr();
 
@@ -205,10 +263,11 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     .map_err(|e| format!("failed to initialize switch: {e}"))?;
 
     println!(
-        "rvisor-worker-switch ready worker_id={worker_id} region_id={region_id} tunnel={bound}"
+        "rvisor-worker-switch ready worker_id={} region_id={} tunnel={bound}",
+        opts.worker_id, opts.region_id
     );
 
-    if self_check {
+    if opts.self_check {
         return Ok(());
     }
 
@@ -223,6 +282,10 @@ mod temp_dir;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn to_args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| (*s).to_owned()).collect()
+    }
 
     #[test]
     fn usage_shows_default_address_prefixes() {
@@ -241,6 +304,128 @@ mod tests {
             assert!(
                 line.ends_with(&format!("(default: {address}/48)")),
                 "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_uses_binary_version_tag() {
+        assert_eq!(
+            version_string(),
+            format!("rvisor-worker-switch {BINARY_VERSION_TAG}")
+        );
+        assert_eq!(parse_cli_args(&to_args(&["-V"])), Ok(CliAction::Version));
+        assert_eq!(
+            parse_cli_args(&to_args(&["--version"])),
+            Ok(CliAction::Version)
+        );
+        assert_eq!(parse_cli_args(&to_args(&["-h"])), Ok(CliAction::Help));
+        assert_eq!(parse_cli_args(&to_args(&["--help"])), Ok(CliAction::Help));
+    }
+
+    #[test]
+    fn parses_space_separated_and_equals_flags_identically() {
+        let space = to_args(&[
+            "--worker-id",
+            "7",
+            "--region",
+            "3",
+            "--listen",
+            "127.0.0.1:4242",
+            "--private-prefix",
+            "fd00:1111:2222::/48",
+            "--control-prefix",
+            "fd00:3333:4444::/48",
+            "--tunnel-key-file",
+            "/tmp/key=1",
+            "--self-check",
+        ]);
+        let equals = to_args(&[
+            "--worker-id=7",
+            "--region=3",
+            "--listen=127.0.0.1:4242",
+            "--private-prefix=fd00:1111:2222::/48",
+            "--control-prefix=fd00:3333:4444::/48",
+            "--tunnel-key-file=/tmp/key=1",
+            "--self-check",
+        ]);
+
+        let parsed_space = parse_cli_args(&space).unwrap();
+        let parsed_equals = parse_cli_args(&equals).unwrap();
+        assert_eq!(parsed_space, parsed_equals);
+
+        let CliAction::Run(opts) = parsed_equals else {
+            panic!("expected Run action");
+        };
+        assert_eq!(opts.worker_id, 7);
+        assert_eq!(opts.region_id, 3);
+        assert_eq!(opts.listen_addr, "127.0.0.1:4242".parse().unwrap());
+        assert_eq!(
+            opts.addr_cfg.private_prefix,
+            parse_ipv6_prefix48("fd00:1111:2222::/48").unwrap()
+        );
+        assert_eq!(
+            opts.addr_cfg.control_prefix,
+            parse_ipv6_prefix48("fd00:3333:4444::/48").unwrap()
+        );
+        assert_eq!(opts.tunnel_key_file, Some(Path::new("/tmp/key=1")));
+        assert!(opts.self_check);
+    }
+
+    #[test]
+    fn rejects_missing_empty_and_unknown_cli_arguments() {
+        for flag in [
+            "--worker-id",
+            "--region",
+            "--listen",
+            "--private-prefix",
+            "--control-prefix",
+            "--tunnel-key-file",
+        ] {
+            assert_eq!(
+                parse_cli_args(&to_args(&[flag])),
+                Err(format!("missing value for {flag}"))
+            );
+            assert_eq!(
+                parse_cli_args(&to_args(&[&format!("{flag}=")])),
+                Err(format!("missing value for {flag}"))
+            );
+            assert_eq!(
+                parse_cli_args(&to_args(&[flag, ""])),
+                Err(format!("missing value for {flag}"))
+            );
+        }
+
+        // Invalid typed values
+        assert!(
+            parse_cli_args(&to_args(&["--region=abc"]))
+                .unwrap_err()
+                .starts_with("invalid --region `abc`:")
+        );
+        assert!(
+            parse_cli_args(&to_args(&["--worker-id=nope"]))
+                .unwrap_err()
+                .starts_with("invalid --worker-id `nope`:")
+        );
+        assert!(
+            parse_cli_args(&to_args(&["--listen=not-an-addr"]))
+                .unwrap_err()
+                .starts_with("invalid --listen `not-an-addr`:")
+        );
+
+        // Deprecated --region-id and unexpected inline values on boolean flags are rejected.
+        for bad in [
+            "--region-id",
+            "--region-id=1",
+            "--self-check=true",
+            "--version=1",
+            "--help=1",
+            "--bogus",
+        ] {
+            let err = parse_cli_args(&to_args(&[bad])).unwrap_err();
+            assert!(
+                err.contains(&format!("unknown argument `{bad}`")),
+                "unexpected error for {bad}: {err}"
             );
         }
     }

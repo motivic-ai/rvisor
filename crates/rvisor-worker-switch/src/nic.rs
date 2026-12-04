@@ -16,11 +16,8 @@ pub const NIC_FRAME_MAGIC: [u8; 4] = *b"RVNC";
 /// Wire magic bytes for a [`NicHello`] version-negotiation message (`"RVNH"`).
 pub const NIC_HELLO_MAGIC: [u8; 4] = *b"RVNH";
 
-/// Current virtual NIC protocol version (`N`).
+/// Current virtual NIC protocol version (`v2`).
 pub const NIC_PROTOCOL_VERSION: u16 = 2;
-
-/// Oldest virtual NIC protocol version accepted (`N - 1`).
-pub const MIN_NIC_PROTOCOL_VERSION: u16 = 1;
 
 /// Maximum payload length in a single virtual NIC frame (64 KiB TCP GSO payload
 /// plus IPv6/TCP/options header headroom).
@@ -119,31 +116,10 @@ impl From<io::Error> for NicError {
     }
 }
 
-/// Check whether `version` is within the supported `[N - 1, N]` protocol window.
+/// Check whether `version` is the supported virtual NIC protocol version (`v2`).
 #[inline]
 pub const fn is_supported_nic_version(version: u16) -> bool {
-    version >= MIN_NIC_PROTOCOL_VERSION && version <= NIC_PROTOCOL_VERSION
-}
-
-/// Negotiate the highest mutually supported protocol version between two endpoints.
-#[inline]
-pub const fn negotiate_nic_version(
-    local_min: u16,
-    local_max: u16,
-    peer_min: u16,
-    peer_max: u16,
-) -> Option<u16> {
-    let low = if local_min > peer_min {
-        local_min
-    } else {
-        peer_min
-    };
-    let high = if local_max < peer_max {
-        local_max
-    } else {
-        peer_max
-    };
-    if low <= high { Some(high) } else { None }
+    version == NIC_PROTOCOL_VERSION
 }
 
 /// Fixed 20-byte handshake message exchanged when opening a stream NIC transport.
@@ -158,10 +134,10 @@ pub struct NicHello {
 impl NicHello {
     pub const WIRE_LEN: usize = 20;
 
-    /// Default hello advertising this build's `[N - 1, N]` version window.
+    /// Default hello advertising this build's supported protocol version (`v2`).
     pub const fn local_default() -> Self {
         Self {
-            min_version: MIN_NIC_PROTOCOL_VERSION,
+            min_version: NIC_PROTOCOL_VERSION,
             max_version: NIC_PROTOCOL_VERSION,
             max_frame_len: MAX_NIC_PAYLOAD_LEN as u32,
             capabilities: (NicFrameFlags::GSO_TCP_V4.0
@@ -214,15 +190,15 @@ impl NicHello {
 ///
 /// Wire layout:
 /// - `0..4`: `magic` (`"RVNC"`)
-/// - `4..6`: `version: u16` (supports `N` and `N - 1`)
+/// - `4..6`: `version: u16` (`2` only)
 /// - `6..8`: `flags: u16` ([`NicFrameFlags`])
 /// - `8..12`: `payload_len: u32` (up to [`MAX_NIC_PAYLOAD_LEN`])
 /// - `12..14`: `gso_mss: u16` (`0` for non-GSO single packet)
 /// - `14..16`: `csum_start: u16`
 /// - `16..18`: `csum_offset: u16`
-/// - `18..20`: `reserved: u16` (must be `0` in version 2)
+/// - `18..20`: `reserved: u16` (must be `0`)
 /// - `20..28`: `seq: u64` (monotonic frame index for consumer-index tracking)
-/// - `28..32`: `reserved2: u32` (must be `0` in version 2)
+/// - `28..32`: `reserved2: u32` (must be `0`)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct VirtNicFrameHeader {
     pub version: u16,
@@ -297,7 +273,7 @@ impl VirtNicFrameHeader {
         let gso_mss = u16::from_le_bytes([buf[12], buf[13]]);
         let csum_start = u16::from_le_bytes([buf[14], buf[15]]);
         let csum_offset = u16::from_le_bytes([buf[16], buf[17]]);
-        if version >= 2 && (buf[18..20] != [0, 0] || buf[28..32] != [0, 0, 0, 0]) {
+        if buf[18..20] != [0, 0] || buf[28..32] != [0, 0, 0, 0] {
             return Err(NicError::NonZeroReserved);
         }
         let seq = u64::from_le_bytes(buf[20..28].try_into().unwrap());
@@ -789,21 +765,20 @@ impl UnixNicConnection {
         stream.read_exact(&mut peer_buf)?;
         let peer = NicHello::decode(&peer_buf)?;
 
-        let Some(version) = negotiate_nic_version(
-            local.min_version,
-            local.max_version,
-            peer.min_version,
-            peer.max_version,
-        ) else {
+        let local_ok =
+            local.min_version <= NIC_PROTOCOL_VERSION && NIC_PROTOCOL_VERSION <= local.max_version;
+        let peer_ok =
+            peer.min_version <= NIC_PROTOCOL_VERSION && NIC_PROTOCOL_VERSION <= peer.max_version;
+        if !(local_ok && peer_ok) {
             return Err(NicError::VersionMismatch {
                 local: (local.min_version, local.max_version),
                 peer: (peer.min_version, peer.max_version),
             });
-        };
+        }
 
         Ok(Self {
             stream,
-            negotiated_version: version,
+            negotiated_version: NIC_PROTOCOL_VERSION,
         })
     }
 
@@ -1011,7 +986,12 @@ mod tests {
     }
 
     #[test]
-    fn frame_header_supports_n_and_n_minus_1_and_64k_gso() {
+    fn frame_header_requires_v2_and_supports_64k_gso() {
+        assert!(!is_supported_nic_version(0));
+        assert!(!is_supported_nic_version(1));
+        assert!(is_supported_nic_version(NIC_PROTOCOL_VERSION));
+        assert!(!is_supported_nic_version(3));
+
         let payload = vec![0xABu8; 65_536];
         let mut frame = NicFrame::new_gso_tcp(payload.clone(), 1460, true);
         frame.header.seq = 42;
@@ -1023,16 +1003,21 @@ mod tests {
         assert!(decoded.header.flags.contains(NicFrameFlags::GSO_TCP_V6));
         assert_eq!(decoded.payload.len(), 65_536);
 
-        // N - 1 version support
-        let mut v1 = frame.clone();
-        v1.header.version = MIN_NIC_PROTOCOL_VERSION;
-        let wire_v1 = v1.encode().unwrap();
-        let dec_v1 = NicFrame::decode(&wire_v1).unwrap();
-        assert_eq!(dec_v1.header.version, 1);
-
-        assert_eq!(negotiate_nic_version(1, 2, 1, 1), Some(1));
-        assert_eq!(negotiate_nic_version(1, 2, 2, 3), Some(2));
-        assert_eq!(negotiate_nic_version(2, 2, 1, 1), None);
+        // Non-v2 versions (including v1) must be rejected on both encode and decode.
+        for bad_ver in [0u16, 1, 3] {
+            let mut bad = frame.clone();
+            bad.header.version = bad_ver;
+            assert!(matches!(
+                bad.encode(),
+                Err(NicError::UnsupportedVersion(v)) if v == bad_ver
+            ));
+            let mut bad_wire = wire.clone();
+            bad_wire[4..6].copy_from_slice(&bad_ver.to_le_bytes());
+            assert!(matches!(
+                NicFrame::decode(&bad_wire),
+                Err(NicError::UnsupportedVersion(v)) if v == bad_ver
+            ));
+        }
     }
 
     #[test]
@@ -1059,20 +1044,40 @@ mod tests {
     }
 
     #[test]
-    fn unix_socket_nic_transport_negotiates_version_and_transfers_frames() {
+    fn unix_socket_nic_transport_requires_v2_and_transfers_frames() {
         let dir = TempDirGuard::new("unix");
         let sock_path = dir.0.join("nic.sock");
 
-        // Server supports [1, 2], client advertises only N-1 = [1, 1].
         let listener = UnixNicListener::bind(&sock_path).unwrap();
-        let sock_path_clone = sock_path.clone();
-        let client_handle = std::thread::spawn(move || {
+
+        // v1-only peer must be rejected with VersionMismatch.
+        let sock_path_v1 = sock_path.clone();
+        let v1_client = std::thread::spawn(move || {
             let mut client_hello = NicHello::local_default();
             client_hello.min_version = 1;
             client_hello.max_version = 1;
-            let mut conn =
-                UnixNicConnection::connect_with_hello(&sock_path_clone, client_hello).unwrap();
-            assert_eq!(conn.negotiated_version(), 1);
+            UnixNicConnection::connect_with_hello(&sock_path_v1, client_hello)
+        });
+        assert!(matches!(
+            listener.accept(),
+            Err(NicError::VersionMismatch {
+                local: (2, 2),
+                peer: (1, 1)
+            })
+        ));
+        assert!(matches!(
+            v1_client.join().unwrap(),
+            Err(NicError::VersionMismatch {
+                local: (1, 1),
+                peer: (2, 2)
+            })
+        ));
+
+        // v2 peer succeeds and exchanges frames + consumer-index updates.
+        let sock_path_clone = sock_path.clone();
+        let client_handle = std::thread::spawn(move || {
+            let mut conn = UnixNicConnection::connect(&sock_path_clone).unwrap();
+            assert_eq!(conn.negotiated_version(), NIC_PROTOCOL_VERSION);
             conn.send_frame(&NicFrame::new_ip(b"from-warden".to_vec()))
                 .unwrap();
             let reply = conn.recv_frame().unwrap();
@@ -1081,7 +1086,7 @@ mod tests {
         });
 
         let server_conn = listener.accept().unwrap();
-        assert_eq!(server_conn.negotiated_version(), 1);
+        assert_eq!(server_conn.negotiated_version(), NIC_PROTOCOL_VERSION);
         let port = server_conn.into_nic_port(64).unwrap();
 
         let mut tx = Vec::new();
