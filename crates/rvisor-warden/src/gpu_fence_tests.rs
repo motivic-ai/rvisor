@@ -586,6 +586,7 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
         pager_socket: None,
         platform: PlatformBackend::host_default(),
         nic_socket: None,
+        net_policy_enforced: false,
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,

@@ -1866,6 +1866,7 @@ fn control_explicit_export_root_non_directory_parent_fails_before_binding_nic_so
         pager_socket: None,
         platform: PlatformBackend::Auto,
         nic_socket: Some(nic_sock.clone()),
+        net_policy_enforced: false,
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,
