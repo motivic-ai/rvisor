@@ -4,9 +4,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -18,37 +16,20 @@ use rvisor_infra_svid::{
     load_svid_from_pem_files, now_unix_secs, spawn_sighup_reloader_with_hook, write_svid_pem_files,
 };
 
-static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-svid-sighup-{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-svid-sighup-{prefix}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn paths(&self, trust_domain: &str) -> SvidPemPaths {
-        SvidPemPaths::new(
-            self.path.join("svid.crt.pem"),
-            self.path.join("svid.key.pem"),
-            self.path.join("trust-bundle.pem"),
-            trust_domain,
-        )
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn pem_paths(dir: &tempfile::TempDir, trust_domain: &str) -> SvidPemPaths {
+    SvidPemPaths::new(
+        dir.path().join("svid.crt.pem"),
+        dir.path().join("svid.key.pem"),
+        dir.path().join("trust-bundle.pem"),
+        trust_domain,
+    )
 }
 
 fn handshake_server_leaf_serial(
@@ -119,10 +100,10 @@ fn sighup_triggers_live_pem_hot_reload_and_preserves_state_on_failure() {
         .expect("parse leaf 1")
         .serial;
 
-    let server_dir = TempDir::new("srv");
-    let client_dir = TempDir::new("cli");
-    let server_paths = server_dir.paths(td);
-    let client_paths = client_dir.paths(td);
+    let server_dir = new_temp_dir("srv");
+    let client_dir = new_temp_dir("cli");
+    let server_paths = pem_paths(&server_dir, td);
+    let client_paths = pem_paths(&client_dir, td);
     write_svid_pem_files(&server_paths, &server_leaf_1, &bundle).expect("write server 1");
     write_svid_pem_files(&client_paths, &client_leaf, &bundle).expect("write client");
 

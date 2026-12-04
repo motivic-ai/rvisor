@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use ring::digest::{SHA256, digest};
 use ring::signature::{ED25519, Ed25519KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+use rvisor_common::json::{
+    Map, Value, opt_i64, opt_str, parse_str as parse_json_str, req_i64, req_object, req_str,
+};
 
 use crate::attest::{AttestationError, NodeAttestor};
 use crate::base64url;
@@ -28,7 +31,6 @@ pub const DEFAULT_GCP_MAX_CLOCK_SKEW_SECS: i64 = 60;
 pub const MAX_GCP_JWT_LEN: usize = 16 * 1024;
 
 const MAX_REPLAY_CACHE_LEN: usize = 4096;
-const MAX_JSON_DEPTH: usize = 16;
 
 type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -337,8 +339,8 @@ impl NodeAttestor for GcpIdTokenAttestor {
         let header_obj = header_val.as_object().ok_or_else(|| {
             AttestationError::InvalidEvidence("GCP JWT header must be a JSON object".into())
         })?;
-        let alg = require_str_field(header_obj, "alg")?;
-        let kid = require_str_field(header_obj, "kid")?;
+        let alg = req_str(header_obj, "alg").map_err(json_err)?;
+        let kid = req_str(header_obj, "kid").map_err(json_err)?;
 
         // Match registered trust key by (kid, alg)
         let trust_key = self
@@ -369,7 +371,7 @@ impl NodeAttestor for GcpIdTokenAttestor {
             AttestationError::InvalidEvidence("GCP JWT payload must be a JSON object".into())
         })?;
 
-        let iss = require_str_field(payload_obj, "iss")?;
+        let iss = req_str(payload_obj, "iss").map_err(json_err)?;
         if iss != self.config.expected_issuer {
             return Err(AttestationError::InvalidEvidence(format!(
                 "GCP JWT issuer {iss:?} does not match expected {:?}",
@@ -377,7 +379,7 @@ impl NodeAttestor for GcpIdTokenAttestor {
             )));
         }
 
-        let aud = require_str_field(payload_obj, "aud")?;
+        let aud = req_str(payload_obj, "aud").map_err(json_err)?;
         if aud != self.config.expected_audience {
             return Err(AttestationError::InvalidEvidence(format!(
                 "GCP JWT audience {aud:?} does not match expected {:?}",
@@ -385,10 +387,10 @@ impl NodeAttestor for GcpIdTokenAttestor {
             )));
         }
 
-        let exp = require_i64_field(payload_obj, "exp")?;
-        let iat = require_i64_field(payload_obj, "iat")?;
-        let nbf = optional_i64_field(payload_obj, "nbf")?;
-        let jti = optional_str_field(payload_obj, "jti")?;
+        let exp = req_i64(payload_obj, "exp").map_err(json_err)?;
+        let iat = req_i64(payload_obj, "iat").map_err(json_err)?;
+        let nbf = opt_i64(payload_obj, "nbf").map_err(json_err)?;
+        let jti = opt_str(payload_obj, "jti").map_err(json_err)?;
 
         let now = (self.clock)();
         let skew = self.config.max_clock_skew_secs;
@@ -417,22 +419,16 @@ impl NodeAttestor for GcpIdTokenAttestor {
         }
 
         // Extract nested google.compute_engine.{project_id, zone, instance_id}
-        let google_obj = payload_obj
-            .get("google")
-            .and_then(JsonValue::as_object)
-            .ok_or_else(|| {
-                AttestationError::InvalidEvidence("GCP JWT missing google object claim".into())
-            })?;
-        let gce_obj = google_obj
-            .get("compute_engine")
-            .and_then(JsonValue::as_object)
-            .ok_or_else(|| {
-                AttestationError::InvalidEvidence(
-                    "GCP JWT missing google.compute_engine object claim".into(),
-                )
-            })?;
+        let google_obj = req_object(payload_obj, "google").map_err(|_| {
+            AttestationError::InvalidEvidence("GCP JWT missing google object claim".into())
+        })?;
+        let gce_obj = req_object(google_obj, "compute_engine").map_err(|_| {
+            AttestationError::InvalidEvidence(
+                "GCP JWT missing google.compute_engine object claim".into(),
+            )
+        })?;
 
-        let project_id = require_str_field(gce_obj, "project_id")?;
+        let project_id = req_str(gce_obj, "project_id").map_err(json_err)?;
         if self.config.allowed_projects.is_empty()
             || !self.config.allowed_projects.iter().any(|p| p == project_id)
         {
@@ -441,7 +437,7 @@ impl NodeAttestor for GcpIdTokenAttestor {
             )));
         }
 
-        let zone = require_str_field(gce_obj, "zone")?;
+        let zone = req_str(gce_obj, "zone").map_err(json_err)?;
         let region = self.resolve_region(zone)?;
 
         let instance_id = extract_instance_id(gce_obj)?;
@@ -513,381 +509,105 @@ fn derive_region_from_zone(zone: &str) -> Result<String, AttestationError> {
     Ok(region.to_owned())
 }
 
-fn require_str_field<'a>(
-    obj: &'a HashMap<String, JsonValue>,
-    key: &str,
-) -> Result<&'a str, AttestationError> {
-    match obj.get(key) {
-        Some(JsonValue::String(s)) => Ok(s.as_str()),
-        Some(_) => Err(AttestationError::InvalidEvidence(format!(
-            "GCP JWT claim {key:?} must be a string"
-        ))),
-        None => Err(AttestationError::InvalidEvidence(format!(
-            "GCP JWT missing required claim {key:?}"
-        ))),
+/// Verify that an already syntax-validated RFC 8259 JSON string contains no duplicate object keys
+/// at any nesting depth (including keys that collide after JSON string unescaping such as `\u0061`).
+pub(crate) fn reject_duplicate_json_keys(input: &str) -> Result<(), String> {
+    enum Frame {
+        Array,
+        Object {
+            keys: std::collections::HashSet<String>,
+            expect_key: bool,
+        },
     }
+
+    let bytes = input.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                stack.push(Frame::Object {
+                    keys: std::collections::HashSet::new(),
+                    expect_key: true,
+                });
+                i += 1;
+            }
+            b'[' => {
+                stack.push(Frame::Array);
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                i += 1;
+            }
+            b',' => {
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = true;
+                }
+                i += 1;
+            }
+            b':' => {
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = false;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        break;
+                    }
+                }
+                if let Some(Frame::Object { keys, expect_key }) = stack.last_mut()
+                    && *expect_key
+                {
+                    let raw = &input[start..i];
+                    let Value::String(decoded) =
+                        parse_json_str(raw, raw.len()).map_err(|e| e.to_string())?
+                    else {
+                        return Err(format!("expected JSON key string, got {raw:?}"));
+                    };
+                    if !keys.insert(decoded.clone()) {
+                        return Err(format!("duplicate JSON object key {decoded:?}"));
+                    }
+                    *expect_key = false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
 }
 
-fn optional_str_field<'a>(
-    obj: &'a HashMap<String, JsonValue>,
-    key: &str,
-) -> Result<Option<&'a str>, AttestationError> {
-    match obj.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(AttestationError::InvalidEvidence(format!(
-            "GCP JWT claim {key:?} must be a string"
-        ))),
-    }
+fn parse_json(input: &str) -> Result<Value, AttestationError> {
+    let val = parse_json_str(input, MAX_GCP_JWT_LEN).map_err(json_err)?;
+    reject_duplicate_json_keys(input)
+        .map_err(|msg| AttestationError::InvalidEvidence(format!("GCP JWT {msg}")))?;
+    Ok(val)
 }
 
-fn require_i64_field(obj: &HashMap<String, JsonValue>, key: &str) -> Result<i64, AttestationError> {
-    match obj.get(key) {
-        Some(JsonValue::Int(v)) => Ok(*v),
-        Some(_) => Err(AttestationError::InvalidEvidence(format!(
-            "GCP JWT claim {key:?} must be an integer"
-        ))),
-        None => Err(AttestationError::InvalidEvidence(format!(
-            "GCP JWT missing required claim {key:?}"
-        ))),
-    }
+fn json_err(err: rvisor_common::json::JsonError) -> AttestationError {
+    AttestationError::InvalidEvidence(format!("GCP JWT {err}"))
 }
 
-fn optional_i64_field(
-    obj: &HashMap<String, JsonValue>,
-    key: &str,
-) -> Result<Option<i64>, AttestationError> {
-    match obj.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::Int(v)) => Ok(Some(*v)),
-        Some(_) => Err(AttestationError::InvalidEvidence(format!(
-            "GCP JWT claim {key:?} must be an integer"
-        ))),
-    }
-}
-
-fn extract_instance_id(gce_obj: &HashMap<String, JsonValue>) -> Result<String, AttestationError> {
+fn extract_instance_id(gce_obj: &Map<String, Value>) -> Result<String, AttestationError> {
     match gce_obj.get("instance_id") {
-        Some(JsonValue::String(s)) if !s.is_empty() => Ok(s.clone()),
-        Some(JsonValue::Int(v)) if *v >= 0 => Ok(v.to_string()),
-        Some(JsonValue::Uint(v)) => Ok(v.to_string()),
+        Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+        Some(Value::Number(n)) if n.as_u64().is_some() => Ok(n.as_u64().unwrap().to_string()),
         Some(_) => Err(AttestationError::InvalidEvidence(
             "GCP JWT claim google.compute_engine.instance_id must be a non-empty string or non-negative integer".into(),
         )),
         None => Err(AttestationError::InvalidEvidence(
             "GCP JWT missing required claim google.compute_engine.instance_id".into(),
         )),
-    }
-}
-
-// ============================================================================
-// Minimal, strict, zero-dependency JSON parser for JWT header & payload
-// ============================================================================
-
-#[derive(Debug, Clone, PartialEq)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    Float,
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(HashMap<String, JsonValue>),
-}
-
-impl JsonValue {
-    fn as_object(&self) -> Option<&HashMap<String, JsonValue>> {
-        match self {
-            Self::Object(map) => Some(map),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    input: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-fn parse_json(input: &str) -> Result<JsonValue, AttestationError> {
-    let mut parser = JsonParser {
-        input,
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    parser.skip_ws();
-    let val = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(AttestationError::InvalidEvidence(
-            "trailing garbage after JSON value".into(),
-        ));
-    }
-    Ok(val)
-}
-
-impl<'a> JsonParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, AttestationError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(AttestationError::InvalidEvidence(
-                "JSON nesting depth limit exceeded".into(),
-            ));
-        }
-        self.skip_ws();
-        let b = self.peek().ok_or_else(|| {
-            AttestationError::InvalidEvidence("unexpected EOF in JSON value".into())
-        })?;
-        match b {
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
-            b'"' => self.parse_string().map(JsonValue::String),
-            b't' => self.expect_literal(b"true", JsonValue::Bool(true)),
-            b'f' => self.expect_literal(b"false", JsonValue::Bool(false)),
-            b'n' => self.expect_literal(b"null", JsonValue::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(AttestationError::InvalidEvidence(format!(
-                "unexpected byte 0x{other:02x} in JSON"
-            ))),
-        }
-    }
-
-    fn expect_literal(
-        &mut self,
-        lit: &[u8],
-        val: JsonValue,
-    ) -> Result<JsonValue, AttestationError> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(AttestationError::InvalidEvidence(
-                "invalid JSON literal".into(),
-            ))
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, AttestationError> {
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut map = HashMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(AttestationError::InvalidEvidence(
-                    "expected ':' in JSON object".into(),
-                ));
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            if map.insert(key, val).is_some() {
-                return Err(AttestationError::InvalidEvidence(
-                    "duplicate key in JSON object".into(),
-                ));
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => {
-                    return Err(AttestationError::InvalidEvidence(
-                        "expected ',' or '}' in JSON object".into(),
-                    ));
-                }
-            }
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, AttestationError> {
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            let val = self.parse_value(depth)?;
-            items.push(val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => {
-                    return Err(AttestationError::InvalidEvidence(
-                        "expected ',' or ']' in JSON array".into(),
-                    ));
-                }
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, AttestationError> {
-        if self.peek() != Some(b'"') {
-            return Err(AttestationError::InvalidEvidence(
-                "expected '\"' starting JSON string".into(),
-            ));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        let mut chunk_start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    out.push_str(&self.input[chunk_start..self.pos]);
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    out.push_str(&self.input[chunk_start..self.pos]);
-                    self.pos += 1;
-                    let esc = self.peek().ok_or_else(|| {
-                        AttestationError::InvalidEvidence("unterminated JSON escape".into())
-                    })?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            let ch = char::from_u32(u32::from(code)).ok_or_else(|| {
-                                AttestationError::InvalidEvidence(
-                                    "unsupported JSON unicode surrogate escape".into(),
-                                )
-                            })?;
-                            out.push(ch);
-                        }
-                        _ => {
-                            return Err(AttestationError::InvalidEvidence(
-                                "unsupported JSON escape sequence".into(),
-                            ));
-                        }
-                    }
-                    chunk_start = self.pos;
-                }
-                c if c < 0x20 => {
-                    return Err(AttestationError::InvalidEvidence(
-                        "unescaped control character in JSON string".into(),
-                    ));
-                }
-                _ => {
-                    self.pos += 1;
-                }
-            }
-        }
-        Err(AttestationError::InvalidEvidence(
-            "unterminated JSON string".into(),
-        ))
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, AttestationError> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err(AttestationError::InvalidEvidence(
-                "truncated JSON \\uXXXX escape".into(),
-            ));
-        }
-        let hex_str = &self.input[self.pos..self.pos + 4];
-        self.pos += 4;
-        u16::from_str_radix(hex_str, 16)
-            .map_err(|_| AttestationError::InvalidEvidence("invalid JSON \\uXXXX hex".into()))
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, AttestationError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => {
-                return Err(AttestationError::InvalidEvidence(
-                    "invalid JSON number".into(),
-                ));
-            }
-        }
-        let mut is_float = false;
-        if self.peek() == Some(b'.') {
-            is_float = true;
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(AttestationError::InvalidEvidence(
-                    "invalid JSON fraction".into(),
-                ));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(AttestationError::InvalidEvidence(
-                    "invalid JSON exponent".into(),
-                ));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let slice = &self.input[start..self.pos];
-        if is_float {
-            Ok(JsonValue::Float)
-        } else if let Ok(v) = slice.parse::<i64>() {
-            Ok(JsonValue::Int(v))
-        } else if let Ok(v) = slice.parse::<u64>() {
-            Ok(JsonValue::Uint(v))
-        } else {
-            Err(AttestationError::InvalidEvidence(
-                "JSON integer out of range".into(),
-            ))
-        }
     }
 }

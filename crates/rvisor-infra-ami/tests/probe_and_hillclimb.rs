@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_infra_ami::{
     ARCH_AARCH64, ARCH_X86_64, AmiManifest, BinaryVersion, BootStage, BootStageBudget, BootSummary,
@@ -17,32 +16,27 @@ use rvisor_infra_ami::{
 #[cfg(target_os = "linux")]
 use rvisor_infra_ami::collect_linux_host_facts;
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 struct TempProbeRoot {
-    root: PathBuf,
+    dir: tempfile::TempDir,
 }
 
 impl TempProbeRoot {
     fn new(label: &str) -> Self {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "rvisor-ami-probe-{}-{}-{}",
-            label,
-            std::process::id(),
-            id
-        ));
-        fs::create_dir_all(root.join("proc")).expect("create proc root");
-        fs::create_dir_all(root.join("sys")).expect("create sys root");
-        Self { root }
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rvisor-ami-probe-{label}-"))
+            .tempdir()
+            .expect("create probe tempdir");
+        fs::create_dir_all(dir.path().join("proc")).expect("create proc root");
+        fs::create_dir_all(dir.path().join("sys")).expect("create sys root");
+        Self { dir }
     }
 
     fn proc_root(&self) -> PathBuf {
-        self.root.join("proc")
+        self.dir.path().join("proc")
     }
 
     fn sys_root(&self) -> PathBuf {
-        self.root.join("sys")
+        self.dir.path().join("sys")
     }
 
     fn write_proc(&self, rel: &str, contents: &str) {
@@ -67,12 +61,6 @@ impl TempProbeRoot {
             &format!("{base}/removable"),
             if removable { "1\n" } else { "0\n" },
         );
-    }
-}
-
-impl Drop for TempProbeRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 

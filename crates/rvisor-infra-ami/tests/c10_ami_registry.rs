@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Comprehensive unit and integration tests for Package C10 (`rvisor-infra-ami`).
+//! Comprehensive unit and integration tests for `rvisor-infra-ami`.
 
 use rvisor_infra_ami::{
     ARCH_AARCH64, ARCH_X86_64, AmiManifest, AmiManifestError, BinaryVersion,
