@@ -180,8 +180,8 @@ def gpu_model_matches(advertised_model, requested_kind):
     return all(rt in adv_tokens for rt in req_tokens)
 
 def validate_gpu_kind(kind, card_model):
-    if not (1 <= len(kind) <= 16) or not all(0x21 <= ord(c) <= 0x7E for c in kind):
-        raise ValueError(f"GPU_KIND must be 1 to 16 ASCII graphic bytes, got {kind!r}")
+    if not (1 <= len(kind) <= 16) or ":" in kind or not all(0x21 <= ord(c) <= 0x7E for c in kind):
+        raise ValueError(f"GPU_KIND must be 1 to 16 ASCII graphic bytes without ':', got {kind!r}")
     lowered = kind.lower()
     if not gpu_model_matches(card_model, lowered):
         raise ValueError(f"GPU_KIND {lowered!r} does not match card model {card_model!r}")
@@ -265,7 +265,7 @@ def run_self_test(tools_dir):
     assert derive_gpu_kind("NVIDIA L4") == "l4"
     assert derive_gpu_kind("Tesla T4") == "t4"
     assert derive_gpu_kind("NVIDIA GeForce RTX 5090", "RTX-5090") == "rtx-5090"
-    for bad in ("", "12345678901234567", "rtx 5090", "l40s"):
+    for bad in ("", "12345678901234567", "rtx 5090", "rtx-5090:1", "l40s"):
         try:
             validate_gpu_kind(bad, "NVIDIA GeForce RTX 5090")
             raise AssertionError(f"expected validate_gpu_kind to reject {bad!r}")
@@ -609,7 +609,9 @@ def submit(n, decision, cpu=250, memory=256, *, gpu_kind=None, spec_digest=None)
     argv = [cli, "--url", api_url, "create", "--request-id", request, "--no-wait",
             "--spec-digest", spec_digest or spec, "--cpu-millis", cpu, "--memory-mib", memory]
     if gpu_kind is not None:
-        argv.extend(["--gpu", gpu_kind])
+        # Setting --gpu populates JobSchedulingConstraints, whose defaults (125 mCPU / 256 MiB)
+        # overwrite --cpu-millis and --memory-mib in the API unless --vcpus and --ram-mib are set.
+        argv.extend(["--vcpus", f"{cpu / 1000:g}", "--ram-mib", memory, "--gpu", gpu_kind])
     command(name, argv)
     job = re.search(r"^job_id: (job-[0-9a-z]{16})$", contents(name+".stdout"), re.M)
     if not job:
