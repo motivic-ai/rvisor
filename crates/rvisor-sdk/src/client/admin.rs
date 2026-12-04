@@ -309,7 +309,11 @@ impl AdminClient {
         let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        CertificateList::from_json_value(&val)
+        let mut list = CertificateList::from_json_value(&val)?;
+        if val.as_object().and_then(|o| o.get("tenant_id")).is_none() {
+            list.tenant_id = 0;
+        }
+        Ok(list)
     }
 
     /// `GET /internal/v1/ingress/wildcard-certs/<cert_id>` — fetch one platform wildcard certificate (`cert-*`).

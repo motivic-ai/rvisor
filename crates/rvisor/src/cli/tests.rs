@@ -206,7 +206,7 @@ fn version_formatting_works_with_and_without_server() {
 #[test]
 fn snapshot_delete_args_validates_id() {
     let mut g = GlobalOpts::default();
-    let snap_id = "snap-0123456789abcdef01234567";
+    let snap_id = "snap-0123456789abcdef0123";
     let (id, tid) = parse_snapshot_delete_args(&mut g, &args(&[snap_id, "--tenant-id", "7"]))
         .unwrap()
         .unwrap();

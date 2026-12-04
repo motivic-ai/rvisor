@@ -284,7 +284,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                 ),
                 ("POST", "/v1/sandboxes/job-000000000000001a/snapshot") => http_json(
                     "200 OK",
-                    r#"{"snapshot_id":"snap-000000000000000000000002"}"#,
+                    r#"{"snapshot_id":"snap-00000000000000000002"}"#,
                     true,
                 ),
                 ("POST", "/v1/sandboxes/job-000000000000001a/fork") => http_json(
@@ -378,7 +378,7 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
             &SnapshotRequest::new(SnapshotMode::Template),
         )
         .unwrap();
-    assert_eq!(snap.snapshot_id, "snap-000000000000000000000002");
+    assert_eq!(snap.snapshot_id, "snap-00000000000000000002");
 
     let forked = client
         .fork_sandbox(JobId::new(0, 42), &ForkRequest::new())
@@ -418,7 +418,7 @@ fn accepts_bare_json_arrays_and_json_responses() {
             ),
             ("GET", "/v1/sandboxes") => http_json(
                 "200 OK",
-                r#"[{"job_id":"job-0000000000000007","state":"exited"}]"#,
+                r#"{"sandboxes":[{"job_id":"job-0000000000000007","state":"exited"}]}"#,
                 true,
             ),
             ("GET", "/internal/v1/workers") => http_json(

@@ -214,8 +214,8 @@ fn ids_hex_and_enums_roundtrip() {
     assert_eq!(decode_hex::<2>("AbCd", "test").unwrap(), [0xab, 0xcd]);
 
     assert_eq!(
-        validate_snapshot_id("snap-0123456789abcdef01234567").unwrap(),
-        "snap-0123456789abcdef01234567"
+        validate_snapshot_id("snap-0123456789abcdef0123").unwrap(),
+        "snap-0123456789abcdef0123"
     );
     assert!(validate_snapshot_id("not-a-snap").is_err());
 
@@ -290,17 +290,17 @@ fn request_validation_and_config_errors() {
 
     // Snapshot JSON roundtrip (both full fields and minimal fields).
     let snap_full = rvisor_sdk::Snapshot::from_json_str(
-        r#"{"job_id":"job-000g000000000009","mode":"fork","snapshot_id":"snap-0123456789abcdef01234567"}"#,
+        r#"{"job_id":"job-000g000000000009","mode":"fork","snapshot_id":"snap-0123456789abcdef0123"}"#,
     )
     .unwrap();
     assert_eq!(snap_full.job_id, Some(JobId::new(1, 9)));
     assert_eq!(snap_full.mode, Some(SnapshotMode::Fork));
-    assert_eq!(snap_full.snapshot_id, "snap-0123456789abcdef01234567");
+    assert_eq!(snap_full.snapshot_id, "snap-0123456789abcdef0123");
     let snap_rt = rvisor_sdk::Snapshot::from_json_str(&snap_full.to_json_string()).unwrap();
     assert_eq!(snap_rt, snap_full);
 
     let snap_min = rvisor_sdk::SnapshotResponse::from_json_str(
-        r#"{"snapshot_id":"snap-0123456789abcdef01234568"}"#,
+        r#"{"snapshot_id":"snap-0123456789abcdef0124"}"#,
     )
     .unwrap();
     assert_eq!(snap_min.job_id, None);

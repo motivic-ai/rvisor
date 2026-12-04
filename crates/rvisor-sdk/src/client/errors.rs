@@ -218,21 +218,22 @@ fn extract_conflict_next_revision(body: &str, message: &str) -> Option<u64> {
             }
         }
     }
-    let marker = "next revision is ";
-    if let Some(idx) = message.find(marker) {
-        let rest = &message[idx + marker.len()..];
-        let end = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let at_boundary = rest[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        if end > 0
-            && end <= 20
-            && at_boundary
-            && let Ok(n) = rest[..end].parse::<u64>()
-            && n >= 1
-        {
-            return Some(n);
+    for marker in ["current revision is ", "next revision is "] {
+        if let Some(idx) = message.find(marker) {
+            let rest = &message[idx + marker.len()..];
+            let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let at_boundary = rest[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+            if end > 0
+                && end <= 20
+                && at_boundary
+                && let Ok(n) = rest[..end].parse::<u64>()
+                && n >= 1
+            {
+                return Some(n);
+            }
         }
     }
     None

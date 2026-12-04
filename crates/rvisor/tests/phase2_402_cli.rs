@@ -128,9 +128,9 @@ fn handle_conn(mut stream: TcpStream, recorded: &Arc<Mutex<Vec<RecordedReq>>>) {
         body: body_str,
     });
 
-    let snap_a = "snap-0000000000000001";
-    let snap_b = "snap-0000000000000002";
-    let snap_missing = "snap-0000000000000099";
+    let snap_a = "snap-00000000000000000001";
+    let snap_b = "snap-00000000000000000002";
+    let snap_missing = "snap-00000000000000000099";
 
     let (status, ctype, resp_body) = match (method.as_str(), path.as_str()) {
         ("GET", "/v1/sandboxes/job-0000000000000001") => (
@@ -183,7 +183,7 @@ fn handle_conn(mut stream: TcpStream, recorded: &Arc<Mutex<Vec<RecordedReq>>>) {
 fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
     let srv = MockApiServer::start();
     let url = srv.url();
-    let snap_a = "snap-0000000000000001";
+    let snap_a = "snap-00000000000000000001";
 
     // Human `rvisor sandbox get` prints `last_snapshot_id: snap-...`.
     let out_human = Command::new(rvisor_bin())
@@ -257,9 +257,9 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
     let srv = MockApiServer::start();
     let url = srv.url();
-    let snap_a = "snap-0000000000000001";
-    let snap_b = "snap-0000000000000002";
-    let snap_missing = "snap-0000000000000099";
+    let snap_a = "snap-00000000000000000001";
+    let snap_b = "snap-00000000000000000002";
+    let snap_missing = "snap-00000000000000000099";
 
     // JSON output.
     let out_a = Command::new(rvisor_bin())

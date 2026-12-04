@@ -96,7 +96,7 @@ impl FakeState {
 
     fn next_id(&mut self) -> String {
         self.seq += 1;
-        format!("tunnel-{:024x}", self.seq)
+        rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_TUNNEL, self.seq)
     }
 
     fn should_drop(&mut self, method: &str, target: &str, reused: bool) -> bool {
@@ -772,7 +772,7 @@ fn limit_error_maps_to_tunnel_limit() {
 #[test]
 fn strict_parsing_rejects_every_malformed_field() {
     let valid_token_json = r#"{
-        "tunnel_id": "tunnel-aaaaaaaaaaaaaaaaaaaaaaaa",
+        "tunnel_id": "tunnel-aaaaaaaaaaaaaaaaaaaa",
         "port": 8080,
         "url": "https://aaaaaaaaaaaa.tunnels.rvisor.test",
         "hostname": "aaaaaaaaaaaa.tunnels.rvisor.test",
@@ -1052,7 +1052,7 @@ fn cross_field_response_guards_reject_mismatches() {
     let srv = FakeTunnelServer::start();
     let c = Client::connect(srv.url()).unwrap();
     let id = JobId::new(0, 1);
-    let tid_a = "tunnel-aaaaaaaaaaaaaaaaaaaaaaaa";
+    let tid_a = "tunnel-aaaaaaaaaaaaaaaaaaaa";
 
     let make_rec = |tid: &str, port: u16, auth: &str, generation: u64| {
         FakeTunnelRec {
@@ -1179,16 +1179,16 @@ fn rotate_public_tunnel_returns_tunnel_not_token_auth() {
 #[test]
 fn malformed_tunnel_generation_conflict_current_is_rejected() {
     let valid = TunnelGenerationCurrent::from_json_str(
-        r#"{"tunnel_id":"tunnel-aaaaaaaaaaaaaaaaaaaaaaaa","generation":3}"#,
+        r#"{"tunnel_id":"tunnel-aaaaaaaaaaaaaaaaaaaa","generation":3}"#,
     )
     .unwrap();
     assert_eq!(valid.generation, 3);
-    assert_eq!(valid.tunnel_id, "tunnel-aaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(valid.tunnel_id, "tunnel-aaaaaaaaaaaaaaaaaaaa");
 
     for bad_json in [
         r#"{"tunnel_id":"short","generation":2}"#,
-        r#"{"tunnel_id":"tunnel-aaaaaaaaaaaaaaaaaaaaaaaa","generation":0}"#,
-        r#"{"tunnel_id":"tunnel-aaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        r#"{"tunnel_id":"tunnel-aaaaaaaaaaaaaaaaaaaa","generation":0}"#,
+        r#"{"tunnel_id":"tunnel-aaaaaaaaaaaaaaaaaaaa"}"#,
         r#"{"generation":2}"#,
     ] {
         assert!(
@@ -1199,7 +1199,7 @@ fn malformed_tunnel_generation_conflict_current_is_rejected() {
 
     for body in [
         r#"{"error":"tunnel_generation_conflict","message":"missing current"}"#,
-        r#"{"error":"tunnel_generation_conflict","message":"zero gen","current":{"tunnel_id":"tunnel-aaaaaaaaaaaaaaaaaaaaaaaa","generation":0}}"#,
+        r#"{"error":"tunnel_generation_conflict","message":"zero gen","current":{"tunnel_id":"tunnel-aaaaaaaaaaaaaaaaaaaa","generation":0}}"#,
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

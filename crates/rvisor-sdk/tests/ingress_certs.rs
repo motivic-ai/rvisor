@@ -128,12 +128,12 @@ fn json_roundtrip_for_acme_and_certificate_types() {
     assert_eq!(acme, acme_rt);
 
     let raw_meta = parse_json(
-        r#"{"tenant_id":2,"cert_id":"cert-000000000000000000000055","hostname":"app.example.com","is_wildcard":false,"cert_chain_pem":"PEM","created_at_unix_ms":1700000000000,"expires_at_unix_ms":1800000000000}"#,
+        r#"{"tenant_id":2,"cert_id":"cert-00000000000000000055","hostname":"app.example.com","is_wildcard":false,"cert_chain_pem":"PEM","created_at_unix_ms":1700000000000,"expires_at_unix_ms":1800000000000}"#,
     )
     .unwrap();
     let meta = CertificateMetadata::from_json_str(&raw_meta.to_json_string()).unwrap();
     assert_eq!(meta.tenant_id, 2);
-    assert_eq!(meta.cert_id, "cert-000000000000000000000055");
+    assert_eq!(meta.cert_id, "cert-00000000000000000055");
     assert_eq!(meta.hostname.as_deref(), Some("app.example.com"));
     assert!(!meta.is_wildcard);
     assert_eq!(meta.cert_chain_pem, "PEM");
@@ -342,7 +342,7 @@ fn live_api_acme_http01_and_ingress_certificates_roundtrip() {
     assert_eq!(fetched.hostname.as_deref(), Some(host));
     assert_eq!(fetched.cert_chain_pem, SAMPLE_CERT_PEM);
 
-    let missing_cert = client.get_ingress_cert("cert-000000000000000000999999", None);
+    let missing_cert = client.get_ingress_cert("cert-00000000000000999999", None);
     assert!(
         matches!(missing_cert, Err(Error::NotFound { .. })),
         "expected NotFound for missing cert, got {missing_cert:?}"

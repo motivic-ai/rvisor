@@ -289,7 +289,10 @@ fn dispatch(
                 );
             }
             st.seq += 1;
-            let tid = format!("tunnel-{:016x}", st.seq);
+            let tid = rvisor_common::id::format_opaque_id_u64(
+                rvisor_common::id::ID_PREFIX_TUNNEL,
+                st.seq,
+            );
             let hostname = format!("{}.tunnels.rvisor.test", &tid[..12]);
             let token = if req_auth == "public" {
                 None

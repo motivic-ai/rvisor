@@ -603,6 +603,19 @@ impl ServiceAuthMode {
             .ok_or_else(|| Error::Protocol("expected string for `auth`".into()))?;
         Self::parse(s).map_err(|e| Error::Protocol(e.to_string()))
     }
+
+    pub(crate) fn from_internal_json_value(val: &JsonValue) -> Result<Self> {
+        let s = val
+            .as_str()
+            .ok_or_else(|| Error::Protocol("expected string for `auth_mode`".into()))?;
+        match s.trim() {
+            "public" => Ok(Self::Public),
+            "token" | "bearer_token" => Ok(Self::Token),
+            other => Err(Error::Protocol(format!(
+                "invalid auth_mode `{other}`: expected `public`, `token`, or `bearer_token`"
+            ))),
+        }
+    }
 }
 
 impl fmt::Display for ServiceAuthMode {
@@ -836,9 +849,9 @@ impl IngressRouteRecord {
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
         let auth = target
-            .and_then(|t| t.get("auth"))
+            .and_then(|t| t.get("auth").or_else(|| t.get("auth_mode")))
             .filter(|v| !matches!(v, JsonValue::Null))
-            .map(ServiceAuthMode::from_json_value)
+            .map(ServiceAuthMode::from_internal_json_value)
             .transpose()?;
         let cert_id = obj
             .get("cert_id")
@@ -1035,9 +1048,9 @@ impl IngressLookupResponse {
             .and_then(JsonValue::as_u64)
             .and_then(|p| u16::try_from(p).ok());
         let auth = target
-            .and_then(|t| t.get("auth"))
+            .and_then(|t| t.get("auth").or_else(|| t.get("auth_mode")))
             .filter(|v| !matches!(v, JsonValue::Null))
-            .map(ServiceAuthMode::from_json_value)
+            .map(ServiceAuthMode::from_internal_json_value)
             .transpose()?;
         let cert_id = obj
             .get("cert_id")

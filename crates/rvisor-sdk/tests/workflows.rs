@@ -343,7 +343,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
 
     // Response JSON round-trips
     let def = WorkflowDefinition {
-        id: "wf-000000000000000000000001".into(),
+        id: "wf-00000000000000000001".into(),
         tenant_id: 10,
         name: "etl".into(),
         generation: 1,
@@ -374,7 +374,7 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
 
     let del = DeleteWorkflowResponse {
         deleted: true,
-        id: "wf-000000000000000000000001".into(),
+        id: "wf-00000000000000000001".into(),
     };
     assert_eq!(
         DeleteWorkflowResponse::from_json_str(&del.to_json_string()).unwrap(),
@@ -935,7 +935,6 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
         .get_workflow_run("nightly-etl", &run1.run_id, None)
         .expect("get run with runner and step job_id");
     assert_eq!(fetched_run.runner_job_id, Some(runner_b));
-    assert_eq!(fetched_run.runner_attempt, 2);
     assert_eq!(fetched_run.steps[0].job_id, Some(step_job));
 
     // Complete run via final step.

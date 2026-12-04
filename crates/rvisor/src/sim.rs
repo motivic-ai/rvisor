@@ -18,6 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::util::connect_addr_for_bind;
+use rvisor_common::id::{
+    ID_PREFIX_CERT, ID_PREFIX_SNAP, ID_PREFIX_TOK, ID_PREFIX_WS, format_opaque_id_u64,
+};
 use rvisor_sdk::{
     Attempt, BINARY_VERSION, BINARY_VERSION_TAG, CertificateMetadata, ExitReason,
     IssuedServiceToken, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
@@ -266,7 +269,7 @@ impl SimState {
     fn alloc_snapshot(&mut self, _source: JobId, _mode: SnapshotMode) -> String {
         let n = self.next_snapshot;
         self.next_snapshot += 1;
-        let snapshot_id = format!("snap-{n:024x}");
+        let snapshot_id = format_opaque_id_u64(ID_PREFIX_SNAP, n);
         self.snapshots.insert(snapshot_id.clone());
         snapshot_id
     }
@@ -274,7 +277,7 @@ impl SimState {
     fn alloc_cert_id(&mut self) -> String {
         let n = self.next_cert;
         self.next_cert += 1;
-        format!("cert-{n:024x}")
+        format_opaque_id_u64(ID_PREFIX_CERT, n)
     }
 
     fn workers(&self) -> Vec<WorkerInfo> {
@@ -2226,7 +2229,7 @@ fn handle_public_quotas(state: &SimState) -> RawResponse {
     let mut obj = JsonObject::new();
     obj.insert(
         "workspace_id".into(),
-        JsonValue::from("ws-000000000000000000000001"),
+        JsonValue::from(format_opaque_id_u64(ID_PREFIX_WS, DEFAULT_SIM_TENANT_ID)),
     );
     obj.insert("name".into(), JsonValue::from("default"));
     obj.insert("enabled".into(), JsonValue::from(true));
@@ -2947,7 +2950,7 @@ fn dispatch_service_tokens(req: &ParsedRequest, path: &str, state: &mut SimState
             };
             let n = state.next_service_token;
             state.next_service_token += 1;
-            let token_id = format!("tok-{n:024x}");
+            let token_id = format_opaque_id_u64(ID_PREFIX_TOK, n);
             let token = format!("rvst_{token_id}.simsecret{n:016x}");
             let metadata = ServiceTokenMetadata {
                 token_id,

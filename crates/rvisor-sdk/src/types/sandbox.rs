@@ -932,7 +932,10 @@ impl SandboxInfo {
         let last_snapshot_id = match obj.get("last_snapshot_id") {
             None | Some(JsonValue::Null) => None,
             Some(JsonValue::String(s)) if s.trim().is_empty() => None,
-            Some(JsonValue::String(s)) => Some(s.clone()),
+            Some(JsonValue::String(s)) => {
+                validate_snapshot_id(s).map_err(|e| Error::Protocol(e.to_string()))?;
+                Some(s.clone())
+            }
             Some(_) => {
                 return Err(Error::Protocol(
                     "invalid `last_snapshot_id` in sandbox response: expected string".into(),

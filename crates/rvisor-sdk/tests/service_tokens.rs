@@ -213,7 +213,7 @@ fn service_auth_mode_and_token_types_roundtrip_and_redaction() {
         port: None,
         tls_mode: None,
         auth: Some(ServiceAuthMode::Token),
-        cert_id: Some("cert-000000000000000000000001".into()),
+        cert_id: Some("cert-00000000000000000001".into()),
         updated_at_unix_ms: 1234,
     };
     assert_eq!(
@@ -222,7 +222,7 @@ fn service_auth_mode_and_token_types_roundtrip_and_redaction() {
     );
 
     let lookup_val = parse_json(
-        r#"{"routable":true,"hostname":"api.apps.rvisor.local","directory_version":2,"tenant_id":5,"domain_kind":"platform_wildcard","exposure_mode":"shared_proxy","target":{"kind":"replica_pool","service_id":"svc-api","auth":"token"},"cert_id":"cert-000000000000000000000001","ownership_state":"platform_wildcard"}"#,
+        r#"{"routable":true,"hostname":"api.apps.rvisor.local","directory_version":2,"tenant_id":5,"domain_kind":"platform_wildcard","exposure_mode":"shared_proxy","target":{"kind":"replica_pool","service_id":"svc-api","auth":"token"},"cert_id":"cert-00000000000000000001","ownership_state":"platform_wildcard"}"#,
     )
     .unwrap();
     let lookup = IngressLookupResponse::from_json_str(&lookup_val.to_json_string()).unwrap();

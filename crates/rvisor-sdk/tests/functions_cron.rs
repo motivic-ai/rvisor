@@ -146,7 +146,7 @@ fn function_and_cron_json_roundtrips() {
         current: true,
     };
     let pool = FunctionPool {
-        id: "func-000000000000000000000001".to_owned(),
+        id: "func-00000000000000000001".to_owned(),
         name: "infer".to_owned(),
         tenant_id: 2,
         revision: 1,
@@ -256,7 +256,7 @@ fn function_and_cron_json_roundtrips() {
 
     let del = DeleteFunctionPoolResponse {
         deleted: true,
-        id: "func-000000000000000000000001".to_owned(),
+        id: "func-00000000000000000001".to_owned(),
     };
     let del_rt = DeleteFunctionPoolResponse::from_json_str(&del.to_json_string()).unwrap();
     assert_eq!(del, del_rt);
@@ -403,7 +403,7 @@ fn function_and_cron_json_roundtrips() {
 
     // Cron trigger roundtrip with null optional fields.
     let trigger = CronTrigger {
-        id: "cron-000000000000000000000007".to_owned(),
+        id: "cron-00000000000000000007".to_owned(),
         tenant_id: 3,
         name: "nightly".to_owned(),
         expr: "0 2 * * *".to_owned(),
@@ -433,7 +433,7 @@ fn function_and_cron_json_roundtrips() {
 
     let del_trig = DeleteCronTriggerResponse {
         deleted: true,
-        id: "cron-000000000000000000000007".to_owned(),
+        id: "cron-00000000000000000007".to_owned(),
     };
     let del_trig_rt = DeleteCronTriggerResponse::from_json_str(&del_trig.to_json_string()).unwrap();
     assert_eq!(del_trig, del_trig_rt);
@@ -576,7 +576,7 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
 
     // Non-function routes sharing append_tenant_query must keep rejecting tenant_id=0.
     assert!(matches!(
-        client.delete_snapshot_for_tenant("snap-0123456789abcdef01234567", 0),
+        client.delete_snapshot_for_tenant("snap-0123456789abcdef0123", 0),
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(
@@ -689,7 +689,7 @@ fn conflict_next_revision_parser_enforces_ascii_word_boundary_and_u64_bounds() {
 #[test]
 fn public_and_internal_function_pool_required_fields_enforced() {
     let base_public = r#"{
-        "id": "func-000000000000000000000001",
+        "id": "func-00000000000000000001",
         "name": "infer",
         "tenant_id": 1,
         "revision": 1,
@@ -1175,7 +1175,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     let t10_list = admin.list_functions(Some(10)).unwrap();
     assert_eq!(t10_list.functions.len(), 2);
 
-    // PATCH with wrong expected_revision -> Error::RevisionConflict with next_revision = Some(2).
+    // PATCH with wrong expected_revision -> Error::RevisionConflict with current revision (1).
     let conflict = tenant_a
         .update_function(
             "infer",
@@ -1191,12 +1191,12 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     assert!(matches!(
         conflict,
         Error::RevisionConflict {
-            next_revision: Some(2),
+            next_revision: Some(1),
             ..
         }
     ));
 
-    // Scaling-only PATCH with expected_revision -> RevisionConflict with next_revision = None.
+    // Scaling-only PATCH with wrong expected_revision -> RevisionConflict with current revision (1).
     let scaling_conflict = tenant_a
         .update_function(
             "infer",
@@ -1209,12 +1209,12 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     assert!(matches!(
         scaling_conflict,
         Error::RevisionConflict {
-            next_revision: None,
+            next_revision: Some(1),
             ..
         }
     ));
 
-    // PATCH updates fields, creates revision 2 with matching expected_revision, and clears queue_age_target_ms.
+    // PATCH updates fields, creates revision 2 with matching expected_revision (1), and clears queue_age_target_ms.
     let patched = tenant_a
         .update_function(
             "infer",
@@ -1225,7 +1225,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
                 .with_min_replicas(2)
                 .with_max_replicas(32)
                 .with_queue_age_target_ms(250)
-                .with_expected_revision(2),
+                .with_expected_revision(1),
             None,
         )
         .unwrap();

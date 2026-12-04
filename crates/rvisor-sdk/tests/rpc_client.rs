@@ -184,12 +184,12 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
         .with_tier(JobTier::Spot)
         .with_wait(false);
     let clone_err = client
-        .clone_snapshot_with("snap-0123456789abcdef01234567", &clone_req)
+        .clone_snapshot_with("snap-0123456789abcdef0123", &clone_req)
         .unwrap_err();
     assert!(clone_err.is_not_found(), "{clone_err}");
 
     let resume_snap = ResumeSandboxRequest::new()
-        .with_snapshot_id("snap-0123456789abcdef01234567")
+        .with_snapshot_id("snap-0123456789abcdef0123")
         .with_wait(false);
     let resume_err = client
         .resume_sandbox(JobId::new(0, 999_999_997), &resume_snap)

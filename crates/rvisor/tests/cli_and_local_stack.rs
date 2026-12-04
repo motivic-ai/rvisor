@@ -290,8 +290,9 @@ fn local_up_sim_and_full_cli_lifecycle() {
     assert!(ls.status.success());
     assert!(String::from_utf8_lossy(&ls.stdout).contains(&job_id));
 
-    let workers = run_cli(
+    let workers = run_cli_with_internal(
         &url,
+        Some(&url),
         Some("test-secret-key"),
         &["--json", "admin", "workers"],
     );
@@ -727,15 +728,18 @@ fn local_up_prints_and_writes_rvisor_data_url_when_data_bin_available() {
         "expected SocketAddr in RVISOR_DATA_URL, got: {data_addr_str}"
     );
 
-    // Stdout emits RVISOR_API_URL first, then RVISOR_DATA_URL.
+    // Stdout emits RVISOR_API_URL, RVISOR_INTERNAL_URL, then RVISOR_DATA_URL.
     let stdout = stack.inner_mut().stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line1 = String::new();
     let mut line2 = String::new();
+    let mut line3 = String::new();
     reader.read_line(&mut line1).expect("read line 1");
     reader.read_line(&mut line2).expect("read line 2");
+    reader.read_line(&mut line3).expect("read line 3");
     assert_eq!(line1.trim(), format!("RVISOR_API_URL={api_url}"));
-    assert_eq!(line2.trim(), format!("RVISOR_DATA_URL={data_addr_str}"));
+    assert_eq!(line2.trim(), format!("RVISOR_INTERNAL_URL={api_url}"));
+    assert_eq!(line3.trim(), format!("RVISOR_DATA_URL={data_addr_str}"));
 
     drop(stack.inner_mut().stdin.take());
     let status = stack.inner_mut().wait().expect("wait clean exit");
@@ -820,8 +824,9 @@ fn cli_and_sdk_public_sandboxes_summary_and_quotas_surface() {
             .is_some()
     );
 
-    let cli_quotas = run_cli(
+    let cli_quotas = run_cli_with_internal(
         &url,
+        Some(&url),
         None,
         &["--json", "admin", "quotas", "--tenant-id", "1"],
     );

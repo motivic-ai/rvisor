@@ -152,8 +152,8 @@ impl Drop for MockServer {
 
 #[test]
 fn sandbox_info_last_snapshot_id_json_list() {
-    let snap_a = "snap-0123456789abcdef01234567";
-    let snap_b = "snap-fedcba9876543210fedcba98";
+    let snap_a = "snap-0123456789abcdef0123";
+    let snap_b = "snap-fedcba9876543210fedc";
 
     let srv = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/sandboxes/job-0000000000000001") => (
@@ -235,9 +235,9 @@ fn sandbox_info_last_snapshot_id_json_list() {
 
 #[test]
 fn delete_snapshot_success_tenant_id_and_404() {
-    let snap_a = "snap-0123456789abcdef01234561";
-    let snap_b = "snap-0123456789abcdef01234562";
-    let snap_missing = "snap-0123456789abcdef01234563";
+    let snap_a = "snap-0123456789abcdef0121";
+    let snap_b = "snap-0123456789abcdef0122";
+    let snap_missing = "snap-0123456789abcdef0123";
 
     let srv = MockServer::start(move |req| {
         if req.method != "DELETE" {
@@ -411,7 +411,7 @@ fn resume_endpoint_omits_snapshot_id_by_default_and_forwards_when_set() {
     assert_eq!(resumed2.job_id, id);
 
     // 3. Explicit snapshot_id is forwarded when provided.
-    let explicit_snap = "snap-0123456789abcdef01234567";
+    let explicit_snap = "snap-0123456789abcdef0123";
     let resumed3 = client
         .resume_sandbox(
             id,

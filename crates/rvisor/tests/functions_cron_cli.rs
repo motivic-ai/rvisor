@@ -144,6 +144,7 @@ impl MockFnEntry {
                 row.insert("min_replicas".into(), JsonValue::from(0u64));
                 row.insert("buffer_replicas".into(), JsonValue::from(0u64));
             }
+            row.insert("shape_class".into(), JsonValue::from(0u64));
             row.insert("current".into(), JsonValue::from(r.revision == cur));
             JsonValue::Object(row)
         };
@@ -320,7 +321,8 @@ fn route_mock(
             .unwrap_or(tc);
         let fn_seq = st.next_fn_id;
         st.next_fn_id += 1;
-        let fn_id = format!("func-{fn_seq:016x}");
+        let fn_id =
+            rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_FUNC, fn_seq);
         let qid = 100 + fn_seq;
         let image = obj
             .get("image")
@@ -662,7 +664,8 @@ fn route_mock(
         }
         let sid = st.next_schedule_id;
         st.next_schedule_id += 1;
-        let cron_id = format!("cron-{sid:016x}");
+        let cron_id =
+            rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_CRON, sid);
         let enabled = obj
             .get("enabled")
             .and_then(JsonValue::as_bool)
@@ -1217,7 +1220,7 @@ fn cli_function_and_cron_against_live_api_if_built() {
             "--image",
             "registry.local/live:v2",
             "--expected-revision",
-            "2",
+            "1",
         ],
     );
     assert!(
