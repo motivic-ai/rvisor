@@ -337,7 +337,7 @@ impl Drop for AnswerDroppingRelay {
 
 #[test]
 fn forwarded_write_whose_answer_is_lost_is_timeout_and_was_applied() {
-    let dir = TempDirGuard::new("forward-outcome");
+    let dir = temp_dir("forward-outcome");
     let east_sock = dir.path().join("us-east.sock");
     let west_sock = dir.path().join("us-west.sock");
     let relay_sock = dir.path().join("relay.sock");
@@ -413,7 +413,7 @@ fn direct_dict_put(svc: &DataService, object_id: u64, key: &[u8], value: &[u8], 
 
 #[test]
 fn oversized_regional_dict_batches_across_frames_and_converges_on_recovery() {
-    let dir = TempDirGuard::new("oversized-dict-batch");
+    let dir = temp_dir("oversized-dict-batch");
     let east_wal = dir.path().join("east-wal");
     let west_wal = dir.path().join("west-wal");
     let west_sock = dir.path().join("us-west.sock");
@@ -499,7 +499,7 @@ fn oversized_regional_dict_batches_across_frames_and_converges_on_recovery() {
 
 #[test]
 fn recovering_peer_with_only_local_sync_failures_still_probes_to_blackout() {
-    let dir = TempDirGuard::new("local-fail-probe");
+    let dir = temp_dir("local-fail-probe");
     let east_wal = dir.path().join("east-wal");
     let west_wal = dir.path().join("west-wal");
     let west_sock = dir.path().join("us-west.sock");

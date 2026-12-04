@@ -4,9 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,31 +36,11 @@ const REGION_US: &str = "us-west";
 const REGION_EU: &str = "eu-west";
 const RESERVED_NS: &str = "rvisor.control";
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-data-role-rules-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-role-rules-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn new_authority() -> TwoLoopAuthority {
@@ -1605,7 +1583,7 @@ fn mtls_three_node_raft_refuses_before_proposal_and_survives_snapshot_install_an
 
 #[test]
 fn mtls_reserved_flag_survives_snapshot_restore_and_wal_replay() {
-    let dir = TempDir::new("snap-wal-reserved");
+    let dir = temp_dir("snap-wal-reserved");
     let authority = new_authority();
     let srv_cfg = make_server_cfg(
         &authority,
@@ -1896,7 +1874,7 @@ fn plaintext_tcp_and_unix_allow_reserved_namespace() {
     // Plaintext Unix socket
     #[cfg(unix)]
     {
-        let dir = TempDir::new("unix-reserved");
+        let dir = temp_dir("unix-reserved");
         let sock = dir.path().join("data.sock");
         let unix_handle = DataServer::bind(
             ListenEndpoint::Unix(sock.clone()),

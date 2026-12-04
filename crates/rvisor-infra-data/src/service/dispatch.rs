@@ -224,7 +224,7 @@ impl DataService {
         let PrimitiveBody::Queue(ref q) = entry.body else {
             panic!("object {object_id} is not a queue");
         };
-        let st = q.stats(self.clock.now_ms());
+        let st = q.stats(self.clock.now_unix_ms());
         (st.queued, st.in_flight)
     }
 
@@ -741,7 +741,7 @@ impl DataService {
         let nonce = r.read_u64()?;
         r.finish()?;
         out.write_u64(nonce);
-        out.write_u64(self.clock.now_ms());
+        out.write_u64(self.clock.now_unix_ms());
         Ok(())
     }
 

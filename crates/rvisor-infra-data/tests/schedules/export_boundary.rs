@@ -103,7 +103,7 @@ fn foreground_queue_expiry_and_put_refuses_snapshot_between_steps() {
     let PrimitiveBody::Queue(queue) = &entry.body else {
         unreachable!()
     };
-    assert_eq!(queue.stats(clock.now_ms()).total_expired, 1);
+    assert_eq!(queue.stats(clock.now_unix_ms()).total_expired, 1);
 
     let (hook, at_cut, release) = pause();
     let service = server.service().clone();
@@ -114,7 +114,7 @@ fn foreground_queue_expiry_and_put_refuses_snapshot_between_steps() {
     at_cut.recv_timeout(WAIT).unwrap();
 
     // Between the expiry step and the replacement put, the live queue holds only the expiry.
-    let mid = queue.stats(clock.now_ms());
+    let mid = queue.stats(clock.now_unix_ms());
     assert_eq!((mid.queued, mid.total_expired), (0, 1));
 
     let node = &nodes[leader];
@@ -139,7 +139,7 @@ fn foreground_queue_expiry_and_put_refuses_snapshot_between_steps() {
     let PrimitiveBody::Queue(restored_queue) = &restored_entry.body else {
         unreachable!()
     };
-    let end = restored_queue.stats(clock.now_ms());
+    let end = restored_queue.stats(clock.now_unix_ms());
     assert_eq!((end.queued, end.total_expired), (1, 1));
 }
 
@@ -317,7 +317,7 @@ fn foreground_dict_unwind_refuses_snapshot_and_regional_export_until_abort() {
     let dir = super::tests::fresh_dir("export-boundary");
     let (peer, peer_id) = peer();
     let addr = peer.bound_addr().to_string();
-    let stderr = dir.0.join("stderr");
+    let stderr = dir.path().join("stderr");
     let mut child = Reap(
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -325,7 +325,7 @@ fn foreground_dict_unwind_refuses_snapshot_and_regional_export_until_abort() {
                 "service::export_boundary::foreground_dict_unwind_refuses_snapshot_and_regional_export_until_abort",
                 "--nocapture",
             ])
-            .current_dir(&dir.0)
+            .current_dir(dir.path())
             .env(CHILD, &addr)
             .env("RUST_BACKTRACE", "0")
             .stderr(std::fs::File::create(&stderr).unwrap())
@@ -350,7 +350,7 @@ fn foreground_dict_unwind_refuses_snapshot_and_regional_export_until_abort() {
         "{diagnostic}"
     );
     assert!(
-        dir.0.join("observed").is_file() && keys(peer.service(), peer_id).is_empty(),
+        dir.path().join("observed").is_file() && keys(peer.service(), peer_id).is_empty(),
         "{diagnostic}"
     );
 }

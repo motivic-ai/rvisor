@@ -122,7 +122,7 @@ impl QueueObject {
             match g.pinned_in_flight_dids.remove(&did) {
                 Some(true) => {
                     if let Some(inf) = g.remove_in_flight(did) {
-                        let now = g.effective_now_ms(clock.now_ms());
+                        let now = g.effective_now_ms(clock.now_unix_ms());
                         restored |= g.requeue_or_expire_in_flight(inf, now);
                     }
                 }

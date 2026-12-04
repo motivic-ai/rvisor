@@ -25,7 +25,7 @@ fn age_is_absent_unless_a_message_is_queued() {
     assert_eq!(f.age_ms(), Some(250));
 
     let dids = f.get(1);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!((st.queued, st.in_flight), (0, 1));
     assert_eq!(st.oldest_queued_age, None);
 
@@ -68,7 +68,7 @@ fn redelivered_message_has_waited_since_it_was_first_put() {
         "a is in flight, b is the oldest queued"
     );
 
-    assert_eq!(f.queue.nack(&a, f.clock.now_ms()), 1);
+    assert_eq!(f.queue.nack(&a, f.clock.now_unix_ms()), 1);
     assert_eq!(f.age_ms(), Some(600), "a is back with its first put time");
 
     f.get(1);
@@ -91,8 +91,8 @@ fn oldest_is_found_among_redelivered_messages_that_came_back_out_of_put_order() 
     f.clock.advance_ms(100);
     let a = f.get(1);
     let b = f.get(1);
-    f.queue.nack(&a, f.clock.now_ms());
-    f.queue.nack(&b, f.clock.now_ms());
+    f.queue.nack(&a, f.clock.now_unix_ms());
+    f.queue.nack(&b, f.clock.now_unix_ms());
     f.put(b"c");
     f.clock.advance_ms(800);
 
@@ -142,10 +142,10 @@ fn replayed_and_restored_messages_are_measured_from_replay_and_restore() {
         .restore_snapshot(
             &restored.spiller,
             &mut BinReader::new(snap.as_slice()),
-            restored.clock.now_ms(),
+            restored.clock.now_unix_ms(),
         )
         .unwrap();
-    let st = restored.queue.stats(restored.clock.now_ms());
+    let st = restored.queue.stats(restored.clock.now_unix_ms());
     assert_eq!((st.queued, st.in_flight), (2, 0));
     assert_eq!(restored.age_ms(), Some(0));
     restored.clock.advance_ms(300);
@@ -173,7 +173,7 @@ fn expired_message_never_delivered_on_any_get_path() {
         let items = f.get_decoded(10, auto_ack);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].3, b"long");
-        let st = f.queue.stats(f.clock.now_ms());
+        let st = f.queue.stats(f.clock.now_unix_ms());
         assert_eq!(st.queued, 0);
         assert_eq!(st.total_expired, 1);
         if single_reader || auto_ack {
@@ -201,7 +201,7 @@ fn out_of_order_waits_expire_independently_and_keep_stats_and_backlog_accurate()
 
     // Advance to t=1100: only b (middle of ready!) expires.
     f.clock.set_ms(1_100);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!(st.queued, 3);
     assert_eq!(st.total_expired, 1);
     assert_eq!(st.oldest_queued_age, Some(Duration::from_millis(100)));
@@ -210,14 +210,14 @@ fn out_of_order_waits_expire_independently_and_keep_stats_and_backlog_accurate()
     f.clock.set_ms(1_200);
     let put_e = f.put_with_wait(b"e", 0);
     assert_eq!(put_e.backlog, 3); // live: a(1500), c(inf), e(inf)
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!(st.queued, 3);
     assert_eq!(st.total_expired, 2);
     assert_eq!(st.oldest_queued_age, Some(Duration::from_millis(200)));
 
     // Advance to t=1500: a expires too; oldest queued is now c (put at t=1020 -> age 480ms).
     f.clock.set_ms(1_500);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!(st.queued, 2);
     assert_eq!(st.total_expired, 3);
     assert_eq!(st.oldest_queued_age, Some(Duration::from_millis(480)));
@@ -226,7 +226,7 @@ fn out_of_order_waits_expire_independently_and_keep_stats_and_backlog_accurate()
     let items = f.get_decoded(10, true);
     let payloads: Vec<&[u8]> = items.iter().map(|i| i.3.as_slice()).collect();
     assert_eq!(payloads, vec![b"c".as_slice(), b"e".as_slice()]);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!(st.queued, 0);
     assert_eq!(st.total_acked, 2);
     assert_eq!(st.total_expired, 3);
@@ -248,7 +248,7 @@ fn out_of_order_backlog_and_compaction_are_exact() {
 
     // Expire all 100 middle entries (t=1110) — triggers compaction (>= 64 tombstones & >= half).
     f.clock.set_ms(1_110);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!(st.queued, 2);
     assert_eq!(st.total_expired, 100);
     assert_eq!(st.oldest_queued_age, Some(Duration::from_millis(110)));
@@ -263,7 +263,7 @@ fn out_of_order_backlog_and_compaction_are_exact() {
 
     // Now expire head too (t=11_000): oldest_queued_age should switch to tail (put at 1020).
     f.clock.set_ms(11_000);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!(st.queued, 1);
     assert_eq!(st.total_expired, 101);
     assert_eq!(st.oldest_queued_age, Some(Duration::from_millis(9_980)));
@@ -295,9 +295,9 @@ fn in_flight_message_acked_after_expiry_succeeds_but_nack_or_timeout_drops_it() 
     assert_eq!(seqs, vec![0]);
 
     // Nack after wait expiry drops the message and counts total_expired, NOT total_redelivered.
-    let requeued = f.queue.nack(&[did_nack], f.clock.now_ms());
+    let requeued = f.queue.nack(&[did_nack], f.clock.now_unix_ms());
     assert_eq!(requeued, 0);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!(st.queued, 0);
     assert_eq!(st.in_flight, 2);
     assert_eq!(st.total_acked, 1);
@@ -306,7 +306,7 @@ fn in_flight_message_acked_after_expiry_succeeds_but_nack_or_timeout_drops_it() 
 
     // Advance past the 500ms visibility timeout: did_timeout drops, did_valid is redelivered.
     f.clock.advance_ms(400);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!(st.queued, 1);
     assert_eq!(st.in_flight, 0);
     assert_eq!(st.total_redelivered, 1);
@@ -327,24 +327,24 @@ fn backwards_clock_step_never_double_counts_or_resurrects_expired_messages() {
     f.put_with_wait(b"b", 300);
 
     f.clock.set_ms(10_150);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!((st.queued, st.total_expired), (1, 1));
 
     // Step clock backwards before "a"'s expiry; "a" stays gone and count stays 1.
     f.clock.set_ms(9_000);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!((st.queued, st.total_expired), (1, 1));
 
     // Putting a new message with wait 50 after backwards step uses monotonic effective time
     // (10_150 + 50 = 10_200), so it does not expire immediately.
     let r = f.put_with_wait(b"c", 50);
     assert_eq!(r.backlog, 2);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!((st.queued, st.total_expired), (2, 1));
 
     // Advance to 10_200: "c" expires, "b" (10_300) remains.
     f.clock.set_ms(10_200);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!((st.queued, st.total_expired), (1, 2));
     let items = f.get_decoded(10, false);
     assert_eq!(items.len(), 1);
@@ -354,7 +354,7 @@ fn backwards_clock_step_never_double_counts_or_resurrects_expired_messages() {
 #[test]
 fn durable_two_counter_expiry_replication_and_snapshot_roundtrip() {
     let f = Fixture::new(false, 1_000);
-    let (seq0, exp0) = f.queue.reserve_put(2, 100, f.clock.now_ms());
+    let (seq0, exp0) = f.queue.reserve_put(2, 100, f.clock.now_unix_ms());
     assert_eq!((seq0, exp0), (0, 1_100));
     f.queue.commit_put_batch(
         seq0,
@@ -365,14 +365,14 @@ fn durable_two_counter_expiry_replication_and_snapshot_roundtrip() {
         ],
         &f.clock,
     );
-    let (seq2, exp2) = f.queue.reserve_put(1, 500, f.clock.now_ms());
+    let (seq2, exp2) = f.queue.reserve_put(1, 500, f.clock.now_unix_ms());
     assert_eq!((seq2, exp2), (2, 1_500));
     f.queue
         .commit_put_batch(seq2, exp2, vec![StoredValue::from_slice(b"m2")], &f.clock);
 
     // Advance past m0/m1 expiry: locally expired, pending replication.
     f.clock.set_ms(1_200);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!((st.queued, st.total_expired), (1, 2));
     let pending = f.queue.peek_pending_expired_seqs(10, &[]);
     assert_eq!(pending, vec![0, 1]);
@@ -380,7 +380,7 @@ fn durable_two_counter_expiry_replication_and_snapshot_roundtrip() {
     // Commit replication record: total_expired stays 2 (never double-counted).
     f.queue.commit_expire_seqs(&pending);
     assert!(!f.queue.has_pending_expired_seqs());
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!((st.queued, st.total_expired), (1, 2));
 
     // Verify snapshot preserves expire_at_ms of m2 and total_expired == 2, and size estimate.
@@ -394,12 +394,12 @@ fn durable_two_counter_expiry_replication_and_snapshot_roundtrip() {
     r.queue
         .restore_snapshot(&r.spiller, &mut BinReader::new(snap.as_slice()), 1_400)
         .unwrap();
-    let st = r.queue.stats(r.clock.now_ms());
+    let st = r.queue.stats(r.clock.now_unix_ms());
     assert_eq!((st.queued, st.total_expired), (1, 2));
 
     // At t=1_500, m2 expires at its original absolute time (not restarted on restore).
     r.clock.set_ms(1_500);
-    let st = r.queue.stats(r.clock.now_ms());
+    let st = r.queue.stats(r.clock.now_unix_ms());
     assert_eq!((st.queued, st.total_expired), (0, 3));
 }
 
@@ -467,10 +467,10 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
     // requeued nor counted expired.
     {
         let f = Fixture::new(false, 10_000);
-        let (s0, e0) = f.queue.reserve_put(1, 100, f.clock.now_ms());
+        let (s0, e0) = f.queue.reserve_put(1, 100, f.clock.now_unix_ms());
         f.queue
             .commit_put_batch(s0, e0, vec![StoredValue::from_slice(b"exp-wait")], &f.clock);
-        let (s1, e1) = f.queue.reserve_put(1, 0, f.clock.now_ms());
+        let (s1, e1) = f.queue.reserve_put(1, 0, f.clock.now_unix_ms());
         f.queue
             .commit_put_batch(s1, e1, vec![StoredValue::from_slice(b"no-wait")], &f.clock);
 
@@ -481,7 +481,7 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
         assert_no_delivery_state(&f, "after the ack replay");
 
         f.clock.advance_ms(600);
-        let st_ro = f.queue.stats_readonly(f.clock.now_ms());
+        let st_ro = f.queue.stats_readonly(f.clock.now_unix_ms());
         assert_eq!(
             (
                 st_ro.queued,
@@ -495,8 +495,8 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
             "follower stats must agree after ack replay"
         );
         assert_eq!(f.queue.live_count_readonly(None), 0);
-        assert_eq!(f.queue.live_count_readonly(Some(f.clock.now_ms())), 0);
-        let st = f.queue.stats(f.clock.now_ms());
+        assert_eq!(f.queue.live_count_readonly(Some(f.clock.now_unix_ms())), 0);
+        let st = f.queue.stats(f.clock.now_unix_ms());
         assert_eq!(
             (
                 st.queued,
@@ -517,7 +517,7 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
                     None,
                     10,
                     64,
-                    f.clock.now_ms(),
+                    f.clock.now_unix_ms(),
                     eval_clock,
                     &f.spiller,
                     &mut out,
@@ -541,10 +541,10 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
     // out, neither is requeued nor counted expired a second time.
     {
         let f = Fixture::new(false, 20_000);
-        let (s0, e0) = f.queue.reserve_put(1, 100, f.clock.now_ms());
+        let (s0, e0) = f.queue.reserve_put(1, 100, f.clock.now_unix_ms());
         f.queue
             .commit_put_batch(s0, e0, vec![StoredValue::from_slice(b"short")], &f.clock);
-        let (s1, e1) = f.queue.reserve_put(1, 5_000, f.clock.now_ms());
+        let (s1, e1) = f.queue.reserve_put(1, 5_000, f.clock.now_unix_ms());
         f.queue
             .commit_put_batch(s1, e1, vec![StoredValue::from_slice(b"skewed")], &f.clock);
 
@@ -555,7 +555,7 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
         assert_no_delivery_state(&f, "after the expire replay");
 
         f.clock.advance_ms(600);
-        let st = f.queue.stats(f.clock.now_ms());
+        let st = f.queue.stats(f.clock.now_unix_ms());
         assert_eq!(
             (
                 st.queued,
@@ -571,7 +571,7 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
 
         // Advancing further past the longer wait must not expire anything a second time.
         f.clock.advance_ms(10_000);
-        let st2 = f.queue.stats(f.clock.now_ms());
+        let st2 = f.queue.stats(f.clock.now_unix_ms());
         assert_eq!(
             (
                 st2.queued,
@@ -587,7 +587,15 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
 
         let mut out = BinWriter::new();
         f.queue
-            .peek_into_writer(None, 10, 64, f.clock.now_ms(), true, &f.spiller, &mut out)
+            .peek_into_writer(
+                None,
+                10,
+                64,
+                f.clock.now_unix_ms(),
+                true,
+                &f.spiller,
+                &mut out,
+            )
             .unwrap();
         let peek = decode_peek_resp(out.as_slice());
         assert!(peek.done);
@@ -601,7 +609,7 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
     {
         let count = (PEEK_INDEX_BUILD_THRESHOLD + 10) as u64;
         let f = Fixture::new(false, 30_000);
-        let (s0, e0) = f.queue.reserve_put(count, 100, f.clock.now_ms());
+        let (s0, e0) = f.queue.reserve_put(count, 100, f.clock.now_unix_ms());
         let payloads: Vec<StoredValue> = (0..count)
             .map(|i| StoredValue::from_slice(&i.to_le_bytes()))
             .collect();
@@ -613,7 +621,15 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
         // Build in_flight_by_seq via QueuePeek.
         let mut out = BinWriter::new();
         f.queue
-            .peek_into_writer(None, 10, 0, f.clock.now_ms(), true, &f.spiller, &mut out)
+            .peek_into_writer(
+                None,
+                10,
+                0,
+                f.clock.now_unix_ms(),
+                true,
+                &f.spiller,
+                &mut out,
+            )
             .unwrap();
         assert!(f.queue.inner.lock().unwrap().in_flight_by_seq.is_some());
 
@@ -633,7 +649,7 @@ fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
         assert_no_delivery_state(&f, "after the pin is dropped");
 
         f.clock.advance_ms(600);
-        let st = f.queue.stats(f.clock.now_ms());
+        let st = f.queue.stats(f.clock.now_unix_ms());
         assert_eq!(
             (
                 st.queued,

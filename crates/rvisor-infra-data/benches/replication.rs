@@ -11,9 +11,6 @@
 //! ```
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,29 +31,11 @@ const WARMUP: Duration = Duration::from_millis(200);
 const CLIENTS: [usize; 2] = [1, 16];
 const PAYLOAD: [u8; 64] = [0xA5; 64];
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-replbench-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create bench dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-replbench-{tag}-"))
+        .tempdir()
+        .expect("create bench dir")
 }
 
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
@@ -81,7 +60,7 @@ struct Group {
     addrs: Vec<String>,
     servers: Vec<DataServerHandle>,
     rafts: Vec<Arc<RaftNode<DataRaftStateMachine>>>,
-    _dir: TempDirGuard,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for Group {
@@ -106,7 +85,7 @@ fn start_raft() -> Group {
 }
 
 fn start_raft_with_lease(lease_reads: bool) -> Group {
-    let dir = TempDirGuard::new(if lease_reads { "raft-lease" } else { "raft" });
+    let dir = temp_dir(if lease_reads { "raft-lease" } else { "raft" });
     let bounds: Vec<BoundRaftNode<DataRaftStateMachine>> = (0..3)
         .map(|_| BoundRaftNode::bind_ephemeral().expect("bind raft"))
         .collect();

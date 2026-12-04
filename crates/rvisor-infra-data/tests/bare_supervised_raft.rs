@@ -14,7 +14,6 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -56,29 +55,11 @@ fn worker_bin() -> Option<PathBuf> {
     None
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-bare-raft-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-bare-raft-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn wait_until<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
@@ -186,7 +167,7 @@ struct BareRaftStack {
     next_seq: u64,
     next_corr: u64,
     nodes: Vec<BareNode>,
-    tmp: TempDir,
+    tmp: tempfile::TempDir,
 }
 
 impl Drop for BareRaftStack {
@@ -214,7 +195,7 @@ impl Drop for BareRaftStack {
 
 impl BareRaftStack {
     fn start(label: &str, worker_bin: PathBuf) -> Self {
-        let tmp = TempDir::new(label);
+        let tmp = temp_dir(label);
         let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open blob dir");
         let data_bytes =
             fs::read(env!("CARGO_BIN_EXE_rvisor-infra-data")).expect("read rvisor-infra-data bin");

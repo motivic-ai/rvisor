@@ -37,7 +37,7 @@ impl DataService {
                 )));
             }
         }
-        let header = r;
+        let header = r.clone();
         apply_or_abort(
             || {
                 let mut header = header;
@@ -407,7 +407,7 @@ impl DataService {
                         first_seq,
                         expire_at_ms,
                         items,
-                        self.clock.now_ms(),
+                        self.clock.now_unix_ms(),
                         expired,
                     );
                     if expire_at_ms > 0 && had_items {

@@ -1185,10 +1185,10 @@ dependencies = [
 name = "rvisor-infra-data"
 version = "0.1.0"
 dependencies = [
- "crc32c",
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-infra-log",
  "rvisor-infra-registry",
  "rvisor-infra-svid",
@@ -1196,6 +1196,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-rpc",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

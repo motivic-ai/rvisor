@@ -97,7 +97,7 @@ fn finished_in_time(svc: &DataService, finished: impl Fn() -> bool) -> bool {
 #[test]
 fn admission_after_a_set_matches_the_reopened_wal() {
     let dir = fresh_dir("burst-set");
-    let node = start(&dir.0);
+    let node = start(dir.path());
     let mut setter = fixture_client(&node.srv);
     let id = node.counter;
     let set = at_gate(node.srv.service(), id, move || {
@@ -105,7 +105,7 @@ fn admission_after_a_set_matches_the_reopened_wal() {
     });
     let replies = node.pipelined_counter_adds([(id, 1), (id, 1)].into_iter());
     let set = set.try_recv().unwrap().unwrap();
-    let values = live_and_reopened(node, &dir.0, [id]);
+    let values = live_and_reopened(node, dir.path(), [id]);
     eprintln!("admission: set={set:?}, burst={replies:?}, live/reopened={values:?}");
     assert_eq!(set, (0, i64::MAX - 1));
     assert_eq!(
@@ -142,7 +142,7 @@ fn burst_adds_for(svc: &DataService, caller: Caller<'_>, ids: &[u64]) -> Vec<Sta
 
 fn burst_with_waiting_deletes(opposing: bool) {
     let dir = fresh_dir("burst-delete");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let svc = node.srv.service();
     let a = node.counter;
     let b = node
@@ -218,7 +218,7 @@ fn opposing_bursts_release_slots_before_waiting_on_distinct_gates() {
 #[test]
 fn regional_slot_overflow_excludes_only_refused_frames() {
     let dir = fresh_dir("burst-pn");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     for value in [i64::MAX, 0, i64::MAX, 0] {
         node.client.counter_set(node.counter, value, true).unwrap();
     }
@@ -238,13 +238,13 @@ fn regional_slot_overflow_excludes_only_refused_frames() {
     );
     assert_eq!(node.log.last_index(), before + 1);
     assert_eq!(node.counter(), 1);
-    assert_eq!(node.counter_after_restart(&dir.0), 1);
+    assert_eq!(node.counter_after_restart(dir.path()), 1);
 }
 
 #[test]
 fn bounded_counter_drains_its_earlier_run_before_admission() {
     let dir = fresh_dir("burst-bound");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "bounded");
     req.consistency = Consistency::Global;
     req.max_val = Some(1);
@@ -274,7 +274,7 @@ fn bounded_counter_drains_its_earlier_run_before_admission() {
 #[test]
 fn admission_waits_for_another_bursts_pending_add() {
     let dir = fresh_dir("burst-pending");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let svc = node.srv.service();
     let a = node.counter;
     let b = node
@@ -313,7 +313,7 @@ fn admission_waits_for_another_bursts_pending_add() {
 #[test]
 fn bounded_adds_settle_before_a_net_zero_volatile_write() {
     let dir = fresh_dir("burst-volatile");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let b = node.counter;
     let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", 0);
     req.consistency = Consistency::Global;
@@ -330,7 +330,7 @@ fn bounded_adds_settle_before_a_net_zero_volatile_write() {
     }
     node.counter = a;
     let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
+    let reopened = node.counter_after_restart(dir.path());
     assert_eq!((replies, live, reopened), (vec![Ok(1), Ok(2), Ok(1)], 2, 2));
     assert!(
         matches!(
@@ -347,7 +347,7 @@ fn bounded_adds_settle_before_a_net_zero_volatile_write() {
 #[test]
 fn retired_prepared_entry_cannot_write_to_its_replacement() {
     let dir = fresh_dir("burst-retired");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let mut other = fixture_client(&node.srv);
     let id = node.counter;
     let log = node.log.clone();
@@ -370,7 +370,7 @@ fn retired_prepared_entry_cannot_write_to_its_replacement() {
 #[test]
 fn large_deltas_cannot_use_the_small_delta_headroom() {
     let dir = fresh_dir("burst-large");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let before = node.log.last_index();
     assert_eq!(
         node.pipelined_adds(&[i64::MAX, 1]),
@@ -378,13 +378,13 @@ fn large_deltas_cannot_use_the_small_delta_headroom() {
     );
     assert_eq!(node.log.last_index(), before + 1);
     assert_eq!(node.counter(), i64::MAX);
-    assert_eq!(node.counter_after_restart(&dir.0), i64::MAX);
+    assert_eq!(node.counter_after_restart(dir.path()), i64::MAX);
 }
 
 #[test]
 fn adds_for_one_object_share_a_record() {
     let dir = fresh_dir("burst-coalesce");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let before = node.log.last_index();
     assert_eq!(node.pipelined_adds(&[1, 1]), [StatusCode::Ok; 2]);
     assert_eq!((node.log.last_index(), node.counter()), (before + 1, 2));
@@ -393,7 +393,7 @@ fn adds_for_one_object_share_a_record() {
 #[test]
 fn a_synchronous_frame_follows_the_run_before_it() {
     let dir = fresh_dir("burst-order");
-    let node = start(&dir.0);
+    let node = start(dir.path());
     let large = crate::counter::MAX_PIPELINED_DELTA + 1;
     assert_eq!(
         node.pipelined_counter_adds([(node.counter, 1), (node.counter, large)].into_iter()),
@@ -404,14 +404,14 @@ fn a_synchronous_frame_follows_the_run_before_it() {
 #[test]
 fn failed_sync_leaves_both_near_limit_adds_at_the_applied_value() {
     let dir = fresh_dir("burst-partial-sync");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     node.client
         .counter_set(node.counter, i64::MAX - 1, true)
         .unwrap();
     node.log.fail_next_syncs(1);
     let replies = node.pipelined_adds(&[1, 1]);
     let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
+    let reopened = node.counter_after_restart(dir.path());
     assert_eq!(
         (replies, live, reopened),
         (
@@ -430,7 +430,7 @@ fn bounded_counter(node: &mut Node, mut req: CreateOrOpenReq, max: i64) -> u64 {
 
 fn revoke_during_prefix(max: Option<i64>, initial: i64) {
     let dir = fresh_dir("burst-slow-revoke");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "b");
     req.consistency = Consistency::Global;
     req.max_val = max;
@@ -457,7 +457,7 @@ fn revoke_during_prefix(max: Option<i64>, initial: i64) {
         .map_err(|e| e.status_code());
     let before = node.log.last_index();
     drop(node);
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let reopened = node
         .client
         .counter_get(a, false)
@@ -488,7 +488,7 @@ fn bounded_prefix_precedes_lookup_of_new_counter() {
 
 fn create_during_prefix() {
     let dir = fresh_dir("burst-slow-create");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "b");
     req.consistency = Consistency::Global;
     req.max_val = Some(4);
@@ -502,7 +502,7 @@ fn create_during_prefix() {
     assert_eq!(create.try_recv().unwrap().unwrap().object_id, a);
     node.counter = a;
     let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
+    let reopened = node.counter_after_restart(dir.path());
     assert_eq!((replies, live, reopened), (vec![Ok(1), Ok(1)], 1, 1));
 }
 
@@ -538,7 +538,7 @@ fn while_gate_is_held<R: Send, T>(
 #[test]
 fn prefixed_slow_add_settles_before_a_regional_merge() {
     let dir = fresh_dir("burst-prefix-merge");
-    let mut node = start_timed(&dir.0);
+    let mut node = start_timed(dir.path());
     let x = node.counter;
     let y = node
         .client
@@ -579,7 +579,7 @@ fn prefixed_slow_add_settles_before_a_regional_merge() {
     let cancelled = merge(&mut node.client, 43, max, max).unwrap();
     node.counter = y;
     let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
+    let reopened = node.counter_after_restart(dir.path());
     assert_eq!(
         (replies, cancelled, live, reopened),
         (vec![Ok(1), Ok(1), Ok(i64::MAX), Ok(1)], 0, 0, 0)
@@ -598,7 +598,7 @@ fn slow_add_precedes_lookup_after_reset_and_revocation() {
 
 fn reset_and_revoke(prefixed: bool) {
     let dir = fresh_dir("burst-prefix-revoke");
-    let mut node = start_timed(&dir.0);
+    let mut node = start_timed(dir.path());
     let x = node.counter;
     let job = JobId::new(0, 1);
     let (sid, _) = node.client.session_open_fenced(60_000, job, 1, 1).unwrap();
@@ -645,7 +645,7 @@ fn reset_and_revoke(prefixed: bool) {
         .counter_get(y, false)
         .map_err(|e| e.status_code());
     drop(node);
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let reopened = node
         .client
         .counter_get(y, false)
@@ -672,7 +672,7 @@ fn prefixed_slow_add_precedes_other_kinds_after_delete() {
 
 fn delete_before_mixed_frames(prefixed: bool) {
     let dir = fresh_dir("burst-delete-wrong-kind");
-    let mut node = start_timed(&dir.0);
+    let mut node = start_timed(dir.path());
     let x = node.counter;
     let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "a");
     req.consistency = Consistency::Global;
@@ -743,7 +743,7 @@ fn delete_before_mixed_frames(prefixed: bool) {
         .map_err(|e| e.status_code());
     let live_len = node.client.dict_len(dict, false).unwrap();
     drop(node);
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let reopened = node
         .client
         .counter_get(a, false)
@@ -768,7 +768,7 @@ fn bounded_add_observes_revocation_during_its_prefix() {
 
 fn revoke_before_add(initially_bounded: bool) {
     let dir = fresh_dir("burst-revoke");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let b = node.counter;
     let job = JobId::new(0, 1);
     let (sid, _) = node.client.session_open_fenced(60_000, job, 1, 1).unwrap();
@@ -804,7 +804,7 @@ fn revoke_before_add(initially_bounded: bool) {
         .map_err(|e| e.status_code());
     let before = node.log.last_index();
     drop(node);
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let reopened = node
         .client
         .counter_get(a, false)
@@ -818,7 +818,7 @@ fn revoke_before_add(initially_bounded: bool) {
 #[test]
 fn bounded_add_rechecks_shutdown_after_the_first_receipt() {
     let dir = fresh_dir("burst-shutdown");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     node.counter = bounded_counter(
         &mut node,
         CreateOrOpenReq::named(ObjectKind::Counter, "sync", "bounded"),
@@ -843,7 +843,7 @@ fn bounded_add_rechecks_shutdown_after_the_first_receipt() {
         unreachable!()
     };
     let live = counter.get();
-    let reopened = node.counter_after_restart(&dir.0);
+    let reopened = node.counter_after_restart(dir.path());
     assert!(appended.unwrap());
     assert_eq!(
         (replies, live, reopened),
@@ -868,7 +868,7 @@ fn expire_before_add(initially_bounded: bool) {
 
     let dir = fresh_dir("burst-grant");
     let clock = Arc::new(crate::ManualClock::new(1000));
-    let mut node = start_with(&dir.0, DataServiceConfig::default(), clock.clone());
+    let mut node = start_with(dir.path(), DataServiceConfig::default(), clock.clone());
     let b = node.counter;
     let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "sync", "bounded");
     req.consistency = Consistency::Global;
@@ -913,7 +913,7 @@ fn expire_before_add(initially_bounded: bool) {
     expire.try_recv().unwrap().unwrap();
     node.counter = a;
     let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
+    let reopened = node.counter_after_restart(dir.path());
     let expected = if initially_bounded { 0 } else { i64::MAX - 1 };
     assert_eq!(
         (replies, live, reopened),
@@ -932,7 +932,7 @@ fn expire_before_add(initially_bounded: bool) {
 #[test]
 fn gate_wait_excludes_another_objects_apply() {
     let dir = fresh_dir("burst-timing");
-    let mut node = start_timed(&dir.0);
+    let mut node = start_timed(dir.path());
     let a = node.counter;
     let b = node
         .client
@@ -1019,7 +1019,7 @@ fn live_and_reopened<const N: usize>(
 #[test]
 fn returning_burst_releases_the_slot_a_durable_set_needs() {
     let dir = fresh_dir("burst-durable-set");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let x = node.counter;
     let y = named_counter(&mut node, "y");
     let svc = node.srv.service();
@@ -1035,7 +1035,7 @@ fn returning_burst_releases_the_slot_a_durable_set_needs() {
         drop(pause);
         (set.join().unwrap(), burst.join().unwrap())
     });
-    let values = live_and_reopened(node, &dir.0, [x, y]);
+    let values = live_and_reopened(node, dir.path(), [x, y]);
     eprintln!("return to X: set={set:?}, burst={replies:?}, live/reopened={values:?}");
     assert_eq!(
         (set, replies, values),
@@ -1048,7 +1048,7 @@ fn returning_burst_releases_the_slot_a_durable_set_needs() {
 #[test]
 fn lost_headroom_add_times_out_under_a_transient_merge_returns_on_reopen() {
     let dir = fresh_dir("burst-lost-headroom-merge");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let p = node.counter;
     let job = JobId::new(0, 1);
     let (sid, _) = node.client.session_open_fenced(60_000, job, 1, 1).unwrap();
@@ -1098,7 +1098,7 @@ fn lost_headroom_add_times_out_under_a_transient_merge_returns_on_reopen() {
             .is_ok()
     );
     let replies = node.pipelined_counter_adds([(p, 1), (y, 1)].into_iter());
-    let values = live_and_reopened(node, &dir.0, [p, y]);
+    let values = live_and_reopened(node, dir.path(), [p, y]);
     eprintln!("lost headroom: burst={replies:?}, live/reopened={values:?}");
     assert_eq!(
         (replies, values),
@@ -1134,7 +1134,7 @@ fn pending_at_blocking_gate(
 #[test]
 fn earlier_add_times_out_at_a_busy_gate_returns_on_reopen() {
     let dir = fresh_dir("burst-busy-gate-merge");
-    let mut node = start_timed(&dir.0);
+    let mut node = start_timed(dir.path());
     let x = node.counter;
     let y = named_counter(&mut node, "y");
     let z = named_counter(&mut node, "z");
@@ -1159,7 +1159,7 @@ fn earlier_add_times_out_at_a_busy_gate_returns_on_reopen() {
         (lifted.try_recv().unwrap(), visible, cancelled),
         (i64::MAX, i64::MAX, H)
     );
-    let values = live_and_reopened(node, &dir.0, [x, y, z]);
+    let values = live_and_reopened(node, dir.path(), [x, y, z]);
     eprintln!("busy Y: pending={pending}, burst={replies:?}, live/reopened={values:?}");
     assert_eq!(
         (replies, values),
@@ -1173,7 +1173,7 @@ fn earlier_add_times_out_at_a_busy_gate_returns_on_reopen() {
 #[test]
 fn last_add_times_out_after_a_busy_gate_returns_on_reopen() {
     let dir = fresh_dir("burst-busy-gate-last");
-    let mut node = start_timed(&dir.0);
+    let mut node = start_timed(dir.path());
     let x = node.counter;
     let y = named_counter(&mut node, "y");
     let z = named_counter(&mut node, "z");
@@ -1199,7 +1199,7 @@ fn last_add_times_out_after_a_busy_gate_returns_on_reopen() {
     assert_eq!(lifted.try_recv().unwrap(), i64::MAX);
     let undo_pos = merge_x(&mut other, 43, tally, tally);
     let undo_neg = merge_x(&mut other, 42, 1, 1);
-    let values = live_and_reopened(node, &dir.0, [x, y, z, b]);
+    let values = live_and_reopened(node, dir.path(), [x, y, z, b]);
     eprintln!(
         "busy Y, then B: pending={pending}, merges={decrement}/{undo_pos}/{undo_neg}, burst={replies:?}, live/reopened={values:?}"
     );
@@ -1226,7 +1226,7 @@ enum VolatileWriter {
 
 fn ordinary_append_window(initial: i64, writer: VolatileWriter) {
     let dir = fresh_dir("ordinary-append-window");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let id = node.counter;
     let mut setter = fixture_client(&node.srv);
     let initial_set = at_gate(node.srv.service(), id, move || {
@@ -1278,7 +1278,7 @@ fn ordinary_append_window(initial: i64, writer: VolatileWriter) {
             merge_x(&mut node.client, 42, tally, tally);
         }
     }
-    let values = live_and_reopened(node, &dir.0, [id]);
+    let values = live_and_reopened(node, dir.path(), [id]);
     eprintln!("initial={initial}, {writer:?}={other:?}, add={add:?}, live/reopened={values:?}");
     let competing = match writer {
         VolatileWriter::Set => Ok(initial),
@@ -1313,7 +1313,7 @@ append_window!(pipeline_append_window_merge, H, Merge);
 
 fn regional_set_append_window(cas: bool) {
     let dir = fresh_dir("pn-set-window");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let id = node.counter;
     for v in [i64::MAX, 0, i64::MAX, 0] {
         node.client.counter_set(id, v, true).unwrap();
@@ -1342,7 +1342,7 @@ fn regional_set_append_window(cas: bool) {
     .map_err(|e| e.status_code());
     let merge = rx.recv_timeout(PROGRESS).unwrap();
     let undo = merge_x(&mut node.client, 42, 1, 1);
-    let values = live_and_reopened(node, &dir.0, [id]);
+    let values = live_and_reopened(node, dir.path(), [id]);
     eprintln!("cas={cas}, write={write:?}, merge={merge}, undo={undo}, live/reopened={values:?}");
     assert_eq!(
         (write, merge, undo, values),
@@ -1364,7 +1364,7 @@ fn regional_append_window_cas() {
 fn replay_without_volatile_headroom_can_refuse_an_acknowledged_add() {
     // This is a successful add that depends on volatile headroom, not #2277.
     let dir = fresh_dir("volatile-headroom");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let id = bounded_counter(
         &mut node,
         CreateOrOpenReq::named(ObjectKind::Counter, "sync", "limit"),
@@ -1373,7 +1373,10 @@ fn replay_without_volatile_headroom_can_refuse_an_acknowledged_add() {
     assert_eq!(node.client.counter_set(id, 10, true).unwrap(), (0, 10));
     assert_eq!(node.client.counter_add(id, -5, false).unwrap(), 5);
     assert_eq!(node.client.counter_add(id, 3, true).unwrap(), 8);
-    assert_eq!(live_and_reopened(node, &dir.0, [id]), [[Ok(8)], [Ok(10)]]);
+    assert_eq!(
+        live_and_reopened(node, dir.path(), [id]),
+        [[Ok(8)], [Ok(10)]]
+    );
 }
 
 #[test]
@@ -1387,7 +1390,7 @@ fn regional_recovery_preserves_the_add_acknowledged_after_reopen() {
 fn acknowledged_add_survives_regional_recovery(delta: i64) {
     let dir = fresh_dir("pn-reuse");
     let start_region = |name: &str, region_id, peer: &str| {
-        let dir = &dir.0;
+        let dir = dir.path();
         let cfg = DataServiceConfig {
             region_name: name.into(),
             region_id,
@@ -1481,7 +1484,7 @@ fn acknowledged_add_survives_regional_recovery(delta: i64) {
 #[test]
 fn refusal_before_append_leaves_the_log_at_its_last_index() {
     let dir = fresh_dir("counter-before-append");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let id = node.counter;
     node.client.counter_set(id, i64::MAX, true).unwrap();
     let before = node.log.last_index();
@@ -1494,13 +1497,16 @@ fn refusal_before_append_leaves_the_log_at_its_last_index() {
     let cas = node.client.counter_cas(id, 0, 1, true).unwrap();
     assert_eq!((cas.swapped, cas.current_value), (false, i64::MAX));
     assert_eq!(node.log.last_index(), before);
-    assert_eq!(live_and_reopened(node, &dir.0, [id]), [[Ok(i64::MAX)]; 2]);
+    assert_eq!(
+        live_and_reopened(node, dir.path(), [id]),
+        [[Ok(i64::MAX)]; 2]
+    );
 }
 
 #[test]
 fn coalesced_adds_keep_their_replies_around_a_logged_timeout() {
     let dir = fresh_dir("counter-burst-timeout");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let id = node.counter;
     let tally = (i64::MAX - 2) as u64;
     let other = Mutex::new(Some(fixture_client(&node.srv)));
@@ -1523,7 +1529,7 @@ fn coalesced_adds_keep_their_replies_around_a_logged_timeout() {
     let lifted = rx.recv_timeout(PROGRESS).unwrap();
     let cancelled = merge_x(&mut node.client, 42, tally, tally);
     let later = node.client.counter_add(id, 4, true).unwrap();
-    let values = live_and_reopened(node, &dir.0, [id]);
+    let values = live_and_reopened(node, dir.path(), [id]);
     assert_eq!(
         (after, lifted, cancelled, later),
         (before + 1, i64::MAX - 2, 2, 6)
@@ -1538,7 +1544,7 @@ fn coalesced_adds_keep_their_replies_around_a_logged_timeout() {
 #[test]
 fn logged_timeout_can_still_lack_headroom_on_reopen() {
     let dir = fresh_dir("counter-timeout-at-bound");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let id = bounded_counter(
         &mut node,
         CreateOrOpenReq::named(ObjectKind::Counter, "sync", "full"),
@@ -1562,7 +1568,7 @@ fn logged_timeout_can_still_lack_headroom_on_reopen() {
     let add = node.client.counter_add(id, 1, true).unwrap_err();
     assert_eq!(rx.recv_timeout(PROGRESS).unwrap().unwrap(), (9, 10));
     assert_eq!(node.log.last_index(), before + 1);
-    assert_eq!(live_and_reopened(node, &dir.0, [id]), [[Ok(10)]; 2]);
+    assert_eq!(live_and_reopened(node, dir.path(), [id]), [[Ok(10)]; 2]);
     assert_eq!(add.status_code(), StatusCode::Timeout);
 }
 
@@ -1570,7 +1576,7 @@ fn logged_timeout_can_still_lack_headroom_on_reopen() {
 fn buffered_mid_batch_failure_truncates_prefix_and_answers_internal_error() {
     let dir = fresh_dir("buffered-batch-truncate");
     let mut node = start_with_mode(
-        &dir.0,
+        dir.path(),
         DurabilityMode::WalBuffered,
         DataServiceConfig::default(),
         Arc::new(SystemClock::new()),
@@ -1578,7 +1584,7 @@ fn buffered_mid_batch_failure_truncates_prefix_and_answers_internal_error() {
     node.log.fail_buffered_write_after(1, false);
     let replies = node.pipelined_adds(&[5, -1]);
     let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
+    let reopened = node.counter_after_restart(dir.path());
     assert_eq!(
         (replies, live, reopened),
         (vec![StatusCode::InternalError; 2], 0, 0)
@@ -1589,7 +1595,7 @@ fn buffered_mid_batch_failure_truncates_prefix_and_answers_internal_error() {
 fn buffered_mid_batch_failure_when_truncate_fails_answers_prefix_timeout() {
     let dir = fresh_dir("buffered-batch-truncate-fail");
     let mut node = start_with_mode(
-        &dir.0,
+        dir.path(),
         DurabilityMode::WalBuffered,
         DataServiceConfig::default(),
         Arc::new(SystemClock::new()),
@@ -1597,7 +1603,7 @@ fn buffered_mid_batch_failure_when_truncate_fails_answers_prefix_timeout() {
     node.log.fail_buffered_write_after(1, true);
     let replies = node.pipelined_adds(&[3, 2, -1]);
     let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
+    let reopened = node.counter_after_restart(dir.path());
     assert_eq!(
         (replies, live, reopened),
         (
@@ -1615,7 +1621,7 @@ fn buffered_mid_batch_failure_when_truncate_fails_answers_prefix_timeout() {
 #[test]
 fn kind_mismatch_behind_fast_counter_add_becomes_not_found_after_delete() {
     let dir = fresh_dir("burst-kind-mismatch-delete");
-    let mut node = start(&dir.0);
+    let mut node = start(dir.path());
     let id = named_counter(&mut node, "victim");
     let mut other = fixture_client(&node.srv);
     let replaced = at_gate(node.srv.service(), id, move || {
@@ -1679,7 +1685,7 @@ fn kind_mismatch_behind_fast_counter_add_becomes_not_found_after_delete() {
     node.srv.shutdown();
     drop(node.log);
 
-    let mut reopened = start(&dir.0);
+    let mut reopened = start(dir.path());
     let reopened_old = reopened
         .client
         .counter_get(id, false)
@@ -1694,7 +1700,7 @@ fn kind_mismatch_behind_fast_counter_add_becomes_not_found_after_delete() {
 #[test]
 fn not_found_behind_pending_run_sees_concurrently_created_object() {
     let dir = fresh_dir("burst-not-found-create");
-    let node = start(&dir.0);
+    let node = start(dir.path());
     let p = node.counter;
     let a = p + 1;
     let h = i64::MAX / 4 + 1;
@@ -1734,7 +1740,7 @@ fn not_found_behind_pending_run_sees_concurrently_created_object() {
     let replies = node.pipelined_counter_adds([(p, 1), (p, 1), (a, 1), (a, 1)].into_iter());
     let set = set.try_recv().unwrap().unwrap();
     let created = rx.recv_timeout(PROGRESS).unwrap().unwrap();
-    let values = live_and_reopened(node, &dir.0, [p, a]);
+    let values = live_and_reopened(node, dir.path(), [p, a]);
 
     assert_eq!(set, (0, h));
     assert_eq!(created, (a, 0, h));

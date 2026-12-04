@@ -7,16 +7,13 @@ use std::io::Read;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Compute CRC32C (Castagnoli) over `data`.
-#[inline]
-pub fn crc32c(data: &[u8]) -> u32 {
-    crc32c::crc32c(data)
-}
+pub use rvisor_common::clock::{Clock, ManualClock};
+pub use rvisor_common::crc32c::crc32c;
 
 /// Update an existing CRC32C checksum with `data`.
 #[inline]
 pub fn crc32c_update(initial: u32, data: &[u8]) -> u32 {
-    crc32c::crc32c_append(initial, data)
+    rvisor_common::crc32c::crc32c_append(initial, data)
 }
 
 /// Fast keyed non-cryptographic `BuildHasher` (wyhash-style 128-bit multiply-fold) with zero
@@ -125,20 +122,18 @@ impl Hasher for FastHasher {
     }
 }
 
-/// Abstract millisecond clock so lock, session, and queue TTL expiry can be tested deterministically.
-pub trait Clock: Send + Sync {
-    fn now_ms(&self) -> u64;
-}
-
-/// Real wall-clock implementation backed by [`SystemTime`], with an optional offset for testing.
+/// Real wall-clock implementation backed by [`rvisor_common::clock::SystemClock`], with an
+/// optional offset for testing.
 #[derive(Debug, Default)]
 pub struct SystemClock {
+    inner: rvisor_common::clock::SystemClock,
     offset_ms: AtomicI64,
 }
 
 impl SystemClock {
     pub const fn new() -> Self {
         Self {
+            inner: rvisor_common::clock::SystemClock,
             offset_ms: AtomicI64::new(0),
         }
     }
@@ -149,46 +144,15 @@ impl SystemClock {
 }
 
 impl Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        let base = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
+    fn now_unix_ms(&self) -> u64 {
+        let base = self.inner.now_unix_ms();
         let offset = i128::from(self.offset_ms.load(Ordering::Relaxed));
-        let adjusted = (base as i128).saturating_add(offset);
+        let adjusted = i128::from(base).saturating_add(offset);
         if adjusted <= 0 {
             0
         } else {
             u64::try_from(adjusted).unwrap_or(u64::MAX)
         }
-    }
-}
-
-/// Manual clock for deterministic unit tests.
-#[derive(Debug)]
-pub struct ManualClock {
-    now: AtomicU64,
-}
-
-impl ManualClock {
-    pub const fn new(start_ms: u64) -> Self {
-        Self {
-            now: AtomicU64::new(start_ms),
-        }
-    }
-
-    pub fn set_ms(&self, ms: u64) {
-        self.now.store(ms, Ordering::SeqCst);
-    }
-
-    pub fn advance_ms(&self, delta_ms: u64) {
-        self.now.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.now.load(Ordering::SeqCst)
     }
 }
 
@@ -226,77 +190,5 @@ pub fn generate_server_id() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn crc32c_reference(initial: u32, data: &[u8]) -> u32 {
-        let mut crc = !initial;
-        for &b in data {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                if crc & 1 != 0 {
-                    crc = (crc >> 1) ^ 0x82F6_3B78;
-                } else {
-                    crc >>= 1;
-                }
-            }
-        }
-        !crc
-    }
-
-    #[test]
-    fn crc32c_matches_castagnoli_vector_and_reference() {
-        // Standard RFC 3720 / Castagnoli check value for ASCII "123456789".
-        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
-        assert_eq!(crc32c(b""), 0);
-
-        // Deterministic PRNG buffers across all tail lengths 0..=64 plus 4 KiB + unaligned chunks.
-        let mut state = 0x1234_5678_9ABC_DEF0u64;
-        let mut buf = Vec::with_capacity(4109);
-        for _ in 0..4109 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            buf.push((state & 0xFF) as u8);
-        }
-
-        for len in (0usize..=65).chain([127, 128, 255, 1024, 4096, 4109]) {
-            let slice = &buf[..len];
-            assert_eq!(
-                crc32c(slice),
-                crc32c_reference(0, slice),
-                "mismatch at length {len}"
-            );
-        }
-
-        // Incremental multi-chunk update MUST match single-shot CRC32C.
-        let mut inc = 0u32;
-        let mut off = 0usize;
-        for step in [3usize, 11, 8, 17, 64, 513, 1024, 2469] {
-            let end = (off + step).min(buf.len());
-            inc = crc32c_update(inc, &buf[off..end]);
-            off = end;
-        }
-        assert_eq!(inc, crc32c(&buf));
-        assert_eq!(inc, crc32c_reference(0, &buf));
-    }
-
-    fn rfc3720_known_answers() -> Vec<(Vec<u8>, u32)> {
-        vec![
-            (Vec::new(), 0),
-            (b"123456789".to_vec(), 0xE306_9283),
-            (vec![0; 32], 0x8A91_36AA),
-            (vec![0xFF; 32], 0x62A8_AB43),
-            ((0..32).collect(), 0x46DD_794E),
-            ((0..32).rev().collect(), 0x113F_DB5C),
-        ]
-    }
-
-    #[test]
-    fn crc32c_passes_rfc3720_known_answers() {
-        for (data, want) in rfc3720_known_answers() {
-            assert_eq!(crc32c(&data), want, "{data:?}");
-            assert_eq!(crc32c_update(0, &data), want, "{data:?}");
-        }
-    }
-}
+#[path = "util_test.rs"]
+mod tests;

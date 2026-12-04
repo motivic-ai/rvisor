@@ -10,7 +10,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,29 +29,11 @@ const TRUST_DOMAIN: &str = "rvisor.test";
 const REGION_US: &str = "us-west";
 const REGION_EU: &str = "eu-west";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-cli-mtls-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-cli-mtls-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// RAII child process guard: kills and reaps the tracked child PID on drop.
@@ -449,7 +430,7 @@ fn discover_leader_and_dict(
 
 #[test]
 fn cli_mtls_startup_validation_fails_closed() {
-    let dir = TempDir::new("startup-fail-closed");
+    let dir = temp_dir("startup-fail-closed");
     let authority = new_authority(TRUST_DOMAIN);
     let bundle = authority.trust_bundle_store().current();
 
@@ -581,7 +562,7 @@ fn cli_mtls_startup_validation_fails_closed() {
 
 #[test]
 fn cli_3node_raft_full_mtls_failover_and_security_matrix() {
-    let dir = TempDir::new("3node-failover-security");
+    let dir = temp_dir("3node-failover-security");
     let authority = new_authority(TRUST_DOMAIN);
     let foreign_authority = new_authority(TRUST_DOMAIN);
 
@@ -780,7 +761,7 @@ fn cli_3node_raft_full_mtls_failover_and_security_matrix() {
 #[cfg(unix)]
 #[test]
 fn cli_sighup_zero_downtime_svid_rotation_on_live_raft_cluster() {
-    let dir = TempDir::new("sighup-rotation");
+    let dir = temp_dir("sighup-rotation");
     let authority = new_authority(TRUST_DOMAIN);
     let bundle = authority.trust_bundle_store().current();
 
@@ -954,7 +935,7 @@ fn cli_sighup_zero_downtime_svid_rotation_on_live_raft_cluster() {
 
 #[test]
 fn cli_two_region_remote_region_mtls() {
-    let dir = TempDir::new("two-region-mtls");
+    let dir = temp_dir("two-region-mtls");
     let authority = new_authority(TRUST_DOMAIN);
     let bundle = authority.trust_bundle_store().current();
 
@@ -1055,7 +1036,7 @@ fn cli_two_region_remote_region_mtls() {
 #[cfg(unix)]
 #[test]
 fn cli_interval_reload_and_wrong_shard_or_region_refused() {
-    let dir = TempDir::new("interval-reload-refuse");
+    let dir = temp_dir("interval-reload-refuse");
     let authority = new_authority(TRUST_DOMAIN);
     let bundle = authority.trust_bundle_store().current();
 
@@ -1252,7 +1233,7 @@ fn cli_interval_reload_and_wrong_shard_or_region_refused() {
 #[cfg(unix)]
 #[test]
 fn cli_sighup_unchanged_zero_interval_and_prompt_sigterm_shutdown() {
-    let dir = TempDir::new("sighup-zero-interval-shutdown");
+    let dir = temp_dir("sighup-zero-interval-shutdown");
     let authority = new_authority(TRUST_DOMAIN);
     let bundle = authority.trust_bundle_store().current();
 

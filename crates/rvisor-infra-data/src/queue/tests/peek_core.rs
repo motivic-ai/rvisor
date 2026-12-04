@@ -56,7 +56,7 @@ fn queue_peek_invariants_across_every_mutation_path() {
             }
             3 => {
                 // Mixed durable + non-durable put race (out-of-order back append).
-                let (s_dur, e_dur) = queue.reserve_put(2, 1_000, clock.now_ms());
+                let (s_dur, e_dur) = queue.reserve_put(2, 1_000, clock.now_unix_ms());
                 if next_u64() % 2 == 0 {
                     queue.put_batch(
                         vec![spiller.store_slice(b"race-nondur").unwrap()],
@@ -125,7 +125,7 @@ fn queue_peek_invariants_across_every_mutation_path() {
                 if !live_dids.is_empty() {
                     let idx = (next_u64() as usize) % live_dids.len();
                     let did = live_dids.swap_remove(idx);
-                    queue.nack(&[did], clock.now_ms());
+                    queue.nack(&[did], clock.now_unix_ms());
                 }
             }
             8 => {
@@ -147,7 +147,7 @@ fn queue_peek_invariants_across_every_mutation_path() {
             }
             10 => {
                 // Periodic tick (reaps wait expiries, compaction, visibility timeouts).
-                queue.tick(clock.now_ms());
+                queue.tick(clock.now_unix_ms());
             }
             11 => {
                 // Replay ack / expire on a random existing seq (exercises middle removals).
@@ -196,7 +196,7 @@ fn queue_peek_invariants_across_every_mutation_path() {
                         .unwrap();
                     // Returned lowest seq first, so the front is out of order.
                     for did in &claimed {
-                        queue.nack(std::slice::from_ref(did), clock.now_ms());
+                        queue.nack(std::slice::from_ref(did), clock.now_unix_ms());
                     }
                     // Put a long-lived head in front so middle tombstones trigger compaction.
                     queue.put_batch(vec![StoredValue::from_slice(b"cmp-guard")], 0, &clock);
@@ -207,7 +207,7 @@ fn queue_peek_invariants_across_every_mutation_path() {
                     }
                     clock.advance_ms(50);
                     let had_front = queue.inner.lock().unwrap().front_unsorted;
-                    queue.tick(clock.now_ms());
+                    queue.tick(clock.now_unix_ms());
                     let after_front = queue.inner.lock().unwrap().front_unsorted;
                     assert!(
                         after_front < had_front,
@@ -225,7 +225,7 @@ fn queue_peek_invariants_across_every_mutation_path() {
                         .restore_snapshot(
                             &spiller,
                             &mut BinReader::new(snap.as_slice()),
-                            clock.now_ms(),
+                            clock.now_unix_ms(),
                         )
                         .unwrap();
                     live_dids.clear();
@@ -236,7 +236,7 @@ fn queue_peek_invariants_across_every_mutation_path() {
         }
 
         assert_queue_invariants(&queue);
-        let now = clock.now_ms();
+        let now = clock.now_unix_ms();
         let preview_cap = [0u32, 8, 24, 64][(step as usize) % 4];
         let page_lim = [1u32, 3, 7, 20][(step as usize) % 4];
         let (pq, pi, got) = walk_peek_all(&queue, now, page_lim, preview_cap, &spiller);
@@ -298,7 +298,7 @@ fn queue_peek_indexes_build_on_demand_and_drop_when_idle_or_empty() {
     // Nack 300 of them, highest seq first, so `ready` stays ascending; in_flight = 320 (> 256).
     let to_nack: Vec<u64> = dids.drain(..300).collect();
     for chunk in to_nack.chunks(15).rev() {
-        queue.nack(chunk, clock.now_ms());
+        queue.nack(chunk, clock.now_unix_ms());
     }
 
     // Before any peek: on-demand in-flight index must still be None.
@@ -310,8 +310,8 @@ fn queue_peek_indexes_build_on_demand_and_drop_when_idle_or_empty() {
     }
 
     // First peek builds `in_flight_by_seq` and matches brute-force exactly.
-    let (pq, pi, got) = walk_peek_all(&queue, clock.now_ms(), 37, 64, &spiller);
-    let (eq, ei, want) = brute_force_peek(&queue, clock.now_ms(), 64, &spiller);
+    let (pq, pi, got) = walk_peek_all(&queue, clock.now_unix_ms(), 37, 64, &spiller);
+    let (eq, ei, want) = brute_force_peek(&queue, clock.now_unix_ms(), 64, &spiller);
     assert_eq!((pq, pi), (eq, ei));
     assert_eq!(got, want);
     assert_queue_invariants(&queue);
@@ -319,7 +319,7 @@ fn queue_peek_indexes_build_on_demand_and_drop_when_idle_or_empty() {
 
     // Mutations while the index is live keep it in sync.
     queue.ack(&dids[..20]);
-    queue.nack(&dids[20..30], clock.now_ms());
+    queue.nack(&dids[20..30], clock.now_unix_ms());
     let mut out = BinWriter::new();
     let new_dids = queue
         .get_into_writer(
@@ -336,21 +336,21 @@ fn queue_peek_indexes_build_on_demand_and_drop_when_idle_or_empty() {
         )
         .unwrap();
     assert_queue_invariants(&queue);
-    let (pq, pi, got) = walk_peek_all(&queue, clock.now_ms(), 53, 64, &spiller);
-    let (eq, ei, want) = brute_force_peek(&queue, clock.now_ms(), 64, &spiller);
+    let (pq, pi, got) = walk_peek_all(&queue, clock.now_unix_ms(), 53, 64, &spiller);
+    let (eq, ei, want) = brute_force_peek(&queue, clock.now_unix_ms(), 64, &spiller);
     assert_eq!((pq, pi), (eq, ei));
     assert_eq!(got, want);
 
     // Idle timeout drops the on-demand index on tick.
     clock.advance_ms(PEEK_INDEX_IDLE_MS);
-    queue.tick(clock.now_ms());
+    queue.tick(clock.now_unix_ms());
     assert!(
         queue.inner.lock().unwrap().in_flight_by_seq.is_none(),
         "in_flight_by_seq should drop when idle"
     );
 
     // Rebuild via peek, then drain in_flight completely -> in_flight_by_seq drops immediately.
-    let _ = walk_peek_all(&queue, clock.now_ms(), 200, 16, &spiller);
+    let _ = walk_peek_all(&queue, clock.now_unix_ms(), 200, 16, &spiller);
     assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
     queue.ack(&dids[30..]);
     queue.ack(&new_dids);
@@ -423,14 +423,14 @@ fn queue_peek_shuffled_front_larger_than_page_merges_with_suffix_and_inflight() 
             to_nack.swap(i, j);
         }
         for &did in &to_nack {
-            assert_eq!(queue.nack(&[did], clock.now_ms()), 1);
+            assert_eq!(queue.nack(&[did], clock.now_unix_ms()), 1);
         }
         assert_queue_invariants(&queue);
 
         // Also append more messages to the suffix and check seq interleaving across all 3 streams.
         for page_lim in [73u32, MAX_QUEUE_PEEK_LIMIT] {
-            let (pq, pi, got) = walk_peek_all(&queue, clock.now_ms(), page_lim, 32, &spiller);
-            let (eq, ei, want) = brute_force_peek(&queue, clock.now_ms(), 32, &spiller);
+            let (pq, pi, got) = walk_peek_all(&queue, clock.now_unix_ms(), page_lim, 32, &spiller);
+            let (eq, ei, want) = brute_force_peek(&queue, clock.now_unix_ms(), 32, &spiller);
             assert_eq!((pq, pi), (eq, ei), "{label} lim={page_lim}");
             assert_eq!(got.len(), total, "{label} lim={page_lim}");
             assert_eq!(got, want, "{label} lim={page_lim}");
@@ -473,28 +473,28 @@ fn queue_peek_idle_drop_clamps_backwards_clock_step() {
     // Build the in-flight index at t = 100_000.
     out.clear();
     queue
-        .peek_into_writer(None, 10, 0, clock.now_ms(), true, &spiller, &mut out)
+        .peek_into_writer(None, 10, 0, clock.now_unix_ms(), true, &spiller, &mut out)
         .unwrap();
     assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
 
     // Clock steps backwards to 50_000: tick must clamp last_peek_ms down to 50_000 without
     // dropping immediately, and then drop once PEEK_INDEX_IDLE_MS elapses from 50_000.
     clock.set_ms(50_000);
-    queue.tick(clock.now_ms());
+    queue.tick(clock.now_unix_ms());
     assert!(
         queue.inner.lock().unwrap().in_flight_by_seq.is_some(),
         "index must survive the backwards step itself"
     );
 
     clock.set_ms(50_000 + PEEK_INDEX_IDLE_MS - 1);
-    queue.tick(clock.now_ms());
+    queue.tick(clock.now_unix_ms());
     assert!(
         queue.inner.lock().unwrap().in_flight_by_seq.is_some(),
         "index must stay alive 1 ms before idle timeout from clamped time"
     );
 
     clock.set_ms(50_000 + PEEK_INDEX_IDLE_MS);
-    queue.tick(clock.now_ms());
+    queue.tick(clock.now_unix_ms());
     assert!(
         queue.inner.lock().unwrap().in_flight_by_seq.is_none(),
         "index must drop after idle timeout counted from the stepped-back clock"

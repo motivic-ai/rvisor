@@ -5,8 +5,6 @@
 //! verifies under the same bit-at-a-time function.
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_infra_data::log::{DATA_WAL_MAGIC, DATA_WAL_VERSION};
 use rvisor_infra_data::{DataLog, DurabilityMode, LocalWalDataLog};
@@ -18,25 +16,11 @@ const LENGTHS: [usize; 13] = [
     1, 7, 8, 9, 63, 64, 65, 255, 4096, 8191, 24_576, 24_581, 70_001,
 ];
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-data-wal-crc32c-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("rvisor-data-wal-crc32c-")
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn crc32c_bitwise(initial: u32, data: &[u8]) -> u32 {
@@ -84,7 +68,7 @@ fn record_header(index: u64, term: u64, payload: &[u8]) -> [u8; RECORD_HEADER_LE
 
 #[test]
 fn wal_framed_with_bitwise_crc32c_replays() {
-    let dir = TempDir::new();
+    let dir = temp_dir();
     let payloads = payloads();
     let mut wal = vec![0u8; FILE_HEADER_LEN];
     wal[0..4].copy_from_slice(&DATA_WAL_MAGIC);
@@ -93,10 +77,10 @@ fn wal_framed_with_bitwise_crc32c_replays() {
         wal.extend_from_slice(&record_header(i as u64 + 1, 1, payload));
         wal.extend_from_slice(payload);
     }
-    let wal_path = dir.0.join("data.wal");
+    let wal_path = dir.path().join("data.wal");
     fs::write(&wal_path, &wal).expect("write wal");
 
-    let log = LocalWalDataLog::open(&dir.0, DurabilityMode::WalBuffered).expect("open wal");
+    let log = LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).expect("open wal");
     let entries = log.replay_from(1).expect("replay");
     let replayed: Vec<(u64, &[u8])> = entries
         .iter()
@@ -116,15 +100,15 @@ fn wal_framed_with_bitwise_crc32c_replays() {
 
 #[test]
 fn wal_written_by_the_log_verifies_under_bitwise_crc32c() {
-    let dir = TempDir::new();
+    let dir = temp_dir();
     let payloads = payloads();
-    let log = LocalWalDataLog::open(&dir.0, DurabilityMode::WalBuffered).expect("open wal");
+    let log = LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).expect("open wal");
     for payload in &payloads {
         log.append(payload).expect("append");
     }
     drop(log);
 
-    let wal = fs::read(dir.0.join("data.wal")).expect("read wal");
+    let wal = fs::read(dir.path().join("data.wal")).expect("read wal");
     let mut rest = &wal[FILE_HEADER_LEN..];
     for (i, payload) in payloads.iter().enumerate() {
         let (hdr, tail) = rest.split_at(RECORD_HEADER_LEN);

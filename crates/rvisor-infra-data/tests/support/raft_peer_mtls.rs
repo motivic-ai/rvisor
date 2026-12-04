@@ -4,9 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,29 +36,11 @@ pub(crate) const ELECTION_MIN_MS: u64 = 500;
 pub(crate) const ELECTION_MAX_MS: u64 = 1_000;
 pub(crate) const CHECK_QUORUM_MS: u64 = 3_000;
 
-pub(crate) struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    pub(crate) fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-raft-mtls-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+pub(crate) fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-raft-mtls-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 pub(crate) fn tcp_addr(bound: &BoundAddress) -> SocketAddr {
@@ -223,7 +203,7 @@ pub(crate) struct DataRaftCluster {
     pub(crate) mtls: Option<MtlsFixture>,
     pub(crate) replicas: HashMap<NodeId, ReplicaNode>,
     pub(crate) durability: WalDurability,
-    pub(crate) temp_dir: Option<TempDirGuard>,
+    pub(crate) temp_dir: Option<tempfile::TempDir>,
 }
 
 impl DataRaftCluster {
@@ -235,7 +215,7 @@ impl DataRaftCluster {
         let temp_dir = if durability == WalDurability::InMemory {
             None
         } else {
-            Some(TempDirGuard::new(label))
+            Some(temp_dir(label))
         };
 
         let ids: [NodeId; 3] = [1, 2, 3];

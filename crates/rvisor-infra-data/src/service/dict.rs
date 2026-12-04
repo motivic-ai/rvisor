@@ -108,7 +108,7 @@ impl DataService {
             pairs.push((k.to_vec(), self.spiller.store_slice(v)?));
         }
 
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let (version, written) = if durable && !pairs.is_empty() {
             let inline = self.inline_wal_values();
@@ -184,7 +184,7 @@ impl DataService {
             return Ok(());
         }
 
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let (deleted, version) = if durable && !keys.is_empty() {
             let mut w = BinWriter::with_capacity(32 + keys.len() * 16);
@@ -270,7 +270,7 @@ impl DataService {
             None => None,
         };
 
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let resp = if durable {
             let mut gate = self.durable_gate(ctx, &entry)?;
@@ -403,7 +403,7 @@ impl DataService {
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let res = dict.scan_into_writer(
             prefix,
             after_key,
@@ -510,7 +510,7 @@ impl DataService {
             }
         }
 
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let new_version = if durable {
             let mut gate = self.durable_gate(ctx, &entry)?;
@@ -599,12 +599,12 @@ impl DataService {
         };
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(ctx, &entry, Opcode::DictClear, flags, payload)?;
-            dict.clear(self.clock.now_ms());
+            dict.clear(self.clock.now_unix_ms());
             out.write_raw(&resp);
             return Ok(());
         }
 
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let durable = durable_flag || entry.meta.durable_default;
         let (cleared, version) = if durable {
             let mut gate = self.durable_gate(ctx, &entry)?;

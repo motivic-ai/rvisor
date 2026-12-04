@@ -260,7 +260,7 @@ impl QueueInner {
     #[inline]
     pub(super) fn reap_if_needed(&mut self, clock: &dyn Clock) -> bool {
         (!self.expirations.is_empty() || !self.wait_expirations.is_empty())
-            && self.reap_if_needed_at(clock.now_ms())
+            && self.reap_if_needed_at(clock.now_unix_ms())
     }
 
     /// Select up to `limit` available (non-tombstoned, non-pinned) entries from `ready` fitting

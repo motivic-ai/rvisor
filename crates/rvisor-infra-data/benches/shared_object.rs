@@ -12,9 +12,6 @@
 //! ```
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -78,27 +75,11 @@ impl Op {
     }
 }
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-data-sharedobj-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create bench dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("rvisor-data-sharedobj-")
+        .tempdir()
+        .expect("create bench dir")
 }
 
 struct Group {
@@ -106,7 +87,7 @@ struct Group {
     leader: Arc<DataService>,
     servers: Vec<DataServerHandle>,
     rafts: Vec<Arc<RaftNode<DataRaftStateMachine>>>,
-    _dir: TempDirGuard,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for Group {
@@ -121,7 +102,7 @@ impl Drop for Group {
 }
 
 fn start_raft() -> Group {
-    let dir = TempDirGuard::new();
+    let dir = temp_dir();
     let bounds: Vec<BoundRaftNode<DataRaftStateMachine>> = (0..3)
         .map(|_| BoundRaftNode::bind_ephemeral().expect("bind raft"))
         .collect();

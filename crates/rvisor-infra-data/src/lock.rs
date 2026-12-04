@@ -480,7 +480,7 @@ impl LockObject {
         let resolved_mode = g.validate_mode(mode)?;
 
         // Fast try before registering waiter counters.
-        let now_ms = clock.now_ms();
+        let now_ms = clock.now_unix_ms();
         let first = g.try_acquire(holder_id, resolved_mode, ttl_ms, now_ms, false);
         let (mut last_contended, dl) = match (first, deadline) {
             (Ok(resp), _) => return Ok(resp),
@@ -506,7 +506,7 @@ impl LockObject {
                 break Err(last_contended);
             }
             let mut wait_dur = dl.saturating_duration_since(now_inst);
-            let now_ms = clock.now_ms();
+            let now_ms = clock.now_unix_ms();
             if let Some(next_exp) = g.next_expiry_ms(now_ms) {
                 let until_exp = Duration::from_millis(next_exp.saturating_sub(now_ms).max(1));
                 if until_exp < wait_dur {
@@ -525,7 +525,7 @@ impl LockObject {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
             }
-            let now_ms = clock.now_ms();
+            let now_ms = clock.now_unix_ms();
             match g.try_acquire(holder_id, resolved_mode, ttl_ms, now_ms, false) {
                 Ok(resp) => break Ok(resp),
                 Err(err @ DataError::LockContended { .. }) => last_contended = err,
@@ -596,7 +596,7 @@ impl LockObject {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
             }
-            let now_ms = clock.now_ms();
+            let now_ms = clock.now_unix_ms();
             if !g.commit_in_flight {
                 match g.plan_acquire(holder_id, resolved_mode, 0, now_ms) {
                     Ok(_) => break Ok(()),

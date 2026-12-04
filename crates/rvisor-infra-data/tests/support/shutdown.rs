@@ -16,25 +16,11 @@ use rvisor_infra_data::{CreateOrOpenReq, DataClient, DataError, ObjectKind};
 pub(crate) const WRITERS: usize = 4;
 pub(crate) const RETRY_FOR: Duration = Duration::from_secs(30);
 
-pub(crate) struct TempDir(pub(crate) PathBuf);
-
-impl TempDir {
-    pub(crate) fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-shutdown-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+pub(crate) fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-shutdown-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// A server process with its stderr in a file; killed and reaped on drop.
@@ -478,7 +464,7 @@ pub(crate) struct Member {
 /// other through addr files; a restarted member has to come back on the addresses its peers
 /// hold, so it binds the two ports it was given the first time.
 pub(crate) struct Cluster {
-    pub(crate) dir: TempDir,
+    pub(crate) dir: tempfile::TempDir,
     pub(crate) members: Vec<Member>,
 }
 
@@ -488,8 +474,8 @@ impl Cluster {
     }
 
     pub(crate) fn start_with_args(label: &str, extra: &[&str]) -> Self {
-        let dir = TempDir::new(label);
-        let file = |id: u64, kind: &str| dir.0.join(format!("node-{id}.{kind}"));
+        let dir = temp_dir(label);
+        let file = |id: u64, kind: &str| dir.path().join(format!("node-{id}.{kind}"));
         let ids = [1u64, 2, 3];
         let mut procs: Vec<Proc> = ids
             .iter()
@@ -531,12 +517,12 @@ impl Cluster {
         Self { dir, members }
     }
 
-    fn base_cmd(dir: &TempDir, id: u64) -> Command {
+    fn base_cmd(dir: &tempfile::TempDir, id: u64) -> Command {
         let mut cmd = Command::new(server_bin());
         cmd.arg("--node-id")
             .arg(id.to_string())
             .arg("--state-dir")
-            .arg(dir.0.join(format!("state-{id}")))
+            .arg(dir.path().join(format!("state-{id}")))
             .args(["--durability", "fdatasync", "--region", "us-east"]);
         cmd
     }
@@ -551,7 +537,7 @@ impl Cluster {
         for _ in 0..50 {
             let m = &self.members[idx];
             let starts = m.starts + 1;
-            let addr_file = self.dir.0.join(format!("node-{}.addr-{starts}", m.id));
+            let addr_file = self.dir.path().join(format!("node-{}.addr-{starts}", m.id));
             let mut cmd = Self::base_cmd(&self.dir, m.id);
             cmd.args(["--listen", &m.client, "--raft-listen", &m.raft])
                 .arg("--addr-file")
@@ -560,7 +546,10 @@ impl Cluster {
                 cmd.arg("--raft-peer")
                     .arg(format!("{}={},{}", peer.id, peer.raft, peer.client));
             }
-            let stderr = self.dir.0.join(format!("node-{}.stderr-{starts}", m.id));
+            let stderr = self
+                .dir
+                .path()
+                .join(format!("node-{}.stderr-{starts}", m.id));
             let mut proc = Proc::spawn(cmd, stderr);
             let up = published_addr(&mut proc, &addr_file).is_some();
             let m = &mut self.members[idx];

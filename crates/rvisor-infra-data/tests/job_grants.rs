@@ -8,7 +8,6 @@ mod pause_on_wal_cmd;
 use pause_on_wal_cmd::PauseOnWalCmdLog;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -838,32 +837,15 @@ fn a_request_refused_for_an_expired_grant_is_counted() {
     );
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-grants-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// The raise is in the log, so the superseded placement stays out after the node restarts.
 #[test]
 fn the_fence_a_grant_raised_is_there_after_a_restart() {
-    let dir = TempDir::new();
-    let open = || LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("rvisor-data-grants-")
+        .tempdir()
+        .expect("create temp dir");
+    let open =
+        || LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
     {
         let node = Node::start_on(open());
         let mut newer = node.grant(&[]);
@@ -1652,7 +1634,7 @@ fn a_grant_that_expires_during_a_read_answers_unauthorized_for_both_existing_and
     let next_job = |id: u64| {
         let mut grant = node.grant(&[]);
         grant.job_id = JobId::new(10, id);
-        grant.not_after_unix_ms = node.clock.now_ms() + HOUR_MS;
+        grant.not_after_unix_ms = node.clock.now_unix_ms() + HOUR_MS;
         node.job(&grant)
     };
 
@@ -1718,7 +1700,7 @@ fn a_grant_that_expires_during_open_object_answers_unauthorized_for_both_existin
     let next_job = |id: u64| {
         let mut grant = node.grant(&[]);
         grant.job_id = JobId::new(11, id);
-        grant.not_after_unix_ms = node.clock.now_ms() + HOUR_MS;
+        grant.not_after_unix_ms = node.clock.now_unix_ms() + HOUR_MS;
         node.job(&grant)
     };
 

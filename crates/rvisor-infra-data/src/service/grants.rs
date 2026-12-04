@@ -50,7 +50,7 @@ impl DataService {
         };
         let grant = check
             .verifier
-            .verify(bytes, self.clock.now_ms())
+            .verify(bytes, self.clock.now_unix_ms())
             .map_err(|err| match err {
                 DataGrantError::TooLarge | DataGrantError::Malformed(_) => {
                     DataError::InvalidArgument(err.to_string())
@@ -129,7 +129,7 @@ impl DataService {
             }
             Some(_) if committed == Some(fence) => {}
             _ => {
-                let now_ms = self.clock.now_ms();
+                let now_ms = self.clock.now_unix_ms();
                 let mut w = BinWriter::with_capacity(40);
                 w.write_u8(WAL_CMD_FENCE_RAISE);
                 w.write_u16(job_id.shard);
@@ -173,9 +173,11 @@ impl DataService {
     }
 
     pub(super) fn check_expiry(&self, job: JobId, not_after: u64) -> Result<(), DataError> {
-        crate::auth::check_grant_expiry(job, not_after, self.clock.now_ms()).inspect_err(|_| {
-            self.grant_refused_expired.fetch_add(1, Ordering::Relaxed);
-        })
+        crate::auth::check_grant_expiry(job, not_after, self.clock.now_unix_ms()).inspect_err(
+            |_| {
+                self.grant_refused_expired.fetch_add(1, Ordering::Relaxed);
+            },
+        )
     }
 
     pub(super) fn mutation_check<'a>(&'a self, caller: Caller<'a>) -> MutationCheck<'a> {

@@ -56,7 +56,7 @@ fn queue_peek_unindexed_in_flight_pages_are_done_only_on_the_last() {
     loop {
         let mut out = BinWriter::new();
         queue
-            .peek_into_writer(after, 3, 0, clock.now_ms(), true, &spiller, &mut out)
+            .peek_into_writer(after, 3, 0, clock.now_unix_ms(), true, &spiller, &mut out)
             .unwrap();
         let page = decode_peek_resp(out.as_slice());
         assert_eq!((page.queued, page.in_flight), (0, 10));
@@ -75,7 +75,7 @@ fn queue_peek_unindexed_in_flight_pages_are_done_only_on_the_last() {
 #[test]
 fn queue_peek_restore_snapshot_drops_a_live_in_flight_index() {
     let (queue, clock, spiller, _dids) = peek_fixture(300, 300);
-    walk_peek_all(&queue, clock.now_ms(), 50, 0, &spiller);
+    walk_peek_all(&queue, clock.now_unix_ms(), 50, 0, &spiller);
     assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
 
     let mut snap = BinWriter::new();
@@ -84,15 +84,15 @@ fn queue_peek_restore_snapshot_drops_a_live_in_flight_index() {
         .restore_snapshot(
             &spiller,
             &mut BinReader::new(snap.as_slice()),
-            clock.now_ms(),
+            clock.now_unix_ms(),
         )
         .unwrap();
     assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_none());
 
     // Fewer claims than the index threshold: a page must not read a stale index.
     peek_fixture_get(&queue, &clock, &spiller, 100);
-    let (pq, pi, got) = walk_peek_all(&queue, clock.now_ms(), 37, 0, &spiller);
-    let (eq, ei, want) = brute_force_peek(&queue, clock.now_ms(), 0, &spiller);
+    let (pq, pi, got) = walk_peek_all(&queue, clock.now_unix_ms(), 37, 0, &spiller);
+    let (eq, ei, want) = brute_force_peek(&queue, clock.now_unix_ms(), 0, &spiller);
     assert_eq!((pq, pi), (eq, ei));
     assert_eq!(got, want);
     assert_eq!(got.len(), 300);
@@ -113,7 +113,7 @@ fn queue_peek_idle_index_is_dropped_by_a_get_without_ticks() {
         assert_eq!(batch[0].is_spilled(), spilled);
         queue.put_batch(batch, 0, &clock);
         peek_fixture_get(&queue, &clock, &spiller, 300);
-        walk_peek_all(&queue, clock.now_ms(), 50, 0, &spiller);
+        walk_peek_all(&queue, clock.now_unix_ms(), 50, 0, &spiller);
         let has_index = || queue.inner.lock().unwrap().in_flight_by_seq.is_some();
         assert!(has_index());
 
@@ -133,7 +133,7 @@ fn queue_peek_idle_index_is_dropped_by_a_get_without_ticks() {
 fn queue_peek_redelivery_below_the_front_keeps_ready_ascending() {
     let (queue, clock, spiller, dids) = peek_fixture(10, 4);
     let front_unsorted = || queue.inner.lock().unwrap().front_unsorted;
-    let now = clock.now_ms();
+    let now = clock.now_unix_ms();
 
     // seq 1 returns below the front (seq 4): still ascending.
     queue.nack(&dids[1..2], now);
@@ -157,7 +157,7 @@ fn queue_peek_redelivery_below_the_front_keeps_ready_ascending() {
 
     // A whole batch returned at once goes back highest seq first and stays ascending.
     let (queue, clock, _spiller, dids) = peek_fixture(10, 10);
-    queue.nack(&dids, clock.now_ms());
+    queue.nack(&dids, clock.now_unix_ms());
     assert_eq!(queue.inner.lock().unwrap().front_unsorted, 0);
     assert_queue_invariants(&queue);
 }
@@ -225,7 +225,7 @@ fn queue_peek_mixed_durable_and_nondurable_put_race() {
     assert_eq!(f.queue.inner.lock().unwrap().front_unsorted, 0);
 
     // Durable producer reserves seq 10..13 while non-durable producer slips seq 13..15 in first.
-    let (first_seq, expire_at_ms) = f.queue.reserve_put(3, 0, f.clock.now_ms());
+    let (first_seq, expire_at_ms) = f.queue.reserve_put(3, 0, f.clock.now_unix_ms());
     assert_eq!(first_seq, 10);
     let nd_resp = f.queue.put_batch(
         vec![
@@ -261,8 +261,8 @@ fn queue_peek_mixed_durable_and_nondurable_put_race() {
 
     // Peeks at multiple page sizes return exact ascending seq 0..20.
     for lim in [1u32, 3, 7, 200] {
-        let (pq, pi, got) = walk_peek_all(&f.queue, f.clock.now_ms(), lim, 64, &f.spiller);
-        let (eq, ei, want) = brute_force_peek(&f.queue, f.clock.now_ms(), 64, &f.spiller);
+        let (pq, pi, got) = walk_peek_all(&f.queue, f.clock.now_unix_ms(), lim, 64, &f.spiller);
+        let (eq, ei, want) = brute_force_peek(&f.queue, f.clock.now_unix_ms(), 64, &f.spiller);
         assert_eq!((pq, pi), (eq, ei));
         assert_eq!(got, want);
         let seqs: Vec<u64> = got.iter().map(|e| e.seq).collect();
@@ -277,8 +277,8 @@ fn queue_peek_mixed_durable_and_nondurable_put_race() {
         drained.push(got[0].1);
         assert_eq!(f.queue.inner.lock().unwrap().front_unsorted, expected_front);
         assert_queue_invariants(&f.queue);
-        let (pq, pi, peeked) = walk_peek_all(&f.queue, f.clock.now_ms(), 5, 64, &f.spiller);
-        let (eq, ei, want) = brute_force_peek(&f.queue, f.clock.now_ms(), 64, &f.spiller);
+        let (pq, pi, peeked) = walk_peek_all(&f.queue, f.clock.now_unix_ms(), 5, 64, &f.spiller);
+        let (eq, ei, want) = brute_force_peek(&f.queue, f.clock.now_unix_ms(), 64, &f.spiller);
         assert_eq!((pq, pi), (eq, ei));
         assert_eq!(peeked, want);
     }
@@ -307,7 +307,7 @@ fn queue_peek_scan_cap_and_frame_budget_stop_early_with_done_false() {
             None,
             200,
             64,
-            f.clock.now_ms(),
+            f.clock.now_unix_ms(),
             true,
             &f.spiller,
             MAX_DATA_FRAME_LEN as usize,
@@ -329,7 +329,7 @@ fn queue_peek_scan_cap_and_frame_budget_stop_early_with_done_false() {
             Some(0),
             200,
             64,
-            f.clock.now_ms(),
+            f.clock.now_unix_ms(),
             true,
             &f.spiller,
             MAX_DATA_FRAME_LEN as usize,
@@ -354,7 +354,7 @@ fn queue_peek_scan_cap_and_frame_budget_stop_early_with_done_false() {
             Some(0),
             200,
             64,
-            f.clock.now_ms(),
+            f.clock.now_unix_ms(),
             true,
             &f.spiller,
             100,
@@ -375,7 +375,7 @@ fn queue_peek_scan_cap_and_frame_budget_stop_early_with_done_false() {
             Some(0),
             200,
             64,
-            f.clock.now_ms(),
+            f.clock.now_unix_ms(),
             true,
             &f.spiller,
             40,
@@ -465,7 +465,7 @@ fn queue_peek_spilled_reads_range_only_and_zero_preview_reads_nothing() {
     // preview_bytes = 0 must not call get or get_range at all.
     let mut out = BinWriter::new();
     queue
-        .peek_into_writer(None, 10, 0, clock.now_ms(), true, &spiller, &mut out)
+        .peek_into_writer(None, 10, 0, clock.now_unix_ms(), true, &spiller, &mut out)
         .unwrap();
     let p0 = decode_peek_resp(out.as_slice());
     assert_eq!(p0.entries.len(), 1);
@@ -477,7 +477,7 @@ fn queue_peek_spilled_reads_range_only_and_zero_preview_reads_nothing() {
     // preview_bytes = 128 calls get_range once for 128 bytes, never full get.
     out.clear();
     queue
-        .peek_into_writer(None, 10, 128, clock.now_ms(), true, &spiller, &mut out)
+        .peek_into_writer(None, 10, 128, clock.now_unix_ms(), true, &spiller, &mut out)
         .unwrap();
     let p128 = decode_peek_resp(out.as_slice());
     assert_eq!(p128.entries[0].body_len, 8192);

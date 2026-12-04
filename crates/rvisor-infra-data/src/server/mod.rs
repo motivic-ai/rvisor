@@ -4,8 +4,8 @@
 mod conn;
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
@@ -90,38 +90,12 @@ impl fmt::Display for BoundAddress {
 /// Atomically write `addr` and a newline to `path` via temp file + `sync_all` + `rename`,
 /// cleaning up the temp file on any write, sync, or rename error.
 pub fn write_addr_file(path: &Path, addr: &dyn fmt::Display) -> Result<(), DataError> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let pid = std::process::id();
-    let tmp = loop {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".data-addr.tmp-{pid}-{n}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut f) => {
-                if let Err(e) = writeln!(f, "{addr}").and_then(|()| f.sync_all()) {
-                    drop(f);
-                    let _ = fs::remove_file(&candidate);
-                    return Err(DataError::Io(e.to_string()));
-                }
-                break candidate;
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(DataError::Io(e.to_string())),
-        }
-    };
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(DataError::Io(e.to_string()));
-    }
+    rvisor_common::fs::atomic_write_file(path, format!("{addr}\n").as_bytes())?;
     Ok(())
 }
 
@@ -688,43 +662,4 @@ fn close_listener(listener: Listener) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn leadership_transfer_budget_is_monotonic_and_leaves_shutdown_slack() {
-        assert_eq!(leadership_transfer_budget(None), Duration::from_millis(500));
-        assert_eq!(
-            leadership_transfer_budget(Some(Duration::ZERO)),
-            Duration::ZERO
-        );
-
-        let mut prev = Duration::ZERO;
-        for ms in 0..=1_000u64 {
-            let rem = Duration::from_millis(ms);
-            let b = leadership_transfer_budget(Some(rem));
-            assert!(
-                b >= prev,
-                "budget decreased at rem={ms}ms: prev={prev:?}, cur={b:?}"
-            );
-            assert!(b <= Duration::from_millis(500));
-            if ms > 0 {
-                assert!(b < rem, "budget {b:?} must leave slack below rem={rem:?}");
-            }
-            prev = b;
-        }
-        // Smooth across the 100 ms slack boundary (no cliff).
-        assert_eq!(
-            leadership_transfer_budget(Some(Duration::from_millis(100))),
-            Duration::from_millis(50)
-        );
-        assert_eq!(
-            leadership_transfer_budget(Some(Duration::from_millis(101))),
-            Duration::from_micros(50_500)
-        );
-        assert_eq!(
-            leadership_transfer_budget(Some(Duration::from_millis(600))),
-            Duration::from_millis(500)
-        );
-    }
-}
+mod tests;

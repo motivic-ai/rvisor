@@ -13,9 +13,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,28 +39,11 @@ use rvisor_infra_registry::{
 
 const BIG: usize = 128 * 1024;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-data-gc-{tag}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn join(&self, p: &str) -> PathBuf {
-        self.0.join(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-gc-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct DataProcess {
@@ -198,13 +180,13 @@ fn present(store: &LocalDirStore, id: &BlobId) -> bool {
 #[test]
 fn spilled_dict_value_survives_registry_sweeps_until_dropped_and_unreachable_service_fails_closed()
 {
-    let tmp = TempDir::new("sweep");
-    let blob_dir = tmp.join("blobs");
-    let state_dir = tmp.join("state");
+    let tmp = temp_dir("sweep");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("state");
     let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
     let clock = Arc::new(ManualClock::new(now_ms() + 10_000_000));
 
-    let mut data = DataProcess::spawn(&state_dir, &blob_dir, &tmp.join("data-1.addr"));
+    let mut data = DataProcess::spawn(&state_dir, &blob_dir, &tmp.path().join("data-1.addr"));
     let mut c = DataClient::connect_str(&data.addr).unwrap();
     let dict = durable_dict(&mut c, "d");
     let (v1, v2, v3) = (big(1), big(2), big(3));
@@ -218,7 +200,7 @@ fn spilled_dict_value_survives_registry_sweeps_until_dropped_and_unreachable_ser
     );
 
     let gc = collector(
-        &tmp.join("registry-1"),
+        &tmp.path().join("registry-1"),
         store.clone(),
         vec![data.addr.clone()],
         clock.clone(),
@@ -253,9 +235,9 @@ fn spilled_dict_value_survives_registry_sweeps_until_dropped_and_unreachable_ser
         "nothing deleted while the data service is down"
     );
 
-    let data = DataProcess::spawn(&state_dir, &blob_dir, &tmp.join("data-2.addr"));
+    let data = DataProcess::spawn(&state_dir, &blob_dir, &tmp.path().join("data-2.addr"));
     let gc = collector(
-        &tmp.join("registry-2"),
+        &tmp.path().join("registry-2"),
         store.clone(),
         vec![data.addr.clone()],
         clock,
@@ -368,8 +350,8 @@ impl BlobStore for HookStore {
 
 #[test]
 fn sweep_between_spill_and_reference_keeps_the_new_blob() {
-    let tmp = TempDir::new("race");
-    let disk = Arc::new(LocalDirStore::open(tmp.join("blobs")).unwrap());
+    let tmp = temp_dir("race");
+    let disk = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let clock = Arc::new(ManualClock::new(now_ms()));
     let hooked = Arc::new(HookStore {
         inner: Arc::clone(&disk),
@@ -378,7 +360,7 @@ fn sweep_between_spill_and_reference_keeps_the_new_blob() {
     let (_svc, srv) = in_process(hooked.clone(), 64 * 1024);
     let addr = srv.bound_addr().to_string();
     let gc = Arc::new(collector(
-        &tmp.join("registry"),
+        &tmp.path().join("registry"),
         disk.clone(),
         vec![addr.clone()],
         clock.clone(),
@@ -511,14 +493,14 @@ fn wait_applied(members: &[Member], index: u64) {
 
 #[test]
 fn raft_every_member_answers_and_a_lagging_member_keeps_its_blobs() {
-    let tmp = TempDir::new("raft");
-    let disk = Arc::new(LocalDirStore::open(tmp.join("blobs")).unwrap());
+    let tmp = temp_dir("raft");
+    let disk = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let clock = Arc::new(ManualClock::new(now_ms() + 10_000_000));
     let mut members = raft_group(disk.clone());
     let leader = wait_for_leader(&members);
     let follower = (leader + 1) % 3;
     let gc = collector(
-        &tmp.join("registry"),
+        &tmp.path().join("registry"),
         disk.clone(),
         members.iter().map(|m| m.addr.clone()).collect(),
         clock,

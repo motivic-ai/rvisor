@@ -49,7 +49,7 @@ impl DataService {
         // Validate token & unresolved state BEFORE spilling blob or mutating/waking waiters!
         fut.validate_resolve(write_token)?;
         let stored = self.spiller.store_slice(val_slice)?;
-        let resolved_at_ms = self.clock.now_ms();
+        let resolved_at_ms = self.clock.now_unix_ms();
 
         // Futures ALWAYS commit durably through WAL + quorum BEFORE mutating state or waking
         // `await` / `subscribe` waiters!

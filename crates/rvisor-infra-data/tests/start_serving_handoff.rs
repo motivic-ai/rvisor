@@ -3,11 +3,9 @@
 //! Issue #2416: enforce the `DataService::start_serving` handoff on direct frame dispatch
 //! and on `DataRpcHandler::new`, while keeping replay-only inspection working without writes.
 
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::rpc::{from_rpc_error, method_id};
@@ -19,29 +17,11 @@ use rvisor_infra_data::{
 use rvisor_protocol::LeaderTerm;
 use rvisor_rpc::{CallOptions, ClientConnectConfig, RvrpServer, RvrpServerConfig, SyncClientConn};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = env::temp_dir().join(format!(
-            "rvisor-data-start-serving-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).expect("create temp dir");
-        Self(p)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-start-serving-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Seed a local WAL with one ordinary session owning a durable counter set to `7`,
@@ -104,7 +84,7 @@ fn reopen_local(dir: &Path) -> (Arc<LocalWalDataLog>, DataService) {
 
 #[test]
 fn replay_only_inspection_works_without_start_serving_and_writes_nothing_to_wal() {
-    let dir = TempDir::new("replay-only");
+    let dir = temp_dir("replay-only");
     let oid = seed_wal_with_ordinary_session_counter(dir.path());
 
     let (log, svc) = reopen_local(dir.path());
@@ -137,7 +117,7 @@ fn replay_only_inspection_works_without_start_serving_and_writes_nothing_to_wal(
 
 #[test]
 fn direct_dispatch_refused_before_start_serving_and_sweeps_after() {
-    let dir = TempDir::new("direct-dispatch");
+    let dir = temp_dir("direct-dispatch");
     let oid = seed_wal_with_ordinary_session_counter(dir.path());
     let (_log, svc) = reopen_local(dir.path());
 
@@ -201,7 +181,7 @@ fn direct_dispatch_refused_before_start_serving_and_sweeps_after() {
 
 #[test]
 fn data_rpc_handler_new_runs_start_serving_and_sweeps_for_raw_rvrp_server() {
-    let dir = TempDir::new("raw-rvrp");
+    let dir = temp_dir("raw-rvrp");
     let oid = seed_wal_with_ordinary_session_counter(dir.path());
     let (_log, svc) = reopen_local(dir.path());
 
@@ -290,7 +270,7 @@ impl DataLog for FailingAppendLog {
 
 #[test]
 fn failed_start_serving_returns_err_from_handler_and_keeps_dispatch_refused() {
-    let dir = TempDir::new("fallible-handoff");
+    let dir = temp_dir("fallible-handoff");
     let oid = seed_wal_with_ordinary_session_counter(dir.path());
 
     let inner = Arc::new(

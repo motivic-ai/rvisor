@@ -33,12 +33,12 @@ struct CliNode {
 /// `@<addr-file>` peer specs.
 struct CliCluster {
     nodes: Vec<CliNode>,
-    _temp_dir: TempDirGuard,
+    _temp_dir: tempfile::TempDir,
 }
 
 impl CliCluster {
     fn start(label: &str) -> Self {
-        let temp_dir = TempDirGuard::new(label);
+        let temp_dir = temp_dir(label);
         let dir = temp_dir.path();
         let file = |id: u64, kind: &str| dir.join(format!("node-{id}.{kind}"));
         let ids = [1u64, 2, 3];

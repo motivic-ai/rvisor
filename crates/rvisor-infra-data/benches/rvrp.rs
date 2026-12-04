@@ -16,8 +16,6 @@ use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,25 +38,11 @@ const IO_BUF: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const TRIALS: usize = 6;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = env::temp_dir().join(format!(
-            "rvisor-rvrp-bench-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).expect("create temp dir");
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-rvrp-bench-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 // ---------------------------------------------------------------------------
@@ -291,9 +275,9 @@ impl Server {
     }
 }
 
-fn fdatasync_service(dir: &TempDir) -> DataService {
-    let log =
-        LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).expect("open wal");
+fn fdatasync_service(dir: &tempfile::TempDir) -> DataService {
+    let log = LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit)
+        .expect("open wal");
     DataService::open(
         DataServiceConfig::default(),
         Arc::new(log),
@@ -459,7 +443,7 @@ fn ring_append_pipe(proto: Proto) -> Res {
 }
 
 fn counter_add_durable(proto: Proto, conns: usize, pipe: usize, waves: usize) -> Res {
-    let dir = TempDir::new("wal");
+    let dir = temp_dir("wal");
     let server = Server::start(proto, fdatasync_service(&dir));
     let counter = create(server.connect().as_mut(), ObjectKind::Counter, "c");
     let mut req = BinWriter::new();

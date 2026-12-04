@@ -20,7 +20,6 @@ use rvisor_infra_svid::{DataGrantIssuer, DataGrantKeyPair, DataGrantVerifier};
 use rvisor_protocol::{Attempt, DataGrant, JobId, LeaderTerm, PlacementEpoch};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -33,28 +32,11 @@ const WAL_CMD_SESSION_HEARTBEAT: u8 = 22;
 const WAL_CMD_SESSION_CLOSE: u8 = 23;
 const WAL_CMD_SESSION_OPEN_FENCED: u8 = 24;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-data-slp2-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-slp2-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn connect_client(server: &DataServerHandle) -> DataClient {
@@ -177,7 +159,7 @@ impl ReplicatedScheduleLog {
 }
 
 impl Clock for ReplicatedScheduleLog {
-    fn now_ms(&self) -> u64 {
+    fn now_unix_ms(&self) -> u64 {
         self.clock_ms.load(Ordering::Acquire)
     }
 }
@@ -853,8 +835,8 @@ fn read_response_status(stream: &mut TcpStream) -> u16 {
 
 #[test]
 fn local_wal_burst_on_revoked_fenced_session_object_gets_not_found() {
-    let dir = TempDir::new("burst-revoked");
-    let wal_dir = &dir.path;
+    let dir = temp_dir("burst-revoked");
+    let wal_dir = dir.path();
     let clock = Arc::new(ManualClock::new(1_000));
     let mut created_oids = Vec::new();
 

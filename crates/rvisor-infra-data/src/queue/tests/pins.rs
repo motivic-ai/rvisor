@@ -17,15 +17,15 @@ fn a_refused_pinned_delivery_expires_at_release() {
         let dids = f.get(1);
         let pin = f.queue.peek_ack_seqs(&dids, &f.clock);
         assert_eq!(pin.seqs(), &[0]);
-        f.queue.give_back_refused(&dids, f.clock.now_ms());
+        f.queue.give_back_refused(&dids, f.clock.now_unix_ms());
         f.clock.advance_ms(50);
         if rewind {
             // A nack has already observed the later time.
-            f.queue.nack(&[], f.clock.now_ms());
+            f.queue.nack(&[], f.clock.now_unix_ms());
             f.clock.set_ms(1000);
         }
         drop(pin);
-        let stats = f.queue.stats(f.clock.now_ms());
+        let stats = f.queue.stats(f.clock.now_unix_ms());
         assert_eq!(
             (
                 stats.queued,
@@ -49,16 +49,16 @@ fn a_refused_pinned_delivery_follows_the_ack_outcome() {
         let dids = f.get(3);
         let pin = f.queue.peek_ack_seqs(&dids, &f.clock);
         assert_eq!(pin.seqs(), &[0, 1, 2]);
-        f.queue.give_back_refused(&dids[..2], f.clock.now_ms());
-        assert_eq!(f.queue.nack(&dids, f.clock.now_ms()), 0);
-        let held = f.queue.stats(f.clock.now_ms());
+        f.queue.give_back_refused(&dids[..2], f.clock.now_unix_ms());
+        assert_eq!(f.queue.nack(&dids, f.clock.now_unix_ms()), 0);
+        let held = f.queue.stats(f.clock.now_unix_ms());
         assert_eq!((held.queued, held.in_flight), (0, 3));
         if commit {
             assert_eq!(f.queue.commit_ack_dids_and_seqs(pin), 3);
         } else {
             drop(pin);
         }
-        let stats = f.queue.stats(f.clock.now_ms());
+        let stats = f.queue.stats(f.clock.now_unix_ms());
         if commit {
             assert_eq!(
                 (stats.in_flight, stats.total_acked, stats.total_redelivered),
@@ -95,7 +95,7 @@ fn replay_of_a_pinned_seq_unpins_it() {
         } else {
             f.queue.replay_ack_seqs(&[0]);
         }
-        let st = f.queue.stats(f.clock.now_ms());
+        let st = f.queue.stats(f.clock.now_unix_ms());
         assert_eq!(
             (st.queued, st.total_acked, st.total_expired),
             (1, u64::from(!expire), u64::from(expire))
@@ -104,7 +104,7 @@ fn replay_of_a_pinned_seq_unpins_it() {
         assert_eq!(got.len(), 1, "the live message behind it is delivered");
         assert_eq!(got[0].1, 1);
         drop(pin);
-        let st = f.queue.stats(f.clock.now_ms());
+        let st = f.queue.stats(f.clock.now_unix_ms());
         assert_eq!((st.queued, st.in_flight), (0, 0));
         assert!(f.get_decoded(1, true).is_empty());
     }
@@ -116,7 +116,7 @@ fn fast_path_peek_not_expired_by_stats_during_wal_commit() {
     let sm = Fixture::new(true, 0);
     let mut mono = MonotonicExpired::new();
 
-    let (seq0, exp0) = f.queue.reserve_put(1, 100, f.clock.now_ms());
+    let (seq0, exp0) = f.queue.reserve_put(1, 100, f.clock.now_unix_ms());
     f.queue
         .commit_put_batch(seq0, exp0, vec![StoredValue::from_slice(b"m0")], &f.clock);
     sm.queue
@@ -172,7 +172,7 @@ fn durable_ack_delivery_not_expired_when_lease_and_wait_elapse_during_wal_commit
     let sm = Fixture::new(false, 0);
     let mut mono = MonotonicExpired::new();
 
-    let (seq0, exp0) = f.queue.reserve_put(1, 100, f.clock.now_ms());
+    let (seq0, exp0) = f.queue.reserve_put(1, 100, f.clock.now_unix_ms());
     f.queue
         .commit_put_batch(seq0, exp0, vec![StoredValue::from_slice(b"m0")], &f.clock);
     sm.queue
@@ -232,7 +232,7 @@ fn durable_ack_racing_visibility_timeout_and_redelivery_keeps_leader_and_sm_iden
     let mut mono = MonotonicExpired::new();
 
     // 1. Put seq=0 with max_wait_ms=500 (expire_at_ms=1_500) on both leader and SM.
-    let (seq0, exp0) = f.queue.reserve_put(1, 500, f.clock.now_ms());
+    let (seq0, exp0) = f.queue.reserve_put(1, 500, f.clock.now_unix_ms());
     f.queue
         .commit_put_batch(seq0, exp0, vec![StoredValue::from_slice(b"m0")], &f.clock);
     sm.queue
@@ -268,7 +268,7 @@ fn durable_ack_racing_visibility_timeout_and_redelivery_keeps_leader_and_sm_iden
 
     // 6. At t=1_600, tick/expire and flush any pending expired seqs to both SM and leader.
     f.clock.set_ms(1_600);
-    f.queue.tick(f.clock.now_ms());
+    f.queue.tick(f.clock.now_unix_ms());
     let pending = f.queue.peek_pending_expired_seqs(10, &[]);
     if !pending.is_empty() {
         sm.queue.replay_expire_seqs(&pending);
@@ -307,7 +307,7 @@ fn explicit_nack_during_durable_ack_commit_is_skipped_and_keeps_leader_and_sm_co
         let sm = Fixture::new(false, 0);
         let mut mono = MonotonicExpired::new();
 
-        let (seq0, exp0) = f.queue.reserve_put(1, 500, f.clock.now_ms());
+        let (seq0, exp0) = f.queue.reserve_put(1, 500, f.clock.now_unix_ms());
         f.queue
             .commit_put_batch(seq0, exp0, vec![StoredValue::from_slice(b"m0")], &f.clock);
         sm.queue
@@ -321,7 +321,7 @@ fn explicit_nack_during_durable_ack_commit_is_skipped_and_keeps_leader_and_sm_co
 
         // Concurrent explicit nack while durable ack is committing.
         f.clock.set_ms(nack_time_ms);
-        let requeued = f.queue.nack(&[did], f.clock.now_ms());
+        let requeued = f.queue.nack(&[did], f.clock.now_unix_ms());
         assert_eq!(requeued, 0, "pinned delivery must not be nacked ({label})");
         let st_mid = mono.sample(&f);
         assert_eq!(
@@ -427,7 +427,7 @@ fn commit_ack_removes_acknowledged_seq_present_under_another_delivery_id() {
         QueueObject::commit_ack_dids_and_seqs_locked(&mut g, &[did1], &[0])
     };
     assert_eq!(acked, 1);
-    let st = f.queue.stats(f.clock.now_ms());
+    let st = f.queue.stats(f.clock.now_unix_ms());
     assert_eq!(
         (st.queued, st.in_flight, st.total_acked, st.total_expired),
         (0, 0, 1, 0)
@@ -440,24 +440,24 @@ fn replay_expire_seqs_deduplicates_pending_local_expiries_and_ignores_unknown_se
     let mut mono = MonotonicExpired::new();
     // Put seq=0 (long wait), seq=1 (short wait, middle -> stays tombstoned), seq=2 (short wait, drained after seq=0?),
     // and seq=3 (long wait).
-    let (s0, e0) = f.queue.reserve_put(1, 50, f.clock.now_ms());
+    let (s0, e0) = f.queue.reserve_put(1, 50, f.clock.now_unix_ms());
     f.queue.commit_put_batch(
         s0,
         e0,
         vec![StoredValue::from_slice(b"front-exp")],
         &f.clock,
     );
-    let (s1, e1) = f.queue.reserve_put(1, 10_000, f.clock.now_ms());
+    let (s1, e1) = f.queue.reserve_put(1, 10_000, f.clock.now_unix_ms());
     f.queue.commit_put_batch(
         s1,
         e1,
         vec![StoredValue::from_slice(b"live-head")],
         &f.clock,
     );
-    let (s2, e2) = f.queue.reserve_put(1, 50, f.clock.now_ms());
+    let (s2, e2) = f.queue.reserve_put(1, 50, f.clock.now_unix_ms());
     f.queue
         .commit_put_batch(s2, e2, vec![StoredValue::from_slice(b"mid-exp")], &f.clock);
-    let (s3, e3) = f.queue.reserve_put(1, 10_000, f.clock.now_ms());
+    let (s3, e3) = f.queue.reserve_put(1, 10_000, f.clock.now_unix_ms());
     f.queue.commit_put_batch(
         s3,
         e3,
@@ -541,7 +541,7 @@ fn closed_fast_path_peek_leaves_ready_items_unpinned() {
         .unwrap();
     assert!(pin.is_empty(), "selected {:?}", pin.seqs());
     assert!(out.as_slice().is_empty());
-    assert_eq!(f.queue.stats(f.clock.now_ms()).queued, 1);
+    assert_eq!(f.queue.stats(f.clock.now_unix_ms()).queued, 1);
 }
 
 #[test]
@@ -564,7 +564,7 @@ fn fast_path_peek_closed_during_spill_resolution_pins_nothing() {
     assert!(queue.is_closed());
     assert!(pin.is_empty(), "selected {:?}", pin.seqs());
     assert!(out.as_slice().is_empty());
-    assert_eq!(queue.stats(clock.now_ms()).queued, 1);
+    assert_eq!(queue.stats(clock.now_unix_ms()).queued, 1);
 }
 
 #[test]
@@ -578,9 +578,9 @@ fn fast_path_peek_rechecks_expiry_after_resolving_spilled_blobs() {
     let v1 = spiller.store_slice(&[b'B'; 32]).unwrap();
     assert!(v0.is_spilled() && v1.is_spilled());
 
-    let (s0, e0) = queue.reserve_put(1, 100, clock.now_ms()); // expires at 1_100
+    let (s0, e0) = queue.reserve_put(1, 100, clock.now_unix_ms()); // expires at 1_100
     queue.commit_put_batch(s0, e0, vec![v0], clock.as_ref());
-    let (s1, e1) = queue.reserve_put(1, 2_000, clock.now_ms()); // expires at 3_000
+    let (s1, e1) = queue.reserve_put(1, 2_000, clock.now_unix_ms()); // expires at 3_000
     queue.commit_put_batch(s1, e1, vec![v1], clock.as_ref());
 
     // At t=1_000 both are live, but resolving spilled blobs advances clock past 1_100.
@@ -602,12 +602,12 @@ fn fast_path_peek_rechecks_expiry_after_resolving_spilled_blobs() {
     r.finish().unwrap();
 
     queue.commit_fast_path_pop(pin);
-    let st = queue.stats(clock.now_ms());
+    let st = queue.stats(clock.now_unix_ms());
     assert_eq!((st.queued, st.total_acked, st.total_expired), (0, 1, 1));
 
     let leased = QueueObject::new(false, 500, 0);
     let payload = spiller.store_slice(&[b'C'; 32]).unwrap();
-    let (seq, expiry) = leased.reserve_put(1, 100, clock.now_ms());
+    let (seq, expiry) = leased.reserve_put(1, 100, clock.now_unix_ms());
     leased.commit_put_batch(seq, expiry, vec![payload], clock.as_ref());
     swept = false;
     out.clear();

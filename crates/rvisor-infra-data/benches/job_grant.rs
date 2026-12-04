@@ -33,7 +33,6 @@
 
 use std::hint::black_box;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -92,27 +91,11 @@ fn server_cfg(authority: &TwoLoopAuthority) -> Arc<ServerConfig> {
     .unwrap()
 }
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-data-bench-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).expect("create bench dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-bench-{tag}-"))
+        .tempdir()
+        .expect("create bench dir")
 }
 
 impl Node {
@@ -201,7 +184,7 @@ fn grant(sequence: u64, dict: u64, ring: u64, entries: usize) -> DataGrant {
         attempt: Attempt(1),
         epoch: PlacementEpoch(1),
         worker_id: 1,
-        not_after_unix_ms: SystemClock::new().now_ms() + 3_600_000,
+        not_after_unix_ms: SystemClock::new().now_unix_ms() + 3_600_000,
         ephemeral_kinds: 0,
         audience: AUDIENCE.into(),
         namespace: NS.into(),
@@ -262,7 +245,7 @@ fn part_a(n_rounds: usize) {
     let time = |grant: &JobGrant| {
         let began = Instant::now();
         for _ in 0..CHECKS_PER_ROUND {
-            let now = clock.now_ms();
+            let now = clock.now_unix_ms();
             black_box(
                 grant
                     .check_object(
@@ -281,7 +264,7 @@ fn part_a(n_rounds: usize) {
     let time_fenced = || {
         let began = Instant::now();
         for _ in 0..CHECKS_PER_ROUND {
-            let now = clock.now_ms();
+            let now = clock.now_unix_ms();
             black_box(black_box(&fenced).fence_moves().is_none());
             black_box(
                 fenced
@@ -300,7 +283,7 @@ fn part_a(n_rounds: usize) {
     let clock_only = || {
         let began = Instant::now();
         for _ in 0..CHECKS_PER_ROUND {
-            black_box(clock.now_ms());
+            black_box(clock.now_unix_ms());
         }
         began.elapsed().as_nanos() as f64 / CHECKS_PER_ROUND as f64
     };
@@ -458,9 +441,9 @@ fn part_d(n_rounds: usize) {
     println!(
         "(d) what the fence costs a presentation, local log with fdatasync, {JOBS_PER_ROUND} a round"
     );
-    let dir = TempDirGuard::new("job-grant");
+    let dir = temp_dir("job-grant");
     let node = Node::start_on(
-        LocalWalDataLog::open(&dir.path, DurabilityMode::WalFdatasyncGroupCommit)
+        LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit)
             .expect("open the bench log"),
     );
     let api_cfg = node.client_cfg(&SvidRole::api(REGION, "api-1"));
@@ -703,9 +686,9 @@ fn part_f_idle(n_rounds: usize) {
 /// A counter with a durable add always in flight: the read made at once after the raise, on
 /// it and, in the same position on every other handoff, on a counter nobody writes.
 fn part_f_written(n_rounds: usize) {
-    let dir = TempDirGuard::new("job-grant-handoff");
+    let dir = temp_dir("job-grant-handoff");
     let (svc, issuer) = handoff_service(
-        LocalWalDataLog::open(&dir.path, DurabilityMode::WalFdatasyncGroupCommit)
+        LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit)
             .expect("open the bench log"),
     );
     let (written, idle) = (counter(&svc, "f-written"), counter(&svc, "f-idle"));

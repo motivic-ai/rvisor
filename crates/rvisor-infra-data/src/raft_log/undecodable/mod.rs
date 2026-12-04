@@ -227,7 +227,7 @@ impl HookClock {
 }
 
 impl crate::util::Clock for HookClock {
-    fn now_ms(&self) -> u64 {
+    fn now_unix_ms(&self) -> u64 {
         let hook = self.on_now.lock().unwrap().take();
         if let Some(f) = hook {
             f();

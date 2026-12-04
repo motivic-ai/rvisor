@@ -52,7 +52,7 @@ fn review_raft_reopen_rejects_old_fenced_open_record() {
 
 #[test]
 fn review_cold_recovery_from_a_legacy_fenced_open_in_the_raft_wal() {
-    let dir = TempDirGuard::new("review-legacy-fenced-open");
+    let dir = temp_dir("review-legacy-fenced-open");
     let writer_bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
     let config = |addr| {
         let voters = ClusterConfig::voters_only(vec![(1, addr)]);
@@ -102,7 +102,7 @@ fn review_cold_recovery_from_a_legacy_fenced_open_in_the_raft_wal() {
 
 #[test]
 fn local_wal_open_reports_bad_index() {
-    let dir = TempDirGuard::new("bad-local-record");
+    let dir = temp_dir("bad-local-record");
     let open =
         || LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
     let wal = open();
@@ -128,8 +128,8 @@ fn append_create(wal: &LocalWalDataLog, id: u64, kind: ObjectKind) {
 fn replay_with_store_failure(
     kind: ObjectKind,
     prepare: impl FnOnce(&LocalWalDataLog, &mut BinWriter),
-) -> (TempDirGuard, DataService) {
-    let dir = TempDirGuard::new("wal-blob-error");
+) -> (tempfile::TempDir, DataService) {
+    let dir = temp_dir("wal-blob-error");
     let root = dir.path().join("blobs");
     let store = rvisor_blob::LocalDirStore::open(&root).unwrap();
     let wal = Arc::new(LocalWalDataLog::in_memory());
@@ -236,7 +236,7 @@ fn assert_malformed_record_undecodable_under_broken_store(
     expected_reason: &str,
     prepare: impl FnOnce(&mut BinWriter),
 ) {
-    let dir = TempDirGuard::new("wal-malformed-broken-store");
+    let dir = temp_dir("wal-malformed-broken-store");
     let root = dir.path().join("blobs");
     let store = rvisor_blob::LocalDirStore::open(&root).unwrap();
     let wal = Arc::new(LocalWalDataLog::in_memory());

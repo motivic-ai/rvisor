@@ -315,7 +315,7 @@ impl DataService {
                         Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                     }
                 }
-                let now_ms = self.clock.now_ms();
+                let now_ms = self.clock.now_unix_ms();
                 BurstPrepareResult::Pipelineable(PreparedBurstItem {
                     slot_idx,
                     entry,
@@ -353,7 +353,7 @@ impl DataService {
                 if !durable || entry.is_remote_global(&self.cfg.region_name) || keys.is_empty() {
                     return BurstPrepareResult::FallbackSync(frame);
                 }
-                let now_ms = self.clock.now_ms();
+                let now_ms = self.clock.now_unix_ms();
                 BurstPrepareResult::Pipelineable(PreparedBurstItem {
                     slot_idx,
                     entry,
@@ -684,7 +684,7 @@ impl DataService {
                             match queue.try_reserve_put(
                                 stored.len() as u64,
                                 max_wait_ms,
-                                self.clock.now_ms(),
+                                self.clock.now_unix_ms(),
                             ) {
                                 Err(e) => Err(e),
                                 Ok((first_seq, expire_at_ms)) => {

@@ -120,7 +120,7 @@ impl DataService {
                 let (first_seq, expire_at_ms) = match queue.try_reserve_put(
                     stored.len() as u64,
                     max_wait_ms,
-                    self.clock.now_ms(),
+                    self.clock.now_unix_ms(),
                 ) {
                     Ok(v) => v,
                     Err(err) => return (Err(err), recycled),
@@ -425,11 +425,11 @@ impl DataService {
         // newly hidden messages back rather than answering Timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
             if let Err(err) = self.confirm_local_answer(ctx.admitted_term, &Ok(()), *swept) {
-                queue.give_back_refused(&delivery_ids, self.clock.now_ms());
+                queue.give_back_refused(&delivery_ids, self.clock.now_unix_ms());
                 return Err(err);
             }
             if let Err(stop) = self.log.check_state() {
-                queue.give_back_refused(&delivery_ids, self.clock.now_ms());
+                queue.give_back_refused(&delivery_ids, self.clock.now_unix_ms());
                 ctx.completion_checked = true;
                 return Err(if *swept {
                     DataError::Timeout(format!("request may have swept expired entries: {stop}"))
@@ -563,7 +563,7 @@ impl DataService {
             unreachable!();
         };
         let requeued =
-            queue.nack_checked(self.mutation_check(caller), &dids, self.clock.now_ms())?;
+            queue.nack_checked(self.mutation_check(caller), &dids, self.clock.now_unix_ms())?;
         ctx.unlogged_effect = true;
         out.write_u32(requeued);
         Ok(())
@@ -598,7 +598,7 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let st = if follower_read {
             queue.stats_readonly(now_ms)
         } else {
@@ -646,7 +646,7 @@ impl DataService {
             after_seq,
             limit,
             preview_bytes,
-            self.clock.now_ms(),
+            self.clock.now_unix_ms(),
             !follower_read,
             &self.spiller,
             out,
