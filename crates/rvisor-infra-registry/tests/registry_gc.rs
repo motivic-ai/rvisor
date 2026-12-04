@@ -7,9 +7,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,35 +26,17 @@ use rvisor_infra_registry::{
     verify_reachable_closure,
 };
 use rvisor_protocol::JobId;
+use tempfile::TempDir;
 
 // -----------------------------------------------------------------------------
 // Test Isolation Helpers (unique temp dirs + child process drop guard)
 // -----------------------------------------------------------------------------
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-reg-test-{prefix}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn tempdir(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-reg-test-{prefix}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 struct ChildGuard {
@@ -276,9 +258,9 @@ impl BlobStore for ManualClockBlobStore {
 
 #[test]
 fn envelope_only_mark_multi_level_dags() {
-    let dir = TempDir::new("dag-mark");
+    let dir = tempdir("dag-mark");
     let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
-    let now = SystemClock::current_unix_ms();
+    let now = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(now));
     let registry = Arc::new(
         ManifestRegistry::open_with_clock(dir.path().join("state"), clock.clone())
@@ -411,9 +393,9 @@ fn envelope_only_mark_multi_level_dags() {
 
 #[test]
 fn root_coverage_templates_u8_snapshots_builds_jobs_volumes() {
-    let dir = TempDir::new("root-coverage");
+    let dir = tempdir("root-coverage");
     let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let registry = Arc::new(
         ManifestRegistry::open_with_clock(dir.path().join("state"), clock.clone())
@@ -680,9 +662,9 @@ fn root_coverage_templates_u8_snapshots_builds_jobs_volumes() {
 
 #[test]
 fn fail_closed_on_live_and_volume_root_errors() {
-    let dir = TempDir::new("fail-closed-roots");
+    let dir = tempdir("fail-closed-roots");
     let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
     let live_roots = Arc::new(InMemoryLiveRootSource::new());
@@ -741,9 +723,9 @@ fn fail_closed_on_live_and_volume_root_errors() {
 
 #[test]
 fn missing_and_corrupt_index_blobs_abort_or_report() {
-    let dir = TempDir::new("dangling-index");
+    let dir = tempdir("dangling-index");
     let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
     let live_roots = Arc::new(InMemoryLiveRootSource::new());
@@ -863,7 +845,7 @@ fn gc_config_validation_rejects_unsafe_windows() {
     valid.validate().expect("validate ok");
 
     // GarbageCollector::new also enforces validate() even if GcConfig was built via struct literal
-    let dir = TempDir::new("gc-cfg-reject");
+    let dir = tempdir("gc-cfg-reject");
     let store = Arc::new(LocalDirStore::open(dir.path()).expect("open store"));
     let clock = Arc::new(ManualClock::new(1000));
     let unsafe_cfg = GcConfig {
@@ -892,7 +874,7 @@ fn gc_config_validation_rejects_unsafe_windows() {
 
 #[test]
 fn freshness_uploader_dedupe_and_refresh() {
-    let dir = TempDir::new("uploader-freshness");
+    let dir = tempdir("uploader-freshness");
     let raw_store = Arc::new(LocalDirStore::open(dir.path()).expect("open store"));
     let clock = Arc::new(ManualClock::new(10_000));
     let store = ManualClockBlobStore::new(raw_store, clock.clone());
@@ -903,7 +885,7 @@ fn freshness_uploader_dedupe_and_refresh() {
 
     // 1. First upload -> Uploaded at t=10_000
     assert_eq!(
-        upload_with_dedupe(&store, &cache, &clock, &id, payload).expect("upload 1"),
+        upload_with_dedupe(&store, &cache, clock.as_ref(), &id, payload).expect("upload 1"),
         UploadOutcome::Uploaded
     );
     assert_eq!(cache.get(&id), Some(10_000));
@@ -911,7 +893,7 @@ fn freshness_uploader_dedupe_and_refresh() {
     // 2. At t=10_500 (age 500 < F=1000) -> CacheHit
     clock.set(10_500);
     assert_eq!(
-        upload_with_dedupe(&store, &cache, &clock, &id, payload).expect("upload 2"),
+        upload_with_dedupe(&store, &cache, clock.as_ref(), &id, payload).expect("upload 2"),
         UploadOutcome::CacheHit
     );
 
@@ -920,7 +902,7 @@ fn freshness_uploader_dedupe_and_refresh() {
     let cold_cache = FreshnessExistenceCache::new(1_000);
     clock.set(10_800);
     assert_eq!(
-        upload_with_dedupe(&store, &cold_cache, &clock, &id, payload).expect("upload 3"),
+        upload_with_dedupe(&store, &cold_cache, clock.as_ref(), &id, payload).expect("upload 3"),
         UploadOutcome::StoreHeadHit
     );
     assert_eq!(cold_cache.get(&id), Some(10_000));
@@ -928,7 +910,7 @@ fn freshness_uploader_dedupe_and_refresh() {
     // 4. At t=11_000 (age 1000 == F -> expired!) -> MUST rewrite via store.put and refresh timestamp!
     clock.set(11_000);
     assert_eq!(
-        upload_with_dedupe(&store, &cold_cache, &clock, &id, payload).expect("upload 4"),
+        upload_with_dedupe(&store, &cold_cache, clock.as_ref(), &id, payload).expect("upload 4"),
         UploadOutcome::Uploaded
     );
     assert_eq!(cold_cache.get(&id), Some(11_000));
@@ -949,7 +931,7 @@ fn freshness_uploader_dedupe_and_refresh() {
 
 #[test]
 fn dedupe_vs_gc_chaos_stress_short_lived_passes() {
-    let dir = TempDir::new("chaos-dedupe-gc");
+    let dir = tempdir("chaos-dedupe-gc");
     let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
     let clock = Arc::new(SystemClock);
     let registry = Arc::new(
@@ -1034,7 +1016,8 @@ fn dedupe_vs_gc_chaos_stress_short_lived_passes() {
                     rng ^= rng << 17;
                     let chunk = &pool[(rng as usize) % pool.len()];
                     let (id, outcome) =
-                        upload_data_with_dedupe(&*store, &cache, &clock, chunk).expect("upload");
+                        upload_data_with_dedupe(&*store, &cache, clock.as_ref(), chunk)
+                            .expect("upload");
                     match outcome {
                         UploadOutcome::CacheHit => {
                             cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -1051,9 +1034,13 @@ fn dedupe_vs_gc_chaos_stress_short_lived_passes() {
 
                 for dirty_i in 0..2u32 {
                     let payload = format!("ephemeral-w{worker_idx}-s{seq}-d{dirty_i}");
-                    let (id, _) =
-                        upload_data_with_dedupe(&*store, &cache, &clock, payload.as_bytes())
-                            .expect("upload dirty");
+                    let (id, _) = upload_data_with_dedupe(
+                        &*store,
+                        &cache,
+                        clock.as_ref(),
+                        payload.as_bytes(),
+                    )
+                    .expect("upload dirty");
                     uploads.fetch_add(1, Ordering::Relaxed);
                     data_refs.push(id);
                 }
@@ -1065,14 +1052,15 @@ fn dedupe_vs_gc_chaos_stress_short_lived_passes() {
                     format!("ext-{worker_idx}-{seq}").into_bytes(),
                 );
                 let (ext_id, _) =
-                    upload_index_with_dedupe(&*store, &cache, &clock, &ext_env).expect("ext");
+                    upload_index_with_dedupe(&*store, &cache, clock.as_ref(), &ext_env)
+                        .expect("ext");
                 let manifest_env = IndexEnvelope::new(
                     IndexKind::Manifest,
                     vec![ext_id],
                     format!("pass-{worker_idx}-{seq}").into_bytes(),
                 );
                 let (manifest_id, _) =
-                    upload_index_with_dedupe(&*store, &cache, &clock, &manifest_env)
+                    upload_index_with_dedupe(&*store, &cache, clock.as_ref(), &manifest_env)
                         .expect("manifest");
 
                 // Commit pass manifest to live job table (older pass becomes unreferenced garbage!)
@@ -1130,7 +1118,7 @@ fn dedupe_vs_gc_chaos_stress_short_lived_passes() {
                 total_version_races.fetch_add(report.skipped_version_race_count, Ordering::Relaxed);
 
                 // Audit every currently committed live job & retained snapshot root closure.
-                let mut roots = registry.collect_roots(SystemClock::current_unix_ms());
+                let mut roots = registry.collect_roots(SystemClock.now_unix_ms());
                 for (_, job_roots) in live_roots.snapshot_all() {
                     roots.extend(job_roots);
                 }
@@ -1168,7 +1156,7 @@ fn dedupe_vs_gc_chaos_stress_short_lived_passes() {
     total_deleted.fetch_add(final_report.deleted_count, Ordering::Relaxed);
 
     // Exhaustive final verification of every live job and every retained snapshot.
-    let mut final_roots = registry.collect_roots(SystemClock::current_unix_ms());
+    let mut final_roots = registry.collect_roots(SystemClock.now_unix_ms());
     for (_, job_roots) in live_roots.snapshot_all() {
         final_roots.extend(job_roots);
     }
@@ -1203,9 +1191,9 @@ fn dedupe_vs_gc_chaos_stress_short_lived_passes() {
 
 #[test]
 fn versioned_delete_race_preserves_rewritten_blob() {
-    let dir = TempDir::new("version-race");
+    let dir = tempdir("version-race");
     let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
     let live_roots = Arc::new(InMemoryLiveRootSource::new());
@@ -1250,10 +1238,10 @@ fn versioned_delete_race_preserves_rewritten_blob() {
 
 #[test]
 fn unversioned_store_reservation_protects_old_blob_and_serializes_delete() {
-    let dir = TempDir::new("unversioned-reservation");
+    let dir = tempdir("unversioned-reservation");
     let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
     let unversioned = Arc::new(UnversionedStore::new(raw_store.clone()));
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let registry = Arc::new(
         ManifestRegistry::open_with_clock(dir.path().join("state"), clock.clone())
@@ -1334,7 +1322,7 @@ fn unversioned_store_reservation_protects_old_blob_and_serializes_delete() {
 
 #[test]
 fn registry_persistence_survives_restart_and_detects_corruption() {
-    let dir = TempDir::new("persistence");
+    let dir = tempdir("persistence");
     let state_dir = dir.path().join("state");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
 
@@ -1509,7 +1497,7 @@ fn spawn_registry_binary(
 
 #[test]
 fn http_binary_black_box_lifecycle_and_gc() {
-    let dir = TempDir::new("http-blackbox");
+    let dir = tempdir("http-blackbox");
     let blob_dir = dir.path().join("blobs");
     let state_dir = dir.path().join("state");
     let addr_file_1 = dir.path().join("addr1.txt");
@@ -1639,7 +1627,7 @@ impl rvisor_infra_registry::LiveRootSource for ClockAdvancingLiveRootSource {
 
 #[test]
 fn grace_period_boundary_and_mark_start_before_root_scan() {
-    let dir = TempDir::new("grace-boundary");
+    let dir = tempdir("grace-boundary");
     let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
     let clock = Arc::new(ManualClock::new(10_000));
     let store = Arc::new(ManualClockBlobStore::new(raw_store, clock.clone()));
@@ -1688,9 +1676,9 @@ fn grace_period_boundary_and_mark_start_before_root_scan() {
 
 #[test]
 fn mark_handles_synthetic_cycles_and_verifies_tampered_index() {
-    let dir = TempDir::new("cycle-and-verify");
+    let dir = tempdir("cycle-and-verify");
     let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let registry = Arc::new(ManifestRegistry::in_memory(clock.clone()));
     let live_roots = Arc::new(InMemoryLiveRootSource::new());
@@ -1746,7 +1734,7 @@ fn mark_handles_synthetic_cycles_and_verifies_tampered_index() {
 
 #[test]
 fn unversioned_reservation_concurrent_stress() {
-    let dir = TempDir::new("unversioned-stress");
+    let dir = tempdir("unversioned-stress");
     let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
     let store = Arc::new(UnversionedStore::new(raw_store));
     let clock = Arc::new(SystemClock);
@@ -1885,7 +1873,7 @@ fn unversioned_reservation_concurrent_stress() {
 
 #[test]
 fn http_binary_error_codes_and_epoch_retirement() {
-    let dir = TempDir::new("http-errors");
+    let dir = tempdir("http-errors");
     let blob_dir = dir.path().join("blobs");
     let state_dir = dir.path().join("state");
     let addr_file = dir.path().join("addr.txt");
@@ -2049,9 +2037,9 @@ fn delete_if_unreserved_serializes_against_concurrent_reserve() {
 
 #[test]
 fn reservation_released_between_mark_and_sweep_protects_newly_committed_blob() {
-    let dir = TempDir::new("mark-release-race");
+    let dir = tempdir("mark-release-race");
     let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let timed_store = Arc::new(ManualClockBlobStore::new(raw_store, clock.clone()));
     let store = Arc::new(UnversionedStore::new(timed_store));
@@ -2107,9 +2095,9 @@ fn reservation_released_between_mark_and_sweep_protects_newly_committed_blob() {
 
 #[test]
 fn pre_upload_reservation_of_absent_blob_is_not_dangling_ref() {
-    let dir = TempDir::new("pre-upload-res");
+    let dir = tempdir("pre-upload-res");
     let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let timed_store = Arc::new(ManualClockBlobStore::new(raw_store, clock.clone()));
     let store = Arc::new(UnversionedStore::new(timed_store));
@@ -2238,9 +2226,9 @@ impl<S: BlobStore> BlobStore for DeleteHookStore<S> {
 /// interleavings (zero sleeps, barrier/channel synchronized).
 #[test]
 fn reservation_protocol_deterministic_interleavings() {
-    let dir = TempDir::new("det-interleavings");
+    let dir = tempdir("det-interleavings");
     let raw_store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open store"));
-    let t0 = SystemClock::current_unix_ms();
+    let t0 = SystemClock.now_unix_ms();
     let clock = Arc::new(ManualClock::new(t0));
     let timed_store = Arc::new(ManualClockBlobStore::new(raw_store, clock.clone()));
     let unv_store = Arc::new(UnversionedStore::new(timed_store));

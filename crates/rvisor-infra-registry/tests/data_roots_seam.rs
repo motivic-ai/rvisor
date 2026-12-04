@@ -9,7 +9,6 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,34 +29,16 @@ use rvisor_infra_svid::{
     PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TwoLoopAuthority,
     build_mtls_client_config, build_mtls_server_config, now_unix_secs,
 };
+use tempfile::TempDir;
 
 const SPILL_THRESHOLD: usize = 1024;
 const BIG_VALUE_LEN: usize = 4096;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-reg-data-roots-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn join(&self, p: &str) -> PathBuf {
-        self.0.join(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(tag: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-reg-data-roots-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -146,8 +127,8 @@ fn wait_addr_file(path: &Path) -> SocketAddr {
 
 #[test]
 fn data_service_live_root_source_unions_members_enforces_cap_and_fails_closed() {
-    let tmp = TempDir::new("union-cap");
-    let store = Arc::new(LocalDirStore::open(tmp.join("blobs")).unwrap());
+    let tmp = tempdir("union-cap");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let clock = Arc::new(ManualClock::new(now_ms() + 10_000_000));
 
     let (_svc1, srv1, addr1) = start_data_server(Arc::clone(&store) as Arc<dyn BlobStore>);
@@ -204,7 +185,8 @@ fn data_service_live_root_source_unions_members_enforces_cap_and_fails_closed() 
         Duration::from_secs(5),
         1,
     ));
-    let reg = Arc::new(ManifestRegistry::open_with_clock(tmp.join("reg"), clock.clone()).unwrap());
+    let reg =
+        Arc::new(ManifestRegistry::open_with_clock(tmp.path().join("reg"), clock.clone()).unwrap());
     let capped_gc = GarbageCollector::new(
         GcConfig::new(100, 100, 100, 1_000).unwrap(),
         Arc::clone(&reg),
@@ -268,10 +250,10 @@ fn data_service_live_root_source_unions_members_enforces_cap_and_fails_closed() 
 
 #[test]
 fn registry_daemon_data_addr_and_max_data_roots_cli() {
-    let tmp = TempDir::new("daemon-cli");
-    let blob_dir = tmp.join("blobs");
-    let state_dir = tmp.join("state");
-    let addr_file = tmp.join("registry.addr");
+    let tmp = tempdir("daemon-cli");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("registry.addr");
     let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
 
     let (_svc1, srv1, addr1) = start_data_server(Arc::clone(&store) as Arc<dyn BlobStore>);
@@ -557,8 +539,8 @@ fn data_service_live_root_source_mtls_enforces_shard_and_preserves_spilled_blobs
         )
         .expect("issue wrong-region leaf");
 
-    let tmp = TempDir::new("mtls-roots");
-    let store = Arc::new(LocalDirStore::open(tmp.join("blobs")).unwrap());
+    let tmp = tempdir("mtls-roots");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let (_svc_ok, srv_ok, addr_ok) = start_mtls_data_server(
         Arc::clone(&store) as Arc<dyn BlobStore>,
         &data_leaf,
@@ -613,7 +595,8 @@ fn data_service_live_root_source_mtls_enforces_shard_and_preserves_spilled_blobs
 
     let clock = Arc::new(ManualClock::new(now_ms() + 10_000_000));
     let reg = Arc::new(
-        ManifestRegistry::open_with_clock(tmp.join("state"), Arc::clone(&clock) as Arc<_>).unwrap(),
+        ManifestRegistry::open_with_clock(tmp.path().join("state"), Arc::clone(&clock) as Arc<_>)
+            .unwrap(),
     );
     let gc = GarbageCollector::new(
         GcConfig::default(),
@@ -767,11 +750,11 @@ fn registry_daemon_data_addr_mtls_cli_end_to_end() {
         )
         .expect("issue worker leaf");
 
-    let tmp = TempDir::new("daemon-data-mtls");
-    let blob_dir = tmp.join("blobs");
-    let state_dir = tmp.join("state");
-    let addr_file = tmp.join("registry.addr");
-    let pem_dir = tmp.join("pems");
+    let tmp = tempdir("daemon-data-mtls");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("registry.addr");
+    let pem_dir = tmp.path().join("pems");
     fs::create_dir_all(&pem_dir).unwrap();
     let (reg_cert, reg_key, reg_bundle) =
         write_svid_pems(&pem_dir, "registry", &reg_leaf, &bundle_ders);

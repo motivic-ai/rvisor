@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use fork_tree_gc::{TempDir, fill_bytes};
+use fork_tree_gc::{fill_bytes, tempdir};
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_BLOB_CAP, ExtentTree,
     FamilyArenaStore, IndexEnvelope, IndexKind, LocalDirStore, SnapshotKind, SnapshotManifest,
@@ -229,7 +229,7 @@ fn bench_5_fork_tree_three_way_gc_comparison() {
     for _ in 0..runs {
         // --- WAY 1: Global GarbageCollector (grace + lease roots) ---
         {
-            let tmp = TempDir::new("w1");
+            let tmp = tempdir("w1");
             let raw_store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
             let (counting, meta_bytes, _) = MetaCountingStore::new(raw_store);
             let store = Arc::new(counting);
@@ -327,7 +327,7 @@ fn bench_5_fork_tree_three_way_gc_comparison() {
 
         // --- WAY 2: Global StagingGarbageCollector (local atomic rename) ---
         {
-            let tmp = TempDir::new("w2");
+            let tmp = tempdir("w2");
             let main_raw = Arc::new(LocalDirStore::open(tmp.path().join("main")).unwrap());
             let stg_raw = Arc::new(LocalDirStore::open(tmp.path().join("staging")).unwrap());
             let now = std::time::SystemTime::now()
@@ -431,7 +431,7 @@ fn bench_5_fork_tree_three_way_gc_comparison() {
 
         // --- WAY 3A & 3B: Family-Arena Prefix Deletion + Intra-Family Scoped Sweep ---
         for use_staging_in_survivors in [false, true] {
-            let tmp = TempDir::new("w3");
+            let tmp = tempdir("w3");
             let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
             let shared = arena.shared_store();
             let now = std::time::SystemTime::now()

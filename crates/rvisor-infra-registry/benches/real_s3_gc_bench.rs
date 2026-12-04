@@ -54,10 +54,11 @@ use rvisor_blob::{
     S3RequestCounter, S3RequestCounts, S3Store, hash_data,
 };
 use rvisor_infra_registry::{
-    FreshnessExistenceCache, GarbageCollector, GcConfig, InMemoryLiveRootSource,
+    Clock, FreshnessExistenceCache, GarbageCollector, GcConfig, InMemoryLiveRootSource,
     InMemoryVolumeRootSource, ManifestRegistry, ManualClock, S3StagingTier, StagingBlobStore,
     StagingGarbageCollector, StagingGcConfig, StoreStagingTier, SystemClock, upload_with_dedupe,
 };
+use tempfile::TempDir;
 
 const RUSTFS_IMAGE: &str = "rustfs/rustfs:latest";
 const ACCESS_KEY: &str = "benchak123";
@@ -68,30 +69,11 @@ const REGION: &str = "us-east-1";
 // Isolation, Subprocess Timeout & Ephemeral RustFS Docker Harness
 // -----------------------------------------------------------------------------
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-s3-bench-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn tempdir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-s3-bench-{label}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 fn run_cmd_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<Output, String> {
@@ -351,7 +333,7 @@ impl RustFsContainer {
         let pid = std::process::id();
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let cname = format!("rvisor-s3-bench-{label}-{pid}-{seq}");
-        let temp_dir = TempDir::new(&format!("rustfs-{label}"));
+        let temp_dir = tempdir(&format!("rustfs-{label}"));
         let data_dir = temp_dir.path().join("data");
         let logs_dir = temp_dir.path().join("logs");
         fs::create_dir_all(&data_dir).expect("create data dir");
@@ -929,7 +911,7 @@ fn bench_1_real_s3_vs_mock_sweep_cost() {
                         transport.set_rtt_us(0);
                         setup_bucket(&s3, versioned);
                         let manifest = populate_live_and_dead_parallel(&s3, live_set, dead_set);
-                        let now = SystemClock::current_unix_ms() + 100_000;
+                        let now = SystemClock.now_unix_ms() + 100_000;
                         let clock = Arc::new(ManualClock::new(now));
                         let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
                         reg.register_template("t", manifest, 1).unwrap();
@@ -990,7 +972,7 @@ fn bench_1_real_s3_vs_mock_sweep_cost() {
                             setup_bucket(&s3_m, versioned);
                             let manifest =
                                 populate_live_and_dead_parallel(&s3_m, live_set, dead_set);
-                            let now = SystemClock::current_unix_ms() + 100_000;
+                            let now = SystemClock.now_unix_ms() + 100_000;
                             let clock = Arc::new(ManualClock::new(now));
                             let tier: Arc<dyn rvisor_infra_registry::StagingTier> =
                                 if use_copy_object {
@@ -2557,7 +2539,7 @@ fn run_column(
     for r in 0..runs {
         let s3 = t.store(true, &format!("{run}/gc-{r}"))?;
         let manifest = setup.timed(c, || put_gc_blobs(&s3, live, dead))?;
-        let clock = Arc::new(ManualClock::new(SystemClock::current_unix_ms() + 100_000));
+        let clock = Arc::new(ManualClock::new(SystemClock.now_unix_ms() + 100_000));
         let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
         reg.register_template("t", manifest, 1)
             .map_err(scrub_registry)?;
@@ -2587,7 +2569,7 @@ fn run_column(
         let main = t.store(false, &format!("{run}/stg-{r}/main"))?;
         let staging = t.store(false, &format!("{run}/stg-{r}/staging"))?;
         let manifest = setup.timed(c, || put_gc_blobs(&main, live, dead))?;
-        let clock = Arc::new(ManualClock::new(SystemClock::current_unix_ms() + 100_000));
+        let clock = Arc::new(ManualClock::new(SystemClock.now_unix_ms() + 100_000));
         let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
         reg.register_template("t", manifest, 1)
             .map_err(scrub_registry)?;

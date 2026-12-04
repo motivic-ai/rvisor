@@ -7,10 +7,9 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,30 +31,13 @@ use rvisor_protocol::{
     JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, LeaderTerm, PlacementEpoch,
     PlacementRecord, PreemptionOutcome, RECORD_VERSION,
 };
+use tempfile::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-reg-log-seam-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-reg-log-seam-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -127,7 +109,7 @@ fn http_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16,
 
 #[test]
 fn shard_log_and_log_client_protect_live_cold_boot_graph_and_fail_closed() {
-    let tmp = TempDir::new("graph");
+    let tmp = tempdir("graph");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let reg_dir = tmp.path().join("registry");
 
@@ -266,7 +248,7 @@ fn shard_log_and_log_client_protect_live_cold_boot_graph_and_fail_closed() {
 
 #[test]
 fn real_registry_binary_stays_alive_on_null_stdin_and_queries_log_addr() {
-    let tmp = TempDir::new("bin");
+    let tmp = tempdir("bin");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("state");
     let addr_file = tmp.path().join("registry.addr");
@@ -407,7 +389,7 @@ fn put_snapshot_closure(
 /// plus the GC grace period (while failing closed if the log shard is unreachable).
 #[test]
 fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_removal() {
-    let tmp = TempDir::new("snap-roots-402");
+    let tmp = tempdir("snap-roots-402");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let reg_dir = tmp.path().join("registry");
 
@@ -690,7 +672,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
 /// once `remove_manifest_owner` drops the owner record.
 #[test]
 fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
-    let tmp = TempDir::new("bin-snap-402");
+    let tmp = tempdir("bin-snap-402");
     let blob_dir = tmp.path().join("blobs");
     let state_dir = tmp.path().join("state");
     let addr_file = tmp.path().join("registry.addr");
@@ -1048,7 +1030,7 @@ fn image_build_resume_req(
 /// and collect while an unreferenced blob of the same age (and the exited build's spec) is swept.
 #[test]
 fn finished_image_build_receipt_graph_survives_gc_via_shard_log() {
-    let tmp = TempDir::new("build-receipt-shard-1477");
+    let tmp = tempdir("build-receipt-shard-1477");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let reg_dir = tmp.path().join("registry");
 
@@ -1150,7 +1132,7 @@ fn finished_image_build_receipt_graph_survives_gc_via_shard_log() {
 /// entire receipt graph from GC.
 #[test]
 fn result_root_alone_without_manifest_or_spec_survives_gc() {
-    let tmp = TempDir::new("result-alone-1477");
+    let tmp = tempdir("result-alone-1477");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let reg_dir = tmp.path().join("registry");
 
@@ -1238,7 +1220,7 @@ fn result_root_alone_without_manifest_or_spec_survives_gc() {
 /// exit is a stop, the only exit the log resumes.
 #[test]
 fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
-    let tmp = TempDir::new("result-rpc-1477");
+    let tmp = tempdir("result-rpc-1477");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let reg_dir = tmp.path().join("registry");
 
@@ -1486,7 +1468,7 @@ fn log_client_live_root_source_mtls_preserves_live_job_roots_and_reuses_connecti
     let shard_name = "shard-0";
     let now = now_unix_secs();
 
-    let tmp = TempDir::new("mtls-live-roots");
+    let tmp = tempdir("mtls-live-roots");
     let auth = TwoLoopAuthority::new(
         trust_domain,
         now,
@@ -1634,7 +1616,7 @@ fn log_client_live_root_source_mtls_fail_closed_rejections() {
     let region = "us-east-1";
     let now = now_unix_secs();
 
-    let tmp = TempDir::new("mtls-fail-closed");
+    let tmp = tempdir("mtls-fail-closed");
     let auth = TwoLoopAuthority::new(
         trust_domain,
         now,

@@ -13,7 +13,7 @@ mod fork_tree_gc;
 
 use std::sync::Arc;
 
-use fork_tree_gc::{TempDir, fill_bytes};
+use fork_tree_gc::{fill_bytes, tempdir};
 use rvisor_blob::{
     BlobId, BlobStore, DEFAULT_BLOB_CAP, ExtentTree, FamilyArenaStore, IndexEnvelope, IndexKind,
     LocalDirStore, SnapshotKind, SnapshotManifest, SnapshotMode, SnapshotParts,
@@ -25,7 +25,7 @@ use rvisor_infra_registry::{
 
 #[test]
 fn fork_tree_family_prefix_and_intra_family_staging_preserve_all_surviving_forks() {
-    let tmp = TempDir::new("correctness");
+    let tmp = tempdir("correctness");
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let shared = arena.shared_store();
     let clock = Arc::new(ManualClock::new(10_000));
@@ -224,7 +224,7 @@ fn fork_tree_family_prefix_and_intra_family_staging_preserve_all_surviving_forks
 
 #[test]
 fn family_registry_and_collector_safety_invariants() {
-    let tmp = TempDir::new("safety");
+    let tmp = tempdir("safety");
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let shared = arena.shared_store();
     let clock = Arc::new(ManualClock::new(10_000));

@@ -59,7 +59,6 @@ use crate::family::{FamilyCollector, FamilyRegistry};
 use crate::gc::GarbageCollector;
 use crate::region::RegionReplicationController;
 use crate::registry::ManifestRegistry;
-use crate::state::write_atomic_synced;
 
 pub use auth::authorize_request;
 pub use client::{MtlsHttpResponse, RegistryMtlsClient, send_mtls_http_request};
@@ -486,7 +485,8 @@ impl RegistryHttpServer {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        write_atomic_synced(parent, path, format!("{addr}\n").as_bytes())
+        rvisor_common::fs::write_addr_file(path, addr)?;
+        Ok(())
     }
 
     /// Accept connections and serve HTTP/1.1 requests until the process exits or listener errors.

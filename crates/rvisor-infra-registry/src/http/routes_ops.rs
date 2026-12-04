@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use rvisor_blob::{EvacuationConfig, EvacuationReport};
+use rvisor_common::json::Value as JsonValue;
 
 use crate::family::{FamilyCollector, FamilyGcReport};
 use crate::gc::GcReport;
@@ -11,8 +12,8 @@ use crate::region::{
 };
 
 use super::wire::{
-    JsonVal, format_string_array_json, is_valid_segment, json_escape, map_registry_error,
-    parse_json_object, reject_unknown_json_keys,
+    format_string_array_json, is_valid_segment, json_escape, map_registry_error, parse_json_object,
+    reject_unknown_json_keys,
 };
 use super::{HttpResponse, RegistryHttpHandler};
 
@@ -119,7 +120,7 @@ impl RegistryHttpHandler {
             return resp;
         }
         let state_str = match obj.get("state") {
-            Some(JsonVal::Str(s)) => s.as_str(),
+            Some(JsonValue::String(s)) => s.as_str(),
             Some(_) => {
                 return HttpResponse::json_error(
                     400,
@@ -168,7 +169,7 @@ impl RegistryHttpHandler {
             return resp;
         }
         let target_region = match obj.get("target_region") {
-            Some(JsonVal::Str(s)) => s.as_str(),
+            Some(JsonValue::String(s)) => s.as_str(),
             Some(_) => {
                 return HttpResponse::json_error(
                     400,
@@ -188,8 +189,17 @@ impl RegistryHttpHandler {
         let mut cfg = EvacuationConfig::default();
         if let Some(val) = obj.get("max_passes") {
             match val {
-                JsonVal::Num(n) => {
-                    let passes = match u32::try_from(*n).ok().and_then(|v| usize::try_from(v).ok())
+                JsonValue::Number(n) => {
+                    let Some(raw) = n.as_u64() else {
+                        return HttpResponse::json_error(
+                            400,
+                            "Bad Request",
+                            "field 'max_passes' must be an unsigned integer",
+                        );
+                    };
+                    let passes = match u32::try_from(raw)
+                        .ok()
+                        .and_then(|v| usize::try_from(v).ok())
                     {
                         Some(v) => v,
                         None => {
@@ -202,7 +212,7 @@ impl RegistryHttpHandler {
                     };
                     cfg.max_passes = passes;
                 }
-                JsonVal::Null => {}
+                JsonValue::Null => {}
                 _ => {
                     return HttpResponse::json_error(
                         400,
@@ -214,8 +224,15 @@ impl RegistryHttpHandler {
         }
         if let Some(val) = obj.get("max_blobs") {
             match val {
-                JsonVal::Num(n) => {
-                    let blobs = match usize::try_from(*n) {
+                JsonValue::Number(n) => {
+                    let Some(raw) = n.as_u64() else {
+                        return HttpResponse::json_error(
+                            400,
+                            "Bad Request",
+                            "field 'max_blobs' must be an unsigned integer",
+                        );
+                    };
+                    let blobs = match usize::try_from(raw) {
                         Ok(v) => v,
                         Err(_) => {
                             return HttpResponse::json_error(
@@ -227,7 +244,7 @@ impl RegistryHttpHandler {
                     };
                     cfg.max_closure_blobs = blobs;
                 }
-                JsonVal::Null => {}
+                JsonValue::Null => {}
                 _ => {
                     return HttpResponse::json_error(
                         400,
@@ -239,8 +256,15 @@ impl RegistryHttpHandler {
         }
         if let Some(val) = obj.get("max_closure_depth") {
             match val {
-                JsonVal::Num(n) => {
-                    let depth = match usize::try_from(*n) {
+                JsonValue::Number(n) => {
+                    let Some(raw) = n.as_u64() else {
+                        return HttpResponse::json_error(
+                            400,
+                            "Bad Request",
+                            "field 'max_closure_depth' must be an unsigned integer",
+                        );
+                    };
+                    let depth = match usize::try_from(raw) {
                         Ok(v) => v,
                         Err(_) => {
                             return HttpResponse::json_error(
@@ -252,7 +276,7 @@ impl RegistryHttpHandler {
                     };
                     cfg.max_closure_depth = depth;
                 }
-                JsonVal::Null => {}
+                JsonValue::Null => {}
                 _ => {
                     return HttpResponse::json_error(
                         400,

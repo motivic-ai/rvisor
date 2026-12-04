@@ -268,14 +268,14 @@ impl ManifestRegistry {
     }
 
     // -------------------------------------------------------------------------
-    // Templates & U8 schema-epoch upgrade mapping
+    // Templates & schema-epoch upgrade mapping
     // -------------------------------------------------------------------------
 
     /// Register a new template or update an existing template to `(manifest, schema_epoch)`.
     ///
     /// If the template already exists at a different `schema_epoch`, the previous
     /// `(old_epoch, old_manifest)` is preserved in `pinned_manifests` until explicitly
-    /// retired (U8).
+    /// retired.
     pub fn register_template(
         &self,
         name: impl Into<String>,
@@ -318,7 +318,7 @@ impl ManifestRegistry {
         })
     }
 
-    /// Record an upgraded schema-epoch manifest for an existing template (U8), promoting
+    /// Record an upgraded schema-epoch manifest for an existing template, promoting
     /// `(new_schema_epoch, new_manifest)` to `current_manifest` while keeping the prior
     /// `(old_epoch, old_manifest)` pinned until retired.
     pub fn upgrade_template(
@@ -419,7 +419,7 @@ impl ManifestRegistry {
         state.templates.get(name).cloned()
     }
 
-    /// Resolve a template's manifest for a specific `schema_epoch` (U8 mapping).
+    /// Resolve a template's manifest for a specific `schema_epoch`.
     pub fn resolve_template_for_epoch(&self, name: &str, schema_epoch: u32) -> Option<BlobId> {
         let inner = self.lock_inner();
         let state = &inner.state;
@@ -430,7 +430,7 @@ impl ManifestRegistry {
     }
 
     /// Resolve the best template manifest compatible with a registered warden build's
-    /// `[min_schema_epoch, max_schema_epoch]` window (U8).
+    /// `[min_schema_epoch, max_schema_epoch]` window.
     pub fn resolve_template_for_build(
         &self,
         template_name: &str,

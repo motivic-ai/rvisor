@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,30 +27,13 @@ use rvisor_infra_registry::{
     StagingGcConfig, StagingTier, SweepGate, VolumeRootSource, VolumeRoots,
     verify_reachable_closure,
 };
+use tempfile::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-reg-evac-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-reg-evac-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn now_unix_ms() -> u64 {
@@ -172,7 +155,7 @@ impl StepGate {
 
 #[test]
 fn replication_status_and_region_state_transitions_via_http() {
-    let tmp = TempDir::new("status-state");
+    let tmp = tempdir("status-state");
     let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
     let peer_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
 
@@ -415,7 +398,7 @@ impl LiveRootSource for ChurnLiveRootSource {
 
 #[test]
 fn planned_region_evacuation_copies_all_live_root_closures_and_converges_under_churn() {
-    let tmp = TempDir::new("evac-churn");
+    let tmp = tempdir("evac-churn");
     let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
     let peer_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
 
@@ -648,7 +631,7 @@ impl BlobStore for BlockingListStore {
 
 #[test]
 fn sweep_pause_guard_blocks_gc_during_evacuation_and_waits_for_active_sweep() {
-    let tmp = TempDir::new("sweep-pause");
+    let tmp = tempdir("sweep-pause");
     let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
     let peer_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arenas")).unwrap());
@@ -906,7 +889,7 @@ impl LiveRootSource for FailingLiveRootSource {
 
 #[test]
 fn evacuation_fail_closed_validation() {
-    let tmp = TempDir::new("evac-validation");
+    let tmp = tempdir("evac-validation");
     let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
     let peer_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
 
@@ -1110,7 +1093,7 @@ fn wait_for_addr_file(path: &Path, child: &mut ChildGuard) -> SocketAddr {
 
 #[test]
 fn registry_binary_serves_replication_status_state_and_evacuation() {
-    let tmp = TempDir::new("daemon-evac");
+    let tmp = tempdir("daemon-evac");
     let local_dir_path = tmp.path().join("us-east-1");
     let peer_dir_path = tmp.path().join("us-west-2");
     let state_dir_path = tmp.path().join("state");
@@ -1233,7 +1216,7 @@ fn registry_binary_serves_replication_status_state_and_evacuation() {
 
 #[test]
 fn family_arena_scoped_snapshot_evacuates_shared_descendants_without_not_found() {
-    let tmp = TempDir::new("evac-family-arena");
+    let tmp = tempdir("evac-family-arena");
     let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
     let peer_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arenas")).unwrap());
@@ -1397,7 +1380,7 @@ impl LiveRootSource for MidEvacUploadRootSource {
 
 #[test]
 fn unuploaded_reservation_does_not_abort_evacuation_and_mid_evac_upload_is_copied() {
-    let tmp = TempDir::new("evac-reservations");
+    let tmp = tempdir("evac-reservations");
     let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
     let peer_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
 
@@ -1493,7 +1476,7 @@ fn unuploaded_reservation_does_not_abort_evacuation_and_mid_evac_upload_is_copie
 
 #[test]
 fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_return_400() {
-    let tmp = TempDir::new("evac-peer-regions");
+    let tmp = tempdir("evac-peer-regions");
     let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
     let peer_b_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
 
@@ -1632,7 +1615,7 @@ fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_retur
 
 #[test]
 fn staging_garbage_collector_respects_sweep_gate() {
-    let tmp = TempDir::new("staging-sweep-gate");
+    let tmp = tempdir("staging-sweep-gate");
     let main_store = Arc::new(LocalDirStore::open(tmp.path().join("main")).unwrap());
     let staging_store = Arc::new(LocalDirStore::open(tmp.path().join("staging")).unwrap());
     let tier = Arc::new(LocalStagingTier::new(main_store, staging_store));

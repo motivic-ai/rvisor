@@ -2,12 +2,11 @@
 
 //! End-to-end mTLS 1.3 X.509-SVID integration tests for `RegistryHttpServer`.
 
-use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls_pki_types::ServerName;
@@ -26,36 +25,16 @@ use rvisor_infra_svid::{
     TwoLoopAuthority, build_mtls_client_config, build_mtls_server_config, extract_peer_svid,
     now_unix_secs,
 };
+use tempfile::TempDir;
 
 const TRUST_DOMAIN: &str = "rvisor.test";
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-registry-mtls-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn tempdir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-registry-mtls-{label}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 fn now_unix_ms() -> u64 {
@@ -113,7 +92,7 @@ fn spawn_mtls_registry(
 
 #[test]
 fn registry_mtls_handshake_and_http_routes() {
-    let dir = TempDir::new("handshake-routes");
+    let dir = tempdir("handshake-routes");
     let now = now_unix_secs();
     let authority = TwoLoopAuthority::new(
         TRUST_DOMAIN,
@@ -210,7 +189,7 @@ fn registry_mtls_handshake_and_http_routes() {
 
 #[test]
 fn registry_mtls_rejects_unauthorized_peer_untrusted_ca_and_plaintext() {
-    let dir = TempDir::new("reject-unauthorized");
+    let dir = tempdir("reject-unauthorized");
     let now = now_unix_secs();
     let authority = TwoLoopAuthority::new(
         TRUST_DOMAIN,
@@ -330,7 +309,7 @@ fn registry_mtls_rejects_unauthorized_peer_untrusted_ca_and_plaintext() {
 
 #[test]
 fn registry_mtls_zero_downtime_leaf_and_ca_rotation() {
-    let dir = TempDir::new("zero-downtime-rotation");
+    let dir = tempdir("zero-downtime-rotation");
     let now = now_unix_secs();
     let mut authority = TwoLoopAuthority::new(
         TRUST_DOMAIN,
@@ -598,7 +577,7 @@ fn registry_mtls_client_bounds_trickling_and_eof_peers() {
 
 #[test]
 fn registry_mtls_enforces_per_endpoint_rbac_across_roles() {
-    let dir = TempDir::new("mtls-rbac");
+    let dir = tempdir("mtls-rbac");
     let now = now_unix_secs();
     let authority = TwoLoopAuthority::new(
         TRUST_DOMAIN,

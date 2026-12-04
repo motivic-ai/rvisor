@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,28 +29,13 @@ use rvisor_infra_volume::{
     VolumeServerHandle, VolumeService, VolumeServiceConfig,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
+use tempfile::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("rv-vr-{tag}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn join(&self, p: &str) -> PathBuf {
-        self.0.join(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(tag: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rv-vr-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -221,19 +206,19 @@ fn wait_addr_file(path: &Path) -> SocketAddr {
 
 #[test]
 fn volume_service_root_source_protects_extents_snapshots_and_unflushed_tails_over_tcp_and_unix() {
-    let tmp = TempDir::new("e2e-tcp-unix");
-    let store = Arc::new(LocalDirStore::open(tmp.join("blobs")).unwrap());
+    let tmp = tempdir("e2e-tcp-unix");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let clock = Arc::new(ManualClock::new(now_ms() + 10_000_000));
 
     // Server 1 on TCP, Server 2 on Unix domain socket.
     let (svc1, srv1, addr1) = start_volume_server(
-        tmp.join("wal1"),
+        tmp.path().join("wal1"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         ListenEndpoint::Tcp("127.0.0.1:0".into()),
     );
-    let unix_path = tmp.join("vol2.sock");
+    let unix_path = tmp.path().join("vol2.sock");
     let (svc2, srv2, addr2) = start_volume_server(
-        tmp.join("wal2"),
+        tmp.path().join("wal2"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         ListenEndpoint::Unix(unix_path.clone()),
     );
@@ -413,7 +398,8 @@ fn volume_service_root_source_protects_extents_snapshots_and_unflushed_tails_ove
     );
 
     // Run GC: orphaned index + orphaned data must be swept; all live volume blobs must survive!
-    let reg = Arc::new(ManifestRegistry::open_with_clock(tmp.join("reg"), clock.clone()).unwrap());
+    let reg =
+        Arc::new(ManifestRegistry::open_with_clock(tmp.path().join("reg"), clock.clone()).unwrap());
     let gc = GarbageCollector::new(
         GcConfig::new(100, 100, 100, 1_000).unwrap(),
         Arc::clone(&reg),
@@ -500,18 +486,19 @@ fn volume_service_root_source_protects_extents_snapshots_and_unflushed_tails_ove
 
 #[test]
 fn volume_service_root_source_fail_closed_on_unreachable_cap_and_composite_failure() {
-    let tmp = TempDir::new("fail-closed");
-    let store = Arc::new(LocalDirStore::open(tmp.join("blobs")).unwrap());
+    let tmp = tempdir("fail-closed");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let clock = Arc::new(ManualClock::new(now_ms() + 10_000_000));
-    let reg = Arc::new(ManifestRegistry::open_with_clock(tmp.join("reg"), clock.clone()).unwrap());
+    let reg =
+        Arc::new(ManifestRegistry::open_with_clock(tmp.path().join("reg"), clock.clone()).unwrap());
 
     let (svc1, srv1, addr1) = start_volume_server(
-        tmp.join("wal1"),
+        tmp.path().join("wal1"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         ListenEndpoint::Tcp("127.0.0.1:0".into()),
     );
     let (svc2, srv2, addr2) = start_volume_server(
-        tmp.join("wal2"),
+        tmp.path().join("wal2"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         ListenEndpoint::Tcp("127.0.0.1:0".into()),
     );
@@ -700,10 +687,10 @@ fn volume_service_root_source_fail_closed_on_unreachable_cap_and_composite_failu
 
 #[test]
 fn registry_daemon_volume_addr_and_max_volume_roots_cli() {
-    let tmp = TempDir::new("daemon-cli");
-    let blob_dir = tmp.join("blobs");
-    let state_dir = tmp.join("state");
-    let addr_file = tmp.join("registry.addr");
+    let tmp = tempdir("daemon-cli");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("registry.addr");
     let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
 
     // Verify invalid CLI args are rejected with exit code 2.
@@ -725,13 +712,13 @@ fn registry_daemon_volume_addr_and_max_volume_roots_cli() {
 
     // Start two volume servers: TCP + Unix socket.
     let (svc1, srv1, addr1) = start_volume_server(
-        tmp.join("wal1"),
+        tmp.path().join("wal1"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         ListenEndpoint::Tcp("127.0.0.1:0".into()),
     );
-    let unix_path = tmp.join("vol2.sock");
+    let unix_path = tmp.path().join("vol2.sock");
     let (svc2, srv2, addr2) = start_volume_server(
-        tmp.join("wal2"),
+        tmp.path().join("wal2"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         ListenEndpoint::Unix(unix_path),
     );
@@ -964,11 +951,12 @@ fn make_gc_fixture(
     tag: &str,
     vol_roots: Arc<dyn VolumeRootSource>,
 ) -> (Arc<LocalDirStore>, GarbageCollector, BlobId) {
-    let store = Arc::new(LocalDirStore::open(tmp.join(&format!("blobs-{tag}"))).unwrap());
+    let store = Arc::new(LocalDirStore::open(tmp.path().join(format!("blobs-{tag}"))).unwrap());
     let (orphan, _) = store.put_data(format!("orphan-{tag}").as_bytes()).unwrap();
     let clock = Arc::new(ManualClock::new(now_ms().saturating_add(10_000_000)));
     let registry = Arc::new(
-        ManifestRegistry::open_with_clock(tmp.join(&format!("reg-{tag}")), clock.clone()).unwrap(),
+        ManifestRegistry::open_with_clock(tmp.path().join(format!("reg-{tag}")), clock.clone())
+            .unwrap(),
     );
     let gc = GarbageCollector::new(
         GcConfig {
@@ -991,7 +979,7 @@ fn make_gc_fixture(
 
 #[test]
 fn adversarial_fake_volume_server_fail_closed_paths() {
-    let tmp = TempDir::new("adv");
+    let tmp = tempdir("adv");
 
     // (a1) Timeout / never-reply: accepts connection, completes Hello, never replies to QueryAllGcRoots.
     {
@@ -1237,9 +1225,9 @@ fn adversarial_fake_volume_server_fail_closed_paths() {
 
 #[test]
 fn multi_page_walk_and_concurrent_flush_mid_walk_atomic_b1() {
-    let tmp = TempDir::new("b1");
-    let store = Arc::new(LocalDirStore::open(tmp.join("blobs")).unwrap());
-    let log = Arc::new(LocalWalVolumeLog::open(tmp.join("wal")).unwrap());
+    let tmp = tempdir("b1");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let log = Arc::new(LocalWalVolumeLog::open(tmp.path().join("wal")).unwrap());
     let vol_clock = Arc::new(VolumeManualClock::new(1_700_000_000_000));
     let svc = Arc::new(
         VolumeService::open(
@@ -1336,8 +1324,9 @@ fn multi_page_walk_and_concurrent_flush_mid_walk_atomic_b1() {
     );
 
     let clock = Arc::new(ManualClock::new(now_ms().saturating_add(10_000_000)));
-    let registry =
-        Arc::new(ManifestRegistry::open_with_clock(tmp.join("reg1"), clock.clone()).unwrap());
+    let registry = Arc::new(
+        ManifestRegistry::open_with_clock(tmp.path().join("reg1"), clock.clone()).unwrap(),
+    );
     let gc = GarbageCollector::new(
         GcConfig {
             freshness_window_f_ms: 10,
@@ -1409,8 +1398,9 @@ fn multi_page_walk_and_concurrent_flush_mid_walk_atomic_b1() {
             .with_max_retries(3),
     );
     let (orphan2, _) = store.put_data(b"b1-retry-orphan").unwrap();
-    let registry2 =
-        Arc::new(ManifestRegistry::open_with_clock(tmp.join("reg2"), clock.clone()).unwrap());
+    let registry2 = Arc::new(
+        ManifestRegistry::open_with_clock(tmp.path().join("reg2"), clock.clone()).unwrap(),
+    );
     let gc2 = GarbageCollector::new(
         GcConfig {
             freshness_window_f_ms: 10,
@@ -1488,8 +1478,9 @@ fn multi_page_walk_and_concurrent_flush_mid_walk_atomic_b1() {
             .with_page_limit(2)
             .with_max_retries(2),
     );
-    let registry3 =
-        Arc::new(ManifestRegistry::open_with_clock(tmp.join("reg3"), clock.clone()).unwrap());
+    let registry3 = Arc::new(
+        ManifestRegistry::open_with_clock(tmp.path().join("reg3"), clock.clone()).unwrap(),
+    );
     let gc3 = GarbageCollector::new(
         GcConfig {
             freshness_window_f_ms: 10,
@@ -1532,13 +1523,13 @@ fn multi_page_walk_and_concurrent_flush_mid_walk_atomic_b1() {
 
 #[test]
 fn connect_str_unix_single_slash_ipv6_and_aggregate_max_total() {
-    let tmp = TempDir::new("addr");
-    let store = Arc::new(LocalDirStore::open(tmp.join("blobs")).unwrap());
+    let tmp = tempdir("addr");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
 
     // 1. unix:/path (single-slash form) connects to a real Unix volume server.
-    let sock_path = tmp.join("v1.sock");
+    let sock_path = tmp.path().join("v1.sock");
     let (svc1, srv1, _addr1) = start_volume_server(
-        tmp.join("wal1"),
+        tmp.path().join("wal1"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         ListenEndpoint::Unix(sock_path.clone()),
     );
@@ -1572,7 +1563,7 @@ fn connect_str_unix_single_slash_ipv6_and_aggregate_max_total() {
     if let Ok(v6_listener) = TcpListener::bind("[::1]:0") {
         drop(v6_listener);
         let (svc_v6, srv_v6, addr_v6) = start_volume_server(
-            tmp.join("wal-v6"),
+            tmp.path().join("wal-v6"),
             Arc::clone(&store) as Arc<dyn BlobStore>,
             ListenEndpoint::Tcp("[::1]:0".into()),
         );
@@ -1587,7 +1578,7 @@ fn connect_str_unix_single_slash_ipv6_and_aggregate_max_total() {
     // 3. Aggregate max_total cap across two servers: server 1 has 2 roots, server 2 has 2 roots.
     // Aggregate cap of 3 must fail closed even though each server alone is <= 3!
     let (svc2, srv2, addr2) = start_volume_server(
-        tmp.join("wal2"),
+        tmp.path().join("wal2"),
         Arc::clone(&store) as Arc<dyn BlobStore>,
         ListenEndpoint::Tcp("127.0.0.1:0".into()),
     );
@@ -1643,12 +1634,12 @@ fn connect_str_unix_single_slash_ipv6_and_aggregate_max_total() {
 
 #[test]
 fn family_collector_with_volume_roots_protects_phase_a_and_phase_b() {
-    let tmp = TempDir::new("fam-vol");
-    let arena = Arc::new(FamilyArenaStore::open(tmp.join("arena")).unwrap());
+    let tmp = tempdir("fam-vol");
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let shared = arena.shared_store();
     let clock = Arc::new(ManualClock::new(now_ms()));
     let families =
-        Arc::new(FamilyRegistry::open_or_create(tmp.join("state"), clock.clone()).unwrap());
+        Arc::new(FamilyRegistry::open_or_create(tmp.path().join("state"), clock.clone()).unwrap());
 
     // Phase A: Dead family whose arena holds a blob referenced by a live volume root index in the
     // shared store MUST NOT be purged!

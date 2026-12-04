@@ -3,9 +3,7 @@
 //! Integration tests for signed `vN` warden build delivery in `rvisor-infra-registry`.
 
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::split::{
     WardenBuildManifest, WardenBuildMetadata, WardenBuildSigner, WardenBuildTrustStore,
@@ -16,25 +14,13 @@ use rvisor_infra_registry::{
     GarbageCollector, GcConfig, HttpRequest, InMemoryLiveRootSource, InMemoryVolumeRootSource,
     ManifestRegistry, ManualClock, RegistryError, RegistryHttpHandler,
 };
+use tempfile::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-reg-m8-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-reg-m8-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn req(method: &str, path: &str, query: Option<&str>, body: &str) -> HttpRequest {
@@ -56,9 +42,11 @@ fn make_test_handler(
     RegistryHttpHandler,
 ) {
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-    let blob_store = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).expect("open blob store"));
+    let blob_store =
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("open blob store"));
     let registry = Arc::new(
-        ManifestRegistry::open_with_clock(tmp.0.join("reg"), clock.clone()).expect("open registry"),
+        ManifestRegistry::open_with_clock(tmp.path().join("reg"), clock.clone())
+            .expect("open registry"),
     );
     let gc = Arc::new(
         GarbageCollector::new(
@@ -80,7 +68,7 @@ fn make_test_handler(
 
 #[test]
 fn signed_v1_v2_builds_template_upgrade_and_pin_end_to_end() {
-    let tmp = TempDir::new("signed-e2e");
+    let tmp = tempdir("signed-e2e");
     let signer_v1 = WardenBuildSigner::generate("key-v1").expect("gen signer v1");
     let mut trust = WardenBuildTrustStore::new();
     trust
@@ -246,7 +234,7 @@ fn signed_v1_v2_builds_template_upgrade_and_pin_end_to_end() {
 
 #[test]
 fn key_rotation_overlap_and_revocation() {
-    let tmp = TempDir::new("key-rotation");
+    let tmp = tempdir("key-rotation");
     let signer_v1 = WardenBuildSigner::generate("key-v1").expect("gen key-v1");
     let signer_v2 = WardenBuildSigner::generate("key-v2").expect("gen key-v2");
 
@@ -378,7 +366,7 @@ fn key_rotation_overlap_and_revocation() {
 
 #[test]
 fn tampered_wrong_key_missing_blob_and_regression_rejected_without_mutation() {
-    let tmp = TempDir::new("reject-invalid");
+    let tmp = tempdir("reject-invalid");
     let trusted_signer = WardenBuildSigner::generate("trusted-key").unwrap();
     let rogue_signer = WardenBuildSigner::generate("rogue-key").unwrap();
 
@@ -565,7 +553,7 @@ fn tampered_wrong_key_missing_blob_and_regression_rejected_without_mutation() {
 
 #[test]
 fn without_trust_store_preserves_backward_compatibility() {
-    let tmp = TempDir::new("no-trust-store");
+    let tmp = tempdir("no-trust-store");
     let (registry, _blob_store, handler) = make_test_handler(&tmp, None);
 
     let unuploaded_id = hash_index(b"unverified-legacy-build");
@@ -584,7 +572,7 @@ fn without_trust_store_preserves_backward_compatibility() {
 
 #[test]
 fn anti_downgrade_enforced_across_inactive_staging_and_activation_paths() {
-    let tmp = TempDir::new("anti-downgrade-bypass");
+    let tmp = tempdir("anti-downgrade-bypass");
     let signer = WardenBuildSigner::generate("trusted-key").unwrap();
     let mut trust = WardenBuildTrustStore::new();
     trust.add_key(signer.key_id(), signer.public_key()).unwrap();
@@ -681,7 +669,7 @@ fn anti_downgrade_enforced_across_inactive_staging_and_activation_paths() {
 
 #[test]
 fn unparseable_and_non_canonical_signed_build_versions_rejected_fail_closed() {
-    let tmp = TempDir::new("canonical-versions");
+    let tmp = tempdir("canonical-versions");
     let signer = WardenBuildSigner::generate("trusted-key").unwrap();
     let mut trust = WardenBuildTrustStore::new();
     trust.add_key(signer.key_id(), signer.public_key()).unwrap();
@@ -804,11 +792,11 @@ fn cli_build_trust_keys_enforces_live_build_signature_verification() {
         }
     }
 
-    let tmp = TempDir::new("cli-trust-keys");
-    let blob_dir = tmp.0.join("blobs");
-    let state_dir = tmp.0.join("state");
-    let addr_file = tmp.0.join("registry.addr");
-    let keys_file = tmp.0.join("trust-keys.txt");
+    let tmp = tempdir("cli-trust-keys");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("state");
+    let addr_file = tmp.path().join("registry.addr");
+    let keys_file = tmp.path().join("trust-keys.txt");
 
     let blob_store = LocalDirStore::open(&blob_dir).expect("open blob store");
     let trusted_signer = WardenBuildSigner::generate("prod-key-1").expect("gen trusted signer");

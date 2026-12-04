@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,30 +32,13 @@ use rvisor_protocol::{
     AffinityHint, Attempt, CreateFlags, ExitReason, ExitRecord, JobCreateRequest, JobId, JobKind,
     JobRuntime, LeaderTerm, PlacementEpoch, PlacementRecord, RECORD_VERSION,
 };
+use tempfile::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-reg-fam-http-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-reg-fam-http-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Child);
@@ -152,7 +135,7 @@ fn resign_state_checksum(buf: &mut [u8]) {
 
 #[test]
 fn family_registry_persistence_reload_and_corruption_rejection() {
-    let tmp = TempDir::new("persist");
+    let tmp = tempdir("persist");
     let state_dir = tmp.path().join("state");
     let clock = Arc::new(ManualClock::new(50_000));
 
@@ -398,7 +381,7 @@ fn family_registry_persistence_reload_and_corruption_rejection() {
 
 #[test]
 fn composite_live_root_source_merges_dedupes_and_fails_closed() {
-    let tmp = TempDir::new("composite");
+    let tmp = tempdir("composite");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let reg_dir = tmp.path().join("registry");
 
@@ -488,7 +471,7 @@ fn composite_live_root_source_merges_dedupes_and_fails_closed() {
 
 #[test]
 fn http_server_family_profile_global_gc_and_shard_log_lifecycle() {
-    let tmp = TempDir::new("e2e-http");
+    let tmp = tempdir("e2e-http");
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let shared = arena.shared_store();
     let state_dir = tmp.path().join("state");
@@ -836,7 +819,7 @@ fn http_server_family_profile_global_gc_and_shard_log_lifecycle() {
 
 #[test]
 fn http_input_validation_and_binary_family_restart_persistence() {
-    let tmp = TempDir::new("val-bin");
+    let tmp = tempdir("val-bin");
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let state_dir = tmp.path().join("state");
     let clock = Arc::new(ManualClock::new(100_000));
@@ -1191,7 +1174,7 @@ fn call(
 /// profile hint stored in a family arena) through the arena instead of aborting with 409.
 #[test]
 fn global_gc_with_live_job_on_family_snapshot_succeeds_and_keeps_reachable_blobs() {
-    let tmp = TempDir::new("gc-live-family");
+    let tmp = tempdir("gc-live-family");
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let shared = arena.shared_store();
     let state_dir = tmp.path().join("state");
@@ -1366,7 +1349,7 @@ fn global_gc_with_live_job_on_family_snapshot_succeeds_and_keeps_reachable_blobs
 /// treating the error as "not pinned" and purging the family.
 #[test]
 fn family_gc_phase_a_propagates_arena_head_errors() {
-    let tmp = TempDir::new("phase-a-head-err");
+    let tmp = tempdir("phase-a-head-err");
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let clock = Arc::new(ManualClock::new(1_000_000));
     let family_reg = Arc::new(FamilyRegistry::new(clock.clone()));
@@ -1405,7 +1388,7 @@ fn family_gc_phase_a_propagates_arena_head_errors() {
 /// collector must still find base images in `--blob-dir`.
 #[test]
 fn daemon_split_family_arena_dir_family_gc_resolves_blob_dir_base() {
-    let tmp = TempDir::new("split-arena");
+    let tmp = tempdir("split-arena");
     let blob_dir = tmp.path().join("blobs");
     let arena_dir = tmp.path().join("arena");
     let state_dir = tmp.path().join("state");
@@ -1673,7 +1656,7 @@ fn family_record_bytes(earliest: u64, last: u64) -> Vec<u8> {
 /// timestamps is rejected on load.
 #[test]
 fn family_state_decode_rejects_empty_workload_key_and_inverted_deaths() {
-    let tmp = TempDir::new("decode-strict");
+    let tmp = tempdir("decode-strict");
     let clock = Arc::new(ManualClock::new(1));
     let path = tmp.path().join(FAMILY_STATE_FILE_NAME);
     let load = |bytes: &[u8]| {
@@ -1710,7 +1693,7 @@ fn family_state_decode_rejects_empty_workload_key_and_inverted_deaths() {
 /// later clock read.
 #[test]
 fn global_gc_evaluates_family_roots_at_mark_start() {
-    let tmp = TempDir::new("roots-at");
+    let tmp = tempdir("roots-at");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let (profile, _) = store
@@ -1770,7 +1753,7 @@ struct Rig {
 /// Handler, collectors and stores wired as the daemon wires them. The clock runs ahead of the
 /// wall clock, so every blob a test writes is already older than the grace period.
 fn rig(label: &str) -> Rig {
-    let tmp = TempDir::new(label);
+    let tmp = tempdir(label);
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let shared = arena.shared_store();
     let state_dir = tmp.path().join("state");
@@ -2237,7 +2220,7 @@ fn stat_errors_on_a_family_arena_fail_closed() {
     ));
 
     // Phase A: a dead family whose arena holds a running job's blob is not purged either.
-    let tmp = TempDir::new("f4-phase-a");
+    let tmp = tempdir("f4-phase-a");
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let clock = Arc::new(ManualClock::new(1_000_000));
     let family_reg = Arc::new(FamilyRegistry::new(clock.clone()));
@@ -2435,7 +2418,7 @@ impl BlobStore for CountingBlobStore {
 /// preserving full safety when a voucher lapses before or during registration.
 #[test]
 fn incremental_closure_cache_short_circuits_delta_and_catches_lapsed_voucher() {
-    let tmp = TempDir::new("step13a-closure-cache");
+    let tmp = tempdir("step13a-closure-cache");
     let raw_shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).unwrap());
     let shared = Arc::new(CountingBlobStore::new(
         Arc::clone(&raw_shared) as Arc<dyn BlobStore>
@@ -2535,7 +2518,7 @@ fn incremental_closure_cache_short_circuits_delta_and_catches_lapsed_voucher() {
 /// a lapsed snapshot always refuses with `LeaseLapsed` first and closure-checks on retry.
 #[test]
 fn pinning_live_leased_snapshot_checks_only_root_while_lapsed_refuses_and_rechecks_closure() {
-    let tmp = TempDir::new("step13a-pin-live-vs-lapsed");
+    let tmp = tempdir("step13a-pin-live-vs-lapsed");
     let raw_shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).unwrap());
     let shared = Arc::new(CountingBlobStore::new(
         Arc::clone(&raw_shared) as Arc<dyn BlobStore>
@@ -2636,7 +2619,7 @@ fn pinning_live_leased_snapshot_checks_only_root_while_lapsed_refuses_and_rechec
 /// referencing those roots to fail with `BlobNotUploaded`.
 #[test]
 fn verified_index_cache_isolates_family_arenas_across_purge() {
-    let tmp = TempDir::new("step13a-arena-isolation");
+    let tmp = tempdir("step13a-arena-isolation");
     let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).unwrap());
     let shared = arena.shared_store();
     let clock = Arc::new(ManualClock::new(100_000));
@@ -2746,7 +2729,7 @@ fn verified_index_cache_isolates_family_arenas_across_purge() {
 /// TOCTOU lapse).
 #[test]
 fn verified_index_cache_short_circuits_same_family_arena_and_catches_lapse() {
-    let tmp = TempDir::new("step13a-same-family-cache");
+    let tmp = tempdir("step13a-same-family-cache");
     let raw_shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).unwrap());
     let shared = Arc::new(CountingBlobStore::new(
         Arc::clone(&raw_shared) as Arc<dyn BlobStore>
@@ -2815,7 +2798,7 @@ fn verified_index_cache_short_circuits_same_family_arena_and_catches_lapse() {
 
 #[test]
 fn unified_registries_persist_manifest_and_family_state_in_single_file() {
-    let tmp = TempDir::new("unified-persist");
+    let tmp = tempdir("unified-persist");
     let state_dir = tmp.path().join("state");
     let clock = Arc::new(ManualClock::new(100_000));
     let tpl_manifest = hash_index(b"unified-tpl-manifest");

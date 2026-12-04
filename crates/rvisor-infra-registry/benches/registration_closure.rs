@@ -6,8 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -17,33 +15,13 @@ use rvisor_blob::{
     LocalDirStore, hash_index,
 };
 use rvisor_infra_registry::{FamilyRegistry, ManualClock, RegistryError};
+use tempfile::TempDir;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-reg-closure-bench-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create bench temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn tempdir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-reg-closure-bench-{label}-"))
+        .tempdir()
+        .expect("create bench temp dir")
 }
 
 /// Transparent `BlobStore` wrapper counting `head` and `get` operations.
@@ -278,7 +256,7 @@ fn main() {
     println!();
 
     for &leaf_count in &scales {
-        let tmp = TempDir::new(&format!("scale-{leaf_count}"));
+        let tmp = tempdir(&format!("scale-{leaf_count}"));
         let shared_dir = LocalDirStore::open(tmp.path().join("shared")).expect("open shared");
         let store = Arc::new(CountingStore::new(Arc::new(shared_dir)));
         let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arena")).expect("open arena"));

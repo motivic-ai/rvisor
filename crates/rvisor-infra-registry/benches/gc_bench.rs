@@ -15,7 +15,7 @@
 //! verify every benchmark path cleanly in ~1–2 seconds.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -27,39 +27,21 @@ use rvisor_blob::{
     hash_data,
 };
 use rvisor_infra_registry::{
-    FreshnessExistenceCache, GarbageCollector, GcConfig, InMemoryLiveRootSource,
+    Clock, FreshnessExistenceCache, GarbageCollector, GcConfig, InMemoryLiveRootSource,
     InMemoryVolumeRootSource, LocalStagingTier, ManifestRegistry, ManualClock, StagingBlobStore,
     StagingGarbageCollector, StagingGcConfig, StoreStagingTier, SystemClock, upload_with_dedupe,
 };
+use tempfile::TempDir;
 
 // -----------------------------------------------------------------------------
 // Isolation, Stats & Deterministic Payload Helpers
 // -----------------------------------------------------------------------------
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-gc-bench-{prefix}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn tempdir(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-gc-bench-{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn repeats() -> usize {
@@ -382,10 +364,10 @@ fn bench_1_sweep_cost() {
         for _ in 0..runs {
             // Current (versioned LocalDirStore)
             {
-                let dir = TempDir::new("swp-l-ver");
+                let dir = tempdir("swp-l-ver");
                 let store = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
                 let manifest = populate_live_and_dead(&*store, live_set, dead_set);
-                let now = SystemClock::current_unix_ms() + 100_000;
+                let now = SystemClock.now_unix_ms() + 100_000;
                 let clock = Arc::new(ManualClock::new(now));
                 let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
                 reg.register_template("t", manifest, 1).unwrap();
@@ -406,11 +388,11 @@ fn bench_1_sweep_cost() {
 
             // Current (unversioned LocalDirStore)
             {
-                let dir = TempDir::new("swp-l-unv");
+                let dir = tempdir("swp-l-unv");
                 let raw = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
                 let store = Arc::new(UnversionedLocal { inner: raw });
                 let manifest = populate_live_and_dead(&*store, live_set, dead_set);
-                let now = SystemClock::current_unix_ms() + 100_000;
+                let now = SystemClock.now_unix_ms() + 100_000;
                 let clock = Arc::new(ManualClock::new(now));
                 let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
                 reg.register_template("t", manifest, 1).unwrap();
@@ -431,11 +413,11 @@ fn bench_1_sweep_cost() {
 
             // Staging (LocalStagingTier atomic rename)
             {
-                let dir = TempDir::new("swp-l-ren");
+                let dir = tempdir("swp-l-ren");
                 let main_s = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
                 let stg_s = Arc::new(LocalDirStore::open(dir.path().join("s")).unwrap());
                 let manifest = populate_live_and_dead(&*main_s, live_set, dead_set);
-                let now = SystemClock::current_unix_ms() + 100_000;
+                let now = SystemClock.now_unix_ms() + 100_000;
                 let clock = Arc::new(ManualClock::new(now));
                 let tier = Arc::new(LocalStagingTier::with_clock(main_s, stg_s, clock.clone()));
                 let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
@@ -470,11 +452,11 @@ fn bench_1_sweep_cost() {
 
             // Staging (StoreStagingTier copy+delete on LocalDirStore)
             {
-                let dir = TempDir::new("swp-l-cpy");
+                let dir = tempdir("swp-l-cpy");
                 let main_s = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
                 let stg_s = Arc::new(LocalDirStore::open(dir.path().join("s")).unwrap());
                 let manifest = populate_live_and_dead(&*main_s, live_set, dead_set);
-                let now = SystemClock::current_unix_ms() + 100_000;
+                let now = SystemClock.now_unix_ms() + 100_000;
                 let clock = Arc::new(ManualClock::new(now));
                 let tier = Arc::new(StoreStagingTier::new(main_s, stg_s));
                 let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
@@ -588,7 +570,7 @@ fn bench_1_sweep_cost() {
                     let s3 = make_s3(&server, &b, versioned, transport.clone());
                     transport.set_rtt_us(0);
                     let manifest = populate_live_and_dead(&*s3, live_set, dead_set);
-                    let now = SystemClock::current_unix_ms() + 100_000;
+                    let now = SystemClock.now_unix_ms() + 100_000;
                     let clock = Arc::new(ManualClock::new(now));
                     let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
                     reg.register_template("t", manifest, 1).unwrap();
@@ -642,7 +624,7 @@ fn bench_1_sweep_cost() {
                     let s3_s = make_s3(&server, &bs, versioned, transport.clone());
                     transport.set_rtt_us(0);
                     let manifest = populate_live_and_dead(&*s3_m, live_set, dead_set);
-                    let now = SystemClock::current_unix_ms() + 100_000;
+                    let now = SystemClock.now_unix_ms() + 100_000;
                     let clock = Arc::new(ManualClock::new(now));
                     let tier = Arc::new(StoreStagingTier::new(s3_m, s3_s));
                     let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
@@ -774,7 +756,7 @@ fn bench_2_fetch_latency() {
     );
 
     {
-        let dir = TempDir::new("fetch-local");
+        let dir = tempdir("fetch-local");
         let main_s = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
         let stg_s = Arc::new(LocalDirStore::open(dir.path().join("s")).unwrap());
         for (id, bytes) in &blobs_64k {
@@ -886,7 +868,7 @@ fn bench_2_fetch_latency() {
         for _ in 0..runs {
             // LocalStagingTier rename
             {
-                let dir = TempDir::new("res-ren");
+                let dir = tempdir("res-ren");
                 let main_s = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
                 let stg_s = Arc::new(LocalDirStore::open(dir.path().join("s")).unwrap());
                 for (id, bytes) in set {
@@ -905,7 +887,7 @@ fn bench_2_fetch_latency() {
             }
             // StoreStagingTier copy+delete
             {
-                let dir = TempDir::new("res-cpy");
+                let dir = tempdir("res-cpy");
                 let main_s = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
                 let stg_s = Arc::new(LocalDirStore::open(dir.path().join("s")).unwrap());
                 for (id, bytes) in set {
@@ -1154,7 +1136,7 @@ fn bench_3_uploader_cost() {
     for _ in 0..runs {
         // 1. Current versioned (freshness head + put)
         {
-            let dir = TempDir::new("up-l-ver");
+            let dir = tempdir("up-l-ver");
             let store = LocalDirStore::open(dir.path().join("m")).unwrap();
             for (id, b) in &hit_blobs {
                 store.put(id, b).unwrap();
@@ -1170,7 +1152,7 @@ fn bench_3_uploader_cost() {
 
         // 2. Current unversioned (in-memory registry, per-blob reserve/release)
         {
-            let dir = TempDir::new("up-l-unv-mem");
+            let dir = tempdir("up-l-unv-mem");
             let store = LocalDirStore::open(dir.path().join("m")).unwrap();
             for (id, b) in &hit_blobs {
                 store.put(id, b).unwrap();
@@ -1189,7 +1171,7 @@ fn bench_3_uploader_cost() {
 
         // 3. Current unversioned (durable disk registry, batched 50 blobs per reservation)
         {
-            let dir = TempDir::new("up-l-unv-db");
+            let dir = tempdir("up-l-unv-db");
             let store = LocalDirStore::open(dir.path().join("m")).unwrap();
             for (id, b) in &hit_blobs {
                 store.put(id, b).unwrap();
@@ -1215,7 +1197,7 @@ fn bench_3_uploader_cost() {
         // or 100 ops? Better: measure exact 100 ops (50 hit + 50 cold) and note exact count so no guesswork!
         {
             let sub = n_hits.min(50);
-            let dir = TempDir::new("up-l-unv-dp");
+            let dir = tempdir("up-l-unv-dp");
             let store = LocalDirStore::open(dir.path().join("m")).unwrap();
             for (id, b) in &hit_blobs[..sub] {
                 store.put(id, b).unwrap();
@@ -1234,7 +1216,7 @@ fn bench_3_uploader_cost() {
 
         // 5. Staging Strategy A (check main -> staging resurrect -> put)
         {
-            let dir = TempDir::new("up-l-stga");
+            let dir = tempdir("up-l-stga");
             let main_s = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
             let stg_s = Arc::new(LocalDirStore::open(dir.path().join("s")).unwrap());
             for (id, b) in &hit_blobs {
@@ -1250,7 +1232,7 @@ fn bench_3_uploader_cost() {
 
         // 6. Staging Strategy B (check main only -> direct put on miss)
         {
-            let dir = TempDir::new("up-l-stgb");
+            let dir = tempdir("up-l-stgb");
             let main_s = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
             let stg_s = Arc::new(LocalDirStore::open(dir.path().join("s")).unwrap());
             for (id, b) in &hit_blobs {
@@ -1266,7 +1248,7 @@ fn bench_3_uploader_cost() {
 
         // 7. Staging-hit comparison: Strategy A (rename resurrect) vs Strategy B (direct re-put)
         {
-            let dir_a = TempDir::new("up-l-sh-a");
+            let dir_a = tempdir("up-l-sh-a");
             let m_a = Arc::new(LocalDirStore::open(dir_a.path().join("m")).unwrap());
             let s_a = Arc::new(LocalDirStore::open(dir_a.path().join("s")).unwrap());
             for (id, b) in &stg_hit_blobs {
@@ -1279,7 +1261,7 @@ fn bench_3_uploader_cost() {
             }
             d_stg_a_hits.push(t0.elapsed());
 
-            let dir_b = TempDir::new("up-l-sh-b");
+            let dir_b = tempdir("up-l-sh-b");
             let m_b = Arc::new(LocalDirStore::open(dir_b.path().join("m")).unwrap());
             let s_b = Arc::new(LocalDirStore::open(dir_b.path().join("s")).unwrap());
             for (id, b) in &stg_hit_blobs {
@@ -1607,13 +1589,13 @@ fn bench_4_footprint_and_dwell() {
 
     // Helper: run current GC lifecycle across 12 ticks (5 min apart)
     let run_current = |label: &str, blob_age_min: u64, f_min: u64, g_min: u64| {
-        let dir = TempDir::new("fp-cur");
+        let dir = tempdir("fp-cur");
         let store = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
         for (id, b) in &dead_blobs {
             store.put(id, b).unwrap();
         }
         // Set clock ahead by `blob_age_min` relative to file mtime (written at SystemClock::now)
-        let t0 = SystemClock::current_unix_ms() + blob_age_min * min_ms;
+        let t0 = SystemClock.now_unix_ms() + blob_age_min * min_ms;
         let clock = Arc::new(ManualClock::new(t0));
         let reg = Arc::new(ManifestRegistry::in_memory(clock.clone()));
         let gc = GarbageCollector::new(
@@ -1648,13 +1630,13 @@ fn bench_4_footprint_and_dwell() {
     // Helper: run staging GC lifecycle across 12 ticks (5 min apart)
     let run_staging =
         |label: &str, blob_age_min: u64, f_min: u64, condemn_min: u64, stg_grace_min: u64| {
-            let dir = TempDir::new("fp-stg");
+            let dir = tempdir("fp-stg");
             let main_s = Arc::new(LocalDirStore::open(dir.path().join("m")).unwrap());
             let stg_s = Arc::new(LocalDirStore::open(dir.path().join("s")).unwrap());
             for (id, b) in &dead_blobs {
                 main_s.put(id, b).unwrap();
             }
-            let t0 = SystemClock::current_unix_ms() + blob_age_min * min_ms;
+            let t0 = SystemClock.now_unix_ms() + blob_age_min * min_ms;
             let clock = Arc::new(ManualClock::new(t0));
             let tier = Arc::new(LocalStagingTier::with_clock(
                 main_s.clone(),
