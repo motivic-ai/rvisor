@@ -3,7 +3,8 @@ use core::sync::atomic::Ordering;
 use rvisor_kernel_abi::signal::{SA_NOCLDWAIT, SI_KERNEL, SIG_IGN, SIGCHLD, SIGKILL, SigInfo};
 use rvisor_kernel_core::kind::{Task, ThreadGroup};
 use rvisor_kernel_table::{
-    DeferredList, GlobalWriteGuard, Handle, ListHead, ListLinks, PrivateOwner, RegisteredThread,
+    DeferredList, GlobalWriteGuard, Handle, ListHead, ListLinks, Plain, PrivateOwner,
+    RegisteredThread,
 };
 
 use crate::signal::PendingSignalQueue;

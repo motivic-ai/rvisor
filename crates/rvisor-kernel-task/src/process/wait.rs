@@ -2,7 +2,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SIGCHLD;
 use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{Task, ThreadGroup, WaitQueue};
-use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread};
+use rvisor_kernel_table::{DeferredList, Handle, Plain, PrivateOwner, RegisteredThread};
 
 use crate::cputime::CpuTimes;
 use crate::signal::PendingSignalQueue;

@@ -27,7 +27,7 @@ use core::fmt;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGCHLD, SigInfo, SigSet, SignalStack};
 use rvisor_kernel_core::kind::{Task, ThreadGroup, WaitQueue};
-use rvisor_kernel_table::{Handle, Plain, define_plain};
+use rvisor_kernel_table::{Handle, define_plain};
 
 use crate::cputime::CpuTimes;
 use crate::regs::{TaskFpState, TaskGeneralRegs};
