@@ -5,7 +5,7 @@
 //! and strict non-idempotent write safety.
 
 #[allow(dead_code, unused_imports)]
-#[path = "../../rvisor-warden-data/src/lib.rs"]
+#[path = "../../../rvisor-warden-data/src/lib.rs"]
 mod warden_data;
 
 use std::collections::HashMap;

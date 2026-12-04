@@ -641,10 +641,10 @@ fn service_without_snapshots_or_reaper(
     (server, client)
 }
 
-#[path = "schedules/empty_write.rs"]
+#[path = "../schedules/empty_write.rs"]
 mod empty_write;
 
-#[path = "schedules/parked_receipt.rs"]
+#[path = "../schedules/parked_receipt.rs"]
 mod parked_receipt;
 
 mod auto_compaction;

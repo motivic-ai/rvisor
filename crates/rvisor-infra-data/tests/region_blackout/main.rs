@@ -322,7 +322,7 @@ fn spawn_wal_region(
     (svc, srv)
 }
 
-#[path = "support/pause_on_wal_cmd.rs"]
+#[path = "../support/pause_on_wal_cmd.rs"]
 mod pause_on_wal_cmd;
 use pause_on_wal_cmd::{LogPause, PauseOnWalCmdLog};
 
