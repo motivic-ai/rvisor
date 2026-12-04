@@ -91,6 +91,25 @@ fn post_as(addr: SocketAddr, key: &str, body: &str) -> Resp {
     read_response(stream)
 }
 
+const ADMIN_KEY: &str = "inline-spec-admin";
+
+fn send_as(addr: SocketAddr, key: &str, method: &str, path: &str, body: &str) -> Resp {
+    let mut stream = TcpStream::connect(addr).expect("connect to API");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    read_response(stream)
+}
+
+fn send(addr: SocketAddr, method: &str, path: &str, body: &str) -> Resp {
+    send_as(addr, ADMIN_KEY, method, path, body)
+}
+
 fn get(addr: SocketAddr, path: &str) -> Resp {
     let mut stream = TcpStream::connect(addr).expect("connect to API");
     stream
@@ -261,6 +280,202 @@ fn inline_create_by_alias_writes_the_spec_and_creates_with_its_digest() {
     let g = get(stack.addr(), &format!("/v1/sandboxes/{job}"));
     assert_eq!(g.status, 200, "{}", g.body);
     assert_eq!(g.field("spec_digest"), Some(digest.as_str()));
+}
+
+#[test]
+fn a_function_revision_takes_what_its_replicas_run_as_a_sandbox_create_does() {
+    let stack = Stack::start_with_key(true, Some(ADMIN_KEY));
+    let addr = stack.addr();
+    // Every `spec_digest` in a response: the pool's and each retained revision's.
+    let digests = |r: &Resp| -> Vec<String> {
+        r.body
+            .split("\"spec_digest\":\"")
+            .skip(1)
+            .map(|rest| rest[..64].to_owned())
+            .collect()
+    };
+    let spec_at = |digest: &str| {
+        stack
+            .store
+            .get_cold_boot_spec(&spec_id(digest))
+            .expect("spec in the blob dir")
+    };
+
+    let created = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        r#"{"name":"add","queue_object_id":7,"image":"ubuntu","argv":["python3","-m","rvisor.replica"],"env":{"B":"2","A":"1"}}"#,
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let first = digests(&created)[0].clone();
+    assert_eq!(
+        spec_at(&first),
+        ColdBootSpec {
+            image: stack.image,
+            argv: vec!["python3".into(), "-m".into(), "rvisor.replica".into()],
+            env: vec!["A=1".into(), "B=2".into()],
+            tty: false,
+            options: Default::default(),
+        }
+    );
+    assert_eq!(created.field("image"), Some("ubuntu"));
+
+    let patched = send(
+        addr,
+        "PATCH",
+        "/v1/functions/add",
+        r#"{"queue_object_id":8,"image":"ubuntu","argv":["python3","-m","rvisor.replica"],"env":{"A":"3"}}"#,
+    );
+    assert_eq!(patched.status, 200, "{}", patched.body);
+    let second = digests(&patched)
+        .into_iter()
+        .find(|d| *d != first)
+        .expect("the new revision has a spec of its own");
+    assert_eq!(spec_at(&second).env, vec!["A=3".to_owned()]);
+
+    let blobs = index_blobs(&stack.store);
+    for (method, path, body, status, error) in [
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"both","queue_object_id":9,"image":"ubuntu","argv":["x"],"spec_digest":"00"}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"no-argv","queue_object_id":9,"image":"ubuntu","env":{"A":"1"}}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"no-image","queue_object_id":9,"argv":["x"]}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"unknown","queue_object_id":9,"image":"nope","argv":["x"]}"#,
+            400,
+            "unknown_image",
+        ),
+        (
+            "PATCH",
+            "/v1/functions/add",
+            r#"{"queue_object_id":10,"argv":["x"]}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "PATCH",
+            "/v1/functions/add",
+            r#"{"queue_object_id":10,"spec_digest":null,"image":"ubuntu","argv":["unique-null-patch"]}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"bad-tier","queue_object_id":11,"image":"ubuntu","argv":["unique-bad-tier"],"tier":"general"}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"bad-bounds","queue_object_id":11,"image":"ubuntu","argv":["unique-bad-bounds"],"min_replicas":2,"max_replicas":1}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"","queue_object_id":12,"image":"ubuntu","argv":["unique-bad-name"]}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"add","queue_object_id":13,"image":"ubuntu","argv":["unique-dup-pool"]}"#,
+            409,
+            "already_exists",
+        ),
+        (
+            "PATCH",
+            "/v1/functions/does-not-exist",
+            r#"{"queue_object_id":14,"image":"ubuntu","argv":["unique-missing-pool"]}"#,
+            404,
+            "not_found",
+        ),
+        (
+            "PATCH",
+            "/v1/functions/add",
+            r#"{"image":"ubuntu","argv":["unique-no-new-queue"]}"#,
+            400,
+            "invalid_request",
+        ),
+    ] {
+        let r = send(addr, method, path, body);
+        assert_eq!(
+            (r.status, r.error()),
+            (status, Some(error)),
+            "{body}: {}",
+            r.body
+        );
+    }
+    assert_eq!(
+        index_blobs(&stack.store),
+        blobs,
+        "a refused request stored a spec"
+    );
+    let after = send(addr, "GET", "/v1/functions/add", "");
+    assert!(digests(&after).contains(&second), "{}", after.body);
+
+    // Tenant key cannot pass a raw 66-hex blob id as `image` on POST /v1/functions.
+    let (tenants, tenant_key) = tenant_registry(TierQuota::new(100, 10, 1 << 20));
+    let tenant_stack = Stack::build(true, Some(ADMIN_KEY), Some(tenants), None);
+    let raw_id = tenant_stack.image_hex();
+    let tenant_raw = send_as(
+        tenant_stack.addr(),
+        &tenant_key,
+        "POST",
+        "/v1/functions",
+        &format!(
+            r#"{{"name":"raw-id","queue_object_id":15,"image":"{raw_id}","argv":["unique-tenant-raw"]}}"#
+        ),
+    );
+    assert_eq!(
+        (tenant_raw.status, tenant_raw.error()),
+        (400, Some("invalid_request")),
+        "{}",
+        tenant_raw.body
+    );
+    assert!(tenant_raw.body.contains("alias"), "{}", tenant_raw.body);
+    assert_eq!(
+        index_blobs(&tenant_stack.store),
+        0,
+        "refused tenant raw-id create stored a spec"
+    );
+
+    let bare = Stack::start_with_key(false, Some(ADMIN_KEY));
+    let r = send(
+        bare.addr(),
+        "POST",
+        "/v1/functions",
+        r#"{"name":"add","queue_object_id":7,"image":"ubuntu","argv":["x"]}"#,
+    );
+    assert_eq!(
+        (r.status, r.error()),
+        (501, Some("inline_spec_unavailable")),
+        "{}",
+        r.body
+    );
 }
 
 #[test]

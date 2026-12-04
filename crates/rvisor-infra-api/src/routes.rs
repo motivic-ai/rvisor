@@ -2063,7 +2063,7 @@ pub(crate) fn request_id_conflict(wants_json: bool) -> HttpResponse {
     )
 }
 
-fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
+pub(crate) fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
     match err {
         ComposeError::Invalid(msg) => {
             HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg)
@@ -2079,7 +2079,10 @@ fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
     }
 }
 
-fn spec_store_unavailable(err: &rvisor_blob::BlobError, wants_json: bool) -> HttpResponse {
+pub(crate) fn spec_store_unavailable(
+    err: &rvisor_blob::BlobError,
+    wants_json: bool,
+) -> HttpResponse {
     HttpResponse::error(
         wants_json,
         503,
