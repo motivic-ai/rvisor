@@ -12,9 +12,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_net::abi::{
-    AF_INET, AF_INET6, AF_UNSPEC, DeferredActions, MsgFlags, SOCK_DGRAM, net_errno,
-};
+use rvisor_kernel_net::abi::{AF_INET, AF_INET6, AF_UNSPEC, DeferredActions, MsgFlags, SOCK_DGRAM};
 use rvisor_kernel_net::addr::{JobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::iface::{DEFAULT_ETH0_MTU, InterfaceTable, LO_IFINDEX, RT_TABLE_MAIN};
 use rvisor_kernel_net::netlink::NetlinkAddr;
@@ -284,10 +282,7 @@ fn add_replace_excl_and_remove_addr_with_multicast_and_prefix_route() {
 
     // 5. Second delete fails with EADDRNOTAVAIL.
     tbl.send(ctrl, &del_req, &ifaces, &mut deferred).unwrap();
-    assert_eq!(
-        recv_error_code(&mut tbl, ctrl),
-        -net_errno::EADDRNOTAVAIL.raw()
-    );
+    assert_eq!(recv_error_code(&mut tbl, ctrl), -Errno::EADDRNOTAVAIL.raw());
 
     // 6. IPv6 address notifications carry pid=0, seq=0.
     let ip6 = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1).octets();
@@ -405,10 +400,7 @@ fn route_crud_validation_gateway_and_multicast() {
         None,
     );
     tbl.send(ctrl, &bad_fam, &ifaces, &mut deferred).unwrap();
-    assert_eq!(
-        recv_error_code(&mut tbl, ctrl),
-        -net_errno::EOPNOTSUPP.raw()
-    );
+    assert_eq!(recv_error_code(&mut tbl, ctrl), -Errno::EOPNOTSUPP.raw());
 
     // 2. Family/attr length mismatch -> ERANGE.
     let mismatch = build_route_req(
@@ -461,10 +453,7 @@ fn route_crud_validation_gateway_and_multicast() {
         None,
     );
     tbl.send(ctrl, &unsup_type, &ifaces, &mut deferred).unwrap();
-    assert_eq!(
-        recv_error_code(&mut tbl, ctrl),
-        -net_errno::EOPNOTSUPP.raw()
-    );
+    assert_eq!(recv_error_code(&mut tbl, ctrl), -Errno::EOPNOTSUPP.raw());
 
     let reject_with_oif = build_route_req(
         RTM_NEWROUTE,
@@ -499,10 +488,7 @@ fn route_crud_validation_gateway_and_multicast() {
         None,
     );
     tbl.send(ctrl, &gw_fail, &ifaces, &mut deferred).unwrap();
-    assert_eq!(
-        recv_error_code(&mut tbl, ctrl),
-        -net_errno::ENETUNREACH.raw()
-    );
+    assert_eq!(recv_error_code(&mut tbl, ctrl), -Errno::ENETUNREACH.raw());
 
     let gw_onlink = build_route_req(
         RTM_NEWROUTE,

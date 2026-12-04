@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{DeferredActions, Readiness, SandboxEpoch, SnapshotError, net_errno};
+use crate::abi::{DeferredActions, Readiness, SandboxEpoch, SnapshotError};
 use crate::buf::{
     ColumnStore, DirtyColumnPages, ExtentFreeList, ExtentRingBuf, ExtentRingSnapshot,
 };
@@ -869,8 +869,8 @@ impl TcpShard {
         let prev_state = TcpHotRow::decode(self.hot.row_bytes(idx)).tcp_state();
         match prev_state {
             TcpState::Closed => {}
-            TcpState::SynSent | TcpState::SynReceived => return Err(net_errno::EALREADY),
-            _ => return Err(net_errno::EISCONN),
+            TcpState::SynSent | TcpState::SynReceived => return Err(Errno::EALREADY),
+            _ => return Err(Errno::EISCONN),
         }
 
         let iss = self.gen_isn(now_us);
@@ -1356,7 +1356,7 @@ impl TcpShard {
                     &mut hot,
                     &mut meta,
                     &mut timers,
-                    net_errno::ECONNRESET.0,
+                    Errno::ECONNRESET.0,
                     actions,
                 );
                 return SegmentOutcome::Handled;
@@ -2039,7 +2039,7 @@ impl TcpShard {
                     &mut hot,
                     &mut meta,
                     &mut timers,
-                    net_errno::ECONNRESET.0,
+                    Errno::ECONNRESET.0,
                     actions,
                 );
                 return SegmentOutcome::Handled;
@@ -2334,7 +2334,7 @@ impl TcpShard {
                     hot,
                     &mut meta,
                     &mut timers,
-                    net_errno::ECONNREFUSED.0,
+                    Errno::ECONNREFUSED.0,
                     actions,
                 );
             }
@@ -2670,7 +2670,7 @@ impl TcpShard {
             | TcpState::FinWait2
             | TcpState::SynSent
             | TcpState::SynReceived => Err(Errno::EAGAIN),
-            TcpState::Listen => Err(net_errno::ENOTCONN),
+            TcpState::Listen => Err(Errno::ENOTCONN),
         }
     }
 
@@ -2698,7 +2698,7 @@ impl TcpShard {
 
         let state = hot.tcp_state();
         if state == TcpState::Closed {
-            return Err(net_errno::ENOTCONN);
+            return Err(Errno::ENOTCONN);
         }
 
         let mut wake = Readiness::EMPTY;
@@ -2711,7 +2711,7 @@ impl TcpShard {
             }
             hot.state = TcpState::Closed as u8;
             if meta.last_error == 0 {
-                meta.last_error = net_errno::ECONNRESET.0;
+                meta.last_error = Errno::ECONNRESET.0;
             }
             timers = TimersRow::default();
             self.remove_from_flow_map(&tuple, h);
@@ -5548,7 +5548,7 @@ impl TcpShard {
                     &mut hot,
                     &mut meta,
                     &mut timers,
-                    net_errno::ECONNRESET.0,
+                    Errno::ECONNRESET.0,
                     actions,
                 );
                 reset_count += 1;

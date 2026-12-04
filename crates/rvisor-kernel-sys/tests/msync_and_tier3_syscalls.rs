@@ -25,7 +25,7 @@ use rvisor_kernel_core::{
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{FdTable, FileContentHost, MemFs, MountFlags, TmpFs, TmpFsConfig, Vfs};
 use rvisor_kernel_mm::{MmConfig, MmManager};
-use rvisor_kernel_net::abi::{AF_UNIX, MsgFlags, SOCK_DGRAM, SOCK_STREAM, net_errno};
+use rvisor_kernel_net::abi::{AF_UNIX, MsgFlags, SOCK_DGRAM, SOCK_STREAM};
 use rvisor_kernel_net::addr::{JobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::sockabi::{LinuxIovec, LinuxMsgHdr, SOCK_NONBLOCK};
 use rvisor_kernel_net::stack::NetStack;
@@ -622,11 +622,11 @@ fn sendmmsg_and_recvmmsg_batch_waitforone_validation_and_timeout() {
         let (pr, pw) = env.pipe2(0);
         assert_eq!(
             env.call_nr(sendmmsg_nr, [pw, 0, 0, 0, 0, 0]),
-            SyscallOutcome::Error(net_errno::ENOTSOCK)
+            SyscallOutcome::Error(Errno::ENOTSOCK)
         );
         assert_eq!(
             env.call_nr(recvmmsg_nr, [pr, 0, 0, 0, 0, 0]),
-            SyscallOutcome::Error(net_errno::ENOTSOCK)
+            SyscallOutcome::Error(Errno::ENOTSOCK)
         );
         env.close_fd(pr);
         env.close_fd(pw);

@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{AF_INET, AF_INET6, AF_UNSPEC, net_errno};
+use crate::abi::{AF_INET, AF_INET6, AF_UNSPEC};
 use crate::iface::{
     FibRuleEntry, IFA_F_PERMANENT, Interface, InterfaceAddr, InterfaceTable, MAX_IFNAME_LEN,
     RT_SCOPE_UNIVERSE, RT_TABLE_MAIN, RTPROT_BOOT, RouteEntry, mask_ip_prefix,
@@ -74,7 +74,7 @@ pub fn dispatch_route_message_with_broadcasts(
             if is_dump {
                 handle_getaddr_dump(hdr, req.payload, port_id, ifaces, responses);
             } else {
-                responses.push(build_error_msg(hdr, port_id, -net_errno::EOPNOTSUPP.raw()));
+                responses.push(build_error_msg(hdr, port_id, -Errno::EOPNOTSUPP.raw()));
             }
         }
         RTM_NEWADDR => {
@@ -106,7 +106,7 @@ pub fn dispatch_route_message_with_broadcasts(
             handle_delrule(hdr, req.payload, port_id, ifaces, responses);
         }
         _ => {
-            responses.push(build_error_msg(hdr, port_id, -net_errno::EOPNOTSUPP.raw()));
+            responses.push(build_error_msg(hdr, port_id, -Errno::EOPNOTSUPP.raw()));
         }
     }
 }
@@ -308,7 +308,7 @@ fn handle_dellink(
     match resolve_link_target(payload, ifaces) {
         Ok(Some(_iface)) => {
             // Loopback and built-in interfaces cannot be deleted (Linux returns EOPNOTSUPP).
-            responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+            responses.push(build_error_msg(req, port_id, -Errno::EOPNOTSUPP.raw()));
         }
         Ok(None) => {
             responses.push(build_error_msg(req, port_id, -Errno::ENODEV.raw()));
@@ -370,7 +370,7 @@ fn handle_newaddr(
         return;
     };
     if ifa.ifa_family != AF_INET as u8 && ifa.ifa_family != AF_INET6 as u8 {
-        responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        responses.push(build_error_msg(req, port_id, -Errno::EOPNOTSUPP.raw()));
         return;
     }
     let Ok(attrs) = parse_rtattrs(&payload[IfAddrMsg::LEN..]) else {
@@ -507,7 +507,7 @@ fn handle_deladdr(
         return;
     };
     if ifa.ifa_family != AF_INET as u8 && ifa.ifa_family != AF_INET6 as u8 {
-        responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        responses.push(build_error_msg(req, port_id, -Errno::EOPNOTSUPP.raw()));
         return;
     }
     let Ok(attrs) = parse_rtattrs(&payload[IfAddrMsg::LEN..]) else {
@@ -618,7 +618,7 @@ fn handle_newroute(
         return;
     };
     if rtm.rtm_family != AF_INET as u8 && rtm.rtm_family != AF_INET6 as u8 {
-        responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        responses.push(build_error_msg(req, port_id, -Errno::EOPNOTSUPP.raw()));
         return;
     }
     if rtm.rtm_type == RTN_UNSPEC || rtm.rtm_type > RTN_MAX {
@@ -728,7 +728,7 @@ fn handle_newroute(
         let err = if oif != 0 || gateway.is_some() {
             Errno::EINVAL
         } else {
-            net_errno::EOPNOTSUPP
+            Errno::EOPNOTSUPP
         };
         responses.push(build_error_msg(req, port_id, -err.raw()));
         return;
@@ -822,7 +822,7 @@ fn handle_delroute(
         return;
     };
     if rtm.rtm_family != AF_INET as u8 && rtm.rtm_family != AF_INET6 as u8 {
-        responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        responses.push(build_error_msg(req, port_id, -Errno::EOPNOTSUPP.raw()));
         return;
     }
     let Ok(attrs) = parse_rtattrs(&payload[RtMsg::LEN..]) else {
@@ -959,7 +959,7 @@ fn handle_getrule_dump(
 fn parse_fib_rule(payload: &[u8], is_delete: bool) -> Result<FibRuleEntry, Errno> {
     let hdr = RtMsg::from_bytes(payload)?;
     if hdr.rtm_family != AF_INET as u8 && hdr.rtm_family != AF_INET6 as u8 {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     let attrs = parse_rtattrs(&payload[RtMsg::LEN..])?;
     let mut table = u32::from(hdr.rtm_table);
@@ -1114,7 +1114,7 @@ fn handle_getroute_single(
         return;
     };
     if rtm.rtm_family != AF_INET as u8 && rtm.rtm_family != AF_INET6 as u8 {
-        responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        responses.push(build_error_msg(req, port_id, -Errno::EOPNOTSUPP.raw()));
         return;
     }
     let Ok(attrs) = parse_rtattrs(&payload[RtMsg::LEN..]) else {
@@ -1171,7 +1171,7 @@ fn handle_getroute_single(
             }
         }
         None => {
-            responses.push(build_error_msg(req, port_id, -net_errno::ENETUNREACH.raw()));
+            responses.push(build_error_msg(req, port_id, -Errno::ENETUNREACH.raw()));
         }
     }
 }
@@ -1205,7 +1205,7 @@ fn parse_route_ip_attr(family: u8, bytes: &[u8]) -> Result<IpAddr, Errno> {
             Ok(IpAddr::V6(Ipv6Addr::from(octets)))
         }
         AF_INET | AF_INET6 => Err(Errno::ERANGE),
-        _ => Err(net_errno::EOPNOTSUPP),
+        _ => Err(Errno::EOPNOTSUPP),
     }
 }
 

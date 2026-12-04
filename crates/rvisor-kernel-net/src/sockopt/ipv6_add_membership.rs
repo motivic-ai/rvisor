@@ -1,6 +1,6 @@
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{IPPROTO_IPV6, net_errno};
+use crate::abi::{IPPROTO_IPV6};
 use crate::sockopt::{SockoptTarget, read_only_err};
 
 pub const LEVEL: i32 = IPPROTO_IPV6;
@@ -14,7 +14,7 @@ pub fn get(_target: &mut dyn SockoptTarget, _out: &mut [u8]) -> Result<usize, Er
 
 pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
     if !target.supports_ipv6_opts() {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     // `struct ipv6_mreq` (20 bytes: 16B `ipv6mr_multiaddr` + 4B `ipv6mr_interface`).
     if val.len() < 20 {

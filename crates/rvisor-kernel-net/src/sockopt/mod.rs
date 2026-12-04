@@ -7,7 +7,7 @@
 
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{AF_UNIX, PeerCredentials, SOL_SOCKET, net_errno};
+use crate::abi::{AF_UNIX, PeerCredentials, SOL_SOCKET};
 
 // Linux default/min/max socket buffer limits.
 pub const DEFAULT_SO_BUF: u32 = 212_992;
@@ -286,7 +286,7 @@ pub trait SockoptTarget {
         _iface: [u8; 4],
         _ifindex: i32,
     ) -> Result<(), Errno> {
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     }
 
     fn drop_ip_membership(
@@ -295,7 +295,7 @@ pub trait SockoptTarget {
         _iface: [u8; 4],
         _ifindex: i32,
     ) -> Result<(), Errno> {
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     }
 
     fn set_ipv6_multicast_if(&mut self, ifindex: i32) -> Result<(), Errno> {
@@ -307,11 +307,11 @@ pub trait SockoptTarget {
     }
 
     fn add_ipv6_membership(&mut self, _group: [u8; 16], _ifindex: u32) -> Result<(), Errno> {
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     }
 
     fn drop_ipv6_membership(&mut self, _group: [u8; 16], _ifindex: u32) -> Result<(), Errno> {
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     }
 }
 
@@ -354,7 +354,7 @@ pub fn getsockopt(
     out: &mut [u8],
 ) -> Result<usize, Errno> {
     if level != SOL_SOCKET && target.domain() == i32::from(AF_UNIX) {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     generated::dispatch_get(target, level, optname, out)
 }
@@ -367,7 +367,7 @@ pub fn setsockopt(
     val: &[u8],
 ) -> Result<(), Errno> {
     if level != SOL_SOCKET && target.domain() == i32::from(AF_UNIX) {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     generated::dispatch_set(target, level, optname, val)
 }
@@ -406,5 +406,5 @@ pub(crate) fn write_bool_i32(out: &mut [u8], value: bool) -> Result<usize, Errno
 }
 
 pub(crate) fn read_only_err() -> Result<(), Errno> {
-    Err(net_errno::ENOPROTOOPT)
+    Err(Errno::ENOPROTOOPT)
 }

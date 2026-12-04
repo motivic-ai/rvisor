@@ -44,7 +44,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_mm::{FaultError, FaultResolution, MmError};
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, IPPROTO_TCP, MsgFlags, PeerCredentials, SHUT_WR,
-    SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SandboxEpoch, net_errno,
+    SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SandboxEpoch,
 };
 use rvisor_kernel_net::addr::{
     DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId, SandboxNetworkIdentity,
@@ -1966,7 +1966,7 @@ fn blocking_recv_wakeup_signal_interrupt_and_external_connect_completion() {
                 x86_sys::SYS_CONNECT as usize,
                 [cli_rst, addr_va, u64::from(rst_len), 0, 0, 0],
             ),
-            SyscallOutcome::Error(net_errno::ECONNREFUSED)
+            SyscallOutcome::Error(Errno::ECONNREFUSED)
         );
 
         stop.store(true, Ordering::Release);
@@ -3805,7 +3805,7 @@ fn sendmmsg_validates_fd_and_sends_multiple_messages() {
     );
     assert_eq!(
         env.syscall(X86_SYS_SENDMMSG, [file_fd, base, 0, 0, 0, 0]),
-        SyscallOutcome::Error(net_errno::ENOTSOCK),
+        SyscallOutcome::Error(Errno::ENOTSOCK),
         "sendmmsg(regular_file, vlen=0) must return ENOTSOCK"
     );
 

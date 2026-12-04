@@ -55,7 +55,7 @@ use rvisor_infra_edge::tunnel::{
     encode_intra_region_frame_into,
 };
 use rvisor_kernel_net::abi::{
-    AF_INET, AF_INET6, IPPROTO_TCP, MsgFlags, Readiness, SOL_SOCKET, SandboxEpoch, net_errno,
+    AF_INET, AF_INET6, Errno, IPPROTO_TCP, MsgFlags, Readiness, SOL_SOCKET, SandboxEpoch,
 };
 use rvisor_kernel_net::addr::{
     DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId,
@@ -1911,7 +1911,7 @@ fn m6_demo_2_egress_port_block_nat_edge_return_and_icmp_pmtud() {
             ) {
                 let so_err = i32::from_ne_bytes(err_bytes);
                 if so_err != 0 {
-                    assert_eq!(so_err, net_errno::ECONNREFUSED.0);
+                    assert_eq!(so_err, Errno::ECONNREFUSED.0);
                     return true;
                 }
             }
@@ -2686,7 +2686,7 @@ fn m6_demo_4_clone_semantics_durable_secret_strip_and_epoll_wake() {
         clone_stack
             .tcp_recv(active_tcp, &mut tmp, false, 1_000_000)
             .unwrap_err(),
-        net_errno::ECONNRESET
+        Errno::ECONNRESET
     );
     assert!(
         clone_wakes.wakes.iter().any(|w| {

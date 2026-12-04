@@ -4,7 +4,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{FileDescription, WaitEntry, WaitQueue};
 use rvisor_kernel_fs::{FileKind, PinnedFile, PollEvents, Vfs};
-use rvisor_kernel_net::abi::{MsgFlags, net_errno};
+use rvisor_kernel_net::abi::{MsgFlags};
 use rvisor_kernel_net::sockabi::LinuxMsgHdr;
 use rvisor_kernel_table::{Handle, RegisteredThread};
 use rvisor_kernel_task::{
@@ -295,7 +295,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     };
     if !is_socket_kind(info.kind) {
         clear_matching_restart_record(ctx, current_pc);
-        return net_errno::ENOTSOCK.into();
+        return Errno::ENOTSOCK.into();
     }
 
     if vlen == 0 {

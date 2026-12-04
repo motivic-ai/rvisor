@@ -14,7 +14,7 @@ use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, PollEvents, Vfs};
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, MsgFlags, SOCK_DGRAM,
-    SOCK_RAW, net_errno,
+    SOCK_RAW,
 };
 use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6};
@@ -476,7 +476,7 @@ fn netlink_route_user_unicast_delivers_to_target_and_rejects_unknown_pid() {
             }),
         )
         .unwrap_err();
-    assert_eq!(err, net_errno::ECONNREFUSED);
+    assert_eq!(err, Errno::ECONNREFUSED);
 
     // Connected netlink peer send (dest = None) also delivers unicast.
     sb.net

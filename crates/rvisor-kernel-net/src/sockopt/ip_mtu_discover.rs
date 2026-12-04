@@ -1,6 +1,6 @@
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{IPPROTO_IP, net_errno};
+use crate::abi::{IPPROTO_IP};
 use crate::sockopt::{SockoptTarget, read_i32, write_i32};
 
 pub const LEVEL: i32 = IPPROTO_IP;
@@ -13,14 +13,14 @@ const IP_PMTUDISC_OMIT: i32 = 5;
 
 pub fn get(target: &mut dyn SockoptTarget, out: &mut [u8]) -> Result<usize, Errno> {
     if !target.supports_ip_opts() {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     write_i32(out, target.options().ip_mtu_discover)
 }
 
 pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
     if !target.supports_ip_opts() {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     let v = read_i32(val)?;
     if !(IP_PMTUDISC_DONT..=IP_PMTUDISC_OMIT).contains(&v) {

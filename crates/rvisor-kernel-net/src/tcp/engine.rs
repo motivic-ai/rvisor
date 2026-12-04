@@ -18,7 +18,7 @@ use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{
     AF_INET, AF_INET6, DeferredActions, IPPROTO_TCP, PeerCredentials, Readiness, SOCK_STREAM,
-    SandboxEpoch, SnapshotError, WaitToken, net_errno,
+    SandboxEpoch, SnapshotError, WaitToken,
 };
 use crate::sockopt::{self, SocketOptions, SocketTimeout, SockoptTarget, TcpInfo};
 use crate::tcp::columns::{
@@ -350,7 +350,7 @@ impl ControlTable {
                 return Ok(candidate);
             }
         }
-        Err(net_errno::EADDRNOTAVAIL)
+        Err(Errno::EADDRNOTAVAIL)
     }
 
     fn is_port_bound_any_addr(
@@ -661,7 +661,7 @@ impl TcpEngine {
 
     pub fn socket(&self, domain: u16) -> Result<TcpSocketId, Errno> {
         if domain != AF_INET && domain != AF_INET6 {
-            return Err(net_errno::EAFNOSUPPORT);
+            return Err(Errno::EAFNOSUPPORT);
         }
         let mut ctrl = self.control.write().unwrap();
         let id = ctrl.next_id;
@@ -744,7 +744,7 @@ impl TcpEngine {
                 && s.sockopts.ipv6_v6only
                 && addr.ip.to_v4_mapped().is_some()
             {
-                return Err(net_errno::EADDRNOTAVAIL);
+                return Err(Errno::EADDRNOTAVAIL);
             }
             (
                 s.sockopts.reuse_addr,
@@ -759,7 +759,7 @@ impl TcpEngine {
             self.collect_shard_local_ports()
         } else {
             if self.has_shard_port_conflict(&addr.ip, addr.port, reuse_addr, reuse_port, v6only) {
-                return Err(net_errno::EADDRINUSE);
+                return Err(Errno::EADDRINUSE);
             }
             Vec::new()
         };
@@ -776,7 +776,7 @@ impl TcpEngine {
 
         let port = if addr.port == 0 {
             ctrl.alloc_ephemeral_port(&addr.ip, &shard_ports)
-                .map_err(|_| net_errno::EADDRINUSE)?
+                .map_err(|_| Errno::EADDRINUSE)?
         } else {
             // Check port conflicts against unpromoted control sockets (promoted sockets were
             // checked against their live TCP state in Step 2).
@@ -795,7 +795,7 @@ impl TcpEngine {
                         .unwrap_or(true)
                 });
                 if !all_allow_reuse {
-                    return Err(net_errno::EADDRINUSE);
+                    return Err(Errno::EADDRINUSE);
                 }
             }
             addr.port
@@ -911,7 +911,7 @@ impl TcpEngine {
         // Lock ONLY the child's shard after dropping `control` lock!
         let mut shard = self.lock_shard(child.shard as usize);
         shard.mark_accepted(child);
-        let tuple = shard.tuple(child).ok_or(net_errno::ECONNABORTED)?;
+        let tuple = shard.tuple(child).ok_or(Errno::ECONNABORTED)?;
         let peer = SocketAddr::new(tuple.remote_addr(), tuple.remote_port);
         Ok((TcpSocketId::Conn(child), peer))
     }
@@ -928,7 +928,7 @@ impl TcpEngine {
         sink: &mut impl TxFrameSink,
     ) -> Result<ConnHandle, Errno> {
         let TcpSocketId::Control(id) = sock else {
-            return Err(net_errno::EISCONN);
+            return Err(Errno::EISCONN);
         };
 
         // Snapshot live shard local ports before acquiring `self.control` when an ephemeral
@@ -981,7 +981,7 @@ impl TcpEngine {
             // or `::ffff:0.0.0.0`) targets loopback (`127.0.0.1` / `::1`).
             let (wire_remote_ip, resolved_local_ip) = if domain == AF_INET as u8 {
                 if remote.ip.version != 4 {
-                    return Err(net_errno::EAFNOSUPPORT);
+                    return Err(Errno::EAFNOSUPPORT);
                 }
                 let eff_remote = if remote.ip.is_unspecified() {
                     IpAddrBytes::LOOPBACK_V4
@@ -997,11 +997,11 @@ impl TcpEngine {
             } else {
                 // AF_INET6 socket:
                 if remote.ip.version == 4 {
-                    return Err(net_errno::EAFNOSUPPORT);
+                    return Err(Errno::EAFNOSUPPORT);
                 }
                 if let Some(mapped_v4) = remote.ip.to_v4_mapped() {
                     if v6only {
-                        return Err(net_errno::ENETUNREACH);
+                        return Err(Errno::ENETUNREACH);
                     }
                     let eff_v4 = if mapped_v4.is_unspecified() {
                         Ipv4Addr::LOCALHOST
@@ -1012,7 +1012,7 @@ impl TcpEngine {
                     let lip = match bound_ip {
                         Some(bip) if !bip.is_unspecified() => {
                             let Some(bound_v4) = bip.to_v4_mapped() else {
-                                return Err(net_errno::ENETUNREACH);
+                                return Err(Errno::ENETUNREACH);
                             };
                             if bound_v4.is_unspecified() {
                                 if eff_v4.is_loopback() {
@@ -1042,7 +1042,7 @@ impl TcpEngine {
                     // Pure IPv6 destination: reject if bound to IPv4-mapped address!
                     let lip = match bound_ip {
                         Some(bip) if bip.to_v4_mapped().is_some() => {
-                            return Err(net_errno::EAFNOSUPPORT);
+                            return Err(Errno::EAFNOSUPPORT);
                         }
                         Some(bip) if !bip.is_unspecified() => bip,
                         _ if eff_remote.is_loopback() => IpAddrBytes::LOOPBACK_V6,
@@ -1168,7 +1168,7 @@ impl TcpEngine {
         sink: &mut impl TxFrameSink,
     ) -> Result<usize, Errno> {
         let Some(h) = self.resolve_conn(sock) else {
-            return Err(net_errno::ENOTCONN);
+            return Err(Errno::ENOTCONN);
         };
         self.lock_shard(h.shard as usize)
             .recv(h, dst, peek, now_us, sink)
@@ -1185,7 +1185,7 @@ impl TcpEngine {
         let mut actions = DeferredActions::new();
         if let Some(h) = self.resolve_conn(sock) {
             if matches!(self.state(sock), Some(TcpState::TimeWait)) {
-                return Err(net_errno::ENOTCONN);
+                return Err(Errno::ENOTCONN);
             }
             self.lock_shard(h.shard as usize).shutdown(
                 h,
@@ -1229,7 +1229,7 @@ impl TcpEngine {
             actions.push_wake(sock.wait_token(), Readiness::IN | Readiness::HUP);
             return Ok(actions);
         }
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     }
 
     /// Clean up a failed `connect()` on a control socket: free the promoted shard slot,
@@ -1424,7 +1424,7 @@ impl TcpEngine {
                     TcpState::Closed | TcpState::Listen | TcpState::SynSent
                 )
             {
-                return Err(net_errno::ENOTCONN);
+                return Err(Errno::ENOTCONN);
             }
             let ip = if t.domain == AF_INET6 as u8 && t.ip_version == 4 {
                 IpAddrBytes::to_ipv6_mapped(Ipv4Addr::from(t.remote_addr().v4_octets()))
@@ -1440,7 +1440,7 @@ impl TcpEngine {
         if !ctrl.sockets.contains_key(&id) {
             return Err(Errno::EBADF);
         }
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     }
 
     /// Return the number of unread bytes in `sock`'s receive buffer (`FIONREAD`/`SIOCINQ`).

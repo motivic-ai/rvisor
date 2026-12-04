@@ -1,6 +1,6 @@
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{AF_NETLINK, net_errno};
+use crate::abi::{AF_NETLINK};
 use crate::sockopt::{SockoptTarget, read_only_err};
 
 /// Linux `SOL_NETLINK` (`270`, `include/linux/socket.h`).
@@ -10,7 +10,7 @@ pub const NAME: &str = "NETLINK_LIST_MEMBERSHIPS";
 
 pub fn get(target: &mut dyn SockoptTarget, out: &mut [u8]) -> Result<usize, Errno> {
     if target.domain() != i32::from(AF_NETLINK) {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     let groups = target.netlink_groups();
     if groups == 0 {

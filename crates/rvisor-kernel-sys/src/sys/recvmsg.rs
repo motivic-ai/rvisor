@@ -4,7 +4,7 @@
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::x86_64::syscall::SYS_RECVMSG as SYS_RECVMSG_X86_64;
 use rvisor_kernel_fs::{FdTable, PollEvents, Vfs};
-use rvisor_kernel_net::abi::{MsgFlags, net_errno};
+use rvisor_kernel_net::abi::{MsgFlags};
 use rvisor_kernel_net::sockabi::{
     LinuxCmsg, LinuxIovec, LinuxMsgHdr, decode_cmsgs, encode_cmsgs, encode_sockaddr,
     max_rights_for_cmsg_buf,
@@ -50,7 +50,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         Err(err) => return err.into(),
     };
     if mh.msg_iovlen > UIO_MAXIOV as u64 {
-        return net_errno::EMSGSIZE.into();
+        return Errno::EMSGSIZE.into();
     }
 
     let iovcnt = mh.msg_iovlen as usize;

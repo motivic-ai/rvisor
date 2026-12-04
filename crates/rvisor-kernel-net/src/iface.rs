@@ -11,7 +11,7 @@ use std::sync::RwLock;
 
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{AF_INET, AF_INET6, AF_UNSPEC, SandboxEpoch, SnapshotError, net_errno};
+use crate::abi::{AF_INET, AF_INET6, AF_UNSPEC, SandboxEpoch, SnapshotError};
 use crate::addr::{
     DEFAULT_LOCAL_IPV4_PREFIX_LEN, DEFAULT_PRIVATE_IPV6_PREFIX_LEN, Ipv6Prefix48, JobId,
     LOOPBACK_IPV4, LOOPBACK_IPV4_PREFIX_LEN, LOOPBACK_IPV6, LOOPBACK_IPV6_PREFIX_LEN,
@@ -1242,7 +1242,7 @@ impl InterfaceTable {
             .addrs
             .iter()
             .position(|a| a.addr == addr && a.prefix_len == prefix_len)
-            .ok_or(net_errno::EADDRNOTAVAIL)?;
+            .ok_or(Errno::EADDRNOTAVAIL)?;
 
         let removed = iface.addrs.remove(pos);
         let family = removed.family();
@@ -1301,7 +1301,7 @@ impl InterfaceTable {
                 .into_iter()
                 .find(|iface| gateway_on_link(iface, gw));
             let Some(iface) = matched else {
-                return Err(net_errno::ENETUNREACH);
+                return Err(Errno::ENETUNREACH);
             };
             route.oif = iface.index;
         } else {
@@ -1314,7 +1314,7 @@ impl InterfaceTable {
                 && !onlink
                 && !gateway_on_link(iface, gw)
             {
-                return Err(net_errno::ENETUNREACH);
+                return Err(Errno::ENETUNREACH);
             }
         }
 

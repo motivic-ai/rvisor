@@ -14,7 +14,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, AF_UNSPEC, DeferredActions, IPPROTO_TCP, MsgFlags, SOCK_DGRAM, SOL_SOCKET,
-    WaitToken, net_errno,
+    WaitToken,
 };
 use rvisor_kernel_net::addr::{JobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::iface::{DEFAULT_ETH0_MTU, InterfaceTable};
@@ -180,7 +180,7 @@ fn netlink_getroute_single_cloned_oversized_mismatch_and_unsupported() {
     assert_eq!(msgs[0].header.nlmsg_type, NLMSG_ERROR);
     assert_eq!(
         NlMsgErr::from_bytes(msgs[0].payload).unwrap().error,
-        -net_errno::EOPNOTSUPP.raw()
+        -Errno::EOPNOTSUPP.raw()
     );
 }
 
@@ -253,7 +253,7 @@ fn netlink_getrule_dump_and_multicast_enobufs() {
     }
     assert_eq!(
         tbl.recv(sub_id, &mut rx, MsgFlags::EMPTY),
-        Err(net_errno::ENOBUFS)
+        Err(Errno::ENOBUFS)
     );
 }
 

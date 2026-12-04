@@ -8,7 +8,7 @@
 //! stack directly over wire-format IPv4/IPv6 packets with a deterministic fake clock.
 
 use rvisor_kernel_net::abi::{
-    AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, Readiness, SOL_SOCKET, net_errno,
+    AF_INET, AF_INET6, Errno, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, Readiness, SOL_SOCKET,
 };
 use rvisor_kernel_net::stack::{
     LinkFault, NetStack, TEST_PEER_IPV4, TEST_PEER_IPV6, TestNet, TwoNodeLink,
@@ -1832,7 +1832,7 @@ fn gvisor_rst_exact_match_aborts_connection() {
         net.stack
             .tcp_recv(sock, &mut buf, false, net.now_us)
             .unwrap_err(),
-        net_errno::ECONNRESET
+        Errno::ECONNRESET
     );
 }
 
@@ -2795,7 +2795,7 @@ fn gvisor_dual_stack_v4_mapped_connect_and_v6only_refusal() {
         net.stack
             .tcp_connect(s_v6only, SocketAddr::new(mapped_peer, 80), net.now_us)
             .unwrap_err(),
-        net_errno::ENETUNREACH
+        Errno::ENETUNREACH
     );
 
     // 2. AF_INET6 with IPV6_V6ONLY = 0 (default) connects to ::ffff:198.51.100.200 emitting real IPv4 SYN!
@@ -3366,7 +3366,7 @@ fn gvisor_receive_and_send_on_reset_connection() {
         net.stack
             .tcp_recv(sock, &mut buf, false, net.now_us)
             .unwrap_err(),
-        net_errno::ECONNRESET
+        Errno::ECONNRESET
     );
     assert_eq!(
         net.stack.tcp_send(sock, b"more", net.now_us).unwrap_err(),
@@ -3493,7 +3493,7 @@ fn gvisor_active_connect_refused_on_syn_rst() {
             net.now_us,
         )
         .unwrap();
-    assert_eq!(i32::from_ne_bytes(err_buf), net_errno::ECONNREFUSED.0);
+    assert_eq!(i32::from_ne_bytes(err_buf), Errno::ECONNREFUSED.0);
 }
 
 /// Ported from gVisor `tcp_test.go: TestTwoNodeBulkTransferWithReorderAndDup`.

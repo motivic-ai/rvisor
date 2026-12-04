@@ -9,7 +9,7 @@ use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{
     AF_INET, AF_INET6, AF_UNSPEC, DeferredActions, IPPROTO_UDP, MsgFlags, PeerCredentials,
-    Readiness, SOCK_DGRAM, SnapshotError, WaitToken, net_errno,
+    Readiness, SOCK_DGRAM, SnapshotError, WaitToken,
 };
 use crate::buf::{ColumnStore, DirtyColumnPages};
 use crate::sockopt::{self, SocketOptions, SockoptTarget};
@@ -315,7 +315,7 @@ impl UdpTable {
 
     pub fn socket(&mut self, domain: u16) -> Result<UdpSocketId, Errno> {
         if domain != AF_INET && domain != AF_INET6 {
-            return Err(net_errno::EAFNOSUPPORT);
+            return Err(Errno::EAFNOSUPPORT);
         }
         let idx = if let Some(slot) = self.free_list.pop() {
             slot as usize
@@ -398,7 +398,7 @@ impl UdpTable {
             && (row.flags & UDP_FLAG_V6ONLY) != 0
             && addr.ip.to_v4_mapped().is_some()
         {
-            return Err(net_errno::EADDRNOTAVAIL);
+            return Err(Errno::EADDRNOTAVAIL);
         }
 
         let port = if addr.port == 0 {
@@ -407,7 +407,7 @@ impl UdpTable {
                 Err(_) if (row.flags & UDP_FLAG_REUSEADDR) != 0 => {
                     self.alloc_reusable_ephemeral_port(idx, &row, &addr.ip)?
                 }
-                Err(_) => return Err(net_errno::EADDRINUSE),
+                Err(_) => return Err(Errno::EADDRINUSE),
             }
         } else {
             self.check_bind_conflict(idx, &row, &addr.ip, addr.port)?;
@@ -565,7 +565,7 @@ impl UdpTable {
             Some(d) => d,
             None => {
                 if (row.flags & UDP_FLAG_CONNECTED) == 0 {
-                    return Err(net_errno::EDESTADDRREQ);
+                    return Err(Errno::EDESTADDRREQ);
                 }
                 SocketAddr::new(row.remote_addr(), row.remote_port)
             }
@@ -589,7 +589,7 @@ impl UdpTable {
                     payload: Vec::new(),
                     dst: SocketAddr::new(wire_dst, target.port),
                     offender: IpAddrBytes::UNSPEC_V6,
-                    ee_errno: net_errno::EMSGSIZE.0 as u32,
+                    ee_errno: Errno::EMSGSIZE.0 as u32,
                     ee_origin: 1, // SO_EE_ORIGIN_LOCAL
                     ee_type: 0,
                     ee_code: 0,
@@ -598,7 +598,7 @@ impl UdpTable {
                     ip_ver: 6,
                 });
             }
-            return Err(net_errno::EMSGSIZE);
+            return Err(Errno::EMSGSIZE);
         }
 
         let is_v4_multicast = wire_dst.version == 4 && (wire_dst.v4_octets()[0] & 0xf0) == 0xe0;
@@ -1184,7 +1184,7 @@ impl UdpTable {
         }
         let row = UdpRow::decode(self.rows.row_bytes(id.index as usize));
         if (row.flags & UDP_FLAG_CONNECTED) == 0 {
-            return Err(net_errno::ENOTCONN);
+            return Err(Errno::ENOTCONN);
         }
         let ip = row.remote_addr();
         let ip = if row.domain == AF_INET6 as u8 && ip.version == 4 {
@@ -1473,7 +1473,7 @@ impl UdpTable {
     ) -> Result<(IpAddrBytes, IpAddrBytes), Errno> {
         if row.domain == AF_INET as u8 {
             if target_ip.version != 4 {
-                return Err(net_errno::EAFNOSUPPORT);
+                return Err(Errno::EAFNOSUPPORT);
             }
             let src = if target_ip.is_loopback() {
                 IpAddrBytes::LOOPBACK_V4
@@ -1489,7 +1489,7 @@ impl UdpTable {
             };
             if target_ip.version == 4 {
                 if (row.flags & UDP_FLAG_V6ONLY) != 0 {
-                    return Err(net_errno::ENETUNREACH);
+                    return Err(Errno::ENETUNREACH);
                 }
                 if (row.flags & UDP_FLAG_IMPLICIT_BIND) == 0
                     && let Some(bound) = bound_addr
@@ -1497,7 +1497,7 @@ impl UdpTable {
                     && bound.version == 6
                     && bound.to_v4_mapped().is_none()
                 {
-                    return Err(net_errno::ENETUNREACH);
+                    return Err(Errno::ENETUNREACH);
                 }
                 let src = if target_ip.is_loopback() {
                     IpAddrBytes::LOOPBACK_V4
@@ -1508,7 +1508,7 @@ impl UdpTable {
             }
             if let Some(mapped) = target_ip.to_v4_mapped() {
                 if (row.flags & UDP_FLAG_V6ONLY) != 0 {
-                    return Err(net_errno::ENETUNREACH);
+                    return Err(Errno::ENETUNREACH);
                 }
                 if (row.flags & UDP_FLAG_IMPLICIT_BIND) == 0
                     && let Some(bound) = bound_addr
@@ -1516,7 +1516,7 @@ impl UdpTable {
                     && bound.version == 6
                     && bound.to_v4_mapped().is_none()
                 {
-                    return Err(net_errno::ENETUNREACH);
+                    return Err(Errno::ENETUNREACH);
                 }
                 let src = if mapped.is_loopback() {
                     IpAddrBytes::LOOPBACK_V4
@@ -1528,7 +1528,7 @@ impl UdpTable {
                 if let Some(bound) = bound_addr
                     && (bound.version == 4 || bound.to_v4_mapped().is_some())
                 {
-                    return Err(net_errno::EAFNOSUPPORT);
+                    return Err(Errno::EAFNOSUPPORT);
                 }
                 let src = if target_ip.is_loopback() {
                     IpAddrBytes::LOOPBACK_V6
@@ -1572,7 +1572,7 @@ impl UdpTable {
                     || ((self_row.flags & UDP_FLAG_REUSEADDR) != 0
                         && (other.flags & UDP_FLAG_REUSEADDR) != 0);
                 if !reuse_ok {
-                    return Err(net_errno::EADDRINUSE);
+                    return Err(Errno::EADDRINUSE);
                 }
             }
         }
@@ -1598,7 +1598,7 @@ impl UdpTable {
                 return Ok(p);
             }
         }
-        Err(net_errno::EADDRNOTAVAIL)
+        Err(Errno::EADDRNOTAVAIL)
     }
 
     fn alloc_reusable_ephemeral_port(
@@ -1616,7 +1616,7 @@ impl UdpTable {
                 return Ok(p);
             }
         }
-        Err(net_errno::EADDRINUSE)
+        Err(Errno::EADDRINUSE)
     }
 }
 
@@ -1668,7 +1668,7 @@ impl SockoptTarget for UdpSockoptAdapter<'_> {
             return Err(Errno::ENODEV);
         }
         if self.mcast_groups.contains(&group) {
-            return Err(net_errno::EADDRINUSE);
+            return Err(Errno::EADDRINUSE);
         }
         self.mcast_groups.push(group);
         Ok(())
@@ -1686,7 +1686,7 @@ impl SockoptTarget for UdpSockoptAdapter<'_> {
             return Err(Errno::ENODEV);
         }
         let Some(pos) = self.mcast_groups.iter().position(|g| *g == group) else {
-            return Err(net_errno::EADDRNOTAVAIL);
+            return Err(Errno::EADDRNOTAVAIL);
         };
         self.mcast_groups.swap_remove(pos);
         Ok(())
@@ -1702,7 +1702,7 @@ impl SockoptTarget for UdpSockoptAdapter<'_> {
         };
         let entry = (group, resolved_if);
         if self.mcast_groups_v6.contains(&entry) {
-            return Err(net_errno::EADDRINUSE);
+            return Err(Errno::EADDRINUSE);
         }
         self.mcast_groups_v6.push(entry);
         Ok(())
@@ -1718,7 +1718,7 @@ impl SockoptTarget for UdpSockoptAdapter<'_> {
         };
         let entry = (group, resolved_if);
         let Some(pos) = self.mcast_groups_v6.iter().position(|e| *e == entry) else {
-            return Err(net_errno::EADDRNOTAVAIL);
+            return Err(Errno::EADDRNOTAVAIL);
         };
         self.mcast_groups_v6.swap_remove(pos);
         Ok(())

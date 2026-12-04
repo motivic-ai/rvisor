@@ -5,7 +5,7 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_net::abi::{
-    DeferredActions, FdHandle, MsgFlags, PeerCredentials, Readiness, SOL_SOCKET, net_errno,
+    DeferredActions, FdHandle, MsgFlags, PeerCredentials, Readiness, SOL_SOCKET,
 };
 use rvisor_kernel_net::procfs::format_proc_net_tcp;
 use rvisor_kernel_net::unix::UnixTable;
@@ -94,13 +94,13 @@ fn unix_connect_and_dgram_send_wrong_type_abstract_vs_pathname() {
     let seq_cli = table.socket(UnixSockType::SeqPacket, creds).unwrap();
     assert_eq!(
         table.connect(seq_cli, &abs_addr, creds, &mut deferred),
-        Err(net_errno::ECONNREFUSED)
+        Err(Errno::ECONNREFUSED)
     );
 
     let dgram_cli = table.socket(UnixSockType::Dgram, creds).unwrap();
     assert_eq!(
         table.connect(dgram_cli, &abs_addr, creds, &mut deferred),
-        Err(net_errno::ECONNREFUSED)
+        Err(Errno::ECONNREFUSED)
     );
     assert_eq!(
         table.sendmsg(
@@ -112,7 +112,7 @@ fn unix_connect_and_dgram_send_wrong_type_abstract_vs_pathname() {
             creds,
             &mut deferred,
         ),
-        Err(net_errno::ECONNREFUSED)
+        Err(Errno::ECONNREFUSED)
     );
 
     // Pathname SOCK_STREAM vs SOCK_SEQPACKET & SOCK_DGRAM -> EPROTOTYPE.
@@ -122,11 +122,11 @@ fn unix_connect_and_dgram_send_wrong_type_abstract_vs_pathname() {
 
     assert_eq!(
         table.connect(seq_cli, &path_addr, creds, &mut deferred),
-        Err(net_errno::EPROTOTYPE)
+        Err(Errno::EPROTOTYPE)
     );
     assert_eq!(
         table.connect(dgram_cli, &path_addr, creds, &mut deferred),
-        Err(net_errno::EPROTOTYPE)
+        Err(Errno::EPROTOTYPE)
     );
     assert_eq!(
         table.sendmsg(
@@ -138,7 +138,7 @@ fn unix_connect_and_dgram_send_wrong_type_abstract_vs_pathname() {
             creds,
             &mut deferred,
         ),
-        Err(net_errno::EPROTOTYPE)
+        Err(Errno::EPROTOTYPE)
     );
 
     for id in [abs_stream, path_stream, seq_cli, dgram_cli] {
@@ -180,7 +180,7 @@ fn unix_stream_listener_close_resets_unaccepted_clients() {
     let mut buf = [0u8; 16];
     assert_eq!(
         table.recv(c1, &mut buf, MsgFlags::EMPTY, &mut deferred),
-        Err(net_errno::ECONNRESET)
+        Err(Errno::ECONNRESET)
     );
     let mut err_buf = [0u8; 4];
     let n = table
@@ -199,7 +199,7 @@ fn unix_stream_listener_close_resets_unaccepted_clients() {
         .getsockopt(c2, SOL_SOCKET, SO_ERROR, &mut err_buf)
         .unwrap();
     assert_eq!(n, 4);
-    assert_eq!(i32::from_ne_bytes(err_buf), net_errno::ECONNRESET.0);
+    assert_eq!(i32::from_ne_bytes(err_buf), Errno::ECONNRESET.0);
     let eof2 = table
         .recv(c2, &mut buf, MsgFlags::EMPTY, &mut deferred)
         .unwrap();
@@ -234,7 +234,7 @@ fn unix_autobind_assigns_5_hex_abstract_name_and_skips_in_use() {
 
     // Binding another socket to the autobound name must fail with EADDRINUSE.
     let s2 = table.socket(UnixSockType::Stream, creds).unwrap();
-    assert_eq!(table.bind(s2, a1.clone()), Err(net_errno::EADDRINUSE));
+    assert_eq!(table.bind(s2, a1.clone()), Err(Errno::EADDRINUSE));
 
     // Re-autobinding an already-bound socket is a no-op and preserves its address.
     table.bind(s1, UnixAddr::Unbound).unwrap();
@@ -265,7 +265,7 @@ fn unix_dgram_accept_returns_eopnotsupp() {
     let mut deferred = DeferredActions::new();
 
     let dg = table.socket(UnixSockType::Dgram, creds).unwrap();
-    assert_eq!(table.accept(dg, &mut deferred), Err(net_errno::EOPNOTSUPP));
+    assert_eq!(table.accept(dg, &mut deferred), Err(Errno::EOPNOTSUPP));
 
     let st = table.socket(UnixSockType::Stream, creds).unwrap();
     assert_eq!(table.accept(st, &mut deferred), Err(Errno::EINVAL));
@@ -297,7 +297,7 @@ fn unix_seqpacket_unconnected_sendto_returns_enotconn() {
             creds,
             &mut deferred,
         ),
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     );
     assert_eq!(
         table.sendmsg(
@@ -309,7 +309,7 @@ fn unix_seqpacket_unconnected_sendto_returns_enotconn() {
             creds,
             &mut deferred,
         ),
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     );
 
     table.close(cli, &mut deferred).unwrap();

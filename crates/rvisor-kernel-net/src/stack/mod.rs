@@ -17,7 +17,7 @@ use std::sync::{Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{DeferredActions, MsgFlags, Readiness, SandboxEpoch, SnapshotError, net_errno};
+use crate::abi::{DeferredActions, MsgFlags, Readiness, SandboxEpoch, SnapshotError};
 use crate::addr::{JobId, SandboxNetworkIdentity};
 use crate::icmp::{IcmpEngine, IcmpIngressAction, IcmpRxMessage, IcmpSocketId};
 use crate::iface::{ETH0_IFINDEX, InterfaceTable, LO_IFINDEX, RT_TABLE_LOCAL, RT_TABLE_MAIN};
@@ -621,7 +621,7 @@ impl NetStack {
                 .into_iter()
                 .any(|(_, a)| a.addr == target_ip);
             if !has_addr {
-                return Err(net_errno::EADDRNOTAVAIL);
+                return Err(Errno::EADDRNOTAVAIL);
             }
         }
         self.icmp.lock().unwrap().bind(id, local_ip, echo_id)
@@ -749,7 +749,7 @@ impl NetStack {
         {
             Ok(())
         } else {
-            Err(net_errno::ENETUNREACH)
+            Err(Errno::ENETUNREACH)
         }
     }
 
@@ -1364,11 +1364,11 @@ impl NetStack {
         actions: &mut DeferredActions,
     ) {
         let errno = match kind {
-            IcmpErrorKind::PortUnreachable => net_errno::ECONNREFUSED,
-            IcmpErrorKind::HostUnreachable => net_errno::EHOSTUNREACH,
-            IcmpErrorKind::NetUnreachable => net_errno::ENETUNREACH,
-            IcmpErrorKind::PacketTooBig { .. } => net_errno::EMSGSIZE,
-            IcmpErrorKind::TimeExceeded => net_errno::EHOSTUNREACH,
+            IcmpErrorKind::PortUnreachable => Errno::ECONNREFUSED,
+            IcmpErrorKind::HostUnreachable => Errno::EHOSTUNREACH,
+            IcmpErrorKind::NetUnreachable => Errno::ENETUNREACH,
+            IcmpErrorKind::PacketTooBig { .. } => Errno::EMSGSIZE,
+            IcmpErrorKind::TimeExceeded => Errno::EHOSTUNREACH,
         };
 
         match quoted.inner_proto {

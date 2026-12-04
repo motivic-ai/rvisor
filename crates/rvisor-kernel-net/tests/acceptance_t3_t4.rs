@@ -19,7 +19,7 @@ use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, AF_UNSPEC, DeferredActions, EndpointId, FdHandle, FdReleaser, IPPROTO_IP,
     IPPROTO_IPV6, IPPROTO_TCP, MsgFlags, PeerCredentials, Readiness, SCM_MAX_FD, SOCK_DGRAM,
     SOCK_RAW, SOCK_STREAM, SOL_SOCKET, SandboxEpoch, ShutdownHow, WaitNotifier, WaitToken,
-    WakeEvent, net_errno,
+    WakeEvent,
 };
 use rvisor_kernel_net::addr::{
     DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, Ipv6Prefix48, JobId,
@@ -149,7 +149,7 @@ impl UnixPathHook for MockVfsPathHook {
     fn bind_path(&self, path: &[u8], endpoint: EndpointId) -> Result<(), Errno> {
         let mut map = self.entries.lock().unwrap();
         if map.contains_key(path) {
-            return Err(net_errno::EADDRINUSE);
+            return Err(Errno::EADDRINUSE);
         }
         map.insert(path.to_vec(), endpoint);
         self.binds.fetch_add(1, Ordering::Relaxed);
@@ -279,7 +279,7 @@ fn t3_unix_stream_lifecycle_partial_io_peek_shutdown_and_creds() {
     table.bind(listener, addr.clone()).unwrap();
     // Duplicate abstract bind must fail with EADDRINUSE.
     let dup = table.socket(UnixSockType::Stream, server_creds).unwrap();
-    assert_eq!(table.bind(dup, addr.clone()), Err(net_errno::EADDRINUSE));
+    assert_eq!(table.bind(dup, addr.clone()), Err(Errno::EADDRINUSE));
     table.close(dup, &mut deferred).unwrap();
 
     table.listen(listener, 4, server_creds).unwrap();
@@ -489,7 +489,7 @@ fn t3_unix_stream_lifecycle_partial_io_peek_shutdown_and_creds() {
     assert!(table.poll_readiness(a).unwrap().contains(Readiness::ERR));
     assert_eq!(
         table.recv(a, &mut part, MsgFlags::EMPTY, &mut deferred),
-        Err(net_errno::ECONNRESET)
+        Err(Errno::ECONNRESET)
     );
     // Subsequent recv after ECONNRESET returns EOF (0).
     assert_eq!(
@@ -581,7 +581,7 @@ fn t3_unix_dgram_self_connect_trunc_and_vfs_path_hook() {
         .unwrap();
     assert_eq!(
         table.send(sock, b"nope", MsgFlags::EMPTY, creds, &mut deferred),
-        Err(net_errno::EDESTADDRREQ)
+        Err(Errno::EDESTADDRREQ)
     );
 
     // Unconnected sendto still works through the VFS hook.
@@ -1771,7 +1771,7 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
             },
             &mut ports,
         ),
-        Err(net_errno::EADDRINUSE)
+        Err(Errno::EADDRINUSE)
     );
 
     let mut deferred = DeferredActions::new();
@@ -2089,7 +2089,7 @@ fn t4_netlink_route_wire_format_getlink_getaddr_getroute_and_errors() {
     assert_eq!(unk_msgs[0].header.nlmsg_seq, 404);
     assert_eq!(unk_msgs[0].header.nlmsg_pid, bound.port_id);
     let nlerr = NlMsgErr::from_bytes(unk_msgs[0].payload).unwrap();
-    assert_eq!(nlerr.error, -net_errno::EOPNOTSUPP.raw());
+    assert_eq!(nlerr.error, -Errno::EOPNOTSUPP.raw());
     assert_eq!(nlerr.msg.nlmsg_type, 999);
     assert_eq!(nlerr.msg.nlmsg_seq, 404);
 
@@ -2144,17 +2144,17 @@ fn sockopt_dispatch_covers_all_27_options_and_validation() {
     assert_eq!(tcp.rcvbuf_callbacks, 1);
 
     // SO_ERROR(4) clears on read and rejects set.
-    tcp.options.last_error = net_errno::ECONNREFUSED.raw();
+    tcp.options.last_error = Errno::ECONNREFUSED.raw();
     sockopt::getsockopt(&mut tcp, SOL_SOCKET, 4, &mut out).unwrap();
     assert_eq!(
         i32::from_ne_bytes(out[..4].try_into().unwrap()),
-        net_errno::ECONNREFUSED.raw()
+        Errno::ECONNREFUSED.raw()
     );
     sockopt::getsockopt(&mut tcp, SOL_SOCKET, 4, &mut out).unwrap();
     assert_eq!(i32::from_ne_bytes(out[..4].try_into().unwrap()), 0);
     assert_eq!(
         sockopt::setsockopt(&mut tcp, SOL_SOCKET, 4, &0i32.to_ne_bytes()),
-        Err(net_errno::ENOPROTOOPT)
+        Err(Errno::ENOPROTOOPT)
     );
 
     // SO_TYPE(3), SO_ACCEPTCONN(30), SO_DOMAIN(39), SO_PROTOCOL(38), SO_PEERCRED(17).
@@ -2277,34 +2277,34 @@ fn sockopt_dispatch_covers_all_27_options_and_validation() {
     // Unknown option returns ENOPROTOOPT.
     assert_eq!(
         sockopt::getsockopt(&mut tcp, SOL_SOCKET, 9999, &mut out),
-        Err(net_errno::ENOPROTOOPT)
+        Err(Errno::ENOPROTOOPT)
     );
     assert_eq!(
         sockopt::setsockopt(&mut tcp, SOL_SOCKET, 9999, &0i32.to_ne_bytes()),
-        Err(net_errno::ENOPROTOOPT)
+        Err(Errno::ENOPROTOOPT)
     );
 
     // Non-TCP socket (NetlinkSocket) rejects IPPROTO_TCP / IP_RECVERR / IPV6_RECVERR options with EOPNOTSUPP.
     let mut nl = NetlinkSocket::new(SOCK_DGRAM, NETLINK_ROUTE, WaitToken(9)).unwrap();
     assert_eq!(
         sockopt::setsockopt(&mut nl, IPPROTO_TCP, 1, &1i32.to_ne_bytes()),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     assert_eq!(
         sockopt::setsockopt(&mut nl, IPPROTO_IP, 11, &1i32.to_ne_bytes()),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     assert_eq!(
         sockopt::getsockopt(&mut nl, IPPROTO_IP, 11, &mut out),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     assert_eq!(
         sockopt::setsockopt(&mut nl, IPPROTO_IPV6, 25, &1i32.to_ne_bytes()),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     assert_eq!(
         sockopt::getsockopt(&mut nl, IPPROTO_IPV6, 25, &mut out),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
 }
 
@@ -2369,12 +2369,13 @@ pub mod rvisor_kernel_abi {{
     pub mod errno {{
         #[derive(Copy, Clone, Debug, Eq, PartialEq)]
         pub struct Errno(pub i32);
+        impl Errno {{
+            pub const ENOPROTOOPT: Self = Self(92);
+        }}
     }}
 }}
 pub mod abi {{
-    pub mod net_errno {{
-        pub const ENOPROTOOPT: crate::rvisor_kernel_abi::errno::Errno = crate::rvisor_kernel_abi::errno::Errno(92);
-    }}
+    pub use crate::rvisor_kernel_abi::errno::Errno;
 }}
 pub mod sockopt {{
     pub trait SockoptTarget {{}}

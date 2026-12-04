@@ -1,6 +1,6 @@
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{IPPROTO_IP, net_errno};
+use crate::abi::{IPPROTO_IP};
 use crate::sockopt::{SockoptTarget, read_only_err};
 
 pub const LEVEL: i32 = IPPROTO_IP;
@@ -14,7 +14,7 @@ pub fn get(_target: &mut dyn SockoptTarget, _out: &mut [u8]) -> Result<usize, Er
 
 pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
     if !target.supports_ip_opts() {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     // Accepts `struct ip_mreq` (8 B) or `struct ip_mreqn` (12 B).
     if val.len() < 8 {

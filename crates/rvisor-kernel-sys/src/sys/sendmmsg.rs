@@ -2,7 +2,6 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_fs::FileKind;
-use rvisor_kernel_net::abi::net_errno;
 use rvisor_kernel_net::sockabi::LinuxMsgHdr;
 
 use crate::sys::_fs::{file_info, tri};
@@ -35,7 +34,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     // Validate the descriptor first so `vlen == 0` still reports `EBADF` / `ENOTSOCK`.
     let info = tri!(file_info(vfs, ctx.thread, fd_table, fd));
     if !is_socket_kind(info.kind) {
-        return net_errno::ENOTSOCK.into();
+        return Errno::ENOTSOCK.into();
     }
 
     if vlen == 0 {

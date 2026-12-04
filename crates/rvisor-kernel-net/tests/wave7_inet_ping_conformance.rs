@@ -23,7 +23,7 @@ use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, Vfs};
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
-    SOL_SOCKET, WaitToken, net_errno,
+    SOL_SOCKET, WaitToken,
 };
 use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6};
@@ -234,13 +234,13 @@ fn socketpair_invalid_type_on_inet_returns_esocktnosupport() {
         .net
         .socketpair(&sb.vfs, &sb.thread, &sb.fds, i32::from(AF_INET), 0, 0)
         .unwrap_err();
-    assert_eq!(err4, net_errno::ESOCKTNOSUPPORT);
+    assert_eq!(err4, Errno::ESOCKTNOSUPPORT);
 
     let err6 = sb
         .net
         .socketpair(&sb.vfs, &sb.thread, &sb.fds, i32::from(AF_INET6), 0, 0)
         .unwrap_err();
-    assert_eq!(err6, net_errno::ESOCKTNOSUPPORT);
+    assert_eq!(err6, Errno::ESOCKTNOSUPPORT);
 
     let err_stream = sb
         .net
@@ -253,7 +253,7 @@ fn socketpair_invalid_type_on_inet_returns_esocktnosupport() {
             0,
         )
         .unwrap_err();
-    assert_eq!(err_stream, net_errno::EOPNOTSUPP);
+    assert_eq!(err_stream, Errno::EOPNOTSUPP);
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn udp_dual_stack_sendto_errors_and_unbound_local_addr() {
     let dst_mapped = SocketAddr::new(IpAddrBytes::to_ipv6_mapped(Ipv4Addr::LOCALHOST), 9999);
     assert_eq!(
         stack.udp_sendto(v6, b"hi", Some(dst_mapped), 1).err(),
-        Some(net_errno::ENETUNREACH)
+        Some(Errno::ENETUNREACH)
     );
     stack.udp_close(v6).unwrap();
 
@@ -342,7 +342,7 @@ fn udp_dual_stack_sendto_errors_and_unbound_local_addr() {
     let dst_v6 = SocketAddr::new(IpAddrBytes::LOOPBACK_V6, 9999);
     assert_eq!(
         stack.udp_sendto(v4m, b"hi", Some(dst_v6), 2).err(),
-        Some(net_errno::EAFNOSUPPORT)
+        Some(Errno::EAFNOSUPPORT)
     );
     stack.udp_close(v4m).unwrap();
 
@@ -384,7 +384,7 @@ fn tcp_and_udp_ephemeral_exhaustion_with_reuseaddr() {
     assert_ne!(a1.port, a2.port);
     assert_eq!(
         stack.tcp_bind(t3, SocketAddr::new(IpAddrBytes::LOOPBACK_V4, 0)),
-        Err(net_errno::EADDRINUSE)
+        Err(Errno::EADDRINUSE)
     );
     for s in [t1, t2, t3] {
         let _ = stack.tcp_close(s, 2);
@@ -466,7 +466,7 @@ fn tcp_control_info_state_listen_shutdown_and_v4mapped_connect_v6() {
         stack
             .tcp_connect(v6, SocketAddr::new(IpAddrBytes::LOOPBACK_V6, 8080), 8)
             .unwrap_err(),
-        net_errno::EAFNOSUPPORT
+        Errno::EAFNOSUPPORT
     );
     let _ = stack.tcp_close(
         TcpSocketId::Control(match v6 {
@@ -502,7 +502,7 @@ fn ping_socket_bind_validation_options_and_cmsg_roundtrip() {
             p4,
             &LinuxSockAddr::Inet(Ipv4Addr::BROADCAST, 0),
         ),
-        Err(net_errno::EADDRNOTAVAIL)
+        Err(Errno::EADDRNOTAVAIL)
     );
     assert_eq!(
         sb.net.bind(
@@ -512,7 +512,7 @@ fn ping_socket_bind_validation_options_and_cmsg_roundtrip() {
             p4,
             &LinuxSockAddr::Inet(Ipv4Addr::new(224, 0, 2, 1), 0),
         ),
-        Err(net_errno::EADDRNOTAVAIL)
+        Err(Errno::EADDRNOTAVAIL)
     );
     sb.net
         .bind(

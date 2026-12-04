@@ -5,7 +5,7 @@
 //! and TCP over a NIC that drains slower than the stack sends still delivers every byte.
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_net::abi::{AF_INET, net_errno};
+use rvisor_kernel_net::abi::AF_INET;
 use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::stack::{NetStack, TX_QUEUE_MAX_FRAMES, TwoNodeLink};
 use rvisor_kernel_net::tcp::{SocketAddr, TcpConfig};
@@ -49,15 +49,15 @@ fn without_eth0_routes_off_box_destinations_are_unreachable() {
     let off_box = SocketAddr::v4(10, 1, 2, 3, 53);
     assert_eq!(
         stack.udp_sendto(udp, &[1; 8], Some(off_box), 1).map(|_| ()),
-        Err(net_errno::ENETUNREACH)
+        Err(Errno::ENETUNREACH)
     );
-    assert_eq!(stack.udp_connect(udp, off_box), Err(net_errno::ENETUNREACH));
+    assert_eq!(stack.udp_connect(udp, off_box), Err(Errno::ENETUNREACH));
     let tcp = stack.tcp_socket(AF_INET).unwrap();
     assert_eq!(
         stack
             .tcp_connect(tcp, SocketAddr::v4(10, 1, 2, 3, 80), 1)
             .map(|_| ()),
-        Err(net_errno::ENETUNREACH)
+        Err(Errno::ENETUNREACH)
     );
     let lo = SocketAddr::v4(127, 0, 0, 1, 9);
     assert!(

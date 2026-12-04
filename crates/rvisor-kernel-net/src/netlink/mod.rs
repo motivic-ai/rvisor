@@ -13,7 +13,7 @@ use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{
     AF_NETLINK, DeferredActions, MsgFlags, PeerCredentials, Readiness, SOCK_DGRAM, SOCK_RAW,
-    WaitToken, net_errno,
+    WaitToken,
 };
 use crate::iface::InterfaceTable;
 use crate::netlink::route::{build_error_msg, dispatch_route_message_with_broadcasts};
@@ -65,7 +65,7 @@ impl NetlinkPortTable {
             if self.used.insert(requested) {
                 return Ok(requested);
             }
-            return Err(net_errno::EADDRINUSE);
+            return Err(Errno::EADDRINUSE);
         }
 
         if hint_pid != 0 {
@@ -84,7 +84,7 @@ impl NetlinkPortTable {
                     return Ok(candidate);
                 }
             }
-            return Err(net_errno::EADDRNOTAVAIL);
+            return Err(Errno::EADDRNOTAVAIL);
         }
 
         // Auto-assign a free non-zero port ID.
@@ -99,7 +99,7 @@ impl NetlinkPortTable {
                 return Ok(candidate);
             }
         }
-        Err(net_errno::EADDRNOTAVAIL)
+        Err(Errno::EADDRNOTAVAIL)
     }
 
     /// Release a previously allocated port ID.
@@ -152,10 +152,10 @@ impl NetlinkSocket {
     /// `NETLINK_ROUTE` and `NETLINK_KOBJECT_UEVENT`).
     pub fn new(sock_type: i32, protocol: i32, wait_token: WaitToken) -> Result<Self, Errno> {
         if sock_type != SOCK_DGRAM && sock_type != SOCK_RAW {
-            return Err(net_errno::ESOCKTNOSUPPORT);
+            return Err(Errno::ESOCKTNOSUPPORT);
         }
         if protocol != NETLINK_ROUTE && protocol != NETLINK_KOBJECT_UEVENT {
-            return Err(net_errno::EPROTONOSUPPORT);
+            return Err(Errno::EPROTONOSUPPORT);
         }
         Ok(Self {
             sock_type,
@@ -276,7 +276,7 @@ impl NetlinkSocket {
         }
 
         if self.protocol == NETLINK_KOBJECT_UEVENT {
-            return Err(net_errno::ECONNREFUSED);
+            return Err(Errno::ECONNREFUSED);
         }
 
         let messages = match parse_netlink_messages(data) {
@@ -391,7 +391,7 @@ impl NetlinkSocket {
     pub fn recv(&mut self, out: &mut [u8], flags: MsgFlags) -> Result<NetlinkRecvResult, Errno> {
         if self.enobufs_pending {
             self.enobufs_pending = false;
-            return Err(net_errno::ENOBUFS);
+            return Err(Errno::ENOBUFS);
         }
         let Some(front) = self.recv_queue.front() else {
             return Err(Errno::EAGAIN);
