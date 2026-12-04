@@ -382,6 +382,12 @@ pub trait DataLog: Send + Sync {
         Ok(self.last_index())
     }
 
+    /// Like [`Self::linearize_barrier`], but bypasses any local leader lease and waits for any
+    /// timed-out synchronous proposals from the current term to resolve before confirming quorum.
+    fn quorum_barrier(&self) -> Result<u64, DataError> {
+        self.linearize_barrier()
+    }
+
     /// Return a serialized state-machine snapshot `(applied_index, snapshot_bytes)` if this log
     /// maintains a compacted checkpoint (such as [`crate::RaftDataLog`] backed by
     /// [`crate::DataRaftStateMachine`]).

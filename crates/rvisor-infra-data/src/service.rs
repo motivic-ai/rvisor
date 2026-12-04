@@ -1839,6 +1839,17 @@ pub struct DataService {
     synced_leader_term: AtomicU64,
     // A following follower sync must finish even a recovery abandoned by a former leader.
     force_sync_pending: AtomicBool,
+    /// Set when an ambiguous commit occurs on a snapshotless replicated log so the next
+    /// forced recovery resets serving state and replays from index 1 rather than skipping
+    /// records at or below `applied_index`.
+    snapshotless_resync_pending: AtomicBool,
+    /// Monotonic invalidation counter preventing a concurrent recovery from re-marking the
+    /// leader synced if a newer ambiguous proposal timed out while recovery was in flight.
+    resync_epoch: AtomicU64,
+    /// Term of the latest ambiguous same-term proposal; same-term recovery must use
+    /// `quorum_barrier()` rather than a cached leader lease so timed-out proposals are decided
+    /// and applied before the leader is marked synced again.
+    ambiguous_term: AtomicU64,
     /// Serializes leader-takeover linearization + state sync across concurrent RPCs.
     failover_sync_mu: Mutex<()>,
     /// Tracks automatic Raft log compaction baseline and serializes background compactions.
@@ -1915,6 +1926,9 @@ impl DataService {
             apply_queues: Arc::default(),
             synced_leader_term: AtomicU64::new(0),
             force_sync_pending: AtomicBool::new(false),
+            snapshotless_resync_pending: AtomicBool::new(false),
+            resync_epoch: AtomicU64::new(0),
+            ambiguous_term: AtomicU64::new(0),
             failover_sync_mu: Mutex::new(()),
             raft_compaction: Mutex::new(RaftCompactionTracker {
                 last_snapshot_index: initial_snap_index,
@@ -2033,13 +2047,32 @@ impl DataService {
         self.recover_leadership_locked(self.log.leader_term().0)
     }
 
+    fn invalidate_replicated_serving_state(&self) {
+        if self.log.is_replicated() {
+            let term = self.log.leader_term().0;
+            self.resync_epoch.fetch_add(1, Ordering::AcqRel);
+            self.ambiguous_term.store(term, Ordering::Release);
+            self.force_sync_pending.store(true, Ordering::Release);
+            self.synced_leader_term.store(0, Ordering::Release);
+        }
+    }
+
     fn recover_leadership_locked(&self, term: u64) -> Result<u64, DataError> {
-        let _barrier = self.log.linearize_barrier()?;
+        let epoch = self.resync_epoch.load(Ordering::Acquire);
+        let same_term_ambiguous = term != 0 && self.ambiguous_term.load(Ordering::Acquire) == term;
+        let _barrier = if same_term_ambiguous {
+            self.log.quorum_barrier()?
+        } else {
+            self.log.linearize_barrier()?
+        };
         let applied = self.sync_from_log_inner(true)?;
         if self.log.is_replicated() && (self.log.leader_term().0 != term || !self.log.is_leader()) {
             return Err(self.leadership_error("leadership changed during synchronization"));
         }
-        self.synced_leader_term.store(term, Ordering::Release);
+        if self.resync_epoch.load(Ordering::Acquire) == epoch {
+            self.ambiguous_term.store(0, Ordering::Release);
+            self.synced_leader_term.store(term, Ordering::Release);
+        }
         Ok(applied)
     }
 
@@ -2094,7 +2127,9 @@ impl DataService {
             let _catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             self.apply_queues.live_entries()
         };
-        let retire = replacing && self.log.has_state_snapshot();
+        let retire = replacing
+            && (self.log.has_state_snapshot()
+                || self.snapshotless_resync_pending.load(Ordering::Acquire));
         for entry in entries {
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             if retire {
@@ -2106,6 +2141,10 @@ impl DataService {
     }
 
     fn sync_from_log_inner(&self, force_snapshot_replace: bool) -> Result<u64, DataError> {
+        let epoch = self.resync_epoch.load(Ordering::Acquire);
+        let snapshotless_reset = force_snapshot_replace
+            && self.log.is_replicated()
+            && self.snapshotless_resync_pending.load(Ordering::Acquire);
         if force_snapshot_replace && self.log.is_replicated() {
             self.force_sync_pending.store(true, Ordering::Release);
             self.synced_leader_term.store(0, Ordering::Release);
@@ -2119,14 +2158,19 @@ impl DataService {
         let mut applied_guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
         let mut max_applied = *applied_guard;
 
-        if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
-            && (force_snapshot_replace || !*ready || snap_idx > max_applied)
-        {
-            let (restored_idx, _restored_term) =
-                self.restore_snapshot_unlocked(&snap_bytes, recovery.as_mut())?;
+        if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()? {
+            if force_snapshot_replace || !*ready || snap_idx > max_applied {
+                let (restored_idx, _restored_term) =
+                    self.restore_snapshot_unlocked(&snap_bytes, recovery.as_mut())?;
+                *ready = false;
+                max_applied = restored_idx.max(snap_idx);
+                *applied_guard = max_applied;
+            }
+        } else if snapshotless_reset {
+            self.reset_serving_state_unlocked(recovery.as_mut());
             *ready = false;
-            max_applied = restored_idx.max(snap_idx);
-            *applied_guard = max_applied;
+            max_applied = 0;
+            *applied_guard = 0;
         }
 
         let start_from = max_applied.saturating_add(1);
@@ -2175,7 +2219,13 @@ impl DataService {
         }
         *applied_guard = max_applied;
         *ready = true;
-        self.force_sync_pending.store(false, Ordering::Release);
+        if self.resync_epoch.load(Ordering::Acquire) == epoch {
+            self.force_sync_pending.store(false, Ordering::Release);
+            if snapshotless_reset {
+                self.snapshotless_resync_pending
+                    .store(false, Ordering::Release);
+            }
+        }
         Ok(max_applied)
     }
 
@@ -3361,16 +3411,16 @@ impl DataService {
             });
             match &res {
                 Ok(_) => PROPOSED.set(true),
-                Err(err) if err.outcome_unknown() => PROPOSED.set(true),
+                Err(err) if err.outcome_unknown() => {
+                    PROPOSED.set(true);
+                    self.invalidate_replicated_serving_state();
+                }
                 Err(_) => {}
             }
             res
         })?;
         if self.log.is_replicated() {
-            let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-            if idx > *applied {
-                *applied = idx;
-            }
+            self.set_applied_index(idx);
         }
         Ok(idx)
     }
@@ -3572,6 +3622,7 @@ impl DataService {
                 CONFIRMED.set(true);
                 if err.outcome_unknown() {
                     PROPOSED.set(true);
+                    self.invalidate_replicated_serving_state();
                 }
             })?;
             PROPOSED.set(true);
@@ -9644,9 +9695,22 @@ impl DataService {
     // -----------------------------------------------------------------------
 
     pub(crate) fn set_applied_index(&self, idx: u64) {
-        let mut guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
-        if idx > *guard {
-            *guard = idx;
+        let advanced = {
+            let mut guard = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+            if idx > *guard {
+                *guard = idx;
+                true
+            } else {
+                false
+            }
+        };
+        if advanced
+            && self.force_sync_pending.load(Ordering::Acquire)
+            && self.log.is_replicated()
+            && !self.log.has_state_snapshot()
+        {
+            self.snapshotless_resync_pending
+                .store(true, Ordering::Release);
         }
     }
 
@@ -10123,6 +10187,51 @@ impl DataService {
         }
         self.apply_queues.image_replaced();
         Ok((last_applied_index, last_applied_term))
+    }
+
+    fn reset_serving_state_unlocked(&self, recovery: Option<&mut LocalRecovery>) {
+        let cells = self.grant_fences.lock().unwrap_or_else(|e| e.into_inner());
+        let orders: Vec<_> = cells
+            .values()
+            .map(|cell| cell.order.write().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let old_entries: Vec<Arc<ObjectEntry>> = {
+            let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
+            let old: Vec<_> = std::mem::take(&mut cat.by_id).into_values().collect();
+            cat.by_name.clear();
+            cat.next_object_id = 1;
+            {
+                let mut cur_sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let floor = self
+                    .min_next_session_id
+                    .load(Ordering::Acquire)
+                    .max(cur_sessions.next_session_id());
+                let mut fresh_sessions = SessionTable::new();
+                fresh_sessions.raise_next_session_id(floor);
+                self.record_next_session_id_floor(fresh_sessions.next_session_id());
+                *cur_sessions = fresh_sessions;
+            }
+            for cell in cells.values() {
+                cell.moved();
+            }
+            self.reaper.replace_all(
+                &old,
+                HashMap::with_hasher(FastBuildHasher::new()),
+                BTreeSet::new(),
+            );
+            old
+        };
+        drop(orders);
+        drop(cells);
+        self.any_durable_default.store(false, Ordering::Release);
+        for old in old_entries {
+            old.close_and_wake();
+        }
+        if let Some(base) = recovery {
+            base.replayed_through = 0;
+            base.unattached.clear();
+        }
+        self.apply_queues.image_replaced();
     }
 
     // -----------------------------------------------------------------------

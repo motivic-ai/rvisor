@@ -2893,8 +2893,15 @@ fn session_close_retires_ephemeral_entry_for_prepared_write() {
         end_d,
         "no write may be appended after timed-out SESSION_CLOSE"
     );
-    // Retrying CloseSession succeeds and unlinks the object.
-    assert_eq!(c.close_session(sid_d).unwrap(), 1);
+    // Because `timeout_serial` appended WAL_CMD_SESSION_CLOSE before timing out, retrying
+    // CloseSession resyncs from the log (applying the committed close and unlinking oid_d) and
+    // returns 0 idempotently without appending a duplicate record.
+    assert_eq!(c.close_session(sid_d).unwrap(), 0);
+    assert_eq!(log.last_index(), end_d);
+    assert!(matches!(
+        c.dict_put(oid_d, &[("k", "v")], true),
+        Err(DataError::NotFound(_))
+    ));
 }
 
 #[test]

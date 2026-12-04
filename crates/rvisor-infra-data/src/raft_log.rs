@@ -279,6 +279,10 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     proposal_timeout: Duration,
     next_pending_token: AtomicU64,
     pending_proposals: Mutex<HashMap<u64, PendingProposal>>,
+    /// Synchronous proposals (`append` / `append_for_term`) whose wait timed out in the current
+    /// term; `quorum_barrier` waits for them to resolve before same-term recovery marks the
+    /// leader synced again.
+    unresolved_sync_proposals: Mutex<Vec<(LeaderTerm, PendingProposal)>>,
 }
 
 impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
@@ -309,6 +313,7 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             proposal_timeout: crate::log::DEFAULT_PROPOSAL_TIMEOUT,
             next_pending_token: AtomicU64::new(1),
             pending_proposals: Mutex::new(HashMap::new()),
+            unresolved_sync_proposals: Mutex::new(Vec::new()),
         }
     }
 
@@ -671,15 +676,11 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     }
 
     fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
-        self.check_leader()?;
-        Self::check_entry_len(payload.len())?;
-        let receipt = self
-            .log
-            .propose(payload.to_vec())
-            .map_err(|e| self.map_propose_error(e))?;
+        let term = self.log.leader_term();
+        let index = self.append_for_term(payload, term)?;
         self.check_state_and_transfer()
             .map_err(|err| DataError::Timeout(format!("proposal committed: {err}")))?;
-        Ok(receipt.index)
+        Ok(index)
     }
 
     fn refusal_generation(&self) -> u64 {
@@ -689,11 +690,20 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
         self.check_leader()?;
         Self::check_entry_len(payload.len())?;
-        let receipts = self
+        let pending = self
             .log
             .submit_batch(vec![payload.to_vec()], term)
-            .and_then(|pending| pending.wait())
             .map_err(|err| self.map_propose_error(err))?;
+        let receipts = match pending.wait_or_keep() {
+            Ok(res) => res.map_err(|err| self.map_propose_error(err))?,
+            Err(kept) => {
+                self.unresolved_sync_proposals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((term, kept));
+                return Err(self.map_propose_error(RaftError::Timeout));
+            }
+        };
         receipts
             .first()
             .map(|receipt| receipt.index)
@@ -916,6 +926,36 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         } else {
             self.read_index()
         };
+        self.check_state_and_transfer()?;
+        index
+    }
+
+    fn quorum_barrier(&self) -> Result<u64, DataError> {
+        let current_term = self.log.leader_term();
+        loop {
+            let next = {
+                let mut guard = self
+                    .unresolved_sync_proposals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.retain(|(t, _)| *t == current_term);
+                guard.pop()
+            };
+            let Some((term, pending)) = next else {
+                break;
+            };
+            match pending.wait_or_keep() {
+                Ok(_) => {}
+                Err(kept) => {
+                    self.unresolved_sync_proposals
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((term, kept));
+                    return Err(self.map_propose_error(RaftError::Timeout));
+                }
+            }
+        }
+        let index = self.read_index();
         self.check_state_and_transfer()?;
         index
     }
