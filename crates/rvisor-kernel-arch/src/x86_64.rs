@@ -1707,7 +1707,9 @@ pub mod syscall {
     pub const SYS_DUP2: u64 = 33;
     pub const SYS_PAUSE: u64 = 34;
     pub const SYS_NANOSLEEP: u64 = 35;
+    pub const SYS_GETITIMER: u64 = 36;
     pub const SYS_ALARM: u64 = 37;
+    pub const SYS_SETITIMER: u64 = 38;
     pub const SYS_GETPID: u64 = 39;
     pub const SYS_SENDFILE: u64 = 40;
     pub const SYS_SOCKET: u64 = 41;
@@ -1762,6 +1764,7 @@ pub mod syscall {
     pub const SYS_GETRUSAGE: u64 = 98;
     pub const SYS_SYSINFO: u64 = 99;
     pub const SYS_TIMES: u64 = 100;
+    pub const SYS_PTRACE: u64 = 101;
     pub const SYS_GETUID: u64 = 102;
     pub const SYS_GETGID: u64 = 104;
     pub const SYS_SETUID: u64 = 105;
@@ -1780,6 +1783,8 @@ pub mod syscall {
     pub const SYS_GETRESGID: u64 = 120;
     pub const SYS_GETPGID: u64 = 121;
     pub const SYS_GETSID: u64 = 124;
+    pub const SYS_CAPGET: u64 = 125;
+    pub const SYS_CAPSET: u64 = 126;
     pub const SYS_RT_SIGPENDING: u64 = 127;
     pub const SYS_RT_SIGTIMEDWAIT: u64 = 128;
     pub const SYS_RT_SIGQUEUEINFO: u64 = 129;
@@ -1789,10 +1794,26 @@ pub mod syscall {
     pub const SYS_MKNOD: u64 = 133;
     pub const SYS_STATFS: u64 = 137;
     pub const SYS_FSTATFS: u64 = 138;
+    pub const SYS_GETPRIORITY: u64 = 140;
+    pub const SYS_SETPRIORITY: u64 = 141;
+    pub const SYS_SCHED_GETPARAM: u64 = 143;
+    pub const SYS_SCHED_GETSCHEDULER: u64 = 145;
     pub const SYS_PRCTL: u64 = 157;
     pub const SYS_ARCH_PRCTL: u64 = 158;
     pub const SYS_SETRLIMIT: u64 = 160;
     pub const SYS_GETTID: u64 = 186;
+    pub const SYS_SETXATTR: u64 = 188;
+    pub const SYS_LSETXATTR: u64 = 189;
+    pub const SYS_FSETXATTR: u64 = 190;
+    pub const SYS_GETXATTR: u64 = 191;
+    pub const SYS_LGETXATTR: u64 = 192;
+    pub const SYS_FGETXATTR: u64 = 193;
+    pub const SYS_LISTXATTR: u64 = 194;
+    pub const SYS_LLISTXATTR: u64 = 195;
+    pub const SYS_FLISTXATTR: u64 = 196;
+    pub const SYS_REMOVEXATTR: u64 = 197;
+    pub const SYS_LREMOVEXATTR: u64 = 198;
+    pub const SYS_FREMOVEXATTR: u64 = 199;
     pub const SYS_TKILL: u64 = 200;
     pub const SYS_TIME: u64 = 201;
     pub const SYS_FUTEX: u64 = 202;
@@ -1802,6 +1823,7 @@ pub mod syscall {
     pub const SYS_GETDENTS64: u64 = 217;
     pub const SYS_SET_TID_ADDRESS: u64 = 218;
     pub const SYS_RESTART_SYSCALL: u64 = 219;
+    pub const SYS_FADVISE64: u64 = 221;
     pub const SYS_CLOCK_SETTIME: u64 = 227;
     pub const SYS_CLOCK_GETTIME: u64 = 228;
     pub const SYS_CLOCK_GETRES: u64 = 229;
@@ -1826,24 +1848,34 @@ pub mod syscall {
     pub const SYS_FACCESSAT: u64 = 269;
     pub const SYS_PSELECT6: u64 = 270;
     pub const SYS_PPOLL: u64 = 271;
+    pub const SYS_UNSHARE: u64 = 272;
     pub const SYS_SET_ROBUST_LIST: u64 = 273;
     pub const SYS_GET_ROBUST_LIST: u64 = 274;
+    pub const SYS_SPLICE: u64 = 275;
+    pub const SYS_TEE: u64 = 276;
+    pub const SYS_VMSPLICE: u64 = 278;
     pub const SYS_UTIMENSAT: u64 = 280;
     pub const SYS_EPOLL_PWAIT: u64 = 281;
+    pub const SYS_SIGNALFD: u64 = 282;
     pub const SYS_EVENTFD: u64 = 284;
     pub const SYS_ACCEPT4: u64 = 288;
+    pub const SYS_SIGNALFD4: u64 = 289;
     pub const SYS_EVENTFD2: u64 = 290;
     pub const SYS_EPOLL_CREATE1: u64 = 291;
     pub const SYS_DUP3: u64 = 292;
     pub const SYS_PIPE2: u64 = 293;
     pub const SYS_PREADV: u64 = 295;
     pub const SYS_PWRITEV: u64 = 296;
+    pub const SYS_RECVMMSG: u64 = 299;
     pub const SYS_PRLIMIT64: u64 = 302;
+    pub const SYS_SENDMMSG: u64 = 307;
     pub const SYS_GETCPU: u64 = 309;
     pub const SYS_RENAMEAT2: u64 = 316;
     pub const SYS_GETRANDOM: u64 = 318;
     pub const SYS_MEMFD_CREATE: u64 = 319;
+    pub const SYS_EXECVEAT: u64 = 322;
     pub const SYS_MEMBARRIER: u64 = 324;
+    pub const SYS_COPY_FILE_RANGE: u64 = 326;
     pub const SYS_STATX: u64 = 332;
     pub const SYS_RSEQ: u64 = 334;
     pub const SYS_CLONE3: u64 = 435;
@@ -2063,5 +2095,232 @@ mod tests {
         assert_eq!(v_no_512.leaf7_ebx & ((1 << 16) | (1 << 21)), 0); // AVX512F, AVX512_IFMA cleared
         assert_eq!(v_no_512.guest_view(), v_no_512);
         assert!(no_512.is_superset_of(&v_no_512));
+    }
+
+    #[test]
+    fn x86_64_syscall_numbers_match_linux_abi_and_are_unique() {
+        use std::collections::HashMap;
+        use syscall::*;
+
+        // Full x86-64 syscall table against Linux `arch/x86/include/uapi/asm/unistd_64.h`.
+        let table: &[(&str, u64, u64)] = &[
+            ("SYS_READ", SYS_READ, 0),
+            ("SYS_WRITE", SYS_WRITE, 1),
+            ("SYS_OPEN", SYS_OPEN, 2),
+            ("SYS_CLOSE", SYS_CLOSE, 3),
+            ("SYS_STAT", SYS_STAT, 4),
+            ("SYS_FSTAT", SYS_FSTAT, 5),
+            ("SYS_LSTAT", SYS_LSTAT, 6),
+            ("SYS_POLL", SYS_POLL, 7),
+            ("SYS_LSEEK", SYS_LSEEK, 8),
+            ("SYS_MMAP", SYS_MMAP, 9),
+            ("SYS_MPROTECT", SYS_MPROTECT, 10),
+            ("SYS_MUNMAP", SYS_MUNMAP, 11),
+            ("SYS_BRK", SYS_BRK, 12),
+            ("SYS_RT_SIGACTION", SYS_RT_SIGACTION, 13),
+            ("SYS_RT_SIGPROCMASK", SYS_RT_SIGPROCMASK, 14),
+            ("SYS_RT_SIGRETURN", SYS_RT_SIGRETURN, 15),
+            ("SYS_IOCTL", SYS_IOCTL, 16),
+            ("SYS_PREAD64", SYS_PREAD64, 17),
+            ("SYS_PWRITE64", SYS_PWRITE64, 18),
+            ("SYS_READV", SYS_READV, 19),
+            ("SYS_WRITEV", SYS_WRITEV, 20),
+            ("SYS_ACCESS", SYS_ACCESS, 21),
+            ("SYS_PIPE", SYS_PIPE, 22),
+            ("SYS_SELECT", SYS_SELECT, 23),
+            ("SYS_SCHED_YIELD", SYS_SCHED_YIELD, 24),
+            ("SYS_MREMAP", SYS_MREMAP, 25),
+            ("SYS_MSYNC", SYS_MSYNC, 26),
+            ("SYS_MINCORE", SYS_MINCORE, 27),
+            ("SYS_MADVISE", SYS_MADVISE, 28),
+            ("SYS_DUP", SYS_DUP, 32),
+            ("SYS_DUP2", SYS_DUP2, 33),
+            ("SYS_PAUSE", SYS_PAUSE, 34),
+            ("SYS_NANOSLEEP", SYS_NANOSLEEP, 35),
+            ("SYS_GETITIMER", SYS_GETITIMER, 36),
+            ("SYS_ALARM", SYS_ALARM, 37),
+            ("SYS_SETITIMER", SYS_SETITIMER, 38),
+            ("SYS_GETPID", SYS_GETPID, 39),
+            ("SYS_SENDFILE", SYS_SENDFILE, 40),
+            ("SYS_SOCKET", SYS_SOCKET, 41),
+            ("SYS_CONNECT", SYS_CONNECT, 42),
+            ("SYS_ACCEPT", SYS_ACCEPT, 43),
+            ("SYS_SENDTO", SYS_SENDTO, 44),
+            ("SYS_RECVFROM", SYS_RECVFROM, 45),
+            ("SYS_SENDMSG", SYS_SENDMSG, 46),
+            ("SYS_RECVMSG", SYS_RECVMSG, 47),
+            ("SYS_SHUTDOWN", SYS_SHUTDOWN, 48),
+            ("SYS_BIND", SYS_BIND, 49),
+            ("SYS_LISTEN", SYS_LISTEN, 50),
+            ("SYS_GETSOCKNAME", SYS_GETSOCKNAME, 51),
+            ("SYS_GETPEERNAME", SYS_GETPEERNAME, 52),
+            ("SYS_SOCKETPAIR", SYS_SOCKETPAIR, 53),
+            ("SYS_SETSOCKOPT", SYS_SETSOCKOPT, 54),
+            ("SYS_GETSOCKOPT", SYS_GETSOCKOPT, 55),
+            ("SYS_CLONE", SYS_CLONE, 56),
+            ("SYS_FORK", SYS_FORK, 57),
+            ("SYS_VFORK", SYS_VFORK, 58),
+            ("SYS_EXECVE", SYS_EXECVE, 59),
+            ("SYS_EXIT", SYS_EXIT, 60),
+            ("SYS_WAIT4", SYS_WAIT4, 61),
+            ("SYS_KILL", SYS_KILL, 62),
+            ("SYS_UNAME", SYS_UNAME, 63),
+            ("SYS_FCNTL", SYS_FCNTL, 72),
+            ("SYS_FLOCK", SYS_FLOCK, 73),
+            ("SYS_FSYNC", SYS_FSYNC, 74),
+            ("SYS_FDATASYNC", SYS_FDATASYNC, 75),
+            ("SYS_TRUNCATE", SYS_TRUNCATE, 76),
+            ("SYS_FTRUNCATE", SYS_FTRUNCATE, 77),
+            ("SYS_GETDENTS", SYS_GETDENTS, 78),
+            ("SYS_GETCWD", SYS_GETCWD, 79),
+            ("SYS_CHDIR", SYS_CHDIR, 80),
+            ("SYS_FCHDIR", SYS_FCHDIR, 81),
+            ("SYS_RENAME", SYS_RENAME, 82),
+            ("SYS_MKDIR", SYS_MKDIR, 83),
+            ("SYS_RMDIR", SYS_RMDIR, 84),
+            ("SYS_CREAT", SYS_CREAT, 85),
+            ("SYS_LINK", SYS_LINK, 86),
+            ("SYS_UNLINK", SYS_UNLINK, 87),
+            ("SYS_SYMLINK", SYS_SYMLINK, 88),
+            ("SYS_READLINK", SYS_READLINK, 89),
+            ("SYS_CHMOD", SYS_CHMOD, 90),
+            ("SYS_FCHMOD", SYS_FCHMOD, 91),
+            ("SYS_CHOWN", SYS_CHOWN, 92),
+            ("SYS_FCHOWN", SYS_FCHOWN, 93),
+            ("SYS_LCHOWN", SYS_LCHOWN, 94),
+            ("SYS_UMASK", SYS_UMASK, 95),
+            ("SYS_GETTIMEOFDAY", SYS_GETTIMEOFDAY, 96),
+            ("SYS_GETRLIMIT", SYS_GETRLIMIT, 97),
+            ("SYS_GETRUSAGE", SYS_GETRUSAGE, 98),
+            ("SYS_SYSINFO", SYS_SYSINFO, 99),
+            ("SYS_TIMES", SYS_TIMES, 100),
+            ("SYS_PTRACE", SYS_PTRACE, 101),
+            ("SYS_GETUID", SYS_GETUID, 102),
+            ("SYS_GETGID", SYS_GETGID, 104),
+            ("SYS_SETUID", SYS_SETUID, 105),
+            ("SYS_SETGID", SYS_SETGID, 106),
+            ("SYS_GETEUID", SYS_GETEUID, 107),
+            ("SYS_GETEGID", SYS_GETEGID, 108),
+            ("SYS_SETPGID", SYS_SETPGID, 109),
+            ("SYS_GETPPID", SYS_GETPPID, 110),
+            ("SYS_GETPGRP", SYS_GETPGRP, 111),
+            ("SYS_SETSID", SYS_SETSID, 112),
+            ("SYS_GETGROUPS", SYS_GETGROUPS, 115),
+            ("SYS_SETGROUPS", SYS_SETGROUPS, 116),
+            ("SYS_SETRESUID", SYS_SETRESUID, 117),
+            ("SYS_GETRESUID", SYS_GETRESUID, 118),
+            ("SYS_SETRESGID", SYS_SETRESGID, 119),
+            ("SYS_GETRESGID", SYS_GETRESGID, 120),
+            ("SYS_GETPGID", SYS_GETPGID, 121),
+            ("SYS_GETSID", SYS_GETSID, 124),
+            ("SYS_CAPGET", SYS_CAPGET, 125),
+            ("SYS_CAPSET", SYS_CAPSET, 126),
+            ("SYS_RT_SIGPENDING", SYS_RT_SIGPENDING, 127),
+            ("SYS_RT_SIGTIMEDWAIT", SYS_RT_SIGTIMEDWAIT, 128),
+            ("SYS_RT_SIGQUEUEINFO", SYS_RT_SIGQUEUEINFO, 129),
+            ("SYS_RT_SIGSUSPEND", SYS_RT_SIGSUSPEND, 130),
+            ("SYS_SIGALTSTACK", SYS_SIGALTSTACK, 131),
+            ("SYS_UTIME", SYS_UTIME, 132),
+            ("SYS_MKNOD", SYS_MKNOD, 133),
+            ("SYS_STATFS", SYS_STATFS, 137),
+            ("SYS_FSTATFS", SYS_FSTATFS, 138),
+            ("SYS_GETPRIORITY", SYS_GETPRIORITY, 140),
+            ("SYS_SETPRIORITY", SYS_SETPRIORITY, 141),
+            ("SYS_SCHED_GETPARAM", SYS_SCHED_GETPARAM, 143),
+            ("SYS_SCHED_GETSCHEDULER", SYS_SCHED_GETSCHEDULER, 145),
+            ("SYS_PRCTL", SYS_PRCTL, 157),
+            ("SYS_ARCH_PRCTL", SYS_ARCH_PRCTL, 158),
+            ("SYS_SETRLIMIT", SYS_SETRLIMIT, 160),
+            ("SYS_GETTID", SYS_GETTID, 186),
+            ("SYS_SETXATTR", SYS_SETXATTR, 188),
+            ("SYS_LSETXATTR", SYS_LSETXATTR, 189),
+            ("SYS_FSETXATTR", SYS_FSETXATTR, 190),
+            ("SYS_GETXATTR", SYS_GETXATTR, 191),
+            ("SYS_LGETXATTR", SYS_LGETXATTR, 192),
+            ("SYS_FGETXATTR", SYS_FGETXATTR, 193),
+            ("SYS_LISTXATTR", SYS_LISTXATTR, 194),
+            ("SYS_LLISTXATTR", SYS_LLISTXATTR, 195),
+            ("SYS_FLISTXATTR", SYS_FLISTXATTR, 196),
+            ("SYS_REMOVEXATTR", SYS_REMOVEXATTR, 197),
+            ("SYS_LREMOVEXATTR", SYS_LREMOVEXATTR, 198),
+            ("SYS_FREMOVEXATTR", SYS_FREMOVEXATTR, 199),
+            ("SYS_TKILL", SYS_TKILL, 200),
+            ("SYS_TIME", SYS_TIME, 201),
+            ("SYS_FUTEX", SYS_FUTEX, 202),
+            ("SYS_SCHED_SETAFFINITY", SYS_SCHED_SETAFFINITY, 203),
+            ("SYS_SCHED_GETAFFINITY", SYS_SCHED_GETAFFINITY, 204),
+            ("SYS_EPOLL_CREATE", SYS_EPOLL_CREATE, 213),
+            ("SYS_GETDENTS64", SYS_GETDENTS64, 217),
+            ("SYS_SET_TID_ADDRESS", SYS_SET_TID_ADDRESS, 218),
+            ("SYS_RESTART_SYSCALL", SYS_RESTART_SYSCALL, 219),
+            ("SYS_FADVISE64", SYS_FADVISE64, 221),
+            ("SYS_CLOCK_SETTIME", SYS_CLOCK_SETTIME, 227),
+            ("SYS_CLOCK_GETTIME", SYS_CLOCK_GETTIME, 228),
+            ("SYS_CLOCK_GETRES", SYS_CLOCK_GETRES, 229),
+            ("SYS_CLOCK_NANOSLEEP", SYS_CLOCK_NANOSLEEP, 230),
+            ("SYS_EXIT_GROUP", SYS_EXIT_GROUP, 231),
+            ("SYS_EPOLL_WAIT", SYS_EPOLL_WAIT, 232),
+            ("SYS_EPOLL_CTL", SYS_EPOLL_CTL, 233),
+            ("SYS_TGKILL", SYS_TGKILL, 234),
+            ("SYS_UTIMES", SYS_UTIMES, 235),
+            ("SYS_WAITID", SYS_WAITID, 247),
+            ("SYS_OPENAT", SYS_OPENAT, 257),
+            ("SYS_MKDIRAT", SYS_MKDIRAT, 258),
+            ("SYS_MKNODAT", SYS_MKNODAT, 259),
+            ("SYS_FCHOWNAT", SYS_FCHOWNAT, 260),
+            ("SYS_NEWFSTATAT", SYS_NEWFSTATAT, 262),
+            ("SYS_UNLINKAT", SYS_UNLINKAT, 263),
+            ("SYS_RENAMEAT", SYS_RENAMEAT, 264),
+            ("SYS_LINKAT", SYS_LINKAT, 265),
+            ("SYS_SYMLINKAT", SYS_SYMLINKAT, 266),
+            ("SYS_READLINKAT", SYS_READLINKAT, 267),
+            ("SYS_FCHMODAT", SYS_FCHMODAT, 268),
+            ("SYS_FACCESSAT", SYS_FACCESSAT, 269),
+            ("SYS_PSELECT6", SYS_PSELECT6, 270),
+            ("SYS_PPOLL", SYS_PPOLL, 271),
+            ("SYS_UNSHARE", SYS_UNSHARE, 272),
+            ("SYS_SET_ROBUST_LIST", SYS_SET_ROBUST_LIST, 273),
+            ("SYS_GET_ROBUST_LIST", SYS_GET_ROBUST_LIST, 274),
+            ("SYS_SPLICE", SYS_SPLICE, 275),
+            ("SYS_TEE", SYS_TEE, 276),
+            ("SYS_VMSPLICE", SYS_VMSPLICE, 278),
+            ("SYS_UTIMENSAT", SYS_UTIMENSAT, 280),
+            ("SYS_EPOLL_PWAIT", SYS_EPOLL_PWAIT, 281),
+            ("SYS_SIGNALFD", SYS_SIGNALFD, 282),
+            ("SYS_EVENTFD", SYS_EVENTFD, 284),
+            ("SYS_ACCEPT4", SYS_ACCEPT4, 288),
+            ("SYS_SIGNALFD4", SYS_SIGNALFD4, 289),
+            ("SYS_EVENTFD2", SYS_EVENTFD2, 290),
+            ("SYS_EPOLL_CREATE1", SYS_EPOLL_CREATE1, 291),
+            ("SYS_DUP3", SYS_DUP3, 292),
+            ("SYS_PIPE2", SYS_PIPE2, 293),
+            ("SYS_PREADV", SYS_PREADV, 295),
+            ("SYS_PWRITEV", SYS_PWRITEV, 296),
+            ("SYS_RECVMMSG", SYS_RECVMMSG, 299),
+            ("SYS_PRLIMIT64", SYS_PRLIMIT64, 302),
+            ("SYS_SENDMMSG", SYS_SENDMMSG, 307),
+            ("SYS_GETCPU", SYS_GETCPU, 309),
+            ("SYS_RENAMEAT2", SYS_RENAMEAT2, 316),
+            ("SYS_GETRANDOM", SYS_GETRANDOM, 318),
+            ("SYS_MEMFD_CREATE", SYS_MEMFD_CREATE, 319),
+            ("SYS_EXECVEAT", SYS_EXECVEAT, 322),
+            ("SYS_MEMBARRIER", SYS_MEMBARRIER, 324),
+            ("SYS_COPY_FILE_RANGE", SYS_COPY_FILE_RANGE, 326),
+            ("SYS_STATX", SYS_STATX, 332),
+            ("SYS_RSEQ", SYS_RSEQ, 334),
+            ("SYS_CLONE3", SYS_CLONE3, 435),
+            ("SYS_CLOSE_RANGE", SYS_CLOSE_RANGE, 436),
+            ("SYS_OPENAT2", SYS_OPENAT2, 437),
+            ("SYS_FACCESSAT2", SYS_FACCESSAT2, 439),
+            ("SYS_EPOLL_PWAIT2", SYS_EPOLL_PWAIT2, 441),
+        ];
+
+        let mut seen: HashMap<u64, &str> = HashMap::with_capacity(table.len());
+        for &(name, actual, expected) in table {
+            assert_eq!(actual, expected, "x86-64 {name} mismatch");
+            if let Some(prev) = seen.insert(actual, name) {
+                panic!("duplicate x86-64 syscall number {actual}: {prev} and {name}");
+            }
+        }
     }
 }
