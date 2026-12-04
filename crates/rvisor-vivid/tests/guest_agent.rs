@@ -365,14 +365,7 @@ fn pid_one_reports_the_failed_mount_and_halts() {
     ) else {
         return;
     };
-    #[cfg(target_arch = "x86_64")]
-    assert!(
-        machine.wait_serial(b"System halted", Instant::now() + WAIT),
-        "{}",
-        String::from_utf8_lossy(&machine.serial_output().snapshot())
-    );
-    // PSCI gives an arm64 guest a power-off the monitor sees.
-    #[cfg(target_arch = "aarch64")]
+    // Both ACPI S5 (x86-64) and PSCI SYSTEM_OFF (arm64) report a guest power-off the monitor sees.
     assert_eq!(
         machine.wait_exit(Instant::now() + WAIT),
         Some(MachineExit::PowerOff),
@@ -389,15 +382,6 @@ fn pid_one_reports_the_failed_mount_and_halts() {
         ["rvisor-init: mount lower: /dev/does-not-exist: No such file or directory (os error 2)"],
         "{console}"
     );
-    // Without ACPI the x86-64 kernel halts in the guest. Only the embedder ends the machine.
-    #[cfg(target_arch = "x86_64")]
-    {
-        assert_eq!(
-            machine.wait_exit(Instant::now() + Duration::from_millis(250)),
-            None
-        );
-        assert_eq!(machine.stop(), MachineExit::Stopped);
-    }
 }
 
 fn find_debugfs() -> Option<PathBuf> {

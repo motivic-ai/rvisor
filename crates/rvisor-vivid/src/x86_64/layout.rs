@@ -26,6 +26,16 @@ pub const CMDLINE_ADDR: GuestAddress = GuestAddress(0x2_0000);
 pub const CMDLINE_MAX_SIZE: usize = 2048; // arch/x86/include/asm/setup.h:7 (COMMAND_LINE_SIZE)
 /// Guest physical address of the Intel MP 1.4 floating pointer and configuration table (639 KiB).
 pub const MP_TABLE_ADDR: GuestAddress = GuestAddress(0x9_fc00); // arch/x86/kernel/mpparse.c:615 (639 * 0x400)
+/// Guest physical address of the ACPI 2.0 Root System Description Pointer (RSDP).
+pub const ACPI_RSDP_ADDR: GuestAddress = GuestAddress(0x000e_0000);
+/// Guest physical address of the ACPI Extended System Description Table (XSDT).
+pub const ACPI_XSDT_ADDR: GuestAddress = GuestAddress(0x000e_0100);
+/// Guest physical address of the ACPI Fixed ACPI Description Table (FADT).
+pub const ACPI_FADT_ADDR: GuestAddress = GuestAddress(0x000e_0200);
+/// Guest physical address of the ACPI Differentiated System Description Table (DSDT).
+pub const ACPI_DSDT_ADDR: GuestAddress = GuestAddress(0x000e_0400);
+/// Guest physical address of the ACPI Multiple APIC Description Table (MADT).
+pub const ACPI_MADT_ADDR: GuestAddress = GuestAddress(0x000e_1000);
 /// Exclusive end of the reserved low-memory hole (1 MiB).
 pub const LOW_MEM_RESERVED_END: u64 = 0x10_0000; // arch/x86/include/uapi/asm/e820.h:74 (BIOS_END)
 /// Exclusive end of where an initial RAM disk may lie: one past the `initrd_addr_max` a 64-bit
@@ -52,6 +62,29 @@ pub const LAPIC_ADDR: u32 = 0xfee0_0000; // arch/x86/include/asm/apicdef.h:13 (A
 pub const MIN_RAM_BYTES: u64 = 32 * 1024 * 1024;
 /// Required guest RAM size alignment (2 MiB).
 pub const RAM_ALIGN: u64 = 2 * 1024 * 1024;
+
+/// Legacy i8042 keyboard controller command I/O port.
+pub const KBD_CMD_PORT: u16 = 0x64;
+/// Command byte written to [`KBD_CMD_PORT`] to pulse CPU reset.
+pub const KBD_CMD_RESET: u8 = 0xfe;
+/// ACPI `PM1a_EVT_BLK` I/O port base (4 bytes: 2-byte status + 2-byte enable).
+pub const ACPI_PM1A_EVT_PORT: u16 = 0x600;
+/// Byte length of the ACPI `PM1a_EVT_BLK` register block.
+pub const ACPI_PM1_EVT_LEN: u8 = 4;
+/// ACPI `PM1a_CNT_BLK` I/O port (2 bytes: `SCI_EN` at bit 0, `SLP_TYP` at bits 12:10, `SLP_EN` at bit 13).
+pub const ACPI_PM1A_CNT_PORT: u16 = 0x604;
+/// Byte length of the ACPI `PM1a_CNT_BLK` register block.
+pub const ACPI_PM1_CNT_LEN: u8 = 2;
+/// `SCI_EN` bit in `PM1a_CNT_BLK` (ACPI 6.x, bit 0).
+pub const ACPI_PM1_SCI_EN: u16 = 1 << 0;
+/// Bit shift of `SLP_TYPx` in `PM1a_CNT_BLK` (ACPI 6.x, bits 12:10).
+pub const ACPI_PM1_SLP_TYP_SHIFT: u8 = 10;
+/// `SLP_EN` bit in `PM1a_CNT_BLK` (ACPI 6.x, bit 13).
+pub const ACPI_PM1_SLP_EN: u16 = 1 << 13;
+/// `SLP_TYPx` value advertised by `\_S5` for power-off (`(5 << 10) | SLP_EN = 0x3400`).
+pub const ACPI_SLP_TYP_S5: u8 = 5;
+/// Unused ISA IRQ advertised as the ACPI SCI interrupt in FADT (disjoint from virtio-mmio IRQs 5, 6, 7, 9, 10, 11).
+pub const ACPI_SCI_IRQ: u16 = 12;
 
 /// Returns the guest physical base address of virtio-mmio device `index`, or `None` unless the
 /// whole 4 KiB slot ends at or below [`IOAPIC_ADDR`] (`[MMIO_WINDOW_START, IOAPIC_ADDR)`).
