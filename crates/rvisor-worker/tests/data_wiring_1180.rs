@@ -11,7 +11,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,27 +30,11 @@ use rvisor_worker::{
     validate_data_namespace_prefix, warden_data_args,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -429,7 +412,7 @@ fn warden_data_args_round_trips_and_validates() {
 
 #[test]
 fn worker_run_fails_closed_on_mutually_exclusive_or_invalid_data_config() {
-    let dir = TempDir::new("data1180-fail-closed");
+    let dir = new_temp_dir("data1180-fail-closed");
     let cp_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
     // 1. Both data_socket and data_worker_socket set programmatically.
@@ -488,7 +471,7 @@ fn worker_run_fails_closed_on_mutually_exclusive_or_invalid_data_config() {
 
 #[test]
 fn worker_run_fails_closed_when_scheduler_negotiates_pre_tenant_protocol() {
-    let dir = TempDir::new("data1180-pre-tenant-proto");
+    let dir = new_temp_dir("data1180-pre-tenant-proto");
     let blob_dir = dir.path().join("blobs");
     let journal_dir = dir.path().join("journal");
     fs::create_dir_all(&blob_dir).unwrap();
@@ -524,7 +507,7 @@ fn worker_run_fails_closed_when_scheduler_negotiates_pre_tenant_protocol() {
 
 #[test]
 fn worker_data_worker_socket_bypasses_pool_and_isolates_tenants() {
-    let dir = TempDir::new("data1180-worker-sock");
+    let dir = new_temp_dir("data1180-worker-sock");
     let blob_dir = dir.path().join("blobs");
     let journal_dir = dir.path().join("journal");
     fs::create_dir_all(&blob_dir).unwrap();
@@ -651,7 +634,7 @@ fn worker_data_worker_socket_bypasses_pool_and_isolates_tenants() {
 
 #[test]
 fn worker_data_socket_bypasses_pool_with_custom_prefix_and_isolates_tenants() {
-    let dir = TempDir::new("data1180-data-sock");
+    let dir = new_temp_dir("data1180-data-sock");
     let blob_dir = dir.path().join("blobs");
     let journal_dir = dir.path().join("journal");
     fs::create_dir_all(&blob_dir).unwrap();
@@ -749,7 +732,7 @@ fn worker_data_socket_bypasses_pool_with_custom_prefix_and_isolates_tenants() {
 fn bare_runtime_receives_no_data_flags() {
     use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 
-    let dir = TempDir::new("data1180-bare-excl");
+    let dir = new_temp_dir("data1180-bare-excl");
     let blob_dir = dir.path().join("blobs");
     let journal_dir = dir.path().join("journal");
     fs::create_dir_all(&journal_dir).unwrap();

@@ -14,7 +14,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,25 +36,11 @@ const FIXTURE_SUBDIR: &str = if cfg!(target_arch = "aarch64") {
     "x86_64-linux-musl"
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-sched-lease-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-sched-lease-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Kills the child and every process it started (wardens outlive a killed worker).
@@ -168,16 +153,16 @@ struct Stack {
     log: LogClient,
     spec: Digest,
     worker_log: PathBuf,
-    _tmp: TempDir,
+    _tmp: tempfile::TempDir,
 }
 
 impl Stack {
     fn start(label: &str) -> Option<Self> {
         let (worker_bin, warden_bin, fixture) = prerequisites()?;
-        let tmp = TempDir::new(label);
-        let blob_dir = tmp.0.join("blobs");
-        let journal_dir = tmp.0.join("journal");
-        let state_dir = tmp.0.join("state");
+        let tmp = new_temp_dir(label);
+        let blob_dir = tmp.path().join("blobs");
+        let journal_dir = tmp.path().join("journal");
+        let state_dir = tmp.path().join("state");
         for d in [&blob_dir, &journal_dir, &state_dir] {
             fs::create_dir_all(d).expect("create stack dir");
         }
@@ -195,7 +180,7 @@ impl Stack {
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("store spec");
 
-        let addr_file = tmp.0.join("sched.addr");
+        let addr_file = tmp.path().join("sched.addr");
         let sched = ProcGuard::spawn(
             Command::new(env!("CARGO_BIN_EXE_rvisor-infra-scheduler"))
                 .args(["--listen", "127.0.0.1:0", "--state-dir"])
@@ -204,11 +189,11 @@ impl Stack {
                 .arg(&addr_file)
                 .args(["--lease-duration-ms", &LEASE_MS.to_string()])
                 .args(["--fence-margin-ms", &MARGIN_MS.to_string()]),
-            &tmp.0.join("sched.log"),
+            &tmp.path().join("sched.log"),
         );
         let addr = wait_for_addr_file(&addr_file);
 
-        let worker_log = tmp.0.join("worker.log");
+        let worker_log = tmp.path().join("worker.log");
         let worker = ProcGuard::spawn(
             Command::new(worker_bin)
                 .args(["--control-plane", &addr.to_string()])

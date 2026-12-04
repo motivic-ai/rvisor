@@ -4,12 +4,9 @@
 //! when another job is stuck), placed as spot at its start deadline, back in the backlog after a
 //! refusal, and deferred across a scheduler restart.
 
-use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,22 +26,11 @@ use rvisor_protocol::{
     RefusalReason, SpawnAdmitReply, SpawnItem, WorkerMessage,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn now_unix_ms() -> u64 {
@@ -358,12 +344,14 @@ fn batch_is_placed_as_spot_at_its_start_deadline_on_a_busy_fleet() {
 
 #[test]
 fn deferral_survives_a_scheduler_restart_with_the_record_deadline() {
-    let tmp = TempDir::new("rvisor-sched-batch-restart");
+    let tmp = new_temp_dir("rvisor-sched-batch-restart");
     let start_deadline = now_unix_ms() + 5_000;
     let batch = {
-        let mut sched =
-            SchedulerServer::start(SchedulerConfig::embedded("127.0.0.1:0", tmp.0.clone()))
-                .expect("start first");
+        let mut sched = SchedulerServer::start(SchedulerConfig::embedded(
+            "127.0.0.1:0",
+            tmp.path().to_path_buf(),
+        ))
+        .expect("start first");
         let log = sched.shared_log().expect("embedded log").clone();
         let batch = create(&log, 1, JobTier::Batch, 3000, start_deadline);
         assert_eq!(
@@ -375,8 +363,11 @@ fn deferral_survives_a_scheduler_restart_with_the_record_deadline() {
     };
 
     thread::sleep(Duration::from_millis(300));
-    let sched = SchedulerServer::start(SchedulerConfig::embedded("127.0.0.1:0", tmp.0.clone()))
-        .expect("start second");
+    let sched = SchedulerServer::start(SchedulerConfig::embedded(
+        "127.0.0.1:0",
+        tmp.path().to_path_buf(),
+    ))
+    .expect("start second");
     assert_eq!(
         wait_deferred(&sched, batch, Duration::from_secs(3)),
         start_deadline

@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::{JobId, LeaderTerm, LeaseTerm};
 use rvisor_worker::live_upgrade::{
@@ -11,36 +9,16 @@ use rvisor_worker::live_upgrade::{
     UpgradeError, WardenBinaryResolver, format_job_dir_name, parse_job_dir_name, scan_job_run_dirs,
 };
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-worker-{prefix}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn new_temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-worker-{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[test]
 fn job_run_layout_deterministic_and_scannable() {
-    let tmp = TempDirGuard::new("u5-layout");
+    let tmp = new_temp_dir("u5-layout");
     let root = tmp.path();
 
     // Empty root scans cleanly.
@@ -501,7 +479,7 @@ fn atomic_rollback_on_standby_reject_and_crash() {
 
 #[test]
 fn warden_binary_resolver_instant_cd_pickup() {
-    let tmp = TempDirGuard::new("u6-resolver");
+    let tmp = new_temp_dir("u6-resolver");
     let bin_dir = tmp.path();
     let resolver = WardenBinaryResolver::new(bin_dir);
 

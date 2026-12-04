@@ -11,7 +11,6 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,31 +42,11 @@ const REGION_ID: u8 = 3;
 const TERM: LeaderTerm = LeaderTerm(1);
 const TUNNEL_KEY: [u8; 32] = [0xA7; 32];
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-worker-api-dp-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn new_temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-worker-api-dp-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[inline]
@@ -166,7 +145,7 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 }
 
 struct LiveApiFixture {
-    _tmp: TempDirGuard,
+    _tmp: tempfile::TempDir,
     log: SharedShardLog,
     api: ApiServer,
     key_file: PathBuf,
@@ -175,7 +154,7 @@ struct LiveApiFixture {
 
 impl LiveApiFixture {
     fn new(label: &str) -> Self {
-        let tmp = TempDirGuard::new(label);
+        let tmp = new_temp_dir(label);
         let key_file = tmp.path().join("admin.key");
         fs::write(&key_file, format!("{ADMIN_KEY}\n")).expect("write admin key file");
 
@@ -746,7 +725,7 @@ fn two_workers_live_api_cross_tenant_and_unshared_mesh_isolated() {
 
 #[test]
 fn worker_net_rejects_bad_api_key_file_before_start() {
-    let tmp = TempDirGuard::new("bad-key-file");
+    let tmp = new_temp_dir("bad-key-file");
     let valid_api_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
 
     // 1. Missing file.
