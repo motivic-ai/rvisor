@@ -752,6 +752,7 @@ fn submit_request(writer: &mut dyn Write, payload: &[u8], sent: &mut bool) -> io
     writer.flush()
 }
 
+#[derive(Debug)]
 enum FrameExchangeError {
     Io(io::Error),
     Protocol(String),

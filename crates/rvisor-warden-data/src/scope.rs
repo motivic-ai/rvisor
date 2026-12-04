@@ -1496,12 +1496,14 @@ pub(crate) fn read_and_observe(
 
 /// Action returned by [`UpstreamFrameFilter::check_upstream_request`] for one validated
 /// synchronous `RVDT` v2 request frame.
+#[derive(Debug)]
 pub(crate) struct UpstreamRequestAction {
     /// Target `object_id` hint for `WardenDataClient::upstream_relay` (`0` when not object-scoped).
     pub(crate) target_object_id: u64,
     pending: Option<PendingUpstreamCapture>,
 }
 
+#[derive(Debug)]
 enum PendingUpstreamCapture {
     Create { stream_id: u64, kind_raw: u8 },
     Session { stream_id: u64 },
