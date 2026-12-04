@@ -22,6 +22,7 @@ pub const DEFAULT_TCP_KEEPCNT: i32 = 9;
 pub const DEFAULT_TCP_MAXSEG: i32 = 536;
 pub const DEFAULT_IP_TTL: i32 = 64;
 pub const DEFAULT_IPV6_UNICAST_HOPS: i32 = 64;
+pub const DEFAULT_IPV6_MULTICAST_HOPS: i32 = 1;
 
 /// Linux `EDOM` (`33`) returned when `SO_RCVTIMEO`/`SO_SNDTIMEO` `tv_usec` is out of range.
 pub const EDOM: Errno = Errno(33);
@@ -175,6 +176,9 @@ pub struct SocketOptions {
     pub ip_mtu_discover: i32,
     pub ipv6_v6only: bool,
     pub ipv6_unicast_hops: i32,
+    pub ipv6_multicast_if: i32,
+    pub ipv6_multicast_hops: i32,
+    pub ipv6_multicast_loop: bool,
     pub ipv6_recverr: bool,
     pub ipv6_tclass: u8,
     pub ipv6_recvtclass: bool,
@@ -228,6 +232,9 @@ impl Default for SocketOptions {
             ip_mtu_discover: 1, // IP_PMTUDISC_WANT
             ipv6_v6only: false,
             ipv6_unicast_hops: DEFAULT_IPV6_UNICAST_HOPS,
+            ipv6_multicast_if: 0,
+            ipv6_multicast_hops: DEFAULT_IPV6_MULTICAST_HOPS,
+            ipv6_multicast_loop: true,
             ipv6_recverr: false,
             ipv6_tclass: 0,
             ipv6_recvtclass: false,
@@ -288,6 +295,22 @@ pub trait SockoptTarget {
         _iface: [u8; 4],
         _ifindex: i32,
     ) -> Result<(), Errno> {
+        Err(net_errno::EOPNOTSUPP)
+    }
+
+    fn set_ipv6_multicast_if(&mut self, ifindex: i32) -> Result<(), Errno> {
+        if ifindex < 0 || (ifindex > 0 && ifindex != 1 && ifindex != 2) {
+            return Err(Errno::ENODEV);
+        }
+        self.options_mut().ipv6_multicast_if = ifindex;
+        Ok(())
+    }
+
+    fn add_ipv6_membership(&mut self, _group: [u8; 16], _ifindex: u32) -> Result<(), Errno> {
+        Err(net_errno::EOPNOTSUPP)
+    }
+
+    fn drop_ipv6_membership(&mut self, _group: [u8; 16], _ifindex: u32) -> Result<(), Errno> {
         Err(net_errno::EOPNOTSUPP)
     }
 }
