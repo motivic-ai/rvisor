@@ -43,7 +43,7 @@ impl QueueObject {
         }
     }
 
-    fn commit_ack_dids_and_seqs_locked(
+    pub(super) fn commit_ack_dids_and_seqs_locked(
         g: &mut QueueInner,
         delivery_ids: &[u64],
         seqs: &[u64],
