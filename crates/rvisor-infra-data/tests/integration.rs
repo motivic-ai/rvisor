@@ -1248,7 +1248,7 @@ fn wal_crash_restart_torn_tail_and_compaction_recovery() {
 
 #[test]
 fn two_region_crdt_convergence_and_global_forwarding_stale_ok() {
-    // Use Unix domain sockets inside a fresh TempDirGuard to wire bidirectional remote_regions
+    // Use Unix domain sockets inside a fresh TempDir to wire bidirectional remote_regions
     // with ZERO TCP port drop-and-rebind TOCTOU race!
     let tmp = temp_dir("two-region");
     let sock_a = tmp.path().join("region-a.sock");

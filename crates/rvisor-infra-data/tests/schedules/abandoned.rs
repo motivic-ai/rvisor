@@ -866,7 +866,7 @@ fn installed_session_survives_restart(aligned: bool) {
     let src = super::tests::fresh_dir("installed-source");
     let dst = super::tests::fresh_dir("installed-destination");
     let image = {
-        let (log, service) = group_commit_service(&src.0);
+        let (log, service) = group_commit_service(src.path());
         let (server, mut client) = serve_without_reaper(service);
         let (sid, _) = client
             .session_open_fenced(60_000, JobId::new(1, 1), 1, 1)
@@ -878,7 +878,7 @@ fn installed_session_survives_restart(aligned: bool) {
             .unwrap()
     };
     let (checkpoint, id, tail) = {
-        let (log, service) = group_commit_service(&dst.0);
+        let (log, service) = group_commit_service(dst.path());
         if aligned {
             assert_eq!(ordinary_session(&service), 1);
             assert_eq!(open_fenced_session(&service), 2);
@@ -903,7 +903,7 @@ fn installed_session_survives_restart(aligned: bool) {
         )
     };
 
-    let (log, service) = group_commit_service(&dst.0);
+    let (log, service) = group_commit_service(dst.path());
     let reopened = log.last_index();
     assert_eq!(service.restore_snapshot(&checkpoint).unwrap().0, tail);
     let replayed = service.sync_from_log().unwrap();
@@ -1656,10 +1656,12 @@ fn named_opener_before_publication_refuses_without_appending() {
     // RaftNode::last_index reports the commit index and cannot see an isolated proposal.
     let tail = || {
         let copy = super::tests::fresh_dir("publisher-tail");
-        std::fs::copy(&wal, copy.0.join("raft.wal")).unwrap();
-        let (_, state) =
-            rvisor_infra_log::raft::RaftWal::open_and_recover(&copy.0, WalDurability::WriteOnly)
-                .unwrap();
+        std::fs::copy(&wal, copy.path().join("raft.wal")).unwrap();
+        let (_, state) = rvisor_infra_log::raft::RaftWal::open_and_recover(
+            copy.path(),
+            WalDurability::WriteOnly,
+        )
+        .unwrap();
         state.entries.last().unwrap().index
     };
     with_paused_publisher(
@@ -1845,7 +1847,7 @@ fn publisher_rollback_preserves_the_held_writers_resync_refusal() {
 fn bind_after_two_replays(skip_record: bool) {
     let src = super::tests::fresh_dir("split-source");
     let dst = super::tests::fresh_dir("split-destination");
-    let (source, service) = group_commit_service(&src.0);
+    let (source, service) = group_commit_service(src.path());
     let (server, mut client) = serve_without_reaper(service);
     let named = |name| CreateOrOpenReq::named(ObjectKind::Counter, "split", name);
     client.create_or_open(&named("seed")).unwrap();
@@ -1861,7 +1863,7 @@ fn bind_after_two_replays(skip_record: bool) {
     let (sid, _) = client.open_session(60_000, "ordinary").unwrap();
     let id = attached_counter(server.service(), sid);
     assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
-    let (log, boot) = group_commit_service(&dst.0);
+    let (log, boot) = group_commit_service(dst.path());
     assert_eq!(boot.restore_snapshot(&image).unwrap().0, 1);
     for e in source.replay_from(1).unwrap() {
         assert_eq!(log.append(&e.payload).unwrap(), e.index);
