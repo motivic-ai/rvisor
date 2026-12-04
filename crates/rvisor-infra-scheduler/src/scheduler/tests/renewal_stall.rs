@@ -1734,6 +1734,7 @@ fn caller_server(shared: &Arc<SchedulerShared>, peer: &TcpStream) -> SchedulerSe
         accept_thread: None,
         poller_thread: None,
         placer_thread: None,
+        lease_reaper_thread: None,
         shard_discovery_thread: None,
         membership_bridge: Mutex::new(None),
     }

@@ -657,27 +657,24 @@ fn safe_replacement_cancel_running_vs_cancelled_and_lease_expiry() {
         .expect("cancel while lease live");
     assert_eq!(live_res, CancelPlacementOutcome::TimedOutLeaseLive);
 
-    thread::sleep(Duration::from_millis(240));
-    let (mut fresh_b, fresh_b_join) = join_worker(
-        short_sched.local_addr(),
-        "fresh-b",
-        default_probe(HostArch::Arm64, false),
-    );
-
-    let expired_res = short_sched
-        .cancel_placement(job_expire, Duration::from_millis(100))
-        .expect("cancel after lease expiry");
-    assert_eq!(expired_res, CancelPlacementOutcome::LeaseExpiredAndRequeued);
-
-    let moved_item = match read_frame(&mut fresh_b) {
-        WorkerMessage::SpawnBatch(b) => {
-            assert_eq!(b.lease_term, fresh_b_join.lease_term);
-            b.items[0]
+    // Once silent_a's lease lapses without renewing, the scheduler closes its connection and
+    // ends its unready placement via the departure sweep (`ExitReason::Failed`).
+    wait_for_socket_eof(&mut silent_a, Duration::from_secs(2));
+    let _ = first_item;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let q = short_log.query_job(job_expire);
+        if q.state == JobState::Exited {
+            assert_eq!(q.exit.expect("exit record").reason, ExitReason::Failed);
+            assert_eq!(short_sched.worker_count(), 0);
+            return;
         }
-        other => panic!("expected SpawnBatch on fresh-b after lease expiry, got {other:?}"),
-    };
-    assert_eq!(moved_item.job_id, job_expire);
-    assert!(moved_item.epoch > first_item.epoch);
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "job_expire never reached Exited after silent_a lease lapse: {:?}",
+        short_log.query_job(job_expire)
+    );
 }
 
 #[test]
@@ -2592,17 +2589,23 @@ fn lease_renewal_keeps_a_session_live_and_refuses_stale_foreign_or_lapsed_terms(
         "a placement on a renewed session must not be freed on its placement-time lease"
     );
 
-    thread::sleep(Duration::from_millis(LEASE_MS + 200));
-    assert!(
-        !renew(&mut w, wid, term, 999).accepted,
-        "a lease that lapsed here is not revived"
-    );
-    assert_eq!(
-        sched
-            .cancel_placement(job, Duration::from_millis(100))
-            .unwrap(),
-        CancelPlacementOutcome::LeaseExpiredAndRequeued
-    );
+    // Once the worker stops renewing and leaves the socket open, the scheduler closes the
+    // lapsed session and its departure sweep ends the unready placement (`Failed`).
+    wait_for_socket_eof(&mut w, Duration::from_secs(3));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let q = shared_log.query_job(job);
+        if q.state == JobState::Exited {
+            assert_eq!(q.exit.expect("exit record").reason, ExitReason::Failed);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "job never exited after w lease lapse: {q:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(sched.worker_count(), 0);
 
     let (mut w2, join2) = join_worker(sched.local_addr(), "renew-a", probe);
     assert_eq!(join2.worker_id, wid);
@@ -3130,10 +3133,8 @@ fn stale_exit_report_with_result_does_not_poison_current_placement_result() {
     let r_stale = BlobId::new(tag, [0x91; 32]);
     let r_current = BlobId::new(tag, [0x92; 32]);
 
-    let mut cfg = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
-    cfg.lease_duration_ms = 220;
-    cfg.fence_margin_ms = 50;
-    let sched = SchedulerServer::start(cfg).expect("start scheduler");
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
     let shared_log = sched.shared_log().expect("embedded log").clone();
 
     let (mut w_old, join_old) = join_worker(
@@ -3154,17 +3155,37 @@ fn stale_exit_report_with_result_does_not_poison_current_placement_result() {
     };
     assert_eq!(item_old.job_id, job_id);
 
-    // Worker A goes silent until its lease expires; worker B joins and receives the re-placed attempt.
-    thread::sleep(Duration::from_millis(240));
+    // Worker B joins and Worker A accepts cancel_placement so the job re-places onto worker B
+    // at a higher epoch while worker A still holds the stale attempt.
     let (mut w_cur, join_cur) = join_worker(
         sched.local_addr(),
         "stale-result-worker-b",
         default_probe(HostArch::Arm64, false),
     );
-    let expired_res = sched
-        .cancel_placement(job_id, Duration::from_millis(100))
-        .expect("cancel after lease expiry");
-    assert_eq!(expired_res, CancelPlacementOutcome::LeaseExpiredAndRequeued);
+    wait_for_worker_count(&sched, 2, Duration::from_secs(1));
+    let mut w_old_cancel = w_old.try_clone().expect("clone w_old");
+    let responder = thread::spawn(move || {
+        let (hdr, msg) = read_frame_with_hdr(&mut w_old_cancel);
+        match msg {
+            WorkerMessage::CancelRequest(req) => {
+                send_frame(
+                    &mut w_old_cancel,
+                    &WorkerMessage::CancelResponse(CancelResponse {
+                        request_id: req.request_id,
+                        attempt: req.attempt,
+                        status: CancelStatus::Cancelled,
+                    }),
+                    hdr.correlation_id,
+                );
+            }
+            other => panic!("expected CancelRequest on worker A, got {other:?}"),
+        }
+    });
+    let cancel_res = sched
+        .cancel_placement(job_id, Duration::from_secs(2))
+        .expect("cancel placement");
+    responder.join().unwrap();
+    assert_eq!(cancel_res, CancelPlacementOutcome::CancelledAndRequeued);
     let item_cur = match read_frame(&mut w_cur) {
         WorkerMessage::SpawnBatch(b) => b.items[0],
         other => panic!("expected re-placed SpawnBatch on worker B, got {other:?}"),
@@ -4733,4 +4754,174 @@ fn join_negotiates_the_current_protocol_version_end_to_end_and_refuses_older_ver
         other => panic!("expected JoinResponse, got {other:?}"),
     }
     wait_for_worker_count(&sched, 1, Duration::from_secs(2));
+}
+
+fn wait_for_socket_eof(stream: &mut TcpStream, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 256];
+    loop {
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "timed out waiting for scheduler to close lapsed worker socket"
+        );
+        stream
+            .set_read_timeout(Some(deadline.saturating_duration_since(now)))
+            .unwrap();
+        match stream.read(&mut buf) {
+            Ok(0) => return,
+            Ok(_) => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted) => {
+                continue;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return;
+            }
+            Err(e) => panic!("unexpected read error waiting for EOF: {e}"),
+        }
+    }
+}
+
+#[test]
+fn lapsed_connected_session_is_closed_and_placements_reach_terminal_state() {
+    const LEASE_MS: u64 = 350;
+    let mut cfg = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
+    cfg.lease_duration_ms = LEASE_MS;
+    cfg.fence_margin_ms = 80;
+    let sched = SchedulerServer::start(cfg).expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    let (mut w, join) = join_worker(
+        sched.local_addr(),
+        "lapsed-open-socket",
+        default_probe(HostArch::Arm64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(2));
+    assert!(renew(&mut w, join.worker_id, join.lease_term, 10).accepted);
+    let last_renew = Instant::now();
+
+    let now = now_unix_ms();
+    let job_ready = shared_log
+        .append_create(
+            None,
+            make_create([0xF1; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("create ready job")
+        .job_id;
+    let item_ready = match read_frame(&mut w) {
+        WorkerMessage::SpawnBatch(b) => b.items[0],
+        other => panic!("expected SpawnBatch for job_ready, got {other:?}"),
+    };
+    send_frame(
+        &mut w,
+        &WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id: item_ready.request_id,
+            job_id: job_ready,
+            attempt: item_ready.attempt,
+            epoch: item_ready.epoch,
+            outcome: ReadyOutcome::Ready {
+                control_endpoint: "unix:///nonexistent/lapsed-ready.sock".into(),
+            },
+        }),
+        11,
+    );
+    assert!(shared_log.wait_ready(job_ready, 2_000).ready);
+
+    let job_unready = shared_log
+        .append_create(
+            None,
+            make_create([0xF2; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("create unready job")
+        .job_id;
+    let _item_unready = match read_frame(&mut w) {
+        WorkerMessage::SpawnBatch(b) => b.items[0],
+        other => panic!("expected SpawnBatch for job_unready, got {other:?}"),
+    };
+
+    // Keep the TCP socket open without renewing. The scheduler must close the connection
+    // and end both placements promptly once the lease lapses.
+    wait_for_socket_eof(&mut w, Duration::from_secs(3));
+
+    let deadline = last_renew + Duration::from_millis(LEASE_MS + 1_500);
+    loop {
+        let qr = shared_log.query_job(job_ready);
+        let qu = shared_log.query_job(job_unready);
+        if qr.state == JobState::Exited && qu.state == JobState::Exited {
+            assert_eq!(qr.exit.expect("ready exit").reason, ExitReason::Killed);
+            assert_eq!(qu.exit.expect("unready exit").reason, ExitReason::Failed);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "placements did not reach Exited in time: ready={qr:?} unready={qu:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(sched.worker_count(), 0);
+    // Terminating an already-exited job has no live placement to dial.
+    assert_eq!(
+        sched
+            .terminate_job(job_ready, 1_000, Duration::from_millis(200))
+            .expect("terminate exited job"),
+        None
+    );
+}
+
+#[test]
+fn late_renewal_accepted_before_lapse_keeps_session_open() {
+    const LEASE_MS: u64 = 450;
+    let mut cfg = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
+    cfg.lease_duration_ms = LEASE_MS;
+    cfg.fence_margin_ms = 100;
+    let sched = SchedulerServer::start(cfg).expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    let (mut w, join) = join_worker(
+        sched.local_addr(),
+        "late-renew-worker",
+        default_probe(HostArch::Arm64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(2));
+
+    let now = now_unix_ms();
+    let job_id = shared_log
+        .append_create(
+            None,
+            make_create([0xF3; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("create job")
+        .job_id;
+    let _ = match read_frame(&mut w) {
+        WorkerMessage::SpawnBatch(b) => b.items[0],
+        other => panic!("expected SpawnBatch, got {other:?}"),
+    };
+
+    // Wait ~70% of the initial lease (late renewal, still before expiry) and renew.
+    thread::sleep(Duration::from_millis((LEASE_MS * 7) / 10));
+    assert!(
+        renew(&mut w, join.worker_id, join.lease_term, 50).accepted,
+        "late renewal before deadline must be accepted"
+    );
+
+    // Continue renewing across two more full lease periods; the session must stay open and live.
+    for step in 0..6u64 {
+        thread::sleep(Duration::from_millis(LEASE_MS / 3));
+        assert!(
+            renew(&mut w, join.worker_id, join.lease_term, 51 + step).accepted,
+            "subsequent renewal {step} after late renewal must stay open and accepted"
+        );
+    }
+    assert_eq!(sched.worker_count(), 1);
+    assert_eq!(shared_log.query_job(job_id).state, JobState::Placed);
 }

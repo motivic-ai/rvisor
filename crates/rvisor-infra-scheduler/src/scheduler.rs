@@ -619,6 +619,7 @@ struct WorkerEntry {
     locality: WorkerLocality,
     lease_term: LeaseTerm,
     lease_expires_at: Instant,
+    lease_reap_signaled: bool,
     draining: bool,
     /// Per-connection wire frame sequence number of the latest accepted `LeaseRenewRequest`.
     /// A `TelemetryBatch` read from the wire before that sequence must not overwrite `draining`.
@@ -1591,6 +1592,7 @@ struct SchedulerShared {
     state: Mutex<SchedulerState>,
     placement_cv: Condvar,
     commit_cv: Condvar,
+    lease_cv: Condvar,
     stop: AtomicBool,
     next_worker_id: AtomicU64,
     next_lease_term: AtomicU64,
@@ -2097,6 +2099,7 @@ pub struct SchedulerServer {
     accept_thread: Option<JoinHandle<()>>,
     poller_thread: Option<JoinHandle<()>>,
     placer_thread: Option<JoinHandle<()>>,
+    lease_reaper_thread: Option<JoinHandle<()>>,
     shard_discovery_thread: Option<JoinHandle<()>>,
     membership_bridge: Mutex<Option<MembershipBridgeHandle>>,
 }
@@ -2126,7 +2129,7 @@ impl MembershipWorkerSink for SchedulerBridgeSink {
             if record.status.is_draining() {
                 worker.draining = true;
             }
-            if lease_expires_at > worker.lease_expires_at {
+            if !worker.lease_reap_signaled && lease_expires_at > worker.lease_expires_at {
                 worker.lease_expires_at = lease_expires_at;
                 let lease_term = worker.lease_term;
                 state.extend_session_lease(record.worker_id, lease_term, lease_expires_at);
@@ -2357,6 +2360,7 @@ impl SchedulerServer {
             state: Mutex::new(initial_state),
             placement_cv: Condvar::new(),
             commit_cv: Condvar::new(),
+            lease_cv: Condvar::new(),
             stop: AtomicBool::new(false),
             next_worker_id: AtomicU64::new(max_worker_id.saturating_add(1).max(1)),
             next_lease_term: AtomicU64::new(1),
@@ -2406,6 +2410,21 @@ impl SchedulerServer {
             }
         };
 
+        let lease_reaper_shared = Arc::clone(&shared);
+        let lease_reaper_thread = match thread::Builder::new()
+            .name("rvisor-sched-lease-reaper".into())
+            .spawn(move || run_lease_reaper(lease_reaper_shared))
+        {
+            Ok(h) => h,
+            Err(err) => {
+                stop_shared(&shared);
+                let _ = accept_thread.join();
+                let _ = poller_thread.join();
+                let _ = placer_thread.join();
+                return Err(err);
+            }
+        };
+
         let shard_discovery_thread = if membership_addrs.is_empty() {
             None
         } else {
@@ -2425,6 +2444,7 @@ impl SchedulerServer {
                 Err(err) => {
                     stop_shared(&shared);
                     let _ = accept_thread.join();
+                    let _ = lease_reaper_thread.join();
                     let _ = poller_thread.join();
                     let _ = placer_thread.join();
                     return Err(err);
@@ -2439,6 +2459,7 @@ impl SchedulerServer {
             accept_thread: Some(accept_thread),
             poller_thread: Some(poller_thread),
             placer_thread: Some(placer_thread),
+            lease_reaper_thread: Some(lease_reaper_thread),
             shard_discovery_thread,
             membership_bridge: Mutex::new(None),
         };
@@ -3265,6 +3286,9 @@ impl SchedulerServer {
         if let Some(handle) = self.placer_thread.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.lease_reaper_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.shard_discovery_thread.take() {
             let _ = handle.join();
         }
@@ -3376,6 +3400,7 @@ fn stop_shared(shared: &SchedulerShared) {
 
     shared.placement_cv.notify_all();
     shared.commit_cv.notify_all();
+    shared.lease_cv.notify_all();
     for outbound in outbounds {
         outbound.shutdown();
     }
@@ -3394,6 +3419,61 @@ fn stop_shared(shared: &SchedulerShared) {
     }
 
     rpcs.notify_all();
+}
+
+/// Closes connected worker sessions once their monotonic lease lapses so the normal
+/// end-of-session path (`retire_worker_session` + `arm_departure_sweep`) retires them
+/// and ends their placements promptly even when the peer leaves the TCP socket open.
+fn run_lease_reaper(shared: Arc<SchedulerShared>) {
+    loop {
+        let to_close: Vec<Arc<WorkerOutbound>> = {
+            let mut state = shared.lock_state();
+            loop {
+                if state.shutdown || shared.is_shutdown() {
+                    return;
+                }
+                let now = Instant::now();
+                let mut expired = Vec::new();
+                let mut earliest: Option<Instant> = None;
+                for worker in state.workers.values_mut() {
+                    if worker.lease_reap_signaled {
+                        continue;
+                    }
+                    if now >= worker.lease_expires_at {
+                        worker.lease_reap_signaled = true;
+                        expired.push(Arc::clone(&worker.outbound));
+                    } else {
+                        earliest = Some(match earliest {
+                            Some(cur) => cur.min(worker.lease_expires_at),
+                            None => worker.lease_expires_at,
+                        });
+                    }
+                }
+                if !expired.is_empty() {
+                    break expired;
+                }
+                match earliest {
+                    None => {
+                        state = shared
+                            .lease_cv
+                            .wait(state)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    Some(deadline) => {
+                        let wait = deadline.saturating_duration_since(now);
+                        let (next_state, _) = shared
+                            .lease_cv
+                            .wait_timeout(state, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = next_state;
+                    }
+                }
+            }
+        };
+        for outbound in to_close {
+            outbound.shutdown();
+        }
+    }
 }
 
 enum AcceptListener {
@@ -3801,6 +3881,7 @@ fn handle_worker_connection(
                 locality,
                 lease_term,
                 lease_expires_at,
+                lease_reap_signaled: false,
                 draining: false,
                 last_renew_frame_seq: 0,
                 outbound: Arc::clone(&outbound),
@@ -3814,6 +3895,7 @@ fn handle_worker_connection(
             } else {
                 None
             };
+            shared.lease_cv.notify_one();
             (true, Some(summary), superseded)
         }
     };
@@ -4296,6 +4378,7 @@ fn handle_lease_renew_request(
             req.worker_id == worker_id
                 && req.current_lease_term == lease_term
                 && w.lease_term == lease_term
+                && !w.lease_reap_signaled
                 && now < w.lease_expires_at
         });
         match (worker, expires_at) {
@@ -6005,6 +6088,7 @@ mod tests {
             state: Mutex::new(state),
             placement_cv: Condvar::new(),
             commit_cv: Condvar::new(),
+            lease_cv: Condvar::new(),
             stop: AtomicBool::new(false),
             next_worker_id: AtomicU64::new(2),
             next_lease_term: AtomicU64::new(2),
@@ -6077,6 +6161,7 @@ mod tests {
                     locality: WorkerLocality::default(),
                     lease_term,
                     lease_expires_at,
+                    lease_reap_signaled: false,
                     draining: false,
                     last_renew_frame_seq: 0,
                     outbound: Arc::clone(&outbound),
