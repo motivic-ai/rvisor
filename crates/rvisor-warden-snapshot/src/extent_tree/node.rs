@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, IndexKind};
+use rvisor_common::bin::BinReader;
 use rvisor_protocol::JobId;
 
 use super::{EXTENT_TREE_MAGIC, EXTENT_TREE_VERSION, ExtentKey, PAGE_SIZE_U64};
@@ -525,12 +526,13 @@ impl ExtentTreeNode {
             )));
         }
         let count = u32::from_le_bytes([p[8], p[9], p[10], p[11]]) as usize;
-        let mut cur = NODE_HEADER_LEN;
+        let mut reader = BinReader::new(&p[NODE_HEADER_LEN..]);
+        let map_eof = |_| SnapshotError::InvalidExtentTree("unexpected EOF".into());
 
         match node_kind {
             NODE_KIND_LEAF => {
                 // Minimum leaf entry is 8 + 8 + 4 + 1 + 4 = 25 bytes.
-                if count > (p.len() - cur) / 25 {
+                if count > reader.remaining() / 25 {
                     return Err(SnapshotError::InvalidExtentTree(
                         "leaf entry count exceeds payload bytes".into(),
                     ));
@@ -538,9 +540,9 @@ impl ExtentTreeNode {
                 let mut entries = Vec::with_capacity(count);
                 let mut prev: Option<(u64, u64)> = None;
                 for _ in 0..count {
-                    let object_id = read_u64(p, &mut cur)?;
-                    let page_start = read_u64(p, &mut cur)?;
-                    let page_count = read_u32(p, &mut cur)?;
+                    let object_id = reader.get_u64().map_err(map_eof)?;
+                    let page_start = reader.get_u64().map_err(map_eof)?;
+                    let page_count = reader.get_u32().map_err(map_eof)?;
                     if page_count == 0 {
                         return Err(SnapshotError::InvalidExtentTree(
                             "leaf entry has page_count == 0".into(),
@@ -559,22 +561,22 @@ impl ExtentTreeNode {
                     }
                     prev = Some((object_id, end_page));
 
-                    let tag = read_u8(p, &mut cur)?;
+                    let tag = reader.get_u8().map_err(map_eof)?;
                     let backing = match tag {
                         BACKING_ZERO => {
-                            let len = read_u32(p, &mut cur)?;
+                            let len = reader.get_u32().map_err(map_eof)?;
                             ExtentBacking::Zero { len }
                         }
                         BACKING_BLOB => {
-                            let ref_idx = read_u32(p, &mut cur)? as usize;
+                            let ref_idx = reader.get_u32().map_err(map_eof)? as usize;
                             let blob_id = *env.refs.get(ref_idx).ok_or_else(|| {
                                 SnapshotError::InvalidExtentTree(format!(
                                     "leaf blob ref_index {ref_idx} out of bounds (refs.len() == {})",
                                     env.refs.len()
                                 ))
                             })?;
-                            let blob_offset = read_u32(p, &mut cur)?;
-                            let len = read_u32(p, &mut cur)?;
+                            let blob_offset = reader.get_u32().map_err(map_eof)?;
+                            let len = reader.get_u32().map_err(map_eof)?;
                             ExtentBacking::Blob {
                                 blob_id,
                                 blob_offset,
@@ -582,13 +584,14 @@ impl ExtentTreeNode {
                             }
                         }
                         BACKING_PEER => {
-                            let worker_id = read_u64(p, &mut cur)?;
-                            let job_bytes = read_fixed::<{ JobId::WIRE_LEN }>(p, &mut cur)?;
+                            let worker_id = reader.get_u64().map_err(map_eof)?;
+                            let job_bytes =
+                                reader.get_exact::<{ JobId::WIRE_LEN }>().map_err(map_eof)?;
                             let job_id = JobId::from_le_bytes(job_bytes);
-                            let placement_epoch = read_u64(p, &mut cur)?;
-                            let extent_id = read_u64(p, &mut cur)?;
-                            let start_page = read_u32(p, &mut cur)?;
-                            let len = read_u32(p, &mut cur)?;
+                            let placement_epoch = reader.get_u64().map_err(map_eof)?;
+                            let extent_id = reader.get_u64().map_err(map_eof)?;
+                            let start_page = reader.get_u32().map_err(map_eof)?;
+                            let len = reader.get_u32().map_err(map_eof)?;
                             ExtentBacking::Peer {
                                 worker_id,
                                 job_id,
@@ -612,10 +615,10 @@ impl ExtentTreeNode {
                         backing,
                     });
                 }
-                if cur != p.len() {
+                if reader.remaining() != 0 {
                     return Err(SnapshotError::InvalidExtentTree(format!(
                         "leaf node has {} trailing bytes",
-                        p.len() - cur
+                        reader.remaining()
                     )));
                 }
                 Ok(Self::Leaf(entries))
@@ -627,7 +630,7 @@ impl ExtentTreeNode {
                     ));
                 }
                 // Internal child entry is 8 + 8 + 4 = 20 bytes.
-                if count > (p.len() - cur) / 20 {
+                if count > reader.remaining() / 20 {
                     return Err(SnapshotError::InvalidExtentTree(
                         "internal child count exceeds payload bytes".into(),
                     ));
@@ -636,9 +639,9 @@ impl ExtentTreeNode {
                 let mut prev_key: Option<ExtentKey> = None;
                 let mut seen_children: HashSet<BlobId> = HashSet::with_capacity(count);
                 for _ in 0..count {
-                    let object_id = read_u64(p, &mut cur)?;
-                    let page_start = read_u64(p, &mut cur)?;
-                    let ref_idx = read_u32(p, &mut cur)? as usize;
+                    let object_id = reader.get_u64().map_err(map_eof)?;
+                    let page_start = reader.get_u64().map_err(map_eof)?;
+                    let ref_idx = reader.get_u32().map_err(map_eof)? as usize;
                     let child = *env.refs.get(ref_idx).ok_or_else(|| {
                         SnapshotError::InvalidExtentTree(format!(
                             "internal child ref_index {ref_idx} out of bounds (refs.len() == {})",
@@ -661,10 +664,10 @@ impl ExtentTreeNode {
                     prev_key = Some(first_key);
                     children.push(InternalChild { first_key, child });
                 }
-                if cur != p.len() {
+                if reader.remaining() != 0 {
                     return Err(SnapshotError::InvalidExtentTree(format!(
                         "internal node has {} trailing bytes",
-                        p.len() - cur
+                        reader.remaining()
                     )));
                 }
                 Ok(Self::Internal(children))
@@ -784,49 +787,4 @@ pub(super) fn validate_node_bounds(
             Ok(())
         }
     }
-}
-
-fn read_fixed<const N: usize>(buf: &[u8], cur: &mut usize) -> Result<[u8; N], SnapshotError> {
-    let end = cur
-        .checked_add(N)
-        .ok_or_else(|| SnapshotError::InvalidExtentTree("cursor overflow".into()))?;
-    if end > buf.len() {
-        return Err(SnapshotError::InvalidExtentTree("unexpected EOF".into()));
-    }
-    let arr: [u8; N] = buf[*cur..end].try_into().expect("N bytes");
-    *cur = end;
-    Ok(arr)
-}
-
-fn read_u8(buf: &[u8], cur: &mut usize) -> Result<u8, SnapshotError> {
-    if *cur >= buf.len() {
-        return Err(SnapshotError::InvalidExtentTree("unexpected EOF".into()));
-    }
-    let v = buf[*cur];
-    *cur += 1;
-    Ok(v)
-}
-
-fn read_u32(buf: &[u8], cur: &mut usize) -> Result<u32, SnapshotError> {
-    let end = cur
-        .checked_add(4)
-        .ok_or_else(|| SnapshotError::InvalidExtentTree("cursor overflow".into()))?;
-    if end > buf.len() {
-        return Err(SnapshotError::InvalidExtentTree("unexpected EOF".into()));
-    }
-    let v = u32::from_le_bytes(buf[*cur..end].try_into().expect("4 bytes"));
-    *cur = end;
-    Ok(v)
-}
-
-fn read_u64(buf: &[u8], cur: &mut usize) -> Result<u64, SnapshotError> {
-    let end = cur
-        .checked_add(8)
-        .ok_or_else(|| SnapshotError::InvalidExtentTree("cursor overflow".into()))?;
-    if end > buf.len() {
-        return Err(SnapshotError::InvalidExtentTree("unexpected EOF".into()));
-    }
-    let v = u64::from_le_bytes(buf[*cur..end].try_into().expect("8 bytes"));
-    *cur = end;
-    Ok(v)
 }

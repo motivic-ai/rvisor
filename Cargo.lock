@@ -1625,6 +1625,7 @@ name = "rvisor-warden-snapshot"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
@@ -1634,6 +1635,7 @@ dependencies = [
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-protocol",
+ "tempfile",
 ]
 
 [[package]]

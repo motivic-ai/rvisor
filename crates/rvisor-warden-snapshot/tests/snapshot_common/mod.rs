@@ -14,8 +14,6 @@ use rvisor_kernel_table::{
 };
 use rvisor_warden_snapshot::{MigrationRowView, MultiHopSchemaStep};
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -360,26 +358,12 @@ impl Platform for MockPlatform {
     }
 }
 
-/// RAII temporary directory guard (per shared-machine Test Isolation Rules).
-pub struct TempDirGuard {
-    pub path: PathBuf,
-}
-
-impl TempDirGuard {
-    pub fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-snap-test-{tag}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+/// RAII temporary directory (per shared-machine Test Isolation Rules).
+pub fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-snap-test-{tag}-"))
+        .tempdir()
+        .expect("create temp test dir")
 }
 
 // Plain row types for table snapshot & schema upgrade tests.

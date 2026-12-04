@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-common = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-kernel-abi = { workspace = true }
@@ -21,6 +22,7 @@ rvisor-kernel-mm = { workspace = true }
 [dev-dependencies]
 rvisor-blob = { workspace = true, features = ["mock-s3"] }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
+tempfile = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))'.dev-dependencies]
 rvisor-kernel-platform = { workspace = true }
