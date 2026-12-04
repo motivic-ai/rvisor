@@ -2856,7 +2856,7 @@ fn map_transient_scatter_maps_multiple_fds_contiguously_and_unmaps_cleanly() {
     }
 
     let dir = TempDir::new("scatter-mmap");
-    let sock = dir.path.join("broker.sock");
+    let sock = dir.path().join("broker.sock");
     // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     let mut cfg = BrokerConfig::new(&sock);
@@ -2871,8 +2871,8 @@ fn map_transient_scatter_maps_multiple_fds_contiguously_and_unmaps_cleanly() {
     let dev = client.open_device("/dev/null", libc::O_RDWR).unwrap();
 
     // Two distinct backing files: f1 has 2 pages ([0xC3..., 0xA1...]), f2 has 2 pages ([0xB2..., 0xB2...]).
-    let p1 = dir.path.join("extent1.bin");
-    let p2 = dir.path.join("extent2.bin");
+    let p1 = dir.path().join("extent1.bin");
+    let p2 = dir.path().join("extent2.bin");
     let mut b1 = vec![0xC3u8; page];
     b1.extend(std::iter::repeat_n(0xA1u8, page));
     std::fs::write(&p1, &b1).unwrap();
