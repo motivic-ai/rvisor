@@ -7,8 +7,8 @@
 //! and no `GLIBC_*` symbol version newer than `GLIBC_2.28`.
 
 use std::env;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -128,7 +128,7 @@ pub struct GpuCheckpointArgs {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ElfAuditSummary {
     pub needed: Vec<String>,
-    pub max_glibc: Option<(u32, u32, u32)>,
+    pub max_glibc: (u32, u32, u32),
 }
 
 pub fn parse_args(args: &[String]) -> Result<GpuCheckpointArgs, String> {
@@ -194,8 +194,13 @@ pub fn parse_args(args: &[String]) -> Result<GpuCheckpointArgs, String> {
         i += 1;
     }
 
-    if !help && out.is_some() && check_only.is_some() {
-        return Err("`--out` and `--check-only` are mutually exclusive".into());
+    if !help && check_only.is_some() {
+        if out.is_some() {
+            return Err("`--out` and `--check-only` are mutually exclusive".into());
+        }
+        if arch.is_some() {
+            return Err("`--arch` and `--check-only` are mutually exclusive".into());
+        }
     }
 
     Ok(GpuCheckpointArgs {
@@ -345,6 +350,12 @@ pub fn verify_readelf_outputs(readelf_d: &str, readelf_v: &str) -> Result<ElfAud
     }
 
     let versions = parse_glibc_versions(readelf_v)?;
+    let Some(max_glibc) = versions.iter().copied().max() else {
+        return Err(
+            "expected at least one `GLIBC_*` symbol version in `readelf -V` output (binary may be corrupted or missing `.gnu.version_r`)"
+                .into(),
+        );
+    };
     let too_new: Vec<String> = versions
         .iter()
         .copied()
@@ -359,7 +370,6 @@ pub fn verify_readelf_outputs(readelf_d: &str, readelf_v: &str) -> Result<ElfAud
         ));
     }
 
-    let max_glibc = versions.iter().copied().max();
     Ok(ElfAuditSummary { needed, max_glibc })
 }
 
@@ -372,7 +382,8 @@ pub fn verify_elf_glibc_floor(binary: &Path) -> Result<ElfAuditSummary, String> 
 
 fn run_host_readelf(binary: &Path, flag: &str) -> Result<String, String> {
     let out = Command::new("readelf")
-        .arg(flag)
+        .env("LC_ALL", "C")
+        .args(["-W", flag])
         .arg(binary)
         .output()
         .map_err(|e| {
@@ -380,12 +391,12 @@ fn run_host_readelf(binary: &Path, flag: &str) -> Result<String, String> {
                 "GNU `readelf` not found in PATH (install `binutils` to run `--check-only`)"
                     .to_owned()
             } else {
-                format!("failed to spawn `readelf {flag}`: {e}")
+                format!("failed to spawn `readelf -W {flag}`: {e}")
             }
         })?;
     if !out.status.success() {
         return Err(format!(
-            "`readelf {flag} {}` failed ({}): {}",
+            "`readelf -W {flag} {}` failed ({}): {}",
             binary.display(),
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
@@ -406,18 +417,21 @@ fn run_container_readelf(
             "--rm",
             "--platform",
             arch.docker_platform(),
+            "-e",
+            "LC_ALL=C",
             "-v",
             &format!("{}:/build-target:ro", tmp_target.display()),
             arch.image_tag(),
             "readelf",
+            "-W",
             flag,
             container_bin_path,
         ])
         .output()
-        .map_err(|e| format!("failed to spawn `docker run ... readelf {flag}`: {e}"))?;
+        .map_err(|e| format!("failed to spawn `docker run ... readelf -W {flag}`: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "container `readelf {flag} {container_bin_path}` failed ({}): {}",
+            "container `readelf -W {flag} {container_bin_path}` failed ({}): {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ));
@@ -431,11 +445,16 @@ fn verify_built_binary(
     tmp_target: &Path,
     container_bin_path: &str,
 ) -> Result<ElfAuditSummary, String> {
-    match Command::new("readelf").arg("-d").arg(built_bin).output() {
+    match Command::new("readelf")
+        .env("LC_ALL", "C")
+        .args(["-W", "-d"])
+        .arg(built_bin)
+        .output()
+    {
         Ok(out_d) => {
             if !out_d.status.success() {
                 return Err(format!(
-                    "`readelf -d {}` failed ({}): {}",
+                    "`readelf -W -d {}` failed ({}): {}",
                     built_bin.display(),
                     out_d.status,
                     String::from_utf8_lossy(&out_d.stderr).trim()
@@ -450,7 +469,7 @@ fn verify_built_binary(
             let readelf_v = run_container_readelf(arch, tmp_target, container_bin_path, "-V")?;
             verify_readelf_outputs(&readelf_d, &readelf_v)
         }
-        Err(e) => Err(format!("failed to spawn `readelf -d`: {e}")),
+        Err(e) => Err(format!("failed to spawn `readelf -W -d`: {e}")),
     }
 }
 
@@ -502,14 +521,26 @@ fn current_unix_uid_gid() -> Option<String> {
 }
 
 fn elf64_le_machine(path: &Path) -> Result<u16, String> {
-    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    if bytes.len() < 20 || &bytes[..6] != b"\x7fELF\x02\x01" {
+    let mut file =
+        File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut header = [0u8; 20];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            return Err(format!(
+                "{} is not a little-endian ELF64 binary",
+                path.display()
+            ));
+        }
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    }
+    if &header[..6] != b"\x7fELF\x02\x01" {
         return Err(format!(
             "{} is not a little-endian ELF64 binary",
             path.display()
         ));
     }
-    Ok(u16::from_le_bytes([bytes[18], bytes[19]]))
+    Ok(u16::from_le_bytes([header[18], header[19]]))
 }
 
 fn host_matches_elf_machine(machine: u16) -> bool {
@@ -522,15 +553,26 @@ fn host_matches_elf_machine(machine: u16) -> bool {
     )
 }
 
+/// Ensure a bare filename (with no directory separator) resolves relative to the current
+/// directory instead of searching `PATH` via `execvp`.
+fn executable_path_for_spawn(binary: &Path) -> PathBuf {
+    if binary.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        Path::new(".").join(binary)
+    } else {
+        binary.to_path_buf()
+    }
+}
+
 fn run_self_test(binary: &Path) -> Result<(), String> {
+    let exec_path = executable_path_for_spawn(binary);
     println!(
         "==> Running self-test ({} serve --self-test)",
-        binary.display()
+        exec_path.display()
     );
-    let out = Command::new(binary)
+    let out = Command::new(&exec_path)
         .args(["serve", "--self-test"])
         .output()
-        .map_err(|e| format!("failed to spawn `{}`: {e}", binary.display()))?;
+        .map_err(|e| format!("failed to spawn `{}`: {e}", exec_path.display()))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
@@ -582,10 +624,7 @@ fn install_binary_atomically(src: &Path, dst: &Path) -> Result<u64, String> {
 }
 
 fn print_audit_summary(path: &Path, size_bytes: Option<u64>, summary: &ElfAuditSummary) {
-    let max_glibc = summary
-        .max_glibc
-        .map(format_glibc_version)
-        .unwrap_or_else(|| "none".to_owned());
+    let max_glibc = format_glibc_version(summary.max_glibc);
     println!("==> ELF audit passed: {}", path.display());
     if let Some(size) = size_bytes {
         println!("    size:      {size} bytes");
@@ -846,6 +885,32 @@ Version needs section '.gnu.version_r' contains 2 entries:
 
         let conflict = parse(&["--out", "/tmp/a", "--check-only", "/tmp/b"]).unwrap_err();
         assert!(conflict.contains("mutually exclusive"), "{conflict}");
+
+        let arch_conflict = parse(&["--arch", "x86_64", "--check-only", "/tmp/b"]).unwrap_err();
+        assert!(
+            arch_conflict.contains("mutually exclusive"),
+            "{arch_conflict}"
+        );
+    }
+
+    #[test]
+    fn executable_path_for_spawn_qualifies_bare_filenames() {
+        assert_eq!(
+            executable_path_for_spawn(Path::new("rvisor-gpu-checkpoint")),
+            PathBuf::from("./rvisor-gpu-checkpoint")
+        );
+        assert_eq!(
+            executable_path_for_spawn(Path::new("./rvisor-gpu-checkpoint")),
+            PathBuf::from("./rvisor-gpu-checkpoint")
+        );
+        assert_eq!(
+            executable_path_for_spawn(Path::new("target/bin/rvisor-gpu-checkpoint")),
+            PathBuf::from("target/bin/rvisor-gpu-checkpoint")
+        );
+        assert_eq!(
+            executable_path_for_spawn(Path::new("/usr/bin/rvisor-gpu-checkpoint")),
+            PathBuf::from("/usr/bin/rvisor-gpu-checkpoint")
+        );
     }
 
     #[test]
@@ -895,11 +960,22 @@ Version needs section '.gnu.version_r' contains 2 entries:
     #[test]
     fn verify_readelf_outputs_accepts_valid_x86_64_and_arm64() {
         let x86 = verify_readelf_outputs(SAMPLE_READELF_D_X86_64, SAMPLE_READELF_V_OK).unwrap();
-        assert_eq!(x86.max_glibc, Some((2, 28, 0)));
-        assert_eq!(format_glibc_version(x86.max_glibc.unwrap()), "GLIBC_2.28");
+        assert_eq!(x86.max_glibc, (2, 28, 0));
+        assert_eq!(format_glibc_version(x86.max_glibc), "GLIBC_2.28");
 
         let arm = verify_readelf_outputs(SAMPLE_READELF_D_ARM64, SAMPLE_READELF_V_OK).unwrap();
-        assert_eq!(arm.max_glibc, Some((2, 28, 0)));
+        assert_eq!(arm.max_glibc, (2, 28, 0));
+    }
+
+    #[test]
+    fn verify_readelf_outputs_fails_closed_when_no_glibc_versions_present() {
+        for empty_v in ["", "No version information found in this file.\n"] {
+            let err = verify_readelf_outputs(SAMPLE_READELF_D_X86_64, empty_v).unwrap_err();
+            assert!(
+                err.contains("GLIBC_*"),
+                "expected fail-closed GLIBC version error, got: {err}"
+            );
+        }
     }
 
     #[test]
