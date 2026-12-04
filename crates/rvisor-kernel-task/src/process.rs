@@ -499,6 +499,11 @@ impl TaskTables {
         let child_fp = options
             .fp_state
             .unwrap_or_else(|| *self.fp_state(parent_owner));
+        let child_fp_ext = if options.fp_state.is_none() {
+            self.fp_ext_state(parent_owner)
+        } else {
+            None
+        };
 
         let mut spawned = self.clone_thread(tg, blocked, thread, handles)?;
         self.set_comm(spawned.task, &self.comm(parent_task));
@@ -506,6 +511,7 @@ impl TaskTables {
         let _ = self.set_caps(spawned.task, self.caps(parent_task));
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
+        self.set_fp_ext_state(&mut spawned.owner, child_fp_ext);
         {
             let priv_st = self.private_state_mut(&mut spawned.owner);
             priv_st.clear_child_tid = options.clear_child_tid;
@@ -562,6 +568,7 @@ impl TaskTables {
             child_regs.sp = sp;
         }
         let child_fp = *self.fp_state(parent_owner);
+        let child_fp_ext = self.fp_ext_state(parent_owner);
         let parent_altstack = self.private_state(parent_owner).signal_stack();
 
         if options.clone_parent {
@@ -636,6 +643,7 @@ impl TaskTables {
 
         *self.general_regs_mut(&mut spawned.owner) = child_regs;
         *self.fp_state_mut(&mut spawned.owner) = child_fp;
+        self.set_fp_ext_state(&mut spawned.owner, child_fp_ext);
         {
             let priv_st = self.private_state_mut(&mut spawned.owner);
             priv_st.clear_child_tid = options.clear_child_tid;
@@ -1086,6 +1094,7 @@ impl TaskTables {
         for item in items_to_free {
             let _ = self.signal_items.free(thread, item);
         }
+        self.remove_fp_ext_state_by_handle(task);
         let _ = self.tasks.free(thread, task);
 
         if auto_reaped {

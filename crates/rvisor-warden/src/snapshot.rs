@@ -456,7 +456,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     })
                     .map_err(|err| {
                         SnapshotError::InvalidArgument(format!(
-                            "live snapshot RVPT0002 capture failed: {err}"
+                            "live snapshot RVPT0003 capture failed: {err}"
                         ))
                     })?;
 
