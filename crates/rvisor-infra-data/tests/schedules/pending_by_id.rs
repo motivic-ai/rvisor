@@ -361,3 +361,107 @@ fn local_wal_delete_after_failed_lazy_create_returns_true_without_delete_record(
         Err(DataError::NotFound(_))
     ));
 }
+
+#[test]
+fn superseded_grant_waiting_in_settle_pending_is_refused() {
+    use rvisor_protocol::{
+        Attempt, DATA_GRANT_OP_BIT0, DataGrant, DataGrantEntry, JobId, PlacementEpoch,
+    };
+    let wait = Duration::from_secs(5);
+    let (nodes, leader_idx) = three_voters();
+    let leader = nodes[leader_idx].clone();
+    let svc = DataService::from_raft_node(
+        DataServiceConfig::default(),
+        leader.clone(),
+        HashMap::new(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    let (server, _client) = serve_without_reaper(svc);
+    let svc = server.service().clone();
+
+    let job = JobId::new(1, 77);
+    let make_grant = |epoch: u64, oid: u64| DataGrant {
+        kid: 1,
+        job_id: job,
+        incarnation: 1,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(epoch),
+        worker_id: 1,
+        not_after_unix_ms: u64::MAX,
+        ephemeral_kinds: 0,
+        audience: "data".into(),
+        namespace: "pendgrant".into(),
+        holder: "spiffe://test/worker".into(),
+        entries: vec![DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            DATA_GRANT_OP_BIT0,
+        )],
+    };
+
+    // Pause a named Counter CREATE after Raft commits it and before logged_in_wal_fast is set.
+    let (hook, entered, release) = super::super::parked_export::pause();
+    let pub_svc = svc.clone();
+    let publisher = std::thread::spawn(move || {
+        AFTER_CREATE_COMMIT.set(Some(hook));
+        pub_svc.create_or_open_internal(CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "pendgrant",
+            "c",
+        ))
+    });
+    entered.recv_timeout(wait).unwrap();
+    let oid = {
+        let cat = svc.catalog.read().unwrap();
+        cat.get_by_name("pendgrant", "c").unwrap()
+    };
+
+    // Admit epoch 1 grant and pre-mark settled_through >= old_grant.raised_at() so settle_before
+    // does NOT run, isolating the post-settle_pending check_grant_fence guard.
+    let old_grant = svc.admit_grant(make_grant(1, oid)).unwrap();
+    svc.lookup_object_unchecked(oid)
+        .unwrap()
+        .settled_through
+        .store(old_grant.raised_at(), Ordering::Release);
+
+    let (seen, waits_on) = std::sync::mpsc::channel();
+    let reader_svc = svc.clone();
+    let reader = std::thread::spawn(move || {
+        READ_WAIT.set(Some(seen));
+        let mut body = BinWriter::new();
+        body.write_u64(oid);
+        let mut out = BinWriter::new();
+        reader_svc
+            .dispatch_frame_for_caller(
+                1,
+                Caller::Job(&old_grant),
+                Opcode::CounterGet,
+                FLAG_GRANT,
+                1,
+                body.into_vec(),
+                &mut out,
+            )
+            .0
+    });
+    assert_eq!(waits_on.recv_timeout(wait).unwrap(), oid);
+
+    // Supersede epoch 1 with epoch 2 while the reader is blocked in settle_pending.
+    let _new_grant = svc.admit_grant(make_grant(2, oid)).unwrap();
+
+    // Let the publisher finish marking logged_in_wal_fast = true.
+    release.send(()).unwrap();
+    assert_eq!(publisher.join().unwrap().unwrap().object_id, oid);
+
+    let res = reader.join().unwrap();
+    assert!(
+        matches!(res, Err(DataError::FencingTokenStale(_))),
+        "grant superseded during settle_pending must be refused with FencingTokenStale, got {res:?}"
+    );
+    assert_eq!(svc.grant_refusals().fenced, 1);
+
+    for node in nodes {
+        node.shutdown();
+    }
+}

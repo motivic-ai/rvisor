@@ -3797,9 +3797,12 @@ impl DataService {
             };
             Arc::clone(entry)
         };
-        if self.creation_pending(&entry) {
+        let waited_pending = if self.creation_pending(&entry) {
             self.resolve_pending_lookup(&entry, object_id, opcode)?;
-        }
+            true
+        } else {
+            false
+        };
         if let Err(unauth) = authorize_reserved(caller, entry.meta.reserved_namespace, opcode) {
             if can_read_reserved(caller) {
                 return Err(unauth);
@@ -3814,6 +3817,10 @@ impl DataService {
                 // The grant may have expired or been superseded while waiting for prior
                 // writers to settle; re-check before handing the entry to the caller.
                 self.recheck_grant(caller)?;
+            } else if waited_pending {
+                // `check_granted_object` already re-checked expiry; re-check the job fence in
+                // case a newer placement superseded this grant while waiting in `settle_pending`.
+                self.check_grant_fence(grant)?;
             }
         }
         Ok(entry)
