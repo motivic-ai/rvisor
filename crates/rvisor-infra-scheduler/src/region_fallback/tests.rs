@@ -290,3 +290,24 @@ fn gpu_demand_matches_tokens_and_rejects_false_positives() {
         }]
     );
 }
+
+#[test]
+fn sensitive_demand_enforces_peer_config_even_with_allow_sensitive_snapshot() {
+    let mut planner = test_planner();
+    // In `test_planner`, `us-east-1` has `allow_sensitive_failover = false`; even if a raw
+    // snapshot carries `allow_sensitive = true`, sensitive placement must skip `us-east-1`.
+    planner.update_region_capacity(healthy_snapshot("us-east-1", true));
+    let pref =
+        RegionPreference::with_fallback(vec!["us-east-1".into(), "us-west-2".into()]).unwrap();
+    let req = RegionPlacementDemand::cpu_only(1_000, 1_024, JobTier::OnDemand).with_sensitive(true);
+    let decision = planner.select_region(&pref, &req);
+    assert_eq!(decision.selected_region_name(), Some("us-west-2"));
+    assert_eq!(
+        decision.skipped(),
+        &[FallbackAttempt {
+            region_name: "us-east-1".into(),
+            region_id: Some(1),
+            reason: RegionSkipReason::SensitiveNotPermitted,
+        }]
+    );
+}

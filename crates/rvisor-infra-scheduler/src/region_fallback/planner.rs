@@ -117,6 +117,9 @@ impl MultiRegionFallbackPlanner {
             return false;
         };
         snapshot.state = self.coordinator.region_state(region_id);
+        if let Some(peer) = self.coordinator.peer_config(region_id) {
+            snapshot.allow_sensitive &= peer.allow_sensitive_failover;
+        }
         self.capacities.insert(region_id, snapshot);
         true
     }
@@ -241,6 +244,22 @@ impl MultiRegionFallbackPlanner {
                 continue;
             }
 
+            if req.sensitive
+                && !self
+                    .coordinator
+                    .peer_config(region_id)
+                    .is_some_and(|peer| peer.allow_sensitive_failover)
+            {
+                self.stats
+                    .record_skip(RegionSkipReason::SensitiveNotPermitted);
+                skipped.push(FallbackAttempt {
+                    region_name,
+                    region_id: Some(region_id),
+                    reason: RegionSkipReason::SensitiveNotPermitted,
+                });
+                continue;
+            }
+
             let Some(snapshot) = self.capacities.get(&region_id) else {
                 self.stats
                     .record_skip(RegionSkipReason::InsufficientCapacity);
@@ -252,7 +271,9 @@ impl MultiRegionFallbackPlanner {
                 continue;
             };
 
-            if let Err(reason) = snapshot.can_admit(
+            let mut effective_snapshot = snapshot.clone();
+            effective_snapshot.state = self.coordinator.region_state(region_id);
+            if let Err(reason) = effective_snapshot.can_admit(
                 req.cpu_millis,
                 req.memory_mib,
                 req.gpu_count,
@@ -319,6 +340,7 @@ impl MultiRegionFallbackPlanner {
     pub fn resolve_job_region_id(&self, decision: &FallbackDecision) -> Option<u16> {
         match decision {
             FallbackDecision::Selected { region_id, .. } => {
+                pack_region_shard_id(*region_id, 0)?;
                 self.coordinator.region_name(*region_id).map(|_| *region_id)
             }
             FallbackDecision::Exhausted { .. } => None,

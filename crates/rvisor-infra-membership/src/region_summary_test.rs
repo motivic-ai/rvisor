@@ -323,7 +323,7 @@ fn region_status_directory_enforces_epochs_and_returns_ordered_snapshots() {
         }))
     );
 
-    // Stale epoch 1 event is fenced out.
+    // Stale epoch 1 and un-epoched (epoch 0) events are fenced out once epoch > 0 is recorded.
     assert!(!dir.apply_event(&RegionStatusEvent {
         region_id: "us-east-1".into(),
         previous_state: None,
@@ -332,10 +332,18 @@ fn region_status_directory_enforces_epochs_and_returns_ordered_snapshots() {
         updated_at_unix_ms: 250,
         reason: "stale".into(),
     }));
+    assert!(!dir.upsert_status(RegionStatusRecord {
+        region_id: "us-east-1".into(),
+        state: RegionState::Healthy,
+        epoch: 0,
+        updated_at_unix_ms: 999,
+        reason: "unepoched reset attempt".into(),
+    }));
     assert_eq!(
         dir.capacity("us-east-1").unwrap().state,
         RegionState::Blackout
     );
+    assert_eq!(dir.capacity("us-east-1").unwrap().epoch, 2);
 
     let order = vec![
         "us-east-1".to_owned(),

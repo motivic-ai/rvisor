@@ -268,11 +268,12 @@ impl RegionStatusDirectory {
 
     /// Insert or update a region's [`RegionStatusRecord`] using monotonic epoch fencing.
     ///
-    /// Returns `false` if an existing record for the same region already has an epoch
-    /// greater than or equal to `record.epoch` (when `record.epoch > 0`).
+    /// Returns `false` if an existing record for the same region already has a non-zero epoch
+    /// greater than or equal to `record.epoch` (including rejecting an `epoch == 0` overwrite
+    /// of a higher-epoch record).
     pub fn upsert_status(&mut self, record: RegionStatusRecord) -> bool {
-        if record.epoch > 0
-            && let Some(existing) = self.statuses.get(&record.region_id)
+        if let Some(existing) = self.statuses.get(&record.region_id)
+            && existing.epoch > 0
             && record.epoch <= existing.epoch
         {
             return false;
