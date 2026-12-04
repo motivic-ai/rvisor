@@ -9,7 +9,6 @@
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -940,51 +939,27 @@ fn live_pty_rejects_console_tty_manifest_without_rvfs() {
 #[test]
 fn live_pty_direct_run_tty_snapshot_roundtrip() {
     let tmp = TempDir::new("rvisor-pty-cli-roundtrip");
-    let elf_path = tmp.0.join("guest");
     let blob_dir = tmp.0.join("blobs");
-    let out_path = tmp.0.join("stdout");
-    let err_path = tmp.0.join("stderr");
-    fs::write(&elf_path, guest_elf()).expect("write guest");
-    let mut perms = fs::metadata(&elf_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&elf_path, perms).unwrap();
+    let spec = put_guest_spec(&blob_dir, "roundtrip_ready", true);
+    let job1 = JobId::new(11, 90);
+    let e1 = PlacementEpoch(1);
 
-    let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
-            .arg("--tty")
-            .arg("--tty-size")
-            .arg("30x100")
-            .arg("--run")
-            .arg(&elf_path)
-            .arg("--snapshot-roundtrip")
-            .arg(&blob_dir)
-            .arg("--")
-            .arg("roundtrip_ready")
-            .stdin(Stdio::piped())
-            .stdout(fs::File::create(&out_path).expect("create stdout"))
-            .stderr(fs::File::create(&err_path).expect("create stderr"))
-            .spawn()
-            .expect("spawn rvisor-warden --tty --snapshot-roundtrip"),
+    let mut w1 = Warden::spawn(&tmp.0, "orig", &blob_dir);
+    w1.start_cold(job1, e1, spec);
+    w1.send(
+        &WardenControlMessage::ConsoleResize {
+            rows: 30,
+            cols: 100,
+        },
+        2,
     );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(st) = child.0.try_wait().expect("try_wait") {
-            break st;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "--tty --snapshot-roundtrip timed out"
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
-    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
-    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
-    assert!(
-        status.success(),
-        "--tty --snapshot-roundtrip failed: status={status} stdout={stdout:?} stderr={stderr:?}"
-    );
-    assert!(
-        stdout.contains("snapshot_ms=") && stdout.contains("restore_ms="),
-        "unexpected stdout={stdout:?}"
-    );
+    w1.wait_stdout_contains("ready");
+
+    let manifest = w1.snapshot(e1, 3);
+    assert!(!manifest.is_zero(), "manifest id must be non-zero");
+    w1.kill_now();
+
+    let mut w2 = Warden::spawn(&tmp.0, "restored", &blob_dir);
+    w2.start_from_manifest(job1, PlacementEpoch(2), manifest, SpawnMode::Resume);
+    w2.kill_now();
 }

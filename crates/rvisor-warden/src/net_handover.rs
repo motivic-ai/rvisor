@@ -57,8 +57,8 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_warden_snapshot::{
     BlueHandoverCallbacks, BlueHandoverOutcome, CrashInjector, ExtentPayloadDescriptor,
     ExternalFdDescriptor, ExternalFdKind, GreenHandoverCallbacks, GreenHandoverOutcome,
-    HandoverEnvelope, HandoverError, HandoverMetadata, LeaseFence, LoadedHandoverTable,
-    MigrationRowView, MultiHopSchemaStep, SchemaRegistry, SnapshotTableTarget,
+    HandoverEnvelope, HandoverError, HandoverMetadata, LoadedHandoverTable, MigrationRowView,
+    MultiHopSchemaStep, PlacementEpochFence, SchemaRegistry, SnapshotTableTarget,
     TableImageDescriptor, TableTarget, load_handover_tables, run_blue_handover, run_green_handover,
     table_schema_digest,
 };
@@ -402,7 +402,7 @@ pub struct BlueNetHandoverResult {
 pub fn handover_net_blue(
     state: &mut BlueNetHandoverState,
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: BlueNetHandoverConfig,
 ) -> BlueNetHandoverResult {
@@ -682,7 +682,7 @@ pub struct GreenNetHandoverResult {
 #[cfg(unix)]
 pub fn handover_net_green(
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: GreenNetHandoverConfig,
 ) -> GreenNetHandoverResult {

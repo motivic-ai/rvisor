@@ -22,7 +22,7 @@
 //!      production uses safe `rustix::net` Unix-socket `SCM_RIGHTS`.
 //! 2. **U2 — Strict Single-Commit State Machine**:
 //!    - `Idle -> Preparing -> Prepared -> Transferring -> AwaitingReady -> Ready -> CommitSent -> Committed -> BlueExited`.
-//!    - Any error, schema rejection, stale `placement_epoch` / revoked [`LeaseFence`],
+//!    - Any error, schema rejection, stale `placement_epoch` / revoked [`PlacementEpochFence`],
 //!      or disconnect strictly **before** Blue sends `Commit` transitions Blue to
 //!      `RolledBack` and thaws/resumes the guest on Blue with zero data loss;
 //!      Green **never** resumes without receiving `Commit`.
@@ -101,8 +101,8 @@ pub enum HandoverError {
         expected_min: PlacementEpoch,
         actual: PlacementEpoch,
     },
-    /// Lease fence is no longer active/held at commit time.
-    LeaseFenceRevoked,
+    /// Placement-epoch fence is no longer active/held at commit time.
+    PlacementEpochFenceRevoked,
     /// Handover ID mismatch on `Ready`, `Commit`, or `CommitAck`.
     HandoverIdMismatch { expected: u64, actual: u64 },
     /// Green build is older than `min_compatible_build`.
@@ -160,7 +160,9 @@ impl fmt::Display for HandoverError {
                 "stale placement epoch: got {}, minimum required is {}",
                 actual.0, expected_min.0
             ),
-            Self::LeaseFenceRevoked => write!(f, "handover lease fence has been revoked"),
+            Self::PlacementEpochFenceRevoked => {
+                write!(f, "handover placement-epoch fence has been revoked")
+            }
             Self::HandoverIdMismatch { expected, actual } => {
                 write!(f, "handover_id mismatch: expected {expected}, got {actual}")
             }
@@ -1001,7 +1003,7 @@ impl HandoverTransport for InMemoryHandoverTransport {
 }
 
 // ===========================================================================
-// U2: Strict Single-Commit State Machine & LeaseFence
+// U2: Strict Single-Commit State Machine & PlacementEpochFence
 // ===========================================================================
 
 /// Explicit lifecycle phases of a blue-green handover.
@@ -1025,12 +1027,12 @@ pub enum HandoverPhase {
 
 /// Monotonic placement-epoch fence guarding the single-commit transition.
 #[derive(Clone, Debug)]
-pub struct LeaseFence {
+pub struct PlacementEpochFence {
     min_placement_epoch: PlacementEpoch,
     active: bool,
 }
 
-impl LeaseFence {
+impl PlacementEpochFence {
     /// Create an active fence requiring `placement_epoch >= min_placement_epoch`.
     pub fn new(min_placement_epoch: PlacementEpoch) -> Self {
         Self {
@@ -1057,7 +1059,7 @@ impl LeaseFence {
     /// Verify that the fence is active and `epoch >= min_placement_epoch`.
     pub fn verify(&self, epoch: PlacementEpoch) -> Result<(), HandoverError> {
         if !self.active {
-            return Err(HandoverError::LeaseFenceRevoked);
+            return Err(HandoverError::PlacementEpochFenceRevoked);
         }
         if epoch < self.min_placement_epoch {
             return Err(HandoverError::StalePlacementEpoch {
@@ -1319,7 +1321,7 @@ pub trait GreenHandoverCallbacks<Fd> {
 /// Execute the Blue side of the single-commit blue-green handover protocol.
 pub fn run_blue_handover<T: HandoverTransport>(
     transport: &mut T,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     callbacks: &mut dyn BlueHandoverCallbacks<T::Fd>,
 ) -> BlueHandoverOutcome {
@@ -1514,7 +1516,7 @@ pub fn run_blue_handover<T: HandoverTransport>(
         return rollback(&mut sm, callbacks, transport, handover_id, true, err);
     }
 
-    // 6. Final pre-commit checks: crash point + monotonic LeaseFence re-verification.
+    // 6. Final pre-commit checks: crash point + monotonic PlacementEpochFence re-verification.
     if let Err(err) = injector.check(CrashPoint::BlueAfterReadyBeforeCommit) {
         return rollback(&mut sm, callbacks, transport, handover_id, true, err);
     }
@@ -1649,7 +1651,7 @@ pub fn run_blue_handover<T: HandoverTransport>(
 pub fn run_green_handover<T: HandoverTransport>(
     transport: &mut T,
     green_build_id: u32,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     callbacks: &mut dyn GreenHandoverCallbacks<T::Fd>,
 ) -> GreenHandoverOutcome {
@@ -1748,7 +1750,7 @@ pub fn run_green_handover<T: HandoverTransport>(
         }
     };
 
-    // 2. Validate envelope, FD count, build compatibility, and LeaseFence.
+    // 2. Validate envelope, FD count, build compatibility, and PlacementEpochFence.
     if let Err(err) = envelope.validate(fds.len()) {
         return reject(&mut sm, callbacks, transport, err);
     }

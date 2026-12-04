@@ -42,10 +42,9 @@ use rvisor_protocol::{
 use rvisor_warden::cli::{ControlSocketArgs, DirectRunArgs};
 use rvisor_warden::control::run_control_socket_with_launcher;
 use rvisor_warden::direct::run_direct_with_launcher;
-use rvisor_warden::error::warden_error_codes;
 use rvisor_warden::image::resolve_cold_boot_from_store;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};
-use rvisor_warden_control::ExitJournal;
+use rvisor_warden_control::{ExitJournal, error_codes};
 
 struct TempDir(PathBuf);
 
@@ -717,7 +716,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     assert_eq!(hdr.correlation_id, 12);
     match reply {
         WardenControlMessage::Error { code, message } => {
-            assert_eq!(code, warden_error_codes::BLOB_LOAD_FAILED);
+            assert_eq!(code, error_codes::BLOB_LOAD_FAILED);
             assert!(!message.is_empty());
         }
         other => panic!("expected Error for missing spec_blob, got {other:?}"),
@@ -739,7 +738,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     assert!(matches!(
         reply,
         WardenControlMessage::Error {
-            code: warden_error_codes::BLOB_LOAD_FAILED,
+            code: error_codes::BLOB_LOAD_FAILED,
             ..
         }
     ));
@@ -760,7 +759,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
     assert!(matches!(
         reply,
         WardenControlMessage::Error {
-            code: warden_error_codes::IMAGE_RESOLVE_FAILED,
+            code: error_codes::IMAGE_RESOLVE_FAILED,
             ..
         }
     ));
@@ -796,7 +795,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
         assert_eq!(hdr.correlation_id, 15);
         match reply {
             WardenControlMessage::Error { code, message } => {
-                assert_eq!(code, warden_error_codes::UNSUPPORTED_PLATFORM);
+                assert_eq!(code, error_codes::UNSUPPORTED_PLATFORM);
                 assert!(
                     message.contains(std::env::consts::ARCH),
                     "expected host arch in unsupported-platform error: {message}"
@@ -1494,7 +1493,6 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     let code = run_direct_with_launcher(
         &DirectRunArgs {
             elf_path: elf_path.clone(),
-            snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
             data_socket: None,
@@ -1529,7 +1527,6 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     let sig_code = run_direct_with_launcher(
         &DirectRunArgs {
             elf_path: elf_path.clone(),
-            snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
             data_socket: None,
@@ -1554,7 +1551,6 @@ fn direct_run_forwards_argv_and_maps_normal_exit_and_fatal_signal_codes() {
     let panic_res = run_direct_with_launcher(
         &DirectRunArgs {
             elf_path,
-            snapshot_roundtrip_dir: None,
             rootfs: None,
             platform: PlatformBackend::Auto,
             data_socket: None,
@@ -1653,7 +1649,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
     assert_eq!(hdr.correlation_id, 1);
     match resp {
         WardenControlMessage::Error { code, message } => {
-            assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+            assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED);
             assert!(message.len() <= 4_096, "error message must be wire-bounded");
             assert!(message.ends_with("..."));
         }

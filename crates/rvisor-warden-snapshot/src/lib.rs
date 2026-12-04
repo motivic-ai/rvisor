@@ -44,9 +44,9 @@ pub use handover::{
     ExternalFdDescriptor, ExternalFdKind, GreenHandoverCallbacks, GreenHandoverOutcome,
     HANDOVER_MAGIC, HANDOVER_PROTOCOL_VERSION, HandoverEnvelope, HandoverError, HandoverMessage,
     HandoverMetadata, HandoverPhase, HandoverStateMachine, HandoverTransport, InMemoryFd,
-    InMemoryHandoverTransport, LeaseFence, LoadedHandoverTable, MAX_EXTENT_DESCRIPTORS,
-    MAX_EXTERNAL_FDS, MAX_HANDOVER_ENVELOPE_BYTES, MAX_HANDOVER_FDS, MAX_INLINE_PAYLOAD_BYTES,
-    MAX_TABLE_DESCRIPTORS, TableImageDescriptor, load_handover_tables, run_blue_handover,
+    InMemoryHandoverTransport, LoadedHandoverTable, MAX_EXTENT_DESCRIPTORS, MAX_EXTERNAL_FDS,
+    MAX_HANDOVER_ENVELOPE_BYTES, MAX_HANDOVER_FDS, MAX_INLINE_PAYLOAD_BYTES, MAX_TABLE_DESCRIPTORS,
+    PlacementEpochFence, TableImageDescriptor, load_handover_tables, run_blue_handover,
     run_green_handover,
 };
 pub use manifest::{

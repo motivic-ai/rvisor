@@ -1234,7 +1234,7 @@ fn validate_gpu_manifest_for_restore_enforces_pairing_tamper_and_hardware() {
         .unwrap_err();
     assert_eq!(
         err.error_code(),
-        rvisor_warden::error::warden_error_codes::GPU_HARDWARE_MISMATCH
+        rvisor_warden_control::error_codes::GPU_HARDWARE_MISMATCH
     );
     let err = err.to_string();
     assert!(err.contains("PCI ID mismatch"), "unexpected error: {err}");

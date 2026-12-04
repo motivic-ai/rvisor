@@ -168,8 +168,10 @@ pub const NET_UNIX_SNAP_MAGIC: [u8; 4] = *b"RVUX";
 
 // ── Warden, platform, snapshot & GPU ─────────────────────────────────────────────────────────────
 
-/// Live stub export / handover inline payload magic (`rvisor-kernel-platform` / `rvisor-warden`, `"RVSE"`).
+/// Live stub export payload magic (`rvisor-kernel-platform`, `"RVSE"`).
 pub const LIVE_STUB_EXPORT_MAGIC: [u8; 4] = *b"RVSE";
+/// Warden live stub handover inline metadata magic (`rvisor-warden`, `"RVLH"`).
+pub const LIVE_STUB_HANDOVER_INLINE_MAGIC: [u8; 4] = *b"RVLH";
 /// Warden snapshot manifest magic (`rvisor-warden-snapshot`, `"RVSM"`).
 pub const SNAPSHOT_MANIFEST_MAGIC: [u8; 4] = *b"RVSM";
 /// Warden snapshot extent tree magic (`rvisor-warden-snapshot`, `"RVWT"`).
@@ -287,6 +289,10 @@ pub const ALL_MAGICS: &[(&str, [u8; 4])] = &[
     ("NET_TLS_TABLE_COMPACT_MAGIC", NET_TLS_TABLE_COMPACT_MAGIC),
     ("NET_UNIX_SNAP_MAGIC", NET_UNIX_SNAP_MAGIC),
     ("LIVE_STUB_EXPORT_MAGIC", LIVE_STUB_EXPORT_MAGIC),
+    (
+        "LIVE_STUB_HANDOVER_INLINE_MAGIC",
+        LIVE_STUB_HANDOVER_INLINE_MAGIC,
+    ),
     ("SNAPSHOT_MANIFEST_MAGIC", SNAPSHOT_MANIFEST_MAGIC),
     ("WARDEN_EXTENT_TREE_MAGIC", WARDEN_EXTENT_TREE_MAGIC),
     ("WARDEN_HANDOVER_MAGIC", WARDEN_HANDOVER_MAGIC),

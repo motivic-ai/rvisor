@@ -34,19 +34,14 @@ rvisor-ring = { workspace = true }
 rustix = { workspace = true }
 signal-hook = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
-
 [dev-dependencies]
 rvisor-blob = { workspace = true, features = ["mock-s3"] }
 rvisor-infra-data = { workspace = true }
 rvisor-infra-volume = { workspace = true }
-rvisor-kernel-arch = { workspace = true }
 rvisor-worker = { workspace = true }
 rvisor-worker-data = { workspace = true }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
 flate2 = { workspace = true }
-rustix = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 sha2 = { workspace = true }

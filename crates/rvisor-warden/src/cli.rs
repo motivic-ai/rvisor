@@ -27,6 +27,7 @@ use rvisor_warden_data::{DataScope, MAX_NAME_LEN};
 use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
 use crate::gpu_snapshot::GPU_RESUME_STALL_TIMEOUT_MS;
+use crate::guestfs_bridge::parse_blob_id_hex;
 use crate::runtime::PlatformBackend;
 use crate::tty::TtySize;
 use crate::volume::{validate_volume_mount_path, volume_mount_paths_overlap};
@@ -98,10 +99,6 @@ pub struct DirectRunArgs {
     /// Optional `--guest-cgroup <path>`: host nested `<job_cgroup>/guest` directory used to
     /// seed and synchronize `/sys/fs/cgroup` limits, PSI, and `memory.events`.
     pub guest_cgroup: Option<PathBuf>,
-    /// Optional local blob directory for `--snapshot-roundtrip <dir>`: launches the guest,
-    /// waits for a `ready` line on stdout, captures a live full snapshot, tears down the
-    /// original, lazily restores from the snapshot, and prints timing metrics.
-    pub snapshot_roundtrip_dir: Option<PathBuf>,
     /// `--tty`: the guest console is a terminal pumped to the warden's stdin and
     /// stdout. The size is `--tty-size` (default 24x80) unless the warden's stdin is
     /// itself a terminal, whose size is then used and followed.
@@ -201,7 +198,6 @@ where
     let mut data_worker_socket: Option<PathBuf> = None;
     let mut data_namespace: Option<String> = None;
     let mut guest_cgroup: Option<PathBuf> = None;
-    let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut tty = false;
     let mut tty_size: Option<PathBuf> = None;
     let mut gpu_flags = GpuFlags::default();
@@ -283,11 +279,6 @@ where
                     })?;
                     let ns = validate_data_namespace(utf8("--data-namespace", val)?)?;
                     set_once_string(&mut data_namespace, "--data-namespace", ns)?;
-                    continue;
-                }
-                "--snapshot-roundtrip" => {
-                    let val = take_path_value("--snapshot-roundtrip", iter.next())?;
-                    set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
                     continue;
                 }
                 "--tty" => {
@@ -420,8 +411,6 @@ where
         {
             let ns = validate_data_namespace(val.to_owned())?;
             set_once_string(&mut data_namespace, "--data-namespace", ns)?;
-        } else if let Some(val) = split_flag_equals(&arg, "--snapshot-roundtrip=") {
-            set_once(&mut snapshot_roundtrip_dir, "--snapshot-roundtrip", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--tty-size=") {
             set_once(&mut tty_size, "--tty-size", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--image=") {
@@ -528,11 +517,10 @@ where
             || control_socket.is_some()
             || exit_journal.is_some()
             || rootfs.is_some()
-            || snapshot_roundtrip_dir.is_some()
             || tty.is_some()
         {
             return Err(
-                "`--image` cannot be combined with `--run`, `--rootfs`, `--job-dir`, `--control-socket`, `--exit-journal`, `--snapshot-roundtrip`, or `--tty`"
+                "`--image` cannot be combined with `--run`, `--rootfs`, `--job-dir`, `--control-socket`, `--exit-journal`, or `--tty`"
                     .into(),
             );
         }
@@ -614,15 +602,6 @@ where
         if volume_epoch.is_some() {
             return Err("`--volume-epoch` is only valid with `--image`".into());
         }
-        if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
-            return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
-        }
-        if gpus.is_some() && snapshot_roundtrip_dir.is_some() {
-            return Err("snapshots of sandboxes with GPUs are not supported yet".into());
-        }
-        if nic_socket.is_some() && snapshot_roundtrip_dir.is_some() {
-            return Err("`--nic-socket` cannot be combined with `--snapshot-roundtrip`".into());
-        }
         if nic_socket.is_some() && job_id.is_none() {
             return Err("`--nic-socket` requires `--job-id <job_id>`".into());
         }
@@ -649,7 +628,6 @@ where
             data_worker_socket,
             data_namespace,
             guest_cgroup,
-            snapshot_roundtrip_dir,
             tty,
             gpus,
             guest_args,
@@ -670,10 +648,6 @@ where
 
     if tty.is_some() {
         return Err("`--tty` is only valid with `--run <elf-path>`".into());
-    }
-
-    if snapshot_roundtrip_dir.is_some() {
-        return Err("`--snapshot-roundtrip <dir>` is only valid with `--run <elf-path>`".into());
     }
 
     if saw_double_dash {
@@ -758,18 +732,6 @@ fn utf8(flag: &str, value: OsString) -> Result<String, String> {
     value
         .into_string()
         .map_err(|_| format!("`{flag}` value must be UTF-8"))
-}
-
-/// Parse the hex form of a 33-byte [`BlobId`] wire encoding.
-pub fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
-    if s.len() != BlobId::WIRE_LEN * 2 || !s.is_ascii() {
-        return None;
-    }
-    let mut out = [0u8; BlobId::WIRE_LEN];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(BlobId::from_bytes(out))
 }
 
 fn take_path_value(flag: &str, value: Option<OsString>) -> Result<PathBuf, String> {
@@ -929,7 +891,7 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path> [--volume <volume-id>,<guest-path>[,ro]]...] [--nic-socket <unix-socket-path> [--net-policy-enforced]] [--export-root <file>] [--export-blob-dir <dir>]\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <job_id> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--job-id <job_id> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <job_id> [--volume <volume-id>,<guest-path>[,ro]]... [--volume-epoch <n>]) [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
@@ -1077,7 +1039,6 @@ mod tests {
                 data_worker_socket: None,
                 data_namespace: None,
                 guest_cgroup: None,
-                snapshot_roundtrip_dir: None,
                 tty: None,
                 gpus: None,
                 guest_args: vec![],
@@ -1089,7 +1050,6 @@ mod tests {
             "--run=/bin/guest",
             "--data-socket=/tmp/data.sock",
             "--data-namespace=tenant-a",
-            "--snapshot-roundtrip=/tmp/snap-blobs",
             "--",
             "--gtest_filter=Read.*",
             "--control-socket",
@@ -1106,7 +1066,6 @@ mod tests {
                 data_worker_socket: None,
                 data_namespace: Some("tenant-a".into()),
                 guest_cgroup: None,
-                snapshot_roundtrip_dir: Some(PathBuf::from("/tmp/snap-blobs")),
                 tty: None,
                 gpus: None,
                 guest_args: vec![
@@ -1132,7 +1091,6 @@ mod tests {
                 elf_path: PathBuf::from("/bin/guest"),
                 rootfs: None,
                 platform: PlatformBackend::Auto,
-                snapshot_roundtrip_dir: None,
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
@@ -1166,17 +1124,7 @@ mod tests {
         assert!(parse_args(["--control-socket", "/tmp/a.sock"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--blob-dir", "/tmp/b"]).is_err());
         assert!(parse_args(["--snapshot-roundtrip", "/tmp/b"]).is_err());
-        assert!(
-            parse_args([
-                "--run",
-                "/bin/a",
-                "--snapshot-roundtrip",
-                "/tmp/b",
-                "--snapshot-roundtrip",
-                "/tmp/c"
-            ])
-            .is_err()
-        );
+        assert!(parse_args(["--run", "/bin/a", "--snapshot-roundtrip", "/tmp/b"]).is_err());
         assert!(parse_args(["--", "foo"]).is_err());
         assert!(parse_args(["--unknown"]).is_err());
         assert!(parse_args(["--run"]).is_err());
@@ -1185,15 +1133,6 @@ mod tests {
         assert!(parse_args(["--run", "/bin/a", "--nic-socket", "/tmp/n"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--job-id", "1"]).is_err());
         assert!(parse_args(["--run", "/bin/a", "--job-id", "x:1"]).is_err());
-        assert!(
-            parse_args([
-                "--run=/bin/a",
-                "--snapshot-roundtrip=/tmp/s",
-                "--job-id=job-000g000000000002",
-                "--nic-socket=/tmp/n"
-            ])
-            .is_err()
-        );
         assert!(
             parse_args([
                 "--control-socket=/a",
@@ -1240,10 +1179,6 @@ mod tests {
         assert!(run(&["--tty-size", "50x132"]).is_err());
         assert!(run(&["--tty", "--tty-size", "50"]).is_err());
         assert!(run(&["--tty", "--tty-size", "0x80"]).is_err());
-        assert_eq!(
-            run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]),
-            size(24, 80)
-        );
         let control = [
             "--tty",
             "--control-socket",
@@ -1295,9 +1230,6 @@ mod tests {
         );
         let empty = run(&["--gpu-broker=", "--dxg-adapter=0:1"]).unwrap_err();
         assert!(empty.contains("`--gpu-broker` needs a value"), "{empty}");
-        let mut roundtrip = dxg.to_vec();
-        roundtrip.extend(["--snapshot-roundtrip", "/tmp/b"]);
-        assert!(run(&roundtrip).is_err());
     }
 
     #[test]
@@ -1363,6 +1295,9 @@ mod tests {
     #[test]
     fn parses_direct_image_mode() {
         let hex = format!("01{}", "ab".repeat(32));
+        // Leading '+' in any 2-char chunk (which u8::from_str_radix accepted) must be rejected.
+        let plus_hex = format!("+0{}", "ab".repeat(32));
+        assert!(parse_args(["--image", &plus_hex, "--blob-dir", "/b"]).is_err());
         let cmd =
             parse_args(["--image", &hex, "--blob-dir", "/b", "--", "/bin/cat", "/x"]).unwrap();
         let mut wire = [0xabu8; BlobId::WIRE_LEN];

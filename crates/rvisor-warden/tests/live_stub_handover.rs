@@ -46,7 +46,7 @@ use rvisor_warden::live_stub_handover::{
 };
 use rvisor_warden_snapshot::{
     CrashInjector, CrashPoint, ExtentPayloadDescriptor, ExternalFdDescriptor, ExternalFdKind,
-    HandoverEnvelope, HandoverMessage, HandoverMetadata, HandoverTransport, LeaseFence,
+    HandoverEnvelope, HandoverMessage, HandoverMetadata, HandoverTransport, PlacementEpochFence,
     TableImageDescriptor,
 };
 
@@ -317,7 +317,7 @@ fn commit_and_continue_live_stub_handover() {
     let green_plat_bg = Arc::clone(&plat_green);
     let green_host_bg = Arc::clone(&host_green);
     let green_handle = thread::spawn(move || {
-        let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let green_injector = CrashInjector::none();
         handover_live_stub_green(
             &mut green_rx,
@@ -336,7 +336,7 @@ fn commit_and_continue_live_stub_handover() {
         )
     });
 
-    let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+    let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
     let blue_injector = CrashInjector::none();
     let blue_res = handover_live_stub_blue(
         &mut blue_state,
@@ -463,7 +463,7 @@ fn live_stub_handover_pre_commit_crash_injection_rollback() {
         let green_plat_bg = Arc::clone(&plat_green);
         let green_host_bg = Arc::clone(&host_green);
         let green_handle = thread::spawn(move || {
-            let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+            let mut green_fence = PlacementEpochFence::new(PlacementEpoch(1));
             handover_live_stub_green(
                 &mut green_rx,
                 &mut green_fence,
@@ -478,7 +478,7 @@ fn live_stub_handover_pre_commit_crash_injection_rollback() {
             )
         });
 
-        let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+        let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let blue_res = handover_live_stub_blue(
             &mut blue_state,
             &mut blue_tx,
@@ -580,7 +580,7 @@ fn live_stub_handover_post_commit_crash_safety_blue_after_commit_before_exit() {
     let green_plat_bg = Arc::clone(&plat_green);
     let green_host_bg = Arc::clone(&host_green);
     let green_handle = thread::spawn(move || {
-        let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let green_injector = CrashInjector::none();
         handover_live_stub_green(
             &mut green_rx,
@@ -596,7 +596,7 @@ fn live_stub_handover_post_commit_crash_safety_blue_after_commit_before_exit() {
         )
     });
 
-    let mut blue_fence = LeaseFence::new(PlacementEpoch(1));
+    let mut blue_fence = PlacementEpochFence::new(PlacementEpoch(1));
     let blue_injector = CrashInjector::at(CrashPoint::BlueAfterCommitBeforeExit);
     let blue_res = handover_live_stub_blue(
         &mut blue_state,
@@ -662,7 +662,7 @@ fn send_prepare_and_expect_green_reject(envelope: HandoverEnvelope, fds: Vec<Own
 
     let (mut blue_tx, mut green_rx) = UnixSocketHandoverTransport::pair().expect("transport pair");
     let green_handle = thread::spawn(move || {
-        let mut green_fence = LeaseFence::new(PlacementEpoch(1));
+        let mut green_fence = PlacementEpochFence::new(PlacementEpoch(1));
         let green_injector = CrashInjector::none();
         handover_live_stub_green(
             &mut green_rx,
@@ -715,7 +715,7 @@ fn live_stub_handover_malformed_envelope_and_abi_digest_rejections() {
         extents: Vec::new(),
         external_fds: Vec::new(),
         manifest_id: None,
-        inline_payload: rvisor_protocol::magic::LIVE_STUB_EXPORT_MAGIC.to_vec(),
+        inline_payload: rvisor_protocol::magic::LIVE_STUB_HANDOVER_INLINE_MAGIC.to_vec(),
         expected_fd_count: 0,
     };
     send_prepare_and_expect_green_reject(truncated_env, Vec::new());

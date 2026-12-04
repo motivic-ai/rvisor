@@ -1,6 +1,6 @@
 [package]
 name = "rvisor-warden-guestfs"
-description = "In-container guest interface under /run/rvisor"
+description = "In-sandbox guest interface under /run/rvisor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

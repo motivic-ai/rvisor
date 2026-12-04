@@ -29,10 +29,9 @@ use rvisor_protocol::{
     WardenStartColdBoot,
 };
 use rvisor_warden::DIRECT_WARDEN_FAILURE_EXIT_CODE;
-use rvisor_warden::cli::parse_blob_id_hex;
 use rvisor_warden::error::WardenError;
 use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
-use rvisor_warden::guestfs_bridge::format_blob_id_hex;
+use rvisor_warden::guestfs_bridge::{format_blob_id_hex, parse_blob_id_hex};
 use rvisor_warden::image::{resolve_direct_elf, resolve_image_boot};
 use rvisor_warden::rootfs::LayeredBlobStore;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};

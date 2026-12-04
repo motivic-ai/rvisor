@@ -133,6 +133,55 @@ impl PlatformBackend {
     }
 }
 
+/// Concrete native guest execution [`Platform`] backend after resolving [`PlatformBackend::Auto`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ResolvedPlatformBackend {
+    Ptrace,
+    Kvm,
+    SeccompTrap,
+}
+
+impl ResolvedPlatformBackend {
+    const fn host_default() -> Self {
+        if cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
+            Self::SeccompTrap
+        } else {
+            Self::Ptrace
+        }
+    }
+
+    const fn from_platform_backend(backend: PlatformBackend) -> Self {
+        match backend {
+            PlatformBackend::Auto => Self::host_default(),
+            PlatformBackend::Ptrace => Self::Ptrace,
+            PlatformBackend::Kvm => Self::Kvm,
+            PlatformBackend::SeccompTrap => Self::SeccompTrap,
+        }
+    }
+
+    /// Resolve `backend` into a concrete backend, consulting `RVISOR_PLATFORM` only for
+    /// [`PlatformBackend::Auto`].
+    fn resolve(backend: PlatformBackend) -> Result<Self, WardenError> {
+        match backend {
+            PlatformBackend::Auto => match std::env::var("RVISOR_PLATFORM") {
+                Err(std::env::VarError::NotPresent) => Ok(Self::host_default()),
+                Ok(v) if v.trim().is_empty() => Ok(Self::host_default()),
+                Ok(v) => PlatformBackend::parse(&v)
+                    .map(Self::from_platform_backend)
+                    .map_err(|e| WardenError::Cli(format!("RVISOR_PLATFORM: {e}"))),
+                Err(std::env::VarError::NotUnicode(_)) => Err(WardenError::Cli(
+                    "RVISOR_PLATFORM must be valid UTF-8 (expected one of: auto, systrap, kvm, ptrace)"
+                        .into(),
+                )),
+            },
+            explicit => Ok(Self::from_platform_backend(explicit)),
+        }
+    }
+}
+
 /// Outcome produced once the guest task loop finishes AND full kernel/stub
 /// teardown (`vcpu`, `Task`, `ThreadGroup`, `AddressSpace`, lazy backing
 /// `FileContent`s, `MmManager`, `ExtentPool`) has completed.
@@ -435,21 +484,6 @@ pub struct RunningSandbox {
 }
 
 impl RunningSandbox {
-    /// Resolve `PlatformBackend::Auto` using `RVISOR_PLATFORM` (ignored when an explicit
-    /// `PlatformBackend::{Ptrace, Kvm, SeccompTrap}` variant is passed via the Rust API).
-    fn resolve_auto_backend() -> Result<PlatformBackend, WardenError> {
-        match std::env::var("RVISOR_PLATFORM") {
-            Err(std::env::VarError::NotPresent) => Ok(PlatformBackend::host_default()),
-            Ok(v) if v.trim().is_empty() => Ok(PlatformBackend::host_default()),
-            Ok(v) => PlatformBackend::parse(&v)
-                .map_err(|e| WardenError::Cli(format!("RVISOR_PLATFORM: {e}"))),
-            Err(std::env::VarError::NotUnicode(_)) => Err(WardenError::Cli(
-                "RVISOR_PLATFORM must be valid UTF-8 (expected one of: auto, systrap, kvm, ptrace)"
-                    .into(),
-            )),
-        }
-    }
-
     /// Launch a resolved cold-boot ELF binary on the host's default native guest
     /// [`Platform`] backend (`SeccompTrapPlatform` on Linux `x86_64` and `aarch64`), honoring `RVISOR_PLATFORM=auto|systrap|kvm|ptrace`.
     ///
@@ -477,16 +511,14 @@ impl RunningSandbox {
         fs: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
         let registry = ensure_host_initialized();
-        let resolved = match backend {
-            PlatformBackend::Auto => Self::resolve_auto_backend()?,
-            explicit => explicit,
-        };
-        match resolved {
-            PlatformBackend::Auto | PlatformBackend::Ptrace => {
+        match ResolvedPlatformBackend::resolve(backend)? {
+            ResolvedPlatformBackend::Ptrace => {
                 Self::launch_ptrace_with_registry(registry, boot, fs)
             }
-            PlatformBackend::Kvm => Self::launch_kvm_with_registry(registry, boot, fs),
-            PlatformBackend::SeccompTrap => Self::launch_systrap_with_registry(registry, boot, fs),
+            ResolvedPlatformBackend::Kvm => Self::launch_kvm_with_registry(registry, boot, fs),
+            ResolvedPlatformBackend::SeccompTrap => {
+                Self::launch_systrap_with_registry(registry, boot, fs)
+            }
         }
     }
 
@@ -639,18 +671,14 @@ impl RunningSandbox {
         fs: SandboxFsConfig,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
         let registry = ensure_host_initialized();
-        let resolved = match backend {
-            PlatformBackend::Auto => Self::resolve_auto_backend()?,
-            explicit => explicit,
-        };
-        match resolved {
-            PlatformBackend::Auto | PlatformBackend::Ptrace => {
+        match ResolvedPlatformBackend::resolve(backend)? {
+            ResolvedPlatformBackend::Ptrace => {
                 Self::restore_ptrace_with_registry(registry, store, manifest_id, options, fs)
             }
-            PlatformBackend::Kvm => {
+            ResolvedPlatformBackend::Kvm => {
                 Self::restore_kvm_with_registry(registry, store, manifest_id, options, fs)
             }
-            PlatformBackend::SeccompTrap => {
+            ResolvedPlatformBackend::SeccompTrap => {
                 Self::restore_systrap_with_registry(registry, store, manifest_id, options, fs)
             }
         }

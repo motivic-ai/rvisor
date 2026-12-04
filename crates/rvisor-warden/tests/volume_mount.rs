@@ -34,14 +34,13 @@ use rvisor_protocol::{
     SnapshotParts as ProtoSnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot,
     WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
-use rvisor_warden::error::warden_error_codes;
 use rvisor_warden::fs_mount::SandboxFsConfig;
 use rvisor_warden::image::resolve_image_boot;
 use rvisor_warden::pager_session::{
     WardenPagerBlobStore, WardenPagerBudget, WardenPagerReconnectConfig,
 };
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};
-use rvisor_warden_control::ExitJournal;
+use rvisor_warden_control::{ExitJournal, error_codes};
 use rvisor_warden_snapshot::{
     CaptureOptions, RestoreOptions, SnapshotError, SnapshotManifest, SnapshotParts,
     VolumeMountManifestEntry,
@@ -1451,7 +1450,7 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
     assert_eq!(hdr.correlation_id, 1);
     match reply {
         WardenControlMessage::Error { code, message } => {
-            assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+            assert_eq!(code, error_codes::SNAPSHOT_FAILED);
             assert!(
                 message.contains("mounted shared volumes"),
                 "unexpected restore refusal: {message:?}"
@@ -1486,7 +1485,7 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
         let reply = warden.snapshot(PlacementEpoch(1), mode, corr);
         match reply {
             WardenControlMessage::Error { code, message } => {
-                assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+                assert_eq!(code, error_codes::SNAPSHOT_FAILED);
                 assert!(
                     message.contains(expected_substr),
                     "unexpected snapshot refusal for mode={mode:?}: {message:?}"
@@ -1745,7 +1744,7 @@ fn volume_stop_refuses_each_held_resource_and_succeeds_after_release() {
         // First Stop snapshot must refuse and name both what is held and the mount path.
         match warden.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 2) {
             WardenControlMessage::Error { code, message } => {
-                assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+                assert_eq!(code, error_codes::SNAPSHOT_FAILED);
                 assert!(
                     message.contains(expected_reason) && message.contains("/mnt/vol"),
                     "kind={kind}: expected refusal mentioning {expected_reason:?} and \"/mnt/vol\", got {message:?}"
@@ -1927,7 +1926,7 @@ fn volume_resume_and_non_ending_snapshot_refusals() {
     for (corr, mode) in [(2, SnapshotMode::Fork), (3, SnapshotMode::Pass)] {
         match source.snapshot(PlacementEpoch(1), mode, corr) {
             WardenControlMessage::Error { code, message } => {
-                assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+                assert_eq!(code, error_codes::SNAPSHOT_FAILED);
                 assert!(
                     message.contains("the sandbox has mounted shared volumes"),
                     "unexpected {mode:?} refusal: {message:?}"
@@ -1974,7 +1973,7 @@ fn volume_resume_and_non_ending_snapshot_refusals() {
             20,
         ) {
             WardenControlMessage::Error { code, message } => {
-                assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+                assert_eq!(code, error_codes::SNAPSHOT_FAILED);
                 assert!(
                     message.contains(expected_substr),
                     "tag={tag}: expected refusal naming {expected_substr:?}, got {message:?}"
@@ -1994,7 +1993,7 @@ fn volume_resume_and_non_ending_snapshot_refusals() {
         21,
     ) {
         WardenControlMessage::Error { code, message } => {
-            assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+            assert_eq!(code, error_codes::SNAPSHOT_FAILED);
             assert!(
                 message.contains("cloning") && message.contains("mounted shared volumes"),
                 "unexpected clone refusal: {message:?}"
@@ -2312,7 +2311,7 @@ fn control_socket_cold_boot_spec_volume_mounts_refusals() {
         },
     );
     let (code, msg) = send_expect_error(&mut w, proc_spec, 5);
-    assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+    assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED);
     assert!(
         msg.contains("reserved path `/proc`"),
         "expected /proc refusal, got {msg:?}"
@@ -2330,7 +2329,7 @@ fn control_socket_cold_boot_spec_volume_mounts_refusals() {
         },
     );
     let (code, msg) = send_expect_error(&mut w, rvisor_spec, 6);
-    assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+    assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED);
     assert!(
         msg.contains("reserved path `/run/rvisor`"),
         "expected /run/rvisor refusal, got {msg:?}"
@@ -2355,7 +2354,7 @@ fn control_socket_cold_boot_spec_volume_mounts_refusals() {
         },
     );
     let (code, msg) = send_expect_error(&mut w, overlap_spec, 7);
-    assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+    assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED);
     assert!(
         msg.contains("overlapping"),
         "expected overlapping paths refusal, got {msg:?}"
@@ -2370,7 +2369,7 @@ fn control_socket_cold_boot_spec_volume_mounts_refusals() {
         },
     );
     let (code, msg) = send_expect_error(&mut w, user_net_spec, 8);
-    assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+    assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED);
     assert!(
         msg.ends_with("cannot apply: net_policy"),
         "expected only net_policy refusal (user is accepted), got {msg:?}"

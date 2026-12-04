@@ -62,7 +62,7 @@ use rvisor_warden_gpu::pinned::PinnedExtent;
 use rvisor_warden_snapshot::{
     BlueHandoverCallbacks, BlueHandoverOutcome, CrashInjector, ExtentPayloadDescriptor,
     ExternalFdDescriptor, ExternalFdKind, GreenHandoverCallbacks, GreenHandoverOutcome,
-    HandoverEnvelope, HandoverError, HandoverMetadata, LeaseFence, run_blue_handover,
+    HandoverEnvelope, HandoverError, HandoverMetadata, PlacementEpochFence, run_blue_handover,
     run_green_handover,
 };
 
@@ -467,7 +467,7 @@ pub(crate) fn retire_blue_gpu_after_commit<B: BrokerTransport + 'static>(
 pub fn handover_gpu_blue<B: BrokerTransport + 'static>(
     state: &mut BlueGpuHandoverState<B>,
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: BlueGpuHandoverConfig,
 ) -> BlueGpuHandoverResult {
@@ -881,7 +881,7 @@ pub(crate) fn cleanup_staged_green_gpu<B: BrokerTransport + 'static>(
 #[cfg(unix)]
 pub fn handover_gpu_green<B: GpuHandoverTransport>(
     transport: &mut UnixSocketHandoverTransport,
-    lease_fence: &mut LeaseFence,
+    lease_fence: &mut PlacementEpochFence,
     injector: &CrashInjector,
     config: GreenGpuHandoverConfig<'_, B>,
 ) -> GreenGpuHandoverResult<B> {
@@ -1219,7 +1219,7 @@ mod tests {
         });
 
         let (vfs, thread, _root) = init_test_vfs();
-        let mut fence = LeaseFence::new(PlacementEpoch(1));
+        let mut fence = PlacementEpochFence::new(PlacementEpoch(1));
         let res = handover_gpu_green(
             &mut green_rx,
             &mut fence,
@@ -1305,7 +1305,7 @@ mod tests {
         });
 
         let (vfs, thread, _root) = init_test_vfs();
-        let mut fence = LeaseFence::new(PlacementEpoch(1));
+        let mut fence = PlacementEpochFence::new(PlacementEpoch(1));
         let res = handover_gpu_green(
             &mut green_rx,
             &mut fence,

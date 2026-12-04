@@ -27,6 +27,7 @@ use rvisor_protocol::{
 use rvisor_warden_control::{
     ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WARDEN_BINARY_VERSION,
     WardenControlConfig, WardenControlServer, WardenTerminate, check_minimum_warden_build,
+    error_codes,
 };
 use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
 use rvisor_warden_guestfs::GuestReadySink;
@@ -36,7 +37,7 @@ use rvisor_warden_snapshot::{
 
 use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
-use crate::error::{WardenError, warden_error_codes};
+use crate::error::WardenError;
 use crate::exec::{ExecWatch, GuestExecutor, KILL_REAP_WAIT};
 use crate::fs_mount::{ConsoleOutputPump, SandboxFsConfig};
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
@@ -354,7 +355,7 @@ where
             drop(sandbox);
             notify_start_failed_bounded(
                 &server,
-                warden_error_codes::INTERNAL_ERROR,
+                error_codes::INTERNAL_ERROR,
                 &format!("failed to spawn guest watch thread: {err}"),
             );
             cleanup.shutdown_and_join();
@@ -1093,7 +1094,7 @@ impl SnapshotRunner {
         };
         if let Some(msg) = refusal {
             let err = (
-                warden_error_codes::SNAPSHOT_FAILED,
+                error_codes::SNAPSHOT_FAILED,
                 truncate_wire_error(&msg, MAX_WIRE_ERROR_BYTES),
             );
             let _ = self
@@ -1143,7 +1144,7 @@ impl SnapshotRunner {
             Err(err) => {
                 self.busy.store(false, Ordering::Release);
                 let err = (
-                    warden_error_codes::INTERNAL_ERROR,
+                    error_codes::INTERNAL_ERROR,
                     format!("failed to spawn snapshot thread: {err}"),
                 );
                 let _ = self
@@ -1260,7 +1261,7 @@ fn take_snapshot_with_store(
                 err.message
             };
             return reply(Err((
-                warden_error_codes::SNAPSHOT_FAILED,
+                error_codes::SNAPSHOT_FAILED,
                 truncate_wire_error(&out, MAX_WIRE_ERROR_BYTES),
             )));
         }
@@ -1273,7 +1274,7 @@ fn take_snapshot_with_store(
                     Err(resume_err) => {
                         fence_and_terminate_sandbox(executor, installed_gpus, wake);
                         (
-                            warden_error_codes::SNAPSHOT_FAILED,
+                            error_codes::SNAPSHOT_FAILED,
                             truncate_wire_error(
                                 &format!("{err}; rollback {resume_err}"),
                                 MAX_WIRE_ERROR_BYTES,
@@ -1312,7 +1313,7 @@ fn take_snapshot_with_store(
                 // `after_phase1` already fenced and terminated the sandbox, and
                 // Phase 2 was cancelled/discarded without advancing lineage.
                 reply(Err((
-                    warden_error_codes::SNAPSHOT_FAILED,
+                    error_codes::SNAPSHOT_FAILED,
                     truncate_wire_error(&resume_err, MAX_WIRE_ERROR_BYTES),
                 )));
             }
@@ -1324,7 +1325,7 @@ fn take_snapshot_with_store(
                     Err(resume_err) => {
                         fence_and_terminate_sandbox(executor, installed_gpus, wake);
                         reply(Err((
-                            warden_error_codes::SNAPSHOT_FAILED,
+                            error_codes::SNAPSHOT_FAILED,
                             truncate_wire_error(
                                 &format!("{snap_err}; rollback {resume_err}"),
                                 MAX_WIRE_ERROR_BYTES,
@@ -1381,7 +1382,7 @@ fn take_snapshot_with_store(
                 Err(resume_err) => {
                     fence_and_terminate_sandbox(executor, installed_gpus, wake);
                     reply(Err((
-                        warden_error_codes::SNAPSHOT_FAILED,
+                        error_codes::SNAPSHOT_FAILED,
                         truncate_wire_error(&resume_err, MAX_WIRE_ERROR_BYTES),
                     )));
                 }
@@ -1391,7 +1392,7 @@ fn take_snapshot_with_store(
                 Err(resume_err) => {
                     fence_and_terminate_sandbox(executor, installed_gpus, wake);
                     reply(Err((
-                        warden_error_codes::SNAPSHOT_FAILED,
+                        error_codes::SNAPSHOT_FAILED,
                         truncate_wire_error(
                             &format!("{snap_err}; rollback {resume_err}"),
                             MAX_WIRE_ERROR_BYTES,
@@ -2708,7 +2709,7 @@ mod tests {
             matches!(
                 m11,
                 WardenControlMessage::Error {
-                    code: warden_error_codes::SNAPSHOT_FAILED,
+                    code: error_codes::SNAPSHOT_FAILED,
                     ..
                 }
             ),
