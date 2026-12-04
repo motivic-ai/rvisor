@@ -968,6 +968,7 @@ fn decode_icmp_table(r: &mut Reader<'_>) -> Result<IcmpTableSnapshot, SnapshotEr
             q.push(IcmpRxMessage {
                 src_ip,
                 dst_ip,
+                ifindex: if dst_ip.is_loopback() { 1 } else { 2 },
                 icmp_type,
                 code,
                 echo_id,

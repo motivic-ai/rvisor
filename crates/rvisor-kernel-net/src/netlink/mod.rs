@@ -125,6 +125,12 @@ pub struct NetlinkRecvResult {
     pub src: NetlinkAddr,
 }
 
+#[derive(Clone, Debug)]
+struct QueuedNetlinkMsg {
+    src: NetlinkAddr,
+    data: Vec<u8>,
+}
+
 /// A `NETLINK_ROUTE` socket with plain-data receive queue and options.
 #[derive(Clone, Debug)]
 pub struct NetlinkSocket {
@@ -133,7 +139,8 @@ pub struct NetlinkSocket {
     owner_pid: u32,
     bound: bool,
     addr: NetlinkAddr,
-    recv_queue: VecDeque<Vec<u8>>,
+    peer_addr: NetlinkAddr,
+    recv_queue: VecDeque<QueuedNetlinkMsg>,
     recv_bytes: usize,
     enobufs_pending: bool,
     wait_token: WaitToken,
@@ -156,6 +163,7 @@ impl NetlinkSocket {
             owner_pid: 0,
             bound: false,
             addr: NetlinkAddr::default(),
+            peer_addr: NetlinkAddr::default(),
             recv_queue: VecDeque::new(),
             recv_bytes: 0,
             enobufs_pending: false,
@@ -169,6 +177,10 @@ impl NetlinkSocket {
         self.owner_pid = pid;
     }
 
+    pub fn protocol(&self) -> i32 {
+        self.protocol
+    }
+
     pub fn wait_token(&self) -> WaitToken {
         self.wait_token
     }
@@ -177,8 +189,26 @@ impl NetlinkSocket {
         self.addr
     }
 
+    pub fn peer_addr(&self) -> NetlinkAddr {
+        self.peer_addr
+    }
+
+    pub fn set_peer_addr(&mut self, addr: NetlinkAddr) {
+        self.peer_addr = addr;
+    }
+
     pub fn is_bound(&self) -> bool {
         self.bound
+    }
+
+    /// Auto-bind this socket if unbound, preserving any existing multicast group subscriptions.
+    pub fn ensure_bound(&mut self, ports: &mut NetlinkPortTable) -> Result<u32, Errno> {
+        if !self.bound {
+            let assigned = ports.allocate_with_hint(0, self.owner_pid)?;
+            self.addr.port_id = assigned;
+            self.bound = true;
+        }
+        Ok(self.addr.port_id)
     }
 
     /// Bind this netlink socket to `addr.port_id` (auto-assigning if 0) and multicast `groups`.
@@ -210,6 +240,7 @@ impl NetlinkSocket {
             self.bound = false;
             self.addr = NetlinkAddr::default();
         }
+        self.peer_addr = NetlinkAddr::default();
         self.recv_queue.clear();
         self.recv_bytes = 0;
     }
@@ -283,16 +314,41 @@ impl NetlinkSocket {
     }
 
     fn enqueue_response(&mut self, msg: Vec<u8>, deferred: &mut DeferredActions) {
-        self.recv_bytes += msg.len();
-        self.recv_queue.push_back(msg);
+        self.enqueue_from(NetlinkAddr::default(), msg, deferred);
+    }
+
+    fn enqueue_from(&mut self, src: NetlinkAddr, data: Vec<u8>, deferred: &mut DeferredActions) {
+        self.recv_bytes += data.len();
+        self.recv_queue.push_back(QueuedNetlinkMsg { src, data });
         deferred.push_wake(self.wait_token, Readiness::IN);
     }
 
-    /// Deliver a multicast notification if this socket is subscribed to `group_mask`.
+    /// Deliver a kernel multicast notification if this socket is subscribed to `group_mask`.
     ///
     /// Sets the sticky `ENOBUFS` overflow flag when queueing `msg` would exceed `SO_RCVBUF`.
     pub fn enqueue_multicast(
         &mut self,
+        group_mask: u32,
+        msg: &[u8],
+        deferred: &mut DeferredActions,
+    ) {
+        self.enqueue_multicast_from(
+            NetlinkAddr {
+                port_id: 0,
+                groups: group_mask,
+            },
+            group_mask,
+            msg,
+            deferred,
+        );
+    }
+
+    /// Deliver a multicast message from `src` if this socket is subscribed to `group_mask`.
+    ///
+    /// Sets the sticky `ENOBUFS` overflow flag when queueing `msg` would exceed `SO_RCVBUF`.
+    pub fn enqueue_multicast_from(
+        &mut self,
+        src: NetlinkAddr,
         group_mask: u32,
         msg: &[u8],
         deferred: &mut DeferredActions,
@@ -306,7 +362,24 @@ impl NetlinkSocket {
             deferred.push_wake(self.wait_token, Readiness::IN | Readiness::ERR);
             return;
         }
-        self.enqueue_response(msg.to_vec(), deferred);
+        self.enqueue_from(src, msg.to_vec(), deferred);
+    }
+
+    /// Deliver a user-to-user unicast message from `src`.
+    ///
+    /// Returns `EAGAIN` if queueing `msg` would exceed `SO_RCVBUF`.
+    pub fn enqueue_unicast_from(
+        &mut self,
+        src: NetlinkAddr,
+        msg: &[u8],
+        deferred: &mut DeferredActions,
+    ) -> Result<(), Errno> {
+        let limit = self.options.rcvbuf.max(1) as usize;
+        if self.recv_bytes + msg.len() > limit {
+            return Err(Errno::EAGAIN);
+        }
+        self.enqueue_from(src, msg.to_vec(), deferred);
+        Ok(())
     }
 
     /// Whether `SO_PASSCRED` is enabled on this netlink socket.
@@ -324,9 +397,10 @@ impl NetlinkSocket {
             return Err(Errno::EAGAIN);
         };
 
-        let orig_len = front.len();
+        let orig_len = front.data.len();
+        let src = front.src;
         let copy_len = out.len().min(orig_len);
-        out[..copy_len].copy_from_slice(&front[..copy_len]);
+        out[..copy_len].copy_from_slice(&front.data[..copy_len]);
 
         let mut out_flags = MsgFlags::empty();
         if copy_len < orig_len {
@@ -335,7 +409,7 @@ impl NetlinkSocket {
 
         if !flags.contains(MsgFlags::PEEK) {
             let popped = self.recv_queue.pop_front().expect("checked non-empty");
-            self.recv_bytes -= popped.len();
+            self.recv_bytes -= popped.data.len();
         }
 
         let returned_bytes = if flags.contains(MsgFlags::TRUNC) {
@@ -347,11 +421,7 @@ impl NetlinkSocket {
         Ok(NetlinkRecvResult {
             bytes: returned_bytes,
             flags: out_flags,
-            // Kernel responses always originate from port_id = 0, groups = 0.
-            src: NetlinkAddr {
-                port_id: 0,
-                groups: 0,
-            },
+            src,
         })
     }
 
@@ -380,7 +450,7 @@ impl NetlinkSocket {
 
     /// Size in bytes of the next queued netlink message (`FIONREAD`/`SIOCINQ`).
     pub fn unread_bytes(&self) -> usize {
-        self.recv_queue.front().map_or(0, Vec::len)
+        self.recv_queue.front().map_or(0, |m| m.data.len())
     }
 }
 
