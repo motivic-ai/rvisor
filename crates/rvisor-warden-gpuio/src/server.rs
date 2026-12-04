@@ -544,6 +544,17 @@ impl BrokerShared {
 
         let canon = self.validate_and_canonicalize_path(path)?;
         let owned = sys::open_cloexec(&canon, flags_i32)?;
+        let stat = sys::fstat_device(owned.as_raw_fd())?;
+        let proc_devices = fs::read_to_string("/proc/devices").ok();
+        if let Err(detail) = crate::nv_query::validate_opened_nvidia_node(
+            Path::new(path),
+            Path::new(&canon),
+            stat,
+            self.config.require_char_devices,
+            proc_devices.as_deref(),
+        ) {
+            return Err(BrokerError::PathNotAllowed(detail));
+        }
         let bfd = BrokerFd(owned.as_raw_fd() as u32);
         let tracked = Arc::new(TrackedFd {
             fd: owned,

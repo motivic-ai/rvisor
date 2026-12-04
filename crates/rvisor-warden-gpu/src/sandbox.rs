@@ -6,23 +6,29 @@
 //! - `--gpu-broker <socket>`: the `rvisor-warden-gpuio` broker started for this sandbox.
 //! - `--nvidia-driver <version>`: driver version of an ABI profile (`abi`), e.g. `580.196.11`.
 //! - `--nvidia-gpu <spec>`, repeatable, in guest order (`nvidia0`, `nvidia1`, ...):
-//!   `minor=<host minor>,id=<RM gpu id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=<vvvv:dddd>][,vram=<bytes>][,model=<name>][,guest-uuid=GPU-<uuid>][,guest-pci=<dddd:bb:ss.f>][,mig=<gi>:<ci>[:<uuid>]]`;
+//!   `minor=<host minor>,id=<RM gpu id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=<vvvv:dddd>][,vram=<bytes>][,model=<name>][,guest-uuid=GPU-<uuid>][,guest-pci=<dddd:bb:ss.f>][,mig=<gi>:<ci>[:<uuid>]][,mig-caps=<gi_cap_minor>:<ci_cap_minor>]`;
 //!   at start the driver's card table must list each (minor, id, pci, and pci-id when given).
 //! - `--nvidia-dev-dir <dir>`: where the broker finds the host nodes (default `/dev`).
 //! - `--nvidia-driver-layer <dir>`: optional absolute directory containing host-matching
 //!   NVIDIA userspace libraries and tools to validate or stage read-only into the guest.
 //! - `--dxg-adapter <high:low>`, repeatable: a WSL2 `/dev/dxg` adapter LUID, hex.
 //!
-//! Before the guest's device files exist, the broker opens every assigned card's node and the
-//! warden checks, through the broker, the driver's card table and each RM id's UUID against
-//! `uuid=`. No warden closes those card descriptors: the broker holds them until its last
-//! warden has left, so across a handover too. In the 615.71.09 driver's source an open node
-//! delays the card's removal, and the minor is freed only when removal completes (read, not
-//! run; an external GPU that falls off the bus is the exception it names), so the minor stays
-//! on the checked card for as long as the guest can open it. This holds for a sandbox this
-//! code started: a warden that takes over one started before the check inherits no pin. Not
-//! checked: that `<dev_dir>/nvidia<minor>` is the driver's node for that minor, a MIG slice's
-//! own identity, other driver versions.
+//! Before the guest's device files exist, the broker opens every assigned card's node (and, for
+//! MIG slices with `mig-caps=`, both `/dev/nvidia-caps/nvidia-cap<N>` nodes) while verifying via
+//! `fstat(2)` that each opened character device matches its expected NVIDIA `(major, minor)`.
+//! The warden then checks, through the broker, the driver's card table and each RM id's UUID
+//! against `uuid=`. For MIG slices with `mig-caps=`, it also verifies `MigMode::Enabled`,
+//! subscribes to `AMPERE_SMC_PARTITION_REF` (`swizzId = gi`, patched `gi_cap` fd) and
+//! `AMPERE_SMC_EXEC_PARTITION_REF` (`execPartitionId = ci`, patched `ci_cap` fd) — so RM
+//! validates the capability descriptors and increments both the GI and CI refcounts — and
+//! queries `NVC638_CTRL_CMD_GET_UUID` (matching any explicit `mig=<gi>:<ci>:<uuid>`). No warden
+//! closes those pin descriptors (including the MIG subscription's `nvidiactl` fd): the broker
+//! holds them until its last warden has left, so across a handover too. In the driver's open
+//! kernel source, an open card node delays removal until closed, and an active GI/CI
+//! subscription pins the partition refcount against destruction (read, not run on hardware for
+//! driver unbind or MIG hardware; MIG slice checks await MIG hardware per #1383). This holds
+//! for a sandbox this code started: a warden that takes over one started before the check
+//! inherits no pin.
 
 use std::path::{Path, PathBuf};
 
@@ -278,6 +284,21 @@ fn nvidia_devices(
         {
             return twice("a guest-pci");
         }
+        if let Some(mig) = &gpu.mig_slice
+            && (mig.gi_cap_minor != 0 || mig.ci_cap_minor != 0)
+        {
+            for cap in [mig.gi_cap_minor, mig.ci_cap_minor] {
+                let reused = earlier.iter().any(|g| {
+                    g.mig_slice.as_ref().is_some_and(|m| {
+                        (m.gi_cap_minor != 0 && m.gi_cap_minor == cap)
+                            || (m.ci_cap_minor != 0 && m.ci_cap_minor == cap)
+                    })
+                });
+                if reused {
+                    return twice(&format!("mig-cap minor {cap}"));
+                }
+            }
+        }
     }
     Ok(SandboxDevices::Nvidia {
         driver,
@@ -306,6 +327,7 @@ fn parse_nvidia_gpu(spec: &str, driver: &str) -> Result<HostGpuConfig, String> {
         guest_pci: None,
     };
     let mut mig: Option<(u32, u32, Option<GpuUuid>)> = None;
+    let mut mig_caps: Option<(u32, u32)> = None;
     let mut seen: Vec<&str> = Vec::new();
     for field in spec.split(',') {
         let (key, val) = field
@@ -345,6 +367,7 @@ fn parse_nvidia_gpu(spec: &str, driver: &str) -> Result<HostGpuConfig, String> {
                 });
             }
             "mig" => mig = Some(parse_mig(val).ok_or_else(bad)?),
+            "mig-caps" => mig_caps = Some(parse_mig_caps(val).ok_or_else(bad)?),
             _ => return Err(format!("unknown key `{key}`")),
         }
     }
@@ -352,18 +375,40 @@ fn parse_nvidia_gpu(spec: &str, driver: &str) -> Result<HostGpuConfig, String> {
     if gpu.host_minor >= 255 || !required.iter().all(|k| seen.contains(k)) {
         return Err("needs minor=<0..254>, id=<gpu id>, uuid=GPU-<uuid> and pci=<address>".into());
     }
+    if mig_caps.is_some() && mig.is_none() {
+        return Err("`mig-caps` requires `mig`".into());
+    }
     if let Some((gi_id, ci_id, mig_uuid)) = mig {
+        let (gi_cap_minor, ci_cap_minor) = mig_caps.unwrap_or((0, 0));
         gpu.mig_slice = Some(MigSliceAssignment {
             gi_id,
             ci_id,
-            gi_cap_minor: 0,
-            ci_cap_minor: 0,
+            gi_cap_minor,
+            ci_cap_minor,
             slice_profile: String::new(),
             mig_uuid: mig_uuid.unwrap_or_else(|| gpu.guest_uuid.unwrap_or(gpu.uuid)),
             memory_bytes: gpu.total_vram_bytes,
         });
     }
     Ok(gpu)
+}
+
+fn parse_mig_caps(s: &str) -> Option<(u32, u32)> {
+    let (gi_raw, ci_raw) = s.split_once(':')?;
+    if ci_raw.contains(':') {
+        return None;
+    }
+    let gi = parse_strict_pos_u32(gi_raw)?;
+    let ci = parse_strict_pos_u32(ci_raw)?;
+    (gi != ci).then_some((gi, ci))
+}
+
+fn parse_strict_pos_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || s.starts_with('0') {
+        return None;
+    }
+    let n: u32 = s.parse().ok()?;
+    (n > 0).then_some(n)
 }
 
 fn parse_mig(s: &str) -> Option<(u32, u32, Option<GpuUuid>)> {
@@ -429,19 +474,25 @@ mod install {
     use rvisor_kernel_table::RegisteredThread;
     use rvisor_warden_gpuio::nv_query as rm;
 
-    use super::{SandboxDevices, SandboxGpus};
-    use crate::abi::structs::{NvIoctlCardInfo, Nvos54Parameters};
+    use super::{SandboxDevices, SandboxGpus, parse_mig_or_gpu_uuid};
+    use crate::abi::constants as c;
+    use crate::abi::structs::{
+        NvIoctlCardInfo, Nvc637AllocationParameters, Nvc638AllocationParameters,
+        Nvc638CtrlGetUuidParams, Nvos54Parameters, Nvos64Parameters,
+    };
     use crate::broker_transport::GpuioBrokerTransport;
     use crate::chardev::{
         DeviceRegistry, NvidiaDeviceFile, install_dxg_device, install_nvidia_devices,
         install_nvidia_devices_mappable,
     };
     use crate::dxg::{DXG_DEVICE_PATH, DxgProxy, probe_host_adapters};
-    use crate::nvidia::{GpuUuid, HostGpuConfig, NV_MAX_DEVICES, NvidiaProxy};
+    use crate::nvidia::{GpuUuid, HostGpuConfig, MigSliceAssignment, NV_MAX_DEVICES, NvidiaProxy};
     use crate::passthrough::{
-        BrokerFdId, BrokerTransport, CapabilityMask, PassthroughFd, StagedBlock,
+        BrokerFdId, BrokerTransport, CapabilityMask, FdPatch, PassthroughFd, StagedBlock,
+        StagedIoctl, staged_nested_offset,
     };
 
+    const O_RDONLY: u32 = 0;
     const O_RDWR: u32 = 2;
     const CARD_INFO_LEN: usize = NV_MAX_DEVICES * NvIoctlCardInfo::SIZE;
     const NV_ESC_CARD_INFO_IOWR: u64 =
@@ -613,13 +664,310 @@ mod install {
             })
     }
 
-    fn check_uuids(
+    fn format_mig_uuid(uuid: GpuUuid) -> String {
+        let s = uuid.to_string();
+        if let Some(rest) = s.strip_prefix("GPU-") {
+            format!("MIG-{rest}")
+        } else {
+            s
+        }
+    }
+
+    fn rm_alloc_block(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+        params: &[u8],
+    ) -> Result<(), String> {
+        let primary =
+            rm::encode_nvos64_alloc(client, parent, handle, class, 0, params.len() as u32);
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_ALLOC, primary.len());
+        let mut block = StagedBlock::new(primary.to_vec());
+        block.push(
+            std::mem::offset_of!(Nvos64Parameters, p_alloc_parms),
+            params,
+        );
+        ioctl_result(transport.ioctl_block(fd, cmd, &mut block))?;
+        let (_, status) = rm::decode_nvos64_reply(block.bytes[..primary.len()].try_into().unwrap());
+        if status != 0 {
+            return Err(format!("RM_ALLOC({class:#x}) status {status:#x}"));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rm_alloc_with_cap_fd(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+        nested: Vec<u8>,
+        cap_descriptor_offset: usize,
+        cap_fd: BrokerFdId,
+    ) -> Result<(), String> {
+        let primary =
+            rm::encode_nvos64_alloc(client, parent, handle, class, 0, nested.len() as u32);
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_ALLOC, primary.len());
+        let fd_offset = staged_nested_offset(primary.len()) + cap_descriptor_offset;
+        let mut staged = StagedIoctl {
+            primary: primary.to_vec(),
+            nested: Some((
+                std::mem::offset_of!(Nvos64Parameters, p_alloc_parms),
+                nested,
+            )),
+            fd_patch: Some(FdPatch {
+                offset: fd_offset,
+                fd: cap_fd,
+            }),
+        };
+        ioctl_result(transport.ioctl_staged(fd, cmd, &mut staged))?;
+        let (_, status) = rm::decode_nvos64_reply(staged.primary.as_slice().try_into().unwrap());
+        if status != 0 {
+            return Err(format!("RM_ALLOC({class:#x}) status {status:#x}"));
+        }
+        Ok(())
+    }
+
+    fn driver_gpu_instances(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        client: u32,
+        gpu_id: u32,
+    ) -> Result<(u32, u32), String> {
+        let params = rm::encode_gpu_id_info_v2_req(gpu_id);
+        let primary = rm::encode_nvos54_control(
+            client,
+            client,
+            rm::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
+            0,
+            params.len() as u32,
+        );
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_CONTROL, primary.len());
+        let mut block = StagedBlock::new(primary.to_vec());
+        let at = block.push(std::mem::offset_of!(Nvos54Parameters, params), &params);
+        ioctl_result(transport.ioctl_block(fd, cmd, &mut block))?;
+        let status = rm::decode_nvos54_status(block.bytes[..primary.len()].try_into().unwrap());
+        if status != 0 {
+            return Err(format!("GPU_GET_ID_INFO_V2 status {status:#x}"));
+        }
+        rm::decode_gpu_id_info_v2_instances(
+            &block.bytes[at..at + rm::NV0000_GPU_ID_INFO_V2_SIZE],
+            gpu_id,
+        )
+        .ok_or_else(|| format!("GPU_GET_ID_INFO_V2 did not match gpu_id {gpu_id:#x}"))
+    }
+
+    fn driver_mig_mode(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        client: u32,
+        h_subdevice: u32,
+    ) -> Result<rm::MigMode, String> {
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_CONTROL, rm::NVOS54_SIZE);
+        let mut last_err = String::from("NV2080_CTRL_CMD_GPU_GET_INFO_V2 failed for all sizes");
+        for &params_size in &rm::GPU_INFO_V2_SIZES {
+            let mut params = vec![0u8; params_size];
+            rm::encode_gpu_mig_mode_req(&mut params);
+            let primary = rm::encode_nvos54_control(
+                client,
+                h_subdevice,
+                rm::NV2080_CTRL_CMD_GPU_GET_INFO_V2,
+                0,
+                params_size as u32,
+            );
+            let mut block = StagedBlock::new(primary.to_vec());
+            let at = block.push(std::mem::offset_of!(Nvos54Parameters, params), &params);
+            if let Err(e) = ioctl_result(transport.ioctl_block(fd, cmd, &mut block)) {
+                last_err = format!("GPU_GET_INFO_V2({params_size}): {e}");
+                continue;
+            }
+            let status = rm::decode_nvos54_status(block.bytes[..primary.len()].try_into().unwrap());
+            if status != 0 {
+                last_err = format!("GPU_GET_INFO_V2({params_size}) status {status:#x}");
+                continue;
+            }
+            if let Some(mode) = rm::decode_gpu_mig_mode(&block.bytes[at..at + params_size]) {
+                return Ok(mode);
+            }
+            last_err = format!("GPU_GET_INFO_V2({params_size}) left MIG mode unwritten");
+        }
+        Err(last_err)
+    }
+
+    fn driver_mig_ci_uuid(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        client: u32,
+        h_ci_ref: u32,
+    ) -> Result<GpuUuid, String> {
+        let params = Nvc638CtrlGetUuidParams::default().to_bytes();
+        let primary = rm::encode_nvos54_control(
+            client,
+            h_ci_ref,
+            c::NVC638_CTRL_CMD_GET_UUID,
+            0,
+            Nvc638CtrlGetUuidParams::SIZE as u32,
+        );
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_CONTROL, primary.len());
+        let mut block = StagedBlock::new(primary.to_vec());
+        let at = block.push(std::mem::offset_of!(Nvos54Parameters, params), &params);
+        ioctl_result(transport.ioctl_block(fd, cmd, &mut block))?;
+        let status = rm::decode_nvos54_status(block.bytes[..primary.len()].try_into().unwrap());
+        if status != 0 {
+            return Err(format!("NVC638_CTRL_CMD_GET_UUID status {status:#x}"));
+        }
+        let reply = Nvc638CtrlGetUuidParams::from_bytes(
+            &block.bytes[at..at + Nvc638CtrlGetUuidParams::SIZE],
+        )
+        .map_err(|e| format!("NVC638_CTRL_CMD_GET_UUID decode failed: {e}"))?;
+        if reply.uuid == [0u8; 16] {
+            return Err("NVC638_CTRL_CMD_GET_UUID returned all-zero UUID".into());
+        }
+        let binary = GpuUuid::from_bytes(reply.uuid);
+        if reply.uuid_str.iter().any(|&b| b != 0) {
+            let nul = reply.uuid_str.iter().position(|&b| b == 0).ok_or_else(|| {
+                "NVC638_CTRL_CMD_GET_UUID uuidStr missing NUL terminator".to_owned()
+            })?;
+            let text = std::str::from_utf8(&reply.uuid_str[..nul])
+                .map_err(|_| "NVC638_CTRL_CMD_GET_UUID uuidStr is not UTF-8".to_owned())?;
+            let parsed = parse_mig_or_gpu_uuid(text)
+                .ok_or_else(|| format!("NVC638_CTRL_CMD_GET_UUID malformed uuidStr `{text}`"))?;
+            if parsed != binary {
+                return Err(format!(
+                    "NVC638_CTRL_CMD_GET_UUID uuidStr `{text}` disagrees with binary {}",
+                    format_mig_uuid(binary)
+                ));
+            }
+        }
+        Ok(binary)
+    }
+
+    /// Subscribes `client` to the assigned MIG GI and CI using their broker-opened
+    /// capability descriptors, verifying `MigMode::Enabled`, RM capability validation,
+    /// and the Compute Instance UUID. Leaving `client` allocated on `fd` keeps RM's
+    /// GI and CI refcounts pinned until the broker exits.
+    #[allow(clippy::too_many_arguments)]
+    fn check_and_pin_mig_slice(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        client: u32,
+        gpu_idx: u32,
+        gpu: &HostGpuConfig,
+        mig: &MigSliceAssignment,
+        gi_cap_fd: BrokerFdId,
+        ci_cap_fd: BrokerFdId,
+    ) -> Result<(), String> {
+        let prefix = |why: String| {
+            format!(
+                "minor {} (MIG gi={} ci={}): {why}",
+                gpu.host_minor, mig.gi_id, mig.ci_id
+            )
+        };
+        let (device_instance, sub_device_instance) =
+            driver_gpu_instances(transport, fd, client, gpu.host_gpu_id).map_err(prefix)?;
+
+        let base = 0x0001_0001u32 + gpu_idx * 4;
+        let (h_device, h_subdevice, h_gi_ref, h_ci_ref) = (base, base + 1, base + 2, base + 3);
+
+        rm_alloc_block(
+            transport,
+            fd,
+            client,
+            client,
+            h_device,
+            rm::NV01_DEVICE_0,
+            &rm::encode_nv0080_alloc_params(device_instance),
+        )
+        .map_err(prefix)?;
+        rm_alloc_block(
+            transport,
+            fd,
+            client,
+            h_device,
+            h_subdevice,
+            rm::NV20_SUBDEVICE_0,
+            &rm::encode_nv2080_alloc_params(sub_device_instance),
+        )
+        .map_err(prefix)?;
+
+        let mode = driver_mig_mode(transport, fd, client, h_subdevice).map_err(prefix)?;
+        if mode != rm::MigMode::Enabled {
+            return Err(prefix(format!(
+                "driver MIG mode is {mode:?}, expected Enabled"
+            )));
+        }
+
+        let gi_params = Nvc637AllocationParameters {
+            cap_descriptor: 0,
+            swizz_id: mig.gi_id,
+        }
+        .to_bytes();
+        rm_alloc_with_cap_fd(
+            transport,
+            fd,
+            client,
+            h_subdevice,
+            h_gi_ref,
+            c::AMPERE_SMC_PARTITION_REF.raw(),
+            gi_params,
+            std::mem::offset_of!(Nvc637AllocationParameters, cap_descriptor),
+            gi_cap_fd,
+        )
+        .map_err(|e| {
+            prefix(format!(
+                "AMPERE_SMC_PARTITION_REF (cap {}): {e}",
+                mig.gi_cap_minor
+            ))
+        })?;
+
+        let ci_params = Nvc638AllocationParameters {
+            cap_descriptor: 0,
+            exec_partition_id: mig.ci_id,
+        }
+        .to_bytes();
+        rm_alloc_with_cap_fd(
+            transport,
+            fd,
+            client,
+            h_gi_ref,
+            h_ci_ref,
+            c::AMPERE_SMC_EXEC_PARTITION_REF.raw(),
+            ci_params,
+            std::mem::offset_of!(Nvc638AllocationParameters, cap_descriptor),
+            ci_cap_fd,
+        )
+        .map_err(|e| {
+            prefix(format!(
+                "AMPERE_SMC_EXEC_PARTITION_REF (cap {}): {e}",
+                mig.ci_cap_minor
+            ))
+        })?;
+
+        let driver_ci_uuid = driver_mig_ci_uuid(transport, fd, client, h_ci_ref).map_err(prefix)?;
+        let explicit_mig_uuid = mig.mig_uuid != gpu.uuid && Some(mig.mig_uuid) != gpu.guest_uuid;
+        if explicit_mig_uuid && driver_ci_uuid != mig.mig_uuid {
+            return Err(prefix(format!(
+                "driver MIG UUID {}, expected {}",
+                format_mig_uuid(driver_ci_uuid),
+                format_mig_uuid(mig.mig_uuid)
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_uuids_and_mig(
         transport: &GpuioBrokerTransport,
         fd: BrokerFdId,
         gpus: &[HostGpuConfig],
-    ) -> Result<(), String> {
+        mig_caps: &[Option<(BrokerFdId, BrokerFdId)>],
+    ) -> Result<bool, String> {
         let Some(first) = gpus.first() else {
-            return Ok(());
+            return Ok(false);
         };
         let error = |gpu: &HostGpuConfig, why: String| {
             format!("minor {}: {why}, expected {}", gpu.host_minor, gpu.uuid)
@@ -634,14 +982,26 @@ mod install {
                 format!("RM_ALLOC status {status:#x}, client {client:#x}"),
             ));
         }
-        let checked = gpus.iter().try_for_each(|gpu| {
+        let mut any_mig_pinned = false;
+        let checked = gpus.iter().enumerate().try_for_each(|(idx, gpu)| {
             let uuid =
                 driver_uuid(transport, fd, client, gpu.host_gpu_id).map_err(|e| error(gpu, e))?;
             if uuid != gpu.uuid {
                 return Err(error(gpu, format!("driver UUID {uuid}")));
             }
+            if let (Some(mig), Some((gi_cap_fd, ci_cap_fd))) =
+                (gpu.mig_slice.as_ref(), mig_caps[idx])
+            {
+                check_and_pin_mig_slice(
+                    transport, fd, client, idx as u32, gpu, mig, gi_cap_fd, ci_cap_fd,
+                )?;
+                any_mig_pinned = true;
+            }
             Ok(())
         });
+        if checked.is_ok() && any_mig_pinned {
+            return Ok(true);
+        }
         let mut free = rm::encode_nvos00_free(client, client, client);
         let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_FREE, free.len());
         let freed = ioctl_result(transport.ioctl(fd, cmd, 0, &mut free));
@@ -651,30 +1011,73 @@ mod install {
         if status != 0 {
             return Err(error(first, format!("RM_FREE status {status:#x}")));
         }
-        Ok(())
+        Ok(false)
     }
 
-    /// Has the broker open every assigned card's node, then checks the driver's card table
-    /// and each card's UUID. Nothing closes the card descriptors: the broker holds them until
-    /// its last warden has left and it shuts down.
+    /// Has the broker open every assigned card's node (and MIG capability nodes when
+    /// `mig-caps` are present), then checks the driver's card table, each card's UUID,
+    /// and each configured MIG slice's mode, capability-bound GI/CI subscriptions, and
+    /// Compute Instance UUID. Nothing closes the pin descriptors (including the MIG
+    /// subscription's `nvidiactl` fd): the broker holds them until its last warden has
+    /// left and it shuts down.
     fn check_cards(
         transport: &GpuioBrokerTransport,
         dev_dir: &str,
         gpus: &[HostGpuConfig],
     ) -> Result<(), String> {
-        let open = |path: String| {
+        let open = |path: String, flags: u32| {
             transport
-                .open_device(&path, O_RDWR)
+                .open_device(&path, flags)
                 .map_err(|e| format!("does not open {path}: {e}"))
         };
+        let mut mig_caps = Vec::with_capacity(gpus.len());
         for gpu in gpus {
-            open(format!("{dev_dir}/nvidia{}", gpu.host_minor))?;
+            open(format!("{dev_dir}/nvidia{}", gpu.host_minor), O_RDWR)?;
+            if let Some(mig) = &gpu.mig_slice {
+                match (mig.gi_cap_minor, mig.ci_cap_minor) {
+                    (0, 0) => mig_caps.push(None),
+                    (0, ci) | (ci, 0) => {
+                        return Err(format!(
+                            "minor {}: incomplete MIG capability minors (gi={}, ci={})",
+                            gpu.host_minor, mig.gi_cap_minor, ci
+                        ));
+                    }
+                    (gi_cap, ci_cap) if gi_cap == ci_cap => {
+                        return Err(format!(
+                            "minor {}: MIG GI and CI capability minors must differ (both {gi_cap})",
+                            gpu.host_minor
+                        ));
+                    }
+                    (gi_cap, ci_cap) => {
+                        let gi_fd = open(
+                            format!("{dev_dir}/nvidia-caps/nvidia-cap{gi_cap}"),
+                            O_RDONLY,
+                        )?;
+                        let ci_fd = open(
+                            format!("{dev_dir}/nvidia-caps/nvidia-cap{ci_cap}"),
+                            O_RDONLY,
+                        )?;
+                        mig_caps.push(Some((gi_fd, ci_fd)));
+                    }
+                }
+            } else {
+                mig_caps.push(None);
+            }
         }
-        let fd = open(format!("{dev_dir}/nvidiactl"))?;
-        let checked =
-            check_card_table(transport, fd, gpus).and_then(|()| check_uuids(transport, fd, gpus));
-        let _ = transport.close_fd(fd);
-        checked
+        let fd = open(format!("{dev_dir}/nvidiactl"), O_RDWR)?;
+        let checked = check_card_table(transport, fd, gpus)
+            .and_then(|()| check_uuids_and_mig(transport, fd, gpus, &mig_caps));
+        match checked {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let _ = transport.close_fd(fd);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = transport.close_fd(fd);
+                Err(e)
+            }
+        }
     }
 
     /// What a stand-in driver answers to the root-client calls of [`SandboxGpus::install`],
@@ -765,10 +1168,15 @@ mod install {
                 } => {
                     check_cards(&transport, dev_dir, gpus)
                         .map_err(|e| format!("GPU broker {broker}: {e}"))?;
+                    let capabilities = if gpus.iter().any(|g| g.mig_slice.is_some()) {
+                        CapabilityMask::DEFAULT_COMPUTE.union(CapabilityMask::MIG)
+                    } else {
+                        CapabilityMask::DEFAULT_COMPUTE
+                    };
                     let proxy = NvidiaProxy::with_driver_version_str(
                         transport,
                         gpus.clone(),
-                        CapabilityMask::DEFAULT_COMPUTE,
+                        capabilities,
                         driver,
                         false,
                     )
@@ -788,6 +1196,15 @@ mod install {
                     for gpu in proxy.assigned_gpus() {
                         let what = format!("{dev_dir}/nvidia{}", gpu.host_minor);
                         probe(what, proxy.open_gpu(gpu.virtual_index, O_RDWR))?;
+                        if let Some(mig) = &gpu.mig_slice
+                            && mig.gi_cap_minor != 0
+                            && mig.ci_cap_minor != 0
+                        {
+                            for cap_minor in [mig.gi_cap_minor, mig.ci_cap_minor] {
+                                let what = format!("{dev_dir}/nvidia-caps/nvidia-cap{cap_minor}");
+                                probe(what, proxy.open_mig_cap(cap_minor, O_RDONLY))?;
+                            }
+                        }
                     }
                     let proxy = Arc::new(proxy);
                     let device_file = match registry {
@@ -996,7 +1413,7 @@ mod tests {
             "minor=3,id=0x300,uuid={UUID},pci=0000:03:00.0,vram=10737418240,guest-uuid={GUEST_UUID},guest-pci=0000:00:01.0,mig=1:2"
         );
         let spec1 = format!(
-            "minor=4,id=0x400,uuid={UUID2},pci=0000:04:00.0,guest-uuid={GUEST_UUID2},guest-pci=0000:00:02.1,mig=3:0:{MIG_UUID}"
+            "minor=4,id=0x400,uuid={UUID2},pci=0000:04:00.0,guest-uuid={GUEST_UUID2},guest-pci=0000:00:02.1,mig=3:0:{MIG_UUID},mig-caps=21:22"
         );
         let got = flags(&[
             ("--gpu-broker", "/run/b.sock"),
@@ -1036,6 +1453,7 @@ mod tests {
         );
         let m0 = g0.mig_slice.as_ref().expect("mig slice 0");
         assert_eq!((m0.gi_id, m0.ci_id), (1, 2));
+        assert_eq!((m0.gi_cap_minor, m0.ci_cap_minor), (0, 0));
         assert_eq!(m0.mig_uuid, parse_gpu_uuid(GUEST_UUID).unwrap());
         assert_eq!(m0.memory_bytes, 10 << 30);
 
@@ -1052,6 +1470,7 @@ mod tests {
         );
         let m1 = g1.mig_slice.as_ref().expect("mig slice 1");
         assert_eq!((m1.gi_id, m1.ci_id), (3, 0));
+        assert_eq!((m1.gi_cap_minor, m1.ci_cap_minor), (21, 22));
         assert_eq!(m1.mig_uuid.0[0], 0xc1);
     }
 
@@ -1179,6 +1598,38 @@ mod tests {
         refused(
             nv(&[("--nvidia-gpu", &format!("{g0},mig=1:2:{MIG_UUID}:extra"))]),
             "bad mig",
+        );
+        // mig-caps validation: requires mig, non-zero distinct minors, no cross-GPU reuse.
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},mig-caps=12:13"))]),
+            "`mig-caps` requires `mig`",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},mig=1:0,mig-caps=0:13"))]),
+            "bad mig-caps",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},mig=1:0,mig-caps=12:0"))]),
+            "bad mig-caps",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},mig=1:0,mig-caps=12:12"))]),
+            "bad mig-caps",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},mig=1:0,mig-caps=012:13"))]),
+            "bad mig-caps",
+        );
+        refused(
+            nv(&[("--nvidia-gpu", &format!("{g0},mig=1:0,mig-caps=12:13:14"))]),
+            "bad mig-caps",
+        );
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &format!("{g0},mig=1:0,mig-caps=12:13")),
+                ("--nvidia-gpu", &format!("{g1},mig=2:0,mig-caps=13:14")),
+            ]),
+            "mig-cap minor 13 given twice",
         );
         // Duplicate MIG UUID across two GPUs must be rejected.
         refused(
