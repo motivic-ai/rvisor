@@ -1353,16 +1353,11 @@ dependencies = [
 name = "rvisor-kernel-mm"
 version = "0.1.0"
 dependencies = [
- "rvisor-blob",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
- "rvisor-kernel-platform",
  "rvisor-kernel-table",
- "rvisor-kernel-task",
- "rvisor-protocol",
- "rvisor-warden-snapshot",
 ]
 
 [[package]]
@@ -1603,6 +1598,7 @@ dependencies = [
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
  "rvisor-kernel-mm",
+ "rvisor-kernel-platform",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-protocol",

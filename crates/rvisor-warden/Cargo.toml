@@ -93,3 +93,39 @@ harness = false
 [[bench]]
 name = "slab_growth"
 harness = false
+
+[[bench]]
+name = "image_pager_bench"
+harness = false
+
+[[bench]]
+name = "shell_runsc_bench"
+harness = false
+
+[[bench]]
+name = "snapshot_runsc_bench"
+harness = false
+
+[[bench]]
+name = "net_attach_bench"
+harness = false
+
+[[bench]]
+name = "ubuntu_apt_bench"
+harness = false
+
+[[bench]]
+name = "manifest_spawn_bench"
+harness = false
+
+[[bench]]
+name = "rootfs_extentfs_bench"
+harness = false
+
+[[bench]]
+name = "rootfs_overlay_export_bench"
+harness = false
+
+[[bench]]
+name = "worker_net_bench"
+harness = false

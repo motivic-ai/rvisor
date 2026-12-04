@@ -485,15 +485,6 @@ fn timer_thread_switches(pid: u32) -> Option<u64> {
     None
 }
 
-fn vm_rss_kib(pid: u32) -> u64 {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    status
-        .lines()
-        .find(|l| l.starts_with("VmRSS:"))
-        .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
-        .unwrap_or(0)
-}
-
 #[test]
 fn an_idle_sandbox_has_no_network_timer_wakeups() {
     let tmp = TempDir::new("rvisor-warden-net-idle");
@@ -510,62 +501,6 @@ fn an_idle_sandbox_has_no_network_timer_wakeups() {
         after - before
     );
     let _ = warden.wait_output(GUEST_TIMEOUT);
-}
-
-/// `cargo test --release -p rvisor-warden --test live_net_guest -- --ignored --nocapture bench`
-/// With `RVISOR_WARDEN_BASELINE_BIN` set (a warden built without networking, e.g. from the
-/// commit before #265), runs alternate between it and this build in one invocation.
-#[test]
-#[ignore = "benchmark: start-up, memory and idle wakeups of the network attach"]
-fn bench_network_attach_start_up_memory_and_idle_wakeups() {
-    const RUNS: usize = 20;
-    let tmp = TempDir::new("rvisor-warden-net-attach-bench");
-    let elf = write_guest(&tmp.0);
-    let mut bins = vec![(
-        "this build",
-        PathBuf::from(env!("CARGO_BIN_EXE_rvisor-warden")),
-    )];
-    if let Some(base) = std::env::var_os("RVISOR_WARDEN_BASELINE_BIN") {
-        bins.push(("baseline", PathBuf::from(base)));
-    }
-    let mut results: Vec<(Vec<Duration>, Vec<u64>, Vec<u64>)> =
-        vec![Default::default(); bins.len()];
-    for _ in 0..RUNS {
-        for (i, (_, bin)) in bins.iter().enumerate() {
-            let (mut warden, ready) = start_idle(bin, &elf, 1200);
-            let pid = warden.0.as_ref().unwrap().id();
-            thread::sleep(Duration::from_millis(100));
-            results[i].1.push(vm_rss_kib(pid));
-            if let Some(before) = timer_thread_switches(pid) {
-                thread::sleep(Duration::from_secs(1));
-                let after = timer_thread_switches(pid).unwrap_or(before);
-                results[i].2.push(after - before);
-            }
-            results[i].0.push(ready);
-            let _ = warden.wait_output(GUEST_TIMEOUT);
-        }
-    }
-    for ((label, _), (mut ready, mut rss, mut wake)) in bins.iter().zip(results) {
-        ready.sort();
-        rss.sort_unstable();
-        wake.sort_unstable();
-        let mid = |n: usize| n / 2;
-        println!(
-            "{label}: start to ready p50 {:.2} ms [{:.2}-{:.2}], VmRSS p50 {} KiB [{}-{}], net timer wakeups per idle second {} (n={RUNS})",
-            ready[mid(ready.len())].as_secs_f64() * 1e3,
-            ready[0].as_secs_f64() * 1e3,
-            ready[ready.len() - 1].as_secs_f64() * 1e3,
-            rss[mid(rss.len())],
-            rss[0],
-            rss[rss.len() - 1],
-            wake.get(mid(wake.len()))
-                .map_or("none (no timer thread)".to_string(), |w| format!(
-                    "{w} [{}-{}]",
-                    wake[0],
-                    wake[wake.len() - 1]
-                ),),
-        );
-    }
 }
 
 /// Host-side TCP echo server: a `NetStack` attached to the switch as a second sandbox.

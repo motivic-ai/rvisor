@@ -10,7 +10,7 @@
 //! snapshot capture (`SnapshotEngine::capture_snapshot` into a `MemoryStore`).
 //!
 //! Run with:
-//! `cargo bench -p rvisor-kernel-mm --bench fault_path`
+//! `cargo bench -p rvisor-warden-snapshot --bench fault_path`
 //! (`-- --reps <n>` to change repetitions, default 7).
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
