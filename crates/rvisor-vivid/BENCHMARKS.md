@@ -14992,3 +14992,381 @@ exit_counters[16]: mmio_exits_median=467.5 queue_notify_exits_median=0.0
 ```
 
 </details>
+
+---
+
+## Isolated Vivid vs Firecracker v1.18.0 comparison (`firecracker_compare`, #1388 / `docs/designs/vivid-machine.md` §5)
+
+- **Benchmark:** `crates/rvisor-vivid/benches/firecracker_compare.rs`
+- **Commit:** `027240306` (`027240306a2c0c7ee064eb257e85e4d02af09cca`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo bench` (`--release` / `bench` profile, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_BENCH_DEBUG=0`)
+- **Comparator:** `Firecracker v1.18.0` (stock release binary, default seccomp enabled, `--api-sock`)
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`), nested AMD-V `/dev/kvm`, shared host (`loadavg` `2.24`–`5.98` across runs)
+- **Guest fixture:** Linux `6.1.193` `vmlinux` (`CONFIG_ACPI=y` minimal config, SHA-256 `976e38428e94882a801e7fbe0d36a9733241f5a490342ecf3b99c673baa897ac`), `rootfs.ext4` (64 MiB, BusyBox 1.37.0 + `rvisor-vivid-agent`, SHA-256 `4ad0b44d2d5d673c77cb4b7a1b874658d41b04f7ad89e7dcc1ad721664c91548`), 1 vCPU, 256 MiB guest RAM, plus a 64 MiB raw scratch virtio-blk disk (`/dev/vdb`). Both VMMs boot the exact same `vmlinux` and `rootfs.ext4` with `quiet` in kernel cmdline (eliminating ~240 ms of verbose 16550 UART dmesg overhead on Firecracker so boot times are compared fairly).
+- **Commands:**
+  ```sh
+  # Three back-to-back ext4 invocations (15 interleaved trials per arm)
+  RVISOR_VIVID_FIXTURE=<fixture-dir> cargo bench -p rvisor-vivid --bench firecracker_compare -- \
+    --firecracker <path-to-firecracker-v1.18.0> --trials 5 --exec-iters 50 --workdir /tmp
+  # One tmpfs cross-check invocation (#2097 storage-path comparison)
+  RVISOR_VIVID_FIXTURE=<fixture-dir> cargo bench -p rvisor-vivid --bench firecracker_compare -- \
+    --firecracker <path-to-firecracker-v1.18.0> --trials 5 --exec-iters 50 --workdir /dev/shm
+  ```
+
+### Methodology
+
+Both VMMs run in fresh isolated Linux child processes per trial (`firecracker --api-sock` vs `firecracker_compare --vivid-worker --sock`), alternating start order (`Vivid` first on even trials, `Firecracker` first on odd trials). Each trial measures:
+
+1. **Boot to first successful exec:** process spawn through `VIVID-FIXTURE-READY` and first `/bin/true` command (`init=/sbin/vivid-init` over `hvc0` on Vivid and `ttyS0` on Firecracker; plus a separate Vivid native-agent arm using `init=/sbin/rvisor-vivid-agent rvisor.agent=/dev/hvc1` over the lossless virtio-console agent channel).
+2. **Exec latency:** 50 sequential `/bin/true` invocations per trial (250 per sitting, 750 pooled across the 3 ext4 sittings).
+3. **Host RAM per VM:** `/proc/<pid>/smaps_rollup` (`Pss`, `Pss_Anon`, `Pss_File`, `Pss_Shmem`, `Rss`) and `/proc/<pid>/status` (`VmHWM`) after 100 ms idle and after writing 32 MiB of `/dev/urandom` into guest `/tmp` tmpfs.
+4. **Virtio-blk throughput, latency, and host CPU:** on `/dev/vdb` (64 MiB raw file, default host page-cache `Sync` I/O on both VMMs): 64 MiB `O_DIRECT`+`fsync` sequential write, 64 MiB `O_DIRECT` sequential read, 1,024 × 4 KiB `O_DIRECT` write, and 1,024 × 4 KiB `O_DIRECT` read, paired with `/proc/<pid>/stat` (`utime + stime`) host VMM CPU ms.
+5. **Pause, snapshot, and warm/cold restore:** pause duration, full snapshot creation (`state` + 256 MiB `mem`), warm restore (verified `100%` page-cache resident via `cachestat(2)` per #2097), and cold restore (synced and evicted via `dd iflag=nocache` / `POSIX_FADV_DONTNEED`, verified `0%` resident on ext4 via `cachestat(2)`), measuring restore call time, end-to-end spawn-to-useful-work time, post-restore PSS/RSS, and `/proc/<pid>/io` `rchar` and `read_bytes`.
+
+### Summary (range of sitting medians across 3 ext4 sittings of 5 trials, plus 1 tmpfs sitting of 5 trials)
+
+| Metric | Vivid (ext4, 3×5 trials) | Firecracker v1.18.0 (ext4, 3×5 trials) | Vivid (tmpfs, 5 trials) | Firecracker v1.18.0 (tmpfs, 5 trials) |
+|---|---:|---:|---:|---:|
+| Boot to ready (`ms`) | `99.22–103.35` | `87.53–92.24` | `94.01` | `91.86` |
+| Boot to first exec, shell (`ms`) | `104.21–108.45` | `99.65–101.23` | `99.26` | `101.23` |
+| Boot to first exec, Vivid native agent `hvc1` (`ms`) | `96.02–102.98` | — | `92.79` | — |
+| Exec latency `/bin/true` pooled p50 (`µs`) | `737.7–769.9` | `1,555.2–1,591.7` | `753.5` | `1,583.3` |
+| Exec latency `/bin/true` pooled p99 (`µs`) | `892.0–976.6` | `1,804.2–2,016.0` | `955.0` | `2,050.2` |
+| Exec latency, Vivid native agent `hvc1` p50 / p99 (`µs`) | `769.4–775.3` / `1,009–2,578` | — | `784.5` / `1,042.3` | — |
+| Idle host RAM `Pss` (`KiB`) | `28,645–28,693` | `30,180–30,224` | `28,677` | `30,184` |
+| Idle `Pss_Anon` / `Pss_File` / `Pss_Shmem` (`KiB`) | `460` / `590–625` / `27,600–27,608` | `27,416–27,460` / `2,764` / `0` | `460` / `625` / `27,600` | `27,420` / `2,764` / `0` |
+| Active host RAM (+32 MiB guest tmpfs) `Pss` (`KiB`) | `57,801–57,841` | `59,336–59,372` | `57,835` | `59,332` |
+| Virtio-blk 64 MiB seq write (`MiB/s` / host CPU `ms`) | `2,024.9–2,036.7` / `20–30` | `863.1–889.4` / `100–110` | `1,824.7` / `40` | `1,033.0` / `100` |
+| Virtio-blk 64 MiB seq read (`MiB/s` / host CPU `ms`) | `6,639.7–6,923.4` / `20` | `2,075.8–2,092.1` / `50–60` | `3,006.3` / `20` | `1,793.8` / `60` |
+| Virtio-blk 4 KiB direct write (`µs/op` / host CPU `ms`) | `71.2–73.1` / `80–90` | `73.7–75.1` / `90–100` | `72.4` / `90` | `79.2` / `100` |
+| Virtio-blk 4 KiB direct read (`µs/op` / host CPU `ms`) | `68.1–73.4` / `80–100` | `71.2–76.9` / `90–100` | `69.8` / `90` | `72.4` / `100` |
+| Pause duration (`ms`) | `0.15–0.17` | `0.47–0.49` | `0.13` | `0.50` |
+| Snapshot create (`ms`) / state size (`B`) | `197.5–201.5` / `10,978` | `294.9–309.7` / `14,503` | `212.4` / `10,978` | `184.6` / `14,511` |
+| Warm restore call (`ms`) / to useful work (`ms`) | `9.18–10.09` / `19.93–20.49` | `10.27–11.68` / `21.62–23.08` | `8.26` / `18.11` | `7.71` / `19.82` |
+| Warm restore post `Pss` (`KiB`) / pre-residency / `read_bytes` | `9,009–9,102` / `100%` / `0 B` | `13,452–13,520` / `100%` / `0 B` | `8,980` / `100%` / `0 B` | `11,428` / `100%` / `0 B` |
+| Cold restore call (`ms`) / to useful work (`ms`) | `14.03–15.29` / `48.15–51.98` | `17.48–19.07` / `52.22–56.11` | *(100% res)* `9.54` / `19.64` | *(100% res)* `8.82` / `20.65` |
+| Cold restore post `Pss` (`KiB`) / pre-residency / `read_bytes` | `9,050–9,094` / `0%` / `61.9–66.8 MB` | `11,532–11,544` / `0%` / `67.4 MB` | `8,970` / `100%` / `0 B` | `11,424` / `100%` / `0 B` |
+
+### Findings and what is settled vs open
+
+- **Boot to first exec is at parity (~93–108 ms on nested AMD-V):** With `quiet` on both VMMs, Firecracker shell (`99.65–101.23 ms`) and Vivid shell (`104.21–108.45 ms` on ext4, `99.26 ms` on tmpfs) are within run-to-run spread, and Vivid's production PID 1 agent path (`96.02–102.98 ms` ext4, `92.79 ms` tmpfs) matches or edges out Firecracker shell.
+- **Exec latency is ~2.1× lower on Vivid (`738–775 µs` vs `1,555–1,592 µs`):** Vivid's batched virtio-console (`hvc0` and `hvc1` agent channel) avoids Firecracker's per-byte 16550 UART PIO exits (note Firecracker's production exec transport is `virtio-vsock`, which requires `CONFIG_VIRTIO_VSOCKETS` not enabled in the shared Vivid kernel fixture).
+- **Host RAM footprint is ~1.5 MiB lower on Vivid (`28.0 MiB` vs `29.5 MiB` idle PSS; `9.0 MiB` vs `11.4–13.5 MiB` post-restore PSS):** Both guests consume the same ~27.5 MiB of guest memory (shmem `memfd` in Vivid vs anonymous mapping in Firecracker) and grow identically by `+29.15 MiB` under the 32 MiB active workload; the ~1.5 MiB PSS gap comes from VMM binary/runtime overhead (`~1.05 MiB` vs `~2.76 MiB`).
+- **Virtio-blk sequential throughput is 2.3×–3.3× higher on Vivid at 2.5×–5.0× lower host CPU**, while 4 KiB direct I/O latency is at parity (`68–73 µs/op` vs `71–77 µs/op`, dominated by nested KVM VMEXIT cost).
+- **Pause and demand-paged restore:** Vivid pauses `~3×` faster (`0.15–0.17 ms` vs `0.47–0.49 ms`), creates full ext4 snapshots `~33%` faster (`198–202 ms` vs `295–310 ms`) with smaller state blobs (`10,978 B` vs `14,503 B`), and restores to useful work slightly faster in both warm (`19.9–20.5 ms` vs `21.6–23.1 ms` at verified `100%` residency, `0 B` read) and cold (`48.2–52.0 ms` vs `52.2–56.1 ms` at verified `0%` residency, `61.9–66.8 MB` vs `67.4 MB` read) cases with `2.4–4.4 MiB` lower post-restore PSS. On tmpfs (`/dev/shm`), `cachestat(2)` confirms `100%` residency even after `dd iflag=nocache`, matching the ext4 warm-restore timings.
+- **Not measured:** bare-metal KVM (this host runs nested AMD-V under WSL2/Hyper-V; bare-metal timings remain hardware-gated under #261), Firecracker `virtio-vsock` or `io_uring` block engine, multi-vCPU (>1 vCPU) scaling, network (`virtio-net`) throughput, and arm64.
+
+### Raw output
+
+<details>
+<summary>3× ext4 + 1× tmpfs firecracker_compare invocations at 027240306 (Firecracker v1.18.0)</summary>
+
+```text
+=== COMMIT & TOOLCHAIN ===
+Previous HEAD position was 11133922 [platform-x86] Add isolated Vivid vs Firecracker comparison benchmark (#1388)
+HEAD is now at 02724030 Use quiet boot args on both VMMs, condvar console wait, sync before cold eviction, and Pss_Shmem breakdown
+027240306a2c0c7ee064eb257e85e4d02af09cca
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+=== HARDWARE (no hostname) ===
+model name	: AMD Ryzen 9 9950X3D 16-Core Processor
+32
+               total        used        free      shared  buff/cache   available
+Mem:            78Gi        25Gi        44Gi        22Gi        32Gi        52Gi
+6.18.58.1-microsoft-standard-WSL2 x86_64
+=== FIXTURE MANIFEST ===
+kernel_version=6.1.193
+source_archive_sha256=e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80
+config_fragment_sha256=0251fd7e40c39420df88ea582b3eb36da7f16bd47b2414763fac9c7a2a9b7832
+vmlinux_sha256=976e38428e94882a801e7fbe0d36a9733241f5a490342ecf3b99c673baa897ac
+bzImage_sha256=548a89fd75a9870d2dab653921ee56cc53321c5bfc2229c3cdbe92d9e434e63e
+kernel.config_sha256=0207f021501e5a3a7a7423862c430c94be2b8605619a6f658c94a34c535d897b
+rootfs.ext4_sha256=4ad0b44d2d5d673c77cb4b7a1b874658d41b04f7ad89e7dcc1ad721664c91548
+rootfs-quota.ext4_sha256=f03e86da4c6f4bec8eb303d01748a472a91f2ebe75aa2b276938d39de047ea01
+vivid_agent_sha256=8ae27e71dfb4e43d9d1f8284d8b2020ee3f6b5ee4795f78d88ec42718a524662
+initrd.cpio_sha256=fe1253c09c6be1f2cbbee90fe808d77add998783b2d76fc5e27efe0aac353a44
+initrd.cpio_size=1057280
+=== BUILD RELEASE BENCH ===
+   Compiling rvisor-vivid v0.1.0 (<repo>/crates/rvisor-vivid)
+    Finished `bench` profile [optimized] target(s) in 0.91s
+  Executable benches/firecracker_compare.rs (target/release/build/rvisor-vivid/fee6f164ff9618dc/out/firecracker_compare-fee6f164ff9618dc)
+=== EXT4 ROUND 1 ===
+    Finished `bench` profile [optimized] target(s) in 0.04s
+     Running benches/firecracker_compare.rs (target/release/build/rvisor-vivid/fee6f164ff9618dc/out/firecracker_compare-fee6f164ff9618dc)
+firecracker_compare: firecracker="Firecracker v1.18.0" trials=5 exec_iters=50 ram_mib=256 vcpus=1 scratch_mib=64 workdir_fs=ext4 clk_tck=100 loadavg_start="2.24 3.45 4.81 2/616 3050416"
+trial=0 arm=vivid       boot_exec=110.20ms exec_p50=730us idle_pss=28695KiB active_pss=57851KiB seq_w=2026.4MiB/s seq_r=6685.5MiB/s lat4k_w=72.2us lat4k_r=68.4us pause=0.21ms snap=199.37ms warm_res=19.00ms(res=100%) cold_res=49.38ms(res=0%,read=60428KiB)
+trial=0 arm=firecracker boot_exec=94.03ms exec_p50=1621us idle_pss=30180KiB active_pss=59332KiB seq_w=889.4MiB/s seq_r=2049.6MiB/s lat4k_w=75.6us lat4k_r=72.3us pause=0.49ms snap=306.50ms warm_res=24.09ms(res=100%) cold_res=50.51ms(res=0%,read=65816KiB)
+trial=0 arm=vivid_agent boot_exec=96.63ms boot_hello=94.89ms exec_p50=767us exec_p99=1009us idle_pss=28890KiB
+trial=1 arm=vivid       boot_exec=108.45ms exec_p50=795us idle_pss=28693KiB active_pss=57841KiB seq_w=1471.9MiB/s seq_r=5404.0MiB/s lat4k_w=91.9us lat4k_r=91.6us pause=0.15ms snap=279.73ms warm_res=23.89ms(res=100%) cold_res=51.92ms(res=0%,read=60428KiB)
+trial=1 arm=firecracker boot_exec=100.49ms exec_p50=1574us idle_pss=30232KiB active_pss=59380KiB seq_w=797.2MiB/s seq_r=1955.6MiB/s lat4k_w=79.1us lat4k_r=71.1us pause=0.54ms snap=330.53ms warm_res=30.31ms(res=100%) cold_res=55.98ms(res=0%,read=65816KiB)
+trial=1 arm=vivid_agent boot_exec=129.22ms boot_hello=126.82ms exec_p50=858us exec_p99=4769us idle_pss=28766KiB
+trial=2 arm=vivid       boot_exec=123.04ms exec_p50=791us idle_pss=28741KiB active_pss=57894KiB seq_w=1890.6MiB/s seq_r=5858.7MiB/s lat4k_w=78.9us lat4k_r=87.2us pause=0.17ms snap=234.06ms warm_res=24.06ms(res=100%) cold_res=52.75ms(res=0%,read=57064KiB)
+trial=2 arm=firecracker boot_exec=105.98ms exec_p50=1630us idle_pss=30176KiB active_pss=59336KiB seq_w=919.8MiB/s seq_r=2114.2MiB/s lat4k_w=75.1us lat4k_r=71.5us pause=0.49ms snap=286.26ms warm_res=21.12ms(res=100%) cold_res=53.04ms(res=0%,read=68464KiB)
+trial=2 arm=vivid_agent boot_exec=101.38ms boot_hello=99.52ms exec_p50=781us exec_p99=1063us idle_pss=28818KiB
+trial=3 arm=vivid       boot_exec=105.47ms exec_p50=750us idle_pss=28685KiB active_pss=57841KiB seq_w=2028.3MiB/s seq_r=6944.4MiB/s lat4k_w=71.4us lat4k_r=72.4us pause=0.16ms snap=201.52ms warm_res=15.70ms(res=100%) cold_res=46.59ms(res=0%,read=60428KiB)
+trial=3 arm=firecracker boot_exec=101.23ms exec_p50=1533us idle_pss=30228KiB active_pss=59368KiB seq_w=871.1MiB/s seq_r=2099.0MiB/s lat4k_w=74.0us lat4k_r=76.3us pause=0.48ms snap=294.33ms warm_res=21.62ms(res=100%) cold_res=57.86ms(res=0%,read=65576KiB)
+trial=3 arm=vivid_agent boot_exec=100.96ms boot_hello=98.90ms exec_p50=780us exec_p99=1069us idle_pss=28773KiB
+trial=4 arm=vivid       boot_exec=104.99ms exec_p50=765us idle_pss=28617KiB active_pss=57770KiB seq_w=2126.2MiB/s seq_r=6639.7MiB/s lat4k_w=72.6us lat4k_r=73.4us pause=0.16ms snap=198.51ms warm_res=20.13ms(res=100%) cold_res=48.26ms(res=0%,read=65224KiB)
+trial=4 arm=firecracker boot_exec=102.24ms exec_p50=1599us idle_pss=30172KiB active_pss=59320KiB seq_w=909.3MiB/s seq_r=2087.0MiB/s lat4k_w=71.6us lat4k_r=72.1us pause=0.42ms snap=294.85ms warm_res=21.44ms(res=100%) cold_res=49.27ms(res=0%,read=65832KiB)
+trial=4 arm=vivid_agent boot_exec=99.47ms boot_hello=97.63ms exec_p50=747us exec_p99=1005us idle_pss=28856KiB
+
+=== SUMMARY (median [min..max] across 5 interleaved trials, loadavg_end="5.98 4.24 5.04 2/683 3052958") ===
+boot_to_ready                    vivid=   103.35 [100.10..115.55] ms     | firecracker=    92.24 [88.54..96.08] ms
+boot_to_first_exec               vivid=   108.45 [104.99..123.04] ms     | firecracker=   101.23 [94.03..105.98] ms
+exec_latency_pooled              vivid=    769.9 p95=912.8 p99=976.6 us     | firecracker=   1591.7 p95=1722.9 p99=1804.2 us
+exec_latency_trial_p50           vivid=   764.56 [729.86..794.51] us     | firecracker=  1598.64 [1533.00..1630.30] us
+idle_pss                         vivid=    28693 [28617..28741] KiB    | firecracker=    30180 [30172..30232] KiB
+idle_pss_anon                    vivid=      460 [460..460] KiB    | firecracker=    27416 [27408..27468] KiB
+idle_pss_file                    vivid=      625 [617..673] KiB    | firecracker=     2764 [2764..2764] KiB
+idle_pss_shmem                   vivid=    27608 [27540..27608] KiB    | firecracker=        0 [0..0] KiB
+idle_rss                         vivid=    31008 [30940..31072] KiB    | firecracker=    30188 [30180..30240] KiB
+active_pss_32m                   vivid=    57841 [57770..57894] KiB    | firecracker=    59336 [59320..59380] KiB
+active_pss_anon_32m              vivid=      460 [460..460] KiB    | firecracker=    56572 [56556..56616] KiB
+active_pss_shmem_32m             vivid=    56760 [56692..56764] KiB    | firecracker=        0 [0..0] KiB
+active_rss_32m                   vivid=    60164 [60092..60224] KiB    | firecracker=    59344 [59328..59388] KiB
+active_vm_hwm                    vivid=    60164 [60092..60224] KiB    | firecracker=    59344 [59328..59388] KiB
+blk_seq_write_64m                vivid=  2026.41 [1471.94..2126.25] MiB/s  | firecracker=   889.36 [797.21..919.78] MiB/s
+blk_seq_write_cpu                vivid=    30.00 [20.00..40.00] ms     | firecracker=   110.00 [100.00..110.00] ms
+blk_seq_read_64m                 vivid=  6639.69 [5404.04..6944.44] MiB/s  | firecracker=  2087.00 [1955.57..2114.16] MiB/s
+blk_seq_read_cpu                 vivid=    20.00 [10.00..20.00] ms     | firecracker=    50.00 [40.00..50.00] ms
+blk_4k_write_lat                 vivid=    72.59 [71.43..91.88] us/op  | firecracker=    75.09 [71.58..79.12] us/op
+blk_4k_write_cpu                 vivid=    90.00 [80.00..100.00] ms     | firecracker=   100.00 [100.00..100.00] ms
+blk_4k_read_lat                  vivid=    73.37 [68.38..91.57] us/op  | firecracker=    72.11 [71.12..76.29] us/op
+blk_4k_read_cpu                  vivid=   100.00 [80.00..110.00] ms     | firecracker=    90.00 [90.00..100.00] ms
+pause_duration                   vivid=     0.16 [0.15..0.21] ms     | firecracker=     0.49 [0.42..0.54] ms
+snapshot_create                  vivid=   201.52 [198.51..279.73] ms     | firecracker=   294.85 [286.26..330.53] ms
+snapshot_state_bytes             vivid=    10978 [10978..10978] B      | firecracker=    14503 [14503..14505] B
+snapshot_ram_logical             vivid=268435456 [268435456..268435456] B      | firecracker=268435456 [268435456..268435456] B
+snapshot_ram_alloc               vivid=268439552 [268439552..268439552] B      | firecracker=268439552 [268439552..268439552] B
+warm_restore_call                vivid=     9.18 [6.32..10.67] ms     | firecracker=    10.27 [8.65..12.94] ms
+warm_restore_to_work             vivid=    20.13 [15.70..24.06] ms     | firecracker=    21.62 [21.12..30.31] ms
+warm_restore_post_pss            vivid=     9070 [8864..9128] KiB    | firecracker=    13452 [13336..13524] KiB
+warm_restore_post_rss            vivid=    11332 [11132..11388] KiB    | firecracker=    13460 [13344..13532] KiB
+warm_restore_rchar               vivid=    19371 [19363..19371] B      | firecracker=    15401 [15401..15403] B
+warm_restore_read_bytes          vivid=        0 [0..0] B      | firecracker=        0 [0..0] B
+warm_pre_residency               vivid=   100.00 [100.00..100.00] %      | firecracker=   100.00 [100.00..100.00] %
+cold_restore_call                vivid=    14.03 [12.27..14.91] ms     | firecracker=    19.07 [16.77..23.95] ms
+cold_restore_to_work             vivid=    49.38 [46.59..52.75] ms     | firecracker=    53.04 [49.27..57.86] ms
+cold_restore_post_pss            vivid=     9094 [8892..9130] KiB    | firecracker=    11544 [11480..11548] KiB
+cold_restore_post_rss            vivid=    11348 [11148..11380] KiB    | firecracker=    11552 [11488..11556] KiB
+cold_restore_rchar               vivid=    19371 [19371..19371] B      | firecracker=    15401 [15401..15403] B
+cold_restore_read_bytes          vivid= 61878272 [58433536..66789376] B      | firecracker= 67395584 [67149824..70107136] B
+cold_pre_residency               vivid=     0.00 [0.00..0.00] %      | firecracker=     0.00 [0.00..0.00] %
+
+=== VIVID NATIVE AGENT CHANNEL (init=/sbin/rvisor-vivid-agent on hvc1) ===
+agent_boot_to_hello              vivid_agent=    98.90 [94.89..126.82] ms
+agent_boot_to_first_exec         vivid_agent=   100.96 [96.63..129.22] ms
+agent_exec_latency_pooled        vivid_agent=    775.3 p95=1065.2 p99=2578.4 us
+agent_idle_pss                   vivid_agent=    28818 [28766..28890] KiB
+agent_idle_rss                   vivid_agent=    31144 [31080..31192] KiB
+=== EXT4 ROUND 2 ===
+    Finished `bench` profile [optimized] target(s) in 0.04s
+     Running benches/firecracker_compare.rs (target/release/build/rvisor-vivid/fee6f164ff9618dc/out/firecracker_compare-fee6f164ff9618dc)
+firecracker_compare: firecracker="Firecracker v1.18.0" trials=5 exec_iters=50 ram_mib=256 vcpus=1 scratch_mib=64 workdir_fs=ext4 clk_tck=100 loadavg_start="5.98 4.24 5.04 1/683 3052972"
+trial=0 arm=vivid       boot_exec=108.67ms exec_p50=749us idle_pss=28678KiB active_pss=57838KiB seq_w=1956.3MiB/s seq_r=7092.2MiB/s lat4k_w=71.2us lat4k_r=67.5us pause=0.13ms snap=193.58ms warm_res=22.94ms(res=100%) cold_res=51.14ms(res=0%,read=65192KiB)
+trial=0 arm=firecracker boot_exec=100.68ms exec_p50=1540us idle_pss=30228KiB active_pss=59372KiB seq_w=863.1MiB/s seq_r=2080.1MiB/s lat4k_w=73.2us lat4k_r=69.5us pause=0.39ms snap=302.47ms warm_res=24.07ms(res=100%) cold_res=50.31ms(res=0%,read=65816KiB)
+trial=0 arm=vivid_agent boot_exec=96.02ms boot_hello=94.04ms exec_p50=767us exec_p99=976us idle_pss=28820KiB
+trial=1 arm=vivid       boot_exec=101.30ms exec_p50=735us idle_pss=28710KiB active_pss=57866KiB seq_w=2048.9MiB/s seq_r=7170.9MiB/s lat4k_w=71.1us lat4k_r=68.1us pause=0.18ms snap=202.63ms warm_res=19.17ms(res=100%) cold_res=50.01ms(res=0%,read=65372KiB)
+trial=1 arm=firecracker boot_exec=103.13ms exec_p50=1559us idle_pss=30228KiB active_pss=59376KiB seq_w=897.8MiB/s seq_r=2075.8MiB/s lat4k_w=73.3us lat4k_r=71.7us pause=0.47ms snap=300.39ms warm_res=19.39ms(res=100%) cold_res=47.51ms(res=0%,read=65592KiB)
+trial=1 arm=vivid_agent boot_exec=95.88ms boot_hello=94.09ms exec_p50=779us exec_p99=1014us idle_pss=28739KiB
+trial=2 arm=vivid       boot_exec=104.82ms exec_p50=738us idle_pss=28700KiB active_pss=57852KiB seq_w=2059.1MiB/s seq_r=6923.4MiB/s lat4k_w=71.0us lat4k_r=67.8us pause=0.15ms snap=198.08ms warm_res=20.49ms(res=100%) cold_res=51.98ms(res=0%,read=65304KiB)
+trial=2 arm=firecracker boot_exec=97.07ms exec_p50=1558us idle_pss=30212KiB active_pss=59356KiB seq_w=815.4MiB/s seq_r=1962.0MiB/s lat4k_w=75.6us lat4k_r=76.9us pause=0.39ms snap=302.17ms warm_res=23.35ms(res=100%) cold_res=56.60ms(res=0%,read=65832KiB)
+trial=2 arm=vivid_agent boot_exec=107.62ms boot_hello=105.76ms exec_p50=794us exec_p99=1035us idle_pss=28696KiB
+trial=3 arm=vivid       boot_exec=104.21ms exec_p50=758us idle_pss=28666KiB active_pss=57826KiB seq_w=2024.9MiB/s seq_r=6572.9MiB/s lat4k_w=74.3us lat4k_r=70.7us pause=0.22ms snap=210.51ms warm_res=16.64ms(res=100%) cold_res=53.87ms(res=0%,read=65192KiB)
+trial=3 arm=firecracker boot_exec=99.43ms exec_p50=1579us idle_pss=30172KiB active_pss=59312KiB seq_w=793.1MiB/s seq_r=1894.2MiB/s lat4k_w=89.9us lat4k_r=84.7us pause=0.50ms snap=322.50ms warm_res=19.47ms(res=100%) cold_res=56.98ms(res=0%,read=65816KiB)
+trial=3 arm=vivid_agent boot_exec=95.61ms boot_hello=93.77ms exec_p50=773us exec_p99=978us idle_pss=28834KiB
+trial=4 arm=vivid       boot_exec=102.29ms exec_p50=732us idle_pss=28656KiB active_pss=57816KiB seq_w=1975.1MiB/s seq_r=6889.1MiB/s lat4k_w=73.9us lat4k_r=69.2us pause=0.14ms snap=197.41ms warm_res=23.61ms(res=100%) cold_res=93.54ms(res=0%,read=65192KiB)
+trial=4 arm=firecracker boot_exec=139.35ms exec_p50=1696us idle_pss=30172KiB active_pss=59328KiB seq_w=927.9MiB/s seq_r=2144.6MiB/s lat4k_w=74.4us lat4k_r=78.7us pause=0.53ms snap=290.36ms warm_res=21.69ms(res=100%) cold_res=52.22ms(res=0%,read=65832KiB)
+trial=4 arm=vivid_agent boot_exec=98.67ms boot_hello=96.89ms exec_p50=762us exec_p99=946us idle_pss=28775KiB
+
+=== SUMMARY (median [min..max] across 5 interleaved trials, loadavg_end="5.04 4.14 4.98 3/697 3055123") ===
+boot_to_ready                    vivid=    99.22 [96.69..104.04] ms     | firecracker=    91.64 [87.91..129.09] ms
+boot_to_first_exec               vivid=   104.21 [101.30..108.67] ms     | firecracker=   100.68 [97.07..139.35] ms
+exec_latency_pooled              vivid=    742.8 p95=883.3 p99=967.8 us     | firecracker=   1575.8 p95=1885.7 p99=2016.0 us
+exec_latency_trial_p50           vivid=   738.40 [732.33..758.25] us     | firecracker=  1558.92 [1539.56..1695.74] us
+idle_pss                         vivid=    28678 [28656..28710] KiB    | firecracker=    30212 [30172..30228] KiB
+idle_pss_anon                    vivid=      460 [460..460] KiB    | firecracker=    27448 [27408..27464] KiB
+idle_pss_file                    vivid=      596 [588..618] KiB    | firecracker=     2764 [2764..2764] KiB
+idle_pss_shmem                   vivid=    27608 [27600..27660] KiB    | firecracker=        0 [0..0] KiB
+idle_rss                         vivid=    31000 [30996..31056] KiB    | firecracker=    30220 [30180..30236] KiB
+active_pss_32m                   vivid=    57838 [57816..57866] KiB    | firecracker=    59356 [59312..59376] KiB
+active_pss_anon_32m              vivid=      460 [460..460] KiB    | firecracker=    56592 [56548..56612] KiB
+active_pss_shmem_32m             vivid=    56768 [56760..56816] KiB    | firecracker=        0 [0..0] KiB
+active_rss_32m                   vivid=    60160 [60156..60212] KiB    | firecracker=    59364 [59320..59384] KiB
+active_vm_hwm                    vivid=    60160 [60156..60212] KiB    | firecracker=    59364 [59320..59384] KiB
+blk_seq_write_64m                vivid=  2024.87 [1956.29..2059.14] MiB/s  | firecracker=   863.10 [793.08..927.94] MiB/s
+blk_seq_write_cpu                vivid=    20.00 [20.00..30.00] ms     | firecracker=   100.00 [90.00..110.00] ms
+blk_seq_read_64m                 vivid=  6923.41 [6572.87..7170.87] MiB/s  | firecracker=  2075.83 [1894.16..2144.63] MiB/s
+blk_seq_read_cpu                 vivid=    20.00 [10.00..30.00] ms     | firecracker=    50.00 [50.00..60.00] ms
+blk_4k_write_lat                 vivid=    71.20 [71.04..74.28] us/op  | firecracker=    74.39 [73.24..89.86] us/op
+blk_4k_write_cpu                 vivid=    80.00 [80.00..90.00] ms     | firecracker=   100.00 [90.00..110.00] ms
+blk_4k_read_lat                  vivid=    68.07 [67.50..70.69] us/op  | firecracker=    76.86 [69.54..84.73] us/op
+blk_4k_read_cpu                  vivid=    90.00 [80.00..90.00] ms     | firecracker=   100.00 [90.00..110.00] ms
+pause_duration                   vivid=     0.15 [0.13..0.22] ms     | firecracker=     0.47 [0.39..0.53] ms
+snapshot_create                  vivid=   198.08 [193.58..210.51] ms     | firecracker=   302.17 [290.36..322.50] ms
+snapshot_state_bytes             vivid=    10978 [10978..10978] B      | firecracker=    14503 [14503..14505] B
+snapshot_ram_logical             vivid=268435456 [268435456..268435456] B      | firecracker=268435456 [268435456..268435456] B
+snapshot_ram_alloc               vivid=268439552 [268439552..268439552] B      | firecracker=268439552 [268439552..268439552] B
+warm_restore_call                vivid=     9.57 [6.50..13.66] ms     | firecracker=    10.55 [7.67..12.76] ms
+warm_restore_to_work             vivid=    20.49 [16.64..23.61] ms     | firecracker=    21.69 [19.39..24.07] ms
+warm_restore_post_pss            vivid=     9009 [8908..9167] KiB    | firecracker=    13464 [13332..13640] KiB
+warm_restore_post_rss            vivid=    11288 [11208..11464] KiB    | firecracker=    13472 [13340..13648] KiB
+warm_restore_rchar               vivid=    19371 [19363..19371] B      | firecracker=    15401 [15401..15403] B
+warm_restore_read_bytes          vivid=        0 [0..0] B      | firecracker=        0 [0..0] B
+warm_pre_residency               vivid=   100.00 [100.00..100.00] %      | firecracker=   100.00 [100.00..100.00] %
+cold_restore_call                vivid=    14.51 [13.18..16.10] ms     | firecracker=    17.48 [16.73..20.69] ms
+cold_restore_to_work             vivid=    51.98 [50.01..93.54] ms     | firecracker=    52.22 [47.51..56.98] ms
+cold_restore_post_pss            vivid=     9061 [8917..9189] KiB    | firecracker=    11544 [11304..11596] KiB
+cold_restore_post_rss            vivid=    11344 [11224..11484] KiB    | firecracker=    11552 [11312..11604] KiB
+cold_restore_rchar               vivid=    19371 [19355..19379] B      | firecracker=    15401 [15401..15403] B
+cold_restore_read_bytes          vivid= 66756608 [66756608..66940928] B      | firecracker= 67395584 [67166208..67411968] B
+cold_pre_residency               vivid=     0.00 [0.00..0.00] %      | firecracker=     0.00 [0.00..0.00] %
+
+=== VIVID NATIVE AGENT CHANNEL (init=/sbin/rvisor-vivid-agent on hvc1) ===
+agent_boot_to_hello              vivid_agent=    94.09 [93.77..105.76] ms
+agent_boot_to_first_exec         vivid_agent=    96.02 [95.61..107.62] ms
+agent_exec_latency_pooled        vivid_agent=    774.7 p95=942.7 p99=1009.4 us
+agent_idle_pss                   vivid_agent=    28775 [28696..28834] KiB
+agent_idle_rss                   vivid_agent=    31124 [31040..31180] KiB
+=== EXT4 ROUND 3 ===
+firecracker_compare: firecracker="Firecracker v1.18.0" trials=5 exec_iters=50 ram_mib=256 vcpus=1 scratch_mib=64 workdir_fs=ext4 clk_tck=100 loadavg_start="5.04 4.14 4.98 2/697 3055146"
+    Finished `bench` profile [optimized] target(s) in 0.04s
+     Running benches/firecracker_compare.rs (target/release/build/rvisor-vivid/fee6f164ff9618dc/out/firecracker_compare-fee6f164ff9618dc)
+trial=0 arm=vivid       boot_exec=109.78ms exec_p50=740us idle_pss=28608KiB active_pss=57772KiB seq_w=1891.0MiB/s seq_r=6755.3MiB/s lat4k_w=77.0us lat4k_r=68.3us pause=0.28ms snap=214.15ms warm_res=20.20ms(res=100%) cold_res=48.13ms(res=0%,read=65208KiB)
+trial=0 arm=firecracker boot_exec=96.35ms exec_p50=1547us idle_pss=30224KiB active_pss=59380KiB seq_w=871.1MiB/s seq_r=2092.1MiB/s lat4k_w=73.4us lat4k_r=70.7us pause=0.48ms snap=349.96ms warm_res=22.32ms(res=100%) cold_res=56.11ms(res=0%,read=65832KiB)
+trial=0 arm=vivid_agent boot_exec=102.98ms boot_hello=101.13ms exec_p50=772us exec_p99=1069us idle_pss=28916KiB
+trial=1 arm=vivid       boot_exec=105.54ms exec_p50=725us idle_pss=28571KiB active_pss=57708KiB seq_w=535.1MiB/s seq_r=2361.4MiB/s lat4k_w=186.5us lat4k_r=101.1us pause=0.17ms snap=225.95ms warm_res=19.93ms(res=100%) cold_res=54.50ms(res=0%,read=65224KiB)
+trial=1 arm=firecracker boot_exec=99.65ms exec_p50=1569us idle_pss=30172KiB active_pss=59316KiB seq_w=861.7MiB/s seq_r=2049.6MiB/s lat4k_w=73.7us lat4k_r=70.3us pause=0.54ms snap=304.34ms warm_res=21.50ms(res=100%) cold_res=57.64ms(res=0%,read=68464KiB)
+trial=1 arm=vivid_agent boot_exec=103.18ms boot_hello=101.45ms exec_p50=767us exec_p99=972us idle_pss=28772KiB
+trial=2 arm=vivid       boot_exec=104.69ms exec_p50=767us idle_pss=28658KiB active_pss=57810KiB seq_w=2119.1MiB/s seq_r=7350.4MiB/s lat4k_w=70.8us lat4k_r=68.0us pause=0.14ms snap=195.64ms warm_res=19.34ms(res=100%) cold_res=47.78ms(res=0%,read=65272KiB)
+trial=2 arm=firecracker boot_exec=101.10ms exec_p50=1576us idle_pss=30224KiB active_pss=59372KiB seq_w=877.9MiB/s seq_r=2092.7MiB/s lat4k_w=73.2us lat4k_r=73.9us pause=0.66ms snap=320.56ms warm_res=23.99ms(res=100%) cold_res=56.19ms(res=0%,read=68448KiB)
+trial=2 arm=vivid_agent boot_exec=103.60ms boot_hello=101.74ms exec_p50=774us exec_p99=1064us idle_pss=28723KiB
+trial=3 arm=vivid       boot_exec=104.38ms exec_p50=733us idle_pss=28659KiB active_pss=57807KiB seq_w=2036.7MiB/s seq_r=6838.3MiB/s lat4k_w=73.1us lat4k_r=69.2us pause=0.28ms snap=193.29ms warm_res=16.78ms(res=100%) cold_res=48.15ms(res=0%,read=60428KiB)
+trial=3 arm=firecracker boot_exec=94.80ms exec_p50=1544us idle_pss=30224KiB active_pss=59380KiB seq_w=915.2MiB/s seq_r=2112.9MiB/s lat4k_w=74.3us lat4k_r=71.4us pause=0.45ms snap=295.04ms warm_res=23.23ms(res=100%) cold_res=49.61ms(res=0%,read=65816KiB)
+trial=3 arm=vivid_agent boot_exec=96.02ms boot_hello=94.11ms exec_p50=755us exec_p99=1036us idle_pss=28767KiB
+trial=4 arm=vivid       boot_exec=104.92ms exec_p50=739us idle_pss=28645KiB active_pss=57801KiB seq_w=2081.4MiB/s seq_r=7026.8MiB/s lat4k_w=68.8us lat4k_r=66.0us pause=0.13ms snap=197.50ms warm_res=22.27ms(res=100%) cold_res=49.26ms(res=0%,read=57128KiB)
+trial=4 arm=firecracker boot_exec=115.08ms exec_p50=1538us idle_pss=30224KiB active_pss=59368KiB seq_w=888.3MiB/s seq_r=2050.6MiB/s lat4k_w=74.1us lat4k_r=71.2us pause=0.44ms snap=309.67ms warm_res=23.08ms(res=100%) cold_res=51.96ms(res=0%,read=65816KiB)
+trial=4 arm=vivid_agent boot_exec=95.88ms boot_hello=94.07ms exec_p50=773us exec_p99=945us idle_pss=28763KiB
+
+=== SUMMARY (median [min..max] across 5 interleaved trials, loadavg_end="4.13 4.00 4.91 2/747 3059247") ===
+boot_to_ready                    vivid=   100.19 [99.47..105.03] ms     | firecracker=    87.53 [85.77..91.98] ms
+boot_to_first_exec               vivid=   104.92 [104.38..109.78] ms     | firecracker=    99.65 [94.80..115.08] ms
+exec_latency_pooled              vivid=    737.7 p95=861.7 p99=892.0 us     | firecracker=   1555.2 p95=1654.1 p99=1975.2 us
+exec_latency_trial_p50           vivid=   739.26 [725.50..767.29] us     | firecracker=  1547.24 [1538.02..1576.13] us
+idle_pss                         vivid=    28645 [28571..28659] KiB    | firecracker=    30224 [30172..30224] KiB
+idle_pss_anon                    vivid=      460 [460..460] KiB    | firecracker=    27460 [27408..27460] KiB
+idle_pss_file                    vivid=      590 [585..624] KiB    | firecracker=     2764 [2764..2764] KiB
+idle_pss_shmem                   vivid=    27600 [27524..27608] KiB    | firecracker=        0 [0..0] KiB
+idle_rss                         vivid=    31000 [30924..31008] KiB    | firecracker=    30232 [30180..30232] KiB
+active_pss_32m                   vivid=    57801 [57708..57810] KiB    | firecracker=    59372 [59316..59380] KiB
+active_pss_anon_32m              vivid=      460 [460..460] KiB    | firecracker=    56608 [56552..56616] KiB
+active_pss_shmem_32m             vivid=    56756 [56680..56760] KiB    | firecracker=        0 [0..0] KiB
+active_rss_32m                   vivid=    60156 [60080..60156] KiB    | firecracker=    59380 [59324..59388] KiB
+active_vm_hwm                    vivid=    60156 [60080..60156] KiB    | firecracker=    59380 [59324..59388] KiB
+blk_seq_write_64m                vivid=  2036.72 [535.11..2119.14] MiB/s  | firecracker=   877.94 [861.67..915.23] MiB/s
+blk_seq_write_cpu                vivid=    20.00 [10.00..70.00] ms     | firecracker=   100.00 [90.00..100.00] ms
+blk_seq_read_64m                 vivid=  6838.34 [2361.36..7350.41] MiB/s  | firecracker=  2092.12 [2049.64..2112.91] MiB/s
+blk_seq_read_cpu                 vivid=    20.00 [20.00..30.00] ms     | firecracker=    60.00 [50.00..70.00] ms
+blk_4k_write_lat                 vivid=    73.11 [68.76..186.46] us/op  | firecracker=    73.69 [73.18..74.33] us/op
+blk_4k_write_cpu                 vivid=    90.00 [80.00..150.00] ms     | firecracker=    90.00 [80.00..100.00] ms
+blk_4k_read_lat                  vivid=    68.29 [66.04..101.06] us/op  | firecracker=    71.22 [70.27..73.88] us/op
+blk_4k_read_cpu                  vivid=    80.00 [80.00..110.00] ms     | firecracker=    90.00 [80.00..100.00] ms
+pause_duration                   vivid=     0.17 [0.13..0.28] ms     | firecracker=     0.48 [0.44..0.66] ms
+snapshot_create                  vivid=   197.50 [193.29..225.95] ms     | firecracker=   309.67 [295.04..349.96] ms
+snapshot_state_bytes             vivid=    10978 [10978..10978] B      | firecracker=    14503 [14503..14505] B
+snapshot_ram_logical             vivid=268435456 [268435456..268435456] B      | firecracker=268435456 [268435456..268435456] B
+snapshot_ram_alloc               vivid=268439552 [268439552..268439552] B      | firecracker=268439552 [268439552..268439552] B
+warm_restore_call                vivid=    10.09 [7.46..12.95] ms     | firecracker=    11.68 [9.81..12.05] ms
+warm_restore_to_work             vivid=    19.93 [16.78..22.27] ms     | firecracker=    23.08 [21.50..23.99] ms
+warm_restore_post_pss            vivid=     9102 [8760..9261] KiB    | firecracker=    13520 [13460..13528] KiB
+warm_restore_post_rss            vivid=    11352 [11048..11508] KiB    | firecracker=    13528 [13468..13536] KiB
+warm_restore_rchar               vivid=    19363 [19363..19371] B      | firecracker=    15401 [15401..15403] B
+warm_restore_read_bytes          vivid=        0 [0..0] B      | firecracker=        0 [0..0] B
+warm_pre_residency               vivid=   100.00 [100.00..100.00] %      | firecracker=   100.00 [100.00..100.00] %
+cold_restore_call                vivid=    15.29 [12.27..16.58] ms     | firecracker=    19.00 [16.20..21.71] ms
+cold_restore_to_work             vivid=    48.15 [47.78..54.50] ms     | firecracker=    56.11 [49.61..57.64] ms
+cold_restore_post_pss            vivid=     9050 [8899..9201] KiB    | firecracker=    11532 [11432..11624] KiB
+cold_restore_post_rss            vivid=    11328 [11188..11456] KiB    | firecracker=    11540 [11440..11632] KiB
+cold_restore_rchar               vivid=    19371 [19363..19371] B      | firecracker=    15401 [15401..15403] B
+cold_restore_read_bytes          vivid= 66772992 [58499072..66838528] B      | firecracker= 67411968 [67395584..70107136] B
+cold_pre_residency               vivid=     0.00 [0.00..0.00] %      | firecracker=     0.00 [0.00..0.00] %
+
+=== VIVID NATIVE AGENT CHANNEL (init=/sbin/rvisor-vivid-agent on hvc1) ===
+agent_boot_to_hello              vivid_agent=   101.13 [94.07..101.74] ms
+agent_boot_to_first_exec         vivid_agent=   102.98 [95.88..103.60] ms
+agent_exec_latency_pooled        vivid_agent=    769.4 p95=940.2 p99=1036.2 us
+agent_idle_pss                   vivid_agent=    28767 [28723..28916] KiB
+agent_idle_rss                   vivid_agent=    31116 [31080..31268] KiB
+=== TMPFS (/dev/shm) ROUND 1 ===
+    Finished `bench` profile [optimized] target(s) in 0.03s
+     Running benches/firecracker_compare.rs (target/release/build/rvisor-vivid/fee6f164ff9618dc/out/firecracker_compare-fee6f164ff9618dc)
+firecracker_compare: firecracker="Firecracker v1.18.0" trials=5 exec_iters=50 ram_mib=256 vcpus=1 scratch_mib=64 workdir_fs=tmpfs clk_tck=100 loadavg_start="4.13 4.00 4.91 1/747 3059263"
+trial=0 arm=vivid       boot_exec=92.62ms exec_p50=746us idle_pss=28737KiB active_pss=57896KiB seq_w=1916.2MiB/s seq_r=3247.6MiB/s lat4k_w=72.2us lat4k_r=69.2us pause=0.13ms snap=212.42ms warm_res=18.11ms(res=100%) cold_res=22.65ms(res=100%,read=0KiB)
+trial=0 arm=firecracker boot_exec=98.30ms exec_p50=1565us idle_pss=30188KiB active_pss=59332KiB seq_w=1033.0MiB/s seq_r=1803.4MiB/s lat4k_w=79.2us lat4k_r=72.4us pause=0.50ms snap=184.57ms warm_res=21.49ms(res=100%) cold_res=19.46ms(res=100%,read=0KiB)
+trial=0 arm=vivid_agent boot_exec=92.79ms boot_hello=90.91ms exec_p50=784us exec_p99=949us idle_pss=28769KiB
+trial=1 arm=vivid       boot_exec=95.52ms exec_p50=750us idle_pss=28677KiB active_pss=57834KiB seq_w=1824.7MiB/s seq_r=3014.2MiB/s lat4k_w=72.5us lat4k_r=79.7us pause=0.13ms snap=219.23ms warm_res=17.62ms(res=100%) cold_res=17.24ms(res=100%,read=0KiB)
+trial=1 arm=firecracker boot_exec=99.56ms exec_p50=1590us idle_pss=30184KiB active_pss=59332KiB seq_w=1156.1MiB/s seq_r=1852.9MiB/s lat4k_w=75.4us lat4k_r=72.1us pause=0.43ms snap=162.81ms warm_res=18.47ms(res=100%) cold_res=20.69ms(res=100%,read=0KiB)
+trial=1 arm=vivid_agent boot_exec=90.28ms boot_hello=88.31ms exec_p50=778us exec_p99=1128us idle_pss=28767KiB
+trial=2 arm=vivid       boot_exec=100.09ms exec_p50=747us idle_pss=28677KiB active_pss=57835KiB seq_w=1492.2MiB/s seq_r=2746.0MiB/s lat4k_w=92.4us lat4k_r=83.9us pause=0.25ms snap=209.13ms warm_res=16.65ms(res=100%) cold_res=16.68ms(res=100%,read=0KiB)
+trial=2 arm=firecracker boot_exec=103.30ms exec_p50=1605us idle_pss=30184KiB active_pss=59340KiB seq_w=494.6MiB/s seq_r=534.5MiB/s lat4k_w=77.7us lat4k_r=71.5us pause=4.18ms snap=257.99ms warm_res=19.82ms(res=100%) cold_res=20.77ms(res=100%,read=0KiB)
+trial=2 arm=vivid_agent boot_exec=93.79ms boot_hello=91.91ms exec_p50=784us exec_p99=1020us idle_pss=28731KiB
+trial=3 arm=vivid       boot_exec=99.26ms exec_p50=797us idle_pss=28734KiB active_pss=57878KiB seq_w=1029.7MiB/s seq_r=2785.4MiB/s lat4k_w=59.0us lat4k_r=65.1us pause=0.09ms snap=328.00ms warm_res=23.20ms(res=100%) cold_res=21.96ms(res=100%,read=0KiB)
+trial=3 arm=firecracker boot_exec=102.08ms exec_p50=1600us idle_pss=30172KiB active_pss=59316KiB seq_w=1043.8MiB/s seq_r=1793.8MiB/s lat4k_w=81.6us lat4k_r=85.2us pause=0.48ms snap=155.52ms warm_res=19.44ms(res=100%) cold_res=20.44ms(res=100%,read=0KiB)
+trial=3 arm=vivid_agent boot_exec=94.28ms boot_hello=92.39ms exec_p50=833us exec_p99=1100us idle_pss=28870KiB
+trial=4 arm=vivid       boot_exec=99.28ms exec_p50=744us idle_pss=28673KiB active_pss=57825KiB seq_w=1906.6MiB/s seq_r=3006.2MiB/s lat4k_w=72.4us lat4k_r=69.8us pause=0.21ms snap=202.10ms warm_res=18.77ms(res=100%) cold_res=19.64ms(res=100%,read=0KiB)
+trial=4 arm=firecracker boot_exec=101.23ms exec_p50=1556us idle_pss=30208KiB active_pss=59348KiB seq_w=716.8MiB/s seq_r=1108.1MiB/s lat4k_w=90.9us lat4k_r=103.2us pause=0.56ms snap=187.36ms warm_res=22.07ms(res=100%) cold_res=20.65ms(res=100%,read=0KiB)
+trial=4 arm=vivid_agent boot_exec=91.23ms boot_hello=89.34ms exec_p50=776us exec_p99=1024us idle_pss=28729KiB
+
+=== SUMMARY (median [min..max] across 5 interleaved trials, loadavg_end="5.12 4.24 4.97 10/1112 3068242") ===
+boot_to_ready                    vivid=    94.01 [87.67..94.94] ms     | firecracker=    91.86 [89.01..93.83] ms
+boot_to_first_exec               vivid=    99.26 [92.62..100.09] ms     | firecracker=   101.23 [98.30..103.30] ms
+exec_latency_pooled              vivid=    753.5 p95=893.1 p99=955.0 us     | firecracker=   1583.3 p95=1724.3 p99=2050.2 us
+exec_latency_trial_p50           vivid=   747.46 [744.20..797.17] us     | firecracker=  1589.82 [1556.24..1604.58] us
+idle_pss                         vivid=    28677 [28673..28737] KiB    | firecracker=    30184 [30172..30208] KiB
+idle_pss_anon                    vivid=      460 [460..460] KiB    | firecracker=    27420 [27408..27444] KiB
+idle_pss_file                    vivid=      625 [609..677] KiB    | firecracker=     2764 [2764..2764] KiB
+idle_pss_shmem                   vivid=    27600 [27592..27608] KiB    | firecracker=        0 [0..0] KiB
+idle_rss                         vivid=    31004 [30992..31064] KiB    | firecracker=    30192 [30180..30216] KiB
+active_pss_32m                   vivid=    57835 [57825..57896] KiB    | firecracker=    59332 [59316..59348] KiB
+active_pss_anon_32m              vivid=      460 [460..460] KiB    | firecracker=    56568 [56552..56584] KiB
+active_pss_shmem_32m             vivid=    56756 [56752..56764] KiB    | firecracker=        0 [0..0] KiB
+active_rss_32m                   vivid=    60160 [60152..60224] KiB    | firecracker=    59340 [59324..59356] KiB
+active_vm_hwm                    vivid=    60160 [60152..60224] KiB    | firecracker=    59340 [59324..59356] KiB
+blk_seq_write_64m                vivid=  1824.71 [1029.70..1916.17] MiB/s  | firecracker=  1032.99 [494.55..1156.09] MiB/s
+blk_seq_write_cpu                vivid=    40.00 [30.00..50.00] ms     | firecracker=   100.00 [100.00..120.00] ms
+blk_seq_read_64m                 vivid=  3006.25 [2745.96..3247.58] MiB/s  | firecracker=  1793.82 [534.45..1852.92] MiB/s
+blk_seq_read_cpu                 vivid=    20.00 [20.00..30.00] ms     | firecracker=    60.00 [50.00..120.00] ms
+blk_4k_write_lat                 vivid=    72.38 [59.01..92.35] us/op  | firecracker=    79.18 [75.37..90.92] us/op
+blk_4k_write_cpu                 vivid=    90.00 [60.00..110.00] ms     | firecracker=   100.00 [80.00..110.00] ms
+blk_4k_read_lat                  vivid=    69.77 [65.12..83.94] us/op  | firecracker=    72.36 [71.45..103.23] us/op
+blk_4k_read_cpu                  vivid=    90.00 [60.00..110.00] ms     | firecracker=   100.00 [70.00..130.00] ms
+pause_duration                   vivid=     0.13 [0.09..0.25] ms     | firecracker=     0.50 [0.43..4.18] ms
+snapshot_create                  vivid=   212.42 [202.10..328.00] ms     | firecracker=   184.57 [155.52..257.99] ms
+snapshot_state_bytes             vivid=    10978 [10978..10978] B      | firecracker=    14511 [14511..14513] B
+snapshot_ram_logical             vivid=268435456 [268435456..268435456] B      | firecracker=268435456 [268435456..268435456] B
+snapshot_ram_alloc               vivid=268435456 [268435456..268435456] B      | firecracker=268435456 [268435456..268435456] B
+warm_restore_call                vivid=     8.26 [6.76..12.15] ms     | firecracker=     7.71 [7.02..10.35] ms
+warm_restore_to_work             vivid=    18.11 [16.65..23.20] ms     | firecracker=    19.82 [18.47..22.07] ms
+warm_restore_post_pss            vivid=     8980 [8780..9124] KiB    | firecracker=    11428 [11304..11592] KiB
+warm_restore_post_rss            vivid=    11224 [11024..11392] KiB    | firecracker=    11436 [11312..11600] KiB
+warm_restore_rchar               vivid=    19371 [19363..19387] B      | firecracker=    15409 [15409..15411] B
+warm_restore_read_bytes          vivid=        0 [0..0] B      | firecracker=        0 [0..0] B
+warm_pre_residency               vivid=   100.00 [100.00..100.00] %      | firecracker=   100.00 [100.00..100.00] %
+cold_restore_call                vivid=     9.54 [6.48..12.56] ms     | firecracker=     8.82 [8.33..9.31] ms
+cold_restore_to_work             vivid=    19.64 [16.68..22.65] ms     | firecracker=    20.65 [19.46..20.77] ms
+cold_restore_post_pss            vivid=     8970 [8860..9088] KiB    | firecracker=    11424 [11236..11524] KiB
+cold_restore_post_rss            vivid=    11228 [11108..11332] KiB    | firecracker=    11432 [11244..11532] KiB
+cold_restore_rchar               vivid=    19371 [19363..19387] B      | firecracker=    15409 [15409..15411] B
+cold_restore_read_bytes          vivid=        0 [0..0] B      | firecracker=        0 [0..0] B
+cold_pre_residency               vivid=   100.00 [100.00..100.00] %      | firecracker=   100.00 [100.00..100.00] %
+
+=== VIVID NATIVE AGENT CHANNEL (init=/sbin/rvisor-vivid-agent on hvc1) ===
+agent_boot_to_hello              vivid_agent=    90.91 [88.31..92.39] ms
+agent_boot_to_first_exec         vivid_agent=    92.79 [90.28..94.28] ms
+agent_exec_latency_pooled        vivid_agent=    784.5 p95=1000.0 p99=1042.3 us
+agent_idle_pss                   vivid_agent=    28767 [28729..28870] KiB
+agent_idle_rss                   vivid_agent=    31076 [31040..31192] KiB
+=== ALL SITTINGS COMPLETE ===
+```
+
+</details>
