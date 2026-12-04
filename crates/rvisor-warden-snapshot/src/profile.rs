@@ -27,7 +27,7 @@ use crate::extent_tree::{ExtentBacking, ExtentTreeReader};
 /// Binary magic header distinguishing multi-object warden [`BlobProfile`] payloads inside
 /// [`IndexKind::WorkingSetList`] envelopes (`"RVWP"`), distinct from
 /// `rvisor_worker_pager::BLOB_PROFILE_MAGIC` (`"RVBP"`).
-pub const BLOB_PROFILE_MAGIC: [u8; 4] = *b"RVWP";
+pub const BLOB_PROFILE_MAGIC: [u8; 4] = rvisor_protocol::magic::WARDEN_BLOB_PROFILE_MAGIC;
 
 /// Current wire version for [`BlobProfile`] payloads.
 pub const BLOB_PROFILE_VERSION: u16 = 1;

@@ -32,7 +32,7 @@ pub use writer::{ExtentTreeWriteStats, ExtentTreeWriter};
 
 /// Binary magic header for a multi-object warden [`ExtentTreeNode`] payload (`"RVWT"`),
 /// distinct from `rvisor_blob::EXTENT_TREE_MAGIC` (`"RVET"`).
-pub const EXTENT_TREE_MAGIC: [u8; 4] = *b"RVWT";
+pub const EXTENT_TREE_MAGIC: [u8; 4] = rvisor_protocol::magic::WARDEN_EXTENT_TREE_MAGIC;
 
 /// Wire version for the current extent-tree node layout.
 pub const EXTENT_TREE_VERSION: u16 = 2;

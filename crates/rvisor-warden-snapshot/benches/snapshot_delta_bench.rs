@@ -35,8 +35,6 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
@@ -312,25 +310,11 @@ impl Platform for BenchPlatform {
     }
 }
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-snap-bench-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-snap-bench-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 define_plain! {
@@ -542,9 +526,9 @@ fn run_depth_restore_bench(use_local_dir: bool) {
     } else {
         "MemoryStore"
     };
-    let _tmp = use_local_dir.then(|| TempDirGuard::new("depth-restore"));
+    let _tmp = use_local_dir.then(|| temp_dir("depth-restore"));
     let store: Arc<dyn BlobStore> = match &_tmp {
-        Some(dir) => Arc::new(LocalDirStore::open(&dir.0).unwrap()),
+        Some(dir) => Arc::new(LocalDirStore::open(dir.path()).unwrap()),
         None => Arc::new(MemoryStore::new()),
     };
 
@@ -1472,9 +1456,9 @@ fn run_shared_anon_case(
     let density = if sparse { "sparse" } else { "dense " };
     let label = format!("{size_mib:>4} MiB {density} {}", kind.label());
 
-    let _tmp = TempDirGuard::new("shared-anon");
+    let _tmp = temp_dir("shared-anon");
     let counting = Arc::new(CountingBlobStore::new(
-        LocalDirStore::open(&_tmp.0).unwrap(),
+        LocalDirStore::open(_tmp.path()).unwrap(),
     ));
     let store: Arc<dyn BlobStore> = counting.clone();
 
@@ -1755,9 +1739,9 @@ fn run_shared_anon_never_restored_delta(
     let live_label = format!("{size_mib:>4} MiB {density} shared-anon (live)");
     let stop_label = format!("{size_mib:>4} MiB {density} shared-anon (stop)");
 
-    let _tmp = TempDirGuard::new("shared-anon-live");
+    let _tmp = temp_dir("shared-anon-live");
     let counting = Arc::new(CountingBlobStore::new(
-        LocalDirStore::open(&_tmp.0).unwrap(),
+        LocalDirStore::open(_tmp.path()).unwrap(),
     ));
     let store: Arc<dyn BlobStore> = counting.clone();
 

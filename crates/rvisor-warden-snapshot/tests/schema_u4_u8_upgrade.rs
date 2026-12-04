@@ -6,8 +6,6 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -434,30 +432,6 @@ impl BlobStore for TrackingBlobStore {
 
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         self.inner.list(class)
-    }
-}
-
-/// Unique RAII-cleaned temporary directory (shared-machine test isolation).
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-schema-u4-u8-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self { path: dir }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -1185,8 +1159,11 @@ fn u8_offline_zero_copy_template_upgrade_multi_space_end_to_end() {
 #[test]
 fn u8_offline_template_upgrade_folds_delta_layers_on_local_dir_store() {
     let _h = test_host();
-    let tmp = TempDirGuard::new("delta-upgrade");
-    let dir_store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.path).unwrap());
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-schema-u4-u8-delta-upgrade-")
+        .tempdir()
+        .expect("create temp dir");
+    let dir_store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.path()).unwrap());
     let tracking = Arc::new(TrackingBlobStore::new(Arc::clone(&dir_store)));
     let store: Arc<dyn BlobStore> = tracking.clone();
 

@@ -3,7 +3,7 @@
 mod snapshot_common;
 
 use rvisor_blob::{BlobId, BlobStore, MemoryStore};
-use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_core::Prot;
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{MmConfig, MmManager};
@@ -1006,4 +1006,284 @@ fn warm_bulk_map_resume_clone_cow_sparse_and_subsequent_delta() {
         mm3.destroy_file_content(&reg3, fc).unwrap();
     }
     assert_eq!(pool3.live_frames(), 1);
+}
+
+#[test]
+fn mid_restore_cleanup_rollback_on_missing_extent_blob_leaks_zero_resources() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let stw = StopTheWorldCoordinator::new();
+    let clk = ClockRebase::new();
+    let sr = SchemaRegistry::new();
+
+    // Build a multi-space, multi-VMA sandbox with a regular FileContent, two
+    // MAP_SHARED|MAP_ANONYMOUS regions, and private anonymous VMAs.
+    let pool1 = Arc::new(ExtentPool::new());
+    let plat1 = MockPlatform::new();
+    let q1 = QuiescenceDomain::new();
+    let ts1 = TableSet::new(Arc::clone(&q1));
+    let tasks1 = TaskTables::new(Arc::clone(&q1)).unwrap();
+    let mm1 = MmManager::new(&ts1, Arc::clone(&pool1), plat1, MmConfig::default()).unwrap();
+    let reg1 = q1.register();
+
+    let fc1 = mm1
+        .create_file_content_from_bytes(&reg1, &page_pattern(10, 0))
+        .unwrap();
+
+    let as1 = mm1.create_address_space(&reg1).unwrap();
+    let va_shared1 = 0x2000_0000u64;
+    let va_priv1 = 0x2100_0000u64;
+    mm1.mmap_anonymous(
+        &reg1,
+        as1,
+        va_shared1,
+        2 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm1.copy_out(as1, va_shared1, &page_pattern(20, 0)).unwrap();
+    mm1.copy_out(as1, va_shared1 + PAGE_SIZE_U64, &page_pattern(20, 1))
+        .unwrap();
+
+    mm1.mmap_anonymous(
+        &reg1,
+        as1,
+        va_priv1,
+        2 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm1.copy_out(as1, va_priv1, &page_pattern(30, 0)).unwrap();
+    mm1.copy_out(as1, va_priv1 + PAGE_SIZE_U64, &page_pattern(30, 1))
+        .unwrap();
+
+    let as2 = mm1.create_address_space(&reg1).unwrap();
+    let va_priv2 = 0x2200_0000u64;
+    let va_img = 0x2300_0000u64;
+    let va_shared2 = 0x2400_0000u64;
+    mm1.mmap_anonymous(
+        &reg1,
+        as2,
+        va_priv2,
+        2 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm1.copy_out(as2, va_priv2, &page_pattern(40, 0)).unwrap();
+    mm1.copy_out(as2, va_priv2 + PAGE_SIZE_U64, &page_pattern(40, 1))
+        .unwrap();
+
+    mm1.mmap_anonymous(
+        &reg1,
+        as2,
+        va_img,
+        2 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm1.copy_out(as2, va_img, &page_pattern(50, 0)).unwrap();
+    mm1.copy_out(as2, va_img + PAGE_SIZE_U64, &page_pattern(50, 1))
+        .unwrap();
+
+    mm1.mmap_anonymous(
+        &reg1,
+        as2,
+        va_shared2,
+        2 * PAGE_SIZE_U64,
+        rw_prot(),
+        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm1.copy_out(as2, va_shared2, &page_pattern(60, 0)).unwrap();
+    mm1.copy_out(as2, va_shared2 + PAGE_SIZE_U64, &page_pattern(60, 1))
+        .unwrap();
+
+    // Use PAGE_SIZE blob_cap so every distinct page lands in its own data blob.
+    let mut cap_opts = CaptureOptions::durable_full(JobId::new(11, 1), HostArch::Arm64);
+    cap_opts.parts = SnapshotParts::MEMORY;
+    cap_opts.blob_cap = PAGE_SIZE;
+    let spaces = [(1u64, as1), (2u64, as2)];
+    let files = [(1u64, fc1)];
+    let empty_sources: [&dyn rvisor_warden_snapshot::SnapshotTableSource; 0] = [];
+    let cap_in = CaptureInput {
+        tasks: &tasks1,
+        stw: &stw,
+        quiescence: &q1,
+        clock_rebase: Some(&clk),
+        mm: Some(&mm1),
+        address_spaces: &spaces,
+        file_contents: &files,
+        tables: &empty_sources,
+        secrets_provider: None,
+    };
+    let mut lineage = SnapshotLineage::new();
+    let snap =
+        SnapshotEngine::capture_snapshot(&cap_in, &store, cap_opts, &mut lineage, |_| {}).unwrap();
+    let tree_root = snap.manifest.memory_tree_root.unwrap();
+    let tree = rvisor_warden_snapshot::ExtentTreeReader::new(Arc::clone(&store), tree_root);
+
+    // Prepare a clean target MmManager.
+    let pool2 = Arc::new(ExtentPool::new());
+    let plat2 = MockPlatform::new();
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let mm2 = MmManager::new(&ts2, Arc::clone(&pool2), plat2, MmConfig::default()).unwrap();
+    let reg2 = q2.register();
+    assert_eq!(pool2.live_frames(), 1, "baseline shared trampoline frame");
+
+    // Case 1: Fail mid-memory_spaces loop on Space 2's second VMA (`va_img`)
+    // AFTER `fc1`, both shared-anon extents, Space 1 (with warm bulk-mapped
+    // private VMA + shared-anon VMA), and Space 2's first VMA are already
+    // allocated and mapped.
+    let mut bad_manifest = snap.manifest.clone();
+    let (dummy_fs_blob, _) = store.put_data(b"dummy-rvim-root").unwrap();
+    bad_manifest.parts = SnapshotParts::FS_AND_MEMORY;
+    bad_manifest.fs_roots.push(FsRootRef {
+        mount_path: "/".into(),
+        fs_kind: rvisor_warden_snapshot::RVIM_FS_KIND.into(),
+        root_blob: dummy_fs_blob,
+        lease_epoch: 0,
+    });
+    let space2_oid = address_space_object_id(2);
+    let vma_img = bad_manifest
+        .memory_spaces
+        .iter_mut()
+        .find(|s| s.object_id == space2_oid)
+        .unwrap()
+        .vmas
+        .iter_mut()
+        .find(|v| v.start == va_img)
+        .unwrap();
+    vma_img.file_object_id = Some(rvisor_warden_snapshot::extent_tree::OBJECT_NS_IMAGE_FILE | 7);
+    let (bad_manifest_id, _) = bad_manifest.commit(store.as_ref()).unwrap();
+
+    let img_entries = tree
+        .lookup_range(space2_oid, va_img / PAGE_SIZE_U64, 2)
+        .unwrap();
+    let img_blob_id = match img_entries[0].backing {
+        rvisor_warden_snapshot::ExtentBacking::Blob { blob_id, .. } => blob_id,
+        other => panic!("expected Blob backing for va_img, got {other:?}"),
+    };
+    assert!(
+        store.delete(&img_blob_id, None).unwrap(),
+        "delete va_img data blob"
+    );
+
+    let img_fc = mm2
+        .create_file_content_with_size(&reg2, 2 * PAGE_SIZE_U64)
+        .unwrap();
+    let mut r_opts = RestoreOptions::resume(1);
+    r_opts.preload_profile = Some(BlobProfile::from_ranges(
+        "rollback-warm",
+        vec![LogicalPageRange::new(
+            address_space_object_id(1),
+            va_priv1 / PAGE_SIZE_U64,
+            1,
+        )],
+    ));
+    r_opts.bulk_map_preloaded = true;
+    let mut empty_targets: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut r_in = RestoreInput {
+        schema_registry: &sr,
+        clock_rebase: &clk,
+        tasks: Some(&tasks2),
+        mm: Some(&mm2),
+        thread: Some(&reg2),
+        deferred: None,
+        tables: &mut empty_targets,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let err = match SnapshotEngine::restore_with_image_files(
+        &store,
+        &bad_manifest_id,
+        bad_manifest,
+        r_opts,
+        &mut r_in,
+        |ino, f| {
+            assert_eq!(ino, 7);
+            f(img_fc)
+        },
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("restore must fail when Space 2 VMA data blob is missing"),
+    };
+    assert!(
+        matches!(err, SnapshotError::Blob(_)),
+        "expected SnapshotError::Blob, got {err:?}"
+    );
+    mm2.destroy_file_content(&reg2, img_fc).unwrap();
+    assert_eq!(
+        mm2.as_table().stats().live_rows,
+        0,
+        "RestoreMmCleanupGuard must leave zero leaked address spaces"
+    );
+    assert_eq!(
+        mm2.file_content_table().stats().live_rows,
+        0,
+        "RestoreMmCleanupGuard must leave zero leaked FileContents"
+    );
+    assert_eq!(
+        mm2.mapping_table().stats().live_rows,
+        0,
+        "RestoreMmCleanupGuard must leave zero leaked mappings"
+    );
+    assert_eq!(
+        pool2.live_frames(),
+        1,
+        "RestoreMmCleanupGuard + SharedSliceReleaseGuard must leave zero leaked frames"
+    );
+
+    // Case 2: Fail mid-file_contents loop when the second shared-anon object's
+    // data blob is missing AFTER `fc1` and the first shared-anon slice are
+    // already allocated.
+    let shared_oids: Vec<u64> = snap
+        .manifest
+        .file_contents
+        .iter()
+        .map(|fc| fc.object_id)
+        .filter(|&oid| rvisor_warden_snapshot::is_shared_anon_object_id(oid))
+        .collect();
+    assert_eq!(shared_oids.len(), 2);
+    let second_sa_entries = tree.lookup_range(shared_oids[1], 0, 2).unwrap();
+    let second_sa_blob = match second_sa_entries[0].backing {
+        rvisor_warden_snapshot::ExtentBacking::Blob { blob_id, .. } => blob_id,
+        other => panic!("expected Blob backing for second shared_anon, got {other:?}"),
+    };
+    assert!(
+        store.delete(&second_sa_blob, None).unwrap(),
+        "delete second shared_anon data blob"
+    );
+
+    let err2 = match SnapshotEngine::restore_snapshot(
+        &store,
+        &snap.manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("restore must fail when second shared_anon data blob is missing"),
+    };
+    assert!(
+        matches!(err2, SnapshotError::Blob(_)),
+        "expected SnapshotError::Blob, got {err2:?}"
+    );
+    assert_eq!(mm2.as_table().stats().live_rows, 0);
+    assert_eq!(mm2.file_content_table().stats().live_rows, 0);
+    assert_eq!(mm2.mapping_table().stats().live_rows, 0);
+    assert_eq!(
+        pool2.live_frames(),
+        1,
+        "SharedSliceReleaseGuard + RestoreMmCleanupGuard must release all frames on shared_anon failure"
+    );
+
+    mm1.destroy_address_space(&reg1, as1).unwrap();
+    mm1.destroy_address_space(&reg1, as2).unwrap();
+    mm1.destroy_file_content(&reg1, fc1).unwrap();
 }

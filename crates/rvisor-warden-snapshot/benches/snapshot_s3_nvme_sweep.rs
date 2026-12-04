@@ -39,7 +39,7 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -332,31 +332,6 @@ impl Platform for BenchPlatform {
 // Isolation, Redaction & RAII Cleanup Guards
 // ===========================================================================
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new_under(parent: &Path, label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!("rvisor-s3-nvme-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 fn random_run_prefix() -> String {
     let mut bytes = [0u8; 8];
     fs::File::open("/dev/urandom")
@@ -598,7 +573,7 @@ fn parse_working_set_mib() -> usize {
 
 enum BackendKind {
     LocalDir {
-        _root_guard: TempDirGuard,
+        _root_guard: tempfile::TempDir,
         root_dir: PathBuf,
     },
     MockS3 {
@@ -1203,7 +1178,11 @@ fn main() {
         Some(dir) => PathBuf::from(dir),
         None => std::env::temp_dir(),
     };
-    let local_guard = TempDirGuard::new_under(&local_parent, "local");
+    fs::create_dir_all(&local_parent).expect("create local parent dir");
+    let local_guard = tempfile::Builder::new()
+        .prefix("rvisor-s3-nvme-local-")
+        .tempdir_in(&local_parent)
+        .expect("create unique temp dir");
     let local_dir = local_guard.path().to_path_buf();
     println!(
         "LocalDirStore: {}",

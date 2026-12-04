@@ -20,8 +20,8 @@ use rvisor_warden_snapshot::{
 };
 use snapshot_common::{
     MockPlatform, PAGE_SIZE_U64, PREV_BUILD_V1_MANIFEST, PREV_BUILD_V1_TABLE_BASE,
-    PREV_BUILD_V1_TABLE_INDEX, TempDirGuard, WidgetExtraV2, WidgetExtraV3, WidgetRowV1,
-    WidgetV1ToV2Upgrade, WidgetV2ToV3Upgrade, page_pattern, rw_prot, test_host,
+    PREV_BUILD_V1_TABLE_INDEX, WidgetExtraV2, WidgetExtraV3, WidgetRowV1, WidgetV1ToV2Upgrade,
+    WidgetV2ToV3Upgrade, page_pattern, rw_prot, temp_dir, test_host,
 };
 use std::sync::Arc;
 
@@ -339,8 +339,8 @@ fn s1_previous_build_v1_fixture_upgrades_to_v2_and_v3_and_enforces_min_build() {
 #[test]
 fn s9_pass_scheduler_triggers_and_spot_exposure_accounting() {
     let _h = test_host();
-    let tmp = TempDirGuard::new("s9-passes");
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.path).unwrap());
+    let tmp = temp_dir("s9-passes");
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.path()).unwrap());
 
     let quiescence = QuiescenceDomain::new();
     let table_set = TableSet::new(Arc::clone(&quiescence));

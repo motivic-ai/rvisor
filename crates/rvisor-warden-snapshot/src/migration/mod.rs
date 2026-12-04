@@ -39,13 +39,13 @@ pub use wire::{
 };
 
 /// Binary magic header for transient migration manifests (`"RVMG"`).
-pub const MIGRATION_MANIFEST_MAGIC: [u8; 4] = *b"RVMG";
+pub const MIGRATION_MANIFEST_MAGIC: [u8; 4] = rvisor_protocol::magic::MIGRATION_MANIFEST_MAGIC;
 
 /// Current wire version for transient migration manifests.
 pub const MIGRATION_MANIFEST_VERSION: u16 = 1;
 
 /// Binary magic header for L1 migration control wire messages (`"RVMW"`).
-pub const MIGRATION_WIRE_MAGIC: [u8; 4] = *b"RVMW";
+pub const MIGRATION_WIRE_MAGIC: [u8; 4] = rvisor_protocol::magic::MIGRATION_WIRE_MAGIC;
 
 /// Current wire protocol version for L1 migration control messages.
 pub const MIGRATION_WIRE_VERSION: u16 = 1;
