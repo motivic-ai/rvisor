@@ -131,6 +131,19 @@ impl JobQueryStatus {
     }
 }
 
+/// Result of [`LogClient::query_job_location`] / [`SharedShardLog::query_job_location`] (Issue #2247):
+/// the shard serving the read, the job's create request and current placement (when found), and
+/// the hosting worker's registration (when placed and registered on that shard).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobLocation {
+    pub shard_id: ShardId,
+    pub found: bool,
+    pub job_id: JobId,
+    pub create_request: Option<JobCreateRequest>,
+    pub placement: Option<PlacementRecord>,
+    pub worker: Option<WorkerSummary>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ReadinessEntry {
     attempt: Attempt,
@@ -1397,6 +1410,35 @@ impl SharedShardLog {
         }
     }
 
+    /// Query the shard identity, create request, current placement, and hosting worker of
+    /// `job_id` under a single lock acquisition (Issue #2247).
+    pub fn query_job_location(&self, job_id: JobId) -> JobLocation {
+        let guard = self.lock_state();
+        let shard_id = guard.log.shard_id();
+        match guard.log.job(job_id) {
+            Some(entry) => {
+                let placement = entry.current_placement;
+                let worker = placement.and_then(|p| guard.workers.get(&p.worker_id).cloned());
+                JobLocation {
+                    shard_id,
+                    found: true,
+                    job_id,
+                    create_request: Some(entry.create_request),
+                    placement,
+                    worker,
+                }
+            }
+            None => JobLocation {
+                shard_id,
+                found: false,
+                job_id,
+                create_request: None,
+                placement: None,
+                worker: None,
+            },
+        }
+    }
+
     /// Return summaries of all tracked jobs sorted by [`JobId`].
     pub fn list_jobs(&self) -> Vec<JobSummary> {
         let guard = self.lock_state();
@@ -1738,6 +1780,17 @@ impl SharedShardLog {
                     error: Some(err.to_string()),
                 },
             },
+            ControlMessage::QueryJobLocation { job_id } => {
+                let loc = self.query_job_location(job_id);
+                ControlMessage::QueryJobLocationReply {
+                    shard_id: loc.shard_id,
+                    found: loc.found,
+                    job_id: loc.job_id,
+                    create_request: loc.create_request,
+                    placement: loc.placement,
+                    worker: loc.worker,
+                }
+            }
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -1753,6 +1806,7 @@ impl SharedShardLog {
             | ControlMessage::ManifestOwnedReply { .. }
             | ControlMessage::ShardCapabilitiesReply { .. }
             | ControlMessage::RemoveManifestOwnerReply { .. }
+            | ControlMessage::QueryJobLocationReply { .. }
             | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",
@@ -2499,6 +2553,35 @@ impl ReplicatedLogService {
                     error: Some(self.format_raft_error(err)),
                 },
             },
+            ControlMessage::QueryJobLocation { job_id } => {
+                let (shard_id, found, create_request, placement) =
+                    match self.read_shard_log(move |log| {
+                        let shard_id = log.shard_id();
+                        match log.job(job_id) {
+                            Some(e) => {
+                                (shard_id, true, Some(e.create_request), e.current_placement)
+                            }
+                            None => (shard_id, false, None, None),
+                        }
+                    }) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            return Ok(ControlMessage::Error {
+                                message: self.format_raft_error(err),
+                            });
+                        }
+                    };
+                let worker = placement
+                    .and_then(|p| self.lock_ephemeral().workers.get(&p.worker_id).cloned());
+                ControlMessage::QueryJobLocationReply {
+                    shard_id,
+                    found,
+                    job_id,
+                    create_request,
+                    placement,
+                    worker,
+                }
+            }
             ControlMessage::Pong { .. }
             | ControlMessage::Ack
             | ControlMessage::AppendCreateReply { .. }
@@ -2514,6 +2597,7 @@ impl ReplicatedLogService {
             | ControlMessage::ManifestOwnedReply { .. }
             | ControlMessage::ShardCapabilitiesReply { .. }
             | ControlMessage::RemoveManifestOwnerReply { .. }
+            | ControlMessage::QueryJobLocationReply { .. }
             | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",
@@ -3339,6 +3423,40 @@ impl LogClient {
                 result,
             }),
             _ => Err(RpcError::Wire(WireError::InvalidField("query_job_reply"))),
+        }
+    }
+
+    /// Query the shard identity, create request, placement, and hosting worker of `job_id`
+    /// in one round trip (Issue #2247).
+    pub fn query_job_location(&mut self, job_id: JobId) -> Result<JobLocation, RpcError> {
+        match Self::check_error_reply(
+            self.round_trip(&ControlMessage::QueryJobLocation { job_id })?,
+        )? {
+            ControlMessage::QueryJobLocationReply {
+                shard_id,
+                found,
+                job_id: reply_job_id,
+                create_request,
+                placement,
+                worker,
+            } => {
+                if reply_job_id != job_id {
+                    return Err(RpcError::Wire(WireError::InvalidField(
+                        "query_job_location_reply.job_id",
+                    )));
+                }
+                Ok(JobLocation {
+                    shard_id,
+                    found,
+                    job_id: reply_job_id,
+                    create_request,
+                    placement,
+                    worker,
+                })
+            }
+            _ => Err(RpcError::Wire(WireError::InvalidField(
+                "query_job_location_reply",
+            ))),
         }
     }
 

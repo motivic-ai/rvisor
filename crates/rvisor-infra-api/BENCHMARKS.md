@@ -633,3 +633,74 @@ data-3node-raft  scale(2->1)  n=1000: p50   9670.7 us, p95  13057.7 us, p99  150
 - **Single-CAS `PATCH`:** **4.0–4.5 ms p50** on 1-node and **5.4–6.7 ms p50 / 10.7–11.1 ms p99** on 3-node Raft, dominated by virtualized `fdatasync`.
 - **Two-CAS `scale(1->2)` and `scale(2->1)` (intent persisted before log/worker side effects):** **6.6–7.1 ms p50** (`1->2`) and **7.4–7.7 ms p50** (`2->1`) on 1-node; **9.1–9.8 ms p50** (`1->2`) and **9.7–11.0 ms p50** (`2->1`) on 3-node Raft (~1.5–1.8× single-CAS `PATCH` at p50, with p99 spikes up to 40.0 ms on Run 2 under shared-host load 14.89–26.30). Paying ~3.5–4.5 ms extra at p50 per replica start/stop is negligible against sandbox cold-start and multi-second autoscaler ticks, and eliminates orphan/mis-attachment hazards across crashes and delete+recreate races.
 - **Not measured here:** cross-AZ network RTT between API fronts and data nodes or between Raft peers, bare-metal NVMe `fdatasync`, TLS/mTLS overhead, real warden spawn/shutdown latency, and multi-client CAS contention on the same function key.
+
+---
+
+## Locations Route & Keyed Log Read (`locations_perf`, Issue #2247)
+
+Committed, reproducible `--release` benchmark comparing the legacy `GET /v1/internal/locations/<job_id>` log read path (`Ping` + `QueryJob` + `ListWorkers` + linear worker scan) against the single-round-trip keyed `QueryJobLocation` RPC in the same run on the same live loopback `LogServer` across 10 to 4,000 registered workers, plus end-to-end HTTP/1.1 keep-alive `GET /v1/internal/locations/<job_id>` at 10 vs 4,000 workers.
+
+### Command
+
+```sh
+cargo bench -p rvisor-infra-api --bench locations_perf
+```
+
+Benchmark source: [`benches/locations_perf.rs`](benches/locations_perf.rs).
+
+### Run — Linux 6.18.58.1 (3 back-to-back trials)
+
+- **Commit:** `65f8a5f71c44be52c71f86e4724f9b2cce213ed8` (`65f8a5f71`, branch `control/locations-keyed-lookup-2247`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Build profile:** `bench` (`--release` / optimized)
+- **Machine:** `x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, `ext4` root filesystem on virtualized disk
+- **OS / Kernel:** Linux `6.18.58.1-microsoft-standard-WSL2` (`#1 SMP PREEMPT_DYNAMIC`, WSL2 VM)
+
+#### Summary & Spread Across 3 Trials
+
+| Registered Workers | Legacy `Ping+QueryJob+ListWorkers` (3-trial p50 \| ops/s) | After `QueryJobLocation` (3-trial p50 \| ops/s) | Speedup (ops/s) |
+|---:|---:|---:|---:|
+| 10 | 243.5–259.5 µs \| 3,745.8–3,967.7 ops/s | **80.6–83.9 µs** \| **10,635.8–11,870.1 ops/s** | **2.84–3.06×** |
+| 500 | 342.8–374.1 µs \| 2,540.6–2,823.0 ops/s | **80.1–87.2 µs** \| **11,215.1–12,146.9 ops/s** | **4.24–4.46×** |
+| 2,000 | 628.5–656.0 µs \| 1,453.4–1,507.3 ops/s | **83.0–89.7 µs** \| **10,454.3–11,618.3 ops/s** | **7.02–7.85×** |
+| 4,000 | 1,037.1–1,075.9 µs \| 888.5–933.2 ops/s | **80.5–84.0 µs** \| **11,200.5–11,815.6 ops/s** | **12.35–12.72×** |
+
+End-to-end HTTP/1.1 keep-alive `GET /v1/internal/locations/<job_id>` (`ApiServer` over remote `LogServer`, `iters=1,000`, `warmup=100`):
+
+| Registered Workers | 3-Trial p50 | 3-Trial p99 | 3-Trial Throughput |
+|---:|---:|---:|---:|
+| 10 | **173.2–180.7 µs** | 300.5–330.3 µs | **5,174.2–5,513.9 req/s** |
+| 4,000 | **170.9–186.0 µs** | 289.2–340.6 µs | **5,195.5–5,577.4 req/s** |
+
+#### Raw Output
+
+```text
+--- TRIAL 1 ---
+=== rvisor-infra-api locations_perf (Issue #2247) ===
+log_rpc  workers=   10  iters= 500  legacy(Ping+QueryJob+ListWorkers)=  3809.1 ops/s (p50=   250.3 us, p99=   376.0 us, mean=   262.5 us)  |  after(QueryJobLocation)= 11655.9 ops/s (p50=  83.1 us, p99= 146.6 us, mean=  85.8 us)  |  speedup=3.06x
+log_rpc  workers=  500  iters= 300  legacy(Ping+QueryJob+ListWorkers)=  2725.6 ops/s (p50=   349.0 us, p99=   697.8 us, mean=   366.9 us)  |  after(QueryJobLocation)= 12146.9 ops/s (p50=  80.1 us, p99= 128.6 us, mean=  82.3 us)  |  speedup=4.46x
+log_rpc  workers= 2000  iters= 200  legacy(Ping+QueryJob+ListWorkers)=  1488.6 ops/s (p50=   632.5 us, p99=  1263.4 us, mean=   671.8 us)  |  after(QueryJobLocation)= 10454.3 ops/s (p50=  89.7 us, p99= 189.4 us, mean=  95.7 us)  |  speedup=7.02x
+log_rpc  workers= 4000  iters= 150  legacy(Ping+QueryJob+ListWorkers)=   933.2 ops/s (p50=  1037.1 us, p99=  1538.5 us, mean=  1071.6 us)  |  after(QueryJobLocation)= 11524.9 ops/s (p50=  83.6 us, p99= 163.0 us, mean=  86.8 us)  |  speedup=12.35x
+http_get workers=   10  iters=1000  GET /v1/internal/locations/<job_id>=  5414.7 req/s (p50= 177.3 us, p99= 300.5 us, mean= 184.7 us)
+http_get workers= 4000  iters=1000  GET /v1/internal/locations/<job_id>=  5427.5 req/s (p50= 175.8 us, p99= 314.6 us, mean= 184.2 us)
+--- TRIAL 2 ---
+=== rvisor-infra-api locations_perf (Issue #2247) ===
+log_rpc  workers=   10  iters= 500  legacy(Ping+QueryJob+ListWorkers)=  3967.7 ops/s (p50=   243.5 us, p99=   360.5 us, mean=   252.0 us)  |  after(QueryJobLocation)= 11870.1 ops/s (p50=  80.6 us, p99= 156.3 us, mean=  84.2 us)  |  speedup=2.99x
+log_rpc  workers=  500  iters= 300  legacy(Ping+QueryJob+ListWorkers)=  2823.0 ops/s (p50=   342.8 us, p99=   461.2 us, mean=   354.2 us)  |  after(QueryJobLocation)= 11970.4 ops/s (p50=  80.6 us, p99= 127.3 us, mean=  83.5 us)  |  speedup=4.24x
+log_rpc  workers= 2000  iters= 200  legacy(Ping+QueryJob+ListWorkers)=  1507.3 ops/s (p50=   628.5 us, p99=  1140.9 us, mean=   663.5 us)  |  after(QueryJobLocation)= 11618.3 ops/s (p50=  83.0 us, p99= 162.0 us, mean=  86.1 us)  |  speedup=7.71x
+log_rpc  workers= 4000  iters= 150  legacy(Ping+QueryJob+ListWorkers)=   888.5 ops/s (p50=  1075.9 us, p99=  1724.6 us, mean=  1125.5 us)  |  after(QueryJobLocation)= 11200.5 ops/s (p50=  84.0 us, p99= 160.1 us, mean=  89.3 us)  |  speedup=12.61x
+http_get workers=   10  iters=1000  GET /v1/internal/locations/<job_id>=  5174.2 req/s (p50= 180.7 us, p99= 330.3 us, mean= 193.3 us)
+http_get workers= 4000  iters=1000  GET /v1/internal/locations/<job_id>=  5195.5 req/s (p50= 186.0 us, p99= 340.6 us, mean= 192.5 us)
+--- TRIAL 3 ---
+=== rvisor-infra-api locations_perf (Issue #2247) ===
+log_rpc  workers=   10  iters= 500  legacy(Ping+QueryJob+ListWorkers)=  3745.8 ops/s (p50=   259.5 us, p99=   412.9 us, mean=   267.0 us)  |  after(QueryJobLocation)= 10635.8 ops/s (p50=  83.9 us, p99= 176.3 us, mean=  94.0 us)  |  speedup=2.84x
+log_rpc  workers=  500  iters= 300  legacy(Ping+QueryJob+ListWorkers)=  2540.6 ops/s (p50=   374.1 us, p99=   637.5 us, mean=   393.6 us)  |  after(QueryJobLocation)= 11215.1 ops/s (p50=  87.2 us, p99= 142.0 us, mean=  89.2 us)  |  speedup=4.41x
+log_rpc  workers= 2000  iters= 200  legacy(Ping+QueryJob+ListWorkers)=  1453.4 ops/s (p50=   656.0 us, p99=  1061.5 us, mean=   688.0 us)  |  after(QueryJobLocation)= 11404.6 ops/s (p50=  83.2 us, p99= 153.3 us, mean=  87.7 us)  |  speedup=7.85x
+log_rpc  workers= 4000  iters= 150  legacy(Ping+QueryJob+ListWorkers)=   928.9 ops/s (p50=  1051.6 us, p99=  1580.5 us, mean=  1076.6 us)  |  after(QueryJobLocation)= 11815.6 ops/s (p50=  80.5 us, p99= 138.2 us, mean=  84.6 us)  |  speedup=12.72x
+http_get workers=   10  iters=1000  GET /v1/internal/locations/<job_id>=  5513.9 req/s (p50= 173.2 us, p99= 307.4 us, mean= 181.4 us)
+http_get workers= 4000  iters=1000  GET /v1/internal/locations/<job_id>=  5577.4 req/s (p50= 170.9 us, p99= 289.2 us, mean= 179.3 us)
+```
+
+### Decision
+
+**Adopted single-round-trip `QueryJobLocation` for `GET /v1/internal/locations/<job_id>`.** The gap cleanly exceeds trial-to-trial spread at every fleet size: replacing `Ping` + `QueryJob` + `ListWorkers` (3 RPCs, O(W log W) clone/sort/wire scan) with `QueryJobLocation` (1 RPC returning `shard_id`, `create_request`, `placement`, and O(1) `workers.get(&placement.worker_id)`) improves log read throughput by **2.84–3.06×** at 10 workers and **12.35–12.72×** at 4,000 workers (cutting p50 from ~1.05 ms to ~82 µs), and holds end-to-end HTTP `GET /v1/internal/locations/<job_id>` flat at **171–186 µs p50** (**5.2k–5.6k req/s**) across a 400× increase in registered workers while eliminating the `MAX_CONTROL_FRAME_PAYLOAD` ceiling on large worker fleets. Not measured here: multi-node Raft `ReadIndex`, cross-host network RTT, and mTLS framing overhead.

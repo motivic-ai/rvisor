@@ -854,3 +854,78 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
 
     server.shutdown();
 }
+
+#[test]
+fn query_job_location_returns_shard_placement_and_single_worker() {
+    let shard_id = 7u16;
+    let term = LeaderTerm(1);
+    let shared = SharedShardLog::new(ShardLog::in_memory(shard_id, term));
+    let mut server = LogServer::bind("127.0.0.1:0", shared).unwrap();
+    let mut client = LogClient::connect(server.local_addr(), Duration::from_secs(5)).unwrap();
+
+    // Absent job.
+    let absent = JobId::new(shard_id, 999);
+    let loc_absent = client.query_job_location(absent).unwrap();
+    assert_eq!(loc_absent.shard_id, shard_id);
+    assert!(!loc_absent.found);
+    assert_eq!(loc_absent.job_id, absent);
+    assert!(loc_absent.create_request.is_none());
+    assert!(loc_absent.placement.is_none());
+    assert!(loc_absent.worker.is_none());
+
+    // Pending (unplaced) job.
+    let req = make_create([0xC1; 16], [0; 32], [0x44; 32], 50_000);
+    let job_id = client
+        .append_create(None, req, 1_000)
+        .unwrap()
+        .unwrap()
+        .job_id;
+    let loc_pending = client.query_job_location(job_id).unwrap();
+    assert_eq!(loc_pending.shard_id, shard_id);
+    assert!(loc_pending.found);
+    assert_eq!(loc_pending.create_request, Some(req));
+    assert!(loc_pending.placement.is_none());
+    assert!(loc_pending.worker.is_none());
+
+    // Placed job whose worker is registered among many other workers.
+    let target_worker = WorkerSummary {
+        worker_id: 500,
+        identity: "worker-500".into(),
+        listen_addr: "10.0.1.50:9000".into(),
+        tunnel_addr: "10.0.1.50:7000".into(),
+        arch: HostArch::X86_64,
+        lease_term: LeaseTerm(5),
+        total_cpu_millis: 16_000,
+        free_cpu_millis: 14_000,
+        total_memory_mib: 32_768,
+        free_memory_mib: 30_720,
+        reclaimable: false,
+        draining: false,
+        active_jobs: 1,
+    };
+    client.register_worker(target_worker.clone()).unwrap();
+    let placement = PlacementRecord::assigned(
+        job_id,
+        target_worker.worker_id,
+        Attempt(1),
+        PlacementEpoch(2),
+        job_id.private_network_id().unwrap(),
+        0,
+        2_000,
+    );
+    client.append_placement(term, placement).unwrap().unwrap();
+    let loc_placed = client.query_job_location(job_id).unwrap();
+    assert_eq!(loc_placed.shard_id, shard_id);
+    assert!(loc_placed.found);
+    assert_eq!(loc_placed.create_request, Some(req));
+    assert_eq!(loc_placed.placement, Some(placement));
+    assert_eq!(loc_placed.worker, Some(target_worker.clone()));
+
+    // Unregistering the worker clears worker while keeping placement.
+    client.unregister_worker(target_worker.worker_id).unwrap();
+    let loc_missing_worker = client.query_job_location(job_id).unwrap();
+    assert_eq!(loc_missing_worker.placement, Some(placement));
+    assert!(loc_missing_worker.worker.is_none());
+
+    server.shutdown();
+}

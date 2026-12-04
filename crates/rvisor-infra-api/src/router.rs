@@ -30,8 +30,8 @@ use rvisor_infra_log::rpc::{
     ControlMessage, JobSummary, RpcError, WorkerSummary, read_control_frame,
 };
 use rvisor_infra_log::{
-    CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobQueryStatus, JobReadyStatus,
-    JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog,
+    CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobLocation, JobQueryStatus,
+    JobReadyStatus, JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
 use rvisor_infra_svid::MtlsClientStream;
 use rvisor_protocol::{
@@ -40,8 +40,7 @@ use rvisor_protocol::{
 };
 
 use crate::backend::{
-    BackendError, JobAndWorkers, check_shard, embedded_job_and_workers, read_job_and_workers,
-    read_workers_for_shard,
+    BackendError, check_shard, embedded_job_location, read_job_location, read_workers_for_shard,
 };
 
 /// Default maximum pooled idle [`LogClient`] connections per shard replica.
@@ -1517,19 +1516,19 @@ impl MultiShardBackend {
         handle.query_job(job_id)
     }
 
-    /// The job and its shard's workers for the locations route, from the shard's one log.
-    /// Refused for a shard with several log endpoints until the log serves linearizable reads,
-    /// and for a shard that is not configured.
-    pub(crate) fn job_and_workers(&self, job_id: JobId) -> Result<JobAndWorkers, BackendError> {
+    /// The job and its hosting worker for the locations route, read in one round trip from the
+    /// shard's one log (Issue #2247). Refused for a shard with several log endpoints until the
+    /// log serves linearizable reads, and for a shard that is not configured.
+    pub(crate) fn job_location(&self, job_id: JobId) -> Result<JobLocation, BackendError> {
         let shard = job_id.shard;
         let handle = self
             .shards
             .get(&shard)
             .ok_or_else(|| BackendError::new(format!("unknown shard {shard}")))?;
         match &handle.client {
-            ShardClientKind::Embedded(log) => embedded_job_and_workers(log, job_id),
+            ShardClientKind::Embedded(log) => embedded_job_location(log, job_id),
             ShardClientKind::Remote(replicas) => {
-                replicas.read_sole_endpoint(|c| read_job_and_workers(c, job_id))
+                replicas.read_sole_endpoint(|c| read_job_location(c, job_id))
             }
         }
     }
@@ -2100,7 +2099,7 @@ mod tests {
     }
 
     #[test]
-    fn job_and_workers_is_refused_when_a_redirect_adds_an_endpoint_during_the_read() {
+    fn job_location_is_refused_when_a_redirect_adds_an_endpoint_during_the_read() {
         let shard: ShardId = 5;
         let serve = || {
             let log = SharedShardLog::new(ShardLog::in_memory(shard, LeaderTerm(1)));
@@ -2114,25 +2113,25 @@ mod tests {
             )]))
             .unwrap();
         let job = JobId::new(shard, 1);
-        assert!(!backend.job_and_workers(job).unwrap().0.found);
+        assert!(!backend.job_location(job).unwrap().found);
 
         let ShardClientKind::Remote(replicas) = &backend.shards[&shard].client else {
             panic!("a remote shard");
         };
         let err = replicas
             .read_sole_endpoint(|c| {
-                let read = read_job_and_workers(c, job);
+                let read = read_job_location(c, job);
                 replicas.redirect_to(second.local_addr());
                 read
             })
             .unwrap_err();
         assert!(err.message.contains("several log endpoints"), "{err}");
-        let err = backend.job_and_workers(job).unwrap_err();
+        let err = backend.job_location(job).unwrap_err();
         assert!(err.message.contains("several log endpoints"), "{err}");
 
         // A redirect back to the first endpoint leaves both known.
         replicas.redirect_to(first.local_addr());
-        let err = backend.job_and_workers(job).unwrap_err();
+        let err = backend.job_location(job).unwrap_err();
         assert!(err.message.contains("several log endpoints"), "{err}");
     }
 

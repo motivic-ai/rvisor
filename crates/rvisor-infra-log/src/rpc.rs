@@ -340,6 +340,19 @@ pub enum ControlMessage {
         removed: bool,
         error: Option<String>,
     },
+    /// Query the shard identity, create request, placement, and hosting worker of `job_id`
+    /// in one round trip (Issue #2247).
+    QueryJobLocation {
+        job_id: JobId,
+    },
+    QueryJobLocationReply {
+        shard_id: ShardId,
+        found: bool,
+        job_id: JobId,
+        create_request: Option<JobCreateRequest>,
+        placement: Option<PlacementRecord>,
+        worker: Option<WorkerSummary>,
+    },
     /// Server-side error reply (for example `NotLeader` with a `leader_rpc=<addr>` hint,
     /// `NodeStopped`, or linearizable-read timeout) for RPCs whose normal reply variant has
     /// no inline error field.
@@ -382,6 +395,8 @@ impl ControlMessage {
     const MSG_REMOVE_MANIFEST_OWNER: u16 = 31;
     const MSG_REMOVE_MANIFEST_OWNER_REPLY: u16 = 32;
     const MSG_ERROR: u16 = 33;
+    const MSG_QUERY_JOB_LOCATION: u16 = 34;
+    const MSG_QUERY_JOB_LOCATION_REPLY: u16 = 35;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
@@ -776,6 +791,63 @@ impl ControlMessage {
                 payload.push(u8::from(*removed));
                 put_opt_str(&mut payload, error.as_deref())?;
                 Self::MSG_REMOVE_MANIFEST_OWNER_REPLY
+            }
+            Self::QueryJobLocation { job_id } => {
+                payload.extend_from_slice(&job_id.to_le_bytes());
+                Self::MSG_QUERY_JOB_LOCATION
+            }
+            Self::QueryJobLocationReply {
+                shard_id,
+                found,
+                job_id,
+                create_request,
+                placement,
+                worker,
+            } => {
+                if !*found && (create_request.is_some() || placement.is_some() || worker.is_some())
+                {
+                    return Err(WireError::InvalidField("query_job_location_reply.found"));
+                }
+                if *found && create_request.is_none() {
+                    return Err(WireError::InvalidField(
+                        "query_job_location_reply.create_request",
+                    ));
+                }
+                if placement.is_none() && worker.is_some() {
+                    return Err(WireError::InvalidField("query_job_location_reply.worker"));
+                }
+                if let (Some(p), Some(w)) = (placement, worker)
+                    && w.worker_id != p.worker_id
+                {
+                    return Err(WireError::InvalidField(
+                        "query_job_location_reply.worker_id",
+                    ));
+                }
+                put_u16(&mut payload, *shard_id);
+                payload.push(u8::from(*found));
+                payload.extend_from_slice(&job_id.to_le_bytes());
+                match create_request {
+                    None => payload.push(0),
+                    Some(req) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&req.encode()?);
+                    }
+                }
+                match placement {
+                    None => payload.push(0),
+                    Some(p) => {
+                        payload.push(1);
+                        payload.extend_from_slice(&p.encode()?);
+                    }
+                }
+                match worker {
+                    None => payload.push(0),
+                    Some(w) => {
+                        payload.push(1);
+                        encode_worker_summary(&mut payload, w)?;
+                    }
+                }
+                Self::MSG_QUERY_JOB_LOCATION_REPLY
             }
             Self::Error { message } => {
                 put_str(&mut payload, message)?;
@@ -1269,6 +1341,76 @@ impl ControlMessage {
                     "remove_manifest_owner_reply.error",
                 )?,
             },
+            Self::MSG_QUERY_JOB_LOCATION => Self::QueryJobLocation {
+                job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
+            },
+            Self::MSG_QUERY_JOB_LOCATION_REPLY => {
+                let shard_id = cur.get_u16()?;
+                let found = cur.get_bool("query_job_location_reply.found")?;
+                let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
+                let create_request = match cur.get_u8()? {
+                    0 => None,
+                    1 => {
+                        let req_bytes = cur.get_array::<{ JobCreateRequest::WIRE_LEN }>()?;
+                        Some(JobCreateRequest::decode(&req_bytes)?)
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "query_job_location_reply.create_request_present",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let placement = match cur.get_u8()? {
+                    0 => None,
+                    1 => {
+                        let p_bytes = cur.get_array::<{ PlacementRecord::WIRE_LEN }>()?;
+                        Some(PlacementRecord::decode(&p_bytes)?)
+                    }
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "query_job_location_reply.placement_present",
+                            value: v as u64,
+                        });
+                    }
+                };
+                let worker = match cur.get_u8()? {
+                    0 => None,
+                    1 => Some(decode_worker_summary(&mut cur)?),
+                    v => {
+                        return Err(WireError::InvalidDiscriminant {
+                            field: "query_job_location_reply.worker_present",
+                            value: v as u64,
+                        });
+                    }
+                };
+                if !found && (create_request.is_some() || placement.is_some() || worker.is_some()) {
+                    return Err(WireError::InvalidField("query_job_location_reply.found"));
+                }
+                if found && create_request.is_none() {
+                    return Err(WireError::InvalidField(
+                        "query_job_location_reply.create_request",
+                    ));
+                }
+                if placement.is_none() && worker.is_some() {
+                    return Err(WireError::InvalidField("query_job_location_reply.worker"));
+                }
+                if let (Some(p), Some(w)) = (&placement, &worker)
+                    && w.worker_id != p.worker_id
+                {
+                    return Err(WireError::InvalidField(
+                        "query_job_location_reply.worker_id",
+                    ));
+                }
+                Self::QueryJobLocationReply {
+                    shard_id,
+                    found,
+                    job_id,
+                    create_request,
+                    placement,
+                    worker,
+                }
+            }
             Self::MSG_ERROR => Self::Error {
                 message: cur.get_str("error.message")?,
             },

@@ -535,13 +535,14 @@ fn a_scoped_router_token_is_refused_a_foreign_job_before_its_shards_workers_are_
         )
     };
 
-    // More workers than one reply holds, so listing them fails, and only a placed job's read
-    // lists them: an answer that depends on the list tells a placed job from an absent one.
+    // Register far more worker bytes than a single ListWorkers frame can hold. The locations route
+    // reads only the job's own worker via QueryJobLocation (#2247), so admin succeeds while a
+    // scoped router token still receives the exact same 403 for a foreign job as for an absent one.
     for worker_id in 1_000..1_300 {
         register_as(&f.log, worker_id, "w".repeat(60_000), "", "");
     }
     let by_admin = f.location(foreign);
-    assert_eq!(by_admin.0, 503, "{}", by_admin.1);
+    assert_eq!(by_admin.0, 200, "{}", by_admin.1);
 
     let refused = get(absent);
     assert_eq!(refused.0, 403, "{}", refused.1);
@@ -693,4 +694,94 @@ fn one_log_does_not_answer_for_another_shards_job() {
             assert!(body.contains(r#""error":"log_unavailable""#), "{body}");
         }
     }
+}
+
+#[test]
+fn locations_route_sends_one_query_job_location_rpc_without_listing_workers() {
+    use rvisor_infra_log::rpc::{ControlMessage, read_control_frame, write_control_frame};
+    use std::sync::{Arc, Mutex};
+
+    let shard = pack_shard_id(REGION, 0).unwrap();
+    let log = SharedShardLog::new(ShardLog::in_memory(shard, TERM));
+    register(&log, 77, "10.0.0.7:9000", "10.0.0.7:7000");
+    let job = create_for(&log, 100, 1, 0, [0; 4]);
+    place(&log, job, 77, 1, home(job));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let spy_addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<ControlMessage>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let log_srv = log.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    while let Ok((hdr, msg)) = read_control_frame(&mut stream) {
+                        seen_srv.lock().unwrap().push(msg.clone());
+                        let reply = log_srv.handle_control_message(msg).unwrap();
+                        if write_control_frame(&mut stream, hdr.correlation_id, &reply).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let f = Fixture::over(log, ApiBackend::RemoteLog(spy_addr));
+    f.api
+        .ingress()
+        .upsert_route(
+            100,
+            true,
+            &format!("one-rtt.{DEFAULT_APPS_DOMAIN}"),
+            ExposureMode::SharedProxy,
+            pool("svc-one-rtt", &[job]),
+            None,
+        )
+        .unwrap();
+    let issued = f
+        .api
+        .router_tokens()
+        .issue(100, "svc-one-rtt", "router", 1)
+        .unwrap();
+
+    // Admin lookup sends exactly one QueryJobLocation frame.
+    let (status, body) = f.location(job);
+    assert_eq!(status, 200, "{body}");
+    {
+        let mut msgs = seen.lock().unwrap();
+        assert_eq!(
+            *msgs,
+            vec![ControlMessage::QueryJobLocation { job_id: job }]
+        );
+        msgs.clear();
+    }
+
+    // Scoped router token lookup also sends exactly one QueryJobLocation frame.
+    let (status, body) = f.request(
+        "GET",
+        &format!("/v1/internal/locations/{job}"),
+        Some(&issued.token),
+    );
+    assert_eq!(status, 200, "{body}");
+    {
+        let msgs = seen.lock().unwrap();
+        assert_eq!(
+            *msgs,
+            vec![ControlMessage::QueryJobLocation { job_id: job }]
+        );
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = srv.join();
 }

@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_log::rpc::{JobSummary, RpcError, WorkerSummary};
 use rvisor_infra_log::{
-    CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobQueryStatus, JobReadyStatus,
-    JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog, SlowWriteTimer,
+    CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobLocation, JobQueryStatus,
+    JobReadyStatus, JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog,
+    SlowWriteTimer,
 };
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
@@ -209,8 +210,6 @@ fn is_retryable_stale_rpc(err: &RpcError) -> bool {
     )
 }
 
-pub(crate) type JobAndWorkers = (JobQueryStatus, Vec<WorkerSummary>);
-
 pub(crate) fn check_shard(serving: ShardId, expected: ShardId) -> io::Result<()> {
     if serving == expected {
         return Ok(());
@@ -229,33 +228,21 @@ pub(crate) fn read_workers_for_shard(
     c.list_workers()
 }
 
-/// Both reads on one connection, once the log on it is known to serve the job's shard: a log
-/// answers "not found" for another shard's job, and a second connection may reach another log.
-/// The workers are listed only for a placed job.
-pub(crate) fn read_job_and_workers(
-    c: &mut LogClient,
-    job_id: JobId,
-) -> Result<JobAndWorkers, RpcError> {
-    check_shard(c.ping()?.0, job_id.shard)?;
-    let status = c.query_job(job_id)?;
-    let workers = match status.placement {
-        Some(_) => c.list_workers()?,
-        None => Vec::new(),
-    };
-    Ok((status, workers))
+/// Single-round-trip read of a job's create request, current placement, and hosting worker
+/// registration, verifying that the log serves `job_id.shard` (Issue #2247).
+pub(crate) fn read_job_location(c: &mut LogClient, job_id: JobId) -> Result<JobLocation, RpcError> {
+    let loc = c.query_job_location(job_id)?;
+    check_shard(loc.shard_id, job_id.shard)?;
+    Ok(loc)
 }
 
-pub(crate) fn embedded_job_and_workers(
+pub(crate) fn embedded_job_location(
     log: &SharedShardLog,
     job_id: JobId,
-) -> Result<JobAndWorkers, BackendError> {
-    check_shard(log.ping().0, job_id.shard).map_err(|e| BackendError::new(e.to_string()))?;
-    let status = log.query_job(job_id);
-    let workers = match status.placement {
-        Some(_) => log.list_workers(),
-        None => Vec::new(),
-    };
-    Ok((status, workers))
+) -> Result<JobLocation, BackendError> {
+    let loc = log.query_job_location(job_id);
+    check_shard(loc.shard_id, job_id.shard).map_err(|e| BackendError::new(e.to_string()))?;
+    Ok(loc)
 }
 
 /// Internal unified interface over single-shard and multi-shard request logs.
@@ -516,12 +503,13 @@ impl LogBackend {
         }
     }
 
-    /// The job and its shard's workers, read from one log that serves the job's shard.
-    pub(crate) fn job_and_workers(&self, job_id: JobId) -> Result<JobAndWorkers, BackendError> {
+    /// The job and its hosting worker for the locations route, read in one round trip from a log
+    /// that serves `job_id.shard` (Issue #2247).
+    pub(crate) fn job_location(&self, job_id: JobId) -> Result<JobLocation, BackendError> {
         match &self.inner {
-            LogBackendInner::Remote(pool) => pool.execute(|c| read_job_and_workers(c, job_id)),
-            LogBackendInner::Embedded(shared) => embedded_job_and_workers(shared, job_id),
-            LogBackendInner::Multi(ms) => ms.job_and_workers(job_id),
+            LogBackendInner::Remote(pool) => pool.execute(|c| read_job_location(c, job_id)),
+            LogBackendInner::Embedded(shared) => embedded_job_location(shared, job_id),
+            LogBackendInner::Multi(ms) => ms.job_location(job_id),
         }
     }
 
