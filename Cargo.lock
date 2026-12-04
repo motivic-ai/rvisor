@@ -1343,7 +1343,6 @@ dependencies = [
  "rvisor-kernel-abi",
  "rvisor-kernel-core",
  "rvisor-kernel-fs",
- "rvisor-kernel-mm",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
 ]
