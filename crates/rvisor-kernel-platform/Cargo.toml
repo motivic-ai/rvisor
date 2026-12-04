@@ -98,3 +98,11 @@ harness = false
 [[bench]]
 name = "mm_range_piece"
 harness = false
+
+[[bench]]
+name = "r3_ptrace_arm64"
+harness = false
+
+[[bench]]
+name = "k5_vdso_arm64"
+harness = false
