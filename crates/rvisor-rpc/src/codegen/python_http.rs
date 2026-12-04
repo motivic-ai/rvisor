@@ -253,7 +253,7 @@ fn emit_python_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
     );
 
     if ep.path_params.is_empty() {
-        let _ = writeln!(out, "        path = {:?}", ep.path);
+        let _ = writeln!(out, "        _url_path = {:?}", ep.path);
     } else {
         let mut py_path = ep.path.clone();
         for p in &ep.path_params {
@@ -261,10 +261,10 @@ fn emit_python_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
             let quoted = format!("{{urllib.parse.quote(str({}), safe='')}}", p.name);
             py_path = py_path.replacen(&placeholder, &quoted, 1);
         }
-        let _ = writeln!(out, "        path = f{py_path:?}");
+        let _ = writeln!(out, "        _url_path = f{py_path:?}");
     }
 
-    let mut call_args = vec![format!("{:?}", ep.method), "path".to_owned()];
+    let mut call_args = vec![format!("{:?}", ep.method), "_url_path".to_owned()];
     if !ep.query_params.is_empty() {
         let entries: Vec<String> = ep
             .query_params
@@ -279,8 +279,12 @@ fn emit_python_endpoint_method(out: &mut String, ep: &HttpEndpointDef) {
     if ep.idempotent {
         call_args.push("idempotency_key=idempotency_key".to_owned());
     }
-    let _ = writeln!(out, "        raw = self._request({})", call_args.join(", "));
-    let _ = writeln!(out, "        return {}.from_dict(raw)\n", ep.response);
+    let _ = writeln!(
+        out,
+        "        _raw = self._request({})",
+        call_args.join(", ")
+    );
+    let _ = writeln!(out, "        return {}.from_dict(_raw)\n", ep.response);
 }
 
 fn py_type(ty: &str) -> String {
