@@ -2059,8 +2059,403 @@ fn remove_inactive_job_dirs(dir: &Path, state: &WorkerState) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MountIdentity {
+    dev_major: u32,
+    dev_minor: u32,
+    mnt_id: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn statx_mount_identity(stx: &rustix::fs::Statx) -> MountIdentity {
+    let mnt_id = if stx.stx_mask & rustix::fs::StatxFlags::MNT_ID.bits() != 0 {
+        Some(stx.stx_mnt_id)
+    } else {
+        None
+    };
+    MountIdentity {
+        dev_major: stx.stx_dev_major,
+        dev_minor: stx.stx_dev_minor,
+        mnt_id,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_dir_same_mount_with<F>(
+    dir: &Path,
+    log: &mut impl Write,
+    is_mount_override: &F,
+) -> io::Result<bool>
+where
+    F: Fn(&Path) -> bool,
+{
+    use rustix::fs::{
+        AtFlags, CWD, Dir, FileType, Mode, OFlags, StatxFlags, openat, statx, unlinkat,
+    };
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn map_err(err: rustix::io::Errno) -> io::Error {
+        io::Error::from_raw_os_error(err.raw_os_error())
+    }
+
+    let Some(parent_path) = dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "job directory path has no parent",
+        ));
+    };
+    let Some(dir_name) = dir.file_name() else {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "job directory path has no file name",
+        ));
+    };
+
+    let parent_fd = match openat(
+        CWD,
+        parent_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            let io_err = map_err(err);
+            return if io_err.kind() == ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(io_err)
+            };
+        }
+    };
+    let parent_stx = statx(
+        &parent_fd,
+        "",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::TYPE | StatxFlags::MNT_ID,
+    )
+    .map_err(map_err)?;
+    let root_mount = statx_mount_identity(&parent_stx);
+
+    let dir_stx = match statx(
+        &parent_fd,
+        dir_name,
+        AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+        StatxFlags::TYPE | StatxFlags::MNT_ID,
+    ) {
+        Ok(stx) => stx,
+        Err(err) => {
+            let io_err = map_err(err);
+            return if io_err.kind() == ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(io_err)
+            };
+        }
+    };
+    if FileType::from_raw_mode(dir_stx.stx_mode.into()) != FileType::Directory {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "job directory path is not a directory",
+        ));
+    }
+    if statx_mount_identity(&dir_stx) != root_mount || is_mount_override(dir) {
+        let _ = writeln!(
+            log,
+            "rvisor-worker: leaving job directory {} untouched because it crosses a mount boundary",
+            dir.display()
+        );
+        return Ok(true);
+    }
+
+    let dir_fd = match openat(
+        &parent_fd,
+        dir_name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            let io_err = map_err(err);
+            return if io_err.kind() == ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(io_err)
+            };
+        }
+    };
+    let opened_stx = statx(
+        &dir_fd,
+        "",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::TYPE | StatxFlags::MNT_ID,
+    )
+    .map_err(map_err)?;
+    if statx_mount_identity(&opened_stx) != root_mount || is_mount_override(dir) {
+        let _ = writeln!(
+            log,
+            "rvisor-worker: leaving job directory {} untouched because it crosses a mount boundary",
+            dir.display()
+        );
+        return Ok(true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clean_dir_fd<F: Fn(&Path) -> bool>(
+        dir_fd: &rustix::fd::OwnedFd,
+        dir_path: &Path,
+        root_mount: MountIdentity,
+        log: &mut impl Write,
+        is_mount_override: &F,
+    ) -> io::Result<bool> {
+        let mut names = Vec::new();
+        {
+            let mut entries = Dir::read_from(dir_fd).map_err(map_err)?;
+            for entry in &mut entries {
+                let entry = entry.map_err(map_err)?;
+                let raw = entry.file_name().to_bytes();
+                if raw == b"." || raw == b".." {
+                    continue;
+                }
+                names.push(raw.to_vec());
+            }
+        }
+
+        let mut left_any = false;
+        let mut first_err: Option<io::Error> = None;
+        for raw_name in names {
+            let os_name = OsStr::from_bytes(&raw_name);
+            let child_path = dir_path.join(os_name);
+            let stx = match statx(
+                dir_fd,
+                os_name,
+                AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+                StatxFlags::TYPE | StatxFlags::MNT_ID,
+            ) {
+                Ok(stx) => stx,
+                Err(err) => {
+                    let io_err = map_err(err);
+                    if io_err.kind() != ErrorKind::NotFound {
+                        left_any = true;
+                        first_err.get_or_insert(io_err);
+                    }
+                    continue;
+                }
+            };
+
+            if FileType::from_raw_mode(stx.stx_mode.into()) == FileType::Directory {
+                if statx_mount_identity(&stx) != root_mount || is_mount_override(&child_path) {
+                    let _ = writeln!(
+                        log,
+                        "rvisor-worker: leaving mounted directory {} untouched while removing job directory",
+                        child_path.display()
+                    );
+                    left_any = true;
+                    continue;
+                }
+                let child_fd = match openat(
+                    dir_fd,
+                    os_name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        let io_err = map_err(err);
+                        if io_err.kind() != ErrorKind::NotFound {
+                            left_any = true;
+                            first_err.get_or_insert(io_err);
+                        }
+                        continue;
+                    }
+                };
+                let child_opened = match statx(
+                    &child_fd,
+                    "",
+                    AtFlags::EMPTY_PATH,
+                    StatxFlags::TYPE | StatxFlags::MNT_ID,
+                ) {
+                    Ok(stx) => stx,
+                    Err(err) => {
+                        left_any = true;
+                        first_err.get_or_insert(map_err(err));
+                        continue;
+                    }
+                };
+                if statx_mount_identity(&child_opened) != root_mount
+                    || is_mount_override(&child_path)
+                {
+                    let _ = writeln!(
+                        log,
+                        "rvisor-worker: leaving mounted directory {} untouched while removing job directory",
+                        child_path.display()
+                    );
+                    left_any = true;
+                    continue;
+                }
+                match clean_dir_fd(&child_fd, &child_path, root_mount, log, is_mount_override) {
+                    Ok(true) => {
+                        left_any = true;
+                    }
+                    Ok(false) => {
+                        drop(child_fd);
+                        if let Err(err) = unlinkat(dir_fd, os_name, AtFlags::REMOVEDIR) {
+                            let io_err = map_err(err);
+                            if io_err.kind() != ErrorKind::NotFound {
+                                left_any = true;
+                                first_err.get_or_insert(io_err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        left_any = true;
+                        first_err.get_or_insert(err);
+                    }
+                }
+            } else if let Err(err) = unlinkat(dir_fd, os_name, AtFlags::empty()) {
+                let io_err = map_err(err);
+                if io_err.kind() != ErrorKind::NotFound {
+                    left_any = true;
+                    first_err.get_or_insert(io_err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(left_any)
+    }
+
+    let left_any = clean_dir_fd(&dir_fd, dir, root_mount, log, is_mount_override)?;
+    drop(dir_fd);
+    if !left_any && let Err(err) = unlinkat(&parent_fd, dir_name, AtFlags::REMOVEDIR) {
+        let io_err = map_err(err);
+        if io_err.kind() != ErrorKind::NotFound {
+            return Err(io_err);
+        }
+    }
+    Ok(left_any)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remove_dir_same_mount_with<F>(
+    dir: &Path,
+    log: &mut impl Write,
+    is_mount_override: &F,
+) -> io::Result<bool>
+where
+    F: Fn(&Path) -> bool,
+{
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(parent_path) = dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "job directory path has no parent",
+        ));
+    };
+    let parent_dev = match fs::symlink_metadata(parent_path) {
+        Ok(m) => m.dev(),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !dir_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "job directory path is not a directory",
+        ));
+    }
+    if dir_meta.dev() != parent_dev || is_mount_override(dir) {
+        let _ = writeln!(
+            log,
+            "rvisor-worker: leaving job directory {} untouched because it crosses a mount boundary",
+            dir.display()
+        );
+        return Ok(true);
+    }
+
+    fn clean_dir_path<F: Fn(&Path) -> bool>(
+        dir_path: &Path,
+        root_dev: u64,
+        log: &mut impl Write,
+        is_mount_override: &F,
+    ) -> io::Result<bool> {
+        let mut left_any = false;
+        let mut first_err: Option<io::Error> = None;
+        for entry in fs::read_dir(dir_path)? {
+            let entry = entry?;
+            let child_path = entry.path();
+            let meta = match fs::symlink_metadata(&child_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    left_any = true;
+                    first_err.get_or_insert(err);
+                    continue;
+                }
+            };
+            if meta.file_type().is_dir() {
+                if meta.dev() != root_dev || is_mount_override(&child_path) {
+                    let _ = writeln!(
+                        log,
+                        "rvisor-worker: leaving mounted directory {} untouched while removing job directory",
+                        child_path.display()
+                    );
+                    left_any = true;
+                    continue;
+                }
+                match clean_dir_path(&child_path, root_dev, log, is_mount_override) {
+                    Ok(true) => left_any = true,
+                    Ok(false) => {
+                        if let Err(err) = fs::remove_dir(&child_path)
+                            && err.kind() != ErrorKind::NotFound
+                        {
+                            left_any = true;
+                            first_err.get_or_insert(err);
+                        }
+                    }
+                    Err(err) => {
+                        left_any = true;
+                        first_err.get_or_insert(err);
+                    }
+                }
+            } else if let Err(err) = fs::remove_file(&child_path)
+                && err.kind() != ErrorKind::NotFound
+            {
+                left_any = true;
+                first_err.get_or_insert(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(left_any)
+    }
+
+    let left_any = clean_dir_path(dir, parent_dev, log, is_mount_override)?;
+    if !left_any
+        && let Err(err) = fs::remove_dir(dir)
+        && err.kind() != ErrorKind::NotFound
+    {
+        return Err(err);
+    }
+    Ok(left_any)
+}
+
+/// Remove a job directory without descending into symlinks or across mount boundaries (#2552).
+///
+/// Compares the device (and on Linux `statx` `mnt_id`, catching same-filesystem bind mounts)
+/// of `dir` against its parent and of each subdirectory against `dir`, logging anything left
+/// behind instead of emptying a mounted filesystem.
 pub(crate) fn remove_job_dir(dir: &Path) {
-    if let Err(err) = fs::remove_dir_all(dir)
+    let mut stderr = io::stderr();
+    if let Err(err) = remove_dir_same_mount_with(dir, &mut stderr, &|_| false)
         && err.kind() != ErrorKind::NotFound
     {
         eprintln!(
@@ -12119,5 +12514,177 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                 );
             }
         }
+    }
+
+    #[test]
+    fn remove_job_dir_removes_nested_tree_and_never_follows_dir_symlinks() {
+        let tmp = TestTempDir::new("rvisor-2552-nested-symlink");
+        let outside = tmp.0.join("outside");
+        let job_dir = tmp.0.join("s-1-1-1.d");
+        fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("keep.txt");
+        fs::write(&sentinel, b"must survive").unwrap();
+
+        fs::create_dir_all(job_dir.join("a/b/c")).unwrap();
+        fs::write(job_dir.join("top.txt"), b"top").unwrap();
+        fs::write(job_dir.join("a/b/c/deep.txt"), b"deep").unwrap();
+        std::os::unix::fs::symlink(&outside, job_dir.join("a/link-out")).unwrap();
+
+        remove_job_dir(&job_dir);
+        assert!(!job_dir.exists(), "job_dir should be fully removed");
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"must survive",
+            "symlink target outside job_dir must remain untouched"
+        );
+    }
+
+    #[test]
+    fn remove_job_dir_skips_mount_on_root_and_nested_mount_and_logs() {
+        let tmp = TestTempDir::new("rvisor-2552-mount-boundary");
+
+        // 1. Mount directly on `job_dir`: must not descend or delete any file inside it.
+        let root_mnt = tmp.0.join("s-1-2-1.d");
+        fs::create_dir_all(root_mnt.join("sub")).unwrap();
+        fs::write(root_mnt.join("keep.txt"), b"root-mount-data").unwrap();
+        fs::write(root_mnt.join("sub/nested.txt"), b"nested-data").unwrap();
+        let mut log = Vec::new();
+        let left =
+            remove_dir_same_mount_with(&root_mnt, &mut log, &|p| p == root_mnt.as_path()).unwrap();
+        assert!(left, "root mount must report left_any=true");
+        assert_eq!(
+            fs::read(root_mnt.join("keep.txt")).unwrap(),
+            b"root-mount-data"
+        );
+        assert_eq!(
+            fs::read(root_mnt.join("sub/nested.txt")).unwrap(),
+            b"nested-data"
+        );
+        let log_str = String::from_utf8(log).unwrap();
+        assert!(
+            log_str.contains(&root_mnt.display().to_string()),
+            "expected log to name skipped root mount, got: {log_str}"
+        );
+
+        // 2. Nested mount at `job_dir/mnt`: siblings are cleaned, mounted subtree stays intact.
+        let job_dir = tmp.0.join("s-1-3-1.d");
+        let nested_mnt = job_dir.join("mnt");
+        fs::create_dir_all(job_dir.join("clean-sub")).unwrap();
+        fs::write(job_dir.join("sibling.txt"), b"delete-me").unwrap();
+        fs::write(job_dir.join("clean-sub/file.txt"), b"delete-me").unwrap();
+        fs::create_dir_all(nested_mnt.join("inner")).unwrap();
+        fs::write(nested_mnt.join("protected.txt"), b"mount-data").unwrap();
+        fs::write(nested_mnt.join("inner/deep.txt"), b"deep-mount-data").unwrap();
+
+        let mut log2 = Vec::new();
+        let left2 = remove_dir_same_mount_with(&job_dir, &mut log2, &|p| p == nested_mnt.as_path())
+            .unwrap();
+        assert!(left2, "nested mount must report left_any=true");
+        assert!(!job_dir.join("sibling.txt").exists());
+        assert!(!job_dir.join("clean-sub").exists());
+        assert_eq!(
+            fs::read(nested_mnt.join("protected.txt")).unwrap(),
+            b"mount-data"
+        );
+        assert_eq!(
+            fs::read(nested_mnt.join("inner/deep.txt")).unwrap(),
+            b"deep-mount-data"
+        );
+        let log2_str = String::from_utf8(log2).unwrap();
+        assert!(
+            log2_str.contains(&nested_mnt.display().to_string()),
+            "expected log to name skipped nested mount, got: {log2_str}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_job_dir_bind_mount_helper_2552() {
+        let Ok(target) = std::env::var("RVISOR_TEST_2552_REMOVE_TARGET") else {
+            return;
+        };
+        remove_job_dir(Path::new(&target));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_job_dir_respects_real_linux_bind_mount() {
+        let probe = std::process::Command::new("unshare")
+            .args(["-r", "-m", "true"])
+            .status();
+        if !matches!(probe, Ok(s) if s.success()) {
+            eprintln!(
+                "skipping real bind-mount test: unprivileged user+mount namespace unavailable"
+            );
+            return;
+        }
+
+        let tmp = TestTempDir::new("rvisor-2552-real-bind");
+        let backing = tmp.0.join("backing");
+        fs::create_dir_all(&backing).unwrap();
+        fs::write(backing.join("precious.txt"), b"never-delete").unwrap();
+
+        let exe = std::env::current_exe().expect("current_exe");
+
+        // 1. Bind mount directly ON job_dir (same filesystem, different mnt_id via statx).
+        let root_job = tmp.0.join("s-1-a-1.d");
+        fs::create_dir_all(&root_job).unwrap();
+        let status = std::process::Command::new("unshare")
+            .args([
+                "-r",
+                "-m",
+                "sh",
+                "-c",
+                r#"set -eu; mount --bind "$1" "$2"; RVISOR_TEST_2552_REMOVE_TARGET="$2" "$3" --exact worker::tests::remove_job_dir_bind_mount_helper_2552 --nocapture"#,
+                "sh",
+            ])
+            .arg(&backing)
+            .arg(&root_job)
+            .arg(&exe)
+            .status()
+            .expect("run unshare root bind mount test");
+        assert!(
+            status.success(),
+            "root bind mount helper failed: {status:?}"
+        );
+        assert_eq!(
+            fs::read(backing.join("precious.txt")).unwrap(),
+            b"never-delete",
+            "remove_job_dir emptied a bind mount placed on job_dir itself"
+        );
+
+        // 2. Bind mount INSIDE job_dir/mnt: sibling removed, bind-mounted backing untouched.
+        let nested_job = tmp.0.join("s-1-b-1.d");
+        let nested_mnt = nested_job.join("mnt");
+        fs::create_dir_all(&nested_mnt).unwrap();
+        fs::write(nested_job.join("sibling.txt"), b"remove-me").unwrap();
+        let status2 = std::process::Command::new("unshare")
+            .args([
+                "-r",
+                "-m",
+                "sh",
+                "-c",
+                r#"set -eu; mount --bind "$1" "$2"; RVISOR_TEST_2552_REMOVE_TARGET="$3" "$4" --exact worker::tests::remove_job_dir_bind_mount_helper_2552 --nocapture"#,
+                "sh",
+            ])
+            .arg(&backing)
+            .arg(&nested_mnt)
+            .arg(&nested_job)
+            .arg(&exe)
+            .status()
+            .expect("run unshare nested bind mount test");
+        assert!(
+            status2.success(),
+            "nested bind mount helper failed: {status2:?}"
+        );
+        assert!(
+            !nested_job.join("sibling.txt").exists(),
+            "sibling outside bind mount should be removed"
+        );
+        assert_eq!(
+            fs::read(backing.join("precious.txt")).unwrap(),
+            b"never-delete",
+            "remove_job_dir emptied a bind mount nested inside job_dir"
+        );
     }
 }
