@@ -508,10 +508,10 @@ async fn run_accept_loop(
                 core.counters
                     .active_connections
                     .fetch_add(1, Ordering::Relaxed);
-                let guard = ActiveConnGuard {
+                let guard = Arc::new(ActiveConnGuard {
                     core: Arc::clone(&core),
                     _permit: permit,
-                };
+                });
                 let core_conn = Arc::clone(&core);
                 tokio::spawn(async move {
                     serve_proxy_connection(stream, core_conn, guard).await;
@@ -524,10 +524,15 @@ async fn run_accept_loop(
     }
 }
 
-async fn serve_proxy_connection(stream: TcpStream, core: Arc<ProxyCore>, _guard: ActiveConnGuard) {
+async fn serve_proxy_connection(
+    stream: TcpStream,
+    core: Arc<ProxyCore>,
+    guard: Arc<ActiveConnGuard>,
+) {
     let service = service_fn(move |req: Request<Incoming>| {
         let core = Arc::clone(&core);
-        async move { Ok::<_, Infallible>(handle_proxy_request(req, core).await) }
+        let guard = Arc::clone(&guard);
+        async move { Ok::<_, Infallible>(handle_proxy_request(req, core, guard).await) }
     });
 
     let _ = h1_server::Builder::new()
@@ -536,14 +541,18 @@ async fn serve_proxy_connection(stream: TcpStream, core: Arc<ProxyCore>, _guard:
         .await;
 }
 
-async fn handle_proxy_request(req: Request<Incoming>, core: Arc<ProxyCore>) -> Response<ProxyBody> {
+async fn handle_proxy_request(
+    req: Request<Incoming>,
+    core: Arc<ProxyCore>,
+    guard: Arc<ActiveConnGuard>,
+) -> Response<ProxyBody> {
     let Some(sandbox) = core.authenticate(req.headers()) else {
         core.counters.auth_failures.fetch_add(1, Ordering::Relaxed);
         return response_proxy_auth_required();
     };
 
     if req.method() == Method::CONNECT {
-        handle_connect_request(req, sandbox, core).await
+        handle_connect_request(req, sandbox, core, guard).await
     } else {
         handle_plain_http_request(req, sandbox, core).await
     }
@@ -553,6 +562,7 @@ async fn handle_connect_request(
     req: Request<Incoming>,
     sandbox: Arc<SandboxEntry>,
     core: Arc<ProxyCore>,
+    guard: Arc<ActiveConnGuard>,
 ) -> Response<ProxyBody> {
     let raw_target = match req.uri().authority() {
         Some(auth) => auth.as_str().to_owned(),
@@ -594,6 +604,7 @@ async fn handle_connect_request(
 
         let upgrade = hyper::upgrade::on(req);
         tokio::spawn(async move {
+            let _conn_guard = guard;
             let Ok(upgraded) = upgrade.await else {
                 return;
             };
@@ -645,6 +656,7 @@ async fn handle_connect_request(
     let core_mitm = Arc::clone(&core);
 
     tokio::spawn(async move {
+        let _conn_guard = guard;
         run_mitm_tunnel(
             upgrade,
             server_cfg,
@@ -737,6 +749,10 @@ async fn handle_mitm_http_request(
         return response_proxy_auth_required();
     };
 
+    if let Err((status, msg)) = validate_request_host_matches(&req, host, true) {
+        return response_status(status, msg);
+    }
+
     let matching_rules = sandbox.matching_rules(host);
     let out_req = match apply_substitution(req, &matching_rules, &core.counters).await {
         Ok(r) => r,
@@ -806,6 +822,10 @@ async fn handle_plain_http_request(
         Ok(parsed) => parsed,
         Err(_) => return response_status(StatusCode::BAD_REQUEST, "malformed HTTP proxy URI"),
     };
+
+    if let Err((status, msg)) = validate_request_host_matches(&req, &host, false) {
+        return response_status(status, msg);
+    }
 
     let target_addr = match resolve_and_admit(&host, port, &core.config).await {
         Ok(addr) => addr,
@@ -946,8 +966,11 @@ async fn apply_substitution(
             .fetch_add(body_count as u64, Ordering::Relaxed);
     }
 
-    parts.headers.remove(header::TRANSFER_ENCODING);
-    if let Ok(len_val) = HeaderValue::from_str(&replaced.len().to_string()) {
+    let had_transfer_encoding = parts.headers.remove(header::TRANSFER_ENCODING).is_some();
+    let had_content_length = parts.headers.contains_key(header::CONTENT_LENGTH);
+    if (!replaced.is_empty() || had_content_length || had_transfer_encoding)
+        && let Ok(len_val) = HeaderValue::from_str(&replaced.len().to_string())
+    {
         parts.headers.insert(header::CONTENT_LENGTH, len_val);
     }
 
@@ -984,6 +1007,99 @@ fn response_proxy_auth_required() -> Response<ProxyBody> {
         )
         .body(ProxyBody::from_text("proxy authentication required"))
         .expect("valid 407 response")
+}
+
+fn validate_request_host_matches(
+    req: &Request<Incoming>,
+    expected_host: &str,
+    require_host_header: bool,
+) -> Result<(), (StatusCode, &'static str)> {
+    let expected = expected_host.trim_end_matches('.');
+
+    if let Some(auth) = req.uri().authority() {
+        let uri_host = auth
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        if !uri_host.eq_ignore_ascii_case(expected) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "request authority does not match target host",
+            ));
+        }
+    }
+
+    let mut host_iter = req.headers().get_all(header::HOST).iter();
+    let Some(first_host) = host_iter.next() else {
+        if require_host_header {
+            return Err((StatusCode::BAD_REQUEST, "missing Host header"));
+        }
+        return Ok(());
+    };
+    if host_iter.next().is_some() {
+        return Err((StatusCode::BAD_REQUEST, "multiple Host headers"));
+    }
+
+    let raw = first_host
+        .to_str()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "non-UTF-8 Host header"))?;
+    let parsed_host =
+        extract_host_without_port(raw).ok_or((StatusCode::BAD_REQUEST, "malformed Host header"))?;
+    if !parsed_host.eq_ignore_ascii_case(expected) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Host header does not match target host",
+        ));
+    }
+
+    Ok(())
+}
+
+fn extract_host_without_port(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'\r' || b == b'\n' || b == b'/' || b == b'@')
+    {
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let ipv6 = &rest[..end];
+        let tail = &rest[end + 1..];
+        if !tail.is_empty() {
+            let port_str = tail.strip_prefix(':')?;
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+        }
+        let _: std::net::Ipv6Addr = ipv6.parse().ok()?;
+        return Some(ipv6.to_ascii_lowercase());
+    }
+
+    let host = if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        let port: u16 = p.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        h
+    } else {
+        trimmed
+    };
+
+    let normalized = host.trim_end_matches('.');
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(normalized.to_ascii_lowercase())
 }
 
 fn response_status(status: StatusCode, msg: &'static str) -> Response<ProxyBody> {

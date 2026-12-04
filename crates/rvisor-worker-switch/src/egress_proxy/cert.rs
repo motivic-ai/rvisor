@@ -367,8 +367,9 @@ fn build_leaf_tbs(
     encode_cn_name(&mut tbs_body, issuer_cn);
     // validity
     encode_validity(&mut tbs_body, not_before_unix_secs, not_after_unix_secs)?;
-    // subject Name
-    encode_cn_name(&mut tbs_body, host);
+    // subject Name (RFC 5280 ub-common-name <= 64 bytes; full hostname is in SAN)
+    let cn = if host.len() > 64 { &host[..64] } else { host };
+    encode_cn_name(&mut tbs_body, cn);
     // subjectPublicKeyInfo (P-256)
     encode_p256_spki(&mut tbs_body, subject_pub_key);
 

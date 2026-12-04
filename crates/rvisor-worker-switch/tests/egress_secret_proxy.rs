@@ -874,3 +874,158 @@ fn guest_env_exports_proxy_ca_and_placeholders_and_debug_redacts_secrets() {
     assert!(env.contains(&("MY_API_KEY".to_owned(), ph)));
     assert!(!env.iter().any(|(_, v)| v.contains(real_secret)));
 }
+
+#[test]
+fn domain_fronting_mismatched_host_rejected_without_injecting_secret() {
+    block_on(async {
+        let upstream_ca = EphemeralCa::generate().expect("upstream ca");
+        let (tls_addr, _) = spawn_tls_echo_server(&upstream_ca, "api.allowed.test").await;
+        let plain_addr = spawn_plain_echo_server().await;
+
+        let mut host_overrides = HashMap::new();
+        host_overrides.insert("api.allowed.test".to_owned(), tls_addr);
+        host_overrides.insert("plain.allowed.test".to_owned(), plain_addr);
+
+        let proxy = EgressProxyServer::start(EgressProxyConfig {
+            allow_private_upstreams: true,
+            extra_upstream_roots_der: vec![upstream_ca.ca_cert_der().to_vec()],
+            host_overrides,
+            handshake_timeout: Duration::from_secs(3),
+            connect_timeout: Duration::from_secs(3),
+            ..EgressProxyConfig::default()
+        })
+        .expect("start proxy");
+
+        let ph = generate_placeholder().unwrap();
+        let secret = "sk-fronting-must-not-leak";
+        let handle = proxy
+            .register_sandbox(
+                job(70),
+                70,
+                vec![EgressSecretRule {
+                    name: "api".into(),
+                    env_name: None,
+                    placeholder: ph.clone(),
+                    value: secret.into(),
+                    allow_hosts: vec![
+                        AllowHostPattern::parse("api.allowed.test").unwrap(),
+                        AllowHostPattern::parse("plain.allowed.test").unwrap(),
+                    ],
+                    scope: SecretInjectionScope::default(),
+                }],
+            )
+            .expect("register");
+        let auth = basic_auth_header(handle.proxy_token());
+
+        // 1. MITM tunnel to api.allowed.test with mismatched Host: attacker.cdn.test -> 403 Forbidden.
+        let (code, head, stream) =
+            send_connect(proxy.local_addr(), "api.allowed.test", 443, Some(&auth)).await;
+        assert_eq!(code, 200, "CONNECT failed: {head}");
+        let connector = TlsConnector::from(build_client_tls_config(&[handle.ca_cert_der()]));
+        let tls_stream = connector
+            .connect(
+                ServerName::try_from("api.allowed.test".to_owned()).unwrap(),
+                stream,
+            )
+            .await
+            .expect("MITM TLS handshake");
+        let (mut sender, conn) = h1_client::handshake(TokioIo::new(tls_stream))
+            .await
+            .expect("h1 over MITM");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let fronted_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/echo")
+            .header(header::HOST, "attacker.cdn.test")
+            .header(header::AUTHORIZATION, format!("Bearer {ph}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender
+            .send_request(fronted_req)
+            .await
+            .expect("send fronted");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(!String::from_utf8_lossy(&body).contains(secret));
+
+        // 2. Plaintext HTTP proxy with mismatched Host: attacker.cdn.test -> 403 Forbidden.
+        let plain_stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let (mut plain_sender, plain_conn) = h1_client::handshake(TokioIo::new(plain_stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = plain_conn.await;
+        });
+        let plain_fronted = Request::builder()
+            .method(Method::POST)
+            .uri("http://plain.allowed.test/v1/echo")
+            .header(header::HOST, "attacker.cdn.test")
+            .header(header::PROXY_AUTHORIZATION, &auth)
+            .header(header::AUTHORIZATION, format!("Bearer {ph}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let plain_resp = plain_sender.send_request(plain_fronted).await.unwrap();
+        assert_eq!(plain_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(proxy.stats().header_substitutions, 0);
+    });
+}
+
+#[test]
+fn connect_tunnel_retains_active_connection_permit_until_closed() {
+    block_on(async {
+        let upstream_ca = EphemeralCa::generate().expect("upstream ca");
+        let (other_addr, _) = spawn_tls_echo_server(&upstream_ca, "other.test").await;
+        let mut host_overrides = HashMap::new();
+        host_overrides.insert("other.test".to_owned(), other_addr);
+
+        let proxy = EgressProxyServer::start(EgressProxyConfig {
+            allow_private_upstreams: true,
+            max_connections: 1,
+            host_overrides,
+            handshake_timeout: Duration::from_secs(3),
+            connect_timeout: Duration::from_secs(3),
+            ..EgressProxyConfig::default()
+        })
+        .expect("start proxy");
+
+        let ph = generate_placeholder().unwrap();
+        let handle = proxy
+            .register_sandbox(
+                job(71),
+                71,
+                vec![EgressSecretRule {
+                    name: "api".into(),
+                    env_name: None,
+                    placeholder: ph,
+                    value: "sk-permit-test".into(),
+                    allow_hosts: vec![AllowHostPattern::parse("api.allowed.test").unwrap()],
+                    scope: SecretInjectionScope::default(),
+                }],
+            )
+            .expect("register");
+        let auth = basic_auth_header(handle.proxy_token());
+
+        // Open a blind passthrough CONNECT tunnel and keep it open.
+        let (code, head, stream) =
+            send_connect(proxy.local_addr(), "other.test", 443, Some(&auth)).await;
+        assert_eq!(code, 200, "CONNECT failed: {head}");
+
+        // Wait briefly for hyper's HTTP/1.1 upgrade future to hand off the stream;
+        // active_connections MUST remain 1 while the tunnel is open.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(proxy.stats().active_connections, 1);
+
+        drop(stream);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while proxy.stats().active_connections != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "active_connections did not drop to 0 after tunnel close"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+}
