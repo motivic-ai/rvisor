@@ -299,6 +299,49 @@ describe("TypeScript SDK cross-SDK conformance", () => {
     );
   });
 
+  test("streamLogs honors mid-stream AbortSignal and cancels reader on early break", async () => {
+    let closedEarly = false;
+    activeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      res.write(`${JSON.stringify({ stream: "stdout", line: "first" })}\n`);
+      res.on("close", () => {
+        closedEarly = true;
+      });
+    };
+
+    const client = new RvisorClient({ baseUrl, defaultTimeoutMs: 5000 });
+    const sbx = new Sandbox(client, {
+      id: "job-0000000000000001",
+      state: "running",
+      runtime: "rvisor",
+      tier: "on-demand",
+      preemption_outcome: "move",
+    });
+    // Early break should cancel reader and close underlying connection.
+    const seenEarly: string[] = [];
+    for await (const entry of sbx.streamLogs()) {
+      seenEarly.push(entry.line);
+      break;
+    }
+    assert.deepEqual(seenEarly, ["first"]);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(closedEarly, true);
+
+    // Mid-stream AbortSignal should abort an active read cleanly.
+    const ac = new AbortController();
+    const seenAbort: string[] = [];
+    await assert.rejects(async () => {
+      for await (const entry of sbx.streamLogs(
+        { follow: true },
+        { signal: ac.signal, timeoutMs: 0 },
+      )) {
+        seenAbort.push(entry.line);
+        ac.abort();
+      }
+    });
+    assert.deepEqual(seenAbort, ["first"]);
+  });
+
   test("generated schema metadata includes HTTP endpoints and RVRP constants", () => {
     assert.equal(HTTP_ENDPOINTS.length, 54);
     assert.equal(RVRP_PROTOCOL_VERSION, 2);

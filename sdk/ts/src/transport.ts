@@ -73,13 +73,13 @@ export class FetchTransport implements HttpTransport {
     return headers;
   }
 
-  private async executeFetch(
+  private async openFetch(
     method: string,
     url: string,
     headers: Record<string, string>,
     body: string | undefined,
     params?: HttpRequestParams,
-  ): Promise<Response> {
+  ): Promise<{ resp: Response; cleanup: () => void }> {
     const timeoutMs = params?.timeoutMs ?? this.defaultTimeoutMs;
     const controller = new AbortController();
     let timedOut = false;
@@ -101,14 +101,25 @@ export class FetchTransport implements HttpTransport {
           }, timeoutMs)
         : undefined;
 
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      if (params?.signal) {
+        params.signal.removeEventListener("abort", onExternalAbort);
+      }
+    };
+
     try {
-      return await this.fetchImpl(url, {
+      const resp = await this.fetchImpl(url, {
         method,
         headers,
         body,
         signal: controller.signal,
       });
+      return { resp, cleanup };
     } catch (err) {
+      cleanup();
       if (timedOut) {
         throw new RvisorTimeoutError(timeoutMs, { cause: err });
       }
@@ -116,13 +127,6 @@ export class FetchTransport implements HttpTransport {
         err instanceof Error ? err.message : String(err),
         { cause: err },
       );
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-      if (params?.signal) {
-        params.signal.removeEventListener("abort", onExternalAbort);
-      }
     }
   }
 
@@ -191,15 +195,19 @@ export class FetchTransport implements HttpTransport {
       body = JSON.stringify(params.body);
     }
 
-    const resp = await this.executeFetch(method, url, headers, body, params);
-    if (!resp.ok) {
-      await this.throwApiError(resp);
+    const { resp, cleanup } = await this.openFetch(method, url, headers, body, params);
+    try {
+      if (!resp.ok) {
+        await this.throwApiError(resp);
+      }
+      const text = await resp.text();
+      if (text.length === 0) {
+        return {} as T;
+      }
+      return JSON.parse(text) as T;
+    } finally {
+      cleanup();
     }
-    const text = await resp.text();
-    if (text.length === 0) {
-      return {} as T;
-    }
-    return JSON.parse(text) as T;
   }
 
   async *streamLogs(
@@ -221,27 +229,31 @@ export class FetchTransport implements HttpTransport {
       },
     });
 
-    const resp = await this.executeFetch("GET", url, headers, undefined, options);
-    if (!resp.ok) {
-      await this.throwApiError(resp);
-    }
-
-    const contentType = resp.headers.get("content-type") ?? "";
-    if (contentType.includes("application/json") || !resp.body) {
-      const payload = (await resp.json()) as SandboxLogsResponse;
-      for (const entry of payload.entries ?? []) {
-        yield entry;
-      }
-      return;
-    }
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
+    const { resp, cleanup } = await this.openFetch("GET", url, headers, undefined, options);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let streamCompleted = false;
     try {
+      if (!resp.ok) {
+        await this.throwApiError(resp);
+      }
+
+      const contentType = resp.headers.get("content-type") ?? "";
+      if (contentType.includes("application/json") || !resp.body) {
+        const payload = (await resp.json()) as SandboxLogsResponse;
+        for (const entry of payload.entries ?? []) {
+          yield entry;
+        }
+        streamCompleted = true;
+        return;
+      }
+
+      reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
       while (true) {
         const { value, done } = await reader.read();
         if (done) {
+          streamCompleted = true;
           break;
         }
         buffer += decoder.decode(value, { stream: true });
@@ -262,7 +274,13 @@ export class FetchTransport implements HttpTransport {
         yield lastEntry;
       }
     } finally {
-      reader.releaseLock();
+      if (reader !== undefined) {
+        if (!streamCompleted) {
+          await reader.cancel().catch(() => {});
+        }
+        reader.releaseLock();
+      }
+      cleanup();
     }
   }
 }
