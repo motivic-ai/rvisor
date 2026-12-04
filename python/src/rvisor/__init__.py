@@ -33,6 +33,7 @@ from .errors import (
     RvisorTimeoutError,
     TransportError,
 )
+from .replica import batched
 from .sdk import App, Image, Sandbox, Tunnel
 from .types import ExecResult, Snapshot
 
@@ -51,6 +52,7 @@ __all__ = [
     "Cron",
     "RetryPolicy",
     "Function",
+    "batched",
     "Workflow",
     "Server",
     # Data
