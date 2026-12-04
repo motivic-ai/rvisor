@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, RwLock, mpsc};
@@ -27,36 +27,11 @@ use rvisor_worker_pager::{
     WorkingSetList, WorkingSetRecorder, apply_working_set_prefetch, default_pager_ring_config,
     file_charge, run_pager_main,
 };
+use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
 // Test isolation helpers (unique PID + atomic counter temp dirs, drop-cleaned)
 // ---------------------------------------------------------------------------
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-pager-test-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 /// A child that another test spawns holds copies of this process's descriptors until it execs, and
 /// with them the shared lock on a blob file a test has just closed, so an eviction leaves that blob.
@@ -248,7 +223,7 @@ fn seed_blob_with_sidecar(store: &dyn PagerBlobStore, data: &[u8]) -> BlobId {
 #[test]
 fn verified_whole_get_persists_only_the_requested_unit_across_restart() {
     for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
-        let dir = TempDir::new("whole-restart");
+        let dir = tempfile::tempdir().expect("create test temp dir");
         let store = Arc::new(CountingStore::new(
             LocalDirStore::open(dir.path().join("store")).unwrap(),
         ));
@@ -302,7 +277,7 @@ fn verified_whole_get_persists_only_the_requested_unit_across_restart() {
 
 #[test]
 fn concurrent_resolves_share_verified_whole_get() {
-    let dir = TempDir::new("whole-concurrent");
+    let dir = tempfile::tempdir().expect("create test temp dir");
     let store = Arc::new(CountingStore::new(
         LocalDirStore::open(dir.path().join("store")).unwrap(),
     ));
@@ -373,7 +348,7 @@ fn sidecar_and_trusted_reads_fill_only_the_requested_unit() {
     let unit = DEFAULT_LEAF_SIZE as usize;
     let data = deterministic_bytes(3 * unit, 49);
     for mode in [VerifyMode::Eager, VerifyMode::SkipTrusted] {
-        let dir = TempDir::new("range-only");
+        let dir = tempfile::tempdir().expect("create test temp dir");
         let store = Arc::new(CountingStore::new(
             LocalDirStore::open(dir.path().join("store")).unwrap(),
         ));
@@ -418,7 +393,7 @@ fn corrupt_whole_get_leaves_no_entry_or_manifest() {
     let unit = DEFAULT_LEAF_SIZE as usize;
     let data = deterministic_bytes(3 * unit, 50);
     for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
-        let dir = TempDir::new("whole-corrupt");
+        let dir = tempfile::tempdir().expect("create test temp dir");
         let store = Arc::new(CountingStore::new(
             LocalDirStore::open(dir.path().join("store")).unwrap(),
         ));
@@ -466,7 +441,7 @@ fn whole_get_respects_accounting_mode_and_cache_job_and_tenant_budgets() {
             (2 * len, unit, u64::MAX),
             (2 * len, u64::MAX, unit),
         ] {
-            let dir = TempDir::new("whole-budget");
+            let dir = tempfile::tempdir().expect("create test temp dir");
             let store = Arc::new(CountingStore::new(
                 LocalDirStore::open(dir.path().join("store")).unwrap(),
             ));
@@ -519,7 +494,7 @@ fn whole_get_respects_accounting_mode_and_cache_job_and_tenant_budgets() {
 fn small_raw_blob_reuses_prefix_probe_without_whole_get() {
     for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
         for (len, seed) in [(8usize, 60u8), (4096, 61), (8192, 62)] {
-            let dir = TempDir::new("small-prefix-reuse");
+            let dir = tempfile::tempdir().expect("create test temp dir");
             let store = Arc::new(CountingStore::new(
                 LocalDirStore::open(dir.path().join("store")).unwrap(),
             ));
@@ -560,7 +535,7 @@ fn small_raw_blob_with_rvfb_magic_reuses_prefix_probe_without_whole_get() {
     let payloads = [b"RVFB1234".to_vec(), raw_4k, raw_8k, nested_frame];
     for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
         for data in &payloads {
-            let dir = TempDir::new("small-rvfb-prefix-reuse");
+            let dir = tempfile::tempdir().expect("create test temp dir");
             let store = Arc::new(CountingStore::new(
                 LocalDirStore::open(dir.path().join("store")).unwrap(),
             ));
@@ -587,7 +562,7 @@ fn small_raw_blob_with_rvfb_magic_reuses_prefix_probe_without_whole_get() {
 #[test]
 fn raw_blobs_outside_prefix_probe_window_still_use_whole_get() {
     for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
-        let dir = TempDir::new("outside-prefix-window");
+        let dir = tempfile::tempdir().expect("create test temp dir");
         let store = Arc::new(CountingStore::new(
             LocalDirStore::open(dir.path().join("store")).unwrap(),
         ));
@@ -625,7 +600,7 @@ fn raw_blobs_outside_prefix_probe_window_still_use_whole_get() {
 fn corrupt_small_raw_blob_prefix_probe_fails_verification() {
     for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
         for (len, corrupt_off, seed) in [(8usize, 7u64, 68u8), (4096, 1234, 69), (8192, 8191, 70)] {
-            let dir = TempDir::new("small-prefix-corrupt");
+            let dir = tempfile::tempdir().expect("create test temp dir");
             let store = Arc::new(CountingStore::new(
                 LocalDirStore::open(dir.path().join("store")).unwrap(),
             ));
@@ -664,7 +639,7 @@ fn corrupt_small_raw_blob_prefix_probe_fails_verification() {
 
 #[test]
 fn demo_1_and_2_cold_lazy_fetch_and_shared_host_inode() {
-    let tmp = TempDir::new("demo12");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store_dir = tmp.path().join("store");
     let cache_dir = tmp.path().join("cache");
     let sock_path = tmp.path().join("pager.sock");
@@ -775,7 +750,7 @@ fn demo_1_and_2_cold_lazy_fetch_and_shared_host_inode() {
 
 #[test]
 fn demo_3_working_set_record_envelope_and_cold_prefetch() {
-    let tmp = TempDir::new("demo3");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let cache_a = tmp.path().join("cache-a");
     let cache_b = tmp.path().join("cache-b");
 
@@ -895,7 +870,7 @@ fn demo_3_working_set_record_envelope_and_cold_prefetch() {
 #[test]
 fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
     let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = TempDir::new("demo4");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store_dir = tmp.path().join("store");
     let cache_dir = tmp.path().join("cache");
     let sock_path = tmp.path().join("pager.sock");
@@ -1100,7 +1075,7 @@ fn budget_cfg(cache_dir: &Path, max_cache_bytes: u64) -> PagerConfig {
 #[test]
 fn held_blobs_may_exceed_budget_until_their_descriptors_close() {
     let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = TempDir::new("held-over-budget");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blobs: Vec<BlobId> = (0..3)
         .map(|i| seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 0xC0 + i)))
@@ -1150,7 +1125,7 @@ fn held_blobs_may_exceed_budget_until_their_descriptors_close() {
 
 #[test]
 fn eviction_and_recovery_keep_a_blob_whose_file_cannot_be_probed() {
-    let tmp = TempDir::new("probe-error");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let cache_dir = tmp.path().join("cache");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blob = seed_blob_with_sidecar(store.as_ref(), &deterministic_bytes(512 * 1024, 0xD1));
@@ -1183,7 +1158,7 @@ fn eviction_and_recovery_keep_a_blob_whose_file_cannot_be_probed() {
 
 #[test]
 fn second_pager_on_one_cache_dir_is_refused() {
-    let tmp = TempDir::new("dir-lock");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let cache_dir = tmp.path().join("cache");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let first = PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), Arc::clone(&store)).unwrap();
@@ -1197,7 +1172,7 @@ fn second_pager_on_one_cache_dir_is_refused() {
 /// reached `exec` yet). A pager started in that window waits for the lock instead of failing.
 #[test]
 fn pager_start_waits_out_a_briefly_held_cache_dir_lock() {
-    let tmp = TempDir::new("dir-lock-brief");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let cache_dir = tmp.path().join("cache");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     drop(PagerDaemon::new(budget_cfg(&cache_dir, 1 << 20), Arc::clone(&store)).unwrap());
@@ -1234,7 +1209,7 @@ fn half_mib_blobs(store: &dyn PagerBlobStore, count: u8, seed: u8) -> Vec<BlobId
 
 #[test]
 fn a_job_keeping_every_descriptor_cannot_pass_its_bound() {
-    let tmp = TempDir::new("job-bound");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blobs = half_mib_blobs(store.as_ref(), 8, 0x10);
     let (budget, bound) = (HALF_MIB, 2 * cost(HALF_MIB));
@@ -1282,7 +1257,7 @@ fn a_job_keeping_every_descriptor_cannot_pass_its_bound() {
 
 #[test]
 fn a_job_at_its_bound_leaves_other_jobs_alone() {
-    let tmp = TempDir::new("job-bound-others");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blobs = half_mib_blobs(store.as_ref(), 3, 0x20);
     let bound = 2 * cost(HALF_MIB);
@@ -1322,7 +1297,7 @@ fn a_job_at_its_bound_leaves_other_jobs_alone() {
 
 #[test]
 fn a_job_charge_outlives_its_session_and_ends_with_its_registration() {
-    let tmp = TempDir::new("job-bound-release");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blobs = half_mib_blobs(store.as_ref(), 4, 0x30);
     let bound = 2 * cost(HALF_MIB);
@@ -1376,7 +1351,7 @@ fn a_job_charge_outlives_its_session_and_ends_with_its_registration() {
 #[test]
 fn a_cache_file_is_charged_once_and_its_successor_again() {
     let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = TempDir::new("job-bound-refetch");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let cache_dir = tmp.path().join("cache");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blobs = half_mib_blobs(store.as_ref(), 2, 0x40);
@@ -1416,7 +1391,7 @@ fn a_cache_file_is_charged_once_and_its_successor_again() {
 
 #[test]
 fn tiny_blobs_cost_a_fetch_unit_each() {
-    let tmp = TempDir::new("job-bound-tiny");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let cache_dir = tmp.path().join("cache");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let tiny: Vec<BlobId> = (0..64u64)
@@ -1459,7 +1434,7 @@ fn tiny_blobs_cost_a_fetch_unit_each() {
 #[test]
 fn flock_facts_the_pager_relies_on() {
     let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = TempDir::new("flock-facts");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let path = tmp.path().join("f");
     fs::write(&path, b"x").unwrap();
     let open = || File::open(&path).unwrap();
@@ -1506,7 +1481,7 @@ fn flock_facts_the_pager_relies_on() {
 #[test]
 fn a_job_locking_its_descriptor_stalls_no_other_job() {
     let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = TempDir::new("flock-ex");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blob = half_mib_blobs(store.as_ref(), 1, 0x60)[0];
     let daemon = PagerDaemon::new(
@@ -1645,7 +1620,7 @@ fn within_10s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Opti
 
 #[test]
 fn lease_facts_the_pager_relies_on() {
-    let tmp = TempDir::new("lease-facts");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let path = tmp.path().join("f");
     let data = deterministic_bytes(1 << 20, 0xE1);
     fs::write(&path, &data).unwrap();
@@ -1734,7 +1709,7 @@ fn lease_facts_the_pager_relies_on() {
 
 #[test]
 fn a_job_lease_on_its_descriptor_stalls_no_other_job() {
-    let tmp = TempDir::new("lease");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let data: Vec<Vec<u8>> = (0..3)
         .map(|i| deterministic_bytes(HALF_MIB as usize, 0x64 + i))
@@ -1805,7 +1780,7 @@ fn a_job_lease_on_its_descriptor_stalls_no_other_job() {
 
 #[test]
 fn failed_resolves_reach_upstream_at_a_bounded_rate_per_job() {
-    let tmp = TempDir::new("failed-rate");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = Arc::new(CountingStore::new(MemoryStore::new()));
     let blob = half_mib_blobs(store.as_ref(), 1, 0x68)[0];
     let daemon = PagerDaemon::new(
@@ -1883,7 +1858,7 @@ impl PagerBlobStore for HugeHeadStore {}
 
 #[test]
 fn a_first_unit_that_cannot_be_written_leaves_no_blob_file() {
-    let tmp = TempDir::new("orphan");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let cache_dir = tmp.path().join("cache");
     let store = HugeHeadStore(MemoryStore::new());
     let blob = seed_blob_with_sidecar(&store, &deterministic_bytes(HALF_MIB as usize, 0x6C));
@@ -1899,7 +1874,7 @@ fn a_first_unit_that_cannot_be_written_leaves_no_blob_file() {
 
 #[test]
 fn failed_resolves_and_prefetches_leave_no_daemon_state() {
-    let tmp = TempDir::new("failed-resolve");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let cache_dir = tmp.path().join("cache");
     let store = Arc::new(CountingStore::new(MemoryStore::new()));
     let blobs = half_mib_blobs(store.as_ref(), 3, 0x70);
@@ -1945,7 +1920,7 @@ fn failed_resolves_and_prefetches_leave_no_daemon_state() {
 
 #[test]
 fn inflight_dedupe_eight_concurrent_resolvers_single_upstream_fetch() {
-    let tmp = TempDir::new("dedupe8");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = Arc::new(CountingStore::new(MemoryStore::new()));
     let data = deterministic_bytes(512 * 1024, 0x55);
     let blob_id = seed_blob_with_sidecar(store.as_ref(), &data);
@@ -2011,7 +1986,7 @@ fn inflight_dedupe_eight_concurrent_resolvers_single_upstream_fetch() {
 
 #[test]
 fn tamper_detection_eager_and_lazy_verification() {
-    let tmp = TempDir::new("tamper");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = Arc::new(CountingStore::new(MemoryStore::new()));
     let data = deterministic_bytes(256 * 1024, 0x77);
     let blob_id = seed_blob_with_sidecar(store.as_ref(), &data);
@@ -2095,7 +2070,7 @@ fn tamper_detection_eager_and_lazy_verification() {
 
 #[test]
 fn put_memfd_private_copy_concurrent_mutation_and_freshness_window_f() {
-    let tmp = TempDir::new("put-f12");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = Arc::new(CountingStore::new(MemoryStore::new()));
 
     // Deterministic fake clock starting at real wall time so MemoryStore timestamps align.
@@ -2259,7 +2234,7 @@ fn put_memfd_private_copy_concurrent_mutation_and_freshness_window_f() {
 
 #[test]
 fn edge_cases_empty_blob_multi_unit_bounds_and_unregistered_rejection() {
-    let tmp = TempDir::new("edges");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = Arc::new(CountingStore::new(MemoryStore::new()));
     let empty_id = seed_blob_with_sidecar(store.as_ref(), &[]);
     let multi_data = deterministic_bytes(600 * 1024, 0xE1); // 3 units (256K + 256K + 88K)
@@ -2337,7 +2312,7 @@ fn edge_cases_empty_blob_multi_unit_bounds_and_unregistered_rejection() {
 
 #[test]
 fn external_bucket_authorization_tenant_isolation_and_overwrite_error() {
-    let tmp = TempDir::new("ext-f13");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let server = MockS3Server::start().unwrap();
     server.create_bucket("shared-ext", false); // unversioned (ETag pinned)
     server.create_bucket("ver-ext", true); // versioned (VersionId pinned)
@@ -2551,7 +2526,7 @@ fn external_bucket_authorization_tenant_isolation_and_overwrite_error() {
 
 #[test]
 fn peer_serve_pull_release_uncached_and_tenant_isolated() {
-    let tmp = TempDir::new("peer");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = Arc::new(MemoryStore::new());
     let daemon = PagerDaemon::new(PagerConfig::new(tmp.path().join("cache")), store).unwrap();
 
@@ -2677,7 +2652,7 @@ impl VolumeRelayBackend for RecordingRelayBackend {
 
 #[test]
 fn volume_relay_allowlist_and_authoritative_epoch_stamping() {
-    let tmp = TempDir::new("relay-v8");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let backend = Arc::new(RecordingRelayBackend::new());
     let daemon = PagerDaemon::new(
         PagerConfig::new(tmp.path().join("cache")),
@@ -2737,7 +2712,7 @@ fn volume_relay_allowlist_and_authoritative_epoch_stamping() {
 
 #[test]
 fn reverse_connect_s3_store_and_run_pager_main_cli() {
-    let tmp = TempDir::new("rev-s3-cli");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
 
     // 1. Test S3Store + MockS3Server + jailed-warden reverse connect.
     let s3_srv = MockS3Server::start_with_bucket("rvisor-blobs", true).unwrap();
@@ -2867,7 +2842,7 @@ impl PagerBlobStore for TruncatingRangeStore {}
 
 #[test]
 fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
-    let tmp = TempDir::new("review-fixes");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = Arc::new(TruncatingRangeStore {
         inner: MemoryStore::new(),
         truncate_after_header: AtomicBool::new(false),
@@ -3037,7 +3012,7 @@ fn resolve_framed(
 
 #[test]
 fn framed_blob_whose_manifest_ends_past_the_probe_resolves_in_every_verify_mode() {
-    let tmp = TempDir::new("framed-probe");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     // With 4 KiB leaves, 256 put the end of the embedded manifest past the 8 KiB probe; 160 put
     // the end of the header past it and the manifest inside it.
     for (leaves, header_reads) in [(256usize, 3), (160, 2)] {
@@ -3073,7 +3048,7 @@ fn framed_blob_whose_manifest_ends_past_the_probe_resolves_in_every_verify_mode(
 
 #[test]
 fn framed_header_read_stops_at_the_stored_length_and_at_a_short_reply() {
-    let tmp = TempDir::new("framed-bound");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let plain = deterministic_bytes(256 * 4096, 0x71);
     let (id, _, framed) = encode_framed(BlobClass::Data, &plain, 4096, Codec::Lz4).unwrap();
 
@@ -3131,7 +3106,7 @@ fn pager_client_applies_spin_budget_on_connect_and_reconnect() {
     assert_eq!(default_cfg.req.spin, SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
     assert_eq!(default_cfg.resp.spin, SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
 
-    let tmp = TempDir::new("client-spin-budget");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let sock_path = tmp.path().join("pager.sock");
     let store = Arc::new(MemoryStore::new());
     let relay_backend = Arc::new(RecordingRelayBackend::new());

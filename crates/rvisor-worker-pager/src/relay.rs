@@ -1,4 +1,4 @@
-//! Worker-authenticated shared-volume call relay (M9 Package V8).
+//! Worker-authenticated shared-volume call relay.
 //!
 //! Volume RPC calls from a sandbox travel over the sandbox's pager ring instead of the guest
 //! network stack (so deny-all egress policies never sever volume access). The pager verifies
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use rustls_pki_types::ServerName;
+use rvisor_common::bin::BinReader;
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 
 use crate::error::PagerError;
@@ -632,13 +633,18 @@ impl SocketVolumeRelayBackend {
                 payload.len()
             )));
         }
-        if payload[0..4] != VOLUME_FRAME_MAGIC {
+        let mut r = BinReader::new(payload);
+        let magic = r
+            .get_exact::<4>()
+            .map_err(|e| PagerError::InvalidRequest(format!("RVVM header truncated: {e}")))?;
+        if magic != VOLUME_FRAME_MAGIC {
             return Err(PagerError::InvalidRequest(format!(
-                "volume relay payload missing RVVM magic: {:?}",
-                &payload[0..4]
+                "volume relay payload missing RVVM magic: {magic:?}"
             )));
         }
-        let version = u16::from_le_bytes([payload[4], payload[5]]);
+        let version = r
+            .get_u16()
+            .map_err(|e| PagerError::InvalidRequest(format!("RVVM header truncated: {e}")))?;
         if !(MIN_VOLUME_PROTO_VERSION..=MAX_VOLUME_PROTO_VERSION).contains(&version) {
             return Err(PagerError::UnsupportedVersion {
                 found: version,
@@ -646,61 +652,82 @@ impl SocketVolumeRelayBackend {
                 max: MAX_VOLUME_PROTO_VERSION,
             });
         }
-        let msg_type = u16::from_le_bytes([payload[6], payload[7]]);
-        let body_len = u32::from_le_bytes(payload[8..12].try_into().expect("4 bytes")) as usize;
+        let msg_type = r
+            .get_u16()
+            .map_err(|e| PagerError::InvalidRequest(format!("RVVM header truncated: {e}")))?;
+        let body_len = r
+            .get_u32()
+            .map_err(|e| PagerError::InvalidRequest(format!("RVVM header truncated: {e}")))?
+            as usize;
+        let _corr = r
+            .get_u64()
+            .map_err(|e| PagerError::InvalidRequest(format!("RVVM header truncated: {e}")))?;
         let expected = VOLUME_FRAME_HEADER_LEN
             .checked_add(body_len)
             .ok_or_else(|| PagerError::InvalidRequest("RVVM frame length overflow".into()))?;
-        if payload.len() != expected {
+        if r.remaining() != body_len {
             return Err(PagerError::InvalidRequest(format!(
                 "volume relay payload length mismatch: got {}, header declares {expected}",
                 payload.len()
             )));
         }
 
-        let body = &payload[VOLUME_FRAME_HEADER_LEN..];
         match msg_type {
             MSG_HELLO => {
-                if body.len() != 4 {
+                if r.remaining() != 4 {
                     return Err(PagerError::InvalidRequest(format!(
                         "RVVM Hello payload must be 4 bytes, got {}",
-                        body.len()
+                        r.remaining()
                     )));
                 }
                 Ok(InspectedFrame::Hello)
             }
             MSG_REQUEST => {
-                if body.len() < 18 {
+                if r.remaining() < 18 {
                     return Err(PagerError::InvalidRequest(format!(
                         "RVVM Request body too short: {} < 18",
-                        body.len()
+                        r.remaining()
                     )));
                 }
-                let session_id = u64::from_le_bytes(body[0..8].try_into().expect("8 bytes"));
-                let env_seq = u64::from_le_bytes(body[8..16].try_into().expect("8 bytes"));
+                let session_id = r.get_u64().map_err(|e| {
+                    PagerError::InvalidRequest(format!("RVVM request truncated: {e}"))
+                })?;
+                let env_seq = r.get_u64().map_err(|e| {
+                    PagerError::InvalidRequest(format!("RVVM request truncated: {e}"))
+                })?;
                 if env_seq != seq {
                     return Err(PagerError::InvalidRequest(format!(
                         "RVVM envelope seq {env_seq} does not match relay seq {seq}"
                     )));
                 }
-                let req_tag = u16::from_le_bytes([body[16], body[17]]);
-                let req_body = &body[18..];
+                let req_tag = r.get_u16().map_err(|e| {
+                    PagerError::InvalidRequest(format!("RVVM request truncated: {e}"))
+                })?;
 
                 match req_tag {
                     REQ_OPEN_SESSION => {
                         // Layout: volume_id(8) + tenant_id(8) + job_id(10) + placement_epoch(8) + client_instance(8) + held_leases(...)
-                        if req_body.len() < 42 {
+                        if r.remaining() < 42 {
                             return Err(PagerError::InvalidRequest(
                                 "RVVM OpenSession payload truncated".into(),
                             ));
                         }
-                        let req_vol =
-                            u64::from_le_bytes(req_body[0..8].try_into().expect("8 bytes"));
-                        let req_job =
-                            JobId::from_le_bytes(req_body[16..26].try_into().expect("10 bytes"));
-                        let req_epoch = PlacementEpoch(u64::from_le_bytes(
-                            req_body[26..34].try_into().expect("8 bytes"),
-                        ));
+                        let req_vol = r.get_u64().map_err(|_| {
+                            PagerError::InvalidRequest("RVVM OpenSession payload truncated".into())
+                        })?;
+                        let _req_tenant = r.get_u64().map_err(|_| {
+                            PagerError::InvalidRequest("RVVM OpenSession payload truncated".into())
+                        })?;
+                        let req_job = JobId::from_le_bytes(
+                            r.get_exact::<{ JobId::WIRE_LEN }>().map_err(|_| {
+                                PagerError::InvalidRequest(
+                                    "RVVM OpenSession payload truncated".into(),
+                                )
+                            })?,
+                        );
+                        let req_epoch = PlacementEpoch(r.get_u64().map_err(|_| {
+                            PagerError::InvalidRequest("RVVM OpenSession payload truncated".into())
+                        })?);
                         if req_vol != volume_id || req_job != job_id || req_epoch != epoch {
                             return Err(PagerError::Unauthorized(format!(
                                 "OpenSession identity mismatch: frame=(vol={req_vol}, job={req_job:?}, epoch={}) != registered=(vol={volume_id}, job={job_id:?}, epoch={})",
@@ -711,13 +738,18 @@ impl SocketVolumeRelayBackend {
                     }
                     REQ_ANNOUNCE_PAUSE => {
                         // Layout: job_id(10) + until_unix_ms(8)
-                        if req_body.len() < 18 {
+                        if r.remaining() < 18 {
                             return Err(PagerError::InvalidRequest(
                                 "RVVM AnnouncePause payload truncated".into(),
                             ));
                         }
-                        let req_job =
-                            JobId::from_le_bytes(req_body[0..10].try_into().expect("10 bytes"));
+                        let req_job = JobId::from_le_bytes(
+                            r.get_exact::<{ JobId::WIRE_LEN }>().map_err(|_| {
+                                PagerError::InvalidRequest(
+                                    "RVVM AnnouncePause payload truncated".into(),
+                                )
+                            })?,
+                        );
                         if req_job != job_id {
                             return Err(PagerError::Unauthorized(format!(
                                 "AnnouncePause job mismatch: frame={req_job:?} != registered={job_id:?}"
@@ -737,15 +769,21 @@ impl SocketVolumeRelayBackend {
                     }
                     REQ_POLL_RECALLS => {
                         // Layout: volume_id(8) + job_id(10)
-                        if req_body.len() < 18 {
+                        if r.remaining() < 18 {
                             return Err(PagerError::InvalidRequest(
                                 "RVVM PollRecalls payload truncated".into(),
                             ));
                         }
-                        let req_vol =
-                            u64::from_le_bytes(req_body[0..8].try_into().expect("8 bytes"));
-                        let req_job =
-                            JobId::from_le_bytes(req_body[8..18].try_into().expect("10 bytes"));
+                        let req_vol = r.get_u64().map_err(|_| {
+                            PagerError::InvalidRequest("RVVM PollRecalls payload truncated".into())
+                        })?;
+                        let req_job = JobId::from_le_bytes(
+                            r.get_exact::<{ JobId::WIRE_LEN }>().map_err(|_| {
+                                PagerError::InvalidRequest(
+                                    "RVVM PollRecalls payload truncated".into(),
+                                )
+                            })?,
+                        );
                         if req_vol != volume_id || req_job != job_id {
                             return Err(PagerError::Unauthorized(format!(
                                 "PollRecalls identity mismatch: frame=(vol={req_vol}, job={req_job:?}) != registered=(vol={volume_id}, job={job_id:?})"
@@ -791,18 +829,19 @@ impl SocketVolumeRelayBackend {
     }
 
     fn parse_session_opened_id(reply: &[u8]) -> Option<u64> {
-        if reply.len() < VOLUME_FRAME_HEADER_LEN + 11 {
+        let mut r = BinReader::new(reply);
+        let _magic = r.get_exact::<4>().ok()?;
+        let _version = r.get_u16().ok()?;
+        if r.get_u16().ok()? != MSG_RESPONSE {
             return None;
         }
-        if u16::from_le_bytes([reply[6], reply[7]]) != MSG_RESPONSE {
-            return None;
-        }
-        let body = &reply[VOLUME_FRAME_HEADER_LEN..];
+        let _body_len = r.get_u32().ok()?;
+        let _corr = r.get_u64().ok()?;
         // Response::Ok (tag 0) + VolumeResponse::SessionOpened (u16 tag 4) + session_id (u64)
-        if body[0] != 0 || u16::from_le_bytes([body[1], body[2]]) != RESP_SESSION_OPENED {
+        if r.get_u8().ok()? != 0 || r.get_u16().ok()? != RESP_SESSION_OPENED {
             return None;
         }
-        Some(u64::from_le_bytes(body[3..11].try_into().expect("8 bytes")))
+        r.get_u64().ok()
     }
 
     fn refresh_deadline_timeouts(
@@ -833,18 +872,22 @@ impl SocketVolumeRelayBackend {
         Self::refresh_deadline_timeouts(stream, deadline, "header read")?;
         let mut hdr = [0u8; VOLUME_FRAME_HEADER_LEN];
         stream.read_exact(&mut hdr).map_err(classify_read_err)?;
-        if hdr[0..4] != VOLUME_FRAME_MAGIC {
+        let mut hdr_reader = BinReader::new(&hdr);
+        let reply_magic = hdr_reader.get_exact::<4>().expect("4 magic bytes");
+        if reply_magic != VOLUME_FRAME_MAGIC {
             return Err(RoundTripError::Protocol(PagerError::Protocol(format!(
-                "invalid RVVM reply magic from volume server: {:?}",
-                &hdr[0..4]
+                "invalid RVVM reply magic from volume server: {reply_magic:?}"
             ))));
         }
-        if hdr[12..20] != frame[12..20] {
+        let _reply_version = hdr_reader.get_u16().expect("2 version bytes");
+        let _reply_msg_type = hdr_reader.get_u16().expect("2 msg_type bytes");
+        let body_len = hdr_reader.get_u32().expect("4 body_len bytes") as usize;
+        let reply_corr = hdr_reader.get_exact::<8>().expect("8 corr bytes");
+        if reply_corr.as_slice() != &frame[12..20] {
             return Err(RoundTripError::Protocol(PagerError::Protocol(
                 "RVVM reply correlation_id mismatch".into(),
             )));
         }
-        let body_len = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
         let total_len = VOLUME_FRAME_HEADER_LEN
             .checked_add(body_len)
             .ok_or_else(|| {
@@ -886,27 +929,26 @@ fn classify_read_err(err: io::Error) -> RoundTripError {
 /// If `reply` is an `RVVM` `Response::Err(WireVolumeError { code: 27, message })` (`NotLeader`),
 /// return `Some(optional_leader_hint)`; otherwise return `None`.
 fn parse_not_leader_reply(reply: &[u8]) -> Option<Option<String>> {
-    if reply.len() < VOLUME_FRAME_HEADER_LEN + 7 {
+    let mut r = BinReader::new(reply);
+    let _magic = r.get_exact::<4>().ok()?;
+    let _version = r.get_u16().ok()?;
+    if r.get_u16().ok()? != MSG_RESPONSE {
         return None;
     }
-    let msg_type = u16::from_le_bytes([reply[6], reply[7]]);
-    if msg_type != MSG_RESPONSE {
-        return None;
-    }
-    let body = &reply[VOLUME_FRAME_HEADER_LEN..];
+    let _body_len = r.get_u32().ok()?;
+    let _corr = r.get_u64().ok()?;
     // Response::Err tag = 1, code: u16, msg_len: u32, msg: [u8; msg_len]
-    if body[0] != 1 {
+    if r.get_u8().ok()? != 1 {
         return None;
     }
-    let code = u16::from_le_bytes([body[1], body[2]]);
-    if code != WIRE_CODE_NOT_LEADER {
+    if r.get_u16().ok()? != WIRE_CODE_NOT_LEADER {
         return None;
     }
-    let msg_len = u32::from_le_bytes(body[3..7].try_into().expect("4 bytes")) as usize;
-    if 7usize.checked_add(msg_len) != Some(body.len()) {
+    let msg_len = r.get_u32().ok()? as usize;
+    if r.remaining() != msg_len {
         return Some(None);
     }
-    let Ok(msg) = std::str::from_utf8(&body[7..]) else {
+    let Ok(msg) = std::str::from_utf8(r.get_slice(msg_len).ok()?) else {
         return Some(None);
     };
     let hint = msg

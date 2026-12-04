@@ -36,7 +36,10 @@ fn restore_ram(
 
 #[test]
 fn odd_stream_writes_restore_mixed_host_pages_through_the_pager() {
-    let tmp = TempDir::new("odd-writes");
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-vivid-odd-writes-")
+        .tempdir()
+        .expect("tempdir");
     let (store, daemon, sock, job) = setup_daemon(&tmp, DEFAULT_FETCH_UNIT);
     let mut bytes = non_zero_pattern(16384 * 9, 17);
     bytes[4096..8192].fill(0);
@@ -69,7 +72,10 @@ fn odd_stream_writes_restore_mixed_host_pages_through_the_pager() {
 
 #[test]
 fn file_snapshot_restores_ram_clones_disks_and_shares_a_second_capture() {
-    let tmp = TempDir::new("vm-files");
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-vivid-vm-files-")
+        .tempdir()
+        .expect("tempdir");
     let path = tmp.path();
     let disk_size = 3 * EXTENT_LEAF_SPAN as usize;
     let mut disk_bytes = non_zero_pattern(disk_size, 4);
@@ -191,7 +197,10 @@ fn file_snapshot_restores_ram_clones_disks_and_shares_a_second_capture() {
 
 #[test]
 fn cold_restore_without_sidecars_keeps_a_page_that_is_a_framed_blob() {
-    let tmp = TempDir::new("cold-frame");
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-vivid-cold-frame-")
+        .tempdir()
+        .expect("tempdir");
     let (store, _daemon, sock, job) = setup_daemon(&tmp, DEFAULT_FETCH_UNIT);
     let store = store.as_ref();
     let (_, _, frame) = encode_framed(
@@ -231,7 +240,10 @@ fn cold_restore_without_sidecars_keeps_a_page_that_is_a_framed_blob() {
 
 #[test]
 fn disks_of_one_root_and_different_lengths_restore_through_one_base_cache() {
-    let tmp = TempDir::new("zero-disks");
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-vivid-zero-disks-")
+        .tempdir()
+        .expect("tempdir");
     let (store, _daemon, sock, job) = setup_daemon(&tmp, DEFAULT_FETCH_UNIT);
     let store = store.as_ref();
     let path = tmp.path();

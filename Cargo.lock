@@ -1694,11 +1694,13 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-infra-svid",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-warden-volume",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

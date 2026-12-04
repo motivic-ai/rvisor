@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{
     BlobId, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, DEFAULT_FILL_UNIT, DEFAULT_LEAF_SIZE,
     ExternalRangeStore, LocalDirStore, S3Config, S3Store, Tier, TieredStore, hex_encode,
+    parse_blob_id_hex,
 };
+use rvisor_common::fs::{atomic_write_file, write_addr_file as write_socket_addr_file};
 use rvisor_protocol::{BINARY_VERSION_TAG, JobId, PlacementEpoch, TenantId};
 use rvisor_ring::{
     DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig, SpinPolicy,
@@ -247,7 +249,7 @@ impl DaemonShared {
         let listener = UnixListener::bind(&path)?;
 
         if let Some(addr_path) = &held.addr_file
-            && let Err(err) = write_addr_file(addr_path, &path.display().to_string())
+            && let Err(err) = write_unix_addr_file(addr_path, &path)
         {
             drop(listener);
             let _ = fs::remove_file(&path);
@@ -382,7 +384,7 @@ impl PagerDaemon {
         })
     }
 
-    /// Install a [`VolumeRelayBackend`] (M9 V8) for forwarding authorized `VolumeRelay` calls.
+    /// Install a [`VolumeRelayBackend`] for forwarding authorized `VolumeRelay` calls.
     pub fn set_volume_relay(&self, backend: Arc<dyn VolumeRelayBackend>) {
         *self.shared.relay.write().unwrap_or_else(|e| e.into_inner()) =
             Some(VolumeRelay::new(backend));
@@ -1595,7 +1597,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     if let Some(sock) = socket_path {
         let bound = daemon.bind_unix(sock)?;
         if let Some(addr_path) = &addr_file {
-            write_addr_file(addr_path, &bound.display().to_string())?;
+            write_unix_addr_file(addr_path, &bound)?;
         }
         println!("listening={}", bound.display());
         let _ = std::io::stdout().flush();
@@ -1608,7 +1610,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         let srv = PeerStreamServer::bind_with_config(peer_addr, daemon.peers_arc(), peer_cfg)?;
         let bound = srv.local_addr();
         if let Some(peer_addr_path) = &peer_addr_file {
-            write_addr_file(peer_addr_path, &bound.to_string())?;
+            ensure_parent_dir(peer_addr_path)?;
+            write_socket_addr_file(peer_addr_path, bound)?;
         }
         println!("peer_listening={bound}");
         let _ = std::io::stdout().flush();
@@ -1734,39 +1737,19 @@ fn parse_s3_credentials_file(contents: &str, path: &Path) -> Result<(String, Str
     Ok((ak, sk))
 }
 
-fn write_addr_file(path: &Path, value: &str) -> Result<(), PagerError> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
+fn ensure_parent_dir(path: &Path) -> Result<(), PagerError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let pid = std::process::id();
-    let (mut file, tmp) = loop {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".pager-addr.tmp-{pid}-{n}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => break (f, candidate),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(PagerError::Io(e)),
-        }
-    };
-    let write_res = (|| -> Result<(), PagerError> {
-        writeln!(file, "{value}")?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_res
+    Ok(())
+}
+
+fn write_unix_addr_file(path: &Path, sock_path: &Path) -> Result<(), PagerError> {
+    ensure_parent_dir(path)?;
+    atomic_write_file(path, format!("{}\n", sock_path.display()).as_bytes())?;
+    Ok(())
 }
 
 const ADMIN_IDLE_POLL: Duration = Duration::from_millis(50);
@@ -2015,7 +1998,7 @@ fn dispatch_admin_line(line: &str, shared: &Arc<DaemonShared>) -> String {
             }
         }
         ["PREFETCH", id_s] => {
-            let Some(id) = parse_blob_id_hex(id_s) else {
+            let Ok(id) = parse_blob_id_hex(id_s) else {
                 return "ERR invalid blob id in PREFETCH".to_owned();
             };
             match WorkingSetList::load_from(shared.cache.store().as_ref(), &id) {
@@ -2146,7 +2129,7 @@ impl PagerAdminClient {
         let resp = self.round_trip(&format!("SAVE {} {}", job_id.shard, job_id.sequence))?;
         let parsed = resp.strip_prefix("OK ").and_then(|rest| {
             let (id, n) = rest.split_once(' ')?;
-            Some((parse_blob_id_hex(id)?, n.parse().ok()?))
+            Some((parse_blob_id_hex(id).ok()?, n.parse().ok()?))
         });
         parsed.ok_or_else(|| PagerError::Protocol(format!("unexpected admin SAVE reply: {resp:?}")))
     }
@@ -2206,17 +2189,6 @@ fn register_line(
         "REGISTER {} {} {} {} {}",
         job_id.shard, job_id.sequence, tenant_id, placement_epoch.0, vols
     )
-}
-
-fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
-    if s.len() != BlobId::WIRE_LEN * 2 || !s.is_ascii() {
-        return None;
-    }
-    let mut out = [0u8; BlobId::WIRE_LEN];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(BlobId::from_bytes(out))
 }
 
 fn encode_stats(s: &CacheStats) -> String {
@@ -2297,490 +2269,5 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Page
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    use crate::PagerClient;
-    use rvisor_blob::{BlobClass, BlobError, BlobMeta, BlobStore, MemoryStore};
-    use rvisor_ring::MemfdRegion;
-
-    struct PanicOnRead {
-        store: MemoryStore,
-        blob: BlobId,
-    }
-
-    impl BlobStore for PanicOnRead {
-        fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
-            self.store.put(id, data)
-        }
-
-        fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
-            assert_ne!(*id, self.blob, "injected blob read panic");
-            self.store.get(id)
-        }
-
-        fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
-            assert_ne!(*id, self.blob, "injected blob read panic");
-            self.store.get_range(id, offset, len)
-        }
-
-        fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
-            self.store.head(id)
-        }
-
-        fn delete(&self, id: &BlobId, version: Option<&str>) -> Result<bool, BlobError> {
-            self.store.delete(id, version)
-        }
-
-        fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
-            self.store.list(class)
-        }
-    }
-
-    impl PagerBlobStore for PanicOnRead {}
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "rvisor-sess-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn panic_test_daemon(dir: &TempDir, job: JobId) -> (PagerDaemon, BlobId, BlobId) {
-        let store = MemoryStore::new();
-        let (healthy, _) = store.put_data(b"healthy").unwrap();
-        let (fault, _) = store.put_data(b"fault").unwrap();
-        let daemon = PagerDaemon::new(
-            PagerConfig::new(&dir.0),
-            Arc::new(PanicOnRead { store, blob: fault }),
-        )
-        .unwrap();
-        daemon
-            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
-            .unwrap();
-        (daemon, healthy, fault)
-    }
-
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-    const RECEIVE_TIMEOUT: Duration = Duration::from_secs(60);
-
-    fn join<T>(thread: JoinHandle<T>) -> thread::Result<T> {
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        while !thread.is_finished() {
-            assert!(Instant::now() < deadline, "thread did not finish");
-            thread::sleep(Duration::from_millis(1));
-        }
-        thread.join()
-    }
-
-    struct TestSession {
-        client: PagerClient,
-        server: JoinHandle<()>,
-    }
-
-    impl TestSession {
-        fn connect(daemon: &PagerDaemon, job: JobId) -> Self {
-            let (client, server) = RingPair::create(default_pager_ring_config()).unwrap();
-            let shared = Arc::clone(&daemon.shared);
-            let server = thread::spawn(move || serve_session(shared, Some(job), server));
-            let client = PagerClient::connect_endpoint(job, client)
-                .unwrap()
-                .with_timeout(Some(RECEIVE_TIMEOUT));
-            Self { client, server }
-        }
-
-        fn end(mut self, fault: Option<BlobId>) {
-            if let Some(fault) = fault {
-                let err = self.client.resolve_blob(fault, 0, 1).unwrap_err();
-                assert!(err.is_closed(), "expected closed session, got {err:?}");
-                assert!(join(self.server).is_err(), "handler did not panic");
-            } else {
-                self.client.close();
-                join(self.server).unwrap();
-            }
-        }
-    }
-
-    fn hold_resources(client: &mut PagerClient, blob: BlobId) {
-        client.resolve_blob(blob, 0, 1).unwrap();
-        let fd = MemfdRegion::create("session-transfer", 1).unwrap();
-        client.peer_serve("transfer", &fd, 1).unwrap();
-    }
-
-    fn assert_job_state(daemon: &PagerDaemon, job: JobId, blob: BlobId, live: Option<usize>) {
-        assert_eq!(
-            (
-                daemon.cache().is_pinned(&blob),
-                daemon.peers().len(),
-                daemon
-                    .shared
-                    .active_sessions
-                    .lock()
-                    .unwrap()
-                    .get(&job)
-                    .copied()
-            ),
-            (live.is_some(), usize::from(live.is_some()), live),
-            "(blob pinned, peer transfers, registered sessions)"
-        );
-    }
-
-    fn live_predecessor(panic: bool) {
-        let dir = TempDir::new();
-        let job = JobId::new(1, 2);
-        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
-        let mut a = TestSession::connect(&daemon, job);
-        hold_resources(&mut a.client, healthy);
-        assert_job_state(&daemon, job, healthy, Some(1));
-
-        let mut b = TestSession::connect(&daemon, job);
-        b.client.prefetch(&[]).unwrap();
-        b.end(panic.then_some(fault));
-        assert_job_state(&daemon, job, healthy, Some(1));
-        a.client.prefetch(&[]).unwrap();
-        a.end(None);
-        assert_job_state(&daemon, job, healthy, None);
-    }
-
-    #[test]
-    fn session_close_preserves_live_predecessor() {
-        live_predecessor(false);
-    }
-
-    #[test]
-    fn session_panic_preserves_live_predecessor() {
-        live_predecessor(true);
-    }
-
-    fn oldest_ends_last(panic: bool) {
-        let dir = TempDir::new();
-        let job = JobId::new(1, 2);
-        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
-        let mut a = TestSession::connect(&daemon, job);
-        hold_resources(&mut a.client, healthy);
-        let mut b = TestSession::connect(&daemon, job);
-        b.client.prefetch(&[]).unwrap();
-        let mut c = TestSession::connect(&daemon, job);
-        c.client.prefetch(&[]).unwrap();
-
-        let fault = panic.then_some(fault);
-        c.end(fault);
-        b.end(fault);
-        // An older handler can still acquire resources after both newer handlers have left.
-        hold_resources(&mut a.client, healthy);
-        a.end(fault);
-        assert_job_state(&daemon, job, healthy, None);
-    }
-
-    #[test]
-    fn session_oldest_closes_last_releases_job() {
-        oldest_ends_last(false);
-    }
-
-    #[test]
-    fn session_oldest_panics_last_releases_job() {
-        oldest_ends_last(true);
-    }
-
-    #[test]
-    fn session_delayed_registration_counts_both_acknowledged_sessions() {
-        let dir = TempDir::new();
-        let job = JobId::new(1, 2);
-        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
-        let active = daemon.shared.active_sessions.lock().unwrap();
-        let mut first = TestSession::connect(&daemon, job);
-        let mut second = TestSession::connect(&daemon, job);
-        drop(active);
-
-        first.client.prefetch(&[]).unwrap();
-        hold_resources(&mut second.client, healthy);
-        assert_job_state(&daemon, job, healthy, Some(2));
-        first.end(Some(fault));
-        assert_job_state(&daemon, job, healthy, Some(1));
-        second.end(None);
-        assert_job_state(&daemon, job, healthy, None);
-    }
-
-    #[test]
-    fn session_failed_ack_preserves_current_session() {
-        let dir = TempDir::new();
-        let job = JobId::new(1, 2);
-        let (daemon, healthy, _) = panic_test_daemon(&dir, job);
-        let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
-        let mut current = PagerClient::connect_unix(job, &socket)
-            .unwrap()
-            .with_timeout(Some(RECEIVE_TIMEOUT));
-        hold_resources(&mut current, healthy);
-        assert_job_state(&daemon, job, healthy, Some(1));
-
-        let (mut client, server) = RingPair::create(default_pager_ring_config()).unwrap();
-        let version = current.negotiated_version();
-        let hello = crate::proto::encode_request(
-            version,
-            1,
-            &PagerRequest::Hello {
-                min_version: version,
-                max_version: version,
-                job_id: job,
-            },
-        )
-        .unwrap();
-        client.try_send(&hello).unwrap();
-        client.close();
-        let shared = Arc::clone(&daemon.shared);
-        join(thread::spawn(move || {
-            serve_session(shared, Some(job), server)
-        }))
-        .unwrap();
-        assert_job_state(&daemon, job, healthy, Some(1));
-    }
-
-    #[test]
-    fn session_panic_releases_job_resources() {
-        let dir = TempDir::new();
-        let job = JobId::new(1, 2);
-        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
-        let mut session = TestSession::connect(&daemon, job);
-        hold_resources(&mut session.client, healthy);
-        assert_job_state(&daemon, job, healthy, Some(1));
-        assert_eq!(daemon.cache_stats().pinned_blobs, 1);
-        session.end(Some(fault));
-        assert_job_state(&daemon, job, healthy, None);
-        assert_eq!(daemon.cache_stats().pinned_blobs, 0);
-
-        let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
-        let mut replacement = PagerClient::connect_unix(job, &socket)
-            .unwrap()
-            .with_timeout(Some(RECEIVE_TIMEOUT));
-        replacement.resolve_blob(healthy, 0, 1).unwrap();
-        assert_eq!(daemon.cache_stats().pinned_blobs, 1);
-    }
-
-    #[test]
-    fn session_panic_preserves_reconnecting_sessions_pin() {
-        let dir = TempDir::new();
-        let job = JobId::new(1, 2);
-        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
-        let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
-        let mut old = TestSession::connect(&daemon, job);
-        let fd = MemfdRegion::create("reconnect", 1).unwrap();
-        old.client.peer_serve("transfer", &fd, 1).unwrap();
-        let active = &daemon.shared.active_sessions;
-
-        let transfers = daemon.peers().hold_transfers();
-        let retiring = thread::spawn(move || old.end(Some(fault)));
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        while active
-            .try_lock()
-            .is_ok_and(|table| table.contains_key(&job))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "old session did not begin cleanup"
-            );
-            thread::yield_now();
-        }
-        let (ack, acknowledged) = std::sync::mpsc::channel();
-        let reconnect = thread::spawn(move || {
-            let mut replacement = PagerClient::connect_unix(job, socket)
-                .unwrap()
-                .with_timeout(Some(RECEIVE_TIMEOUT));
-            ack.send(()).unwrap();
-            replacement.resolve_blob(healthy, 0, 1).unwrap();
-            replacement
-        });
-        acknowledged.recv_timeout(RECEIVE_TIMEOUT).unwrap();
-        let registration_blocked =
-            matches!(active.try_lock(), Err(std::sync::TryLockError::WouldBlock));
-        drop(transfers);
-
-        join(retiring).unwrap();
-        let _replacement = join(reconnect).unwrap();
-        assert!(
-            registration_blocked,
-            "registration lock released during job cleanup"
-        );
-        assert_eq!(active.lock().unwrap().get(&job), Some(&1));
-        assert!(daemon.peers().is_empty());
-        assert!(
-            daemon.cache().is_pinned(&healthy),
-            "replacement lost its pin"
-        );
-    }
-
-    #[test]
-    fn stats_round_trip_every_field() {
-        let s = CacheStats {
-            cached_blobs: 1,
-            pinned_blobs: 2,
-            accounted_bytes: 3,
-            max_cache_bytes: 4,
-            cache_hits: 5,
-            cache_misses: 6,
-            inflight_coalesced: 7,
-            upstream_fetches: 8,
-            upstream_bytes_fetched: 9,
-            verify_failures: 10,
-            lazy_verify_failures: 11,
-            evictions: 12,
-            evicted_bytes: 13,
-            held_blobs: 14,
-            held_bytes: 15,
-            quota_denials: 18,
-            tenant_budget_rejections: 20,
-            active_tenants: 21,
-            metadata_entries: 19,
-            recovered_blobs: 16,
-            recovered_units: 17,
-            boot_cache_discarded: true,
-        };
-        assert_eq!(decode_stats(&encode_stats(&s)).unwrap(), s);
-    }
-
-    #[test]
-    fn admin_peer_expectations_and_working_set_round_trip() {
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-pager-admin-ws-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let store = Arc::new(rvisor_blob::MemoryStore::new());
-        let daemon = PagerDaemon::new(PagerConfig::new(&dir), store).unwrap();
-        let shared = &daemon.shared;
-        let job = JobId {
-            shard: 1,
-            sequence: 2,
-        };
-
-        assert_eq!(
-            dispatch_admin_line("REGISTER 1 2 3 4 - uid=5 pid=6", shared),
-            "OK"
-        );
-        let reg = shared.lookup_sandbox(job).unwrap();
-        assert_eq!(
-            (reg.expected_peer_uid, reg.expected_peer_pid),
-            (Some(5), Some(6))
-        );
-        assert!(dispatch_admin_line("REGISTER 1 2 3 4 - gid=5", shared).starts_with("ERR"));
-        assert!(dispatch_admin_line("REGISTER 1 2 3 4 - uid=x", shared).starts_with("ERR"));
-
-        assert!(dispatch_admin_line("SAVE 1 2", shared).starts_with("ERR"));
-        assert_eq!(dispatch_admin_line("RECORD 1 2", shared), "OK");
-        let blob = rvisor_blob::hash_data(b"blob");
-        shared.record_fault_if_active(job, blob, 0, 4096);
-        shared.record_fault_if_active(job, blob, 0, 4096);
-        shared.record_fault_if_active(job, blob, 262_144, 4096);
-        let saved = dispatch_admin_line("SAVE 1 2", shared);
-        let (id, n) = saved.strip_prefix("OK ").unwrap().split_once(' ').unwrap();
-        assert_eq!(n, "2");
-        let ws = WorkingSetList::load_from(
-            shared.cache.store().as_ref(),
-            &parse_blob_id_hex(id).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(ws.entries.len(), 2);
-        assert_eq!(ws.entries[1].offset, 262_144);
-        assert_eq!(
-            dispatch_admin_line(&format!("PREFETCH {id}"), shared),
-            "OK 2"
-        );
-        assert!(dispatch_admin_line("PREFETCH 00", shared).starts_with("ERR"));
-        assert_eq!(dispatch_admin_line("READY", shared), "OK");
-        assert_eq!(dispatch_admin_line("READY", shared), "OK");
-        assert!(dispatch_admin_line("READY extra", shared).starts_with("ERR"));
-        daemon.shutdown();
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_rejects_s3_secret_argv_flags_and_supports_flag_equals_syntax() {
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-pager-cli-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let err_ak = run_pager_main(&[
-            format!("--cache-dir={}", dir.display()),
-            "--s3-access-key".into(),
-            "ak".into(),
-        ])
-        .unwrap_err();
-        assert!(err_ak.to_string().contains("unknown CLI argument"));
-
-        let err_sk = run_pager_main(&[
-            format!("--cache-dir={}", dir.display()),
-            "--s3-secret-key=sk".into(),
-        ])
-        .unwrap_err();
-        assert!(err_sk.to_string().contains("unknown CLI argument"));
-
-        let err_bool = run_pager_main(&[
-            format!("--cache-dir={}", dir.display()),
-            "--sparse-accounting=true".into(),
-        ])
-        .unwrap_err();
-        assert!(err_bool.to_string().contains("does not take a value"));
-
-        let err_orphan_creds = run_pager_main(&[
-            format!("--cache-dir={}", dir.display()),
-            "--s3-credentials-file=/nonexistent/creds".into(),
-        ])
-        .unwrap_err();
-        assert!(
-            err_orphan_creds
-                .to_string()
-                .contains("--s3-credentials-file requires --s3-endpoint and --s3-bucket")
-        );
-
-        // --flag=value works end-to-end with short --exit-after-ms.
-        run_pager_main(&[
-            format!("--cache-dir={}", dir.display()),
-            "--max-cache-bytes=16777216".into(),
-            "--exit-after-ms=1".into(),
-        ])
-        .expect("pager --flag=value run");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_s3_credentials_file_formats_and_errors() {
-        let p = Path::new("/tmp/s3.creds");
-        let (ak, sk) = parse_s3_credentials_file(
-            "# comment\n\nAWS_ACCESS_KEY_ID = my-ak \nAWS_SECRET_ACCESS_KEY=my-sk\n",
-            p,
-        )
-        .unwrap();
-        assert_eq!(ak, "my-ak");
-        assert_eq!(sk, "my-sk");
-
-        let (ak2, sk2) =
-            parse_s3_credentials_file("access_key_id=ak2\nsecret_access_key=sk2\n", p).unwrap();
-        assert_eq!(ak2, "ak2");
-        assert_eq!(sk2, "sk2");
-
-        assert!(parse_s3_credentials_file("AWS_ACCESS_KEY_ID=only-ak\n", p).is_err());
-        assert!(
-            parse_s3_credentials_file("AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=sk\n", p).is_err()
-        );
-        assert!(
-            parse_s3_credentials_file("AWS_ACCESS_KEY_ID=ak\nAWS_SECRET_ACCESS_KEY=\n", p).is_err()
-        );
-        assert!(parse_s3_credentials_file("BAD_LINE_NO_EQUALS\n", p).is_err());
-        assert!(parse_s3_credentials_file("UNKNOWN_KEY=1\n", p).is_err());
-    }
-}
+#[path = "daemon_test.rs"]
+mod tests;

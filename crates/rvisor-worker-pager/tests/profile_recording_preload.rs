@@ -6,8 +6,6 @@
 //! via [`PagerClientBlobStore::prefetch_blob_profile`].
 
 use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,31 +19,6 @@ use rvisor_worker_pager::{
     LogicalSpace, PagerBlobStore, PagerCache, PagerClient, PagerClientBlobStore, PagerConfig,
     PagerDaemon, PagerError, ProfileRecordingBlobStore, ProfileTrigger, SandboxRegistration,
 };
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-pager-prof-rec-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Backing `PagerBlobStore` wrapper counting upstream `get` / `get_range` reads.
 struct CountingPagerStore<S: PagerBlobStore> {
@@ -127,7 +100,7 @@ fn function_boot_recording_profile_persistence_tenant_isolation_and_zero_miss_wa
     const TENANT_A: u64 = 101;
     const TENANT_B: u64 = 202;
 
-    let tmp = TempDir::new("warm-clone");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store_dir = tmp.path().join("store");
     let backing = Arc::new(LocalDirStore::open(&store_dir).expect("open backing"));
 
@@ -410,7 +383,7 @@ fn function_boot_recording_profile_persistence_tenant_isolation_and_zero_miss_wa
 
 #[test]
 fn profile_recording_blob_store_generic_store_and_repack_coalescing() {
-    let tmp = TempDir::new("generic");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open local store");
 
     let mem = fill_pattern(1024 * 1024, 123);
@@ -466,7 +439,7 @@ fn profile_recording_blob_store_generic_store_and_repack_coalescing() {
 /// memory range fits `max_hot_set_bytes`.
 #[test]
 fn hot_set_hint_skipped_when_no_memory_range_fits() {
-    let tmp = TempDir::new("hot-none");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open local store");
     let mem = fill_pattern(256 * 1024, 9);
     let (tree, _) = ExtentTree::write_full(&store, &mem, 256 * 1024, &[]).expect("write_full");
@@ -491,7 +464,7 @@ fn hot_set_hint_skipped_when_no_memory_range_fits() {
 /// in blob-offset order.
 #[test]
 fn register_memory_tree_maps_many_runs_per_blob() {
-    let tmp = TempDir::new("many-runs");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open local store");
     let pages = 256u64;
     let mem = fill_pattern((pages * 4096) as usize, 11);

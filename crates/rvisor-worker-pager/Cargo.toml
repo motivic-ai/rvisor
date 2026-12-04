@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-common = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-ring = { workspace = true }
@@ -23,6 +24,7 @@ signal-hook = { workspace = true }
 [dev-dependencies]
 rvisor-blob = { workspace = true, features = ["mock-s3"] }
 rvisor-warden-volume = { workspace = true }
+tempfile = { workspace = true }
 
 [[bench]]
 name = "job_disk"

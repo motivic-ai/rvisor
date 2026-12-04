@@ -1,5 +1,4 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -16,38 +15,13 @@ use rvisor_worker_pager::{
     PagerBlobStore, PagerClient, PagerClientBlobStore, PagerConfig, PagerDaemon, PagerError,
     SandboxRegistration,
 };
+use tempfile::TempDir;
 
 pub const TENANT_A: TenantId = 1001;
 pub const TENANT_B: TenantId = 2002;
 pub const WORKLOAD_KEY: &str = "fn:cross-host-cold-start";
 pub const BENCH_TRIALS: usize = 3;
 pub const BENCH_PREFETCH_WORKERS: usize = 8;
-
-/// RAII temporary directory isolated per test process and atomic sequence number.
-pub struct TempDir(pub PathBuf);
-
-impl TempDir {
-    pub fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-cross-host-pager-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self(path)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// RAII guard owning an independent worker [`PagerDaemon`] and its isolated cache/socket directory.
 ///
@@ -61,11 +35,11 @@ pub struct WorkerDaemonGuard {
 
 impl WorkerDaemonGuard {
     pub fn start(
-        label: &str,
+        _label: &str,
         backing: Arc<dyn PagerBlobStore>,
         prefetch_workers: usize,
     ) -> Result<Self, PagerError> {
-        let tmp = TempDir::new(label);
+        let tmp = tempfile::tempdir().expect("create unique temp dir");
         let sock_path = tmp.path().join("pager.sock");
         let mut cfg = PagerConfig::new(tmp.path().join("cache"));
         cfg.fetch_unit_bytes = 256 * 1024;

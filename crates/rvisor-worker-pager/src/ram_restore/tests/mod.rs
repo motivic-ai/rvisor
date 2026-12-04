@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::FileExt;
@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_blob::{BlobId, BlobStore, EXTENT_PAGE_SIZE, ExtentSource, ExtentTree, MemoryStore};
+use tempfile::TempDir;
 
 use crate::client::ResolvedRange;
 use crate::error::PagerError;
@@ -18,28 +19,6 @@ use super::{BlobRangeSource, RamRegion};
 
 mod plan;
 mod resolver;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-ram-restore-unit-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum RegionOp {
@@ -181,9 +160,9 @@ struct InMemorySource {
 }
 
 impl InMemorySource {
-    fn new(label: &str, store: Arc<MemoryStore>, unit_bytes: u64) -> Self {
+    fn new(_label: &str, store: Arc<MemoryStore>, unit_bytes: u64) -> Self {
         Self {
-            dir: TempDir::new(label),
+            dir: tempfile::tempdir().expect("create temp dir"),
             store,
             unit_bytes,
             blobs: HashMap::new(),
@@ -208,7 +187,7 @@ impl InMemorySource {
     fn ensure_entry(&mut self, blob_id: BlobId) -> &mut MemoryBlobEntry {
         if !self.blobs.contains_key(&blob_id) {
             let data = self.store.get(&blob_id).expect("blob in store");
-            let path = self.dir.0.join(format!("blob-{}", self.blobs.len()));
+            let path = self.dir.path().join(format!("blob-{}", self.blobs.len()));
             let f = OpenOptions::new()
                 .create(true)
                 .truncate(true)

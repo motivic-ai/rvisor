@@ -20,8 +20,7 @@
 //! ```
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,32 +36,6 @@ use rvisor_worker_pager::{
     PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PrefetchRange, SandboxRegistration,
     VerifyMode, WorkingSetList, apply_working_set_prefetch, default_pager_ring_config,
 };
-
-struct BenchTempDir {
-    path: PathBuf,
-}
-
-impl BenchTempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-pager-bench-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create bench temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for BenchTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn fill_pattern(len: usize, seed: u8) -> Vec<u8> {
     let mut buf = vec![0u8; len];
@@ -128,7 +101,7 @@ fn bench_verify_modes_and_cache_hit_latency() {
         ("Lazy", VerifyMode::Lazy),
         ("SkipTrusted", VerifyMode::SkipTrusted),
     ] {
-        let tmp = BenchTempDir::new(label);
+        let tmp = tempfile::tempdir().expect("create bench temp dir");
         let mut cfg = PagerConfig::new(tmp.path().join("cache"));
         cfg.fetch_unit_bytes = unit_bytes;
         cfg.verify_mode = mode;
@@ -198,7 +171,7 @@ fn bench_fetch_unit_sweep_and_put_memfd() {
     for unit_kib in [64usize, 128, 256, 512, 1024] {
         let unit_bytes = unit_kib * 1024;
         let units = total_bytes / unit_bytes;
-        let tmp = BenchTempDir::new("unit-sweep");
+        let tmp = tempfile::tempdir().expect("create bench temp dir");
         let mut cfg = PagerConfig::new(tmp.path().join("cache"));
         cfg.fetch_unit_bytes = unit_bytes;
         cfg.verify_mode = VerifyMode::Eager;
@@ -234,7 +207,7 @@ fn bench_fetch_unit_sweep_and_put_memfd() {
     let upload_iters: usize = 64;
 
     let upload_size: usize = 1024 * 1024; // 1 MiB blob
-    let tmp = BenchTempDir::new("put-memfd");
+    let tmp = tempfile::tempdir().expect("create bench temp dir");
     let up_store = Arc::new(MemoryStore::new());
     let daemon = PagerDaemon::new(PagerConfig::new(tmp.path().join("cache")), up_store).unwrap();
     let job = JobId::new(2, 2);
@@ -280,7 +253,7 @@ fn bench_fetch_unit_sweep_and_put_memfd() {
 }
 
 fn bench_cold_vs_prefetched_latency_injected_s3() {
-    let tmp = BenchTempDir::new("s3-prefetch");
+    let tmp = tempfile::tempdir().expect("create bench temp dir");
     let srv = MockS3Server::start_with_bucket("bench-blobs", true).unwrap();
     // 2 ms simulated remote S3 RTT per request.
     srv.set_latency(Duration::from_millis(2));
@@ -384,7 +357,7 @@ fn bench_concurrent_warm_resolve() {
     for ring in [true, false] {
         for same in [true, false] {
             for jobs in [2usize, 8, 32] {
-                let tmp = BenchTempDir::new("concurrent-warm");
+                let tmp = tempfile::tempdir().expect("create bench temp dir");
                 let mut cfg = PagerConfig::new(tmp.path().join("cache"));
                 cfg.fetch_unit_bytes = UNIT;
                 cfg.max_cache_bytes = (blobs.len() * UNIT * UNITS) as u64 * 2;
@@ -489,7 +462,7 @@ fn bench_warm_resolve_spin_policy() {
         );
 
         for (p_idx, &(label, policy)) in policies.iter().enumerate() {
-            let tmp = BenchTempDir::new("warm-spin");
+            let tmp = tempfile::tempdir().expect("create bench temp dir");
             let mut cfg = PagerConfig::new(tmp.path().join("cache"));
             cfg.fetch_unit_bytes = UNIT_BYTES;
             cfg.verify_mode = VerifyMode::Eager;
@@ -726,7 +699,7 @@ fn bench_concurrent_warm_resolve_spin_policy() {
             let total_ops = threads * iters;
 
             for (p_idx, &(label, policy)) in policies.iter().enumerate() {
-                let tmp = BenchTempDir::new("conc-warm-spin");
+                let tmp = tempfile::tempdir().expect("create bench temp dir");
                 let mut cfg = PagerConfig::new(tmp.path().join("cache"));
                 cfg.fetch_unit_bytes = UNIT;
                 cfg.verify_mode = VerifyMode::Eager;
@@ -938,7 +911,7 @@ fn bench_cold_resolve_spin_policy() {
 
                 for (p_idx, &(pol_label, policy)) in policies.iter().enumerate() {
                     let cell = (l_idx * THREAD_COUNTS.len() + t_idx) * policies.len() + p_idx;
-                    let tmp = BenchTempDir::new("cold-spin");
+                    let tmp = tempfile::tempdir().expect("create bench temp dir");
                     let mut cfg = PagerConfig::new(tmp.path().join("cache"));
                     cfg.fetch_unit_bytes = UNIT;
                     cfg.verify_mode = VerifyMode::Eager;

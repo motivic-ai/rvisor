@@ -19,7 +19,7 @@ use crate::ram_restore::{
 };
 
 use super::{
-    InMemorySource, MemoryRamRegion, RecordingSource, RegionOp, ScriptedSource, TempDir,
+    InMemorySource, MemoryRamRegion, RecordingSource, RegionOp, ScriptedSource,
     build_sample_ram_image, pattern_bytes,
 };
 
@@ -551,10 +551,10 @@ fn deduplicated_runs_same_blob_and_offset_not_coalesced_and_resolve_independentl
 
 #[test]
 fn pieces_of_one_cache_file_share_a_locked_descriptor_and_a_replacement_gets_its_own() {
-    let dir = TempDir::new("shared-fd");
+    let dir = tempfile::tempdir().expect("create temp dir");
     let page = EXTENT_PAGE_SIZE as usize;
     let cache_file = |name: &str, seed| {
-        let path = dir.0.join(name);
+        let path = dir.path().join(name);
         fs::write(&path, pattern_bytes(page, seed)).unwrap();
         path
     };
@@ -622,8 +622,8 @@ fn pieces_of_one_cache_file_share_a_locked_descriptor_and_a_replacement_gets_its
 
 #[test]
 fn a_later_answer_stays_open_when_the_kept_descriptor_cannot_be_locked() {
-    let dir = TempDir::new("kept-or-later");
-    let path = dir.0.join("cache-file");
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join("cache-file");
     fs::write(&path, b"x").unwrap();
     let kept = Arc::new(File::open(&path).unwrap());
     let later = || File::open(&path).unwrap();
@@ -640,8 +640,8 @@ fn a_later_answer_stays_open_when_the_kept_descriptor_cannot_be_locked() {
 
 #[test]
 fn contiguous_pieces_coalesce_only_on_one_descriptor() {
-    let dir = TempDir::new("no-coalesce");
-    let path = dir.0.join("cache-file");
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join("cache-file");
     let page = EXTENT_PAGE_SIZE;
     fs::write(&path, pattern_bytes(3 * page as usize, 5)).unwrap();
     let (blob, _) = MemoryStore::new().put_data(b"x").unwrap();
@@ -665,8 +665,8 @@ fn contiguous_pieces_coalesce_only_on_one_descriptor() {
 
 #[test]
 fn rejects_non_covering_and_zero_length_spans_in_build_and_on_missing() {
-    let dir = TempDir::new("bad-spans");
-    let blob_path = dir.0.join("blob.bin");
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let blob_path = dir.path().join("blob.bin");
     let blob_data = pattern_bytes(64 * 1024, 71);
     fs::write(&blob_path, &blob_data).unwrap();
 
@@ -834,8 +834,8 @@ fn ram_piece_end_saturates_and_span_past_total_len_is_rejected() {
         12_288
     );
 
-    let dir = TempDir::new("past-total-len");
-    let blob_path = dir.0.join("blob.bin");
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let blob_path = dir.path().join("blob.bin");
     let blob_data = pattern_bytes(32 * 1024, 91);
     fs::write(&blob_path, &blob_data).unwrap();
 

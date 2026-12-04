@@ -22,6 +22,7 @@
 //! the 8-byte ancillary tag matches `req_id`.
 
 use rvisor_blob::{BlobClass, BlobId, BlobMeta, ExternalPin};
+use rvisor_common::bin::{BinError, BinReader};
 use rvisor_protocol::JobId;
 
 use crate::error::{ErrorCode, PagerError};
@@ -183,7 +184,7 @@ pub enum PagerRequest {
     },
     /// Release a previously served peer transfer key and close its source memfd.
     PeerRelease { transfer_key: String },
-    /// Forward a shared-volume RPC payload through the worker-authenticated volume relay (M9 V8).
+    /// Forward a shared-volume RPC payload through the worker-authenticated volume relay.
     VolumeRelay {
         volume_id: u64,
         seq: u64,
@@ -424,14 +425,14 @@ pub fn encode_request(
 /// Decode a framed [`PagerRequest`], strictly validating magic, version, fd count, bounds, and
 /// absence of trailing bytes.
 pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
-    let (version, msg_type, fd_count, req_id) = read_header(bytes)?;
-    let mut cursor = PAGER_FRAME_HEADER_LEN;
+    let mut r = BinReader::new(bytes);
+    let (version, msg_type, fd_count, req_id) = read_header(&mut r)?;
 
     let request = match msg_type {
         REQ_HELLO => {
-            let min_version = read_u16(bytes, &mut cursor)?;
-            let max_version = read_u16(bytes, &mut cursor)?;
-            let job_id = read_job_id(bytes, &mut cursor)?;
+            let min_version = r.get_u16().map_err(map_bin_err)?;
+            let max_version = r.get_u16().map_err(map_bin_err)?;
+            let job_id = read_job_id(&mut r)?;
             PagerRequest::Hello {
                 min_version,
                 max_version,
@@ -439,9 +440,9 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
             }
         }
         REQ_RESOLVE_BLOB => {
-            let blob_id = read_blob_id(bytes, &mut cursor)?;
-            let offset = read_u64(bytes, &mut cursor)?;
-            let len = read_u64(bytes, &mut cursor)?;
+            let blob_id = read_blob_id(&mut r)?;
+            let offset = r.get_u64().map_err(map_bin_err)?;
+            let len = r.get_u64().map_err(map_bin_err)?;
             PagerRequest::ResolveBlob {
                 blob_id,
                 offset,
@@ -449,9 +450,9 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
             }
         }
         REQ_QUERY_BLOB_PRESENCE => {
-            let blob_id = read_blob_id(bytes, &mut cursor)?;
-            let offset = read_u64(bytes, &mut cursor)?;
-            let len = read_u64(bytes, &mut cursor)?;
+            let blob_id = read_blob_id(&mut r)?;
+            let offset = r.get_u64().map_err(map_bin_err)?;
+            let len = r.get_u64().map_err(map_bin_err)?;
             PagerRequest::QueryBlobPresence {
                 blob_id,
                 offset,
@@ -459,22 +460,20 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
             }
         }
         REQ_RESOLVE_EXTERNAL => {
-            let grant_id = read_u32(bytes, &mut cursor)?;
-            let key = read_str(bytes, &mut cursor, "external.key")?;
-            let pin_kind = read_u8(bytes, &mut cursor)?;
+            let grant_id = r.get_u32().map_err(map_bin_err)?;
+            let key = read_str(&mut r, "external.key")?;
+            let pin_kind = r.get_u8().map_err(map_bin_err)?;
             let pin = match pin_kind {
-                1 => {
-                    ExternalPin::VersionId(read_str(bytes, &mut cursor, "external.pin.version_id")?)
-                }
-                2 => ExternalPin::Etag(read_str(bytes, &mut cursor, "external.pin.etag")?),
+                1 => ExternalPin::VersionId(read_str(&mut r, "external.pin.version_id")?),
+                2 => ExternalPin::Etag(read_str(&mut r, "external.pin.etag")?),
                 other => {
                     return Err(PagerError::Protocol(format!(
                         "invalid external pin discriminant: {other}"
                     )));
                 }
             };
-            let offset = read_u64(bytes, &mut cursor)?;
-            let len = read_u64(bytes, &mut cursor)?;
+            let offset = r.get_u64().map_err(map_bin_err)?;
+            let len = r.get_u64().map_err(map_bin_err)?;
             PagerRequest::ResolveExternal {
                 grant_id,
                 key,
@@ -484,45 +483,43 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
             }
         }
         REQ_UNPIN_BLOB => {
-            let blob_id = read_blob_id(bytes, &mut cursor)?;
+            let blob_id = read_blob_id(&mut r)?;
             PagerRequest::UnpinBlob { blob_id }
         }
         REQ_REDECLARE_PINS => {
-            let count = read_u32(bytes, &mut cursor)? as usize;
+            let count = r.get_u32().map_err(map_bin_err)? as usize;
             if count > MAX_REDECLARE_PINS {
                 return Err(PagerError::Protocol(format!(
                     "redeclare_pins blob count {count} exceeds maximum {MAX_REDECLARE_PINS}"
                 )));
             }
-            let remaining = bytes.len() - cursor;
-            if count.saturating_mul(BlobId::WIRE_LEN) > remaining {
+            if count.saturating_mul(BlobId::WIRE_LEN) > r.remaining() {
                 return Err(PagerError::Protocol(
                     "redeclare_pins frame truncated".into(),
                 ));
             }
             let mut blobs = Vec::with_capacity(count);
             for _ in 0..count {
-                blobs.push(read_blob_id(bytes, &mut cursor)?);
+                blobs.push(read_blob_id(&mut r)?);
             }
             PagerRequest::RedeclarePins { blobs }
         }
         REQ_PREFETCH => {
-            let count = read_u32(bytes, &mut cursor)? as usize;
+            let count = r.get_u32().map_err(map_bin_err)? as usize;
             if count > MAX_PREFETCH_TARGETS {
                 return Err(PagerError::Protocol(format!(
                     "prefetch target count {count} exceeds maximum {MAX_PREFETCH_TARGETS}"
                 )));
             }
             let entry_len = BlobId::WIRE_LEN + 16;
-            let remaining = bytes.len() - cursor;
-            if count.saturating_mul(entry_len) > remaining {
+            if count.saturating_mul(entry_len) > r.remaining() {
                 return Err(PagerError::Protocol("prefetch frame truncated".into()));
             }
             let mut targets = Vec::with_capacity(count);
             for _ in 0..count {
-                let blob_id = read_blob_id(bytes, &mut cursor)?;
-                let offset = read_u64(bytes, &mut cursor)?;
-                let len = read_u64(bytes, &mut cursor)?;
+                let blob_id = read_blob_id(&mut r)?;
+                let offset = r.get_u64().map_err(map_bin_err)?;
+                let len = r.get_u64().map_err(map_bin_err)?;
                 targets.push(PrefetchRange {
                     blob_id,
                     offset,
@@ -532,7 +529,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
             PagerRequest::Prefetch { targets }
         }
         REQ_PUT_MEMFD => {
-            let class = match read_u8(bytes, &mut cursor)? {
+            let class = match r.get_u8().map_err(map_bin_err)? {
                 0 => BlobClass::Data,
                 1 => BlobClass::Index,
                 other => {
@@ -541,23 +538,23 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
                     )));
                 }
             };
-            let offset = read_u64(bytes, &mut cursor)?;
-            let len = read_u64(bytes, &mut cursor)?;
+            let offset = r.get_u64().map_err(map_bin_err)?;
+            let len = r.get_u64().map_err(map_bin_err)?;
             PagerRequest::PutMemfd { class, offset, len }
         }
         REQ_PEER_SERVE => {
-            let transfer_key = read_str(bytes, &mut cursor, "peer.transfer_key")?;
-            let total_len = read_u64(bytes, &mut cursor)?;
+            let transfer_key = read_str(&mut r, "peer.transfer_key")?;
+            let total_len = r.get_u64().map_err(map_bin_err)?;
             PagerRequest::PeerServe {
                 transfer_key,
                 total_len,
             }
         }
         REQ_PEER_PULL => {
-            let transfer_key = read_str(bytes, &mut cursor, "peer.transfer_key")?;
-            let src_offset = read_u64(bytes, &mut cursor)?;
-            let dst_offset = read_u64(bytes, &mut cursor)?;
-            let len = read_u64(bytes, &mut cursor)?;
+            let transfer_key = read_str(&mut r, "peer.transfer_key")?;
+            let src_offset = r.get_u64().map_err(map_bin_err)?;
+            let dst_offset = r.get_u64().map_err(map_bin_err)?;
+            let len = r.get_u64().map_err(map_bin_err)?;
             PagerRequest::PeerPull {
                 transfer_key,
                 src_offset,
@@ -566,19 +563,16 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
             }
         }
         REQ_PEER_RELEASE => {
-            let transfer_key = read_str(bytes, &mut cursor, "peer.transfer_key")?;
+            let transfer_key = read_str(&mut r, "peer.transfer_key")?;
             PagerRequest::PeerRelease { transfer_key }
         }
         REQ_VOLUME_RELAY => {
-            let volume_id = read_u64(bytes, &mut cursor)?;
-            let seq = read_u64(bytes, &mut cursor)?;
-            let payload_len = read_u32(bytes, &mut cursor)? as usize;
-            if payload_len > MAX_VOLUME_RELAY_PAYLOAD {
-                return Err(PagerError::Protocol(format!(
-                    "volume relay payload length {payload_len} exceeds maximum {MAX_VOLUME_RELAY_PAYLOAD}"
-                )));
-            }
-            let payload = read_bytes(bytes, &mut cursor, payload_len)?.to_vec();
+            let volume_id = r.get_u64().map_err(map_bin_err)?;
+            let seq = r.get_u64().map_err(map_bin_err)?;
+            let payload = r
+                .get_len_prefixed_u32(MAX_VOLUME_RELAY_PAYLOAD)
+                .map_err(map_bin_err)?
+                .to_vec();
             PagerRequest::VolumeRelay {
                 volume_id,
                 seq,
@@ -598,12 +592,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<RequestFrame, PagerError> {
             request.expected_fd_count()
         )));
     }
-    if cursor != bytes.len() {
-        return Err(PagerError::Protocol(format!(
-            "request frame has {} trailing bytes",
-            bytes.len() - cursor
-        )));
-    }
+    r.finish_exact().map_err(map_bin_err)?;
 
     Ok(RequestFrame {
         version,
@@ -693,19 +682,19 @@ pub fn encode_response(
 /// Decode a framed [`PagerResponse`], strictly validating magic, version, fd count, bounds, and
 /// absence of trailing bytes.
 pub fn decode_response(bytes: &[u8]) -> Result<ResponseFrame, PagerError> {
-    let (version, msg_type, fd_count, req_id) = read_header(bytes)?;
-    let mut cursor = PAGER_FRAME_HEADER_LEN;
+    let mut r = BinReader::new(bytes);
+    let (version, msg_type, fd_count, req_id) = read_header(&mut r)?;
 
     let response = match msg_type {
         RESP_HELLO_ACK => {
-            let negotiated_version = read_u16(bytes, &mut cursor)?;
+            let negotiated_version = r.get_u16().map_err(map_bin_err)?;
             PagerResponse::HelloAck { negotiated_version }
         }
         RESP_OK => PagerResponse::Ok,
         RESP_RESOLVED => {
-            let present_offset = read_u64(bytes, &mut cursor)?;
-            let present_len = read_u64(bytes, &mut cursor)?;
-            let total_len = read_u64(bytes, &mut cursor)?;
+            let present_offset = r.get_u64().map_err(map_bin_err)?;
+            let present_len = r.get_u64().map_err(map_bin_err)?;
+            let total_len = r.get_u64().map_err(map_bin_err)?;
             PagerResponse::Resolved {
                 present_offset,
                 present_len,
@@ -713,13 +702,13 @@ pub fn decode_response(bytes: &[u8]) -> Result<ResponseFrame, PagerError> {
             }
         }
         RESP_PUT_COMPLETE => {
-            let blob_id = read_blob_id(bytes, &mut cursor)?;
-            let size = read_u64(bytes, &mut cursor)?;
-            let last_written_unix_ms = read_u64(bytes, &mut cursor)?;
-            let has_vid = read_u8(bytes, &mut cursor)?;
+            let blob_id = read_blob_id(&mut r)?;
+            let size = r.get_u64().map_err(map_bin_err)?;
+            let last_written_unix_ms = r.get_u64().map_err(map_bin_err)?;
+            let has_vid = r.get_u8().map_err(map_bin_err)?;
             let version_id = match has_vid {
                 0 => None,
-                1 => Some(read_str(bytes, &mut cursor, "blob_meta.version_id")?),
+                1 => Some(read_str(&mut r, "blob_meta.version_id")?),
                 other => {
                     return Err(PagerError::Protocol(format!(
                         "invalid version_id presence flag: {other}"
@@ -736,22 +725,19 @@ pub fn decode_response(bytes: &[u8]) -> Result<ResponseFrame, PagerError> {
             }
         }
         RESP_VOLUME_RELAY_REPLY => {
-            let payload_len = read_u32(bytes, &mut cursor)? as usize;
-            if payload_len > MAX_VOLUME_RELAY_PAYLOAD {
-                return Err(PagerError::Protocol(format!(
-                    "volume relay reply length {payload_len} exceeds maximum {MAX_VOLUME_RELAY_PAYLOAD}"
-                )));
-            }
-            let payload = read_bytes(bytes, &mut cursor, payload_len)?.to_vec();
+            let payload = r
+                .get_len_prefixed_u32(MAX_VOLUME_RELAY_PAYLOAD)
+                .map_err(map_bin_err)?
+                .to_vec();
             PagerResponse::VolumeRelayReply { payload }
         }
         RESP_NOT_PRESENT => PagerResponse::NotPresent,
         RESP_ERROR => {
-            let raw_code = read_u16(bytes, &mut cursor)?;
+            let raw_code = r.get_u16().map_err(map_bin_err)?;
             let code = ErrorCode::from_u16(raw_code).ok_or_else(|| {
                 PagerError::Protocol(format!("unknown pager wire error code: {raw_code}"))
             })?;
-            let message = read_str(bytes, &mut cursor, "error.message")?;
+            let message = read_str(&mut r, "error.message")?;
             PagerResponse::Error { code, message }
         }
         other => {
@@ -767,18 +753,17 @@ pub fn decode_response(bytes: &[u8]) -> Result<ResponseFrame, PagerError> {
             response.expected_fd_count()
         )));
     }
-    if cursor != bytes.len() {
-        return Err(PagerError::Protocol(format!(
-            "response frame has {} trailing bytes",
-            bytes.len() - cursor
-        )));
-    }
+    r.finish_exact().map_err(map_bin_err)?;
 
     Ok(ResponseFrame {
         version,
         req_id,
         response,
     })
+}
+
+fn map_bin_err(err: BinError) -> PagerError {
+    PagerError::Protocol(err.to_string())
 }
 
 fn write_header(buf: &mut Vec<u8>, version: u16, msg_type: u8, fd_count: u8, req_id: u64) {
@@ -789,20 +774,20 @@ fn write_header(buf: &mut Vec<u8>, version: u16, msg_type: u8, fd_count: u8, req
     buf.extend_from_slice(&req_id.to_le_bytes());
 }
 
-fn read_header(bytes: &[u8]) -> Result<(u16, u8, u8, u64), PagerError> {
-    if bytes.len() < PAGER_FRAME_HEADER_LEN {
+fn read_header(r: &mut BinReader<'_>) -> Result<(u16, u8, u8, u64), PagerError> {
+    if r.remaining() < PAGER_FRAME_HEADER_LEN {
         return Err(PagerError::Protocol(format!(
             "pager frame too short: expected at least {PAGER_FRAME_HEADER_LEN} bytes, got {}",
-            bytes.len()
+            r.remaining()
         )));
     }
-    if bytes[0..4] != PAGER_PROTO_MAGIC {
+    let magic = r.get_exact::<4>().map_err(map_bin_err)?;
+    if magic != PAGER_PROTO_MAGIC {
         return Err(PagerError::Protocol(format!(
-            "invalid pager frame magic: {:?}",
-            &bytes[0..4]
+            "invalid pager frame magic: {magic:?}"
         )));
     }
-    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let version = r.get_u16().map_err(map_bin_err)?;
     if !is_supported_proto_version(version) {
         return Err(PagerError::UnsupportedVersion {
             found: version,
@@ -810,9 +795,9 @@ fn read_header(bytes: &[u8]) -> Result<(u16, u8, u8, u64), PagerError> {
             max: PAGER_PROTO_VERSION,
         });
     }
-    let msg_type = bytes[6];
-    let fd_count = bytes[7];
-    let req_id = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
+    let msg_type = r.get_u8().map_err(map_bin_err)?;
+    let fd_count = r.get_u8().map_err(map_bin_err)?;
+    let req_id = r.get_u64().map_err(map_bin_err)?;
     Ok((version, msg_type, fd_count, req_id))
 }
 
@@ -828,57 +813,14 @@ fn write_str(buf: &mut Vec<u8>, s: &str, field: &'static str) -> Result<(), Page
     Ok(())
 }
 
-fn read_bytes<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8], PagerError> {
-    let end = cursor
-        .checked_add(len)
-        .ok_or_else(|| PagerError::Protocol("frame cursor overflow".into()))?;
-    if end > bytes.len() {
-        return Err(PagerError::Protocol(format!(
-            "frame truncated: needed {end} bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let slice = &bytes[*cursor..end];
-    *cursor = end;
-    Ok(slice)
+fn read_str(r: &mut BinReader<'_>, field: &'static str) -> Result<String, PagerError> {
+    r.get_str_u32(MAX_STRING_LEN)
+        .map(str::to_owned)
+        .map_err(|err| PagerError::Protocol(format!("{field}: {err}")))
 }
 
-fn read_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, PagerError> {
-    Ok(read_bytes(bytes, cursor, 1)?[0])
-}
-
-fn read_u16(bytes: &[u8], cursor: &mut usize) -> Result<u16, PagerError> {
-    let b = read_bytes(bytes, cursor, 2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, PagerError> {
-    let b = read_bytes(bytes, cursor, 4)?;
-    Ok(u32::from_le_bytes(b.try_into().expect("4 bytes")))
-}
-
-fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, PagerError> {
-    let b = read_bytes(bytes, cursor, 8)?;
-    Ok(u64::from_le_bytes(b.try_into().expect("8 bytes")))
-}
-
-fn read_str(bytes: &[u8], cursor: &mut usize, field: &'static str) -> Result<String, PagerError> {
-    let len = read_u32(bytes, cursor)? as usize;
-    if len > MAX_STRING_LEN {
-        return Err(PagerError::Protocol(format!(
-            "{field} length {len} exceeds maximum {MAX_STRING_LEN}"
-        )));
-    }
-    let raw = read_bytes(bytes, cursor, len)?;
-    let s = std::str::from_utf8(raw)
-        .map_err(|_| PagerError::Protocol(format!("invalid UTF-8 in {field}")))?;
-    Ok(s.to_owned())
-}
-
-fn read_blob_id(bytes: &[u8], cursor: &mut usize) -> Result<BlobId, PagerError> {
-    let raw: [u8; BlobId::WIRE_LEN] = read_bytes(bytes, cursor, BlobId::WIRE_LEN)?
-        .try_into()
-        .expect("BlobId::WIRE_LEN");
+fn read_blob_id(r: &mut BinReader<'_>) -> Result<BlobId, PagerError> {
+    let raw = r.get_exact::<{ BlobId::WIRE_LEN }>().map_err(map_bin_err)?;
     let id = BlobId::from_bytes(raw);
     let _alg = id
         .tag
@@ -887,278 +829,11 @@ fn read_blob_id(bytes: &[u8], cursor: &mut usize) -> Result<BlobId, PagerError> 
     Ok(id)
 }
 
-fn read_job_id(bytes: &[u8], cursor: &mut usize) -> Result<JobId, PagerError> {
-    let raw: [u8; JobId::WIRE_LEN] = read_bytes(bytes, cursor, JobId::WIRE_LEN)?
-        .try_into()
-        .expect("JobId::WIRE_LEN");
+fn read_job_id(r: &mut BinReader<'_>) -> Result<JobId, PagerError> {
+    let raw = r.get_exact::<{ JobId::WIRE_LEN }>().map_err(map_bin_err)?;
     Ok(JobId::from_le_bytes(raw))
 }
 
 #[cfg(test)]
-mod tests {
-    use rvisor_blob::{hash_data, hash_index};
-
-    use super::*;
-
-    #[test]
-    fn roundtrip_all_requests_and_responses() {
-        let data_id = hash_data(b"hello pager");
-        let idx_id = hash_index(b"index payload");
-        let job = JobId::new(7, 42);
-
-        let requests = [
-            PagerRequest::Hello {
-                min_version: PAGER_PROTO_VERSION,
-                max_version: PAGER_PROTO_VERSION,
-                job_id: job,
-            },
-            PagerRequest::ResolveBlob {
-                blob_id: data_id,
-                offset: 4096,
-                len: 65536,
-            },
-            PagerRequest::QueryBlobPresence {
-                blob_id: data_id,
-                offset: 8192,
-                len: 262_144,
-            },
-            PagerRequest::ResolveExternal {
-                grant_id: 9,
-                key: "datasets/train.bin".into(),
-                pin: ExternalPin::Etag("abc123".into()),
-                offset: 0,
-                len: 262_144,
-            },
-            PagerRequest::ResolveExternal {
-                grant_id: 10,
-                key: "weights/v2.safetensors".into(),
-                pin: ExternalPin::VersionId("v17".into()),
-                offset: 1024,
-                len: 4096,
-            },
-            PagerRequest::UnpinBlob { blob_id: data_id },
-            PagerRequest::RedeclarePins {
-                blobs: vec![data_id, idx_id],
-            },
-            PagerRequest::Prefetch {
-                targets: vec![
-                    PrefetchRange {
-                        blob_id: data_id,
-                        offset: 0,
-                        len: 4096,
-                    },
-                    PrefetchRange {
-                        blob_id: idx_id,
-                        offset: 4096,
-                        len: 8192,
-                    },
-                ],
-            },
-            PagerRequest::PutMemfd {
-                class: BlobClass::Data,
-                offset: 128,
-                len: 65_536,
-            },
-            PagerRequest::PeerServe {
-                transfer_key: "mig-1-epoch-2".into(),
-                total_len: 1_048_576,
-            },
-            PagerRequest::PeerPull {
-                transfer_key: "mig-1-epoch-2".into(),
-                src_offset: 4096,
-                dst_offset: 8192,
-                len: 4096,
-            },
-            PagerRequest::PeerRelease {
-                transfer_key: "mig-1-epoch-2".into(),
-            },
-            PagerRequest::VolumeRelay {
-                volume_id: 99,
-                seq: 1234,
-                payload: vec![1, 2, 3, 4, 5],
-            },
-        ];
-
-        for (i, req) in requests.iter().enumerate() {
-            let encoded = encode_request(PAGER_PROTO_VERSION, i as u64 + 1, req).unwrap();
-            let decoded = decode_request(&encoded).unwrap();
-            assert_eq!(decoded.version, PAGER_PROTO_VERSION);
-            assert_eq!(decoded.req_id, i as u64 + 1);
-            assert_eq!(&decoded.request, req);
-        }
-
-        let responses = [
-            PagerResponse::HelloAck {
-                negotiated_version: PAGER_PROTO_VERSION,
-            },
-            PagerResponse::Ok,
-            PagerResponse::Resolved {
-                present_offset: 0,
-                present_len: 262_144,
-                total_len: 1_048_576,
-            },
-            PagerResponse::PutComplete {
-                blob_id: data_id,
-                meta: BlobMeta {
-                    size: 11,
-                    last_written_unix_ms: 1_700_000_000_000,
-                    version_id: Some("v1".into()),
-                },
-            },
-            PagerResponse::PutComplete {
-                blob_id: idx_id,
-                meta: BlobMeta {
-                    size: 13,
-                    last_written_unix_ms: 1_700_000_000_001,
-                    version_id: None,
-                },
-            },
-            PagerResponse::VolumeRelayReply {
-                payload: vec![9, 8, 7],
-            },
-            PagerResponse::NotPresent,
-            PagerResponse::Error {
-                code: ErrorCode::Unauthorized,
-                message: "grant denied".into(),
-            },
-            PagerResponse::Error {
-                code: ErrorCode::QuotaExceeded,
-                message: "past the job bound".into(),
-            },
-        ];
-
-        for (i, resp) in responses.iter().enumerate() {
-            let encoded = encode_response(PAGER_PROTO_VERSION, i as u64 + 100, resp).unwrap();
-            let decoded = decode_response(&encoded).unwrap();
-            assert_eq!(decoded.version, PAGER_PROTO_VERSION);
-            assert_eq!(decoded.req_id, i as u64 + 100);
-            assert_eq!(&decoded.response, resp);
-        }
-    }
-
-    #[test]
-    fn version_negotiation_v2_only() {
-        assert_eq!(MIN_PAGER_PROTO_VERSION, 2);
-        assert_eq!(PAGER_PROTO_VERSION, 2);
-        assert_eq!(negotiate_version(2, 2).unwrap(), 2);
-        assert_eq!(negotiate_version(1, 2).unwrap(), 2);
-        assert_eq!(negotiate_version(2, 3).unwrap(), 2);
-        assert!(matches!(
-            negotiate_version(1, 1),
-            Err(PagerError::UnsupportedVersion {
-                found: 1,
-                min: 2,
-                max: 2
-            })
-        ));
-        assert!(matches!(
-            negotiate_version(0, 0),
-            Err(PagerError::UnsupportedVersion {
-                found: 0,
-                min: 2,
-                max: 2
-            })
-        ));
-        assert!(matches!(
-            negotiate_version(3, 4),
-            Err(PagerError::UnsupportedVersion {
-                found: 4,
-                min: 2,
-                max: 2
-            })
-        ));
-        assert!(matches!(
-            negotiate_version(3, 1),
-            Err(PagerError::InvalidRequest(_))
-        ));
-    }
-
-    #[test]
-    fn rejects_v1_frames_and_encoding() {
-        let hello = PagerRequest::Hello {
-            min_version: 1,
-            max_version: 1,
-            job_id: JobId::new(1, 1),
-        };
-        let query = PagerRequest::QueryBlobPresence {
-            blob_id: hash_data(b"v2-only"),
-            offset: 0,
-            len: 4096,
-        };
-        for req in [&hello, &query] {
-            assert!(matches!(
-                encode_request(1, 1, req),
-                Err(PagerError::UnsupportedVersion {
-                    found: 1,
-                    min: 2,
-                    max: 2
-                })
-            ));
-            let mut v1_frame = encode_request(2, 1, req).unwrap();
-            v1_frame[4..6].copy_from_slice(&1u16.to_le_bytes());
-            assert!(matches!(
-                decode_request(&v1_frame),
-                Err(PagerError::UnsupportedVersion {
-                    found: 1,
-                    min: 2,
-                    max: 2
-                })
-            ));
-        }
-
-        for resp in [&PagerResponse::Ok, &PagerResponse::NotPresent] {
-            assert!(matches!(
-                encode_response(1, 1, resp),
-                Err(PagerError::UnsupportedVersion {
-                    found: 1,
-                    min: 2,
-                    max: 2
-                })
-            ));
-            let mut v1_resp = encode_response(2, 1, resp).unwrap();
-            v1_resp[4..6].copy_from_slice(&1u16.to_le_bytes());
-            assert!(matches!(
-                decode_response(&v1_resp),
-                Err(PagerError::UnsupportedVersion {
-                    found: 1,
-                    min: 2,
-                    max: 2
-                })
-            ));
-        }
-    }
-
-    #[test]
-    fn rejects_corrupt_and_trailing_frames() {
-        let mut raw = encode_request(
-            PAGER_PROTO_VERSION,
-            7,
-            &PagerRequest::UnpinBlob {
-                blob_id: hash_data(b"x"),
-            },
-        )
-        .unwrap();
-        // Trailing byte
-        raw.push(0xFF);
-        assert!(decode_request(&raw).is_err());
-        raw.pop();
-
-        // Wrong fd_count in header
-        let mut bad_fd = raw.clone();
-        bad_fd[7] = 1;
-        assert!(decode_request(&bad_fd).is_err());
-
-        // Unsupported version in header
-        let mut bad_ver = raw.clone();
-        bad_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
-        assert!(matches!(
-            decode_request(&bad_ver),
-            Err(PagerError::UnsupportedVersion { found: 99, .. })
-        ));
-
-        // Bad magic
-        let mut bad_magic = raw;
-        bad_magic[0] = b'X';
-        assert!(decode_request(&bad_magic).is_err());
-    }
-}
+#[path = "proto_test.rs"]
+mod tests;

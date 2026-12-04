@@ -27,36 +27,11 @@ use rvisor_worker_pager::{
     RamRestoreRetryPolicy, SandboxRegistration, decode_request, default_pager_ring_config,
     encode_response, fetch_image_ranges,
 };
+use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
 // Test isolation & harness helpers
 // ---------------------------------------------------------------------------
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-ram-restore-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 struct FailWindow {
     duration: Duration,
@@ -410,7 +385,7 @@ fn setup_daemon(
 
 #[test]
 fn ram_restore_full_resident_over_real_daemon() {
-    let tmp = TempDir::new("full-res");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = DEFAULT_FETCH_UNIT; // 256 KiB
     let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
 
@@ -483,7 +458,7 @@ fn ram_restore_full_resident_over_real_daemon() {
 
 #[test]
 fn ram_restore_partly_resident_over_real_daemon() {
-    let tmp = TempDir::new("partly-res");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = DEFAULT_FETCH_UNIT; // 256 KiB
     let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
 
@@ -637,7 +612,7 @@ fn ram_restore_partly_resident_over_real_daemon() {
 
 #[test]
 fn ram_restore_concurrent_faults_over_real_daemon() {
-    let tmp = TempDir::new("concurrent");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = 64 * 1024; // 64 KiB fetch unit (= DEFAULT_LEAF_SIZE)
     let (backing, _daemon, sock_path, job) = setup_daemon(&tmp, unit);
 
@@ -730,7 +705,7 @@ fn ram_restore_concurrent_faults_over_real_daemon() {
 
 #[test]
 fn ram_restore_16k_host_page_over_real_daemon() {
-    let tmp = TempDir::new("page-16k");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = 64 * 1024;
     let page16k = 16 * 1024u64;
     let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
@@ -813,7 +788,7 @@ fn ram_restore_16k_host_page_over_real_daemon() {
 
 #[test]
 fn ram_restore_rejects_peer_size_mismatch_oob_and_v1_mismatch() {
-    let tmp = TempDir::new("errors");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let (backing, _daemon, sock_path, job) = setup_daemon(&tmp, 64 * 1024);
 
     let ram = non_zero_pattern(16 * 1024, 41);
@@ -906,7 +881,7 @@ fn ram_restore_rejects_peer_size_mismatch_oob_and_v1_mismatch() {
 
 #[test]
 fn ram_restore_shared_blob_nonzero_offsets_over_real_daemon() {
-    let tmp = TempDir::new("shared-blob");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = 64 * 1024usize;
     let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
 
@@ -1039,7 +1014,7 @@ fn ram_restore_shared_blob_nonzero_offsets_over_real_daemon() {
 
 #[test]
 fn ram_restore_dedup_runs_and_multi_run_zero_gap_over_real_daemon() {
-    let tmp = TempDir::new("dedup-multi");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = 64 * 1024usize;
     let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
 
@@ -1226,7 +1201,7 @@ fn start_daemon_on(
 
 #[test]
 fn ram_restore_pager_restart_between_faults() {
-    let tmp = TempDir::new("restart-between");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = 64 * 1024usize;
     let store_dir = tmp.path().join("store");
     let cache_dir = tmp.path().join("cache");
@@ -1387,7 +1362,7 @@ fn ram_restore_pager_restart_between_faults() {
 
 #[test]
 fn ram_restore_pager_restart_during_fault() {
-    let tmp = TempDir::new("restart-during");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = 64 * 1024usize;
     let store_dir = tmp.path().join("store");
     let cache_dir = tmp.path().join("cache");
@@ -1528,7 +1503,7 @@ fn ram_restore_pager_restart_during_fault() {
 
 #[test]
 fn ram_restore_transient_store_fetch_errors_over_real_daemon() {
-    let tmp = TempDir::new("store-retry");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = 64 * 1024usize;
     let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
 
@@ -1570,7 +1545,7 @@ fn ram_restore_transient_store_fetch_errors_over_real_daemon() {
 
 #[test]
 fn ram_restore_store_outage_window_stays_below_pager_failure_limiter() {
-    let tmp = TempDir::new("store-outage-window");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = 64 * 1024usize;
     let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
 
@@ -1638,7 +1613,7 @@ fn ram_restore_store_outage_window_stays_below_pager_failure_limiter() {
 
 #[test]
 fn ram_restore_pager_restart_with_different_fetch_unit() {
-    let tmp = TempDir::new("restart-unit-change");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let old_unit = 64 * 1024usize;
     let new_unit = 256 * 1024usize;
     let store_dir = tmp.path().join("store");
@@ -1713,7 +1688,7 @@ fn ram_restore_pager_restart_with_different_fetch_unit() {
 
 #[test]
 fn fetched_image_ranges_are_resident_in_the_plan_over_real_daemon() {
-    let tmp = TempDir::new("fetch-ranges");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let unit = DEFAULT_FETCH_UNIT;
     let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
 

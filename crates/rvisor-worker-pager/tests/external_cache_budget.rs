@@ -8,9 +8,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -38,32 +38,6 @@ use rvisor_worker_pager::{
     ExternalCache, ExternalFetcher, PagerConfig, PagerDaemon, PagerError, PlainBlobStore,
     SandboxRegistration,
 };
-
-struct UniqueTempDir(PathBuf);
-
-impl UniqueTempDir {
-    fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-ext-budget-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for UniqueTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct ChildGuard(Option<Child>);
 
@@ -198,7 +172,7 @@ fn read_all(file: &mut File) -> Vec<u8> {
 #[test]
 fn startup_scan_counts_preexisting_files_and_evicts_on_growth() {
     let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = UniqueTempDir::new("startup-scan");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let ext_t1 = tmp.path().join("ext").join("101");
     let ext_t2 = tmp.path().join("ext").join("202");
     fs::create_dir_all(&ext_t1).unwrap();
@@ -253,7 +227,7 @@ fn startup_scan_counts_preexisting_files_and_evicts_on_growth() {
 #[test]
 fn global_budget_evicts_lru_unlocked_and_preserves_mru() {
     let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = UniqueTempDir::new("global-lru");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let fetcher = Arc::new(MockExternalFetcher::new());
     fetcher.insert("bkt", "a.bin", vec![0xA1u8; 4096]);
     fetcher.insert("bkt", "b.bin", vec![0xB2u8; 4096]);
@@ -312,7 +286,7 @@ fn global_budget_evicts_lru_unlocked_and_preserves_mru() {
 #[test]
 fn per_tenant_budget_isolates_tenant_a_churn_from_tenant_b() {
     let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = UniqueTempDir::new("per-tenant-cap");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let fetcher = Arc::new(MockExternalFetcher::new());
     fetcher.insert("bkt", "t1-a.bin", vec![0x11u8; 4096]);
     fetcher.insert("bkt", "t1-b.bin", vec![0x12u8; 4096]);
@@ -380,7 +354,7 @@ fn per_tenant_budget_isolates_tenant_a_churn_from_tenant_b() {
 #[test]
 fn eviction_skips_locked_files_and_refuses_with_quota_exceeded_without_orphans() {
     let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = UniqueTempDir::new("locked-quota");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let fetcher = Arc::new(MockExternalFetcher::new());
     fetcher.insert("bkt", "obj1.bin", vec![0x01u8; 4096]);
     fetcher.insert("bkt", "obj2.bin", vec![0x02u8; 4096]);
@@ -443,7 +417,7 @@ fn eviction_skips_locked_files_and_refuses_with_quota_exceeded_without_orphans()
 
 #[test]
 fn single_object_larger_than_budget_fails_fast_with_quota_exceeded() {
-    let tmp = UniqueTempDir::new("oversized-object");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let fetcher = Arc::new(MockExternalFetcher::new());
     fetcher.insert("bkt", "huge.bin", vec![0x77u8; 16 * 1024]);
     fetcher.insert("bkt", "small.bin", vec![0x11u8; 2048]);
@@ -483,7 +457,7 @@ fn single_object_larger_than_budget_fails_fast_with_quota_exceeded() {
 
 #[test]
 fn upstream_failure_leaves_exact_accounting_and_no_orphan_file() {
-    let tmp = UniqueTempDir::new("upstream-fail");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let fetcher = Arc::new(MockExternalFetcher::new());
     fetcher.insert("bkt", "flaky.bin", vec![0x55u8; 4096]);
     fetcher.set_fail_key(Some("flaky.bin"));
@@ -522,7 +496,7 @@ fn upstream_failure_leaves_exact_accounting_and_no_orphan_file() {
 
 #[test]
 fn nonblock_open_does_not_stall_on_exclusive_flock_or_lease() {
-    let tmp = UniqueTempDir::new("nonblock-lease");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let fetcher = Arc::new(MockExternalFetcher::new());
     fetcher.insert("bkt", "leased.bin", vec![0xABu8; 4096]);
     fetcher.insert("bkt", "other.bin", vec![0xCDu8; 4096]);
@@ -612,7 +586,7 @@ os.close(fd)
 #[test]
 fn pager_config_wires_external_cache_budgets() {
     let _no_fork = FORK_FLOCK_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    let tmp = UniqueTempDir::new("pager-cfg-wire");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let mut cfg = PagerConfig::new(tmp.path().join("cache"));
     cfg.max_ext_cache_bytes = Some(16 * 1024);
     cfg.max_ext_tenant_bytes = Some(8 * 1024);
@@ -710,7 +684,7 @@ fn concurrent_resolves_same_key_one_fails_one_commits_no_budget_overflow_or_doub
     // Sub-test 1: T1 fails while T2 is still fetching the same key; T2's reservation must remain
     // active so a third key cannot steal the budget and overflow the cap.
     {
-        let tmp = UniqueTempDir::new("concurrent-fail-first");
+        let tmp = tempfile::tempdir().expect("create temp dir");
         let mut objects = HashMap::new();
         let mut shared_data = vec![0xAAu8; 4096];
         shared_data.extend_from_slice(&[0xBBu8; 4096]);
@@ -784,7 +758,7 @@ fn concurrent_resolves_same_key_one_fails_one_commits_no_budget_overflow_or_doub
     // Sub-test 2: T2 commits while T1 is still in flight; total charge for shared.bin must stay
     // 8192 (zero double-counting), allowing a second 8192-byte key to fit cleanly in a 16 KiB cap.
     {
-        let tmp = UniqueTempDir::new("concurrent-commit-first");
+        let tmp = tempfile::tempdir().expect("create temp dir");
         let mut objects = HashMap::new();
         let mut shared_data = vec![0xAAu8; 4096];
         shared_data.extend_from_slice(&[0xBBu8; 4096]);
@@ -858,7 +832,7 @@ fn concurrent_resolves_same_key_one_fails_one_commits_no_budget_overflow_or_doub
 
 #[test]
 fn fetch_unit_vs_lease_detachment_never_serves_sparse_zeroes() {
-    let tmp = UniqueTempDir::new("fetch-vs-lease");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let fetcher = Arc::new(MockExternalFetcher::new());
     let mut payload = vec![0x11u8; 4096];
     payload.extend_from_slice(&[0x22u8; 4096]);
@@ -964,7 +938,7 @@ impl ExternalFetcher for ImpossibleSizeFetcher {
 
 #[test]
 fn set_len_failure_leaves_zero_orphan_files_on_disk() {
-    let tmp = UniqueTempDir::new("set-len-orphan");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let cache = ExternalCache::with_budgets(
         tmp.path(),
         4096,

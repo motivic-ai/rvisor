@@ -23,7 +23,7 @@ use support::*;
 
 #[test]
 fn blob_profile_survives_repack_inherits_to_child_and_isolates_tenants() {
-    let tmp = TempDir::new("profile-it");
+    let tmp = tempfile::tempdir().expect("create temp dir");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
 
     let total_size = 2 * 1024 * 1024usize;

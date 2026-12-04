@@ -8,7 +8,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -22,32 +21,7 @@ use rvisor_worker_pager::{
     PagerConfig, PagerDaemon, PagerError, PlainBlobStore, ResolvedRange, SandboxRegistration,
     materialize, write_disk_tree,
 };
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-job-disk-{label}-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use tempfile::TempDir;
 
 fn non_zero_pattern(len: usize, seed: u8) -> Vec<u8> {
     let mut out = vec![0u8; len];
@@ -245,7 +219,7 @@ fn build_patterned_sparse_file(path: &Path) -> (File, Vec<u8>, u64) {
 
 #[test]
 fn rewriting_a_tree_from_a_store_without_sidecars_backfills_the_manifests_in_memory() {
-    let tmp = TempDir::new("backfill");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let (image, expected, _) = build_patterned_sparse_file(&tmp.path().join("disk"));
     let options = DiskTreeWriteOptions {
         blob_cap: 64 * 1024,
@@ -277,7 +251,7 @@ fn rewriting_a_tree_from_a_store_without_sidecars_backfills_the_manifests_in_mem
 
 #[test]
 fn job_disk_round_trip_sparse_through_real_daemon_and_window_invariance() {
-    let tmp = TempDir::new("round-trip");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let (backing, _daemon, sock_path, job) = setup_daemon(&tmp);
 
     let src_path = tmp.path().join("source.img");
@@ -367,7 +341,7 @@ fn job_disk_round_trip_sparse_through_real_daemon_and_window_invariance() {
 
 #[test]
 fn job_disk_rejects_unaligned_length_and_supports_empty_and_all_zero_disks() {
-    let tmp = TempDir::new("lengths");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
 
     for bad_len in [1u64, 512, 4095, 4097, 8192 + 512] {
@@ -474,7 +448,7 @@ fn job_disk_rejects_unaligned_length_and_supports_empty_and_all_zero_disks() {
 
 #[test]
 fn job_disk_reads_writes_isolation_bounds_and_sparse_copy() {
-    let tmp = TempDir::new("rw-isolation");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let src_path = tmp.path().join("src.img");
     let (src_file, expected_base, nonzero_bytes) = build_patterned_sparse_file(&src_path);
@@ -595,7 +569,7 @@ fn job_disk_reads_writes_isolation_bounds_and_sparse_copy() {
 
 #[test]
 fn job_disk_capture_restore_clone_and_zeroing() {
-    let tmp = TempDir::new("capture");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let src_path = tmp.path().join("src.img");
     let (src_file, expected_base, _) = build_patterned_sparse_file(&src_path);
@@ -706,7 +680,7 @@ fn job_disk_capture_restore_clone_and_zeroing() {
 
 #[test]
 fn job_disk_materialize_crash_safety_and_concurrent_ensure() {
-    let tmp = TempDir::new("crash-safety");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = Arc::new(LocalDirStore::open(tmp.path().join("store")).expect("open store"));
     let src_path = tmp.path().join("src.img");
     let (src_file, expected, _) = build_patterned_sparse_file(&src_path);
@@ -780,7 +754,7 @@ fn job_disk_materialize_crash_safety_and_concurrent_ensure() {
 
 #[test]
 fn job_disk_drop_removes_file_unless_keep_called() {
-    let tmp = TempDir::new("drop-keep");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let base_path = tmp.path().join("base.img");
     let base_f = OpenOptions::new()
@@ -823,7 +797,7 @@ fn job_disk_drop_removes_file_unless_keep_called() {
 
 #[test]
 fn job_disk_create_existing_path_returns_already_exists_and_preserves_file() {
-    let tmp = TempDir::new("create-existing");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let base_path = tmp.path().join("base.img");
     let base_f = OpenOptions::new()
@@ -862,7 +836,7 @@ fn job_disk_create_existing_path_returns_already_exists_and_preserves_file() {
 
 #[test]
 fn job_disk_materialized_base_is_read_only() {
-    let tmp = TempDir::new("readonly-base");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let src_path = tmp.path().join("src.img");
     let src_f = OpenOptions::new()
@@ -893,7 +867,7 @@ fn job_disk_materialized_base_is_read_only() {
 
 #[test]
 fn base_disk_cache_keeps_disks_of_one_root_and_different_lengths_apart() {
-    let tmp = TempDir::new("same-root");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let trees: Vec<_> = [4096u64, 8192]
         .into_iter()
@@ -926,7 +900,7 @@ fn base_disk_cache_keeps_disks_of_one_root_and_different_lengths_apart() {
 
 #[test]
 fn job_disk_capture_writes_sidecars_for_new_delta_blobs_only() {
-    let tmp = TempDir::new("capture-sidecars");
+    let tmp = tempfile::tempdir().expect("create test temp dir");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let src_path = tmp.path().join("src.img");
     let (src_file, _, _) = build_patterned_sparse_file(&src_path);
