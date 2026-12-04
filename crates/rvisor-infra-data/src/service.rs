@@ -1799,14 +1799,18 @@ pub struct DataService {
     sessions: Mutex<SessionTable>,
     reaper: Arc<ReaperRegistry>,
     /// Serializes session-removal paths (`close_session`, `tick_reaper` session expiry, and
-    /// `SessionOpenFenced` epoch checks/revocations, which take `.write()`) against concurrent
-    /// session-bound `CreateOrOpenObject`, `LockAcquire`, `LockRenew`, and `LockRelease` (which
-    /// take `.read()`). Always acquired outermost:
+    /// `SessionOpenFenced` / `admit_grant` epoch checks/revocations, which take `.write()`)
+    /// against concurrent session-bound `CreateOrOpenObject`, `HeartbeatSession`, `LockAcquire`,
+    /// `LockRenew`, and `LockRelease` (which take `.read()`). Always acquired outermost:
     /// `session_lifecycle_gate` -> `entry.durable_gate` (ascending `object_id` when multiple) ->
     /// `catalog` / `sessions` / `wal_create_mu` / lock inner mutexes -> `applied_index`.
     /// Never acquired during WAL replay (`apply_wal_command`) and always dropped before parking
     /// in `wait_until_retryable`.
     session_lifecycle_gate: RwLock<()>,
+    /// Process-lifetime monotonic lower bound on `SessionTable::next_session_id` so a snapshot
+    /// replacement during `recover_leadership` / `sync_from_log` / `restore_snapshot` never hands
+    /// out a session ID that was already allocated in flight.
+    min_next_session_id: AtomicU64,
     /// Serializes lazy `WAL_CMD_SESSION_ID_FLOOR` block reservations on a local WAL so no
     /// ordinary session ID is returned before the floor covering it is durably committed.
     local_session_floor_gate: Mutex<()>,
@@ -1897,6 +1901,7 @@ impl DataService {
             sessions: Mutex::new(SessionTable::new()),
             reaper: Arc::new(ReaperRegistry::new()),
             session_lifecycle_gate: RwLock::new(()),
+            min_next_session_id: AtomicU64::new(1),
             local_session_floor_gate: Mutex::new(()),
             grant_check: OnceLock::new(),
             grant_fences: Mutex::new(HashMap::new()),
@@ -2684,7 +2689,7 @@ impl DataService {
             .unwrap_or_else(|e| e.into_inner())
             .expired_ids(now_ms);
         for sid in expired {
-            let _ = self.close_session(sid);
+            let _ = self.expire_session_if_due(sid, now_ms);
         }
 
         // 2. Reap expired standalone ephemeral objects (`standalone_expires_at_ms <= now_ms`)
@@ -3719,6 +3724,24 @@ impl DataService {
             .unwrap_or_else(|e| e.into_inner());
         if *logged {
             return Ok(());
+        }
+        match entry.retirement() {
+            Some(Retirement::Deleted | Retirement::Unconfirmed) => {
+                return Err(DataError::NotFound(format!(
+                    "object {} was deleted",
+                    entry.meta.object_id
+                )));
+            }
+            Some(Retirement::Resynced) => {
+                return Err(self.leadership_error("object state was replaced by a resync"));
+            }
+            Some(Retirement::DeleteUnconfirmed) => {
+                return Err(DataError::Timeout(format!(
+                    "deletion of object {} was not confirmed",
+                    entry.meta.object_id
+                )));
+            }
+            None => {}
         }
         let (read_token, write_token) = match &entry.body {
             PrimitiveBody::Future(f) => f.tokens(),
@@ -5680,6 +5703,10 @@ impl DataService {
         Ok(())
     }
 
+    fn record_next_session_id_floor(&self, next: u64) {
+        self.min_next_session_id.fetch_max(next, Ordering::AcqRel);
+    }
+
     fn handle_open_session(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let ttl_ms = r.read_u64()?;
@@ -5692,6 +5719,7 @@ impl DataService {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .reserve(ttl_ms, now_ms);
+            self.record_next_session_id_floor(sid.saturating_add(1));
             let mut w = BinWriter::with_capacity(32 + label.len());
             w.write_u8(WAL_CMD_SESSION_OPEN);
             w.write_u64(sid);
@@ -5713,6 +5741,7 @@ impl DataService {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if sessions.next_session_id() < sessions.local_id_ceiling() {
                 let (sid, exp) = sessions.open(ttl_ms, label, now_ms);
+                self.record_next_session_id_floor(sid.saturating_add(1));
                 out.write_u64(sid);
                 out.write_u64(exp);
                 return Ok(());
@@ -5729,6 +5758,7 @@ impl DataService {
                 let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 if sessions.next_session_id() < sessions.local_id_ceiling() {
                     let (sid, exp) = sessions.open(ttl_ms, label, now_ms);
+                    self.record_next_session_id_floor(sid.saturating_add(1));
                     out.write_u64(sid);
                     out.write_u64(exp);
                     return Ok(());
@@ -5794,6 +5824,7 @@ impl DataService {
             let (sid, eff_ttl_ms, exp) = sessions.reserve(ttl_ms, now_ms);
             (sid, eff_ttl_ms, exp, superseded_oids)
         };
+        self.record_next_session_id_floor(sid.saturating_add(1));
         let entries = self.catalog_entries(&superseded_oids);
 
         // WAL-before-mutate: persist the epoch advance + revocation record before mutating
@@ -5841,11 +5872,12 @@ impl DataService {
     ) {
         let (revoked, rose) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let revoked = sessions.revoke_superseded_sessions(job_id, fence);
+            let revoked = sessions.revoke_superseded_sessions_owned(job_id, fence);
             let rose = sessions.raise_fence(job_id, fence, raised_at);
             sessions.insert_fenced(session_id, ttl_ms, expires_at_ms, job_id, fence);
             (revoked, rose)
         };
+        self.record_next_session_id_floor(session_id.saturating_add(1));
         if rose {
             cell.moved();
         }
@@ -5877,7 +5909,7 @@ impl DataService {
     ) {
         let (revoked, rose) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let revoked = sessions.revoke_superseded_sessions(job_id, fence);
+            let revoked = sessions.revoke_superseded_sessions_owned(job_id, fence);
             (revoked, sessions.raise_fence(job_id, fence, raised_at))
         };
         if rose {
@@ -5886,20 +5918,22 @@ impl DataService {
         self.drop_revoked(revoked, now_ms);
     }
 
-    fn drop_revoked(
-        &self,
-        (ephemeral_oids, held_locks): (Vec<u64>, Vec<(u64, String, u64)>),
-        now_ms: u64,
-    ) {
+    fn drop_revoked(&self, revoked: crate::catalog::RevokedSessions, now_ms: u64) {
+        let crate::catalog::RevokedSessions {
+            ephemeral_oids,
+            held_locks,
+        } = revoked;
         if !ephemeral_oids.is_empty() {
             let mut removed = Vec::with_capacity(ephemeral_oids.len());
             {
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-                for oid in ephemeral_oids {
-                    if let Some(entry) = cat.by_id.remove(&oid) {
-                        if !entry.meta.ephemeral {
-                            cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
-                        }
+                for (owner_sid, oid) in ephemeral_oids {
+                    if cat
+                        .by_id
+                        .get(&oid)
+                        .is_some_and(|e| e.meta.ephemeral && e.meta.session_id == owner_sid)
+                    {
+                        let entry = cat.by_id.remove(&oid).unwrap();
                         removed.push(entry);
                     }
                 }
@@ -5942,6 +5976,10 @@ impl DataService {
         let session_id = r.read_u64()?;
         let ttl_ms = r.read_u64()?;
         r.finish()?;
+        let _lifecycle = self
+            .session_lifecycle_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let now_ms = self.clock.now_ms();
         let (ttl_ms, exp) = self
             .sessions
@@ -5994,6 +6032,21 @@ impl DataService {
     /// Close `session_id` and delete its ephemeral objects. In Raft mode one replicated
     /// `WAL_CMD_SESSION_CLOSE` covers the objects too.
     fn close_session(&self, session_id: u64) -> Result<u32, DataError> {
+        self.close_session_inner(session_id, None)
+    }
+
+    /// Expire `session_id` only if it still exists and remains due (`expires_at_ms <= now_ms`)
+    /// after acquiring `session_lifecycle_gate.write()`, so a concurrent heartbeat that renewed
+    /// the session is never overwritten by a stale reaper tick.
+    fn expire_session_if_due(&self, session_id: u64, now_ms: u64) -> Result<u32, DataError> {
+        self.close_session_inner(session_id, Some(now_ms))
+    }
+
+    fn close_session_inner(
+        &self,
+        session_id: u64,
+        expire_at_ms: Option<u64>,
+    ) -> Result<u32, DataError> {
         if self.log.is_replicated() {
             let _lifecycle = self
                 .session_lifecycle_gate
@@ -6002,9 +6055,14 @@ impl DataService {
             let ephemeral_oids: Vec<u64> = {
                 let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(session) = sessions.get(session_id) else {
-                    OBSERVED.set(true);
+                    if expire_at_ms.is_none() {
+                        OBSERVED.set(true);
+                    }
                     return Ok(0);
                 };
+                if expire_at_ms.is_some_and(|now_ms| session.expires_at_ms > now_ms) {
+                    return Ok(0);
+                }
                 session.ephemeral_objects.iter().copied().collect()
             };
             let entries = self.catalog_entries(&ephemeral_oids);
@@ -6020,6 +6078,16 @@ impl DataService {
             return Ok(self.remove_session_objects(session_id).len() as u32);
         }
 
+        // For reaper expiry (`expire_at_ms.is_some()`), hold `session_lifecycle_gate.write()`
+        // across the expiry re-check and object deletions so a concurrent heartbeat cannot renew
+        // the session out from under the reaper. Unconditional `close_session` keeps the loop
+        // below so concurrent local closes and object creates don't hold the write gate across
+        // individual object `durable_gate` waits.
+        let _expiry_lifecycle = expire_at_ms.map(|_| {
+            self.session_lifecycle_gate
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+        });
         let mut reaped = 0;
         let close_error = |removed, err| {
             if removed == 0 {
@@ -6036,18 +6104,25 @@ impl DataService {
                 let Some(session) = sessions.get(session_id) else {
                     return Ok(reaped);
                 };
+                if expire_at_ms.is_some_and(|now_ms| session.expires_at_ms > now_ms) {
+                    return Ok(reaped);
+                }
                 session.ephemeral_objects.iter().copied().collect()
             };
             if ids.is_empty() {
-                let _lifecycle = self
-                    .session_lifecycle_gate
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
+                let _close_lifecycle = _expiry_lifecycle.is_none().then(|| {
+                    self.session_lifecycle_gate
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                });
                 let is_fenced = {
                     let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(session) = sessions.get(session_id) else {
                         return Ok(reaped);
                     };
+                    if expire_at_ms.is_some_and(|now_ms| session.expires_at_ms > now_ms) {
+                        return Ok(reaped);
+                    }
                     if !session.ephemeral_objects.is_empty() {
                         continue;
                     }
@@ -6068,6 +6143,13 @@ impl DataService {
             }
             for id in ids {
                 if let Ok(entry) = self.lookup_object_unchecked(id) {
+                    if !entry.meta.ephemeral || entry.meta.session_id != session_id {
+                        self.sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .detach_ephemeral(session_id, id);
+                        continue;
+                    }
                     let removed = self
                         .delete_local_session_object(&entry)
                         .map_err(|err| close_error(reaped, err))?;
@@ -6128,10 +6210,12 @@ impl DataService {
         {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             for oid in ephemeral_oids {
-                if let Some(entry) = cat.by_id.remove(&oid) {
-                    if !entry.meta.ephemeral {
-                        cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
-                    }
+                if cat
+                    .by_id
+                    .get(&oid)
+                    .is_some_and(|e| e.meta.ephemeral && e.meta.session_id == session_id)
+                {
+                    let entry = cat.by_id.remove(&oid).unwrap();
                     removed.push(entry);
                 }
             }
@@ -10008,7 +10092,16 @@ impl DataService {
                 .collect();
             cat.by_name = by_name;
             cat.next_object_id = next_object_id.max(1);
-            *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
+            {
+                let mut cur_sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let floor = self
+                    .min_next_session_id
+                    .load(Ordering::Acquire)
+                    .max(cur_sessions.next_session_id());
+                sessions.raise_next_session_id(floor);
+                self.record_next_session_id_floor(sessions.next_session_id());
+                *cur_sessions = sessions;
+            }
             for cell in cells.values() {
                 cell.moved();
             }
@@ -10229,6 +10322,7 @@ impl DataService {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(session_id, ttl_ms, expires_at_ms, label);
+                self.record_next_session_id_floor(session_id.saturating_add(1));
             }
             WAL_CMD_SESSION_HEARTBEAT => {
                 let session_id = r.read_u64()?;
@@ -10292,6 +10386,7 @@ impl DataService {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .raise_next_session_id(floor);
+                self.record_next_session_id_floor(floor);
             }
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
@@ -12947,5 +13042,47 @@ mod tests {
             "dispatch_durable_burst before start_serving must be refused, got: {:?}",
             results[0].1
         );
+    }
+
+    #[test]
+    fn remove_session_objects_skips_reused_object_id() {
+        let svc = DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(crate::ManualClock::new(1_000)),
+        )
+        .unwrap();
+        svc.start_serving().unwrap();
+
+        let (s1, s2) = {
+            let mut sessions = svc.sessions.lock().unwrap();
+            let (s1, _) = sessions.open(60_000, "s1".into(), 1_000);
+            let (s2, _) = sessions.open(60_000, "s2".into(), 1_000);
+            (s1, s2)
+        };
+        let named_oid = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "keep"))
+            .unwrap()
+            .object_id;
+        let s2_oid = svc
+            .create_or_open_internal(CreateOrOpenReq::ephemeral(ObjectKind::Counter, "ns", s2))
+            .unwrap()
+            .object_id;
+
+        // Simulate stale session s1 still referencing object IDs now owned by a named object and s2.
+        {
+            let mut sessions = svc.sessions.lock().unwrap();
+            sessions.attach_ephemeral(s1, named_oid, 1_000).unwrap();
+            sessions.attach_ephemeral(s1, s2_oid, 1_000).unwrap();
+        }
+
+        let removed = svc.remove_session_objects(s1);
+        assert!(
+            removed.is_empty(),
+            "stale session close must not unlink objects owned by another object/session"
+        );
+        assert!(svc.lookup_object_unchecked(named_oid).is_ok());
+        assert!(svc.lookup_object_unchecked(s2_oid).is_ok());
     }
 }

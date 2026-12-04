@@ -406,6 +406,13 @@ pub struct SessionEntry {
     pub held_locks: HashMap<(u64, String), u64>,
 }
 
+/// Ephemeral objects (as `(owner_session_id, object_id)`) and held locks
+/// (`(object_id, holder_id, fencing_token)`) owned by revoked sessions.
+pub(crate) struct RevokedSessions {
+    pub(crate) ephemeral_oids: Vec<(u64, u64)>,
+    pub(crate) held_locks: Vec<(u64, String, u64)>,
+}
+
 /// Tracks active sessions, their ephemeral object and lock ownership, and monotonic per-job
 /// placement epochs for split-brain fencing.
 #[derive(Debug)]
@@ -619,6 +626,22 @@ impl SessionTable {
         job_id: JobId,
         new_fence: JobFence,
     ) -> (Vec<u64>, Vec<(u64, String, u64)>) {
+        let revoked = self.revoke_superseded_sessions_owned(job_id, new_fence);
+        let ephemeral_oids = revoked
+            .ephemeral_oids
+            .into_iter()
+            .map(|(_, oid)| oid)
+            .collect();
+        (ephemeral_oids, revoked.held_locks)
+    }
+
+    /// Same as [`Self::revoke_superseded_sessions`], pairing each revoked ephemeral object ID
+    /// with its owning session ID so callers can verify catalog ownership before unlinking.
+    pub(crate) fn revoke_superseded_sessions_owned(
+        &mut self,
+        job_id: JobId,
+        new_fence: JobFence,
+    ) -> RevokedSessions {
         let mut to_revoke: Vec<u64> = self
             .sessions
             .iter()
@@ -634,13 +657,16 @@ impl SessionTable {
         for sid in to_revoke {
             self.record_revoked_session(sid);
             if let Some(entry) = self.sessions.remove(&sid) {
-                ephemeral_oids.extend(entry.ephemeral_objects);
+                ephemeral_oids.extend(entry.ephemeral_objects.into_iter().map(|oid| (sid, oid)));
                 for ((oid, holder_id), token) in entry.held_locks {
                     held_locks.push((oid, holder_id, token));
                 }
             }
         }
-        (ephemeral_oids, held_locks)
+        RevokedSessions {
+            ephemeral_oids,
+            held_locks,
+        }
     }
 
     /// Validate that `session_id` is currently active, not revoked, not expired, and not
