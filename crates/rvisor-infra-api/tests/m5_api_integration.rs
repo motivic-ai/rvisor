@@ -1445,11 +1445,7 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     );
     assert_eq!(store_cert.status, 201, "body={}", store_cert.body);
     assert!(!store_cert.body.contains(secret_pem));
-    assert!(
-        store_cert
-            .body
-            .contains(r#""private_key":"<redacted-private-key>""#)
-    );
+    assert!(!store_cert.body.contains("private_key"));
 
     let get_cert = http_send(
         addr,
@@ -1460,11 +1456,7 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     );
     assert_eq!(get_cert.status, 200);
     assert!(!get_cert.body.contains(secret_pem));
-    assert!(
-        get_cert
-            .body
-            .contains(r#""private_key":"<redacted-private-key>""#)
-    );
+    assert!(!get_cert.body.contains("private_key"));
 
     // Direct Rust signer boundary check: unauthorized caller denied, authorized caller succeeds with Debug redaction.
     assert_eq!(

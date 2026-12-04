@@ -18,10 +18,10 @@ use crate::directory::{
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
+use crate::routes::parse_json_body_object;
 use crate::routes::{
     ApiState, DEFAULT_TENANT_ID, VIVID_NO_PORTS, backend_unavailable_response, parse_job_id,
 };
-use crate::routes_m5::parse_json_body_object;
 use crate::service_auth::{ServiceAuthError, ServiceAuthMode, format_service_token};
 use crate::tenancy::{AuthIdentity, encode_hex};
 
@@ -737,43 +737,5 @@ fn handle_rotate_tunnel(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn derive_tunnel_token_matches_golden_vectors_and_varies_by_inputs() {
-        let key_bytes = b"0123456789abcdef0123456789abcdef";
-        let key_a = hmac::Key::new(hmac::HMAC_SHA256, key_bytes);
-        let key_b = hmac::Key::new(hmac::HMAC_SHA256, b"fedcba9876543210fedcba9876543210");
-        let tid: [u8; 16] = [
-            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-            0xee, 0xff,
-        ];
-
-        let (id1, tok1) = derive_tunnel_token(&key_a, &tid, 1);
-        assert_eq!(id1, "tn_00112233445566778899aabbccddeeff_1");
-        assert_eq!(
-            tok1,
-            "rvst_tn_00112233445566778899aabbccddeeff_1.547b780734dee3d26018f5d627107c7eb73c588d5aa7723c2d9845d1082b2aa8"
-        );
-
-        // Two separately constructed keys from the same key material derive byte-identical tokens.
-        let key_a2 = hmac::Key::new(hmac::HMAC_SHA256, key_bytes);
-        assert_eq!(derive_tunnel_token(&key_a2, &tid, 1), (id1, tok1.clone()));
-
-        let (id2, tok2) = derive_tunnel_token(&key_a, &tid, 2);
-        assert_eq!(id2, "tn_00112233445566778899aabbccddeeff_2");
-        assert_eq!(
-            tok2,
-            "rvst_tn_00112233445566778899aabbccddeeff_2.5cbf011259fd9f1785ce86dd01b146ed770f403328578f7a8e90ef7198fc8d22"
-        );
-
-        let (_, tok_other_key) = derive_tunnel_token(&key_b, &tid, 1);
-        assert_ne!(tok_other_key, tok1);
-
-        let mut other_tid = tid;
-        other_tid[15] ^= 0x01;
-        let (_, tok_other_id) = derive_tunnel_token(&key_a, &other_tid, 1);
-        assert_ne!(tok_other_id, tok1);
-    }
-}
+#[path = "tunnels_test.rs"]
+mod tests;

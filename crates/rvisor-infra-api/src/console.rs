@@ -407,16 +407,15 @@ pub(crate) fn attach_options(
             ));
         }
     };
-    let kill_on_close = match req.query_param("kill_on_close") {
-        None | Some("0") => false,
-        Some("1") => true,
-        Some(v) => {
+    let kill_on_close = match crate::http::parse_bool_query_param(req, "kill_on_close") {
+        Ok(val) => val.unwrap_or(false),
+        Err(msg) => {
             return Err(error(
                 wants_json,
                 400,
                 "Bad Request",
                 "invalid_request",
-                &format!("invalid kill_on_close `{v}`: expected 0 or 1"),
+                &msg,
             ));
         }
     };
@@ -542,14 +541,19 @@ pub(crate) fn relay(
         }
     }
     let _ = client.shutdown(Shutdown::Both);
-    if kill_on_close {
-        let _ = execute_terminate_at_epoch(
+    if kill_on_close
+        && let Err(err) = execute_terminate_at_epoch(
             job_id,
             DEFAULT_TERMINATE_GRACE_MS,
             auth,
             state,
             None,
             attach_epoch,
+        )
+    {
+        eprintln!(
+            "rvisor-infra-api: kill_on_close terminate failed for sandbox {job_id} (epoch {}): {err:?}",
+            attach_epoch.0
         );
     }
 }
@@ -769,36 +773,5 @@ fn copy_both_ways_plain(
 }
 
 #[cfg(test)]
-mod tests {
-    use rvisor_protocol::{Attempt, ExitReason, RECORD_VERSION};
-
-    use super::*;
-
-    fn exit_record(worker_id: u64, epoch: u64) -> ExitRecord {
-        ExitRecord {
-            record_version: RECORD_VERSION,
-            job_id: JobId::new(0, 1),
-            reason: ExitReason::Exited,
-            worker_id,
-            epoch: PlacementEpoch(epoch),
-            attempt: Attempt(1),
-            exit_code: 0,
-            exited_at_unix_ms: 0,
-            cpu_usec_total: 0,
-            mem_byte_ms_total: 0,
-        }
-    }
-
-    #[test]
-    fn placement_from_exit_rejects_zero_worker_or_epoch() {
-        assert!(placement_from_exit(exit_record(0, 2)).is_none());
-        assert!(placement_from_exit(exit_record(42, 0)).is_none());
-        assert!(placement_from_exit(exit_record(0, 0)).is_none());
-
-        let placement = placement_from_exit(exit_record(42, 2)).expect("valid exit placement");
-        assert_eq!(placement.job_id, JobId::new(0, 1));
-        assert_eq!(placement.worker_id, 42);
-        assert_eq!(placement.epoch, PlacementEpoch(2));
-        assert_eq!(placement.attempt, Attempt(1));
-    }
-}
+#[path = "console_test.rs"]
+mod tests;

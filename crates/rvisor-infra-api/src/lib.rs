@@ -1,19 +1,21 @@
 #![forbid(unsafe_code)]
 
-//! Public HTTP/1.1 API front (`rvisor-infra-api` — Packages N2, C2 & C8):
+//! Public HTTP/1.1 API front (`rvisor-infra-api`):
 //! - Multi-shard deterministic routing (`HomeShard` / `SplitAcrossShards`, resume pinned
 //!   to `job_id.shard`) and batched pipelined leader submission with automatic failover
 //!   on `NotLeader` / `StaleLeaderTerm` ([`router`]).
 //! - Multi-tenancy with salted SHA-256 API keys, per-tenant/per-tier token-bucket rate
 //!   limiting (`429` + `Retry-After`), and per-shard/per-tier (`on-demand` vs `spot`)
 //!   concurrent-job & memory quotas ([`tenancy`]).
-//! - Tenant-isolated sandbox alias directory, Issue #105 shared-address ingress name &
+//! - Tenant-isolated sandbox alias directory, shared-address ingress name &
 //!   custom-domain ownership directory (fail-closed), and redacted certificate key source
 //!   ([`directory`]).
-//! - Issue #210 service bearer tokens, authenticated by default ([`service_auth`]).
-//! - Issue #98 read-only `/v1/frontend/*` JSON display surface cleanly separated from
+//! - Revocable service bearer tokens, authenticated by default ([`service_auth`]).
+//! - Read-only `/v1/frontend/*` JSON display surface cleanly separated from
 //!   `/v1/sandboxes`.
 //! - Direct `WorkerMessage::TerminateRequest` (`RVSP` frame) routing to hosting workers.
+//! - Optional dedicated internal HTTP/1.1 listener (`--internal-listen`, supporting mTLS)
+//!   serving `/internal/v1/*` routes separately from the public listener.
 
 mod backend;
 mod console;
@@ -27,7 +29,8 @@ pub mod functions;
 mod http;
 pub mod image_build_contexts;
 pub mod image_builds;
-pub mod internal_ingress;
+pub mod internal;
+pub use internal as internal_ingress;
 mod json;
 mod locations;
 pub mod membership_bridge;
@@ -35,7 +38,6 @@ pub mod mtls;
 pub mod router;
 pub mod router_tokens;
 mod routes;
-mod routes_m5;
 mod rpc_edge;
 pub mod service_auth;
 pub mod spec;
@@ -144,7 +146,10 @@ pub use workflows::{
 
 use backend::LogBackend;
 use internal_ingress::{SignRateLimiter, VersionWaiterSlots, WakeDemandTracker};
-use routes::{AdminKeyHash, ApiState, DEFAULT_WAIT_TIMEOUT_MS, dispatch_request};
+use routes::{
+    AdminKeyHash, ApiState, DEFAULT_WAIT_TIMEOUT_MS, dispatch_internal_listener_request,
+    dispatch_request,
+};
 
 /// Default maximum number of concurrently handled HTTP/1.1 client connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
@@ -164,6 +169,14 @@ const DEFAULT_TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct ApiConfig {
     /// Local TCP address to bind (supports ephemeral port `127.0.0.1:0`).
     pub listen_addr: SocketAddr,
+    /// Optional dedicated TCP address to bind the internal HTTP/1.1 listener serving
+    /// `/internal/v1/*` routes (supports ephemeral port `127.0.0.1:0`).
+    pub internal_listen_addr: Option<SocketAddr>,
+    /// Optional SPIFFE X.509-SVID mTLS 1.3 configuration for the internal listener.
+    pub internal_mtls_config: Option<mtls::ApiMtlsConfig>,
+    /// When `true`, `/v1/internal/*` routes are refused (`404`) on the public `--listen`
+    /// port. Automatically enabled when [`Self::with_internal_listen`] is called.
+    pub disable_internal_on_public_listener: bool,
     /// Optional local TCP address to bind the `rvisor-rpc` (`RVRP`) binary SDK edge server
     /// (supports ephemeral port `127.0.0.1:0`).
     pub rpc_listen_addr: Option<SocketAddr>,
@@ -281,6 +294,15 @@ impl fmt::Debug for ApiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiConfig")
             .field("listen_addr", &self.listen_addr)
+            .field("internal_listen_addr", &self.internal_listen_addr)
+            .field(
+                "internal_mtls_config",
+                &self.internal_mtls_config.as_ref().map(|_| "<configured>"),
+            )
+            .field(
+                "disable_internal_on_public_listener",
+                &self.disable_internal_on_public_listener,
+            )
             .field("rpc_listen_addr", &self.rpc_listen_addr)
             .field(
                 "rpc_tls_pem",
@@ -357,6 +379,9 @@ impl ApiConfig {
     pub fn new(listen_addr: SocketAddr, backend: ApiBackend) -> Self {
         Self {
             listen_addr,
+            internal_listen_addr: None,
+            internal_mtls_config: None,
+            disable_internal_on_public_listener: false,
             rpc_listen_addr: None,
             rpc_tls_pem: None,
             backend,
@@ -461,6 +486,26 @@ impl ApiConfig {
     /// Configure an optional legacy/admin Bearer API key (empty or whitespace-only keys are treated as unset).
     pub fn with_api_key(mut self, api_key: Option<String>) -> Self {
         self.api_key = normalize_api_key(api_key);
+        self
+    }
+
+    /// Enable the dedicated internal HTTP/1.1 listener on `addr` (supports `127.0.0.1:0`),
+    /// serving `/internal/v1/*` routes and disabling `/v1/internal/*` on the public listener.
+    pub fn with_internal_listen(mut self, addr: SocketAddr) -> Self {
+        self.internal_listen_addr = Some(addr);
+        self.disable_internal_on_public_listener = true;
+        self
+    }
+
+    /// Enable SPIFFE X.509-SVID mTLS 1.3 on the dedicated internal HTTP/1.1 listener.
+    pub fn with_internal_mtls(mut self, config: mtls::ApiMtlsConfig) -> Self {
+        self.internal_mtls_config = Some(config);
+        self
+    }
+
+    /// Control whether `/v1/internal/*` routes are refused (`404`) on the public listener.
+    pub fn with_disable_internal_on_public_listener(mut self, disable: bool) -> Self {
+        self.disable_internal_on_public_listener = disable;
         self
     }
 
@@ -707,9 +752,11 @@ impl Drop for ClientSlotGuard {
 /// bounded worker threads, and clean shutdown.
 pub struct ApiServer {
     addr: SocketAddr,
+    internal_addr: Option<SocketAddr>,
     stop: Arc<AtomicBool>,
     state: Arc<ApiState>,
     accept_thread: Option<JoinHandle<()>>,
+    internal_accept_thread: Option<JoinHandle<()>>,
     tunnel_watch_wake: Arc<(Mutex<bool>, Condvar)>,
     tunnel_watch_thread: Option<JoinHandle<()>>,
     active_clients: Arc<(Mutex<usize>, Condvar)>,
@@ -854,6 +901,7 @@ impl ApiServer {
             admission_valid_ms: config.admission_valid_ms,
             admission_sample_stale: config.admission_sample_stale,
             clock: config.clock,
+            disable_internal_on_public_listener: config.disable_internal_on_public_listener,
         });
 
         if start_function_poll {
@@ -897,6 +945,59 @@ impl ApiServer {
             None
         };
 
+        enum InternalListenerKind {
+            Plain(TcpListener),
+            Mtls(Arc<mtls::ApiMtlsListener>),
+        }
+
+        let (internal_addr, internal_listener) = match config.internal_listen_addr {
+            Some(iaddr) => match config.internal_mtls_config {
+                Some(mtls_cfg) => match mtls::ApiMtlsListener::bind(iaddr, mtls_cfg) {
+                    Ok(ml) => {
+                        let bound = match ml.local_addr() {
+                            Ok(a) => a,
+                            Err(err) => {
+                                drop(rpc_server);
+                                state.functions.shutdown();
+                                state.backend.shutdown();
+                                return Err(err);
+                            }
+                        };
+                        (Some(bound), Some(InternalListenerKind::Mtls(Arc::new(ml))))
+                    }
+                    Err(err) => {
+                        drop(rpc_server);
+                        state.functions.shutdown();
+                        state.backend.shutdown();
+                        return Err(io::Error::other(format!(
+                            "failed to bind internal mTLS listener on {iaddr}: {err}"
+                        )));
+                    }
+                },
+                None => match TcpListener::bind(iaddr) {
+                    Ok(l) => {
+                        let bound = match l.local_addr() {
+                            Ok(a) => a,
+                            Err(err) => {
+                                drop(rpc_server);
+                                state.functions.shutdown();
+                                state.backend.shutdown();
+                                return Err(err);
+                            }
+                        };
+                        (Some(bound), Some(InternalListenerKind::Plain(l)))
+                    }
+                    Err(err) => {
+                        drop(rpc_server);
+                        state.functions.shutdown();
+                        state.backend.shutdown();
+                        return Err(err);
+                    }
+                },
+            },
+            None => (None, None),
+        };
+
         let tunnel_watch_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let tunnel_watch_thread = match tunnels::spawn_tunnel_watcher(
             Arc::clone(&state),
@@ -906,11 +1007,135 @@ impl ApiServer {
         ) {
             Ok(h) => h,
             Err(err) => {
+                drop(internal_listener);
                 drop(rpc_server);
                 state.functions.shutdown();
                 state.backend.shutdown();
                 return Err(err);
             }
+        };
+
+        let internal_accept_thread = if let Some(ilistener) = internal_listener {
+            let i_stop = Arc::clone(&stop);
+            let i_clients = Arc::clone(&active_clients);
+            let i_state = Arc::clone(&state);
+            match thread::Builder::new()
+                .name("rvisor-api-internal-accept".into())
+                .spawn(move || {
+                    while !i_stop.load(Ordering::Acquire) {
+                        enum AcceptedInternal {
+                            Plain(TcpStream),
+                            MtlsPending {
+                                listener: Arc<mtls::ApiMtlsListener>,
+                                stream: TcpStream,
+                            },
+                        }
+                        let accepted = match &ilistener {
+                            InternalListenerKind::Plain(l) => match l.accept() {
+                                Ok(_) if i_stop.load(Ordering::Acquire) => break,
+                                Ok((stream, _)) => Ok(AcceptedInternal::Plain(stream)),
+                                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                                Err(_) => Err(()),
+                            },
+                            InternalListenerKind::Mtls(ml) => match ml.listener().accept() {
+                                Ok(_) if i_stop.load(Ordering::Acquire) => break,
+                                Ok((stream, _)) => Ok(AcceptedInternal::MtlsPending {
+                                    listener: Arc::clone(ml),
+                                    stream,
+                                }),
+                                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                                Err(_) => Err(()),
+                            },
+                        };
+                        let stream = match accepted {
+                            Ok(s) => s,
+                            Err(()) => {
+                                if i_stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                thread::sleep(ACCEPT_ERROR_BACKOFF);
+                                continue;
+                            }
+                        };
+
+                        let (lock, _) = &*i_clients;
+                        let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        if *count >= max_connections {
+                            drop(count);
+                            drop(stream);
+                            continue;
+                        }
+                        *count += 1;
+                        drop(count);
+
+                        let client_stop = Arc::clone(&i_stop);
+                        let client_state = Arc::clone(&i_state);
+                        let client_slots = Arc::clone(&i_clients);
+                        let spawn_res = thread::Builder::new()
+                            .name("rvisor-api-internal-conn".into())
+                            .spawn(move || {
+                                let _slot = ClientSlotGuard {
+                                    active_clients: client_slots,
+                                };
+                                match stream {
+                                    AcceptedInternal::Plain(s) => {
+                                        http::serve_buffered_connection(
+                                            s,
+                                            &client_stop,
+                                            request_read_timeout,
+                                            |req| {
+                                                dispatch_internal_listener_request(
+                                                    req,
+                                                    &client_state,
+                                                )
+                                            },
+                                        );
+                                    }
+                                    AcceptedInternal::MtlsPending { listener, stream } => {
+                                        if let Ok((mtls_stream, _peer)) =
+                                            listener.accept_internal_stream(stream)
+                                        {
+                                            http::serve_buffered_connection(
+                                                mtls_stream,
+                                                &client_stop,
+                                                request_read_timeout,
+                                                |req| {
+                                                    dispatch_internal_listener_request(
+                                                        req,
+                                                        &client_state,
+                                                    )
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        if spawn_res.is_err() {
+                            let (lock, cv) = &*i_clients;
+                            let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+                            *count = count.saturating_sub(1);
+                            cv.notify_all();
+                        }
+                    }
+                }) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    stop.store(true, Ordering::Release);
+                    {
+                        let (lock, cv) = &*tunnel_watch_wake;
+                        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *stopped = true;
+                        cv.notify_all();
+                    }
+                    let _ = tunnel_watch_thread.join();
+                    drop(rpc_server);
+                    state.functions.shutdown();
+                    state.backend.shutdown();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
         };
 
         let accept_stop = Arc::clone(&stop);
@@ -983,6 +1208,12 @@ impl ApiServer {
             Ok(h) => h,
             Err(err) => {
                 stop.store(true, Ordering::Release);
+                if let Some(handle) = internal_accept_thread
+                    && let Some(iaddr) = internal_addr
+                    && wake_accept(iaddr)
+                {
+                    let _ = handle.join();
+                }
                 {
                     let (lock, cv) = &*tunnel_watch_wake;
                     let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -999,9 +1230,11 @@ impl ApiServer {
 
         Ok(Self {
             addr: local_addr,
+            internal_addr,
             stop,
             state,
             accept_thread: Some(accept_thread),
+            internal_accept_thread,
             tunnel_watch_wake,
             tunnel_watch_thread: Some(tunnel_watch_thread),
             active_clients,
@@ -1012,6 +1245,11 @@ impl ApiServer {
     /// Return the actual bound HTTP/1.1 socket address (useful when binding port `0`).
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Return the actual bound internal HTTP/1.1 socket address, if `--internal-listen` is enabled.
+    pub fn internal_addr(&self) -> Option<SocketAddr> {
+        self.internal_addr
     }
 
     /// Return the actual bound `RVRP` binary SDK edge socket address, if enabled.
@@ -1128,6 +1366,12 @@ impl ApiServer {
         {
             let _ = handle.join();
         }
+        if let Some(handle) = self.internal_accept_thread.take()
+            && let Some(iaddr) = self.internal_addr
+            && wake_accept(iaddr)
+        {
+            let _ = handle.join();
+        }
         let (lock, cv) = &*self.active_clients;
         let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
         let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1177,71 +1421,5 @@ impl Drop for ApiServer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rvisor_infra_log::{ShardLog, SharedShardLog};
-    use rvisor_protocol::LeaderTerm;
-
-    #[test]
-    fn shutdown_wakes_blocking_accept_on_unspecified_bind() {
-        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
-        let mut srv = ApiServer::start(ApiConfig::new(
-            "0.0.0.0:0".parse().unwrap(),
-            ApiBackend::EmbeddedLog(log),
-        ))
-        .expect("start api");
-        let port = srv.local_addr().port();
-        let started = Instant::now();
-        srv.shutdown();
-        assert!(started.elapsed() < Duration::from_secs(2), "shutdown hung");
-        assert!(
-            TcpStream::connect(("127.0.0.1", port)).is_err(),
-            "listener still open"
-        );
-    }
-
-    #[test]
-    fn start_rejects_rpc_tls_pem_without_rpc_listen_addr() {
-        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
-        let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
-            .with_rpc_tls_pem(b"cert".to_vec(), b"key".to_vec());
-        let err = match ApiServer::start(cfg) {
-            Ok(_) => panic!("expected InvalidInput error when rpc_tls_pem set without rpc_listen"),
-            Err(e) => e,
-        };
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string().contains("rpc_listen_addr"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn effective_max_version_waiters_clamps_to_quarter_and_leaves_room_for_requests() {
-        let cases = [
-            (1usize, 0usize),
-            (2, 0),
-            (8, 2),
-            (128, 32),
-            (256, 64),
-            (1024, 64),
-        ];
-        for (max_conn, expected_waiters) in cases {
-            let waiters = effective_max_version_waiters(DEFAULT_MAX_VERSION_WAITERS, max_conn);
-            assert_eq!(
-                waiters, expected_waiters,
-                "max_connections={max_conn} default cap"
-            );
-            let attaches = (max_conn / 2).max(1);
-            if max_conn >= 2 {
-                assert!(
-                    attaches + waiters < max_conn,
-                    "max_connections={max_conn}: attaches={attaches} + waiters={waiters} must leave room"
-                );
-            }
-        }
-        // Explicit higher configured cap is still bounded by max_connections / 4.
-        assert_eq!(effective_max_version_waiters(500, 1024), 256);
-        assert_eq!(effective_max_version_waiters(500, 1), 0);
-    }
-}
+#[path = "lib_test.rs"]
+mod tests;

@@ -174,6 +174,53 @@ impl HttpResponse {
             Self::text(status, reason, format!("error={code}\nmessage={message}\n"))
         }
     }
+
+    pub(crate) fn method_not_allowed(wants_json: bool, allow: &'static str, message: &str) -> Self {
+        Self::error(
+            wants_json,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            message,
+        )
+        .with_header("Allow", allow)
+    }
+}
+
+/// Parse a boolean value from a string (`true`/`false`/`1`/`0`, ASCII case-insensitive).
+pub(crate) fn parse_bool_str(input: &str, field: &str) -> Result<bool, String> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        other => Err(format!(
+            "invalid boolean `{other}` for `{field}`: expected `true`, `false`, `1`, or `0`"
+        )),
+    }
+}
+
+/// Parse an optional boolean query parameter (`true`/`false`/`1`/`0`, ASCII case-insensitive).
+pub(crate) fn parse_bool_query_param(req: &HttpRequest, key: &str) -> Result<Option<bool>, String> {
+    match req.query_param(key) {
+        None => Ok(None),
+        Some(raw) => parse_bool_str(raw, key).map(Some),
+    }
+}
+
+/// Transport abstraction allowing HTTP/1.1 serving over plaintext `TcpStream` or mTLS streams.
+pub(crate) trait HttpStream: Read + Write {
+    fn tcp_ref(&self) -> &TcpStream;
+}
+
+impl HttpStream for TcpStream {
+    fn tcp_ref(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl HttpStream for rvisor_infra_svid::MtlsServerStream {
+    fn tcp_ref(&self) -> &TcpStream {
+        self.get_ref()
+    }
 }
 
 /// Framing of a request body after headers have been parsed.
@@ -658,6 +705,65 @@ where
     }
 }
 
+/// Serve a single buffered HTTP/1.1 connection over any [`HttpStream`] (plaintext TCP or mTLS)
+/// without console upgrades or streaming body uploads. Used by the internal listener.
+pub(crate) fn serve_buffered_connection<T, F>(
+    stream: T,
+    stop: &AtomicBool,
+    request_read_timeout: Duration,
+    mut handler: F,
+) where
+    T: HttpStream,
+    F: FnMut(&HttpRequest) -> HttpResponse,
+{
+    let _ = stream.tcp_ref().set_nodelay(true);
+    let _ = stream
+        .tcp_ref()
+        .set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
+    if stream
+        .tcp_ref()
+        .set_read_timeout(Some(IDLE_READ_POLL))
+        .is_err()
+    {
+        return;
+    }
+    let mut reader = BufReader::with_capacity(READ_BUF_CAPACITY, stream);
+
+    loop {
+        let head = match read_request_head(&mut reader, stop, request_read_timeout) {
+            HeadOutcome::Head(h) => h,
+            HeadOutcome::Reject(r) => {
+                let resp =
+                    HttpResponse::error(r.wants_json, r.status, r.reason, r.code, &r.message);
+                let _ = write_response(reader.get_mut(), &resp, false, false);
+                return;
+            }
+            HeadOutcome::Eof | HeadOutcome::Shutdown | HeadOutcome::Io => return,
+        };
+
+        match finish_buffered_request(&mut reader, head, stop) {
+            ReadOutcome::Request(req) => {
+                let is_head = req.method == "HEAD";
+                let keep_alive = req.keep_alive && !stop.load(Ordering::Acquire);
+                let resp = handler(&req);
+                if write_response(reader.get_mut(), &resp, keep_alive, is_head).is_err() {
+                    return;
+                }
+                if !keep_alive {
+                    return;
+                }
+            }
+            ReadOutcome::Reject(r) => {
+                let resp =
+                    HttpResponse::error(r.wants_json, r.status, r.reason, r.code, &r.message);
+                let _ = write_response(reader.get_mut(), &resp, false, false);
+                return;
+            }
+            ReadOutcome::Shutdown | ReadOutcome::Io => return,
+        }
+    }
+}
+
 /// Half-close the write side after sending a `Connection: close` error response and, when unread
 /// request bytes may still be in flight, discard at most a tiny bounded window so a peer reading
 /// the error response concurrently receives the full response + FIN before `close(fd)`.
@@ -761,8 +867,8 @@ enum LineReadError {
     Io,
 }
 
-fn read_request_head(
-    reader: &mut BufReader<TcpStream>,
+fn read_request_head<T: Read>(
+    reader: &mut BufReader<T>,
     stop: &AtomicBool,
     request_read_timeout: Duration,
 ) -> HeadOutcome {
@@ -1103,8 +1209,8 @@ fn read_request_head(
     })
 }
 
-fn finish_buffered_request(
-    reader: &mut BufReader<TcpStream>,
+fn finish_buffered_request<T: Read + Write>(
+    reader: &mut BufReader<T>,
     mut head: ParsedHead,
     stop: &AtomicBool,
 ) -> ReadOutcome {
