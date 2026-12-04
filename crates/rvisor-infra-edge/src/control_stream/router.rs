@@ -1,560 +1,59 @@
-//! T7c Resumable Exec & PTY Stream Router (Hazard B:F4.4).
-//!
-//! Responsibilities:
-//! - Authenticates client session requests using HMAC-SHA256 tokens before routing.
-//! - Derives each sandbox's dedicated control-plane IPv6 address under a separate
-//!   `/48` control prefix (`control_prefix/48 + job_id (80 bits)`), isolated from
-//!   guest data traffic and demultiplexed before any in-sandbox packet filter.
-//! - Supports exact byte-offset resumable streams keyed by
-//!   `(session_id, client_ack_offset, server_ack_offset)` with bounded replay buffers
-//!   so clients reconnecting after a sandbox live move or an edge restart resume with
-//!   zero lost bytes and zero duplicated bytes.
+//! Stateless edge control-stream router, migratable warden control endpoint,
+//! and resumable client.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
+use rvisor_protocol::PlacementEpoch;
 
-use crate::crypto::{hmac_sha256, verify_hmac_sha256};
 use crate::router::{LocationLookup, LookupResult};
 
-/// Default dedicated `/48` IPv6 prefix for warden control endpoints (distinct from guest data prefix).
-/// Matches `rvisor-kernel-net`'s `DEFAULT_CONTROL_PREFIX` (`fd00:7276:0001::/48`).
-pub const DEFAULT_CONTROL_PREFIX_48: [u8; 6] = [0xfd, 0x00, 0x72, 0x76, 0x00, 0x01];
+use super::frame::{
+    ControlAuthToken, ControlFrame, ControlStreamError, ResumableByteStream, derive_control_ipv6,
+};
 
-/// Default bounded replay buffer capacity per stream direction (1 MiB).
-pub const DEFAULT_MAX_REPLAY_BYTES: usize = 1024 * 1024;
+/// Default maximum number of concurrent control-stream connections handled by a single
+/// [`ControlStreamRouter`].
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
-/// Maximum single frame payload size (256 KiB).
-pub const MAX_CONTROL_FRAME_PAYLOAD: usize = 256 * 1024;
+/// Maximum time a blocking socket read waits before re-checking the router shutdown flag.
+const RELAY_POLL_SLICE: Duration = Duration::from_millis(100);
 
-/// Derive a sandbox's dedicated control-plane IPv6 address from `control_prefix_48` (6 bytes)
-/// and `job_id` (10 bytes = 80 bits in big-endian network byte order: `shard_be || sequence_be`).
-pub const fn derive_control_ipv6(control_prefix_48: [u8; 6], job_id: JobId) -> Ipv6Addr {
-    let shard = job_id.shard.to_be_bytes();
-    let seq = job_id.sequence.to_be_bytes();
-    Ipv6Addr::from_bits(u128::from_be_bytes([
-        control_prefix_48[0],
-        control_prefix_48[1],
-        control_prefix_48[2],
-        control_prefix_48[3],
-        control_prefix_48[4],
-        control_prefix_48[5],
-        shard[0],
-        shard[1],
-        seq[0],
-        seq[1],
-        seq[2],
-        seq[3],
-        seq[4],
-        seq[5],
-        seq[6],
-        seq[7],
-    ]))
+/// Maximum wall-clock duration allowed for the initial `Open` / `OpenAck` handshake.
+const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
 }
 
-/// Extract [`JobId`] if `addr` falls under `control_prefix_48`.
-pub fn extract_sandbox_from_control_ipv6(
-    control_prefix_48: [u8; 6],
-    addr: Ipv6Addr,
-) -> Option<JobId> {
-    let octets = addr.octets();
-    if octets[0..6] != control_prefix_48 {
-        return None;
-    }
-    let shard = u16::from_be_bytes([octets[6], octets[7]]);
-    let sequence = u64::from_be_bytes([
-        octets[8], octets[9], octets[10], octets[11], octets[12], octets[13], octets[14],
-        octets[15],
-    ]);
-    Some(JobId::new(shard, sequence))
-}
-
-/// Kind of interactive control stream attached to a sandbox.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum ControlStreamKind {
-    Exec = 1,
-    Pty = 2,
-}
-
-impl ControlStreamKind {
-    fn from_u8(v: u8) -> Result<Self, ControlStreamError> {
-        match v {
-            1 => Ok(Self::Exec),
-            2 => Ok(Self::Pty),
-            _ => Err(ControlStreamError::MalformedFrame),
-        }
-    }
-}
-
-/// Errors produced by control-stream authentication, framing, or resumption.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ControlStreamError {
-    AuthenticationFailed,
-    TokenExpired,
-    SandboxNotFound,
-    ReplayWindowExceeded {
-        requested_offset: u64,
-        oldest_available_offset: u64,
-    },
-    OutOfOrderGap {
-        expected: u64,
-        received: u64,
-    },
-    MalformedFrame,
-    RemoteError {
-        code: u16,
-        message: String,
-    },
-    Io(String),
-}
-
-impl fmt::Display for ControlStreamError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "control stream error: {self:?}")
-    }
-}
-
-impl std::error::Error for ControlStreamError {}
-
-impl From<io::Error> for ControlStreamError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e.to_string())
-    }
-}
-
-/// HMAC-SHA256 signed authentication token authorizing an exec or PTY control session.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ControlAuthToken {
-    pub session_id: u128,
-    pub job_id: JobId,
-    pub tenant_id: TenantId,
-    pub expires_at_unix_ms: u64,
-    pub kind: ControlStreamKind,
-    pub mac: [u8; 32],
-}
-
-impl ControlAuthToken {
-    /// Fixed wire size: `16 + 10 + 8 + 8 + 1 + 32 = 75` bytes.
-    pub const WIRE_LEN: usize = 75;
-
-    /// Mint and sign a new authentication token with `auth_key`.
-    pub fn sign(
-        auth_key: &[u8],
-        session_id: u128,
-        job_id: JobId,
-        tenant_id: TenantId,
-        expires_at_unix_ms: u64,
-        kind: ControlStreamKind,
-    ) -> Self {
-        let mut token = Self {
-            session_id,
-            job_id,
-            tenant_id,
-            expires_at_unix_ms,
-            kind,
-            mac: [0u8; 32],
-        };
-        let body = token.canonical_body();
-        token.mac = hmac_sha256(auth_key, &body);
-        token
-    }
-
-    /// Verify the HMAC-SHA256 tag in constant time and check expiration against `now_unix_ms`.
-    pub fn verify(&self, auth_key: &[u8], now_unix_ms: u64) -> Result<(), ControlStreamError> {
-        let body = self.canonical_body();
-        if !verify_hmac_sha256(auth_key, &body, &self.mac) {
-            return Err(ControlStreamError::AuthenticationFailed);
-        }
-        if now_unix_ms > self.expires_at_unix_ms {
-            return Err(ControlStreamError::TokenExpired);
-        }
-        Ok(())
-    }
-
-    fn canonical_body(&self) -> [u8; 43] {
-        let mut buf = [0u8; 43];
-        buf[0..16].copy_from_slice(&self.session_id.to_le_bytes());
-        buf[16..26].copy_from_slice(&self.job_id.to_le_bytes());
-        buf[26..34].copy_from_slice(&self.tenant_id.to_le_bytes());
-        buf[34..42].copy_from_slice(&self.expires_at_unix_ms.to_le_bytes());
-        buf[42] = self.kind as u8;
-        buf
-    }
-
-    pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
-        let mut out = [0u8; Self::WIRE_LEN];
-        out[0..43].copy_from_slice(&self.canonical_body());
-        out[43..75].copy_from_slice(&self.mac);
-        out
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, ControlStreamError> {
-        if bytes.len() < Self::WIRE_LEN {
-            return Err(ControlStreamError::MalformedFrame);
-        }
-        let session_id = u128::from_le_bytes(bytes[0..16].try_into().unwrap());
-        let job_id = JobId::from_le_bytes(bytes[16..26].try_into().unwrap());
-        let tenant_id = u64::from_le_bytes(bytes[26..34].try_into().unwrap());
-        let expires_at_unix_ms = u64::from_le_bytes(bytes[34..42].try_into().unwrap());
-        let kind = ControlStreamKind::from_u8(bytes[42])?;
-        let mac: [u8; 32] = bytes[43..75].try_into().unwrap();
-        Ok(Self {
-            session_id,
-            job_id,
-            tenant_id,
-            expires_at_unix_ms,
-            kind,
-            mac,
-        })
-    }
-}
-
-// ===========================================================================
-// Resumable Byte Stream Engine (Exact Offset Replay & Deduplication)
-// ===========================================================================
-
-/// Serializable per-direction byte-stream state with bounded replay buffer.
-///
-/// Survives sandbox live moves (migrated inside transient manifest) and edge restarts.
-#[derive(Clone, Debug)]
-pub struct ResumableByteStream {
-    pub session_id: u128,
-    pub max_replay_bytes: usize,
-    /// Lowest byte offset still retained in `replay_buf`.
-    send_base_offset: u64,
-    /// Next byte offset to assign when enqueueing outbound bytes.
-    send_next_offset: u64,
-    /// Highest contiguous byte offset acknowledged by peer.
-    peer_ack_offset: u64,
-    /// Bounded outbound replay window covering `[send_base_offset .. send_next_offset)`.
-    replay_buf: VecDeque<u8>,
-    /// Next contiguous byte offset expected from peer (all bytes `< recv_next_offset` delivered).
-    recv_next_offset: u64,
-}
-
-impl ResumableByteStream {
-    pub fn new(session_id: u128, max_replay_bytes: usize) -> Self {
-        Self {
-            session_id,
-            max_replay_bytes: max_replay_bytes.max(1),
-            send_base_offset: 0,
-            send_next_offset: 0,
-            peer_ack_offset: 0,
-            replay_buf: VecDeque::new(),
-            recv_next_offset: 0,
-        }
-    }
-
-    pub const fn send_base_offset(&self) -> u64 {
-        self.send_base_offset
-    }
-
-    pub const fn send_next_offset(&self) -> u64 {
-        self.send_next_offset
-    }
-
-    pub const fn peer_ack_offset(&self) -> u64 {
-        self.peer_ack_offset
-    }
-
-    pub const fn recv_next_offset(&self) -> u64 {
-        self.recv_next_offset
-    }
-
-    pub fn buffered_replay_len(&self) -> usize {
-        self.replay_buf.len()
-    }
-
-    /// Record outbound bytes and return the starting `seq_offset` for transmission.
-    pub fn enqueue_outbound(&mut self, data: &[u8]) -> u64 {
-        let start_offset = self.send_next_offset;
-        if data.is_empty() {
-            return start_offset;
-        }
-        self.replay_buf.extend(data.iter().copied());
-        self.send_next_offset = self.send_next_offset.saturating_add(data.len() as u64);
-
-        // Enforce replay buffer bound by evicting oldest bytes if needed.
-        if self.replay_buf.len() > self.max_replay_bytes {
-            let excess = self.replay_buf.len() - self.max_replay_bytes;
-            self.replay_buf.drain(..excess);
-            self.send_base_offset = self.send_base_offset.saturating_add(excess as u64);
-        }
-        start_offset
-    }
-
-    /// Prune outbound replay bytes acknowledged by peer (`< ack_offset`).
-    pub fn apply_peer_ack(&mut self, ack_offset: u64) {
-        if ack_offset <= self.peer_ack_offset {
-            return;
-        }
-        let clamped = ack_offset.min(self.send_next_offset);
-        self.peer_ack_offset = clamped;
-        if clamped > self.send_base_offset {
-            let to_drop = (clamped - self.send_base_offset) as usize;
-            let drop_actual = to_drop.min(self.replay_buf.len());
-            self.replay_buf.drain(..drop_actual);
-            self.send_base_offset = self.send_base_offset.saturating_add(drop_actual as u64);
-        }
-    }
-
-    /// Extract exact bytes `[from_offset .. send_next_offset)` for replay on reconnect.
-    pub fn replay_from(&self, from_offset: u64) -> Result<Vec<u8>, ControlStreamError> {
-        if from_offset < self.send_base_offset {
-            return Err(ControlStreamError::ReplayWindowExceeded {
-                requested_offset: from_offset,
-                oldest_available_offset: self.send_base_offset,
-            });
-        }
-        if from_offset >= self.send_next_offset {
-            return Ok(Vec::new());
-        }
-        let skip = (from_offset - self.send_base_offset) as usize;
-        let out: Vec<u8> = self.replay_buf.iter().skip(skip).copied().collect();
-        Ok(out)
-    }
-
-    /// Accept an inbound `Data { seq_offset, payload }` chunk, deduplicating any already-received
-    /// bytes and returning ONLY the exact contiguous new bytes to deliver to the application.
-    pub fn receive_inbound(
-        &mut self,
-        seq_offset: u64,
-        payload: &[u8],
-    ) -> Result<Vec<u8>, ControlStreamError> {
-        if payload.is_empty() {
-            return Ok(Vec::new());
-        }
-        let end_offset = seq_offset.saturating_add(payload.len() as u64);
-        if end_offset <= self.recv_next_offset {
-            // Pure duplicate retransmission -> drop silently, zero duplication.
-            return Ok(Vec::new());
-        }
-        if seq_offset > self.recv_next_offset {
-            return Err(ControlStreamError::OutOfOrderGap {
-                expected: self.recv_next_offset,
-                received: seq_offset,
-            });
-        }
-        // seq_offset <= recv_next_offset < end_offset: slice off any overlapping prefix.
-        let overlap = (self.recv_next_offset - seq_offset) as usize;
-        let fresh = payload[overlap..].to_vec();
-        self.recv_next_offset = end_offset;
-        Ok(fresh)
-    }
-}
-
-// ===========================================================================
-// Binary Control Stream Framing Protocol
-// ===========================================================================
-
-const FRAME_TAG_OPEN: u8 = 1;
-const FRAME_TAG_OPEN_ACK: u8 = 2;
-const FRAME_TAG_DATA: u8 = 3;
-const FRAME_TAG_ACK: u8 = 4;
-const FRAME_TAG_RESIZE_PTY: u8 = 5;
-const FRAME_TAG_CLOSE: u8 = 6;
-const FRAME_TAG_ERROR: u8 = 7;
-
-/// Wire frames carried over the resumable exec/PTY control stream.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ControlFrame {
-    /// Open or resume a session from `(client_ack_offset, client_send_offset)`.
-    Open {
-        token: ControlAuthToken,
-        client_ack_offset: u64,
-        client_send_offset: u64,
-    },
-    /// Server confirmation carrying `server_ack_offset` and the derived control-plane IPv6 address.
-    OpenAck {
-        session_id: u128,
-        server_ack_offset: u64,
-        server_send_offset: u64,
-        control_ipv6: Ipv6Addr,
-        epoch: PlacementEpoch,
-    },
-    /// Ordered stream bytes starting at `seq_offset`.
-    Data { seq_offset: u64, payload: Vec<u8> },
-    /// Cumulative byte-offset acknowledgement.
-    Ack { ack_offset: u64 },
-    /// PTY terminal window resize event.
-    ResizePty { cols: u16, rows: u16 },
-    /// Clean session completion with exit status.
-    Close { exit_code: i32 },
-    /// Protocol or authentication error.
-    Error { code: u16, message: String },
-}
-
-impl ControlFrame {
-    /// Write a length-prefixed frame `[tag: u8][body_len: u32 LE][body]` to `w`.
-    pub fn write_to<W: Write>(&self, w: &mut W) -> Result<(), ControlStreamError> {
-        let mut body = Vec::new();
-        let tag = match self {
-            Self::Open {
-                token,
-                client_ack_offset,
-                client_send_offset,
-            } => {
-                body.extend_from_slice(&token.encode());
-                body.extend_from_slice(&client_ack_offset.to_le_bytes());
-                body.extend_from_slice(&client_send_offset.to_le_bytes());
-                FRAME_TAG_OPEN
+impl ConnectionPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = active.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
             }
-            Self::OpenAck {
-                session_id,
-                server_ack_offset,
-                server_send_offset,
-                control_ipv6,
-                epoch,
-            } => {
-                body.extend_from_slice(&session_id.to_le_bytes());
-                body.extend_from_slice(&server_ack_offset.to_le_bytes());
-                body.extend_from_slice(&server_send_offset.to_le_bytes());
-                body.extend_from_slice(&control_ipv6.octets());
-                body.extend_from_slice(&epoch.0.to_le_bytes());
-                FRAME_TAG_OPEN_ACK
-            }
-            Self::Data {
-                seq_offset,
-                payload,
-            } => {
-                if payload.len() > MAX_CONTROL_FRAME_PAYLOAD {
-                    return Err(ControlStreamError::MalformedFrame);
+            match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
                 }
-                body.extend_from_slice(&seq_offset.to_le_bytes());
-                body.extend_from_slice(payload);
-                FRAME_TAG_DATA
+                Err(next) => cur = next,
             }
-            Self::Ack { ack_offset } => {
-                body.extend_from_slice(&ack_offset.to_le_bytes());
-                FRAME_TAG_ACK
-            }
-            Self::ResizePty { cols, rows } => {
-                body.extend_from_slice(&cols.to_le_bytes());
-                body.extend_from_slice(&rows.to_le_bytes());
-                FRAME_TAG_RESIZE_PTY
-            }
-            Self::Close { exit_code } => {
-                body.extend_from_slice(&exit_code.to_le_bytes());
-                FRAME_TAG_CLOSE
-            }
-            Self::Error { code, message } => {
-                body.extend_from_slice(&code.to_le_bytes());
-                body.extend_from_slice(message.as_bytes());
-                FRAME_TAG_ERROR
-            }
-        };
-
-        let mut hdr = [0u8; 5];
-        hdr[0] = tag;
-        hdr[1..5].copy_from_slice(&(body.len() as u32).to_le_bytes());
-        w.write_all(&hdr)?;
-        w.write_all(&body)?;
-        w.flush()?;
-        Ok(())
+        }
     }
+}
 
-    /// Read one length-prefixed frame from `r`.
-    pub fn read_from<R: Read>(r: &mut R) -> Result<Self, ControlStreamError> {
-        let mut hdr = [0u8; 5];
-        r.read_exact(&mut hdr)?;
-        let tag = hdr[0];
-        let body_len = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
-        if body_len > MAX_CONTROL_FRAME_PAYLOAD + 128 {
-            return Err(ControlStreamError::MalformedFrame);
-        }
-        let mut body = vec![0u8; body_len];
-        r.read_exact(&mut body)?;
-
-        match tag {
-            FRAME_TAG_OPEN => {
-                if body.len() != ControlAuthToken::WIRE_LEN + 16 {
-                    return Err(ControlStreamError::MalformedFrame);
-                }
-                let token = ControlAuthToken::decode(&body[..ControlAuthToken::WIRE_LEN])?;
-                let client_ack_offset = u64::from_le_bytes(
-                    body[ControlAuthToken::WIRE_LEN..ControlAuthToken::WIRE_LEN + 8]
-                        .try_into()
-                        .unwrap(),
-                );
-                let client_send_offset = u64::from_le_bytes(
-                    body[ControlAuthToken::WIRE_LEN + 8..ControlAuthToken::WIRE_LEN + 16]
-                        .try_into()
-                        .unwrap(),
-                );
-                Ok(Self::Open {
-                    token,
-                    client_ack_offset,
-                    client_send_offset,
-                })
-            }
-            FRAME_TAG_OPEN_ACK => {
-                if body.len() != 56 {
-                    return Err(ControlStreamError::MalformedFrame);
-                }
-                let session_id = u128::from_le_bytes(body[0..16].try_into().unwrap());
-                let server_ack_offset = u64::from_le_bytes(body[16..24].try_into().unwrap());
-                let server_send_offset = u64::from_le_bytes(body[24..32].try_into().unwrap());
-                let octets: [u8; 16] = body[32..48].try_into().unwrap();
-                let epoch = PlacementEpoch(u64::from_le_bytes(body[48..56].try_into().unwrap()));
-                Ok(Self::OpenAck {
-                    session_id,
-                    server_ack_offset,
-                    server_send_offset,
-                    control_ipv6: Ipv6Addr::from(octets),
-                    epoch,
-                })
-            }
-            FRAME_TAG_DATA => {
-                if body.len() < 8 {
-                    return Err(ControlStreamError::MalformedFrame);
-                }
-                let seq_offset = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                let payload = body[8..].to_vec();
-                Ok(Self::Data {
-                    seq_offset,
-                    payload,
-                })
-            }
-            FRAME_TAG_ACK => {
-                if body.len() != 8 {
-                    return Err(ControlStreamError::MalformedFrame);
-                }
-                let ack_offset = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                Ok(Self::Ack { ack_offset })
-            }
-            FRAME_TAG_RESIZE_PTY => {
-                if body.len() != 4 {
-                    return Err(ControlStreamError::MalformedFrame);
-                }
-                let cols = u16::from_le_bytes(body[0..2].try_into().unwrap());
-                let rows = u16::from_le_bytes(body[2..4].try_into().unwrap());
-                Ok(Self::ResizePty { cols, rows })
-            }
-            FRAME_TAG_CLOSE => {
-                if body.len() != 4 {
-                    return Err(ControlStreamError::MalformedFrame);
-                }
-                let exit_code = i32::from_le_bytes(body[0..4].try_into().unwrap());
-                Ok(Self::Close { exit_code })
-            }
-            FRAME_TAG_ERROR => {
-                if body.len() < 2 {
-                    return Err(ControlStreamError::MalformedFrame);
-                }
-                let code = u16::from_le_bytes(body[0..2].try_into().unwrap());
-                let message = String::from_utf8_lossy(&body[2..]).into_owned();
-                Ok(Self::Error { code, message })
-            }
-            _ => Err(ControlStreamError::MalformedFrame),
-        }
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -563,12 +62,23 @@ impl ControlFrame {
 // ===========================================================================
 
 /// Configuration for [`ControlStreamRouter`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ControlRouterConfig {
     pub listen_addr: SocketAddr,
     pub control_prefix_48: [u8; 6],
     pub auth_key: Vec<u8>,
     pub connect_timeout: Duration,
+}
+
+impl fmt::Debug for ControlRouterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlRouterConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("control_prefix_48", &self.control_prefix_48)
+            .field("auth_key", &"<redacted>")
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
 }
 
 /// Metrics tracked by [`ControlStreamRouter`].
@@ -589,14 +99,26 @@ pub struct ControlStreamRouter {
     listen_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     metrics: Arc<Mutex<ControlRouterMetrics>>,
+    active_connections: Arc<AtomicUsize>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
 impl ControlStreamRouter {
-    /// Bind `config.listen_addr` (`127.0.0.1:0` in tests) and spawn the control router.
+    /// Bind `config.listen_addr` (`127.0.0.1:0` in tests) and spawn the control router
+    /// with [`DEFAULT_MAX_CONNECTIONS`] concurrent connection slots.
     pub fn start(
         config: ControlRouterConfig,
         location_lookup: Arc<dyn LocationLookup>,
+    ) -> io::Result<Self> {
+        Self::start_with_max_connections(config, location_lookup, DEFAULT_MAX_CONNECTIONS)
+    }
+
+    /// Bind `config.listen_addr` and spawn the control router with an explicit concurrent
+    /// connection cap `max_connections`.
+    pub fn start_with_max_connections(
+        config: ControlRouterConfig,
+        location_lookup: Arc<dyn LocationLookup>,
+        max_connections: usize,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen_addr)?;
         let listen_addr = listener.local_addr()?;
@@ -604,24 +126,44 @@ impl ControlStreamRouter {
 
         let stop = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(Mutex::new(ControlRouterMetrics::default()));
+        let active_connections = Arc::new(AtomicUsize::new(0));
 
         let stop_bg = Arc::clone(&stop);
         let metrics_bg = Arc::clone(&metrics);
+        let active_bg = Arc::clone(&active_connections);
 
         let accept_thread = thread::Builder::new()
             .name("rvisor-control-router".into())
             .spawn(move || {
+                let mut workers: Vec<JoinHandle<()>> = Vec::new();
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            // Clear O_NONBLOCK inherited from the nonblocking listener on BSD/macOS.
+                            let _ = stream.set_nonblocking(false);
+                            workers.retain(|h| !h.is_finished());
+
+                            let Some(permit) =
+                                ConnectionPermit::try_acquire(&active_bg, max_connections)
+                            else {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                drop(stream);
+                                continue;
+                            };
+
                             let cfg = config.clone();
                             let loc = Arc::clone(&location_lookup);
                             let met = Arc::clone(&metrics_bg);
-                            let _ = thread::Builder::new()
+                            let stop_worker = Arc::clone(&stop_bg);
+                            if let Ok(handle) = thread::Builder::new()
                                 .name("rvisor-control-session".into())
                                 .spawn(move || {
-                                    handle_control_session(stream, cfg, loc, met);
-                                });
+                                    let _permit = permit;
+                                    handle_control_session(stream, cfg, loc, met, stop_worker);
+                                })
+                            {
+                                workers.push(handle);
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(1));
@@ -634,12 +176,16 @@ impl ControlStreamRouter {
                         }
                     }
                 }
+                for handle in workers {
+                    let _ = handle.join();
+                }
             })?;
 
         Ok(Self {
             listen_addr,
             stop,
             metrics,
+            active_connections,
             accept_thread: Some(accept_thread),
         })
     }
@@ -650,6 +196,10 @@ impl ControlStreamRouter {
 
     pub fn metrics(&self) -> ControlRouterMetrics {
         self.metrics.lock().unwrap().clone()
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
     }
 
     pub fn shutdown(&mut self) {
@@ -677,15 +227,19 @@ fn handle_control_session(
     config: ControlRouterConfig,
     location_lookup: Arc<dyn LocationLookup>,
     metrics: Arc<Mutex<ControlRouterMetrics>>,
+    stop: Arc<AtomicBool>,
 ) {
     let _ = client.set_nodelay(true);
-    let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = client.set_read_timeout(Some(RELAY_POLL_SLICE));
+    let _ = client.set_write_timeout(Some(config.connect_timeout));
 
     // 1. Read Open frame and authenticate HMAC-SHA256 token.
-    let open_frame = match ControlFrame::read_from(&mut client) {
-        Ok(f) => f,
-        Err(_) => return,
-    };
+    let handshake_deadline = Instant::now() + HANDSHAKE_READ_TIMEOUT;
+    let open_frame =
+        match ControlFrame::read_from_with_stop(&mut client, &stop, Some(handshake_deadline)) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
 
     let (token, client_ack_offset, client_send_offset) = match open_frame {
         ControlFrame::Open {
@@ -732,6 +286,10 @@ fn handle_control_session(
     };
     let control_ipv6 = derive_control_ipv6(config.control_prefix_48, token.job_id);
 
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+
     // 3. Connect to the target worker's warden control endpoint.
     let mut upstream = match TcpStream::connect_timeout(&loc.worker_addr, config.connect_timeout) {
         Ok(s) => s,
@@ -746,7 +304,8 @@ fn handle_control_session(
         }
     };
     let _ = upstream.set_nodelay(true);
-    let _ = client.set_read_timeout(None);
+    let _ = upstream.set_read_timeout(Some(RELAY_POLL_SLICE));
+    let _ = upstream.set_write_timeout(Some(config.connect_timeout));
 
     // 4. Forward Open to warden endpoint, read OpenAck, stamp control_ipv6 + epoch, and return to client.
     let forward_open = ControlFrame::Open {
@@ -759,7 +318,9 @@ fn handle_control_session(
         return;
     }
 
-    let ack = match ControlFrame::read_from(&mut upstream) {
+    let upstream_deadline = Instant::now() + HANDSHAKE_READ_TIMEOUT;
+    let ack = match ControlFrame::read_from_with_stop(&mut upstream, &stop, Some(upstream_deadline))
+    {
         Ok(ControlFrame::OpenAck {
             session_id,
             server_ack_offset,
@@ -795,9 +356,17 @@ fn handle_control_session(
         return;
     };
 
+    let stop_c2u = Arc::clone(&stop);
+    let session_stop = Arc::new(AtomicBool::new(false));
+    let session_stop_c2u = Arc::clone(&session_stop);
+
     let c2u = thread::spawn(move || {
         let mut buf = [0u8; 16_384];
         loop {
+            if stop_c2u.load(Ordering::Acquire) || session_stop_c2u.load(Ordering::Acquire) {
+                let _ = upstream_w.shutdown(Shutdown::Both);
+                break;
+            }
             match client_r.read(&mut buf) {
                 Ok(0) => {
                     let _ = upstream_w.shutdown(Shutdown::Write);
@@ -810,6 +379,12 @@ fn handle_control_session(
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
                 Err(_) => {
                     let _ = upstream_w.shutdown(Shutdown::Both);
                     break;
@@ -820,6 +395,12 @@ fn handle_control_session(
 
     let mut buf = [0u8; 16_384];
     loop {
+        if stop.load(Ordering::Acquire) {
+            session_stop.store(true, Ordering::Release);
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = upstream.shutdown(Shutdown::Both);
+            break;
+        }
         match upstream.read(&mut buf) {
             Ok(0) => {
                 let _ = client.shutdown(Shutdown::Write);
@@ -832,6 +413,11 @@ fn handle_control_session(
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
             Err(_) => {
                 let _ = client.shutdown(Shutdown::Both);
                 break;
@@ -869,8 +455,8 @@ pub struct WardenControlEndpoint {
 impl WardenControlEndpoint {
     /// Start a warden control endpoint bound to `listen_addr` (`127.0.0.1:0` in tests).
     ///
-    /// When `echo_prefix` is `Some(prefix)`, every newly received client byte slice is
-    /// transformed into `prefix + bytes` and enqueued on the outbound resumable stream.
+    /// When `echo_mode` is `true`, every newly received client byte slice is enqueued on the
+    /// outbound resumable stream.
     pub fn start(
         listen_addr: SocketAddr,
         control_prefix_48: [u8; 6],
@@ -892,20 +478,32 @@ impl WardenControlEndpoint {
         let accept_thread = thread::Builder::new()
             .name("rvisor-warden-ctrl".into())
             .spawn(move || {
+                let mut workers: Vec<JoinHandle<()>> = Vec::new();
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            // Clear O_NONBLOCK inherited from the nonblocking listener on BSD/macOS.
+                            let _ = stream.set_nonblocking(false);
+                            workers.retain(|h| !h.is_finished());
+
                             let s_map = Arc::clone(&sessions_bg);
-                            let _ = thread::spawn(move || {
-                                handle_warden_conn(
-                                    stream,
-                                    s_map,
-                                    control_prefix_48,
-                                    epoch,
-                                    max_replay_bytes,
-                                    echo_mode,
-                                );
-                            });
+                            let stop_worker = Arc::clone(&stop_bg);
+                            if let Ok(handle) = thread::Builder::new()
+                                .name("rvisor-warden-conn".into())
+                                .spawn(move || {
+                                    handle_warden_conn(
+                                        stream,
+                                        s_map,
+                                        control_prefix_48,
+                                        epoch,
+                                        max_replay_bytes,
+                                        echo_mode,
+                                        stop_worker,
+                                    );
+                                })
+                            {
+                                workers.push(handle);
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(1));
@@ -917,6 +515,9 @@ impl WardenControlEndpoint {
                             thread::sleep(Duration::from_millis(1));
                         }
                     }
+                }
+                for handle in workers {
+                    let _ = handle.join();
                 }
             })?;
 
@@ -979,13 +580,15 @@ fn handle_warden_conn(
     epoch: PlacementEpoch,
     max_replay_bytes: usize,
     echo_mode: bool,
+    stop: Arc<AtomicBool>,
 ) {
     let _ = sock.set_nodelay(true);
+    let _ = sock.set_read_timeout(Some(RELAY_POLL_SLICE));
     let Ok(ControlFrame::Open {
         token,
         client_ack_offset,
         ..
-    }) = ControlFrame::read_from(&mut sock)
+    }) = ControlFrame::read_from_with_stop(&mut sock, &stop, None)
     else {
         return;
     };
@@ -1039,7 +642,7 @@ fn handle_warden_conn(
     }
 
     // Serve subsequent client frames.
-    while let Ok(frame) = ControlFrame::read_from(&mut sock) {
+    while let Ok(frame) = ControlFrame::read_from_with_stop(&mut sock, &stop, None) {
         match frame {
             ControlFrame::Data {
                 seq_offset,
@@ -1266,42 +869,5 @@ impl ResumableControlClient {
 
     pub const fn last_epoch(&self) -> Option<PlacementEpoch> {
         self.last_epoch
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn control_ipv6_derivation_roundtrips() {
-        let sid = JobId::new(17, 0x0102_0304_0506_0708);
-        let addr = derive_control_ipv6(DEFAULT_CONTROL_PREFIX_48, sid);
-        assert_eq!(
-            extract_sandbox_from_control_ipv6(DEFAULT_CONTROL_PREFIX_48, addr),
-            Some(sid)
-        );
-        let wrong_prefix = [0xfd, 0x00, 0x00, 0x00, 0x00, 0x00];
-        assert_eq!(extract_sandbox_from_control_ipv6(wrong_prefix, addr), None);
-    }
-
-    #[test]
-    fn resumable_byte_stream_deduplicates_and_replays_exact_offsets() {
-        let mut s = ResumableByteStream::new(99, 64);
-        assert_eq!(s.enqueue_outbound(b"hello "), 0);
-        assert_eq!(s.enqueue_outbound(b"world!"), 6);
-        assert_eq!(s.replay_from(0).unwrap(), b"hello world!");
-        s.apply_peer_ack(6);
-        assert_eq!(s.replay_from(6).unwrap(), b"world!");
-        assert!(matches!(
-            s.replay_from(3),
-            Err(ControlStreamError::ReplayWindowExceeded { .. })
-        ));
-
-        // Inbound partial overlap & duplicate suppression
-        assert_eq!(s.receive_inbound(0, b"abcd").unwrap(), b"abcd");
-        assert_eq!(s.receive_inbound(0, b"abcd").unwrap(), b""); // pure dup
-        assert_eq!(s.receive_inbound(2, b"cdef").unwrap(), b"ef"); // partial overlap
-        assert_eq!(s.recv_next_offset(), 6);
     }
 }

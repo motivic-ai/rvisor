@@ -17,9 +17,10 @@ This report evaluates all three port-443 proxy-tier architectures specified in I
 
 ## 2. Environment, Methodology & Reproduction
 
-- **Harness Commit**: `5061c2d` (`crates/rvisor-infra-edge/eval/proxy-tier-bench/`)
-- **Reproduction Command**:
+- **Harness Commit**: `5061c2d` (`crates/rvisor-infra-edge/eval/proxy-tier-bench/` — retired from the repository in Wave 2A now that the architecture decision is settled; check out commit `5061c2d` to re-run the historical harness)
+- **Historical Reproduction Command (at commit `5061c2d`)**:
   ```bash
+  git checkout 5061c2d
   cd crates/rvisor-infra-edge/eval/proxy-tier-bench
   cargo build --release
   ./target/release/proxy-tier-bench
