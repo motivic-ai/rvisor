@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use rvisor_infra_log::{ExitOutcome, JobQueryStatus, JobState, SHARD_SM_VERSION_V2};
@@ -577,11 +576,7 @@ pub(crate) const fn sandbox_state_str(state: JobState, exit: Option<ExitReason>)
 }
 
 pub(crate) fn hex_string(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    rvisor_common::hex::encode_lower(bytes)
 }
 
 pub(crate) fn quota_denial_response(denial: &QuotaDenial, wants_json: bool) -> HttpResponse {

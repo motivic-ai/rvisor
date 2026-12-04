@@ -1156,6 +1156,7 @@ dependencies = [
  "flate2",
  "ring",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-image",
  "rvisor-infra-data",
  "rvisor-infra-log",
@@ -1166,6 +1167,7 @@ dependencies = [
  "rvisor-rpc",
  "signal-hook",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

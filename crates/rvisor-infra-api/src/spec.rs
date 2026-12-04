@@ -117,23 +117,12 @@ pub fn parse_image_alias(raw: &str) -> Result<(&str, BlobId), String> {
 
 /// Format a [`BlobId`]'s 33-byte wire encoding as 66 lowercase hex digits.
 pub fn format_blob_id_hex(id: &BlobId) -> String {
-    let mut out = String::with_capacity(2 * BlobId::WIRE_LEN);
-    for b in id.to_bytes() {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    rvisor_common::hex::encode_lower(&id.to_bytes())
 }
 
 /// The hex form of a [`BlobId`]'s 33-byte wire encoding, as `rvisor-image` prints it.
 pub fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
-    if s.len() != 2 * BlobId::WIRE_LEN || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut wire = [0u8; BlobId::WIRE_LEN];
-    for (i, out) in wire.iter_mut().enumerate() {
-        *out = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
+    let wire = rvisor_common::hex::decode_array::<{ BlobId::WIRE_LEN }>(s).ok()?;
     let id = BlobId::from_bytes(wire);
     (id.tag.algorithm().is_ok() && !id.is_zero()).then_some(id)
 }

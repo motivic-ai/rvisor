@@ -6,9 +6,8 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,29 +43,11 @@ use rvisor_rpc::{
 // Test Isolation Helpers (ephemeral ports, unique temp dirs, RAII guards)
 // ============================================================================
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-api-rpc-edge-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-api-rpc-edge-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -1293,7 +1274,7 @@ fn tls13_end_to_end_crud_and_debug_redaction() {
 
 #[test]
 fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
-    let temp = TempDirGuard::new("multi-shard-dedup");
+    let temp = temp_dir("multi-shard-dedup");
     let mut servers = Vec::new();
     let mut endpoints = Vec::new();
     for sid in 0..4u16 {
@@ -2012,7 +1993,7 @@ fn graceful_goaway_drain_finishes_inflight_and_rejects_new() {
 #[test]
 fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
     let bin = env!("CARGO_BIN_EXE_rvisor-infra-api");
-    let temp = TempDirGuard::new("cli-flags");
+    let temp = temp_dir("cli-flags");
 
     // 7a. --rpc-tls-cert without --rpc-tls-key fails cleanly.
     let out1 = Command::new(bin)

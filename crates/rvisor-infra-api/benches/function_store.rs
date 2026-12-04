@@ -20,13 +20,11 @@
 //! ```
 
 use std::collections::HashMap;
-use std::fs;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -52,41 +50,22 @@ const SPEC_DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const WARMUP_OPS: usize = 100;
 const MEASURED_OPS: usize = 1_000;
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-api-fn-store-bench-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create bench temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-api-fn-store-bench-{label}-"))
+        .tempdir()
+        .expect("create bench temp dir")
 }
 
 struct SingleNodeData {
-    _dir: TempDirGuard,
+    _dir: tempfile::TempDir,
     handle: Option<DataServerHandle>,
     addr: String,
 }
 
 impl SingleNodeData {
     fn start() -> Self {
-        let dir = TempDirGuard::new("data-1node");
+        let dir = temp_dir("data-1node");
         let wal = Arc::new(
             LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit)
                 .expect("open 1-node WAL"),
@@ -121,7 +100,7 @@ impl Drop for SingleNodeData {
 }
 
 struct ThreeNodeRaftData {
-    _dir: TempDirGuard,
+    _dir: tempfile::TempDir,
     servers: Vec<DataServerHandle>,
     rafts: Vec<Arc<RaftNode<DataRaftStateMachine>>>,
     addrs: Vec<String>,
@@ -129,7 +108,7 @@ struct ThreeNodeRaftData {
 
 impl ThreeNodeRaftData {
     fn start() -> Self {
-        let dir = TempDirGuard::new("data-3node");
+        let dir = temp_dir("data-3node");
         let ids: [NodeId; 3] = [1, 2, 3];
         let mut bounds = Vec::with_capacity(3);
         let mut raft_addrs = Vec::with_capacity(3);

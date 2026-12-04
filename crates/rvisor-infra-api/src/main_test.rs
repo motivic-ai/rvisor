@@ -246,21 +246,11 @@ fn validates_rpc_listen_and_tls_flag_combinations() {
 
 #[test]
 fn tunnel_token_key_file_validates_regular_non_symlink_and_min_len() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = env::temp_dir().join(format!(
-        "rvisor-api-tunnel-key-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _guard = Cleanup(dir.clone());
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-api-tunnel-key-test-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path();
 
     // Valid regular file with trailing newline.
     let good = dir.join("good.key");
@@ -287,7 +277,7 @@ fn tunnel_token_key_file_validates_regular_non_symlink_and_min_len() {
     assert!(!err.contains("0123456789abcdef"), "error leaked key: {err}");
 
     // Directory rejected as non-regular file.
-    let err = read_tunnel_token_key_file(&dir).unwrap_err();
+    let err = read_tunnel_token_key_file(dir).unwrap_err();
     assert!(err.contains("regular file"), "{err}");
 
     // Symlink rejected on Unix.

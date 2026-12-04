@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,30 +42,11 @@ const WORKER_ID: u64 = 42;
 const SPEC_REV1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const SPEC_REV2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-fn-two-fronts-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-fn-two-fronts-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard {
@@ -912,7 +893,7 @@ fn extract_rev_status(body: &str, rev: u64) -> Option<(u64, u64, u64, u64)> {
 
 #[test]
 fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failover() {
-    let tmp = TempDir::new("main");
+    let tmp = temp_dir("main");
 
     // 1. Start LogServer + AutoMockWorker + 3-node rvisor-infra-data Raft group.
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));

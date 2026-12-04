@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::aliases::DirectoryError;
 
@@ -80,8 +79,6 @@ pub(super) fn is_reserved_control_domain(host: &str, reserved_domains: &BTreeSet
 }
 
 pub(super) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    use rvisor_common::clock::{Clock, SystemClock};
+    SystemClock.now_unix_ms()
 }

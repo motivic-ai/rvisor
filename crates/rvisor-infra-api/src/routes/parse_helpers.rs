@@ -45,25 +45,8 @@ fn decode_hex<const N: usize>(input: &str, field: &str) -> Result<[u8; N], Strin
             trimmed.len()
         ));
     }
-    let bytes = trimmed.as_bytes();
-    let mut out = [0u8; N];
-    for i in 0..N {
-        let hi = hex_nibble(bytes[i * 2])
-            .ok_or_else(|| format!("{field} contains non-hex character"))?;
-        let lo = hex_nibble(bytes[i * 2 + 1])
-            .ok_or_else(|| format!("{field} contains non-hex character"))?;
-        out[i] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    rvisor_common::hex::decode_array::<N>(trimmed)
+        .map_err(|_| format!("{field} contains non-hex character"))
 }
 
 pub(super) fn parse_kv_lines(text: &str) -> Result<BTreeMap<String, String>, String> {
@@ -202,10 +185,8 @@ pub(super) const fn host_arch_str(arch: HostArch) -> &'static str {
 }
 
 pub(crate) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    use rvisor_common::clock::{Clock, SystemClock};
+    SystemClock.now_unix_ms()
 }
 
 pub(crate) fn generate_request_id() -> RequestId {
