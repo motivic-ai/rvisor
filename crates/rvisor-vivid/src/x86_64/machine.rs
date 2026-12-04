@@ -15,6 +15,8 @@ use crate::mem::{GuestAddress, GuestMemory};
 use crate::output::lock_unpoison;
 use crate::x86_64::boot::{BootConfig, MAX_VCPUS, virtio_mmio_cmdline, write_boot_data};
 use crate::x86_64::layout::{
+    ACPI_PM1_CNT_LEN, ACPI_PM1_EVT_LEN, ACPI_PM1_SCI_EN, ACPI_PM1_SLP_EN, ACPI_PM1_SLP_TYP_SHIFT,
+    ACPI_PM1A_CNT_PORT, ACPI_PM1A_EVT_PORT, ACPI_SLP_TYP_S5, KBD_CMD_PORT, KBD_CMD_RESET,
     KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, device_memory_start, ram_regions, virtio_mmio_addr,
 };
 
@@ -33,8 +35,12 @@ pub type X86_64Machine = crate::machine::Machine<X86_64>;
 
 const SERIAL_PORT_BASE: u16 = 0x3f8;
 const SERIAL_PORT_END: u16 = 0x400;
-const KBD_CMD_PORT: u16 = 0x64;
-const KBD_CMD_RESET: u8 = 0xfe;
+
+enum PioAction {
+    Continue,
+    Reset,
+    PowerOff,
+}
 
 fn compose_cmdline(
     has_root_disk: bool,
@@ -69,15 +75,15 @@ fn handle_pio(
     size: u8,
     write: bool,
     data: &[u8; 4],
-) -> Result<bool, PlatformError> {
+) -> Result<PioAction, PlatformError> {
     let access_len = usize::from(size);
 
     if port == KBD_CMD_PORT {
         if write {
             if size > 0 && data[0] == KBD_CMD_RESET {
-                return Ok(true);
+                return Ok(PioAction::Reset);
             }
-            return Ok(false);
+            return Ok(PioAction::Continue);
         }
         let zeros = [0u8; 4];
         if let Some(slice) = zeros.get(..access_len)
@@ -85,7 +91,45 @@ fn handle_pio(
         {
             vcpu.complete_read(slice)?;
         }
-        return Ok(false);
+        return Ok(PioAction::Continue);
+    }
+
+    if (ACPI_PM1A_EVT_PORT..ACPI_PM1A_EVT_PORT + u16::from(ACPI_PM1_EVT_LEN)).contains(&port) {
+        if !write {
+            let zeros = [0u8; 4];
+            if let Some(slice) = zeros.get(..access_len)
+                && let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx)
+            {
+                vcpu.complete_read(slice)?;
+            }
+        }
+        return Ok(PioAction::Continue);
+    }
+
+    if (ACPI_PM1A_CNT_PORT..ACPI_PM1A_CNT_PORT + u16::from(ACPI_PM1_CNT_LEN)).contains(&port) {
+        if write {
+            if port == ACPI_PM1A_CNT_PORT && size >= 2 {
+                let val = u16::from_le_bytes([data[0], data[1]]);
+                if (val & ACPI_PM1_SLP_EN) != 0
+                    && ((val >> ACPI_PM1_SLP_TYP_SHIFT) & 0x07) == u16::from(ACPI_SLP_TYP_S5)
+                {
+                    return Ok(PioAction::PowerOff);
+                }
+            }
+            return Ok(PioAction::Continue);
+        }
+        let mut resp = [0u8; 4];
+        if port == ACPI_PM1A_CNT_PORT {
+            let sci = ACPI_PM1_SCI_EN.to_le_bytes();
+            resp[0] = sci[0];
+            resp[1] = sci[1];
+        }
+        if let Some(slice) = resp.get(..access_len)
+            && let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx)
+        {
+            vcpu.complete_read(slice)?;
+        }
+        return Ok(PioAction::Continue);
     }
 
     if (SERIAL_PORT_BASE..SERIAL_PORT_END).contains(&port) {
@@ -134,7 +178,7 @@ fn handle_pio(
                 vcpu.complete_read(slice)?;
             }
         }
-        return Ok(false);
+        return Ok(PioAction::Continue);
     }
 
     if !write {
@@ -145,7 +189,7 @@ fn handle_pio(
             vcpu.complete_read(slice)?;
         }
     }
-    Ok(false)
+    Ok(PioAction::Continue)
 }
 
 impl VividArch for X86_64 {
@@ -247,14 +291,15 @@ impl VividArch for X86_64 {
                 size,
                 write,
                 data,
-            } => {
-                if handle_pio(shared, vcpu_idx, port, size, write, &data)? {
-                    Ok(ExitAction::End(MachineExit::Reset))
-                } else {
-                    Ok(ExitAction::Continue)
-                }
-            }
+            } => match handle_pio(shared, vcpu_idx, port, size, write, &data)? {
+                PioAction::Continue => Ok(ExitAction::Continue),
+                PioAction::Reset => Ok(ExitAction::End(MachineExit::Reset)),
+                PioAction::PowerOff => Ok(ExitAction::End(MachineExit::PowerOff)),
+            },
             VmExit::SystemEvent(SystemEvent::Reset) => Ok(ExitAction::End(MachineExit::Reset)),
+            VmExit::SystemEvent(SystemEvent::Shutdown) => {
+                Ok(ExitAction::End(MachineExit::PowerOff))
+            }
             _ => Ok(ExitAction::Unhandled),
         }
     }

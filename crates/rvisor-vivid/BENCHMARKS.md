@@ -14854,3 +14854,141 @@ XFS-SERIES-DONE
 ```
 
 </details>
+
+## Guest kernel with minimal ACPI S5 power-off: boot against the kernel before (`console_probe`, #2666)
+
+Enabling guest power-off on x86-64 adds minimal ACPI 6.3 tables (`RSDP`, `XSDT`, `FADT` with `PM1a_EVT_BLK`/`PM1a_CNT_BLK`, `DSDT` with `\_S5`, `MADT` with `PCAT_COMPAT`) and enables `CONFIG_ACPI=y` plus minimal `CONFIG_PCI=y` (required by Linux 6.1.193 ACPICA's unconditional default `PCI_Config` opregion handler in `drivers/acpi/acpica/evhandler.c`, with PCIe/MSI/MMCONFIG/hotplug disabled) in `fixtures/vivid/x86_64.config`. Per the owner decision on #2666, this records the boot-time delta of the new kernel against the prior non-ACPI kernel using the committed `console_probe` benchmark.
+
+### Environment
+
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 vCPUs), 78 GiB RAM; WSL2 Ubuntu 24.04 x86_64 with nested AMD-V `/dev/kvm`; shared host with other builds running (`loadavg` `20.84`–`25.30` 1-min across the six invocations; runnable threads peaked at `34` during round 3 `after`), nothing pinned
+- **OS:** Ubuntu 24.04 LTS, Linux `6.18.58.1-microsoft-standard-WSL2` x86_64
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised)
+- **Commit:** `f310b6c84` (one compiled binary used for all six alternating invocations). Both fixtures are Linux `6.1.193` (`source_archive_sha256=e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80`):
+  - Kernel **before** (`CONFIG_ACPI=n`, `config_fragment_sha256=c624200eb2447c0f6a7d4f931a20b732db5a5bbc9e1ae6102f64c7e3c1658b20`): `vmlinux` `18,934,352` bytes, `bzImage` `3,146,752` bytes, `546` resolved `=y` symbols.
+  - Kernel **after** (`CONFIG_ACPI=y` + minimal `CONFIG_PCI=y`, `config_fragment_sha256=0251fd7e40c39420df88ea582b3eb36da7f16bd47b2414763fac9c7a2a9b7832`): `vmlinux` `21,550,440` bytes (`+2,616,088` bytes / `+2.49 MiB`), `bzImage` `3,515,392` bytes (`+368,640` bytes / `+360 KiB`), `571` resolved `=y` symbols (`+25`).
+
+### Command
+
+```sh
+RVISOR_VIVID_FIXTURE=<fixture directory> cargo bench -p rvisor-vivid --bench console_probe
+```
+
+Six back-to-back invocations with one compiled binary, alternating `before`, `after`, `before`, `after`, `before`, `after`. Each invocation boots 12 alternating pairs (24 boots; 144 boots total).
+
+### Three-round summary (`input_queue_size = 16`, default)
+
+| metric | kernel before (`CONFIG_ACPI=n`, 3 rounds) | kernel after (`CONFIG_ACPI=y`, 3 rounds) | per-round delta (`after - before`) |
+|---|---|---|---|
+| `wall_time_ms[16]` median | `120.97`, `116.60`, `114.31 ms` (med `116.60 ms`) | `127.79`, `119.25`, `132.91 ms` (med `127.79 ms`) | `+6.82`, `+2.65`, `+18.60 ms` (round 3 `after` hit 34 runnable threads; `min` across rounds `109.28–113.06` vs `113.46–119.13 ms`) |
+| `initcall_sum_us[16]` median | `4320.5`, `4245.5`, `4215.5 us` (`4.22–4.32 ms`) | `4635.0`, `4569.0`, `4608.0 us` (`4.57–4.63 ms`) | **`+314.5`, `+323.5`, `+392.5 us` (`+0.31–0.39 ms`, non-overlapping)** |
+| `virtio_console_init` `[16]` median | `2049.0`, `2013.5`, `2001.0 us` | `2050.0`, `2065.5`, `2134.0 us` | `+1.0`, `+52.0`, `+133.0 us` |
+| `mmio_exits_median[16]` | `448.0`, `441.0`, `452.0` | `452.0`, `469.5`, `467.5` | `+4.0`, `+28.5`, `+15.5` |
+
+### Decision
+
+Keep minimal ACPI S5 power-off (`CONFIG_ACPI=y` + minimal `CONFIG_PCI=y`) enabled in `fixtures/vivid/x86_64.config`. Captured guest initcall time increases by **`+0.31` to `+0.39 ms`** (non-overlapping across all three rounds, `4.22–4.32 ms` -> `4.57–4.63 ms`). Total wall-time median moved by `+2.65` to `+6.82 ms` in rounds 1–2 and `+18.60 ms` under a load spike in round 3 (with the boot-time floor `min` moving by `+3.08` to `+9.85 ms`), which is consistent with copying and nested-NPT faulting `+2.49 MiB` (~640 extra 4 KiB pages) of `vmlinux` plus early ACPI table parsing on nested AMD-V KVM. Because wall-time spread across rounds on this loaded host (`13.66 ms` within `after`) is wider than the cleaner `+2.65–6.82 ms` gap, the wall-time delta is bounded to single-digit milliseconds on nested KVM rather than pinned to sub-millisecond precision, while the `+0.31–0.39 ms` initcall cost is resolved and small.
+
+### Not measured
+
+Bare-metal KVM (nested AMD-V inflates guest page faults), an idle host (`loadavg` was `20.84–25.30`), arm64 (PSCI already provides power-off without ACPI), guest memory footprint, and `poweroff` teardown latency.
+
+### Raw output
+
+<details>
+<summary>Six alternating back-to-back console_probe invocations at f310b6c84</summary>
+
+```text
+kernel_before_manifest:
+kernel_version=6.1.193
+source_archive_sha256=e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80
+config_fragment_sha256=c624200eb2447c0f6a7d4f931a20b732db5a5bbc9e1ae6102f64c7e3c1658b20
+vmlinux_sha256=ea2a20aff978ca6cb4f0e176433ace825e8e8fffd986049bb280beeed8736717
+bzImage_sha256=e330844d32cf75539ce3716793da6a3fb0e6a8a21e80b134fd5977b9d72070fb
+kernel.config_sha256=d05e9f8ee9a6f3c203f87b19b83e6f9208d5e03ebee664f2f597c28b02c61457
+rootfs.ext4_sha256=63dedb7c93189a92d9791120ab520f7918cafe94f3c18fd329b40704dd6c3778
+rootfs-quota.ext4_sha256=ed9bc28b3febc3207aed7631cf93cd2f3634f7b5f672e0956c7f2b0812b8bc1e
+vivid_agent_sha256=fa027b95e1653d5ca1d66805919b8513fdae35e01be52b705f2f97bf6db88867
+initrd.cpio_sha256=bbfca52aeaec294ea2bd3c1ac1904140f2f9620fe4e23b711e7be056b8d3f2de
+initrd.cpio_size=1056256
+kernel_after_manifest:
+kernel_version=6.1.193
+source_archive_sha256=e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80
+config_fragment_sha256=0251fd7e40c39420df88ea582b3eb36da7f16bd47b2414763fac9c7a2a9b7832
+vmlinux_sha256=976e38428e94882a801e7fbe0d36a9733241f5a490342ecf3b99c673baa897ac
+bzImage_sha256=548a89fd75a9870d2dab653921ee56cc53321c5bfc2229c3cdbe92d9e434e63e
+kernel.config_sha256=0207f021501e5a3a7a7423862c430c94be2b8605619a6f658c94a34c535d897b
+rootfs.ext4_sha256=4ad0b44d2d5d673c77cb4b7a1b874658d41b04f7ad89e7dcc1ad721664c91548
+rootfs-quota.ext4_sha256=f03e86da4c6f4bec8eb303d01748a472a91f2ebe75aa2b276938d39de047ea01
+vivid_agent_sha256=8ae27e71dfb4e43d9d1f8284d8b2020ee3f6b5ee4795f78d88ec42718a524662
+initrd.cpio_sha256=fe1253c09c6be1f2cbbee90fe808d77add998783b2d76fc5e27efe0aac353a44
+initrd.cpio_size=1057280
+--- kernel before (round 1, loadavg before: 23.89 17.68 11.03 8/722 776193) ---
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=125.25 min=122.90 max=153.32
+wall_time_ms[16]: median=120.97 min=113.06 max=164.61
+wall_time_pair_diff_ms[256-16]: median=+5.31 min=-41.08 max=+28.86 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=8861.0 us (7848..9256) | [16] median=2049.0 us (1964..2681) | delta=+6812.0 us (+6.81 ms)
+initcall_sum_us[256]: median=11120.5 (11.12 ms, range 10026..11577)
+initcall_sum_us[16]: median=4320.5 (4.32 ms, range 4014..4921)
+exit_counters[256]: mmio_exits_median=438.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=448.0 queue_notify_exits_median=0.0
+--- loadavg after: 23.89 17.68 11.03 9/940 784270 ---
+--- kernel after (round 1, loadavg before: 23.89 17.68 11.03 8/937 784271) ---
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=138.17 min=127.01 max=145.70
+wall_time_ms[16]: median=127.79 min=117.36 max=137.13
+wall_time_pair_diff_ms[256-16]: median=+8.55 min=-2.53 max=+26.74 favoured_16=10/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=8998.0 us (7962..12332) | [16] median=2050.0 us (1905..2233) | delta=+6948.0 us (+6.95 ms)
+initcall_sum_us[256]: median=11382.0 (11.38 ms, range 10311..14893)
+initcall_sum_us[16]: median=4635.0 (4.63 ms, range 4267..5291)
+exit_counters[256]: mmio_exits_median=457.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=452.0 queue_notify_exits_median=0.0
+--- loadavg after: 25.30 18.17 11.26 8/709 794590 ---
+--- kernel before (round 2, loadavg before: 25.30 18.17 11.26 6/711 794593) ---
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=121.41 min=117.44 max=163.76
+wall_time_ms[16]: median=116.60 min=110.38 max=125.20
+wall_time_pair_diff_ms[256-16]: median=+4.48 min=-2.87 max=+44.81 favoured_16=11/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=8530.0 us (8074..10015) | [16] median=2013.5 us (1928..2274) | delta=+6516.5 us (+6.52 ms)
+initcall_sum_us[256]: median=10829.0 (10.83 ms, range 10264..12312)
+initcall_sum_us[16]: median=4245.5 (4.25 ms, range 4074..4437)
+exit_counters[256]: mmio_exits_median=445.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=441.0 queue_notify_exits_median=0.0
+--- loadavg after: 25.30 18.17 11.26 4/689 800672 ---
+--- kernel after (round 2, loadavg before: 25.30 18.17 11.26 4/687 800676) ---
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=126.10 min=122.30 max=128.09
+wall_time_ms[16]: median=119.25 min=113.46 max=124.73
+wall_time_pair_diff_ms[256-16]: median=+6.30 min=+1.86 max=+12.64 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=8402.0 us (7904..8780) | [16] median=2065.5 us (1988..2590) | delta=+6336.5 us (+6.34 ms)
+initcall_sum_us[256]: median=10646.5 (10.65 ms, range 10196..11265)
+initcall_sum_us[16]: median=4569.0 (4.57 ms, range 4027..5017)
+exit_counters[256]: mmio_exits_median=475.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=469.5 queue_notify_exits_median=0.0
+--- loadavg after: 23.75 17.97 11.23 5/685 807463 ---
+--- kernel before (round 3, loadavg before: 23.75 17.97 11.23 5/686 807465) ---
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=120.61 min=117.87 max=129.20
+wall_time_ms[16]: median=114.31 min=109.28 max=117.64
+wall_time_pair_diff_ms[256-16]: median=+7.62 min=+4.44 max=+12.48 favoured_16=12/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=8670.0 us (8090..9207) | [16] median=2001.0 us (1902..2445) | delta=+6669.0 us (+6.67 ms)
+initcall_sum_us[256]: median=10854.5 (10.85 ms, range 10300..11408)
+initcall_sum_us[16]: median=4215.5 (4.22 ms, range 4007..5603)
+exit_counters[256]: mmio_exits_median=450.0 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=452.0 queue_notify_exits_median=0.0
+--- loadavg after: 22.25 17.76 11.20 16/722 813991 ---
+--- kernel after (round 3, loadavg before: 22.25 17.76 11.20 16/725 813994) ---
+console_probe: input_queue_size 256 vs 16, pairs=12 (override with RVISOR_VIVID_PAIRS=<n> or --pairs <n>)
+wall_time_ms[256]: median=151.98 min=130.72 max=348.73
+wall_time_ms[16]: median=132.91 min=119.13 max=225.96
+wall_time_pair_diff_ms[256-16]: median=+9.40 min=-70.80 max=+225.79 favoured_16=7/12
+largest_initcall_diff: virtio_console_init+0x0/0xd4 | [256] median=8947.0 us (7965..13888) | [16] median=2134.0 us (1959..5985) | delta=+6813.0 us (+6.81 ms)
+initcall_sum_us[256]: median=11559.0 (11.56 ms, range 10354..16811)
+initcall_sum_us[16]: median=4608.0 (4.61 ms, range 4250..8786)
+exit_counters[256]: mmio_exits_median=455.5 queue_notify_exits_median=0.0
+exit_counters[16]: mmio_exits_median=467.5 queue_notify_exits_median=0.0
+--- loadavg after: 20.84 17.60 11.22 34/774 819623 ---
+```
+
+</details>

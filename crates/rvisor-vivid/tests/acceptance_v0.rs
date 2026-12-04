@@ -3307,8 +3307,17 @@ mod x86_64_machine_tests {
             self.push(&[0xb0, val]);
         }
 
+        fn mov_ax_imm16(&mut self, val: u16) {
+            self.push(&[0x66, 0xb8]);
+            self.push(&val.to_le_bytes());
+        }
+
         fn out_dx_al(&mut self) {
             self.push(&[0xee]);
+        }
+
+        fn out_dx_ax(&mut self) {
+            self.push(&[0x66, 0xef]);
         }
 
         fn out_imm8_al(&mut self, port: u8) {
@@ -4300,6 +4309,174 @@ mod x86_64_machine_tests {
             "vivid 4-vCPU boot+SMP+reboot completed in {:?}",
             t0.elapsed()
         );
+    }
+
+    pub(super) fn run_guest_reset_and_power_off_are_reported_distinctly() {
+        if !kvm_available() {
+            return;
+        }
+
+        // Part 1: bare-metal ELFs exercise reset (port 0x64 = 0xfe) and ACPI PM1a_CNT S5
+        // power-off (port 0x604 = (5 << 10) | (1 << 13) = 0x3400) directly, even without a fixture.
+        let reset_exit = {
+            let mut a = Asm64::new();
+            a.emit_kbd_reset();
+            let elf = build_elf64(
+                0x10_0000,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: 0x10_0000,
+                    p_filesz: a.0.len() as u64,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &a.0)],
+            );
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    initrd: None,
+                    extra_cmdline: String::new(),
+                    console: ConsoleConfig {
+                        output_capacity: 4096,
+                        input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                    },
+                    root_disk: None,
+                    output_capacity: 0,
+                    agent_channel: None,
+                    extra: Default::default(),
+                },
+                &mut Cursor::new(elf),
+            )
+            .expect("start reset guest");
+
+            let exit = machine.wait_exit(Instant::now() + FAULT_DEADLINE);
+            assert_eq!(
+                exit,
+                Some(MachineExit::Reset),
+                "keyboard controller 0xfe write must end with MachineExit::Reset"
+            );
+            exit
+        };
+
+        let poweroff_exit = {
+            let mut a = Asm64::new();
+            // SLP_TYP=5 without SLP_EN (0x1401) must not power off.
+            a.mov_dx_imm16(0x604);
+            a.mov_ax_imm16(0x1401);
+            a.out_dx_ax();
+            a.emit_serial_byte(b'A');
+            // SLP_EN without SLP_TYP=5 (0x2001) must not power off.
+            a.mov_dx_imm16(0x604);
+            a.mov_ax_imm16(0x2001);
+            a.out_dx_ax();
+            a.emit_serial_byte(b'B');
+            // SLP_TYP=5 with SLP_EN (0x3401) must power off.
+            a.mov_dx_imm16(0x604);
+            a.mov_ax_imm16(0x3401);
+            a.out_dx_ax();
+            a.push(&[0xf4]); // hlt
+
+            let elf = build_elf64(
+                0x10_0000,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: 0x10_0000,
+                    p_filesz: a.0.len() as u64,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &a.0)],
+            );
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    initrd: None,
+                    extra_cmdline: String::new(),
+                    console: ConsoleConfig {
+                        output_capacity: 4096,
+                        input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                    },
+                    root_disk: None,
+                    output_capacity: 0,
+                    agent_channel: None,
+                    extra: Default::default(),
+                },
+                &mut Cursor::new(elf),
+            )
+            .expect("start poweroff guest");
+
+            let exit = machine.wait_exit(Instant::now() + FAULT_DEADLINE);
+            assert_eq!(
+                exit,
+                Some(MachineExit::PowerOff),
+                "ACPI PM1a_CNT S5 write must end with MachineExit::PowerOff"
+            );
+            assert_eq!(
+                machine.serial_output().snapshot(),
+                b"AB",
+                "non-S5/no-enable PM1a_CNT writes must not exit before S5 write"
+            );
+            exit
+        };
+        assert_ne!(reset_exit, poweroff_exit);
+
+        // Part 2: Linux guest fixture poweroff and reboot over the virtio console.
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        for (tag, cmd, expected_exit) in [
+            ("poweroff", "poweroff -f\n", MachineExit::PowerOff),
+            ("reboot", "reboot -f\n", MachineExit::Reset),
+        ] {
+            let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, tag);
+            let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+            let block = Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256)
+                .expect("Block::new");
+            let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+
+            let t0 = Instant::now();
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: GUEST_RAM_BYTES,
+                    vcpus: 1,
+                    initrd: None,
+                    extra_cmdline: String::from("init=/sbin/vivid-init"),
+                    console: ConsoleConfig {
+                        output_capacity: 64 * 1024,
+                        input_capacity: 4096,
+                        input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+                    },
+                    root_disk: Some(block),
+                    output_capacity: 0,
+                    agent_channel: None,
+                    extra: Default::default(),
+                },
+                &mut kernel,
+            )
+            .expect("X86_64Machine::start");
+
+            if !machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE) {
+                guest_failure(machine, "guest did not print VIVID-FIXTURE-READY");
+            }
+            let deadline = Instant::now() + BOOT_DEADLINE;
+            if !wait_console_after(&machine, b"VIVID-FIXTURE-READY", b"# ", deadline) {
+                guest_failure(machine, "guest shell prompt did not appear");
+            }
+            let exit_deadline = Instant::now() + RESET_DEADLINE;
+            write_all_console_input(&machine, cmd.as_bytes(), exit_deadline);
+            let exit = machine.wait_exit(exit_deadline);
+            if exit != Some(expected_exit.clone()) {
+                guest_failure(
+                    machine,
+                    &format!("command {cmd:?} did not produce {expected_exit:?} (got {exit:?})"),
+                );
+            }
+            machine.stop();
+        }
     }
 
     pub(super) fn run_fatal_exit_and_malformed_images() {
@@ -9978,9 +10155,11 @@ fn exec_through_the_agent_channel_returns_output_and_exit_status() {
 /// A guest reset ends the machine loop with a result that says so. So does a guest power-off, with a
 /// different result, on a machine that has a way for the guest to ask for one.
 #[test]
-#[ignore = "acceptance: V0 power-off and reset"]
 fn guest_reset_and_power_off_are_reported_distinctly() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid reset/power-off test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_guest_reset_and_power_off_are_reported_distinctly();
 }
 
 /// A guest that faults beyond recovery (a triple fault on x86-64) ends the machine loop with an
