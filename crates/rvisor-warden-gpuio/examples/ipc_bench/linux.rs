@@ -1029,28 +1029,6 @@ fn fmt_size(sz: usize) -> String {
 
 const DEFAULT_BUDGETS_US: &[u64] = &[2, 5, 10, 20, 50, 100, 200];
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> io::Result<Self> {
-        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-ipc-bench-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct ChildGuard(Option<Child>);
 
 impl Drop for ChildGuard {
@@ -1247,8 +1225,11 @@ fn run_fn_broker_child(socket: &str, workers: usize) {
 }
 
 fn run_ring_bench_child(label: &str) {
-    let dir = TempDir::new("ring-bench").expect("tempdir");
-    let socket = dir.0.join("broker.sock");
+    let dir = tempfile::Builder::new()
+        .prefix("rvisor-ipc-bench-ring-bench-")
+        .tempdir()
+        .expect("tempdir");
+    let socket = dir.path().join("broker.sock");
     let socket_str = socket.to_string_lossy();
     let _broker = spawn_ready_child(&["--fn-broker-child", &socket_str, "8"]);
     let client = BrokerClient::connect(&socket).expect("connect broker");
@@ -1400,8 +1381,11 @@ fn run_idle_cost_child(label: &str, budget_ns: u64, waits: usize, idle_ms: u64) 
     let client_cpu_us = c1.saturating_sub(c0) as f64 / waits as f64 / 1000.0;
 
     // 3. Idle 8-worker broker process CPU time over `idle_ms` after warmup and settle.
-    let dir = TempDir::new("idle-broker").expect("tempdir");
-    let socket = dir.0.join("broker.sock");
+    let dir = tempfile::Builder::new()
+        .prefix("rvisor-ipc-bench-idle-broker-")
+        .tempdir()
+        .expect("tempdir");
+    let socket = dir.path().join("broker.sock");
     let socket_str = socket.to_string_lossy();
     let mut guard = spawn_ready_child(&["--broker-idle-child", &socket_str]);
     let broker_pid = guard.0.as_ref().unwrap().id();

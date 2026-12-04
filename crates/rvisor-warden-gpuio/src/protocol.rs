@@ -4,6 +4,7 @@
 //! explicit little-endian binary encoding with a fixed 24-byte header carrying
 //! [`PROTOCOL_VERSION`] and strict payload bounds checks.
 
+use rvisor_common::bin::{BinError, BinReader, BinWriter};
 use rvisor_protocol::JobId;
 
 use crate::error::{BrokerError, BrokerErrorCode, Result};
@@ -482,18 +483,18 @@ pub enum Response {
 impl Request {
     /// Encodes this request into `(FrameHeader, payload)`.
     pub fn encode(&self, correlation_id: u64) -> Result<(FrameHeader, Vec<u8>)> {
-        let mut buf = Vec::new();
+        let mut buf = BinWriter::new();
         let mut flags = 0u32;
         let mtype = match self {
             Self::Attach { role } => {
-                buf.push(*role as u8);
-                buf.push(0); // reserved
+                buf.put_u8(*role as u8);
+                buf.put_u8(0); // reserved
                 msg_type::ATTACH
             }
             Self::CommitActive => msg_type::COMMIT_ACTIVE,
             Self::Detach => msg_type::DETACH,
             Self::Ping { nonce } => {
-                buf.extend_from_slice(&nonce.to_le_bytes());
+                buf.put_u64(*nonce);
                 msg_type::PING
             }
             Self::GetState => msg_type::GET_STATE,
@@ -507,12 +508,12 @@ impl Request {
                         path.len()
                     )));
                 }
-                buf.extend_from_slice(&open_flags.to_le_bytes());
-                put_str(&mut buf, path)?;
+                buf.put_u32(*open_flags);
+                buf.put_str_u32(path).map_err(bin_err)?;
                 msg_type::OPEN_DEVICE
             }
             Self::CloseFd { fd } => {
-                buf.extend_from_slice(&fd.0.to_le_bytes());
+                buf.put_u32(fd.0);
                 msg_type::CLOSE_FD
             }
             Self::Ioctl {
@@ -523,24 +524,24 @@ impl Request {
                 flags: ioctl_flags,
                 patches,
             } => {
-                buf.extend_from_slice(&fd.0.to_le_bytes());
-                buf.extend_from_slice(&ioctl_flags.to_le_bytes());
-                buf.extend_from_slice(&request.to_le_bytes());
-                buf.extend_from_slice(&arena_offset.to_le_bytes());
-                buf.extend_from_slice(&arena_len.to_le_bytes());
+                buf.put_u32(fd.0);
+                buf.put_u32(*ioctl_flags);
+                buf.put_u64(*request);
+                buf.put_u64(*arena_offset);
+                buf.put_u32(*arena_len);
                 for p in patches {
-                    buf.extend_from_slice(&p.word0.to_le_bytes());
-                    buf.extend_from_slice(&p.word1.to_le_bytes());
+                    buf.put_u32(p.word0);
+                    buf.put_u32(p.word1);
                 }
                 msg_type::IOCTL
             }
             Self::ImportFd { flags: imp_flags } => {
                 flags |= FLAG_HAS_ONE_FD;
-                buf.extend_from_slice(&imp_flags.to_le_bytes());
+                buf.put_u32(*imp_flags);
                 msg_type::IMPORT_FD
             }
             Self::ExportFd { fd } => {
-                buf.extend_from_slice(&fd.0.to_le_bytes());
+                buf.put_u32(fd.0);
                 msg_type::EXPORT_FD
             }
             Self::MapTransient {
@@ -549,10 +550,10 @@ impl Request {
                 len,
                 prot,
             } => {
-                buf.extend_from_slice(&fd.0.to_le_bytes());
-                buf.extend_from_slice(&prot.to_le_bytes());
-                buf.extend_from_slice(&offset.to_le_bytes());
-                buf.extend_from_slice(&len.to_le_bytes());
+                buf.put_u32(fd.0);
+                buf.put_u32(*prot);
+                buf.put_u64(*offset);
+                buf.put_u64(*len);
                 msg_type::MAP_TRANSIENT
             }
             Self::MapTransientScatter { prot, runs } => {
@@ -562,32 +563,33 @@ impl Request {
                         runs.len()
                     )));
                 }
-                buf.extend_from_slice(&prot.to_le_bytes());
-                buf.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+                buf.put_u32(*prot);
+                buf.put_u32(runs.len() as u32);
                 for run in runs {
-                    buf.extend_from_slice(&run.fd.0.to_le_bytes());
-                    buf.extend_from_slice(&run.offset.to_le_bytes());
-                    buf.extend_from_slice(&run.len.to_le_bytes());
+                    buf.put_u32(run.fd.0);
+                    buf.put_u64(run.offset);
+                    buf.put_u64(run.len);
                 }
                 msg_type::MAP_TRANSIENT_SCATTER
             }
             Self::UnmapTransient { mapping_id } => {
-                buf.extend_from_slice(&mapping_id.0.to_le_bytes());
+                buf.put_u64(mapping_id.0);
                 msg_type::UNMAP_TRANSIENT
             }
             Self::ArmPoll { fd, events } => {
-                buf.extend_from_slice(&fd.0.to_le_bytes());
-                buf.extend_from_slice(&events.to_le_bytes());
+                buf.put_u32(fd.0);
+                buf.put_u32(*events);
                 msg_type::ARM_POLL
             }
             Self::TakePollLatch { fd } => {
-                buf.extend_from_slice(&fd.0.to_le_bytes());
+                buf.put_u32(fd.0);
                 msg_type::TAKE_POLL_LATCH
             }
             Self::PollNotifier => msg_type::POLL_NOTIFIER,
         };
 
-        let payload_len = u32::try_from(buf.len())
+        let payload = buf.into_vec();
+        let payload_len = u32::try_from(payload.len())
             .map_err(|_| BrokerError::Protocol("request payload overflow".into()))?;
         if payload_len > MAX_CONTROL_PAYLOAD_LEN {
             return Err(BrokerError::Protocol(format!(
@@ -601,7 +603,7 @@ impl Request {
             payload_len,
             correlation_id,
         };
-        Ok((header, buf))
+        Ok((header, payload))
     }
 
     /// Decodes a request from its [`FrameHeader`] and payload bytes.
@@ -620,11 +622,11 @@ impl Request {
                 header.msg_type
             )));
         }
-        let mut cur = Cursor::new(payload);
+        let mut cur = BinReader::new(payload);
         let req = match header.msg_type {
             msg_type::ATTACH => {
-                let role_raw = cur.get_u8()?;
-                let reserved = cur.get_u8()?;
+                let role_raw = cur.get_u8().map_err(bin_err)?;
+                let reserved = cur.get_u8().map_err(bin_err)?;
                 if reserved != 0 {
                     return Err(BrokerError::Protocol(
                         "non-zero reserved byte in Attach".into(),
@@ -638,27 +640,30 @@ impl Request {
             msg_type::COMMIT_ACTIVE => Self::CommitActive,
             msg_type::DETACH => Self::Detach,
             msg_type::PING => Self::Ping {
-                nonce: cur.get_u64()?,
+                nonce: cur.get_u64().map_err(bin_err)?,
             },
             msg_type::GET_STATE => Self::GetState,
             msg_type::OPEN_DEVICE => {
-                let flags = cur.get_u32()?;
-                let path = cur.get_str(MAX_DEVICE_PATH_LEN)?;
+                let flags = cur.get_u32().map_err(bin_err)?;
+                let path = cur
+                    .get_str_u32(MAX_DEVICE_PATH_LEN)
+                    .map_err(bin_err)?
+                    .to_owned();
                 Self::OpenDevice { path, flags }
             }
             msg_type::CLOSE_FD => Self::CloseFd {
-                fd: BrokerFd(cur.get_u32()?),
+                fd: BrokerFd(cur.get_u32().map_err(bin_err)?),
             },
             msg_type::IOCTL => {
-                let fd = BrokerFd(cur.get_u32()?);
-                let flags = cur.get_u32()?;
-                let request = cur.get_u64()?;
-                let arena_offset = cur.get_u64()?;
-                let arena_len = cur.get_u32()?;
+                let fd = BrokerFd(cur.get_u32().map_err(bin_err)?);
+                let flags = cur.get_u32().map_err(bin_err)?;
+                let request = cur.get_u64().map_err(bin_err)?;
+                let arena_offset = cur.get_u64().map_err(bin_err)?;
+                let arena_len = cur.get_u32().map_err(bin_err)?;
                 let mut patches = [IoctlPatch::NONE; MAX_IOCTL_PATCHES];
                 for p in &mut patches {
-                    p.word0 = cur.get_u32()?;
-                    p.word1 = cur.get_u32()?;
+                    p.word0 = cur.get_u32().map_err(bin_err)?;
+                    p.word1 = cur.get_u32().map_err(bin_err)?;
                 }
                 Self::Ioctl {
                     fd,
@@ -670,16 +675,16 @@ impl Request {
                 }
             }
             msg_type::IMPORT_FD => Self::ImportFd {
-                flags: cur.get_u32()?,
+                flags: cur.get_u32().map_err(bin_err)?,
             },
             msg_type::EXPORT_FD => Self::ExportFd {
-                fd: BrokerFd(cur.get_u32()?),
+                fd: BrokerFd(cur.get_u32().map_err(bin_err)?),
             },
             msg_type::MAP_TRANSIENT => {
-                let fd = BrokerFd(cur.get_u32()?);
-                let prot = cur.get_u32()?;
-                let offset = cur.get_u64()?;
-                let len = cur.get_u64()?;
+                let fd = BrokerFd(cur.get_u32().map_err(bin_err)?);
+                let prot = cur.get_u32().map_err(bin_err)?;
+                let offset = cur.get_u64().map_err(bin_err)?;
+                let len = cur.get_u64().map_err(bin_err)?;
                 Self::MapTransient {
                     fd,
                     offset,
@@ -688,8 +693,8 @@ impl Request {
                 }
             }
             msg_type::MAP_TRANSIENT_SCATTER => {
-                let prot = cur.get_u32()?;
-                let count = cur.get_u32()? as usize;
+                let prot = cur.get_u32().map_err(bin_err)?;
+                let count = cur.get_u32().map_err(bin_err)? as usize;
                 if count == 0 || count > MAX_TRANSIENT_SCATTER_RUNS {
                     return Err(BrokerError::Protocol(format!(
                         "MapTransientScatter run count {count} outside 1..={MAX_TRANSIENT_SCATTER_RUNS}"
@@ -706,22 +711,22 @@ impl Request {
                 }
                 let mut runs = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let fd = BrokerFd(cur.get_u32()?);
-                    let offset = cur.get_u64()?;
-                    let len = cur.get_u64()?;
+                    let fd = BrokerFd(cur.get_u32().map_err(bin_err)?);
+                    let offset = cur.get_u64().map_err(bin_err)?;
+                    let len = cur.get_u64().map_err(bin_err)?;
                     runs.push(TransientScatterRun { fd, offset, len });
                 }
                 Self::MapTransientScatter { prot, runs }
             }
             msg_type::UNMAP_TRANSIENT => Self::UnmapTransient {
-                mapping_id: TransientMappingId(cur.get_u64()?),
+                mapping_id: TransientMappingId(cur.get_u64().map_err(bin_err)?),
             },
             msg_type::ARM_POLL => Self::ArmPoll {
-                fd: BrokerFd(cur.get_u32()?),
-                events: cur.get_u32()?,
+                fd: BrokerFd(cur.get_u32().map_err(bin_err)?),
+                events: cur.get_u32().map_err(bin_err)?,
             },
             msg_type::TAKE_POLL_LATCH => Self::TakePollLatch {
-                fd: BrokerFd(cur.get_u32()?),
+                fd: BrokerFd(cur.get_u32().map_err(bin_err)?),
             },
             msg_type::POLL_NOTIFIER => Self::PollNotifier,
             other => {
@@ -730,7 +735,7 @@ impl Request {
                 )));
             }
         };
-        cur.finish()?;
+        cur.finish_exact().map_err(bin_err)?;
         Ok(req)
     }
 }
@@ -748,7 +753,7 @@ impl Response {
                 )));
             }
         };
-        let mut buf = Vec::new();
+        let mut buf = BinWriter::new();
         let mtype = match self {
             Self::Ok => msg_type::OK,
             Self::Error {
@@ -756,86 +761,87 @@ impl Response {
                 errno,
                 detail,
             } => {
-                buf.extend_from_slice(&(*code as u32).to_le_bytes());
-                buf.extend_from_slice(&errno.to_le_bytes());
-                put_str(&mut buf, detail)?;
+                buf.put_u32(*code as u32);
+                buf.put_i32(*errno);
+                buf.put_str_u32(detail).map_err(bin_err)?;
                 msg_type::ERROR
             }
             Self::Attach(r) => {
-                buf.push(r.role as u8);
-                buf.push(u8::from(r.has_ring));
-                buf.extend_from_slice(&[0u8; 2]);
-                buf.extend_from_slice(&r.max_ioctl_param_len.to_le_bytes());
-                buf.extend_from_slice(&r.epoch.to_le_bytes());
-                buf.extend_from_slice(&r.arena_base.to_le_bytes());
-                buf.extend_from_slice(&r.arena_size.to_le_bytes());
+                buf.put_u8(r.role as u8);
+                buf.put_bool(r.has_ring);
+                buf.put_bytes(&[0u8; 2]);
+                buf.put_u32(r.max_ioctl_param_len);
+                buf.put_u64(r.epoch);
+                buf.put_u64(r.arena_base);
+                buf.put_u64(r.arena_size);
                 msg_type::ATTACH_REPLY
             }
             Self::Commit(c) => {
-                buf.extend_from_slice(&c.epoch.to_le_bytes());
-                buf.push(u8::from(c.has_ring));
-                buf.extend_from_slice(&[0u8; 3]);
+                buf.put_u64(c.epoch);
+                buf.put_bool(c.has_ring);
+                buf.put_bytes(&[0u8; 3]);
                 msg_type::COMMIT_REPLY
             }
             Self::Pong { nonce, epoch } => {
-                buf.extend_from_slice(&nonce.to_le_bytes());
-                buf.extend_from_slice(&epoch.to_le_bytes());
+                buf.put_u64(*nonce);
+                buf.put_u64(*epoch);
                 msg_type::PONG
             }
             Self::State(s) => {
-                buf.extend_from_slice(&s.protocol_version.to_le_bytes());
-                buf.push(s.your_role as u8);
+                buf.put_u16(s.protocol_version);
+                buf.put_u8(s.your_role as u8);
                 let role_bits = u8::from(s.has_active) | (u8::from(s.has_standby) << 1);
-                buf.push(role_bits);
-                buf.extend_from_slice(&s.max_ioctl_param_len.to_le_bytes());
-                buf.extend_from_slice(&s.job_id.to_le_bytes());
-                buf.extend_from_slice(&[0u8; 6]); // align following u64 fields
-                buf.extend_from_slice(&s.epoch.to_le_bytes());
-                buf.extend_from_slice(&s.arena_base.to_le_bytes());
-                buf.extend_from_slice(&s.arena_size.to_le_bytes());
-                buf.extend_from_slice(&s.worker_count.to_le_bytes());
-                buf.extend_from_slice(&s.transient_mapping_count.to_le_bytes());
+                buf.put_u8(role_bits);
+                buf.put_u32(s.max_ioctl_param_len);
+                buf.put_bytes(&s.job_id.to_le_bytes());
+                buf.put_bytes(&[0u8; 6]); // align following u64 fields
+                buf.put_u64(s.epoch);
+                buf.put_u64(s.arena_base);
+                buf.put_u64(s.arena_size);
+                buf.put_u32(s.worker_count);
+                buf.put_u32(s.transient_mapping_count);
                 let fd_count = u32::try_from(s.fds.len())
                     .map_err(|_| BrokerError::Protocol("fd table length overflow".into()))?;
-                buf.extend_from_slice(&fd_count.to_le_bytes());
+                buf.put_u32(fd_count);
                 for info in &s.fds {
-                    buf.extend_from_slice(&info.fd.0.to_le_bytes());
-                    buf.push(info.kind as u8);
-                    buf.extend_from_slice(&[0u8; 3]);
-                    buf.extend_from_slice(&info.open_flags.to_le_bytes());
-                    buf.extend_from_slice(&info.poll_armed_events.to_le_bytes());
-                    buf.extend_from_slice(&info.poll_latched_events.to_le_bytes());
+                    buf.put_u32(info.fd.0);
+                    buf.put_u8(info.kind as u8);
+                    buf.put_bytes(&[0u8; 3]);
+                    buf.put_u32(info.open_flags);
+                    buf.put_u32(info.poll_armed_events);
+                    buf.put_u32(info.poll_latched_events);
                 }
                 msg_type::STATE
             }
             Self::Fd(fd) => {
-                buf.extend_from_slice(&fd.0.to_le_bytes());
+                buf.put_u32(fd.0);
                 msg_type::FD_RESULT
             }
             Self::FdExported(fd) => {
-                buf.extend_from_slice(&fd.0.to_le_bytes());
+                buf.put_u32(fd.0);
                 msg_type::FD_EXPORTED
             }
             Self::Ioctl(res) => {
-                buf.extend_from_slice(&res.ret.to_le_bytes());
+                buf.put_i32(res.ret);
                 msg_type::IOCTL_RESULT
             }
             Self::TransientMapped(info) => {
-                buf.extend_from_slice(&info.mapping_id.0.to_le_bytes());
-                buf.extend_from_slice(&info.broker_va.to_le_bytes());
-                buf.extend_from_slice(&info.len.to_le_bytes());
+                buf.put_u64(info.mapping_id.0);
+                buf.put_u64(info.broker_va);
+                buf.put_u64(info.len);
                 msg_type::TRANSIENT_MAPPED
             }
             Self::PollLatched(latch) => {
-                buf.extend_from_slice(&latch.events.to_le_bytes());
-                buf.extend_from_slice(&0u32.to_le_bytes());
-                buf.extend_from_slice(&latch.latch_count.to_le_bytes());
+                buf.put_u32(latch.events);
+                buf.put_u32(0);
+                buf.put_u64(latch.latch_count);
                 msg_type::POLL_LATCHED
             }
             Self::PollNotifier => msg_type::POLL_NOTIFIER_FD,
         };
 
-        let payload_len = u32::try_from(buf.len())
+        let payload = buf.into_vec();
+        let payload_len = u32::try_from(payload.len())
             .map_err(|_| BrokerError::Protocol("response payload overflow".into()))?;
         if payload_len > MAX_CONTROL_PAYLOAD_LEN {
             return Err(BrokerError::Protocol(format!(
@@ -849,7 +855,7 @@ impl Response {
             payload_len,
             correlation_id,
         };
-        Ok((header, buf))
+        Ok((header, payload))
     }
 
     /// Decodes a response from its [`FrameHeader`] and payload bytes.
@@ -861,16 +867,16 @@ impl Response {
             });
         }
         let header_fds = header.expected_fds()?;
-        let mut cur = Cursor::new(payload);
+        let mut cur = BinReader::new(payload);
         let resp = match header.msg_type {
             msg_type::OK => Self::Ok,
             msg_type::ERROR => {
-                let code_raw = cur.get_u32()?;
+                let code_raw = cur.get_u32().map_err(bin_err)?;
                 let code = BrokerErrorCode::from_u32(code_raw).ok_or_else(|| {
                     BrokerError::Protocol(format!("unknown BrokerErrorCode {code_raw}"))
                 })?;
-                let errno = cur.get_i32()?;
-                let detail = cur.get_str(4096)?;
+                let errno = cur.get_i32().map_err(bin_err)?;
+                let detail = cur.get_str_u32(4096).map_err(bin_err)?.to_owned();
                 Self::Error {
                     code,
                     errno,
@@ -878,21 +884,21 @@ impl Response {
                 }
             }
             msg_type::ATTACH_REPLY => {
-                let role_raw = cur.get_u8()?;
+                let role_raw = cur.get_u8().map_err(bin_err)?;
                 let role = WardenRole::from_u8(role_raw).ok_or_else(|| {
                     BrokerError::Protocol(format!("invalid WardenRole discriminant {role_raw}"))
                 })?;
-                let has_ring = cur.get_bool()?;
-                let pad = cur.get_array::<2>()?;
+                let has_ring = cur.get_bool().map_err(bin_err)?;
+                let pad = cur.get_exact::<2>().map_err(bin_err)?;
                 if pad != [0, 0] {
                     return Err(BrokerError::Protocol(
                         "non-zero reserved padding in AttachReply".into(),
                     ));
                 }
-                let max_ioctl_param_len = cur.get_u32()?;
-                let epoch = cur.get_u64()?;
-                let arena_base = cur.get_u64()?;
-                let arena_size = cur.get_u64()?;
+                let max_ioctl_param_len = cur.get_u32().map_err(bin_err)?;
+                let epoch = cur.get_u64().map_err(bin_err)?;
+                let arena_base = cur.get_u64().map_err(bin_err)?;
+                let arena_size = cur.get_u64().map_err(bin_err)?;
                 Self::Attach(AttachReply {
                     epoch,
                     role,
@@ -903,9 +909,9 @@ impl Response {
                 })
             }
             msg_type::COMMIT_REPLY => {
-                let epoch = cur.get_u64()?;
-                let has_ring = cur.get_bool()?;
-                let pad = cur.get_array::<3>()?;
+                let epoch = cur.get_u64().map_err(bin_err)?;
+                let has_ring = cur.get_bool().map_err(bin_err)?;
+                let pad = cur.get_exact::<3>().map_err(bin_err)?;
                 if pad != [0, 0, 0] {
                     return Err(BrokerError::Protocol(
                         "non-zero reserved padding in CommitReply".into(),
@@ -914,16 +920,16 @@ impl Response {
                 Self::Commit(CommitReply { epoch, has_ring })
             }
             msg_type::PONG => Self::Pong {
-                nonce: cur.get_u64()?,
-                epoch: cur.get_u64()?,
+                nonce: cur.get_u64().map_err(bin_err)?,
+                epoch: cur.get_u64().map_err(bin_err)?,
             },
             msg_type::STATE => {
-                let protocol_version = cur.get_u16()?;
-                let role_raw = cur.get_u8()?;
+                let protocol_version = cur.get_u16().map_err(bin_err)?;
+                let role_raw = cur.get_u8().map_err(bin_err)?;
                 let your_role = WardenRole::from_u8(role_raw).ok_or_else(|| {
                     BrokerError::Protocol(format!("invalid WardenRole discriminant {role_raw}"))
                 })?;
-                let role_bits = cur.get_u8()?;
+                let role_bits = cur.get_u8().map_err(bin_err)?;
                 if (role_bits & !0b11) != 0 {
                     return Err(BrokerError::Protocol(
                         "non-zero reserved bits in State role_bits".into(),
@@ -931,20 +937,21 @@ impl Response {
                 }
                 let has_active = (role_bits & 1) != 0;
                 let has_standby = (role_bits & 2) != 0;
-                let max_ioctl_param_len = cur.get_u32()?;
-                let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
-                let pad = cur.get_array::<6>()?;
+                let max_ioctl_param_len = cur.get_u32().map_err(bin_err)?;
+                let job_id =
+                    JobId::from_le_bytes(cur.get_exact::<{ JobId::WIRE_LEN }>().map_err(bin_err)?);
+                let pad = cur.get_exact::<6>().map_err(bin_err)?;
                 if pad != [0u8; 6] {
                     return Err(BrokerError::Protocol(
                         "non-zero reserved padding after job_id in State".into(),
                     ));
                 }
-                let epoch = cur.get_u64()?;
-                let arena_base = cur.get_u64()?;
-                let arena_size = cur.get_u64()?;
-                let worker_count = cur.get_u32()?;
-                let transient_mapping_count = cur.get_u32()?;
-                let fd_count = cur.get_u32()? as usize;
+                let epoch = cur.get_u64().map_err(bin_err)?;
+                let arena_base = cur.get_u64().map_err(bin_err)?;
+                let arena_size = cur.get_u64().map_err(bin_err)?;
+                let worker_count = cur.get_u32().map_err(bin_err)?;
+                let transient_mapping_count = cur.get_u32().map_err(bin_err)?;
+                let fd_count = cur.get_u32().map_err(bin_err)? as usize;
                 // Bound allocation by remaining bytes (each entry is 20 bytes).
                 if fd_count > cur.remaining() / 20 {
                     return Err(BrokerError::Protocol(
@@ -953,20 +960,20 @@ impl Response {
                 }
                 let mut fds = Vec::with_capacity(fd_count);
                 for _ in 0..fd_count {
-                    let fd = BrokerFd(cur.get_u32()?);
-                    let kind_raw = cur.get_u8()?;
+                    let fd = BrokerFd(cur.get_u32().map_err(bin_err)?);
+                    let kind_raw = cur.get_u8().map_err(bin_err)?;
                     let kind = FdKind::from_u8(kind_raw).ok_or_else(|| {
                         BrokerError::Protocol(format!("invalid FdKind discriminant {kind_raw}"))
                     })?;
-                    let pad = cur.get_array::<3>()?;
+                    let pad = cur.get_exact::<3>().map_err(bin_err)?;
                     if pad != [0, 0, 0] {
                         return Err(BrokerError::Protocol(
                             "non-zero reserved padding in BrokerFdInfo".into(),
                         ));
                     }
-                    let open_flags = cur.get_u32()?;
-                    let poll_armed_events = cur.get_u32()?;
-                    let poll_latched_events = cur.get_u32()?;
+                    let open_flags = cur.get_u32().map_err(bin_err)?;
+                    let poll_armed_events = cur.get_u32().map_err(bin_err)?;
+                    let poll_latched_events = cur.get_u32().map_err(bin_err)?;
                     fds.push(BrokerFdInfo {
                         fd,
                         kind,
@@ -990,25 +997,25 @@ impl Response {
                     fds,
                 })
             }
-            msg_type::FD_RESULT => Self::Fd(BrokerFd(cur.get_u32()?)),
-            msg_type::FD_EXPORTED => Self::FdExported(BrokerFd(cur.get_u32()?)),
+            msg_type::FD_RESULT => Self::Fd(BrokerFd(cur.get_u32().map_err(bin_err)?)),
+            msg_type::FD_EXPORTED => Self::FdExported(BrokerFd(cur.get_u32().map_err(bin_err)?)),
             msg_type::IOCTL_RESULT => Self::Ioctl(IoctlResult {
-                ret: cur.get_i32()?,
+                ret: cur.get_i32().map_err(bin_err)?,
             }),
             msg_type::TRANSIENT_MAPPED => Self::TransientMapped(TransientMapInfo {
-                mapping_id: TransientMappingId(cur.get_u64()?),
-                broker_va: cur.get_u64()?,
-                len: cur.get_u64()?,
+                mapping_id: TransientMappingId(cur.get_u64().map_err(bin_err)?),
+                broker_va: cur.get_u64().map_err(bin_err)?,
+                len: cur.get_u64().map_err(bin_err)?,
             }),
             msg_type::POLL_LATCHED => {
-                let events = cur.get_u32()?;
-                let reserved = cur.get_u32()?;
+                let events = cur.get_u32().map_err(bin_err)?;
+                let reserved = cur.get_u32().map_err(bin_err)?;
                 if reserved != 0 {
                     return Err(BrokerError::Protocol(
                         "non-zero reserved field in PollLatched".into(),
                     ));
                 }
-                let latch_count = cur.get_u64()?;
+                let latch_count = cur.get_u64().map_err(bin_err)?;
                 Self::PollLatched(PollLatchResult {
                     events,
                     latch_count,
@@ -1021,7 +1028,7 @@ impl Response {
                 )));
             }
         };
-        cur.finish()?;
+        cur.finish_exact().map_err(bin_err)?;
         let required_fds = match &resp {
             Self::Attach(r) => {
                 if r.has_ring {
@@ -1061,428 +1068,10 @@ impl Response {
     }
 }
 
-fn put_str(buf: &mut Vec<u8>, s: &str) -> Result<()> {
-    let len = u32::try_from(s.len())
-        .map_err(|_| BrokerError::Protocol("string length overflow".into()))?;
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(s.as_bytes());
-    Ok(())
-}
-
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| BrokerError::Protocol("cursor overflow".into()))?;
-        if end > self.bytes.len() {
-            return Err(BrokerError::Protocol(format!(
-                "truncated frame: needed {n} bytes at offset {}, len {}",
-                self.pos,
-                self.bytes.len()
-            )));
-        }
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn get_array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let s = self.take(N)?;
-        Ok(s.try_into().unwrap())
-    }
-
-    fn get_u8(&mut self) -> Result<u8> {
-        Ok(self.get_array::<1>()?[0])
-    }
-
-    fn get_bool(&mut self) -> Result<bool> {
-        match self.get_u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            v => Err(BrokerError::Protocol(format!("invalid bool byte {v}"))),
-        }
-    }
-
-    fn get_u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.get_array::<2>()?))
-    }
-
-    fn get_u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.get_array::<4>()?))
-    }
-
-    fn get_i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.get_array::<4>()?))
-    }
-
-    fn get_u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.get_array::<8>()?))
-    }
-
-    fn get_str(&mut self, max_len: usize) -> Result<String> {
-        let len = self.get_u32()? as usize;
-        if len > max_len {
-            return Err(BrokerError::Protocol(format!(
-                "string length {len} exceeds limit {max_len}"
-            )));
-        }
-        let raw = self.take(len)?;
-        std::str::from_utf8(raw)
-            .map(str::to_owned)
-            .map_err(|_| BrokerError::Protocol("invalid UTF-8 string in frame".into()))
-    }
-
-    fn finish(self) -> Result<()> {
-        if self.remaining() != 0 {
-            return Err(BrokerError::Protocol(format!(
-                "unexpected {} trailing bytes in frame",
-                self.remaining()
-            )));
-        }
-        Ok(())
-    }
+fn bin_err(e: BinError) -> BrokerError {
+    BrokerError::Protocol(e.to_string())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decode_rejects_any_version_other_than_protocol_version() {
-        let (req_hdr, req_payload) = Request::Attach {
-            role: AttachRole::Active,
-        }
-        .encode(1)
-        .unwrap();
-        let (resp_hdr, resp_payload) = Response::Attach(AttachReply {
-            epoch: 1,
-            role: WardenRole::Active,
-            arena_base: DEFAULT_ARENA_BASE,
-            arena_size: DEFAULT_ARENA_SIZE as u64,
-            max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
-            has_ring: true,
-        })
-        .encode(1, 2)
-        .unwrap();
-
-        for bad in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
-            let mut bad_req = req_hdr;
-            bad_req.version = bad;
-            assert_eq!(
-                Request::decode(&bad_req, &req_payload),
-                Err(BrokerError::UnsupportedVersion {
-                    found: bad,
-                    expected: PROTOCOL_VERSION,
-                })
-            );
-
-            let mut bad_resp = resp_hdr;
-            bad_resp.version = bad;
-            assert_eq!(
-                Response::decode(&bad_resp, &resp_payload),
-                Err(BrokerError::UnsupportedVersion {
-                    found: bad,
-                    expected: PROTOCOL_VERSION,
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn request_and_response_roundtrip() {
-        let requests = vec![
-            Request::Attach {
-                role: AttachRole::Active,
-            },
-            Request::Attach {
-                role: AttachRole::Standby,
-            },
-            Request::CommitActive,
-            Request::Detach,
-            Request::Ping { nonce: 0xdead_beef },
-            Request::GetState,
-            Request::OpenDevice {
-                path: "/dev/null".into(),
-                flags: libc::O_RDWR as u32,
-            },
-            Request::CloseFd { fd: BrokerFd(7) },
-            Request::Ioctl {
-                fd: BrokerFd(9),
-                request: 0x541B,
-                arena_offset: 4096,
-                arena_len: 128,
-                flags: 0,
-                patches: [IoctlPatch::NONE; MAX_IOCTL_PATCHES],
-            },
-            Request::Ioctl {
-                fd: BrokerFd(9),
-                request: 0x541B,
-                arena_offset: 4096,
-                arena_len: 128,
-                flags: IOCTL_FLAG_PATCHED,
-                patches: [
-                    IoctlPatch::ptr(16).unwrap(),
-                    IoctlPatch::fd(80, BrokerFd(9)).unwrap(),
-                ],
-            },
-            Request::ImportFd { flags: 0 },
-            Request::ExportFd { fd: BrokerFd(11) },
-            Request::MapTransient {
-                fd: BrokerFd(12),
-                offset: 4096,
-                len: 8192,
-                prot: 3,
-            },
-            Request::MapTransientScatter {
-                prot: 3,
-                runs: vec![
-                    TransientScatterRun {
-                        fd: BrokerFd(12),
-                        offset: 4096,
-                        len: 8192,
-                    },
-                    TransientScatterRun {
-                        fd: BrokerFd(14),
-                        offset: 0,
-                        len: 4096,
-                    },
-                ],
-            },
-            Request::UnmapTransient {
-                mapping_id: TransientMappingId(42),
-            },
-            Request::ArmPoll {
-                fd: BrokerFd(13),
-                events: 1,
-            },
-            Request::TakePollLatch { fd: BrokerFd(13) },
-            Request::PollNotifier,
-        ];
-
-        for (i, req) in requests.iter().enumerate() {
-            let (hdr, payload) = req.encode(i as u64).unwrap();
-            let raw_hdr = hdr.encode();
-            let decoded_hdr = FrameHeader::decode(&raw_hdr).unwrap();
-            assert_eq!(decoded_hdr, hdr);
-            let decoded = Request::decode(&decoded_hdr, &payload).unwrap();
-            assert_eq!(&decoded, req);
-        }
-
-        let responses = vec![
-            Response::Ok,
-            Response::Error {
-                code: BrokerErrorCode::OsError,
-                errno: libc::ENOTTY,
-                detail: "inappropriate ioctl".into(),
-            },
-            Response::Attach(AttachReply {
-                epoch: 1,
-                role: WardenRole::Active,
-                arena_base: DEFAULT_ARENA_BASE,
-                arena_size: DEFAULT_ARENA_SIZE as u64,
-                max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
-                has_ring: true,
-            }),
-            Response::Commit(CommitReply {
-                epoch: 2,
-                has_ring: true,
-            }),
-            Response::Pong {
-                nonce: 99,
-                epoch: 2,
-            },
-            Response::State(BrokerStateSnapshot {
-                protocol_version: PROTOCOL_VERSION,
-                job_id: JobId::new(1, 42),
-                epoch: 3,
-                arena_base: DEFAULT_ARENA_BASE,
-                arena_size: 4096 * 16,
-                max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
-                worker_count: 8,
-                has_active: true,
-                has_standby: true,
-                your_role: WardenRole::Standby,
-                transient_mapping_count: 1,
-                fds: vec![BrokerFdInfo {
-                    fd: BrokerFd(15),
-                    kind: FdKind::Device,
-                    open_flags: 2,
-                    poll_armed_events: 1,
-                    poll_latched_events: 1,
-                }],
-            }),
-            Response::Fd(BrokerFd(17)),
-            Response::FdExported(BrokerFd(18)),
-            Response::Ioctl(IoctlResult { ret: 4 }),
-            Response::TransientMapped(TransientMapInfo {
-                mapping_id: TransientMappingId(5),
-                broker_va: 0x7000_0000_0000,
-                len: 4096,
-            }),
-            Response::PollLatched(PollLatchResult {
-                events: 1,
-                latch_count: 3,
-            }),
-            Response::PollNotifier,
-        ];
-
-        for (i, resp) in responses.iter().enumerate() {
-            let fd_count = match resp {
-                Response::Attach(r) => {
-                    if r.has_ring {
-                        2
-                    } else {
-                        1
-                    }
-                }
-                Response::Commit(c) => usize::from(c.has_ring),
-                Response::FdExported(_) | Response::PollNotifier => 1,
-                _ => 0,
-            };
-            let (hdr, payload) = resp.encode(i as u64, fd_count).unwrap();
-            let decoded_hdr = FrameHeader::decode(&hdr.encode()).unwrap();
-            let decoded = Response::decode(&decoded_hdr, &payload).unwrap();
-            assert_eq!(&decoded, resp);
-        }
-    }
-
-    #[test]
-    fn ioctl_patches_roundtrip_and_reject_malformed() {
-        let fd = IoctlPatch::fd(0, BrokerFd(7)).unwrap();
-        assert_eq!(
-            fd.kind().unwrap(),
-            IoctlPatchKind::Fd {
-                offset: 0,
-                fd: BrokerFd(7)
-            }
-        );
-        assert_eq!(
-            IoctlPatch::ptr(24).unwrap().kind().unwrap(),
-            IoctlPatchKind::Ptr { offset: 24 }
-        );
-        assert_eq!(IoctlPatch::NONE.kind().unwrap(), IoctlPatchKind::None);
-        assert!(IoctlPatch::fd(MAX_PATCH_OFFSET + 1, BrokerFd(1)).is_err());
-        for bad in [
-            IoctlPatch { word0: 4, word1: 0 },
-            IoctlPatch { word0: 0, word1: 4 },
-            IoctlPatch {
-                word0: 3 << 28,
-                word1: 0,
-            },
-            IoctlPatch {
-                word0: 2 << 28,
-                word1: 1,
-            },
-        ] {
-            assert!(bad.kind().is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn header_rejects_bad_magic_and_oversized_payload() {
-        let mut raw = FrameHeader {
-            version: PROTOCOL_VERSION,
-            msg_type: msg_type::PING,
-            flags: 0,
-            payload_len: 8,
-            correlation_id: 1,
-        }
-        .encode();
-        raw[0] = b'X';
-        assert!(matches!(
-            FrameHeader::decode(&raw),
-            Err(BrokerError::Protocol(_))
-        ));
-
-        let mut big = FrameHeader {
-            version: PROTOCOL_VERSION,
-            msg_type: msg_type::PING,
-            flags: 0,
-            payload_len: MAX_CONTROL_PAYLOAD_LEN + 1,
-            correlation_id: 1,
-        }
-        .encode();
-        big[0..4].copy_from_slice(&BROKER_MAGIC);
-        assert!(matches!(
-            FrameHeader::decode(&big),
-            Err(BrokerError::Protocol(_))
-        ));
-    }
-
-    #[test]
-    fn attach_and_attach_reply_reject_non_zero_reserved_bytes() {
-        let (req_hdr, mut req_payload) = Request::Attach {
-            role: AttachRole::Active,
-        }
-        .encode(1)
-        .unwrap();
-        assert_eq!(req_payload.len(), 2);
-        req_payload[1] = 1;
-        assert!(matches!(
-            Request::decode(&req_hdr, &req_payload),
-            Err(BrokerError::Protocol(_))
-        ));
-
-        let (resp_hdr, resp_payload) = Response::Attach(AttachReply {
-            epoch: 1,
-            role: WardenRole::Active,
-            arena_base: DEFAULT_ARENA_BASE,
-            arena_size: DEFAULT_ARENA_SIZE as u64,
-            max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
-            has_ring: true,
-        })
-        .encode(1, 2)
-        .unwrap();
-        assert_eq!(resp_payload.len(), 32);
-        for idx in [2, 3] {
-            let mut bad = resp_payload.clone();
-            bad[idx] = 1;
-            assert!(matches!(
-                Response::decode(&resp_hdr, &bad),
-                Err(BrokerError::Protocol(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn map_transient_scatter_validates_run_bounds() {
-        let empty = Request::MapTransientScatter {
-            prot: 3,
-            runs: Vec::new(),
-        };
-        assert!(matches!(
-            empty.encode(1),
-            Err(BrokerError::InvalidArgument(_))
-        ));
-
-        let too_many = Request::MapTransientScatter {
-            prot: 3,
-            runs: vec![
-                TransientScatterRun {
-                    fd: BrokerFd(1),
-                    offset: 0,
-                    len: 4096,
-                };
-                MAX_TRANSIENT_SCATTER_RUNS + 1
-            ],
-        };
-        assert!(matches!(
-            too_many.encode(1),
-            Err(BrokerError::InvalidArgument(_))
-        ));
-    }
-}
+#[path = "protocol_test.rs"]
+mod tests;

@@ -9,7 +9,7 @@ use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -28,22 +28,6 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 fn unique(tag: &str) -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("rvisor-devcg-{tag}-{}-{n}", std::process::id())
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(unique("tmp"));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 struct Reaped(Child);
@@ -264,22 +248,22 @@ fn mknod_needs_the_mknod_bit() {
     ]) else {
         return;
     };
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let got = probe(
         &cg,
         &[
-            mknod(&dir.0.join("null"), NULL),
-            mknod(&dir.0.join("zero"), ZERO),
+            mknod(&dir.path().join("null"), NULL),
+            mknod(&dir.path().join("zero"), ZERO),
         ],
     );
     assert_eq!(got, [0, libc::EPERM]);
-    if on_nodev_mount(&dir.0) {
+    if on_nodev_mount(dir.path()) {
         eprintln!("skipping open of the new node: temp dir is mounted nodev");
         return;
     }
     let got = probe(
         &cg,
-        &[open("rw", &dir.0.join("null").display().to_string())],
+        &[open("rw", &dir.path().join("null").display().to_string())],
     );
     assert_eq!(got, [0]);
 }

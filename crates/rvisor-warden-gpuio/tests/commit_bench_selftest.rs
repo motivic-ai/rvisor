@@ -1,9 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::{self, File};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,43 +14,22 @@ impl Drop for Reaped {
     }
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        // Absolute, links unresolved, before anything exists: the child runs in another directory.
-        let root = std::path::absolute(std::env::temp_dir()).expect("an absolute temporary root");
-        loop {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = root.join(format!("gpuio-commit-selftest-{}-{n}", std::process::id()));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => panic!("create {}: {e}", path.display()),
-            }
-        }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn commit_bench_self_test_passes() {
+    // Absolute, links unresolved, before anything exists: the child runs in another directory.
     // The example's socket goes here too, so a child killed at the deadline leaves nothing.
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir_in(
+        std::path::absolute(std::env::temp_dir()).expect("an absolute temporary root"),
+    )
+    .expect("create temporary directory");
     // A file, not a pipe: the wait below must not depend on every holder of stdout exiting.
-    let out_path = dir.0.join("stdout");
+    let out_path = dir.path().join("stdout");
     let out_file = File::create(&out_path).expect("create the output file");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let child = Command::new(cargo)
         .args(["run", "--quiet", "-p", "rvisor-warden-gpuio"])
         .args(["--example", "commit_bench", "--", "--self-test", "--dir"])
-        .arg(&dir.0)
+        .arg(dir.path())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))

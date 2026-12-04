@@ -3,11 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 #[cfg(all(unix, feature = "test-hooks"))]
 use std::os::unix::net::UnixStream;
-#[cfg(unix)]
-use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::atomic::AtomicU64;
 #[cfg(all(unix, feature = "test-hooks"))]
 use std::thread;
 
@@ -1190,27 +1186,6 @@ fn run_test_subprocess(test_name: &str, env_var: &str) -> std::process::Output {
         .expect("spawn test subprocess")
 }
 
-#[cfg(unix)]
-struct TestDir(PathBuf);
-
-#[cfg(unix)]
-impl TestDir {
-    fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn quiesce_panic_during_checkpoint_undoes_and_reports_status() {
     let flag = AtomicBool::new(false);
@@ -1544,8 +1519,11 @@ fn panic_hook_records_location_and_silences_stderr() {
 fn serve_keeps_stderr_on_panic() {
     const CHILD_ENV: &str = "RVISOR_TEST_SERVE_PANIC_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
-        let dir = TestDir::new("rvisor-gpu-ckpt-serve-panic");
-        let sock = dir.0.join("serve.sock");
+        let dir = tempfile::Builder::new()
+            .prefix("rvisor-gpu-ckpt-serve-panic-")
+            .tempdir()
+            .unwrap();
+        let sock = dir.path().join("serve.sock");
         let client_sock = sock.clone();
         let client = thread::spawn(move || {
             for _ in 0..200 {
@@ -1627,8 +1605,11 @@ fn scripted_callee_serve_mode_does_not_accumulate_history() {
 fn proc_discovery_and_serve_self_test() {
     use std::os::unix::fs::symlink;
 
-    let dir = TestDir::new("rvisor-gpu-ckpt-proc");
-    let proc = &dir.0;
+    let dir = tempfile::Builder::new()
+        .prefix("rvisor-gpu-ckpt-proc-")
+        .tempdir()
+        .unwrap();
+    let proc = dir.path();
 
     fs::create_dir_all(proc.join("10/fd")).unwrap();
     symlink("/dev/nvidiactl", proc.join("10/fd/3")).unwrap();

@@ -584,42 +584,22 @@ mod tests {
     use super::*;
     use crate::arena::MIN_ARENA_SIZE;
     use crate::protocol::{AttachReply, DEFAULT_MAX_IOCTL_PARAM_LEN, PROTOCOL_VERSION};
-    use std::fs;
     use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(1);
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "rvisor-gpuio-client-{label}-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn client_rejects_wrong_version_mid_session() {
-        let dir = TempDir::new("mid-session-version");
+        let dir = tempfile::Builder::new()
+            .prefix("rvisor-gpuio-client-mid-session-version-")
+            .tempdir()
+            .unwrap();
         for (i, bad) in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1]
             .into_iter()
             .enumerate()
         {
-            let sock = dir.0.join(format!("scripted-v{bad}.sock"));
+            let sock = dir.path().join(format!("scripted-v{bad}.sock"));
             let arena_base = 0x0000_3200_0000_0000 + (i as u64) * 0x1000_0000;
             let listener = UnixListener::bind(&sock).unwrap();
 

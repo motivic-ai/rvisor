@@ -38,7 +38,6 @@ use rvisor_warden_gpuio::{
     DEFAULT_MAX_IOCTL_PARAM_LEN, IoctlExecutor, PROTOCOL_VERSION, WardenRole,
 };
 
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ARENA_SLOT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[allow(clippy::unnecessary_cast)]
@@ -54,31 +53,23 @@ fn next_test_arena_base() -> u64 {
 }
 
 /// Unique temporary directory removed automatically on drop.
-struct TempDir {
-    path: PathBuf,
-}
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-gpuio-{label}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create unique test tempdir");
-        Self { path }
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rvisor-gpuio-{label}-"))
+            .tempdir()
+            .expect("create unique test tempdir");
+        Self(dir)
     }
 
     fn path(&self) -> &Path {
-        &self.path
+        self.0.path()
     }
 
     fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        self.0.path().join(name)
     }
 }
 

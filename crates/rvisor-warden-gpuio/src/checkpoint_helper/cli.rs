@@ -3,6 +3,8 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
+use rvisor_common::cli::lexopt::{Arg, Parser};
+
 #[cfg(feature = "test-hooks")]
 use crate::checkpoint_caller::CheckpointOp;
 
@@ -59,48 +61,36 @@ pub fn parse_uuid_map_arg(text: &str) -> Result<([u8; 16], [u8; 16]), String> {
     ))
 }
 
-fn split_long_flag(arg: &str) -> (&str, Option<&str>) {
-    if arg.starts_with("--")
-        && let Some((flag, val)) = arg.split_once('=')
-    {
-        (flag, Some(val))
-    } else {
-        (arg, None)
+fn reject_optional_value(parser: &mut Parser, flag: &str) -> Result<(), String> {
+    if parser.optional_value().is_some() {
+        return Err(format!("{flag} does not take a value"));
     }
+    Ok(())
 }
 
-fn reject_bool_val(flag: &str, inline_val: Option<&str>) -> Result<(), String> {
-    if inline_val.is_some() {
-        Err(format!("{flag} does not take a value"))
-    } else {
-        Ok(())
-    }
+fn next_val(parser: &mut Parser, flag: &str) -> Result<String, String> {
+    let val = parser
+        .value()
+        .map_err(|_| format!("{flag} requires a value"))?;
+    val.into_string()
+        .map_err(|v| format!("non-UTF-8 argument `{}`", v.to_string_lossy()))
 }
 
-fn take_val(
-    flag: &str,
-    inline_val: Option<&str>,
-    iter: &mut impl Iterator<Item = String>,
-) -> Result<String, String> {
-    match inline_val {
-        Some(val) => Ok(val.to_owned()),
-        None => iter
-            .next()
-            .ok_or_else(|| format!("{flag} requires a value")),
-    }
-}
-
-fn parse_pid_val(
-    flag: &str,
-    inline_val: Option<&str>,
-    iter: &mut impl Iterator<Item = String>,
-) -> Result<i32, String> {
-    let val = take_val(flag, inline_val, iter)?;
+fn parse_pid_val(parser: &mut Parser, flag: &str) -> Result<i32, String> {
+    let val = next_val(parser, flag)?;
     let pid: i32 = val.parse().map_err(|_| format!("invalid {flag} `{val}`"))?;
     if pid <= 0 {
         return Err(format!("invalid {flag} `{val}`: must be > 0"));
     }
     Ok(pid)
+}
+
+fn format_unexpected_arg(arg: &Arg<'_>) -> String {
+    match arg {
+        Arg::Short(c) => format!("-{c}"),
+        Arg::Long(name) => format!("--{name}"),
+        Arg::Value(v) => v.to_string_lossy().into_owned(),
+    }
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
@@ -116,42 +106,70 @@ where
                 })
             })
             .collect::<Result<_, _>>()?;
-    let mut iter = strings.into_iter();
-    let Some(sub) = iter.next() else {
+    let mut parser = Parser::from_args(strings);
+    let Some(first) = parser.next().map_err(|e| e.to_string())? else {
         return Err("missing subcommand (expected quiesce, resume, or serve)".into());
     };
-    let (sub_flag, sub_inline) = split_long_flag(&sub);
-    match sub_flag {
-        "-h" | "--help" => {
-            reject_bool_val(sub_flag, sub_inline)?;
-            Ok(Command::Help)
+    let sub = match first {
+        Arg::Short('h') => {
+            reject_optional_value(&mut parser, "-h")?;
+            return Ok(Command::Help);
         }
-        "-V" | "--version" => {
-            reject_bool_val(sub_flag, sub_inline)?;
-            Ok(Command::Version)
+        Arg::Long("help") => {
+            reject_optional_value(&mut parser, "--help")?;
+            return Ok(Command::Help);
         }
+        Arg::Short('V') => {
+            reject_optional_value(&mut parser, "-V")?;
+            return Ok(Command::Version);
+        }
+        Arg::Long("version") => {
+            reject_optional_value(&mut parser, "--version")?;
+            return Ok(Command::Version);
+        }
+        Arg::Value(v) => v.to_string_lossy().into_owned(),
+        other => {
+            return Err(format!(
+                "unknown subcommand `{}`",
+                format_unexpected_arg(&other)
+            ));
+        }
+    };
+    match sub.as_str() {
         "quiesce" => {
             let (mut timeout_ms, mut pids) = (None, Vec::new());
-            while let Some(arg) = iter.next() {
-                let (flag, inline_val) = split_long_flag(&arg);
-                match flag {
-                    "-h" | "--help" => {
-                        reject_bool_val(flag, inline_val)?;
+            while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+                match arg {
+                    Arg::Short('h') => {
+                        reject_optional_value(&mut parser, "-h")?;
                         return Ok(Command::Help);
                     }
-                    "-V" | "--version" => {
-                        reject_bool_val(flag, inline_val)?;
+                    Arg::Long("help") => {
+                        reject_optional_value(&mut parser, "--help")?;
+                        return Ok(Command::Help);
+                    }
+                    Arg::Short('V') => {
+                        reject_optional_value(&mut parser, "-V")?;
                         return Ok(Command::Version);
                     }
-                    "--timeout-ms" => {
-                        let val = take_val("--timeout-ms", inline_val, &mut iter)?;
+                    Arg::Long("version") => {
+                        reject_optional_value(&mut parser, "--version")?;
+                        return Ok(Command::Version);
+                    }
+                    Arg::Long("timeout-ms") => {
+                        let val = next_val(&mut parser, "--timeout-ms")?;
                         timeout_ms = Some(
                             val.parse()
                                 .map_err(|_| format!("invalid --timeout-ms `{val}`"))?,
                         );
                     }
-                    "--pid" => pids.push(parse_pid_val("--pid", inline_val, &mut iter)?),
-                    _ => return Err(format!("unknown quiesce argument `{arg}`")),
+                    Arg::Long("pid") => pids.push(parse_pid_val(&mut parser, "--pid")?),
+                    other => {
+                        return Err(format!(
+                            "unknown quiesce argument `{}`",
+                            format_unexpected_arg(&other)
+                        ));
+                    }
                 }
             }
             let timeout_ms = timeout_ms.ok_or("quiesce requires --timeout-ms <ms>")?;
@@ -161,19 +179,26 @@ where
         }
         "resume" => {
             let (mut uuid_pairs, mut pids) = (Vec::new(), Vec::new());
-            while let Some(arg) = iter.next() {
-                let (flag, inline_val) = split_long_flag(&arg);
-                match flag {
-                    "-h" | "--help" => {
-                        reject_bool_val(flag, inline_val)?;
+            while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+                match arg {
+                    Arg::Short('h') => {
+                        reject_optional_value(&mut parser, "-h")?;
                         return Ok(Command::Help);
                     }
-                    "-V" | "--version" => {
-                        reject_bool_val(flag, inline_val)?;
+                    Arg::Long("help") => {
+                        reject_optional_value(&mut parser, "--help")?;
+                        return Ok(Command::Help);
+                    }
+                    Arg::Short('V') => {
+                        reject_optional_value(&mut parser, "-V")?;
                         return Ok(Command::Version);
                     }
-                    "--map" => {
-                        let val = take_val("--map", inline_val, &mut iter)?;
+                    Arg::Long("version") => {
+                        reject_optional_value(&mut parser, "--version")?;
+                        return Ok(Command::Version);
+                    }
+                    Arg::Long("map") => {
+                        let val = next_val(&mut parser, "--map")?;
                         let pair = parse_uuid_map_arg(&val)?;
                         if uuid_pairs.iter().any(|(old, _)| *old == pair.0) {
                             return Err(format!("duplicate --map source UUID in `{val}`"));
@@ -186,8 +211,13 @@ where
                         }
                         uuid_pairs.push(pair);
                     }
-                    "--pid" => pids.push(parse_pid_val("--pid", inline_val, &mut iter)?),
-                    _ => return Err(format!("unknown resume argument `{arg}`")),
+                    Arg::Long("pid") => pids.push(parse_pid_val(&mut parser, "--pid")?),
+                    other => {
+                        return Err(format!(
+                            "unknown resume argument `{}`",
+                            format_unexpected_arg(&other)
+                        ));
+                    }
                 }
             }
             pids.sort_unstable();
@@ -202,49 +232,61 @@ where
             #[cfg(feature = "test-hooks")]
             let (mut timeout_pid, mut exit_on_op, mut record_file) = (None, None, None);
 
-            while let Some(arg) = iter.next() {
-                let (flag, inline_val) = split_long_flag(&arg);
-                match flag {
-                    "-h" | "--help" => {
-                        reject_bool_val(flag, inline_val)?;
+            while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+                match arg {
+                    Arg::Short('h') => {
+                        reject_optional_value(&mut parser, "-h")?;
                         return Ok(Command::Help);
                     }
-                    "-V" | "--version" => {
-                        reject_bool_val(flag, inline_val)?;
+                    Arg::Long("help") => {
+                        reject_optional_value(&mut parser, "--help")?;
+                        return Ok(Command::Help);
+                    }
+                    Arg::Short('V') => {
+                        reject_optional_value(&mut parser, "-V")?;
                         return Ok(Command::Version);
                     }
-                    "--self-test" => {
-                        reject_bool_val(flag, inline_val)?;
+                    Arg::Long("version") => {
+                        reject_optional_value(&mut parser, "--version")?;
+                        return Ok(Command::Version);
+                    }
+                    Arg::Long("self-test") => {
+                        reject_optional_value(&mut parser, "--self-test")?;
                         self_test = true;
                     }
-                    "--socket" => {
-                        socket = Some(PathBuf::from(take_val("--socket", inline_val, &mut iter)?));
+                    Arg::Long("socket") => {
+                        socket = Some(PathBuf::from(next_val(&mut parser, "--socket")?));
                     }
                     #[cfg(feature = "test-hooks")]
-                    "--scripted" => {
-                        reject_bool_val(flag, inline_val)?;
+                    Arg::Long("scripted") => {
+                        reject_optional_value(&mut parser, "--scripted")?;
                         scripted = true;
                     }
                     #[cfg(feature = "test-hooks")]
-                    "--once" => {
-                        reject_bool_val(flag, inline_val)?;
+                    Arg::Long("once") => {
+                        reject_optional_value(&mut parser, "--once")?;
                         once = true;
                     }
                     #[cfg(feature = "test-hooks")]
-                    "--timeout-pid" => {
-                        timeout_pid = Some(parse_pid_val("--timeout-pid", inline_val, &mut iter)?);
+                    Arg::Long("timeout-pid") => {
+                        timeout_pid = Some(parse_pid_val(&mut parser, "--timeout-pid")?);
                     }
                     #[cfg(feature = "test-hooks")]
-                    "--exit-on-op" => {
-                        let val = take_val("--exit-on-op", inline_val, &mut iter)?;
+                    Arg::Long("exit-on-op") => {
+                        let val = next_val(&mut parser, "--exit-on-op")?;
                         exit_on_op = Some(parse_op(&val)?);
                     }
                     #[cfg(feature = "test-hooks")]
-                    "--record-file" => {
-                        let val = take_val("--record-file", inline_val, &mut iter)?;
+                    Arg::Long("record-file") => {
+                        let val = next_val(&mut parser, "--record-file")?;
                         record_file = Some(PathBuf::from(val));
                     }
-                    _ => return Err(format!("unknown serve argument `{arg}`")),
+                    other => {
+                        return Err(format!(
+                            "unknown serve argument `{}`",
+                            format_unexpected_arg(&other)
+                        ));
+                    }
                 }
             }
             if self_test {

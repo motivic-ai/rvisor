@@ -5,9 +5,7 @@
 
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 struct Reaped(Child);
@@ -169,24 +167,21 @@ exit "$FAKE_PROBE_RC"
 
 type Answers<'a> = &'a [(&'a str, &'a str)];
 
-struct FakeTools(PathBuf);
+struct FakeTools(tempfile::TempDir);
 
 impl FakeTools {
     fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-native-gpu-scrub-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&dir).expect("create the fake tools directory");
+        let dir = tempfile::Builder::new()
+            .prefix("rvisor-native-gpu-scrub-test-")
+            .tempdir()
+            .expect("create the fake tools directory");
         let tools = Self(dir);
         for (name, body) in [
             ("nvidia-smi", FAKE_NVIDIA_SMI),
             ("cc", FAKE_CC),
             ("probe", FAKE_PROBE),
         ] {
-            let path = tools.0.join(name);
+            let path = tools.0.path().join(name);
             std::fs::write(&path, body).expect("write a fake tool");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("make a fake tool executable");
@@ -197,7 +192,7 @@ impl FakeTools {
     /// Runs the scrub command against the fake tools, whose answers are the usual ones of an
     /// idle card except for `answers`. Returns its exit status and what it printed.
     fn scrub(&self, card: &str, answers: Answers<'_>) -> (Option<i32>, String) {
-        let _ = std::fs::remove_file(self.0.join("scrubbed"));
+        let _ = std::fs::remove_file(self.0.path().join("scrubbed"));
         let script = format!(
             "{}/../rvisor-warden-gpu/tools/native_gpu_scrub.sh",
             env!("CARGO_MANIFEST_DIR")
@@ -207,9 +202,9 @@ impl FakeTools {
         let mut child = Reaped(
             Command::new("bash")
                 .args([&script, card])
-                .env("PATH", format!("{}:{path}", self.0.display()))
-                .env("TMPDIR", &self.0)
-                .env("FAKE_DIR", &self.0)
+                .env("PATH", format!("{}:{path}", self.0.path().display()))
+                .env("TMPDIR", self.0.path())
+                .env("FAKE_DIR", self.0.path())
                 .env_remove("FAKE_UUID_AFTER")
                 .env_remove("FAKE_APPS_AFTER")
                 .env_remove("FAKE_USED_AFTER")
@@ -244,12 +239,6 @@ impl FakeTools {
             .expect("read the scrub command's output");
         let status = child.0.wait().expect("wait for native_gpu_scrub.sh");
         (status.code(), stdout)
-    }
-}
-
-impl Drop for FakeTools {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
