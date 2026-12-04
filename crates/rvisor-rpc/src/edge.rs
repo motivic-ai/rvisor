@@ -143,7 +143,7 @@ pub struct CreateSandboxRequest {
     pub image_digest: [u8; 32],
     pub tier: JobTier,
     pub preemption: PreemptionOutcome,
-    pub wait_ready: bool,
+    pub wait: bool,
     pub cpu_millis: u32,
     pub memory_mib: u32,
     pub name: String,
@@ -159,7 +159,7 @@ impl CreateSandboxRequest {
         out.extend_from_slice(&self.image_digest);
         out.push(self.tier as u8);
         out.push(self.preemption as u8);
-        out.push(u8::from(self.wait_ready));
+        out.push(u8::from(self.wait));
         out.extend_from_slice(&self.cpu_millis.to_le_bytes());
         out.extend_from_slice(&self.memory_mib.to_le_bytes());
         let b = self.name.as_bytes();
@@ -184,7 +184,7 @@ impl CreateSandboxRequest {
         let image_digest = sub.read_array::<32>()?;
         let tier = JobTier::from_u8(sub.read_u8()?)?;
         let preemption = PreemptionOutcome::from_u8(sub.read_u8()?)?;
-        let wait_ready = sub.read_bool()?;
+        let wait = sub.read_bool()?;
         let cpu_millis = sub.read_u32()?;
         let memory_mib = sub.read_u32()?;
         let name = sub.read_string()?;
@@ -195,7 +195,7 @@ impl CreateSandboxRequest {
             image_digest,
             tier,
             preemption,
-            wait_ready,
+            wait,
             cpu_millis,
             memory_mib,
             name,
@@ -577,7 +577,7 @@ pub struct RestoreSandboxRequest {
     pub job_id: String,
     pub tier: JobTier,
     pub preemption: PreemptionOutcome,
-    pub wait_ready: bool,
+    pub wait: bool,
     pub cpu_millis: u32,
     pub memory_mib: u32,
     pub name: String,
@@ -596,7 +596,7 @@ impl RestoreSandboxRequest {
         out.extend_from_slice(b);
         out.push(self.tier as u8);
         out.push(self.preemption as u8);
-        out.push(u8::from(self.wait_ready));
+        out.push(u8::from(self.wait));
         out.extend_from_slice(&self.cpu_millis.to_le_bytes());
         out.extend_from_slice(&self.memory_mib.to_le_bytes());
         let b = self.name.as_bytes();
@@ -622,7 +622,7 @@ impl RestoreSandboxRequest {
         let job_id = sub.read_string()?;
         let tier = JobTier::from_u8(sub.read_u8()?)?;
         let preemption = PreemptionOutcome::from_u8(sub.read_u8()?)?;
-        let wait_ready = sub.read_bool()?;
+        let wait = sub.read_bool()?;
         let cpu_millis = sub.read_u32()?;
         let memory_mib = sub.read_u32()?;
         let name = sub.read_string()?;
@@ -634,7 +634,7 @@ impl RestoreSandboxRequest {
             job_id,
             tier,
             preemption,
-            wait_ready,
+            wait,
             cpu_millis,
             memory_mib,
             name,

@@ -947,7 +947,7 @@ fn rvrp_snapshot_resume_and_clone() {
         job_id,
         tier: RpcTier::OnDemand,
         preemption: RpcPreemption::Move,
-        wait_ready: false,
+        wait: false,
         cpu_millis: 0,
         memory_mib: 0,
         name: String::new(),
@@ -1076,7 +1076,7 @@ fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
                 job_id: paused.to_string(),
                 tier: RpcTier::OnDemand,
                 preemption: RpcPreemption::Move,
-                wait_ready: false,
+                wait: false,
                 cpu_millis: 0,
                 memory_mib: 0,
                 name: String::new(),
@@ -1489,7 +1489,7 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
         },
         tier: RpcTier::OnDemand,
         preemption: RpcPreemption::Move,
-        wait_ready: false,
+        wait: false,
         cpu_millis: 0,
         memory_mib: 0,
         name: String::new(),
@@ -1657,7 +1657,7 @@ fn a_bare_job_cannot_be_resumed_on_either_protocol() {
                 job_id: job.to_string(),
                 tier: RpcTier::OnDemand,
                 preemption: RpcPreemption::Move,
-                wait_ready: false,
+                wait: false,
                 cpu_millis: 0,
                 memory_mib: 0,
                 name: String::new(),
@@ -1741,7 +1741,7 @@ fn a_terminal_job_is_not_resumed_on_either_protocol() {
                     job_id: job.to_string(),
                     tier: RpcTier::OnDemand,
                     preemption: RpcPreemption::Move,
-                    wait_ready: false,
+                    wait: false,
                     cpu_millis: 0,
                     memory_mib: 0,
                     name: String::new(),
@@ -1966,7 +1966,7 @@ fn clone_request() -> RestoreSandboxRequest {
         job_id: String::new(),
         tier: RpcTier::Spot,
         preemption: RpcPreemption::Terminate,
-        wait_ready: false,
+        wait: false,
         cpu_millis: 750,
         memory_mib: 256,
         name: "Clone".into(),
@@ -1986,7 +1986,7 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
                 image_digest: [0; 32],
                 tier: RpcTier::Spot,
                 preemption: RpcPreemption::Stop,
-                wait_ready: false,
+                wait: false,
                 cpu_millis: 1500,
                 memory_mib: 300,
                 name: "Anchor".into(),
@@ -2062,7 +2062,7 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
     );
     let waited = RestoreSandboxRequest {
         request_id: [0x32; 16],
-        wait_ready: true,
+        wait: true,
         ..clone_request()
     };
     let ready = client.restore_sandbox(&waited, &opts).unwrap().sandbox;
@@ -2146,7 +2146,7 @@ fn rvrp_tenant_restore_checks_the_owner_and_reads_again_after_waiting() {
         |log, job| run_job(log, job, 1),
         Box::new(|_, _| InterceptAction::Pass),
     );
-    req.wait_ready = true;
+    req.wait = true;
     let reply = client.restore_sandbox(&req, &opts).unwrap();
     assert!(reply.deduplicated);
     assert_eq!(reply.sandbox.state, SandboxState::Running);
@@ -3506,7 +3506,7 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
                 job_id: id.to_string(),
                 tier: RpcTier::Spot,
                 preemption: RpcPreemption::Terminate,
-                wait_ready: false,
+                wait: false,
                 cpu_millis: 0,
                 memory_mib: 0,
                 name: String::new(),

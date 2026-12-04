@@ -191,7 +191,7 @@ class ConfigTest(unittest.TestCase):
         transport = object.__new__(rpc.RpcTransport)
         asked = dict(
             request_id="00" * 16, tier=JobTier.ON_DEMAND, preemption_outcome=PreemptionOutcome.MOVE,
-            cpu_millis=None, memory_mib=None, wait_ready=None,
+            cpu_millis=None, memory_mib=None, wait=None,
         )
 
         def answer(worker_id: int) -> bytes:
@@ -246,7 +246,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0]["json_body"]["image"], "ubuntu:24.04")  # type: ignore[index]
 
-    def test_rpc_wait_ready_defaults_true_matching_http(self) -> None:
+    def test_rpc_wait_defaults_true_matching_http(self) -> None:
         edge = rpc.edge
         transport = object.__new__(rpc.RpcTransport)
         reply = edge.CreateSandboxResponse(
@@ -264,11 +264,11 @@ class ConfigTest(unittest.TestCase):
                     preemption_outcome=PreemptionOutcome.MOVE,
                     cpu_millis=None,
                     memory_mib=None,
-                    wait_ready=wait_arg,
+                    wait=wait_arg,
                 )
             _, body, _ = call.call_args.args
             req = edge.CreateSandboxRequest.decode(body)
-            self.assertEqual(req.wait_ready, expected_wire)
+            self.assertEqual(req.wait, expected_wire)
 
 
 def _stop(proc: subprocess.Popen) -> None:
@@ -346,10 +346,10 @@ class LiveApiTest(unittest.TestCase):
             tier=JobTier.SPOT,
             preemption_outcome=PreemptionOutcome.STOP,
             spec_digest="ab" * 32,
-            wait_ready=False,
+            wait=False,
         )
         self.assertEqual((created.state, created.tier), ("pending", JobTier.SPOT))
-        self.assertEqual(c.create_sandbox(request_id=req_id, wait_ready=False).id, created.id)
+        self.assertEqual(c.create_sandbox(request_id=req_id, wait=False).id, created.id)
 
         got = c.get_sandbox(created.id)
         self.assertEqual((got.id, got.preemption_outcome), (created.id, PreemptionOutcome.STOP))
@@ -357,7 +357,7 @@ class LiveApiTest(unittest.TestCase):
         http_only = Client(self.http_url, api_key=_ADMIN)
         self.addCleanup(http_only.close)
         self.assertEqual(http_only.get_sandbox(created.id).tier, JobTier.SPOT)
-        other = http_only.create_sandbox(wait_ready=False)
+        other = http_only.create_sandbox(wait=False)
         ids = {s.id for s in c.list_sandboxes()}
         self.assertTrue({created.id, other.id} <= ids)
 
@@ -372,7 +372,7 @@ class LiveApiTest(unittest.TestCase):
         self.assertEqual([ch.seq for ch in chunks], [0])
 
         with self.assertRaises(NotFoundError) as resume:
-            c.create_sandbox(mode="resume", job_id="job-0000000000xsnjfy", wait_ready=False)
+            c.create_sandbox(mode="resume", job_id="job-0000000000xsnjfy", wait=False)
         self.assertIn("rvrp:RestoreSandbox", str(resume.exception))
 
         # Clone and resume WITH manifest_digest route over RVRP RestoreSandbox.
@@ -382,7 +382,7 @@ class LiveApiTest(unittest.TestCase):
                 manifest_digest="ab" * 32,
                 tier=JobTier.SPOT,
                 name="py-clone",
-                wait_ready=False,
+                wait=False,
             )
         self.assertIn("rvrp:RestoreSandbox", str(clone_err.exception))
 
@@ -391,7 +391,7 @@ class LiveApiTest(unittest.TestCase):
                 mode="resume",
                 job_id="job-0000000000xsnjfx",
                 manifest_digest="ab" * 32,
-                wait_ready=False,
+                wait=False,
             )
         self.assertIn("rvrp:RestoreSandbox", str(resume_manifest_err.exception))
 
@@ -418,7 +418,7 @@ class LiveApiTest(unittest.TestCase):
         only = Client(self.rpc_url, api_key=_ADMIN)
         self.addCleanup(only.close)
         self.assertTrue(only.health().ok)
-        sb = only.create_sandbox(wait_ready=False)
+        sb = only.create_sandbox(wait=False)
         self.assertEqual(only.get_sandbox(sb.id).id, sb.id)
         with self.assertRaises(UnsupportedOperationError) as only_tpl:
             only.snapshot_sandbox(sb.id, mode="template")
@@ -428,7 +428,7 @@ class LiveApiTest(unittest.TestCase):
         from concurrent.futures import ThreadPoolExecutor
 
         c = self.client()
-        sb = c.create_sandbox(wait_ready=False)
+        sb = c.create_sandbox(wait=False)
         with ThreadPoolExecutor(16) as pool:
             ids = list(pool.map(lambda _: c.get_sandbox(sb.id).id, range(256)))
         self.assertEqual(set(ids), {sb.id})
@@ -451,7 +451,7 @@ class LiveApiTest(unittest.TestCase):
         streamer, pinger = Client(url, api_key=_ADMIN), Client(url, api_key=_ADMIN)
         for c in (streamer, pinger):
             self.addCleanup(c.close)
-        sb = streamer.create_sandbox(wait_ready=False)
+        sb = streamer.create_sandbox(wait=False)
         self.assertEqual(len(streamer._require_rpc().stream_exec(sb.id, stdin=b"ping")), 1)
         self.assertGreater(pinger.ping(), 0.0)
 
@@ -460,7 +460,7 @@ class LiveApiTest(unittest.TestCase):
         self.addCleanup(_stop, proc)
         fresh = Client(url, api_key=_ADMIN)
         self.addCleanup(fresh.close)
-        sb = fresh.create_sandbox(wait_ready=False)
+        sb = fresh.create_sandbox(wait=False)
         self.assertEqual(len(streamer._require_rpc().stream_exec(sb.id, stdin=b"ping")), 1)
         self.assertGreater(pinger.ping(), 0.0)
         self.assertEqual(pinger.get_sandbox(sb.id).id, sb.id)

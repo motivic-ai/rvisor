@@ -391,7 +391,7 @@ class _SyncRvrpPool:
         preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
-        wait_ready: bool | None = None,
+        wait: bool | None = None,
     ) -> SandboxInfo:
         req_id = validate_request_id(request_id) if request_id else generate_request_id()
         CreateMode.coerce(mode)
@@ -405,7 +405,7 @@ class _SyncRvrpPool:
             image_digest=bytes.fromhex(im) if im else bytes(32),
             tier=_TIER[tier_enum],
             preemption=_PREEMPTION[po_enum],
-            wait_ready=bool(wait_ready),
+            wait=bool(wait),
             cpu_millis=int(cpu_millis or 0),
             memory_mib=int(memory_mib or 0),
             name="",
@@ -495,7 +495,7 @@ def verify_arms(arms: dict[str, object]) -> str:
     mux_client: Client = arms["rvrp-mux"]  # type: ignore[assignment]
     pool_client: _SyncRvrpPool = arms["rvrp-pool"]  # type: ignore[assignment]
 
-    created_pool = pool_client.create_sandbox(wait_ready=False)
+    created_pool = pool_client.create_sandbox(wait=False)
     jid = created_pool.id
     for name, client in (("http", http_client), ("rvrp-mux", mux_client), ("rvrp-pool", pool_client)):
         got = client.get_sandbox(jid)
@@ -507,9 +507,9 @@ def verify_arms(arms: dict[str, object]) -> str:
 
     # Verify idempotent CreateSandbox returns the exact same job_id and state across all arms.
     req_id = generate_request_id()
-    c_http = http_client.create_sandbox(request_id=req_id, wait_ready=False)
-    c_mux = mux_client.create_sandbox(request_id=req_id, wait_ready=False)
-    c_pool = pool_client.create_sandbox(request_id=req_id, wait_ready=False)
+    c_http = http_client.create_sandbox(request_id=req_id, wait=False)
+    c_mux = mux_client.create_sandbox(request_id=req_id, wait=False)
+    c_pool = pool_client.create_sandbox(request_id=req_id, wait=False)
     if not (c_http.id == c_mux.id == c_pool.id and c_http.state == c_mux.state == c_pool.state):
         raise AssertionError(
             f"CreateSandbox mismatch across arms: http=({c_http.id}, {c_http.state}), "
@@ -607,7 +607,7 @@ def main() -> None:
                 row(
                     f"{n}T CreateSandbox",
                     arm,
-                    run(n, args.create_iters, lambda c=c: c.create_sandbox(wait_ready=False)),  # type: ignore[attr-defined]
+                    run(n, args.create_iters, lambda c=c: c.create_sandbox(wait=False)),  # type: ignore[attr-defined]
                 )
     finally:
         for c in arms.values():

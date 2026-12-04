@@ -205,7 +205,7 @@ class RpcTransport:
         preemption_outcome: PreemptionOutcome,
         cpu_millis: int | None,
         memory_mib: int | None,
-        wait_ready: bool | None,
+        wait: bool | None,
         name: str | None = None,
     ) -> SandboxInfo:
         req = edge.CreateSandboxRequest(
@@ -214,7 +214,7 @@ class RpcTransport:
             image_digest=bytes.fromhex(image_digest) if image_digest else bytes(32),
             tier=_TIER[tier],
             preemption=_PREEMPTION[preemption_outcome],
-            wait_ready=(wait_ready is not False),
+            wait=(wait is not False),
             cpu_millis=int(cpu_millis or 0),
             memory_mib=int(memory_mib or 0),
             name=name or "",
@@ -242,7 +242,7 @@ class RpcTransport:
         preemption_outcome: PreemptionOutcome,
         cpu_millis: int | None,
         memory_mib: int | None,
-        wait_ready: bool | None,
+        wait: bool | None,
         name: str | None = None,
     ) -> SandboxInfo:
         if mode == CreateMode.CLONE:
@@ -259,7 +259,7 @@ class RpcTransport:
             job_id=wire_job_id,
             tier=_TIER[tier],
             preemption=_PREEMPTION[preemption_outcome],
-            wait_ready=(wait_ready is not False),
+            wait=(wait is not False),
             cpu_millis=int(cpu_millis or 0),
             memory_mib=int(memory_mib or 0),
             name=name or "",
