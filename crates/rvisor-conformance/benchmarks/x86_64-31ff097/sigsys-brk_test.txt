@@ -1,5 +1,0 @@
-$ strace -f -qq -e trace=none -e signal=SIGSYS -o trace.txt target/release/rvisor-warden --run target/conformance-bins/x86_64/brk_test
-The futex facility returned an unexpected error code.
-exit 139
-$ grep -o "si_syscall=__NR_[a-z0-9_]*" trace.txt | sed "s/si_syscall=__NR_//" | tr "\n" " "
-brk brk arch_prctl set_tid_address set_robust_list rseq prlimit64 readlinkat getrandom clock_gettime clock_gettime brk brk brk mprotect futex writev mmap rt_sigprocmask gettid getpid tgkill rt_sigaction gettid getpid tgkill 

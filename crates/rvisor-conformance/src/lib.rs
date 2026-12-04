@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! gVisor Linux syscall conformance harness and end-to-end integration runner
-//! (Package W4 / Gate G1 I1).
+//! gVisor Linux syscall conformance harness and end-to-end integration runner.
 //!
 //! Modules:
 //! - [`build_parser`]: Starlark/Bazel parser for `test/syscalls/linux/BUILD` and `test/syscalls/BUILD`.
