@@ -70,8 +70,8 @@ runtimes.
     original bytes (including empty bytes) or `None`. With a positive timeout,
     `None` means the SDK deadline expired, possibly before the SDK sent an await to the
     service. With a zero timeout, `None` means the service answered pending.
-    rvisor uses `Future(codec="bytes")`, `FutureHandle.serialize/deserialize`,
-    `FutureHandle.get` and `FutureControl.result`. An already-resolved
+    rvisor uses `Future(codec="bytes")`, `Future.serialize` / `Future.from_handle`,
+    `FutureHandle.get` and `Future.result`. An already-resolved
     rejection leaves the original bytes intact. A lost resolve reply is
     ambiguous. A failed read is recorded separately from an SDK wait deadline.
 

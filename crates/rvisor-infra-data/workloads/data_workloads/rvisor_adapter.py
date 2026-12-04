@@ -94,12 +94,16 @@ class RvisorAdapter:
     ) -> None:
         if sdk is None:
             import rvisor as sdk  # type: ignore[import-not-found]
+            import rvisor.data_client  # type: ignore[import-not-found]
+            import rvisor.errors  # type: ignore[import-not-found]
 
         norm_queue_ack = str(queue_ack).strip().lower()
         if norm_queue_ack not in ("explicit", "auto"):
             raise ValueError(f"queue_ack must be 'explicit' or 'auto', got {queue_ack!r}")
 
         self._rvisor = sdk
+        self._errors = getattr(sdk, "errors", sdk)
+        self._data_client = getattr(sdk, "data_client", sdk)
         self.name = name
         self._namespace = str(namespace)
         self._consistency = str(consistency).strip().lower()
@@ -118,7 +122,7 @@ class RvisorAdapter:
         self._clients: list[Any] = []
         self._url_to_idx: dict[str, int] = {}
         for idx, raw_url in enumerate(raw_urls):
-            client = sdk.DataClient(url=raw_url, timeout=float(timeout))
+            client = sdk.DataClient(url=raw_url, timeout=float(timeout), max_retries=0)
             self._clients.append(client)
             self._url_to_idx[client.url] = idx
             for candidate in (raw_url, str(client.url)):
@@ -199,20 +203,21 @@ class RvisorAdapter:
         ambig_items: Sequence[bytes] | None = None,
     ) -> Exception:
         rv = self._rvisor
-        if isinstance(exc, rv.NotLeaderError):
+        errs = self._errors
+        if isinstance(exc, errs.NotLeaderError):
             self._retire_target(used_idx, hint_addr=exc.leader_addr)
             return Rejected(f"not leader: {exc}")
-        if isinstance(exc, rv.DrainingError):
+        if isinstance(exc, errs.DrainingError):
             self._retire_target(used_idx, shun_s=_SHUN_DRAINING_S)
             return Rejected(f"draining: {exc}")
-        if isinstance(exc, rv.RingLaggedError):
+        if isinstance(exc, errs.RingLaggedError):
             return RingLagged(
                 str(exc),
                 requested_seq=exc.requested_seq,
                 earliest_seq=exc.earliest_seq,
                 tail_seq=exc.tail_seq,
             )
-        if isinstance(exc, rv.DataTimeoutError):
+        if isinstance(exc, errs.DataTimeoutError):
             self._retire_target(used_idx)
             return Ambiguous(f"data timeout: {exc}", items=ambig_items)
         if isinstance(exc, rv.TransportError):
@@ -326,10 +331,10 @@ class RvisorAdapter:
 
     def create_future(self) -> tuple[bytes, _RvisorFutureControl]:
         idx, client = self._current_target()
-        handle, control = self._call_translated(idx, lambda: self._rvisor.Future(
+        future = self._call_translated(idx, lambda: self._rvisor.Future(
             namespace=self._namespace, consistency=self._consistency, codec="bytes", data_client=client,
         ))
-        return handle.serialize(), _RvisorFutureControl(self, idx, control)
+        return future.serialize(), _RvisorFutureControl(self, idx, future)
 
     def open_future(self, handle: bytes) -> _RvisorFutureWait:
         return _RvisorFutureWait(self, handle)
@@ -402,17 +407,18 @@ class _RvisorFutureWait:
     def wait(self, timeout: float) -> bytes | None:
         idx, client = self._adapter._current_target()
         rv = self._adapter._rvisor
+        errs = self._adapter._errors
         try:
-            reader = rv.FutureHandle.deserialize(self._handle, data_client=client)
+            reader = rv.Future.from_handle(self._handle, data_client=client)
         except ValueError as exc:
             raise Rejected(str(exc)) from exc
 
         def get() -> bytes | None:
             try:
                 return reader.get(timeout=timeout)
-            except rv.DataTimeoutError:
+            except errs.DataTimeoutError:
                 raise  # RPC failure, including an I/O timeout.
-            except rv.TimeoutError:
+            except rv.RvisorTimeoutError:
                 return None  # A positive SDK deadline can expire before the first await.
 
         return self._adapter._call_translated(idx, get, idempotent=True)
@@ -434,7 +440,7 @@ class _RvisorDict(_RvisorPort):
         return None if entry is None else (bytes(entry.raw), int(entry.version))
 
     def cas(self, key: str, expected_version: int, value: bytes) -> tuple[bool, int]:
-        rv = self._adapter._rvisor
+        errs = self._adapter._errors
         raw = bytes(value)
 
         def _do(obj: Any) -> tuple[bool, int]:
@@ -442,7 +448,7 @@ class _RvisorDict(_RvisorPort):
                 return True, int(
                     obj.transaction({key: int(expected_version)}, {key: raw}, durable=self._adapter._durable)
                 )
-            except rv.TxConflictError:
+            except errs.TxConflictError:
                 return False, 0
 
         return self._call(_do)
@@ -536,10 +542,13 @@ class _RvisorLock:
 
     def acquire(self, ttl: float, timeout: float) -> int | None:
         rv = self._adapter._rvisor
+        errs = self._adapter._errors
+        dc = self._adapter._data_client
+        lock_mode = getattr(dc, "LockMode", getattr(rv, "LockMode", None))
         ttl_ms = _seconds_to_ms(ttl, allow_zero=False)
         timeout_ms = _seconds_to_ms(timeout, allow_zero=True)
         deadline = None if timeout_ms == 0 else (time.monotonic() + timeout_ms / 1000.0)
-        max_wait_ms = int(getattr(getattr(rv, "data_client", None), "MAX_LONG_POLL_WAIT_MS", 60_000))
+        max_wait_ms = int(getattr(dc, "MAX_LONG_POLL_WAIT_MS", 60_000))
 
         while True:
             if deadline is None:
@@ -553,14 +562,14 @@ class _RvisorLock:
             idx, client = self._adapter._current_target()
             try:
                 res = client.lock_acquire(
-                    self._object_id, self._holder_id, rv.LockMode.EXCLUSIVE,
+                    self._object_id, self._holder_id, lock_mode.EXCLUSIVE,
                     ttl_ms=ttl_ms, wait_ms=wait_ms,
                 )
                 tok = int(res.fencing_token)
                 with self._lock:
                     self._token = tok
                 return tok
-            except rv.LockContendedError:
+            except errs.LockContendedError:
                 if deadline is None or time.monotonic() >= deadline:
                     return None
                 time.sleep(0.005)
@@ -570,14 +579,14 @@ class _RvisorLock:
                 ) from exc
 
     def _lease_op(self, method: str, tok: int, *, idempotent: bool) -> bool:
-        rv = self._adapter._rvisor
+        errs = self._adapter._errors
         idx, client = self._adapter._current_target()
 
         def _do() -> bool:
             try:
                 getattr(client, method)(self._object_id, self._holder_id, tok)
                 return True
-            except (rv.LockExpiredError, rv.LockTakenError, rv.LockNotHeldError):
+            except (errs.LockExpiredError, errs.LockTakenError, errs.LockNotHeldError):
                 return False
 
         return self._adapter._call_translated(idx, _do, idempotent=idempotent)

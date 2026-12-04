@@ -463,14 +463,14 @@ class FutureWakeupTests(unittest.TestCase):
         sdk_path = Path(__file__).resolve().parents[4] / "python" / "src"
         with mock.patch.object(sys, "path", [str(sdk_path), *sys.path]):
             import rvisor
-            from rvisor.data_client import RawFutureAwait
+            from rvisor.data_client import _FutureAwaitResult
 
         client = mock.Mock(url="rvdt://example:1")
-        client.future_await.return_value = RawFutureAwait(True, False, 0, bytes.fromhex("ab"))
+        client.future_await.return_value = _FutureAwaitResult(True, False, 0, bytes.fromhex("ab"))
         with mock.patch.object(rvisor, "DataClient", return_value=client):
             adapter = RvisorAdapter(client.url, sdk=rvisor)
         self.addCleanup(adapter.close)
-        handle = rvisor.FutureHandle(object_id=1, read_token=2, codec="bytes", data_client=client)
+        handle = rvisor.Future.from_handle(1, 2, codec="bytes", data_client=client)
         waiter = FutureWaiterClient(adapter, WorkloadConfig(), "w", "round-0", 1, handle.serialize())
         rec = InMemoryRecorder()
         self.assertEqual(waiter.step(rec, timeout=0), ("ok", bytes.fromhex("ab")))
@@ -500,7 +500,7 @@ class FutureWakeupTests(unittest.TestCase):
     def test_sdk_zero_timeout_primary_poll_after_empty_delivery(self):
         adapter, client = self.sdk_future()
         from rvisor import TransportError
-        from rvisor.data_client import RawFutureAwait
+        from rvisor.data_client import _FutureAwaitResult
 
         cfg, rec = WorkloadConfig(), InMemoryRecorder()
         with mock.patch("data_workloads.workloads.encode_item_payload", return_value=b""):
@@ -509,7 +509,7 @@ class FutureWakeupTests(unittest.TestCase):
         client.future_resolve.side_effect = TransportError("lost reply")
         self.assertEqual(resolver.step(rec), "ambiguous")
         reader = FutureWaiterClient(adapter, cfg, "w", resolver.key, 1, handle)
-        client.future_await.side_effect = [RawFutureAwait(resolved, False, 0, b"") for resolved in (True, False, True)]
+        client.future_await.side_effect = [_FutureAwaitResult(resolved, False, 0, b"") for resolved in (True, False, True)]
         self.assertEqual(reader.step(rec, timeout=0), ("ok", b""))
         self.assertEqual(reader.step(rec, timeout=0), ("ok", None))
         reader.final_read(rec)
@@ -522,7 +522,7 @@ class FutureWakeupTests(unittest.TestCase):
     def test_sdk_zero_timeout_poll_with_conflicting_wait_clocks(self):
         adapter, client = self.sdk_future()
         from rvisor import TransportError
-        from rvisor.data_client import RawFutureAwait
+        from rvisor.data_client import _FutureAwaitResult
 
         cfg = WorkloadConfig(future_clock_domain="D")
         resolver_rec, waiter_rec = InMemoryRecorder(), InMemoryRecorder()
@@ -532,7 +532,7 @@ class FutureWakeupTests(unittest.TestCase):
         client.future_resolve.side_effect = TransportError("lost reply")
         self.assertEqual(resolver.step(resolver_rec), "ambiguous")
         reader = FutureWaiterClient(adapter, cfg, "w", resolver.key, 1, handle)
-        client.future_await.side_effect = [RawFutureAwait(resolved, False, 0, b"") for resolved in (True, False, True)]
+        client.future_await.side_effect = [_FutureAwaitResult(resolved, False, 0, b"") for resolved in (True, False, True)]
         self.assertEqual(reader.step(waiter_rec, timeout=0), ("ok", b""))
         self.assertEqual(reader.step(waiter_rec, timeout=0), ("ok", None))
         reader.final_read(waiter_rec)
@@ -843,23 +843,22 @@ class FutureWakeupTests(unittest.TestCase):
 
     def test_sdk_pending_and_rpc_failures_have_distinct_outcomes(self):
         class Sdk(_StubSdk):
-            class TimeoutError(Exception):
+            class RvisorTimeoutError(Exception):
                 pass
 
-            class DataTimeoutError(_StubSdk.DataError, TimeoutError):
+            class DataTimeoutError(_StubSdk.DataError, RvisorTimeoutError):
                 pass
 
         sdk = Sdk()
-        handle, control = mock.Mock(), mock.Mock()
-        sdk.Future = mock.Mock(return_value=(handle, control))
-        handle.serialize.return_value = b"read handle"
-        sdk.FutureHandle = mock.Mock()
-        sdk.FutureHandle.deserialize.return_value = handle
+        future, handle = mock.Mock(), mock.Mock()
+        sdk.Future = mock.Mock(return_value=future)
+        future.serialize.return_value = b"read handle"
+        sdk.Future.from_handle = mock.Mock(return_value=handle)
         adapter = RvisorAdapter("rvdt://example:1", sdk=sdk)
         try:
             token, writer = adapter.create_future()
             reader = adapter.open_future(token)
-            handle.get.side_effect = [sdk.TimeoutError(), sdk.DataTimeoutError(), sdk.DataError()]
+            handle.get.side_effect = [sdk.RvisorTimeoutError(), sdk.DataTimeoutError(), sdk.DataError()]
             self.assertIsNone(reader.wait(0.1))
             with self.assertRaises(Ambiguous):
                 reader.wait(0.1)
@@ -869,10 +868,10 @@ class FutureWakeupTests(unittest.TestCase):
             with self.assertRaises(Ambiguous):
                 reader.wait(0.1)
             self.assertEqual(handle.get.call_args_list, [mock.call(timeout=0.1)] * 4)
-            control.result.side_effect = sdk.TransportError("lost reply")
+            future.result.side_effect = sdk.TransportError("lost reply")
             with self.assertRaises(Ambiguous):
                 writer.resolve(b"value")
-            control.result.assert_called_once_with(b"value")
+            future.result.assert_called_once_with(b"value")
         finally:
             adapter.close()
 
@@ -2236,7 +2235,7 @@ class _StubSdk:
         self.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: self._LockRes(1)
         self.ring_read_fn = lambda reader, from_seq, max_items, timeout: []
 
-    def DataClient(self, *, url: str, timeout: float = 10.0) -> object:
+    def DataClient(self, *, url: str, timeout: float = 10.0, max_retries: int = 0) -> object:
         sdk = self
 
         class _Client:

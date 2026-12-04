@@ -38,18 +38,9 @@ if "/app" not in sys.path:
 # Prove S_ISCHR auto-detection with RVISOR_DATA_URL unset.
 os.environ.pop("RVISOR_DATA_URL", None)
 
-from rvisor import (
-    ABSENT,
-    Counter,
-    DataClient,
-    DataSession,
-    Dict,
-    Lock,
-    ObjectKind,
-    Queue,
-    Ring,
-    resolve_data_url,
-)
+from rvisor import Counter, DataClient, Dict, Lock, Queue, Ring
+from rvisor.data import ABSENT
+from rvisor.data_client import DataSession, ObjectKind, resolve_data_url
 
 url = resolve_data_url()
 assert url == "file:///run/rvisor/data", f"expected file:///run/rvisor/data, got {url!r}"
@@ -108,11 +99,11 @@ assert c.get() == 42
 # 5. Lock: acquire, verify fencing token > 0, release, re-acquire & release.
 lk = Lock("py-lock", namespace=NS, ttl=10.0)
 h1 = lk.acquire(timeout=2.0)
-assert h1.fencing_token > 0, f"expected positive fencing token, got {h1.fencing_token}"
+assert h1.fence > 0, f"expected positive fencing token, got {h1.fence}"
 h1.release()
 h2 = lk.acquire(timeout=2.0)
-assert h2.fencing_token > h1.fencing_token, (
-    f"expected monotonic token {h2.fencing_token} > {h1.fencing_token}"
+assert h2.fence > h1.fence, (
+    f"expected monotonic token {h2.fence} > {h1.fence}"
 )
 h2.release()
 
@@ -131,11 +122,11 @@ assert len(ephem_got) == 1 and ephem_got[0].present and ephem_got[0].value == b"
 
 ephem_lock = Lock("py-ephemeral-lock", namespace=NS, ttl=0.4)
 ephem_handle = ephem_lock.acquire(timeout=2.0)
-assert ephem_handle.fencing_token > 0
+assert ephem_handle.fence > 0
 
 # Intentionally exit WITHOUT deleting ephem_desc, closing sess, or releasing ephem_handle.
 print(f"EPHEM_OID={ephem_desc.object_id}")
-print(f"EPHEM_LOCK_TOKEN={ephem_handle.fencing_token}")
+print(f"EPHEM_LOCK_TOKEN={ephem_handle.fence}")
 print("PYTHON_E2E_OK", flush=True)
 "#;
 
@@ -147,7 +138,8 @@ if "/app" not in sys.path:
 
 os.environ.pop("RVISOR_DATA_URL", None)
 
-from rvisor import DataError, Dict, StatusCode, resolve_data_url
+from rvisor import DataError, Dict
+from rvisor.data_client import StatusCode, resolve_data_url
 
 my_ns = sys.argv[1]
 other_ns = sys.argv[2]
@@ -181,7 +173,8 @@ if "/app" not in sys.path:
 
 os.environ.pop("RVISOR_DATA_URL", None)
 
-from rvisor import DataError, Queue, Ring, StatusCode, resolve_data_url
+from rvisor import DataError, Queue, Ring
+from rvisor.data_client import StatusCode, resolve_data_url
 
 my_ns = sys.argv[1]
 other_ns = sys.argv[2]
@@ -598,17 +591,9 @@ if "/app" not in sys.path:
 
 os.environ.pop("RVISOR_DATA_URL", None)
 
-from rvisor import (
-    ABSENT,
-    Counter,
-    DataError,
-    Dict,
-    Lock,
-    Queue,
-    Ring,
-    StatusCode,
-    resolve_data_url,
-)
+from rvisor import Counter, DataError, Dict, Lock, Queue, Ring
+from rvisor.data import ABSENT
+from rvisor.data_client import StatusCode, resolve_data_url
 
 my_ns = sys.argv[1]
 other_ns = sys.argv[2]
@@ -655,10 +640,10 @@ assert c.get() == 42
 # 5. Upstream regional Lock transparently via WorkerDataDaemon -> rvisor-infra-data
 lk = Lock("hybrid-lock", namespace=my_ns, ttl=10.0)
 h1 = lk.acquire(timeout=2.0)
-assert h1.fencing_token > 0
+assert h1.fence > 0
 h1.release()
 h2 = lk.acquire(timeout=2.0)
-assert h2.fencing_token > h1.fencing_token
+assert h2.fence > h1.fence
 h2.release()
 
 # 6. Cross-namespace rejection on BOTH local shm Ring and upstream Dict

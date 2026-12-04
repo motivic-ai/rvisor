@@ -96,7 +96,8 @@ else:
     os.environ["RVISOR_DATA_URL"] = endpoint_arg
     data_url = endpoint_arg
 
-from rvisor import Counter, Dict, Lock, Queue, Ring, resolve_data_url
+from rvisor import Counter, Dict, Lock, Queue, Ring
+from rvisor.data_client import resolve_data_url
 
 resolved = resolve_data_url(data_url)
 if endpoint_arg == "auto":
