@@ -1,5 +1,6 @@
 //! Deterministic binary codec (`RVGS`) for [`GpuSnapshotImage`].
 
+use rvisor_common::bin::{BinError, BinReader, BinWriter};
 use rvisor_kernel_core::{ExtentRun, GuestRange, RegionId};
 use rvisor_protocol::BlobId;
 
@@ -34,96 +35,96 @@ pub struct GpuSnapshotImage {
 impl GpuSnapshotImage {
     /// Encode the complete [`GpuSnapshotImage`] into a deterministic binary blob.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&GPU_SNAPSHOT_MAGIC);
-        out.extend_from_slice(&GPU_SNAPSHOT_VERSION.to_le_bytes());
+        let mut out = BinWriter::new();
+        out.put_bytes(&GPU_SNAPSHOT_MAGIC);
+        out.put_u16(GPU_SNAPSHOT_VERSION);
 
         // Hardware spec.
         write_str(&mut out, &self.hardware.model_name);
-        out.extend_from_slice(&self.hardware.pci_vendor_id.to_le_bytes());
-        out.extend_from_slice(&self.hardware.pci_device_id.to_le_bytes());
+        out.put_u16(self.hardware.pci_vendor_id);
+        out.put_u16(self.hardware.pci_device_id);
         write_str(&mut out, &self.hardware.driver_version);
         write_opt_str(&mut out, self.hardware.slice_profile.as_deref());
-        write_u32(&mut out, self.hardware.gpu_uuids.len() as u32);
+        out.put_u32(self.hardware.gpu_uuids.len() as u32);
         for u in &self.hardware.gpu_uuids {
-            out.extend_from_slice(u.as_bytes());
+            out.put_bytes(u.as_bytes());
         }
 
         // Snapshot state.
-        out.extend_from_slice(&self.state.headroom_bytes.to_le_bytes());
-        out.extend_from_slice(&self.state.tracked_vram_bytes.to_le_bytes());
-        out.extend_from_slice(&self.state.guest_ram_checkpoint_bytes.to_le_bytes());
-        out.extend_from_slice(&self.state.spilled_bytes.to_le_bytes());
+        out.put_u64(self.state.headroom_bytes);
+        out.put_u64(self.state.tracked_vram_bytes);
+        out.put_u64(self.state.guest_ram_checkpoint_bytes);
+        out.put_u64(self.state.spilled_bytes);
         write_opt_u64(&mut out, self.state.spill_window_bytes);
-        out.push(self.state.storage_mode as u8);
-        out.push(u8::from(self.state.gate_armed));
-        write_u32(&mut out, self.state.parked_tasks.len() as u32);
+        out.put_u8(self.state.storage_mode as u8);
+        out.put_bool(self.state.gate_armed);
+        out.put_u32(self.state.parked_tasks.len() as u32);
         for &tid in &self.state.parked_tasks {
-            write_u32(&mut out, tid);
+            out.put_u32(tid);
         }
 
         // Object tree snapshot.
-        out.extend_from_slice(&self.state.object_tree.total_device_vram_bytes.to_le_bytes());
-        out.extend_from_slice(&self.state.object_tree.total_uvm_bytes.to_le_bytes());
-        write_u32(&mut out, self.state.object_tree.entries.len() as u32);
+        out.put_u64(self.state.object_tree.total_device_vram_bytes);
+        out.put_u64(self.state.object_tree.total_uvm_bytes);
+        out.put_u32(self.state.object_tree.entries.len() as u32);
         for entry in &self.state.object_tree.entries {
-            write_u32(&mut out, entry.client.0);
-            write_u32(&mut out, entry.object.0);
+            out.put_u32(entry.client.0);
+            out.put_u32(entry.object.0);
             write_opt_u32(&mut out, entry.parent.map(|p| p.0));
             encode_rm_kind(&mut out, entry.kind);
-            write_u32(&mut out, entry.extra_deps.len() as u32);
+            out.put_u32(entry.extra_deps.len() as u32);
             for &(c, o) in &entry.extra_deps {
-                write_u32(&mut out, c.0);
-                write_u32(&mut out, o.0);
+                out.put_u32(c.0);
+                out.put_u32(o.0);
             }
         }
 
         // CUDA processes.
-        write_u32(&mut out, self.cuda_processes.len() as u32);
+        out.put_u32(self.cuda_processes.len() as u32);
         for proc_rec in &self.cuda_processes {
-            write_u32(&mut out, proc_rec.tgid);
+            out.put_u32(proc_rec.tgid);
             write_opt_u32(&mut out, proc_rec.restore_thread_tid);
             write_bytes(&mut out, &proc_rec.artifact.opaque_driver_bytes);
-            out.extend_from_slice(&proc_rec.artifact.guest_ram_bytes.to_le_bytes());
-            write_u32(&mut out, proc_rec.artifact.custom_extents.len() as u32);
+            out.put_u64(proc_rec.artifact.guest_ram_bytes);
+            out.put_u32(proc_rec.artifact.custom_extents.len() as u32);
             for ext in &proc_rec.artifact.custom_extents {
                 encode_gpu_extent_ref(&mut out, ext);
             }
         }
 
         // Pinned extents.
-        write_u32(&mut out, self.pinned_extents.len() as u32);
+        out.put_u32(self.pinned_extents.len() as u32);
         for rec in &self.pinned_extents {
-            out.extend_from_slice(&rec.pin_id.0.to_le_bytes());
-            write_u32(&mut out, rec.owner_fd.0);
-            out.extend_from_slice(&rec.address_space.0.to_le_bytes());
-            out.extend_from_slice(&rec.guest_range.start.to_le_bytes());
-            out.extend_from_slice(&rec.guest_range.len.to_le_bytes());
-            out.extend_from_slice(&rec.extent.region.0.to_le_bytes());
-            out.extend_from_slice(&rec.extent.offset.to_le_bytes());
-            out.extend_from_slice(&rec.extent.len.to_le_bytes());
+            out.put_u64(rec.pin_id.0);
+            out.put_u32(rec.owner_fd.0);
+            out.put_u64(rec.address_space.0);
+            out.put_u64(rec.guest_range.start);
+            out.put_u64(rec.guest_range.len);
+            out.put_u64(rec.extent.region.0);
+            out.put_u64(rec.extent.offset);
+            out.put_u64(rec.extent.len);
             write_bytes(&mut out, &rec.bytes);
         }
 
         // Top-level custom storage extent refs.
-        write_u32(&mut out, self.custom_storage_extents.len() as u32);
+        out.put_u32(self.custom_storage_extents.len() as u32);
         for ext in &self.custom_storage_extents {
             encode_gpu_extent_ref(&mut out, ext);
         }
 
-        out
+        out.into_vec()
     }
 
     /// Decode a [`GpuSnapshotImage`] from bytes produced by [`Self::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SnapshotError> {
-        let mut r = ByteReader { buf: bytes, pos: 0 };
-        let magic = r.read_fixed::<4>()?;
+        let mut r = BinReader::new(bytes);
+        let magic = r.get_exact::<4>().map_err(bin_err)?;
         if magic != GPU_SNAPSHOT_MAGIC {
             return Err(SnapshotError::CodecError(
                 "invalid GPU snapshot magic".into(),
             ));
         }
-        let version = r.read_u16()?;
+        let version = r.get_u16().map_err(bin_err)?;
         if version != GPU_SNAPSHOT_VERSION {
             return Err(SnapshotError::CodecError(format!(
                 "unsupported GPU snapshot version {version}"
@@ -134,16 +135,16 @@ impl GpuSnapshotImage {
         const MAX_SNAPSHOT_RECORDS: usize = 1_000_000;
         const GPU_EXTENT_REF_WIRE_LEN: usize = 33 + 24 + 16 + 4 + 8;
 
-        let model_name = r.read_str()?;
-        let pci_vendor_id = r.read_u16()?;
-        let pci_device_id = r.read_u16()?;
-        let driver_version = r.read_str()?;
-        let slice_profile = r.read_opt_str()?;
+        let model_name = read_str(&mut r)?;
+        let pci_vendor_id = r.get_u16().map_err(bin_err)?;
+        let pci_device_id = r.get_u16().map_err(bin_err)?;
+        let driver_version = read_str(&mut r)?;
+        let slice_profile = read_opt_str(&mut r)?;
         let (uuid_count, uuid_cap) =
-            r.read_bounded_count(16, crate::nvidia::NV_MAX_DEVICES, "gpu_uuids")?;
+            read_bounded_count(&mut r, crate::nvidia::NV_MAX_DEVICES, 16, "gpu_uuids")?;
         let mut gpu_uuids = Vec::with_capacity(uuid_cap);
         for _ in 0..uuid_count {
-            gpu_uuids.push(GpuUuid(r.read_fixed::<16>()?));
+            gpu_uuids.push(GpuUuid(r.get_exact::<16>().map_err(bin_err)?));
         }
         let hardware = GpuHardwareSpec {
             model_name,
@@ -155,12 +156,12 @@ impl GpuSnapshotImage {
         };
 
         // Snapshot state.
-        let headroom_bytes = r.read_u64()?;
-        let tracked_vram_bytes = r.read_u64()?;
-        let guest_ram_checkpoint_bytes = r.read_u64()?;
-        let spilled_bytes = r.read_u64()?;
-        let spill_window_bytes = r.read_opt_u64()?;
-        let storage_mode = match r.read_u8()? {
+        let headroom_bytes = r.get_u64().map_err(bin_err)?;
+        let tracked_vram_bytes = r.get_u64().map_err(bin_err)?;
+        let guest_ram_checkpoint_bytes = r.get_u64().map_err(bin_err)?;
+        let spilled_bytes = r.get_u64().map_err(bin_err)?;
+        let spill_window_bytes = read_opt_u64(&mut r)?;
+        let storage_mode = match r.get_u8().map_err(bin_err)? {
             0 => CheckpointStorageMode::GuestRam,
             1 => CheckpointStorageMode::CustomStorage,
             other => {
@@ -169,30 +170,33 @@ impl GpuSnapshotImage {
                 )));
             }
         };
-        let gate_armed = r.read_bool("gate_armed")?;
+        let gate_armed = r.get_bool().map_err(bin_err)?;
         let (parked_count, parked_cap) =
-            r.read_bounded_count(4, MAX_SNAPSHOT_RECORDS, "parked_tasks")?;
+            read_bounded_count(&mut r, MAX_SNAPSHOT_RECORDS, 4, "parked_tasks")?;
         let mut parked_tasks = Vec::with_capacity(parked_cap);
         for _ in 0..parked_count {
-            parked_tasks.push(r.read_u32()?);
+            parked_tasks.push(r.get_u32().map_err(bin_err)?);
         }
 
         // Object tree.
-        let total_device_vram_bytes = r.read_u64()?;
-        let total_uvm_bytes = r.read_u64()?;
+        let total_device_vram_bytes = r.get_u64().map_err(bin_err)?;
+        let total_uvm_bytes = r.get_u64().map_err(bin_err)?;
         let (entry_count, entry_cap) =
-            r.read_bounded_count(14, MAX_SNAPSHOT_RECORDS, "object_tree.entries")?;
+            read_bounded_count(&mut r, MAX_SNAPSHOT_RECORDS, 14, "object_tree.entries")?;
         let mut entries = Vec::with_capacity(entry_cap);
         for _ in 0..entry_count {
-            let client = RmClientHandle(r.read_u32()?);
-            let object = RmObjectHandle(r.read_u32()?);
-            let parent = r.read_opt_u32()?.map(RmObjectHandle);
+            let client = RmClientHandle(r.get_u32().map_err(bin_err)?);
+            let object = RmObjectHandle(r.get_u32().map_err(bin_err)?);
+            let parent = read_opt_u32(&mut r)?.map(RmObjectHandle);
             let kind = decode_rm_kind(&mut r)?;
             let (dep_count, dep_cap) =
-                r.read_bounded_count(8, MAX_SNAPSHOT_RECORDS, "object_tree.extra_deps")?;
+                read_bounded_count(&mut r, MAX_SNAPSHOT_RECORDS, 8, "object_tree.extra_deps")?;
             let mut extra_deps = Vec::with_capacity(dep_cap);
             for _ in 0..dep_count {
-                extra_deps.push((RmClientHandle(r.read_u32()?), RmObjectHandle(r.read_u32()?)));
+                extra_deps.push((
+                    RmClientHandle(r.get_u32().map_err(bin_err)?),
+                    RmObjectHandle(r.get_u32().map_err(bin_err)?),
+                ));
             }
             entries.push(RmObjectSnapshotEntry {
                 client,
@@ -210,16 +214,17 @@ impl GpuSnapshotImage {
 
         // CUDA processes.
         let (proc_count, proc_cap) =
-            r.read_bounded_count(21, MAX_SNAPSHOT_RECORDS, "cuda_processes")?;
+            read_bounded_count(&mut r, MAX_SNAPSHOT_RECORDS, 21, "cuda_processes")?;
         let mut cuda_processes = Vec::with_capacity(proc_cap);
         for _ in 0..proc_count {
-            let tgid = r.read_u32()?;
-            let restore_thread_tid = r.read_opt_u32()?;
-            let opaque_driver_bytes = r.read_bytes()?;
-            let guest_ram_bytes = r.read_u64()?;
-            let (ext_count, ext_cap) = r.read_bounded_count(
-                GPU_EXTENT_REF_WIRE_LEN,
+            let tgid = r.get_u32().map_err(bin_err)?;
+            let restore_thread_tid = read_opt_u32(&mut r)?;
+            let opaque_driver_bytes = read_bytes(&mut r)?;
+            let guest_ram_bytes = r.get_u64().map_err(bin_err)?;
+            let (ext_count, ext_cap) = read_bounded_count(
+                &mut r,
                 MAX_SNAPSHOT_RECORDS,
+                GPU_EXTENT_REF_WIRE_LEN,
                 "artifact.custom_extents",
             )?;
             let mut custom_extents = Vec::with_capacity(ext_cap);
@@ -240,19 +245,20 @@ impl GpuSnapshotImage {
 
         // Pinned extents.
         let (pin_count, pin_cap) =
-            r.read_bounded_count(64, MAX_SNAPSHOT_RECORDS, "pinned_extents")?;
+            read_bounded_count(&mut r, MAX_SNAPSHOT_RECORDS, 64, "pinned_extents")?;
         let mut pinned_extents = Vec::with_capacity(pin_cap);
         for _ in 0..pin_count {
-            let pin_id = PinId(r.read_u64()?);
-            let owner_fd = BrokerFdId(r.read_u32()?);
-            let address_space = AddressSpaceId(r.read_u64()?);
-            let guest_range = GuestRange::new(r.read_u64()?, r.read_u64()?);
+            let pin_id = PinId(r.get_u64().map_err(bin_err)?);
+            let owner_fd = BrokerFdId(r.get_u32().map_err(bin_err)?);
+            let address_space = AddressSpaceId(r.get_u64().map_err(bin_err)?);
+            let guest_range =
+                GuestRange::new(r.get_u64().map_err(bin_err)?, r.get_u64().map_err(bin_err)?);
             let extent = ExtentRun {
-                region: RegionId(r.read_u64()?),
-                offset: r.read_u64()?,
-                len: r.read_u64()?,
+                region: RegionId(r.get_u64().map_err(bin_err)?),
+                offset: r.get_u64().map_err(bin_err)?,
+                len: r.get_u64().map_err(bin_err)?,
             };
-            let bytes = r.read_bytes()?;
+            let bytes = read_bytes(&mut r)?;
             if guest_range.end().is_none()
                 || guest_range.len != extent.len
                 || extent.offset.checked_add(extent.len).is_none()
@@ -273,9 +279,10 @@ impl GpuSnapshotImage {
         }
 
         // Custom storage extents.
-        let (custom_count, custom_cap) = r.read_bounded_count(
-            GPU_EXTENT_REF_WIRE_LEN,
+        let (custom_count, custom_cap) = read_bounded_count(
+            &mut r,
             MAX_SNAPSHOT_RECORDS,
+            GPU_EXTENT_REF_WIRE_LEN,
             "custom_storage_extents",
         )?;
         let mut custom_storage_extents = Vec::with_capacity(custom_cap);
@@ -283,12 +290,7 @@ impl GpuSnapshotImage {
             custom_storage_extents.push(decode_gpu_extent_ref(&mut r)?);
         }
 
-        if r.pos != r.buf.len() {
-            return Err(SnapshotError::CodecError(format!(
-                "trailing {} byte(s) in GPU snapshot",
-                r.buf.len() - r.pos
-            )));
-        }
+        r.finish_exact().map_err(bin_err)?;
 
         Ok(Self {
             hardware,
@@ -310,228 +312,174 @@ impl GpuSnapshotImage {
     }
 }
 
-fn write_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
+fn bin_err(e: BinError) -> SnapshotError {
+    SnapshotError::CodecError(e.to_string())
 }
 
-fn write_opt_u32(out: &mut Vec<u8>, v: Option<u32>) {
+fn read_bounded_count(
+    r: &mut BinReader<'_>,
+    max_count: usize,
+    min_entry_bytes: usize,
+    label: &str,
+) -> Result<(usize, usize), SnapshotError> {
+    let count = r.get_u32().map_err(bin_err)? as usize;
+    if count > max_count {
+        return Err(SnapshotError::CodecError(format!(
+            "{label} count {count} exceeds cap {max_count}"
+        )));
+    }
+    if min_entry_bytes > 0 {
+        let needed = count.checked_mul(min_entry_bytes).ok_or_else(|| {
+            SnapshotError::CodecError(format!("{label} count {count} overflows byte length"))
+        })?;
+        if needed > r.remaining() {
+            let max_possible = r.remaining() / min_entry_bytes;
+            return Err(SnapshotError::CodecError(format!(
+                "{label} count {count} exceeds remaining payload capacity ({max_possible})"
+            )));
+        }
+    }
+    Ok((count, count.min(1024)))
+}
+
+fn write_opt_u32(out: &mut BinWriter, v: Option<u32>) {
     match v {
         Some(x) => {
-            out.push(1);
-            write_u32(out, x);
+            out.put_u8(1);
+            out.put_u32(x);
         }
-        None => out.push(0),
+        None => out.put_u8(0),
     }
 }
 
-fn write_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+fn write_opt_u64(out: &mut BinWriter, v: Option<u64>) {
     match v {
         Some(x) => {
-            out.push(1);
-            out.extend_from_slice(&x.to_le_bytes());
+            out.put_u8(1);
+            out.put_u64(x);
         }
-        None => out.push(0),
+        None => out.put_u8(0),
     }
 }
 
-fn write_bytes(out: &mut Vec<u8>, b: &[u8]) {
-    write_u32(out, b.len() as u32);
-    out.extend_from_slice(b);
+fn write_bytes(out: &mut BinWriter, b: &[u8]) {
+    out.put_u32(b.len() as u32);
+    out.put_bytes(b);
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str) {
+fn write_str(out: &mut BinWriter, s: &str) {
     write_bytes(out, s.as_bytes());
 }
 
-fn write_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
+fn write_opt_str(out: &mut BinWriter, s: Option<&str>) {
     match s {
         Some(v) => {
-            out.push(1);
+            out.put_u8(1);
             write_str(out, v);
         }
-        None => out.push(0),
+        None => out.put_u8(0),
     }
 }
 
-fn encode_gpu_extent_ref(out: &mut Vec<u8>, ext: &GpuExtentRef) {
-    out.extend_from_slice(&ext.blob_id.to_bytes());
-    out.extend_from_slice(&ext.extent.region.0.to_le_bytes());
-    out.extend_from_slice(&ext.extent.offset.to_le_bytes());
-    out.extend_from_slice(&ext.extent.len.to_le_bytes());
-    out.extend_from_slice(ext.gpu_uuid.as_bytes());
-    write_u32(out, ext.tgid);
-    out.extend_from_slice(&ext.byte_len.to_le_bytes());
+fn read_opt_u32(r: &mut BinReader<'_>) -> Result<Option<u32>, SnapshotError> {
+    match r.get_u8().map_err(bin_err)? {
+        0 => Ok(None),
+        1 => Ok(Some(r.get_u32().map_err(bin_err)?)),
+        v => Err(SnapshotError::CodecError(format!("invalid option tag {v}"))),
+    }
 }
 
-fn encode_rm_kind(out: &mut Vec<u8>, kind: RmObjectKind) {
+fn read_opt_u64(r: &mut BinReader<'_>) -> Result<Option<u64>, SnapshotError> {
+    match r.get_u8().map_err(bin_err)? {
+        0 => Ok(None),
+        1 => Ok(Some(r.get_u64().map_err(bin_err)?)),
+        v => Err(SnapshotError::CodecError(format!("invalid option tag {v}"))),
+    }
+}
+
+fn read_bytes(r: &mut BinReader<'_>) -> Result<Vec<u8>, SnapshotError> {
+    let len = r.get_u32().map_err(bin_err)? as usize;
+    Ok(r.get_slice(len).map_err(bin_err)?.to_vec())
+}
+
+fn read_str(r: &mut BinReader<'_>) -> Result<String, SnapshotError> {
+    let bytes = read_bytes(r)?;
+    String::from_utf8(bytes).map_err(|_| SnapshotError::CodecError("invalid UTF-8 string".into()))
+}
+
+fn read_opt_str(r: &mut BinReader<'_>) -> Result<Option<String>, SnapshotError> {
+    match r.get_u8().map_err(bin_err)? {
+        0 => Ok(None),
+        1 => Ok(Some(read_str(r)?)),
+        v => Err(SnapshotError::CodecError(format!("invalid option tag {v}"))),
+    }
+}
+
+fn encode_gpu_extent_ref(out: &mut BinWriter, ext: &GpuExtentRef) {
+    out.put_bytes(&ext.blob_id.to_bytes());
+    out.put_u64(ext.extent.region.0);
+    out.put_u64(ext.extent.offset);
+    out.put_u64(ext.extent.len);
+    out.put_bytes(ext.gpu_uuid.as_bytes());
+    out.put_u32(ext.tgid);
+    out.put_u64(ext.byte_len);
+}
+
+fn encode_rm_kind(out: &mut BinWriter, kind: RmObjectKind) {
     match kind {
-        RmObjectKind::RootClient => out.push(0),
+        RmObjectKind::RootClient => out.put_u8(0),
         RmObjectKind::Device { virtual_gpu_index } => {
-            out.push(1);
-            write_u32(out, virtual_gpu_index);
+            out.put_u8(1);
+            out.put_u32(virtual_gpu_index);
         }
         RmObjectKind::SubDevice { virtual_gpu_index } => {
-            out.push(2);
-            write_u32(out, virtual_gpu_index);
+            out.put_u8(2);
+            out.put_u32(virtual_gpu_index);
         }
-        RmObjectKind::ComputeContext => out.push(3),
+        RmObjectKind::ComputeContext => out.put_u8(3),
         RmObjectKind::DeviceMemory { bytes } => {
-            out.push(4);
-            out.extend_from_slice(&bytes.to_le_bytes());
+            out.put_u8(4);
+            out.put_u64(bytes);
         }
         RmObjectKind::HostPinnedMemory { pin_id } => {
-            out.push(5);
-            out.extend_from_slice(&pin_id.0.to_le_bytes());
+            out.put_u8(5);
+            out.put_u64(pin_id.0);
         }
         RmObjectKind::UvmAllocation { bytes } => {
-            out.push(6);
-            out.extend_from_slice(&bytes.to_le_bytes());
+            out.put_u8(6);
+            out.put_u64(bytes);
         }
-        RmObjectKind::GraphicsContext => out.push(7),
-        RmObjectKind::VideoContext => out.push(8),
+        RmObjectKind::GraphicsContext => out.put_u8(7),
+        RmObjectKind::VideoContext => out.put_u8(8),
         RmObjectKind::MigPartitionRef { gi_id, ci_id } => {
-            out.push(9);
-            write_u32(out, gi_id);
-            write_u32(out, ci_id);
+            out.put_u8(9);
+            out.put_u32(gi_id);
+            out.put_u32(ci_id);
         }
-        RmObjectKind::ImexSession => out.push(10),
-        RmObjectKind::ShareableExportHandle => out.push(11),
-        RmObjectKind::MulticastObject => out.push(12),
+        RmObjectKind::ImexSession => out.put_u8(10),
+        RmObjectKind::ShareableExportHandle => out.put_u8(11),
+        RmObjectKind::MulticastObject => out.put_u8(12),
         RmObjectKind::EventOsDescriptor { broker_fd } => {
-            out.push(13);
-            write_u32(out, broker_fd.0);
+            out.put_u8(13);
+            out.put_u32(broker_fd.0);
         }
         RmObjectKind::MiscNonRestorable { class_id } => {
-            out.push(14);
-            write_u32(out, class_id);
+            out.put_u8(14);
+            out.put_u32(class_id);
         }
     }
 }
 
-struct ByteReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ByteReader<'a> {
-    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], SnapshotError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| SnapshotError::CodecError("length overflow".into()))?;
-        if end > self.buf.len() {
-            return Err(SnapshotError::CodecError(
-                "unexpected EOF in snapshot".into(),
-            ));
-        }
-        let s = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(s)
-    }
-
-    fn read_fixed<const N: usize>(&mut self) -> Result<[u8; N], SnapshotError> {
-        let s = self.read_slice(N)?;
-        Ok(s.try_into().unwrap())
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn read_bounded_count(
-        &mut self,
-        min_entry_bytes: usize,
-        max_count: usize,
-        field: &'static str,
-    ) -> Result<(usize, usize), SnapshotError> {
-        let count = self.read_u32()? as usize;
-        if count > max_count {
-            return Err(SnapshotError::CodecError(format!(
-                "{field} count {count} exceeds cap {max_count}"
-            )));
-        }
-        if let Some(max_possible) = self.remaining().checked_div(min_entry_bytes)
-            && count > max_possible
-        {
-            return Err(SnapshotError::CodecError(format!(
-                "{field} count {count} exceeds remaining payload capacity ({max_possible})"
-            )));
-        }
-        Ok((count, count.min(1024)))
-    }
-
-    fn read_bool(&mut self, field: &'static str) -> Result<bool, SnapshotError> {
-        match self.read_u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            v => Err(SnapshotError::CodecError(format!(
-                "invalid boolean byte {v} for {field}"
-            ))),
-        }
-    }
-
-    fn read_u8(&mut self) -> Result<u8, SnapshotError> {
-        Ok(self.read_fixed::<1>()?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, SnapshotError> {
-        Ok(u16::from_le_bytes(self.read_fixed::<2>()?))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, SnapshotError> {
-        Ok(u32::from_le_bytes(self.read_fixed::<4>()?))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, SnapshotError> {
-        Ok(u64::from_le_bytes(self.read_fixed::<8>()?))
-    }
-
-    fn read_opt_u32(&mut self) -> Result<Option<u32>, SnapshotError> {
-        match self.read_u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.read_u32()?)),
-            v => Err(SnapshotError::CodecError(format!("invalid option tag {v}"))),
-        }
-    }
-
-    fn read_opt_u64(&mut self) -> Result<Option<u64>, SnapshotError> {
-        match self.read_u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.read_u64()?)),
-            v => Err(SnapshotError::CodecError(format!("invalid option tag {v}"))),
-        }
-    }
-
-    fn read_bytes(&mut self) -> Result<Vec<u8>, SnapshotError> {
-        let len = self.read_u32()? as usize;
-        Ok(self.read_slice(len)?.to_vec())
-    }
-
-    fn read_str(&mut self) -> Result<String, SnapshotError> {
-        let bytes = self.read_bytes()?;
-        String::from_utf8(bytes)
-            .map_err(|_| SnapshotError::CodecError("invalid UTF-8 string".into()))
-    }
-
-    fn read_opt_str(&mut self) -> Result<Option<String>, SnapshotError> {
-        match self.read_u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.read_str()?)),
-            v => Err(SnapshotError::CodecError(format!("invalid option tag {v}"))),
-        }
-    }
-}
-
-fn decode_gpu_extent_ref(r: &mut ByteReader<'_>) -> Result<GpuExtentRef, SnapshotError> {
-    let blob_id = BlobId::from_bytes(r.read_fixed::<33>()?);
+fn decode_gpu_extent_ref(r: &mut BinReader<'_>) -> Result<GpuExtentRef, SnapshotError> {
+    let blob_id = BlobId::from_bytes(r.get_exact::<33>().map_err(bin_err)?);
     let extent = ExtentRun {
-        region: RegionId(r.read_u64()?),
-        offset: r.read_u64()?,
-        len: r.read_u64()?,
+        region: RegionId(r.get_u64().map_err(bin_err)?),
+        offset: r.get_u64().map_err(bin_err)?,
+        len: r.get_u64().map_err(bin_err)?,
     };
-    let gpu_uuid = GpuUuid(r.read_fixed::<16>()?);
-    let tgid = r.read_u32()?;
-    let byte_len = r.read_u64()?;
+    let gpu_uuid = GpuUuid(r.get_exact::<16>().map_err(bin_err)?);
+    let tgid = r.get_u32().map_err(bin_err)?;
+    let byte_len = r.get_u64().map_err(bin_err)?;
     Ok(GpuExtentRef {
         blob_id,
         extent,
@@ -541,42 +489,46 @@ fn decode_gpu_extent_ref(r: &mut ByteReader<'_>) -> Result<GpuExtentRef, Snapsho
     })
 }
 
-fn decode_rm_kind(r: &mut ByteReader<'_>) -> Result<RmObjectKind, SnapshotError> {
-    match r.read_u8()? {
+fn decode_rm_kind(r: &mut BinReader<'_>) -> Result<RmObjectKind, SnapshotError> {
+    match r.get_u8().map_err(bin_err)? {
         0 => Ok(RmObjectKind::RootClient),
         1 => Ok(RmObjectKind::Device {
-            virtual_gpu_index: r.read_u32()?,
+            virtual_gpu_index: r.get_u32().map_err(bin_err)?,
         }),
         2 => Ok(RmObjectKind::SubDevice {
-            virtual_gpu_index: r.read_u32()?,
+            virtual_gpu_index: r.get_u32().map_err(bin_err)?,
         }),
         3 => Ok(RmObjectKind::ComputeContext),
         4 => Ok(RmObjectKind::DeviceMemory {
-            bytes: r.read_u64()?,
+            bytes: r.get_u64().map_err(bin_err)?,
         }),
         5 => Ok(RmObjectKind::HostPinnedMemory {
-            pin_id: PinId(r.read_u64()?),
+            pin_id: PinId(r.get_u64().map_err(bin_err)?),
         }),
         6 => Ok(RmObjectKind::UvmAllocation {
-            bytes: r.read_u64()?,
+            bytes: r.get_u64().map_err(bin_err)?,
         }),
         7 => Ok(RmObjectKind::GraphicsContext),
         8 => Ok(RmObjectKind::VideoContext),
         9 => Ok(RmObjectKind::MigPartitionRef {
-            gi_id: r.read_u32()?,
-            ci_id: r.read_u32()?,
+            gi_id: r.get_u32().map_err(bin_err)?,
+            ci_id: r.get_u32().map_err(bin_err)?,
         }),
         10 => Ok(RmObjectKind::ImexSession),
         11 => Ok(RmObjectKind::ShareableExportHandle),
         12 => Ok(RmObjectKind::MulticastObject),
         13 => Ok(RmObjectKind::EventOsDescriptor {
-            broker_fd: BrokerFdId(r.read_u32()?),
+            broker_fd: BrokerFdId(r.get_u32().map_err(bin_err)?),
         }),
         14 => Ok(RmObjectKind::MiscNonRestorable {
-            class_id: r.read_u32()?,
+            class_id: r.get_u32().map_err(bin_err)?,
         }),
         tag => Err(SnapshotError::CodecError(format!(
             "unknown RmObjectKind tag {tag}"
         ))),
     }
 }
+
+#[cfg(test)]
+#[path = "wire_test.rs"]
+mod tests;

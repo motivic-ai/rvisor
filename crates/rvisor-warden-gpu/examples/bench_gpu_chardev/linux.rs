@@ -144,7 +144,7 @@ pub fn run() {
 
     let elf = compile_guest();
     let dir = TempDir::new("rvisor-gpu-chardev-bench");
-    let socket = dir.0.join("gpuio.sock");
+    let socket = dir.path().join("gpuio.sock");
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.arg("--broker-child")
         .args(broker_args(&socket, ARENA_BASE, ARENA_SIZE));

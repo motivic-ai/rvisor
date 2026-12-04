@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -65,22 +65,20 @@ pub fn platform_registry() -> Arc<BackingRegistry> {
     host_state().platform.registry()
 }
 
-/// Fresh `<tmp>/<prefix>-<pid>-<n>` directory removed on drop.
-pub struct TempDir(pub PathBuf);
+/// Fresh temporary directory removed on drop.
+pub struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     pub fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{prefix}-"))
+            .tempdir()
+            .expect("create temp dir");
         Self(dir)
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    pub fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -117,9 +115,9 @@ impl Drop for ChildGuard {
 /// Compile [`GUEST_SRC`] into a static musl x86-64 ELF.
 pub fn compile_guest() -> Vec<u8> {
     let tmp = TempDir::new("rvisor-gpu-chardev-guest");
-    let src = tmp.0.join("gpu_guest.rs");
-    let bin = tmp.0.join("gpu_guest");
-    let log = tmp.0.join("rustc.stderr");
+    let src = tmp.path().join("gpu_guest.rs");
+    let bin = tmp.path().join("gpu_guest");
+    let log = tmp.path().join("rustc.stderr");
     fs::write(&src, GUEST_SRC).expect("write guest source");
     let child = Command::new("rustc")
         .args([

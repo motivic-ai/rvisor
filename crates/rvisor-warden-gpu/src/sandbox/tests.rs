@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::driver_layer::{DriverLayerArch, MaterializeMode};
 use crate::dxg::WinLuid;
@@ -384,20 +383,8 @@ fn inconsistent_gpu_flags_are_refused() {
 
 #[test]
 fn validate_and_stage_driver_layer_wrappers() {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "rvisor-gpu-sandbox-layer-{}-{id}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(root.clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
 
     let Some(arch) = DriverLayerArch::host_default() else {
         return;
@@ -446,4 +433,34 @@ fn validate_and_stage_driver_layer_wrappers() {
         .join(arch.default_guest_lib_dir().trim_start_matches('/'))
         .join("libcuda.so.580.196.11");
     assert!(expected_lib.is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn abandon_closes_installed_dxg_connection() {
+    use std::sync::Arc;
+    use std::thread;
+
+    use rvisor_warden_gpuio::{BrokerConfig, BrokerError, BrokerServer};
+
+    use super::InstalledSandboxGpus;
+    use crate::broker_transport::GpuioBrokerTransport;
+    use crate::dxg::DxgProxy;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("broker.sock");
+    let server = BrokerServer::bind(BrokerConfig::new(&socket)).unwrap();
+    let shutdown = server.shutdown_handle();
+    let broker = thread::spawn(move || server.run());
+    let replies = GpuioBrokerTransport::attach_active(&socket).map(|transport| {
+        let installed =
+            InstalledSandboxGpus::from_dxg_for_test(Arc::new(DxgProxy::new(transport, vec![])));
+        let client = installed.dxg_proxy().unwrap().broker().client();
+        let before = client.ping(1);
+        installed.abandon_broker();
+        (before, client.ping(2))
+    });
+    shutdown.shutdown();
+    broker.join().unwrap().unwrap();
+    assert_eq!(replies.unwrap(), (Ok(1), Err(BrokerError::Closed)));
 }

@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
+use rvisor_common::bin::{BinError, BinReader, BinWriter};
 use rvisor_kernel_core::{ExtentRun, GuestRange, RegionId};
 
 use crate::abi::{DriverAbi, DriverSupportStatus, DriverVersion};
@@ -84,9 +85,9 @@ impl NvidiaUpgradeState {
     /// buffer suitable for transfer across a pipe or Unix domain socket between
     /// Warden A and Warden B.
     pub fn encode(&self) -> Result<Vec<u8>, PassthroughError> {
-        let mut enc = WireEncoder::default();
-        enc.bytes(UPGRADE_WIRE_MAGIC);
-        enc.u32(UPGRADE_WIRE_VERSION);
+        let mut enc = BinWriter::new();
+        enc.put_bytes(UPGRADE_WIRE_MAGIC);
+        enc.put_u32(UPGRADE_WIRE_VERSION);
 
         if self.assigned_gpus.len() > NV_MAX_DEVICES {
             return Err(invalid_upgrade(format!(
@@ -94,120 +95,148 @@ impl NvidiaUpgradeState {
                 self.assigned_gpus.len()
             )));
         }
-        enc.len(self.assigned_gpus.len(), NV_MAX_DEVICES, "assigned_gpus")?;
+        put_bounded_len(
+            &mut enc,
+            self.assigned_gpus.len(),
+            NV_MAX_DEVICES,
+            "assigned_gpus",
+        )?;
         for gpu in &self.assigned_gpus {
             encode_assigned_gpu(&mut enc, gpu)?;
         }
 
-        enc.u32(self.capabilities.0);
+        enc.put_u32(self.capabilities.0);
 
         match self.driver_abi {
-            None => enc.u8(0),
+            None => enc.put_u8(0),
             Some(abi) => {
-                enc.u8(1);
+                enc.put_u8(1);
                 let v = abi.version();
-                enc.u32(v.major);
-                enc.u32(v.minor);
-                enc.u32(v.patch);
-                enc.bool(abi.status() == DriverSupportStatus::Unqualified);
+                enc.put_u32(v.major);
+                enc.put_u32(v.minor);
+                enc.put_u32(v.patch);
+                enc.put_bool(abi.status() == DriverSupportStatus::Unqualified);
             }
         }
 
-        enc.len(self.open_fds.len(), MAX_UPGRADE_FDS, "open_fds")?;
+        put_bounded_len(&mut enc, self.open_fds.len(), MAX_UPGRADE_FDS, "open_fds")?;
         for fd in &self.open_fds {
             encode_passthrough_fd(&mut enc, fd);
         }
 
         encode_object_tree(&mut enc, &self.object_tree)?;
 
-        enc.bool(self.uvm_initialized_with_sharing);
+        enc.put_bool(self.uvm_initialized_with_sharing);
 
-        enc.len(
+        put_bounded_len(
+            &mut enc,
             self.uvm_sharing_added.len(),
             MAX_UPGRADE_FDS,
             "uvm_sharing_added",
         )?;
         for &gfd in &self.uvm_sharing_added {
-            enc.u32(gfd.0);
+            enc.put_u32(gfd.0);
         }
 
-        enc.len(
+        put_bounded_len(
+            &mut enc,
             self.device_instances.len(),
             NV_MAX_DEVICES,
             "device_instances",
         )?;
         for (&vidx, &inst) in &self.device_instances {
-            enc.u32(vidx);
-            enc.u32(inst);
+            enc.put_u32(vidx);
+            enc.put_u32(inst);
         }
 
-        enc.len(self.mmap_contexts.len(), MAX_UPGRADE_FDS, "mmap_contexts")?;
+        put_bounded_len(
+            &mut enc,
+            self.mmap_contexts.len(),
+            MAX_UPGRADE_FDS,
+            "mmap_contexts",
+        )?;
         for (&gfd, &len) in &self.mmap_contexts {
-            enc.u32(gfd.0);
-            enc.u64(len);
+            enc.put_u32(gfd.0);
+            enc.put_u64(len);
         }
 
-        enc.len(self.client_fds.len(), MAX_UPGRADE_OBJECTS, "client_fds")?;
+        put_bounded_len(
+            &mut enc,
+            self.client_fds.len(),
+            MAX_UPGRADE_OBJECTS,
+            "client_fds",
+        )?;
         for (&client, &bfd) in &self.client_fds {
-            enc.u32(client);
-            enc.u32(bfd.0);
+            enc.put_u32(client);
+            enc.put_u32(bfd.0);
         }
 
         encode_pinned_snapshot(&mut enc, &self.pinned_extents)?;
 
-        enc.len(self.os_desc_pins.len(), MAX_UPGRADE_PINS, "os_desc_pins")?;
+        put_bounded_len(
+            &mut enc,
+            self.os_desc_pins.len(),
+            MAX_UPGRADE_PINS,
+            "os_desc_pins",
+        )?;
         for entry in &self.os_desc_pins {
-            enc.u64(entry.pin_id.0);
-            enc.len(
+            enc.put_u64(entry.pin_id.0);
+            put_bounded_len(
+                &mut enc,
                 entry.extra_pin_ids.len(),
                 MAX_UPGRADE_PINS,
                 "os_desc extra_pin_ids",
             )?;
             for &extra in &entry.extra_pin_ids {
-                enc.u64(extra.0);
+                enc.put_u64(extra.0);
             }
-            enc.u64(entry.mapping.0);
-            enc.len(entry.owners.len(), MAX_UPGRADE_OWNERS, "os_desc owners")?;
+            enc.put_u64(entry.mapping.0);
+            put_bounded_len(
+                &mut enc,
+                entry.owners.len(),
+                MAX_UPGRADE_OWNERS,
+                "os_desc owners",
+            )?;
             for &(client, obj) in &entry.owners {
-                enc.u32(client);
-                enc.u32(obj);
+                enc.put_u32(client);
+                enc.put_u32(obj);
             }
         }
 
-        enc.str(&self.dev_dir, "dev_dir")?;
+        put_bounded_str(&mut enc, &self.dev_dir, "dev_dir")?;
 
-        Ok(enc.buf)
+        Ok(enc.into_vec())
     }
 
     /// Decodes a binary upgrade state produced by [`Self::encode`].
     pub fn decode(bytes: &[u8]) -> Result<Self, PassthroughError> {
-        let mut dec = WireDecoder::new(bytes);
-        let magic = dec.fixed::<8>()?;
+        let mut dec = BinReader::new(bytes);
+        let magic = dec.get_exact::<8>().map_err(bin_err)?;
         if &magic != UPGRADE_WIRE_MAGIC {
             return Err(invalid_upgrade("invalid upgrade state magic"));
         }
-        let version = dec.u32()?;
+        let version = dec.get_u32().map_err(bin_err)?;
         if version != UPGRADE_WIRE_VERSION {
             return Err(invalid_upgrade(format!(
                 "unsupported upgrade state wire version {version}"
             )));
         }
 
-        let gpu_count = dec.len(NV_MAX_DEVICES, 77, "assigned_gpus")?;
+        let gpu_count = get_bounded_len(&mut dec, NV_MAX_DEVICES, 77, "assigned_gpus")?;
         let mut assigned_gpus = Vec::with_capacity(gpu_count);
         for _ in 0..gpu_count {
             assigned_gpus.push(decode_assigned_gpu(&mut dec)?);
         }
 
-        let capabilities = CapabilityMask(dec.u32()?);
+        let capabilities = CapabilityMask(dec.get_u32().map_err(bin_err)?);
 
-        let driver_abi = match dec.u8()? {
+        let driver_abi = match dec.get_u8().map_err(bin_err)? {
             0 => None,
             1 => {
-                let major = dec.u32()?;
-                let minor = dec.u32()?;
-                let patch = dec.u32()?;
-                let allow_unqualified = dec.bool()?;
+                let major = dec.get_u32().map_err(bin_err)?;
+                let minor = dec.get_u32().map_err(bin_err)?;
+                let patch = dec.get_u32().map_err(bin_err)?;
+                let allow_unqualified = dec.get_bool().map_err(bin_err)?;
                 let abi = DriverAbi::for_version(
                     DriverVersion::new(major, minor, patch),
                     allow_unqualified,
@@ -220,7 +249,7 @@ impl NvidiaUpgradeState {
             }
         };
 
-        let fd_count = dec.len(MAX_UPGRADE_FDS, 23, "open_fds")?;
+        let fd_count = get_bounded_len(&mut dec, MAX_UPGRADE_FDS, 23, "open_fds")?;
         let mut open_fds = Vec::with_capacity(fd_count);
         for _ in 0..fd_count {
             open_fds.push(decode_passthrough_fd(&mut dec)?);
@@ -228,19 +257,19 @@ impl NvidiaUpgradeState {
 
         let object_tree = decode_object_tree(&mut dec)?;
 
-        let uvm_initialized_with_sharing = dec.bool()?;
+        let uvm_initialized_with_sharing = dec.get_bool().map_err(bin_err)?;
 
-        let sharing_count = dec.len(MAX_UPGRADE_FDS, 4, "uvm_sharing_added")?;
+        let sharing_count = get_bounded_len(&mut dec, MAX_UPGRADE_FDS, 4, "uvm_sharing_added")?;
         let mut uvm_sharing_added = Vec::with_capacity(sharing_count);
         for _ in 0..sharing_count {
-            uvm_sharing_added.push(GuestFd(dec.u32()?));
+            uvm_sharing_added.push(GuestFd(dec.get_u32().map_err(bin_err)?));
         }
 
-        let inst_count = dec.len(NV_MAX_DEVICES, 8, "device_instances")?;
+        let inst_count = get_bounded_len(&mut dec, NV_MAX_DEVICES, 8, "device_instances")?;
         let mut device_instances = BTreeMap::new();
         for _ in 0..inst_count {
-            let vidx = dec.u32()?;
-            let inst = dec.u32()?;
+            let vidx = dec.get_u32().map_err(bin_err)?;
+            let inst = dec.get_u32().map_err(bin_err)?;
             if device_instances.insert(vidx, inst).is_some() {
                 return Err(invalid_upgrade(format!(
                     "duplicate device_instances key {vidx}"
@@ -248,11 +277,11 @@ impl NvidiaUpgradeState {
             }
         }
 
-        let mmap_count = dec.len(MAX_UPGRADE_FDS, 12, "mmap_contexts")?;
+        let mmap_count = get_bounded_len(&mut dec, MAX_UPGRADE_FDS, 12, "mmap_contexts")?;
         let mut mmap_contexts = BTreeMap::new();
         for _ in 0..mmap_count {
-            let gfd = GuestFd(dec.u32()?);
-            let len = dec.u64()?;
+            let gfd = GuestFd(dec.get_u32().map_err(bin_err)?);
+            let len = dec.get_u64().map_err(bin_err)?;
             if mmap_contexts.insert(gfd, len).is_some() {
                 return Err(invalid_upgrade(format!(
                     "duplicate mmap_contexts guest_fd {}",
@@ -261,11 +290,11 @@ impl NvidiaUpgradeState {
             }
         }
 
-        let client_fd_count = dec.len(MAX_UPGRADE_OBJECTS, 8, "client_fds")?;
+        let client_fd_count = get_bounded_len(&mut dec, MAX_UPGRADE_OBJECTS, 8, "client_fds")?;
         let mut client_fds = BTreeMap::new();
         for _ in 0..client_fd_count {
-            let client = dec.u32()?;
-            let bfd = BrokerFdId(dec.u32()?);
+            let client = dec.get_u32().map_err(bin_err)?;
+            let bfd = BrokerFdId(dec.get_u32().map_err(bin_err)?);
             if client_fds.insert(client, bfd).is_some() {
                 return Err(invalid_upgrade(format!(
                     "duplicate client_fds key 0x{client:x}"
@@ -275,20 +304,24 @@ impl NvidiaUpgradeState {
 
         let pinned_extents = decode_pinned_snapshot(&mut dec)?;
 
-        let os_pin_count = dec.len(MAX_UPGRADE_PINS, 24, "os_desc_pins")?;
+        let os_pin_count = get_bounded_len(&mut dec, MAX_UPGRADE_PINS, 24, "os_desc_pins")?;
         let mut os_desc_pins = Vec::with_capacity(os_pin_count);
         for _ in 0..os_pin_count {
-            let pin_id = PinId(dec.u64()?);
-            let extra_count = dec.len(MAX_UPGRADE_PINS, 8, "os_desc extra_pin_ids")?;
+            let pin_id = PinId(dec.get_u64().map_err(bin_err)?);
+            let extra_count =
+                get_bounded_len(&mut dec, MAX_UPGRADE_PINS, 8, "os_desc extra_pin_ids")?;
             let mut extra_pin_ids = Vec::with_capacity(extra_count);
             for _ in 0..extra_count {
-                extra_pin_ids.push(PinId(dec.u64()?));
+                extra_pin_ids.push(PinId(dec.get_u64().map_err(bin_err)?));
             }
-            let mapping = TransientMapId(dec.u64()?);
-            let owner_count = dec.len(MAX_UPGRADE_OWNERS, 8, "os_desc owners")?;
+            let mapping = TransientMapId(dec.get_u64().map_err(bin_err)?);
+            let owner_count = get_bounded_len(&mut dec, MAX_UPGRADE_OWNERS, 8, "os_desc owners")?;
             let mut owners = Vec::with_capacity(owner_count);
             for _ in 0..owner_count {
-                owners.push((dec.u32()?, dec.u32()?));
+                owners.push((
+                    dec.get_u32().map_err(bin_err)?,
+                    dec.get_u32().map_err(bin_err)?,
+                ));
             }
             os_desc_pins.push(OsDescPinUpgradeEntry {
                 pin_id,
@@ -298,14 +331,9 @@ impl NvidiaUpgradeState {
             });
         }
 
-        let dev_dir = dec.string("dev_dir")?;
+        let dev_dir = get_bounded_str(&mut dec, "dev_dir")?;
 
-        if dec.remaining() != 0 {
-            return Err(invalid_upgrade(format!(
-                "trailing {} byte(s) in upgrade state",
-                dec.remaining()
-            )));
-        }
+        dec.finish_exact().map_err(bin_err)?;
 
         Ok(Self {
             assigned_gpus,
@@ -851,227 +879,146 @@ fn invalid_upgrade(msg: impl Into<String>) -> PassthroughError {
     PassthroughError::InvalidArgument(msg.into())
 }
 
+fn bin_err(e: BinError) -> PassthroughError {
+    invalid_upgrade(e.to_string())
+}
+
 // ---------------------------------------------------------------------------
-// Minimal zero-dependency wire encoder/decoder for NvidiaUpgradeState
+// Bounded wire helpers for NvidiaUpgradeState
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct WireEncoder {
-    buf: Vec<u8>,
+fn put_bounded_len(
+    enc: &mut BinWriter,
+    n: usize,
+    cap: usize,
+    label: &str,
+) -> Result<(), PassthroughError> {
+    if n > cap {
+        return Err(invalid_upgrade(format!(
+            "upgrade state {label} length {n} exceeds cap {cap}"
+        )));
+    }
+    let n32 = u32::try_from(n)
+        .map_err(|_| invalid_upgrade(format!("upgrade state {label} length overflows u32")))?;
+    enc.put_u32(n32);
+    Ok(())
 }
 
-impl WireEncoder {
-    fn u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
-    fn bool(&mut self, v: bool) {
-        self.u8(u8::from(v));
-    }
-
-    fn u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn bytes(&mut self, b: &[u8]) {
-        self.buf.extend_from_slice(b);
-    }
-
-    fn len(&mut self, n: usize, cap: usize, label: &str) -> Result<(), PassthroughError> {
-        if n > cap {
-            return Err(invalid_upgrade(format!(
-                "upgrade state {label} length {n} exceeds cap {cap}"
-            )));
-        }
-        let n32 = u32::try_from(n)
-            .map_err(|_| invalid_upgrade(format!("upgrade state {label} length overflows u32")))?;
-        self.u32(n32);
-        Ok(())
-    }
-
-    fn str(&mut self, s: &str, label: &str) -> Result<(), PassthroughError> {
-        self.len(s.len(), MAX_UPGRADE_STR_BYTES, label)?;
-        self.bytes(s.as_bytes());
-        Ok(())
-    }
+fn put_bounded_str(enc: &mut BinWriter, s: &str, label: &str) -> Result<(), PassthroughError> {
+    put_bounded_len(enc, s.len(), MAX_UPGRADE_STR_BYTES, label)?;
+    enc.put_bytes(s.as_bytes());
+    Ok(())
 }
 
-struct WireDecoder<'a> {
-    buf: &'a [u8],
-    pos: usize,
+fn get_bounded_len(
+    dec: &mut BinReader<'_>,
+    cap: usize,
+    min_item_bytes: usize,
+    label: &str,
+) -> Result<usize, PassthroughError> {
+    let n = dec.get_u32().map_err(bin_err)? as usize;
+    if n > cap {
+        return Err(invalid_upgrade(format!(
+            "upgrade state {label} length {n} exceeds cap {cap}"
+        )));
+    }
+    if n.checked_mul(min_item_bytes)
+        .is_none_or(|need| need > dec.remaining())
+    {
+        return Err(invalid_upgrade(format!(
+            "upgrade state {label} length {n} requires more than remaining {} byte(s)",
+            dec.remaining()
+        )));
+    }
+    Ok(n)
 }
 
-impl<'a> WireDecoder<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], PassthroughError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| invalid_upgrade("upgrade state offset overflow"))?;
-        if end > self.buf.len() {
-            return Err(invalid_upgrade("unexpected EOF decoding upgrade state"));
-        }
-        let out = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(out)
-    }
-
-    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], PassthroughError> {
-        let slice = self.take(N)?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
-        Ok(out)
-    }
-
-    fn u8(&mut self) -> Result<u8, PassthroughError> {
-        Ok(self.fixed::<1>()?[0])
-    }
-
-    fn bool(&mut self) -> Result<bool, PassthroughError> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            b => Err(invalid_upgrade(format!("invalid bool byte {b}"))),
-        }
-    }
-
-    fn u16(&mut self) -> Result<u16, PassthroughError> {
-        Ok(u16::from_le_bytes(self.fixed::<2>()?))
-    }
-
-    fn u32(&mut self) -> Result<u32, PassthroughError> {
-        Ok(u32::from_le_bytes(self.fixed::<4>()?))
-    }
-
-    fn u64(&mut self) -> Result<u64, PassthroughError> {
-        Ok(u64::from_le_bytes(self.fixed::<8>()?))
-    }
-
-    fn len(
-        &mut self,
-        cap: usize,
-        min_item_bytes: usize,
-        label: &str,
-    ) -> Result<usize, PassthroughError> {
-        let n = self.u32()? as usize;
-        if n > cap {
-            return Err(invalid_upgrade(format!(
-                "upgrade state {label} length {n} exceeds cap {cap}"
-            )));
-        }
-        if n.checked_mul(min_item_bytes)
-            .is_none_or(|need| need > self.remaining())
-        {
-            return Err(invalid_upgrade(format!(
-                "upgrade state {label} length {n} requires more than remaining {} byte(s)",
-                self.remaining()
-            )));
-        }
-        Ok(n)
-    }
-
-    fn string(&mut self, label: &str) -> Result<String, PassthroughError> {
-        let n = self.len(MAX_UPGRADE_STR_BYTES, 1, label)?;
-        let raw = self.take(n)?;
-        let s = std::str::from_utf8(raw)
-            .map_err(|_| invalid_upgrade(format!("non-UTF-8 string in {label}")))?;
-        Ok(s.to_owned())
-    }
+fn get_bounded_str(dec: &mut BinReader<'_>, label: &str) -> Result<String, PassthroughError> {
+    let n = get_bounded_len(dec, MAX_UPGRADE_STR_BYTES, 1, label)?;
+    let raw = dec.get_slice(n).map_err(bin_err)?;
+    let s = std::str::from_utf8(raw)
+        .map_err(|_| invalid_upgrade(format!("non-UTF-8 string in {label}")))?;
+    Ok(s.to_owned())
 }
 
-fn encode_assigned_gpu(enc: &mut WireEncoder, gpu: &AssignedGpu) -> Result<(), PassthroughError> {
-    enc.u32(gpu.virtual_index);
-    enc.u32(gpu.virtual_gpu_id);
-    enc.u32(gpu.host_minor);
-    enc.u32(gpu.host_gpu_id);
-    enc.u32(gpu.pci_domain);
-    enc.u8(gpu.pci_bus);
-    enc.u8(gpu.pci_slot);
-    enc.u8(gpu.pci_function);
-    enc.u16(gpu.pci_vendor_id);
-    enc.u16(gpu.pci_device_id);
-    enc.str(&gpu.model_name, "model_name")?;
-    enc.str(&gpu.driver_version, "driver_version")?;
-    enc.bytes(&gpu.host_uuid.0);
-    enc.u64(gpu.total_vram_bytes);
+fn encode_assigned_gpu(enc: &mut BinWriter, gpu: &AssignedGpu) -> Result<(), PassthroughError> {
+    enc.put_u32(gpu.virtual_index);
+    enc.put_u32(gpu.virtual_gpu_id);
+    enc.put_u32(gpu.host_minor);
+    enc.put_u32(gpu.host_gpu_id);
+    enc.put_u32(gpu.pci_domain);
+    enc.put_u8(gpu.pci_bus);
+    enc.put_u8(gpu.pci_slot);
+    enc.put_u8(gpu.pci_function);
+    enc.put_u16(gpu.pci_vendor_id);
+    enc.put_u16(gpu.pci_device_id);
+    put_bounded_str(enc, &gpu.model_name, "model_name")?;
+    put_bounded_str(enc, &gpu.driver_version, "driver_version")?;
+    enc.put_bytes(&gpu.host_uuid.0);
+    enc.put_u64(gpu.total_vram_bytes);
     match &gpu.mig_slice {
-        None => enc.u8(0),
+        None => enc.put_u8(0),
         Some(m) => {
-            enc.u8(1);
-            enc.u32(m.gi_id);
-            enc.u32(m.ci_id);
-            enc.u32(m.gi_cap_minor);
-            enc.u32(m.ci_cap_minor);
-            enc.str(&m.slice_profile, "slice_profile")?;
-            enc.bytes(&m.mig_uuid.0);
-            enc.u64(m.memory_bytes);
+            enc.put_u8(1);
+            enc.put_u32(m.gi_id);
+            enc.put_u32(m.ci_id);
+            enc.put_u32(m.gi_cap_minor);
+            enc.put_u32(m.ci_cap_minor);
+            put_bounded_str(enc, &m.slice_profile, "slice_profile")?;
+            enc.put_bytes(&m.mig_uuid.0);
+            enc.put_u64(m.memory_bytes);
         }
     }
-    enc.bytes(&gpu.guest_uuid.0);
+    enc.put_bytes(&gpu.guest_uuid.0);
     match gpu.guest_pci {
-        None => enc.u8(0),
+        None => enc.put_u8(0),
         Some(p) => {
-            enc.u8(1);
-            enc.u32(p.domain);
-            enc.u8(p.bus);
-            enc.u8(p.slot);
-            enc.u8(p.function);
+            enc.put_u8(1);
+            enc.put_u32(p.domain);
+            enc.put_u8(p.bus);
+            enc.put_u8(p.slot);
+            enc.put_u8(p.function);
         }
     }
     Ok(())
 }
 
-fn decode_assigned_gpu(dec: &mut WireDecoder<'_>) -> Result<AssignedGpu, PassthroughError> {
-    let virtual_index = dec.u32()?;
-    let virtual_gpu_id = dec.u32()?;
-    let host_minor = dec.u32()?;
-    let host_gpu_id = dec.u32()?;
-    let pci_domain = dec.u32()?;
-    let pci_bus = dec.u8()?;
-    let pci_slot = dec.u8()?;
-    let pci_function = dec.u8()?;
-    let pci_vendor_id = dec.u16()?;
-    let pci_device_id = dec.u16()?;
-    let model_name = dec.string("model_name")?;
-    let driver_version = dec.string("driver_version")?;
-    let host_uuid = GpuUuid(dec.fixed::<16>()?);
-    let total_vram_bytes = dec.u64()?;
-    let mig_slice = match dec.u8()? {
+fn decode_assigned_gpu(dec: &mut BinReader<'_>) -> Result<AssignedGpu, PassthroughError> {
+    let virtual_index = dec.get_u32().map_err(bin_err)?;
+    let virtual_gpu_id = dec.get_u32().map_err(bin_err)?;
+    let host_minor = dec.get_u32().map_err(bin_err)?;
+    let host_gpu_id = dec.get_u32().map_err(bin_err)?;
+    let pci_domain = dec.get_u32().map_err(bin_err)?;
+    let pci_bus = dec.get_u8().map_err(bin_err)?;
+    let pci_slot = dec.get_u8().map_err(bin_err)?;
+    let pci_function = dec.get_u8().map_err(bin_err)?;
+    let pci_vendor_id = dec.get_u16().map_err(bin_err)?;
+    let pci_device_id = dec.get_u16().map_err(bin_err)?;
+    let model_name = get_bounded_str(dec, "model_name")?;
+    let driver_version = get_bounded_str(dec, "driver_version")?;
+    let host_uuid = GpuUuid(dec.get_exact::<16>().map_err(bin_err)?);
+    let total_vram_bytes = dec.get_u64().map_err(bin_err)?;
+    let mig_slice = match dec.get_u8().map_err(bin_err)? {
         0 => None,
         1 => Some(MigSliceAssignment {
-            gi_id: dec.u32()?,
-            ci_id: dec.u32()?,
-            gi_cap_minor: dec.u32()?,
-            ci_cap_minor: dec.u32()?,
-            slice_profile: dec.string("slice_profile")?,
-            mig_uuid: GpuUuid(dec.fixed::<16>()?),
-            memory_bytes: dec.u64()?,
+            gi_id: dec.get_u32().map_err(bin_err)?,
+            ci_id: dec.get_u32().map_err(bin_err)?,
+            gi_cap_minor: dec.get_u32().map_err(bin_err)?,
+            ci_cap_minor: dec.get_u32().map_err(bin_err)?,
+            slice_profile: get_bounded_str(dec, "slice_profile")?,
+            mig_uuid: GpuUuid(dec.get_exact::<16>().map_err(bin_err)?),
+            memory_bytes: dec.get_u64().map_err(bin_err)?,
         }),
         tag => return Err(invalid_upgrade(format!("invalid mig_slice tag {tag}"))),
     };
-    let guest_uuid = GpuUuid(dec.fixed::<16>()?);
-    let guest_pci = match dec.u8()? {
+    let guest_uuid = GpuUuid(dec.get_exact::<16>().map_err(bin_err)?);
+    let guest_pci = match dec.get_u8().map_err(bin_err)? {
         0 => None,
         1 => Some(PciLocation {
-            domain: dec.u32()?,
-            bus: dec.u8()?,
-            slot: dec.u8()?,
-            function: dec.u8()?,
+            domain: dec.get_u32().map_err(bin_err)?,
+            bus: dec.get_u8().map_err(bin_err)?,
+            slot: dec.get_u8().map_err(bin_err)?,
+            function: dec.get_u8().map_err(bin_err)?,
         }),
         tag => return Err(invalid_upgrade(format!("invalid guest_pci tag {tag}"))),
     };
@@ -1096,59 +1043,59 @@ fn decode_assigned_gpu(dec: &mut WireDecoder<'_>) -> Result<AssignedGpu, Passthr
     })
 }
 
-fn encode_passthrough_fd(enc: &mut WireEncoder, fd: &PassthroughFd) {
-    enc.u32(fd.guest_fd.0);
-    enc.u32(fd.broker_fd.0);
+fn encode_passthrough_fd(enc: &mut BinWriter, fd: &PassthroughFd) {
+    enc.put_u32(fd.guest_fd.0);
+    enc.put_u32(fd.broker_fd.0);
     match fd.device_kind {
-        VirtualDeviceKind::NvidiaCtl => enc.u8(0),
+        VirtualDeviceKind::NvidiaCtl => enc.put_u8(0),
         VirtualDeviceKind::NvidiaGpu { virtual_minor } => {
-            enc.u8(1);
-            enc.u32(virtual_minor);
+            enc.put_u8(1);
+            enc.put_u32(virtual_minor);
         }
-        VirtualDeviceKind::NvidiaUvm => enc.u8(2),
+        VirtualDeviceKind::NvidiaUvm => enc.put_u8(2),
         VirtualDeviceKind::NvidiaCaps { cap_minor } => {
-            enc.u8(3);
-            enc.u32(cap_minor);
+            enc.put_u8(3);
+            enc.put_u32(cap_minor);
         }
         VirtualDeviceKind::Custom {
             kind_id,
             virtual_minor,
         } => {
-            enc.u8(4);
-            enc.u32(kind_id);
-            enc.u32(virtual_minor);
+            enc.put_u8(4);
+            enc.put_u32(kind_id);
+            enc.put_u32(virtual_minor);
         }
     }
-    enc.u32(fd.virtual_minor);
-    enc.u32(fd.capabilities.0);
-    enc.u32(fd.open_flags);
-    enc.bool(fd.non_savable);
-    enc.bool(fd.uvm_mappings_untracked);
+    enc.put_u32(fd.virtual_minor);
+    enc.put_u32(fd.capabilities.0);
+    enc.put_u32(fd.open_flags);
+    enc.put_bool(fd.non_savable);
+    enc.put_bool(fd.uvm_mappings_untracked);
 }
 
-fn decode_passthrough_fd(dec: &mut WireDecoder<'_>) -> Result<PassthroughFd, PassthroughError> {
-    let guest_fd = GuestFd(dec.u32()?);
-    let broker_fd = BrokerFdId(dec.u32()?);
-    let device_kind = match dec.u8()? {
+fn decode_passthrough_fd(dec: &mut BinReader<'_>) -> Result<PassthroughFd, PassthroughError> {
+    let guest_fd = GuestFd(dec.get_u32().map_err(bin_err)?);
+    let broker_fd = BrokerFdId(dec.get_u32().map_err(bin_err)?);
+    let device_kind = match dec.get_u8().map_err(bin_err)? {
         0 => VirtualDeviceKind::NvidiaCtl,
         1 => VirtualDeviceKind::NvidiaGpu {
-            virtual_minor: dec.u32()?,
+            virtual_minor: dec.get_u32().map_err(bin_err)?,
         },
         2 => VirtualDeviceKind::NvidiaUvm,
         3 => VirtualDeviceKind::NvidiaCaps {
-            cap_minor: dec.u32()?,
+            cap_minor: dec.get_u32().map_err(bin_err)?,
         },
         4 => VirtualDeviceKind::Custom {
-            kind_id: dec.u32()?,
-            virtual_minor: dec.u32()?,
+            kind_id: dec.get_u32().map_err(bin_err)?,
+            virtual_minor: dec.get_u32().map_err(bin_err)?,
         },
         tag => return Err(invalid_upgrade(format!("invalid device_kind tag {tag}"))),
     };
-    let virtual_minor = dec.u32()?;
-    let capabilities = CapabilityMask(dec.u32()?);
-    let open_flags = dec.u32()?;
-    let non_savable = dec.bool()?;
-    let uvm_mappings_untracked = dec.bool()?;
+    let virtual_minor = dec.get_u32().map_err(bin_err)?;
+    let capabilities = CapabilityMask(dec.get_u32().map_err(bin_err)?);
+    let open_flags = dec.get_u32().map_err(bin_err)?;
+    let non_savable = dec.get_bool().map_err(bin_err)?;
+    let uvm_mappings_untracked = dec.get_bool().map_err(bin_err)?;
     Ok(PassthroughFd {
         guest_fd,
         broker_fd,
@@ -1162,50 +1109,53 @@ fn decode_passthrough_fd(dec: &mut WireDecoder<'_>) -> Result<PassthroughFd, Pas
 }
 
 fn encode_object_tree(
-    enc: &mut WireEncoder,
+    enc: &mut BinWriter,
     snap: &RmObjectTreeSnapshot,
 ) -> Result<(), PassthroughError> {
-    enc.u64(snap.total_device_vram_bytes);
-    enc.u64(snap.total_uvm_bytes);
-    enc.len(snap.entries.len(), MAX_UPGRADE_OBJECTS, "object_tree")?;
+    enc.put_u64(snap.total_device_vram_bytes);
+    enc.put_u64(snap.total_uvm_bytes);
+    put_bounded_len(enc, snap.entries.len(), MAX_UPGRADE_OBJECTS, "object_tree")?;
     for e in &snap.entries {
-        enc.u32(e.client.0);
-        enc.u32(e.object.0);
+        enc.put_u32(e.client.0);
+        enc.put_u32(e.object.0);
         match e.parent {
-            None => enc.u8(0),
+            None => enc.put_u8(0),
             Some(p) => {
-                enc.u8(1);
-                enc.u32(p.0);
+                enc.put_u8(1);
+                enc.put_u32(p.0);
             }
         }
         encode_rm_kind(enc, e.kind);
-        enc.len(e.extra_deps.len(), MAX_UPGRADE_DEPS, "extra_deps")?;
+        put_bounded_len(enc, e.extra_deps.len(), MAX_UPGRADE_DEPS, "extra_deps")?;
         for &(dc, dobj) in &e.extra_deps {
-            enc.u32(dc.0);
-            enc.u32(dobj.0);
+            enc.put_u32(dc.0);
+            enc.put_u32(dobj.0);
         }
     }
     Ok(())
 }
 
-fn decode_object_tree(dec: &mut WireDecoder<'_>) -> Result<RmObjectTreeSnapshot, PassthroughError> {
-    let total_device_vram_bytes = dec.u64()?;
-    let total_uvm_bytes = dec.u64()?;
-    let count = dec.len(MAX_UPGRADE_OBJECTS, 14, "object_tree")?;
+fn decode_object_tree(dec: &mut BinReader<'_>) -> Result<RmObjectTreeSnapshot, PassthroughError> {
+    let total_device_vram_bytes = dec.get_u64().map_err(bin_err)?;
+    let total_uvm_bytes = dec.get_u64().map_err(bin_err)?;
+    let count = get_bounded_len(dec, MAX_UPGRADE_OBJECTS, 14, "object_tree")?;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
-        let client = RmClientHandle(dec.u32()?);
-        let object = RmObjectHandle(dec.u32()?);
-        let parent = match dec.u8()? {
+        let client = RmClientHandle(dec.get_u32().map_err(bin_err)?);
+        let object = RmObjectHandle(dec.get_u32().map_err(bin_err)?);
+        let parent = match dec.get_u8().map_err(bin_err)? {
             0 => None,
-            1 => Some(RmObjectHandle(dec.u32()?)),
+            1 => Some(RmObjectHandle(dec.get_u32().map_err(bin_err)?)),
             tag => return Err(invalid_upgrade(format!("invalid parent tag {tag}"))),
         };
         let kind = decode_rm_kind(dec)?;
-        let dep_count = dec.len(MAX_UPGRADE_DEPS, 8, "extra_deps")?;
+        let dep_count = get_bounded_len(dec, MAX_UPGRADE_DEPS, 8, "extra_deps")?;
         let mut extra_deps = Vec::with_capacity(dep_count);
         for _ in 0..dep_count {
-            extra_deps.push((RmClientHandle(dec.u32()?), RmObjectHandle(dec.u32()?)));
+            extra_deps.push((
+                RmClientHandle(dec.get_u32().map_err(bin_err)?),
+                RmObjectHandle(dec.get_u32().map_err(bin_err)?),
+            ));
         }
         entries.push(RmObjectSnapshotEntry {
             client,
@@ -1222,106 +1172,110 @@ fn decode_object_tree(dec: &mut WireDecoder<'_>) -> Result<RmObjectTreeSnapshot,
     })
 }
 
-fn encode_rm_kind(enc: &mut WireEncoder, kind: RmObjectKind) {
+fn encode_rm_kind(enc: &mut BinWriter, kind: RmObjectKind) {
     match kind {
-        RmObjectKind::RootClient => enc.u8(0),
+        RmObjectKind::RootClient => enc.put_u8(0),
         RmObjectKind::Device { virtual_gpu_index } => {
-            enc.u8(1);
-            enc.u32(virtual_gpu_index);
+            enc.put_u8(1);
+            enc.put_u32(virtual_gpu_index);
         }
         RmObjectKind::SubDevice { virtual_gpu_index } => {
-            enc.u8(2);
-            enc.u32(virtual_gpu_index);
+            enc.put_u8(2);
+            enc.put_u32(virtual_gpu_index);
         }
-        RmObjectKind::ComputeContext => enc.u8(3),
+        RmObjectKind::ComputeContext => enc.put_u8(3),
         RmObjectKind::DeviceMemory { bytes } => {
-            enc.u8(4);
-            enc.u64(bytes);
+            enc.put_u8(4);
+            enc.put_u64(bytes);
         }
         RmObjectKind::HostPinnedMemory { pin_id } => {
-            enc.u8(5);
-            enc.u64(pin_id.0);
+            enc.put_u8(5);
+            enc.put_u64(pin_id.0);
         }
         RmObjectKind::UvmAllocation { bytes } => {
-            enc.u8(6);
-            enc.u64(bytes);
+            enc.put_u8(6);
+            enc.put_u64(bytes);
         }
-        RmObjectKind::GraphicsContext => enc.u8(7),
-        RmObjectKind::VideoContext => enc.u8(8),
+        RmObjectKind::GraphicsContext => enc.put_u8(7),
+        RmObjectKind::VideoContext => enc.put_u8(8),
         RmObjectKind::MigPartitionRef { gi_id, ci_id } => {
-            enc.u8(9);
-            enc.u32(gi_id);
-            enc.u32(ci_id);
+            enc.put_u8(9);
+            enc.put_u32(gi_id);
+            enc.put_u32(ci_id);
         }
-        RmObjectKind::ImexSession => enc.u8(10),
-        RmObjectKind::ShareableExportHandle => enc.u8(11),
-        RmObjectKind::MulticastObject => enc.u8(12),
+        RmObjectKind::ImexSession => enc.put_u8(10),
+        RmObjectKind::ShareableExportHandle => enc.put_u8(11),
+        RmObjectKind::MulticastObject => enc.put_u8(12),
         RmObjectKind::EventOsDescriptor { broker_fd } => {
-            enc.u8(13);
-            enc.u32(broker_fd.0);
+            enc.put_u8(13);
+            enc.put_u32(broker_fd.0);
         }
         RmObjectKind::MiscNonRestorable { class_id } => {
-            enc.u8(14);
-            enc.u32(class_id);
+            enc.put_u8(14);
+            enc.put_u32(class_id);
         }
     }
 }
 
-fn decode_rm_kind(dec: &mut WireDecoder<'_>) -> Result<RmObjectKind, PassthroughError> {
-    match dec.u8()? {
+fn decode_rm_kind(dec: &mut BinReader<'_>) -> Result<RmObjectKind, PassthroughError> {
+    match dec.get_u8().map_err(bin_err)? {
         0 => Ok(RmObjectKind::RootClient),
         1 => Ok(RmObjectKind::Device {
-            virtual_gpu_index: dec.u32()?,
+            virtual_gpu_index: dec.get_u32().map_err(bin_err)?,
         }),
         2 => Ok(RmObjectKind::SubDevice {
-            virtual_gpu_index: dec.u32()?,
+            virtual_gpu_index: dec.get_u32().map_err(bin_err)?,
         }),
         3 => Ok(RmObjectKind::ComputeContext),
-        4 => Ok(RmObjectKind::DeviceMemory { bytes: dec.u64()? }),
-        5 => Ok(RmObjectKind::HostPinnedMemory {
-            pin_id: PinId(dec.u64()?),
+        4 => Ok(RmObjectKind::DeviceMemory {
+            bytes: dec.get_u64().map_err(bin_err)?,
         }),
-        6 => Ok(RmObjectKind::UvmAllocation { bytes: dec.u64()? }),
+        5 => Ok(RmObjectKind::HostPinnedMemory {
+            pin_id: PinId(dec.get_u64().map_err(bin_err)?),
+        }),
+        6 => Ok(RmObjectKind::UvmAllocation {
+            bytes: dec.get_u64().map_err(bin_err)?,
+        }),
         7 => Ok(RmObjectKind::GraphicsContext),
         8 => Ok(RmObjectKind::VideoContext),
         9 => Ok(RmObjectKind::MigPartitionRef {
-            gi_id: dec.u32()?,
-            ci_id: dec.u32()?,
+            gi_id: dec.get_u32().map_err(bin_err)?,
+            ci_id: dec.get_u32().map_err(bin_err)?,
         }),
         10 => Ok(RmObjectKind::ImexSession),
         11 => Ok(RmObjectKind::ShareableExportHandle),
         12 => Ok(RmObjectKind::MulticastObject),
         13 => Ok(RmObjectKind::EventOsDescriptor {
-            broker_fd: BrokerFdId(dec.u32()?),
+            broker_fd: BrokerFdId(dec.get_u32().map_err(bin_err)?),
         }),
         14 => Ok(RmObjectKind::MiscNonRestorable {
-            class_id: dec.u32()?,
+            class_id: dec.get_u32().map_err(bin_err)?,
         }),
         tag => Err(invalid_upgrade(format!("invalid RmObjectKind tag {tag}"))),
     }
 }
 
 fn encode_pinned_snapshot(
-    enc: &mut WireEncoder,
+    enc: &mut BinWriter,
     snap: &PinnedExtentSnapshot,
 ) -> Result<(), PassthroughError> {
-    enc.u64(snap.next_pin_id);
-    enc.len(snap.pins.len(), MAX_UPGRADE_PINS, "pinned_extents")?;
+    enc.put_u64(snap.next_pin_id);
+    put_bounded_len(enc, snap.pins.len(), MAX_UPGRADE_PINS, "pinned_extents")?;
     for p in &snap.pins {
-        enc.u64(p.id.0);
-        enc.u32(p.owner_fd.0);
-        enc.u64(p.address_space.0);
-        enc.u64(p.guest_range.start);
-        enc.u64(p.guest_range.len);
-        enc.u64(p.extent.region.0);
-        enc.u64(p.extent.offset);
-        enc.u64(p.extent.len);
+        enc.put_u64(p.id.0);
+        enc.put_u32(p.owner_fd.0);
+        enc.put_u64(p.address_space.0);
+        enc.put_u64(p.guest_range.start);
+        enc.put_u64(p.guest_range.len);
+        enc.put_u64(p.extent.region.0);
+        enc.put_u64(p.extent.offset);
+        enc.put_u64(p.extent.len);
         match p.rm_owner {
-            None => enc.u8(0),
+            None => enc.put_u8(0),
             Some((c, o)) => {
-                enc.u8(1);
-                enc.u32(c);
-                enc.u32(o);
+                enc.put_u8(1);
+                enc.put_u32(c);
+                enc.put_u32(o);
             }
         }
     }
@@ -1329,23 +1283,26 @@ fn encode_pinned_snapshot(
 }
 
 fn decode_pinned_snapshot(
-    dec: &mut WireDecoder<'_>,
+    dec: &mut BinReader<'_>,
 ) -> Result<PinnedExtentSnapshot, PassthroughError> {
-    let next_pin_id = dec.u64()?;
-    let count = dec.len(MAX_UPGRADE_PINS, 61, "pinned_extents")?;
+    let next_pin_id = dec.get_u64().map_err(bin_err)?;
+    let count = get_bounded_len(dec, MAX_UPGRADE_PINS, 61, "pinned_extents")?;
     let mut pins = Vec::with_capacity(count);
     for _ in 0..count {
-        let id = PinId(dec.u64()?);
-        let owner_fd = BrokerFdId(dec.u32()?);
-        let address_space = AddressSpaceId(dec.u64()?);
-        let guest_start = dec.u64()?;
-        let guest_len = dec.u64()?;
-        let region = RegionId(dec.u64()?);
-        let offset = dec.u64()?;
-        let ext_len = dec.u64()?;
-        let rm_owner = match dec.u8()? {
+        let id = PinId(dec.get_u64().map_err(bin_err)?);
+        let owner_fd = BrokerFdId(dec.get_u32().map_err(bin_err)?);
+        let address_space = AddressSpaceId(dec.get_u64().map_err(bin_err)?);
+        let guest_start = dec.get_u64().map_err(bin_err)?;
+        let guest_len = dec.get_u64().map_err(bin_err)?;
+        let region = RegionId(dec.get_u64().map_err(bin_err)?);
+        let offset = dec.get_u64().map_err(bin_err)?;
+        let ext_len = dec.get_u64().map_err(bin_err)?;
+        let rm_owner = match dec.get_u8().map_err(bin_err)? {
             0 => None,
-            1 => Some((dec.u32()?, dec.u32()?)),
+            1 => Some((
+                dec.get_u32().map_err(bin_err)?,
+                dec.get_u32().map_err(bin_err)?,
+            )),
             tag => return Err(invalid_upgrade(format!("invalid rm_owner tag {tag}"))),
         };
         pins.push(PinnedExtent {

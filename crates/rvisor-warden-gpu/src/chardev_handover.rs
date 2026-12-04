@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use rvisor_common::bin::{BinError, BinReader, BinWriter};
 use rvisor_kernel_fs::{FileOps, Filesystem, Vfs, makedev};
 use rvisor_kernel_table::RegisteredThread;
 
@@ -91,36 +92,36 @@ impl NvidiaChardevHandoverState {
             .map_err(|_| invalid_handover("proxy_state byte length overflows u32"))?;
 
         let total_len = 4 + 2 + 4 + self.open_lease_fds.len() * 4 + 4 + proxy_bytes.len();
-        let mut buf = Vec::with_capacity(total_len);
-        buf.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_MAGIC);
-        buf.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_VERSION.to_le_bytes());
-        buf.extend_from_slice(&lease_count.to_le_bytes());
+        let mut w = BinWriter::with_capacity(total_len);
+        w.put_bytes(&NVIDIA_CHARDEV_HANDOVER_MAGIC);
+        w.put_u16(NVIDIA_CHARDEV_HANDOVER_VERSION);
+        w.put_u32(lease_count);
         for &fd in &self.open_lease_fds {
-            buf.extend_from_slice(&fd.to_le_bytes());
+            w.put_u32(fd);
         }
-        buf.extend_from_slice(&proxy_len.to_le_bytes());
-        buf.extend_from_slice(&proxy_bytes);
-        Ok(buf)
+        w.put_u32(proxy_len);
+        w.put_bytes(&proxy_bytes);
+        Ok(w.into_vec())
     }
 
     /// Decodes and strictly validates a binary frame produced by [`Self::encode`].
     pub fn decode(bytes: &[u8]) -> Result<Self, PassthroughError> {
-        let mut cursor = bytes;
+        let bin_err = |e: BinError| invalid_handover(e.to_string());
+        let mut r = BinReader::new(bytes);
 
-        let magic = take_fixed::<4>(&mut cursor, "magic")?;
+        let magic = r.get_exact::<4>().map_err(bin_err)?;
         if magic != NVIDIA_CHARDEV_HANDOVER_MAGIC {
             return Err(invalid_handover("invalid chardev handover magic"));
         }
 
-        let version = u16::from_le_bytes(take_fixed::<2>(&mut cursor, "version")?);
+        let version = r.get_u16().map_err(bin_err)?;
         if version != NVIDIA_CHARDEV_HANDOVER_VERSION {
             return Err(invalid_handover(format!(
                 "unsupported chardev handover wire version {version}"
             )));
         }
 
-        let lease_count =
-            u32::from_le_bytes(take_fixed::<4>(&mut cursor, "open_lease_fds len")?) as usize;
+        let lease_count = r.get_u32().map_err(bin_err)? as usize;
         if lease_count > MAX_CHARDEV_HANDOVER_LEASE_FDS {
             return Err(invalid_handover(format!(
                 "open_lease_fds count {lease_count} exceeds limit {MAX_CHARDEV_HANDOVER_LEASE_FDS}"
@@ -129,38 +130,21 @@ impl NvidiaChardevHandoverState {
         let lease_bytes = lease_count
             .checked_mul(4)
             .ok_or_else(|| invalid_handover("open_lease_fds byte length overflow"))?;
-        if lease_bytes > cursor.len() {
+        if lease_bytes > r.remaining() {
             return Err(invalid_handover(format!(
                 "open_lease_fds count {lease_count} requires {lease_bytes} bytes, only {} remaining",
-                cursor.len()
+                r.remaining()
             )));
         }
         let mut open_lease_fds = Vec::with_capacity(lease_count);
         for _ in 0..lease_count {
-            let fd = u32::from_le_bytes(take_fixed::<4>(&mut cursor, "open_lease_fd")?);
-            open_lease_fds.push(fd);
+            open_lease_fds.push(r.get_u32().map_err(bin_err)?);
         }
 
-        let proxy_len =
-            u32::from_le_bytes(take_fixed::<4>(&mut cursor, "proxy_state len")?) as usize;
-        if proxy_len > MAX_CHARDEV_HANDOVER_PROXY_STATE_BYTES {
-            return Err(invalid_handover(format!(
-                "proxy_state length {proxy_len} exceeds limit {MAX_CHARDEV_HANDOVER_PROXY_STATE_BYTES}"
-            )));
-        }
-        if proxy_len > cursor.len() {
-            return Err(invalid_handover(format!(
-                "proxy_state length {proxy_len} exceeds {} remaining bytes",
-                cursor.len()
-            )));
-        }
-        let (proxy_bytes, rest) = cursor.split_at(proxy_len);
-        if !rest.is_empty() {
-            return Err(invalid_handover(format!(
-                "trailing {} byte(s) in chardev handover state",
-                rest.len()
-            )));
-        }
+        let proxy_bytes = r
+            .get_len_prefixed_u32(MAX_CHARDEV_HANDOVER_PROXY_STATE_BYTES)
+            .map_err(bin_err)?;
+        r.finish_exact().map_err(bin_err)?;
 
         let proxy_state = NvidiaUpgradeState::decode(proxy_bytes)?;
         let state = Self {
@@ -290,191 +274,10 @@ fn rollback_dev_nodes(thread: &RegisteredThread, dev: &Filesystem, names: &[Vec<
     }
 }
 
-fn take_fixed<const N: usize>(
-    cursor: &mut &[u8],
-    field: &str,
-) -> Result<[u8; N], PassthroughError> {
-    if cursor.len() < N {
-        return Err(invalid_handover(format!(
-            "unexpected EOF reading {field}: need {N} bytes, {} remaining",
-            cursor.len()
-        )));
-    }
-    let (head, tail) = cursor.split_at(N);
-    *cursor = tail;
-    let mut out = [0u8; N];
-    out.copy_from_slice(head);
-    Ok(out)
-}
-
 fn invalid_handover(msg: impl Into<String>) -> PassthroughError {
     PassthroughError::InvalidArgument(msg.into())
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use super::*;
-    use crate::object_tree::RmObjectTreeSnapshot;
-    use crate::passthrough::{
-        BrokerFdId, CapabilityMask, GuestFd, PassthroughFd, VirtualDeviceKind,
-    };
-    use crate::pinned::PinnedExtentSnapshot;
-
-    fn sample_proxy_state(guest_fds: &[u32]) -> NvidiaUpgradeState {
-        let open_fds = guest_fds
-            .iter()
-            .enumerate()
-            .map(|(idx, &gfd)| PassthroughFd {
-                guest_fd: GuestFd(gfd),
-                broker_fd: BrokerFdId((idx as u32) + 10),
-                device_kind: VirtualDeviceKind::NvidiaCtl,
-                virtual_minor: NVIDIA_CTL_MINOR,
-                open_flags: 2,
-                capabilities: CapabilityMask::DEFAULT_COMPUTE,
-                non_savable: false,
-                uvm_mappings_untracked: false,
-            })
-            .collect();
-        NvidiaUpgradeState {
-            assigned_gpus: Vec::new(),
-            capabilities: CapabilityMask::DEFAULT_COMPUTE,
-            driver_abi: None,
-            open_fds,
-            object_tree: RmObjectTreeSnapshot::default(),
-            uvm_initialized_with_sharing: false,
-            uvm_sharing_added: Vec::new(),
-            dev_dir: "/dev".to_string(),
-            device_instances: BTreeMap::new(),
-            mmap_contexts: BTreeMap::new(),
-            client_fds: BTreeMap::new(),
-            pinned_extents: PinnedExtentSnapshot::default(),
-            os_desc_pins: Vec::new(),
-        }
-    }
-
-    fn raw_frame(lease_fds: &[u32], proxy_bytes: &[u8]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_MAGIC);
-        buf.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_VERSION.to_le_bytes());
-        buf.extend_from_slice(&(lease_fds.len() as u32).to_le_bytes());
-        for &fd in lease_fds {
-            buf.extend_from_slice(&fd.to_le_bytes());
-        }
-        buf.extend_from_slice(&(proxy_bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(proxy_bytes);
-        buf
-    }
-
-    #[test]
-    fn codec_roundtrip_empty_and_populated_leases() {
-        let empty = NvidiaChardevHandoverState {
-            proxy_state: sample_proxy_state(&[]),
-            open_lease_fds: vec![],
-        };
-        let bytes = empty.encode().expect("encode empty");
-        let decoded = NvidiaChardevHandoverState::decode(&bytes).expect("decode empty");
-        assert_eq!(decoded, empty);
-
-        let populated = NvidiaChardevHandoverState {
-            proxy_state: sample_proxy_state(&[1, 3, 7]),
-            open_lease_fds: vec![1, 3, 7],
-        };
-        let bytes = populated.encode().expect("encode populated");
-        let decoded = NvidiaChardevHandoverState::decode(&bytes).expect("decode populated");
-        assert_eq!(decoded, populated);
-
-        // Subset of proxy open_fds is also valid (e.g. proxy-only internal fd).
-        let subset = NvidiaChardevHandoverState {
-            proxy_state: sample_proxy_state(&[1, 3, 7]),
-            open_lease_fds: vec![1, 7],
-        };
-        let bytes = subset.encode().expect("encode subset");
-        let decoded = NvidiaChardevHandoverState::decode(&bytes).expect("decode subset");
-        assert_eq!(decoded, subset);
-    }
-
-    #[test]
-    fn codec_rejects_corrupt_magic_bad_version_and_trailing_bytes() {
-        let state = NvidiaChardevHandoverState {
-            proxy_state: sample_proxy_state(&[1, 2]),
-            open_lease_fds: vec![1, 2],
-        };
-        let wire = state.encode().unwrap();
-
-        assert!(NvidiaChardevHandoverState::decode(&[]).is_err());
-        assert!(NvidiaChardevHandoverState::decode(&wire[..3]).is_err());
-
-        let mut bad_magic = wire.clone();
-        bad_magic[0] ^= 0xFF;
-        assert!(NvidiaChardevHandoverState::decode(&bad_magic).is_err());
-
-        let mut bad_ver = wire.clone();
-        bad_ver[4..6].copy_from_slice(&(NVIDIA_CHARDEV_HANDOVER_VERSION + 1).to_le_bytes());
-        assert!(NvidiaChardevHandoverState::decode(&bad_ver).is_err());
-
-        let mut trailing = wire.clone();
-        trailing.push(0x42);
-        assert!(NvidiaChardevHandoverState::decode(&trailing).is_err());
-
-        assert!(NvidiaChardevHandoverState::decode(&wire[..wire.len() - 1]).is_err());
-    }
-
-    #[test]
-    fn codec_rejects_unsorted_duplicate_and_unknown_lease_fds() {
-        let proxy_state = sample_proxy_state(&[1, 2, 5]);
-        let proxy_bytes = proxy_state.encode().unwrap();
-
-        // Unsorted
-        let unsorted = NvidiaChardevHandoverState {
-            proxy_state: proxy_state.clone(),
-            open_lease_fds: vec![5, 2],
-        };
-        assert!(unsorted.encode().is_err());
-        let wire = raw_frame(&[5, 2], &proxy_bytes);
-        assert!(NvidiaChardevHandoverState::decode(&wire).is_err());
-
-        // Duplicate
-        let duplicate = NvidiaChardevHandoverState {
-            proxy_state: proxy_state.clone(),
-            open_lease_fds: vec![2, 2],
-        };
-        assert!(duplicate.encode().is_err());
-        let wire = raw_frame(&[2, 2], &proxy_bytes);
-        assert!(NvidiaChardevHandoverState::decode(&wire).is_err());
-
-        // Unknown fd not in proxy_state.open_fds
-        let unknown = NvidiaChardevHandoverState {
-            proxy_state,
-            open_lease_fds: vec![1, 99],
-        };
-        assert!(unknown.encode().is_err());
-        let wire = raw_frame(&[1, 99], &proxy_bytes);
-        assert!(NvidiaChardevHandoverState::decode(&wire).is_err());
-    }
-
-    #[test]
-    fn codec_rejects_oversized_counts_without_oom() {
-        let mut huge_leases = Vec::new();
-        huge_leases.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_MAGIC);
-        huge_leases.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_VERSION.to_le_bytes());
-        huge_leases.extend_from_slice(&((MAX_CHARDEV_HANDOVER_LEASE_FDS as u32) + 1).to_le_bytes());
-        assert!(NvidiaChardevHandoverState::decode(&huge_leases).is_err());
-
-        let mut oom_leases = Vec::new();
-        oom_leases.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_MAGIC);
-        oom_leases.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_VERSION.to_le_bytes());
-        oom_leases.extend_from_slice(&10_000u32.to_le_bytes());
-        assert!(NvidiaChardevHandoverState::decode(&oom_leases).is_err());
-
-        let mut huge_proxy = Vec::new();
-        huge_proxy.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_MAGIC);
-        huge_proxy.extend_from_slice(&NVIDIA_CHARDEV_HANDOVER_VERSION.to_le_bytes());
-        huge_proxy.extend_from_slice(&0u32.to_le_bytes());
-        huge_proxy.extend_from_slice(
-            &((MAX_CHARDEV_HANDOVER_PROXY_STATE_BYTES as u32) + 1).to_le_bytes(),
-        );
-        assert!(NvidiaChardevHandoverState::decode(&huge_proxy).is_err());
-    }
-}
+#[path = "chardev_handover_test.rs"]
+mod tests;

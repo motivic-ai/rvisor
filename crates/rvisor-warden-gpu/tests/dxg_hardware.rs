@@ -18,8 +18,6 @@ mod real_rm;
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
-use std::fs;
-#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
 use std::mem::{align_of, offset_of, size_of};
 #[cfg(target_os = "linux")]
@@ -69,8 +67,6 @@ use rvisor_warden_gpu::passthrough::{
 use rvisor_warden_gpuio::WardenRole;
 
 #[cfg(target_os = "linux")]
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-#[cfg(target_os = "linux")]
 static ARENA_SLOT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates a unique page-aligned fixed arena base VA per test so parallel tests
@@ -83,31 +79,20 @@ fn next_test_arena_base() -> u64 {
 
 /// Fresh unique temporary directory cleaned up automatically on drop.
 #[cfg(target_os = "linux")]
-struct TempDir {
-    path: PathBuf,
-}
+struct TempDir(tempfile::TempDir);
 
 #[cfg(target_os = "linux")]
 impl TempDir {
     fn new(label: &str) -> Self {
-        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-gpu-dxg-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create unique test temp dir");
-        Self { path }
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rvisor-gpu-dxg-{label}-"))
+            .tempdir()
+            .expect("create unique test temp dir");
+        Self(dir)
     }
 
     fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        self.0.path().join(name)
     }
 }
 

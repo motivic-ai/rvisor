@@ -353,15 +353,9 @@ fn libcuda_driver_custom_storage_refusal_when_available() {
 fn cli_lock_classifies_non_timeout_vs_timeout_from_child_output_only() {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "rvisor-cuda-ckpt-cli-test-{}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
 
     // Script 1: fails with a non-timeout error even though `--timeout` is in argv.
     let eperm_script = dir.join("fake-eperm.sh");
@@ -413,8 +407,6 @@ fn cli_lock_classifies_non_timeout_vs_timeout_from_child_output_only() {
         .lock_process(1234, Duration::from_millis(500))
         .unwrap_err();
     assert_eq!(err, CudaDriverError::LockTimeout { tgid: 1234 });
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Live RTX / CUDA checkpoint test gated by `RVISOR_REQUIRE_CUDA_CHECKPOINT=1`

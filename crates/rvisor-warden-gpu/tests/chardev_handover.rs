@@ -69,7 +69,6 @@ const MEM_BASE: u64 = 0x10_0000;
 const A: u64 = MEM_BASE;
 const B: u64 = MEM_BASE + 0x1000;
 
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 static ARENA_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn next_arena_base() -> u64 {
@@ -81,27 +80,19 @@ const fn nv_iowr(nr: u32, size: usize) -> u64 {
     (3u64 << 30) | ((size as u64) << 16) | ((b'F' as u64) << 8) | (nr as u64)
 }
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-chardev-handover-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rvisor-chardev-handover-{tag}-"))
+            .tempdir()
+            .unwrap();
+        Self(dir)
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

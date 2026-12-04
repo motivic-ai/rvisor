@@ -1093,7 +1093,7 @@ fn upgrade_state_roundtrips_unqualified_driver_abi_and_none_abi() {
 
 #[cfg(target_os = "linux")]
 mod linux_broker {
-    use std::fs::{self, OpenOptions};
+    use std::fs::OpenOptions;
     use std::os::fd::OwnedFd;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1125,7 +1125,6 @@ mod linux_broker {
 
     use super::{A, B, MEM_BASE, MEM_LEN, PIN_VA, nv_iowr};
 
-    static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
     static ARENA_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn next_arena_base() -> u64 {
@@ -1133,26 +1132,18 @@ mod linux_broker {
         0x0000_2600_0000_0000u64 + idx * 0x0000_0010_0000_0000u64
     }
 
-    struct TempDir(PathBuf);
+    struct TempDir(tempfile::TempDir);
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!(
-                "rvisor-nv-upgrade-{tag}-{}-{n}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("rvisor-nv-upgrade-{tag}-"))
+                .tempdir()
+                .unwrap();
+            Self(dir)
         }
         fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path()
         }
     }
 
@@ -1340,14 +1331,11 @@ mod linux_broker {
         // accepts shmem/memfd-backed mappings just like real rvisor guest RAM, whereas
         // ext4-backed files are rejected by the kernel.
         let pin_len: u64 = 2 * 1024 * 1024;
-        let shm_dir_path = Path::new("/dev/shm").join(format!(
-            "rvisor-nv-upgrade-shm-{}-{}",
-            std::process::id(),
-            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&shm_dir_path).unwrap();
-        let _shm_guard = TempDir(shm_dir_path.clone());
-        let backing_path = shm_dir_path.join("os_desc_2m.bin");
+        let shm_dir = tempfile::Builder::new()
+            .prefix("rvisor-nv-upgrade-shm-")
+            .tempdir_in("/dev/shm")
+            .unwrap();
+        let backing_path = shm_dir.path().join("os_desc_2m.bin");
         let backing_file = OpenOptions::new()
             .read(true)
             .write(true)
