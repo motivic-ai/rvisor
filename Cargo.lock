@@ -1418,6 +1418,7 @@ dependencies = [
  "rvisor-kernel-platform",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
+ "tempfile",
 ]
 
 [[package]]

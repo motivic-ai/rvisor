@@ -21,11 +21,10 @@
 //! 5. Clean `close`, stdout pass marker `"RVISOR_LIVE_SOCKET_GUEST_PASS\n"`,
 //!    `TaskExit::GroupExited(0)`, and zero leaked `ExtentPool` frames.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::HashSet;
 use std::fs;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -128,26 +127,8 @@ impl FileOps for TestStdioFileOps {
 }
 
 // ============================================================================
-// RAII Guards for TempDir, Subprocess, NIC Pump Thread, and Guest Watchdog
+// RAII Guards for Subprocess, NIC Pump Thread, and Guest Watchdog
 // ============================================================================
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct ChildGuard(Option<Child>);
 
@@ -679,12 +660,15 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const u8) -> c_int {
 "#;
 
 fn compile_musl_socket_guest() -> Vec<u8> {
-    let tmp = TempDirGuard::new("rvisor-live-socket-guest");
-    let src_path = tmp.0.join("socket_guest.rs");
-    let bin_path = tmp.0.join("socket_guest");
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-live-socket-guest-")
+        .tempdir()
+        .expect("create temp dir");
+    let src_path = tmp.path().join("socket_guest.rs");
+    let bin_path = tmp.path().join("socket_guest");
     fs::write(&src_path, GUEST_SRC).expect("write guest source");
 
-    let stderr_path = tmp.0.join("rustc.stderr");
+    let stderr_path = tmp.path().join("rustc.stderr");
     let stderr_file = fs::File::create(&stderr_path).expect("create rustc stderr log");
     let child = Command::new("rustc")
         .args([

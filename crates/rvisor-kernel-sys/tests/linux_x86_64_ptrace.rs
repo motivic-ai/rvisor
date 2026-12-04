@@ -19,7 +19,7 @@
 //!    `gettid`, `getppid`, `getuid`, `getgid`, `geteuid`, `getegid`,
 //!    `clock_getres`, `sigaltstack`, and `writev`) on real `PtracePlatform`.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -154,21 +154,11 @@ fn load_x86_64_spinloop_fixture() -> Vec<u8> {
             .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", prebuilt.display()));
     }
 
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = TempDirGuard(std::env::temp_dir().join(format!(
-        "rvisor-sys-x86-64-spinloop-{}-{seq}",
-        std::process::id()
-    )));
-    fs::create_dir_all(&tmp_dir.0).expect("create temp dir for x86_64 fixture build");
-    let tmp_out = tmp_dir.0.join("spinloop");
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("rvisor-sys-x86-64-spinloop-")
+        .tempdir()
+        .expect("create temp dir for x86_64 fixture build");
+    let tmp_out = tmp_dir.path().join("spinloop");
 
     let status = std::process::Command::new("rustc")
         .current_dir(&workspace_root)

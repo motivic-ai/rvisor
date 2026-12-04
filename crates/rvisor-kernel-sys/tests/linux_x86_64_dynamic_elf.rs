@@ -8,7 +8,9 @@
 
 mod live_x86_64;
 
-use live_x86_64::{CLOCK_C, HELLO_C, Opts, TempDir, compile_c, host_state, ns_per_call, run_guest};
+use live_x86_64::{
+    CLOCK_C, HELLO_C, Opts, compile_c, host_state, ns_per_call, run_guest, temp_dir,
+};
 use rvisor_kernel_arch::x86_64::syscall as x86_sys;
 use rvisor_kernel_sys::TaskExit;
 
@@ -25,7 +27,7 @@ fn platform() -> Option<std::sync::Arc<rvisor_kernel_platform::SeccompTrapPlatfo
 #[test]
 fn live_musl_dynamic_hello_runs_through_ld_musl() {
     let Some(platform) = platform() else { return };
-    let dir = TempDir::new("rvisor-f5-musl");
+    let dir = temp_dir("rvisor-f5-musl");
     let Some(exe) = compile_c(&dir, "musl-gcc", "hello", HELLO_C) else {
         eprintln!("skipping: musl-gcc unavailable");
         return;
@@ -56,7 +58,7 @@ fn live_musl_dynamic_hello_runs_through_ld_musl() {
 #[test]
 fn live_glibc_dynamic_hello_runs_through_ld_linux() {
     let Some(platform) = platform() else { return };
-    let dir = TempDir::new("rvisor-f5-glibc");
+    let dir = temp_dir("rvisor-f5-glibc");
     let Some(exe) = compile_c(&dir, "gcc", "hello", HELLO_C) else {
         eprintln!("skipping: gcc unavailable");
         return;
@@ -93,7 +95,7 @@ fn live_glibc_dynamic_hello_runs_through_ld_linux() {
 #[test]
 fn live_vdso_removes_clock_gettime_traps() {
     let Some(platform) = platform() else { return };
-    let dir = TempDir::new("rvisor-f5-vdso");
+    let dir = temp_dir("rvisor-f5-vdso");
     let Some(exe) = compile_c(&dir, "musl-gcc", "clock", CLOCK_C) else {
         eprintln!("skipping: musl-gcc unavailable");
         return;

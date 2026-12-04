@@ -1,13 +1,14 @@
 //! `sched_getscheduler(2)` — query scheduling policy (every guest task runs under `SCHED_OTHER = 0`).
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_SCHED_GETSCHEDULER;
+use rvisor_kernel_arch::x86_64::syscall::SYS_SCHED_GETSCHEDULER as SYS_SCHED_GETSCHEDULER_X86_64;
 
-use crate::sys::_task::{ARM64_SYS_SCHED_GETSCHEDULER, X86_64_SYS_SCHED_GETSCHEDULER};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "sched_getscheduler";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_SCHED_GETSCHEDULER);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(X86_64_SYS_SCHED_GETSCHEDULER);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_SCHED_GETSCHEDULER as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_SCHED_GETSCHEDULER_X86_64 as usize);
 
 const SCHED_OTHER: u64 = 0;
 
