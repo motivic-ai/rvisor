@@ -3,6 +3,9 @@
 //! Unit, mock-HTTP, and live (`rvisor-infra-api`) integration tests for `/v1/workflows` CRUD,
 //! durable step-state runs, tenant isolation, and `/v1/internal/workflows` admin discovery.
 
+mod common;
+use common::parse_json;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};

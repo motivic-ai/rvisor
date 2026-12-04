@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,7 +19,7 @@ pub struct LocalGuest {
 }
 
 impl LocalGuest {
-    fn env_lines(&self) -> String {
+    pub(super) fn env_lines(&self) -> String {
         format!(
             "RVISOR_SPEC_DIGEST={}\nRVISOR_IMAGE_DIGEST={}\n",
             hex_encode(&self.spec_digest),
@@ -36,7 +37,7 @@ pub struct LocalShellGuest {
 }
 
 impl LocalShellGuest {
-    fn env_lines(&self) -> String {
+    pub(super) fn env_lines(&self) -> String {
         format!(
             "RVISOR_SHELL_SPEC_DIGEST={}\nRVISOR_UBUNTU_IMAGE_ID={}\n",
             hex_encode(&self.spec_digest),
@@ -146,10 +147,7 @@ pub(super) fn find_fixtures_dir(
 }
 
 /// Store every fixture in `fixtures_dir` plus its `ColdBootSpec` into `blob_dir`.
-pub(super) fn seed_fixture_blobs(
-    blob_dir: &Path,
-    fixtures_dir: &Path,
-) -> Result<LocalGuest, String> {
+pub fn seed_fixture_blobs(blob_dir: &Path, fixtures_dir: &Path) -> Result<LocalGuest, String> {
     let store = LocalDirStore::open(blob_dir)
         .map_err(|e| format!("failed to open blob dir `{}`: {e}", blob_dir.display()))?;
     let mut paths: Vec<PathBuf> = fs::read_dir(fixtures_dir)

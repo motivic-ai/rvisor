@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-mod common;
-use common::parse_json;
-
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

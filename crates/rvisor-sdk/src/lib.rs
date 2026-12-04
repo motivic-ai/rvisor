@@ -99,9 +99,9 @@ pub use workflows::{
     MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES,
     MAX_WORKFLOW_TIMEOUT_MS, OUTPUT_DIGEST_HEX_LEN, PatchWorkflowRequest,
     RecordWorkflowStepRequest, StartWorkflowRunRequest, WorkflowDefinition, WorkflowListResponse,
-    WorkflowRun, WorkflowRunListResponse, WorkflowStepCheckpointResponse, WorkflowStepRecord,
-    WorkflowStepStatus, validate_description, validate_entry_function, validate_idempotency_key,
-    validate_output_digest, validate_run_id, validate_step_error, validate_step_key,
-    validate_steps_spec, validate_workflow_name, validate_workflow_retries,
+    WorkflowRun, WorkflowRunListResponse, WorkflowRunStatus, WorkflowStepCheckpointResponse,
+    WorkflowStepRecord, WorkflowStepStatus, validate_description, validate_entry_function,
+    validate_idempotency_key, validate_output_digest, validate_run_id, validate_step_error,
+    validate_step_key, validate_steps_spec, validate_workflow_name, validate_workflow_retries,
     validate_workflow_timeout_ms,
 };

@@ -1,6 +1,8 @@
 use rvisor_sdk::{CreateCronTriggerRequest, CronTrigger, UpdateCronTriggerRequest};
 
-use super::args::{CliExit, EXIT_OK, GlobalOpts, next_value, parse_u64, try_consume_global};
+use super::args::{
+    CliExit, EXIT_OK, EXIT_USAGE, GlobalOpts, next_value, parse_u64, try_consume_global,
+};
 use super::help::print_subcommand_help;
 
 pub(crate) fn cmd_cron(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
@@ -116,6 +118,7 @@ pub(crate) fn cmd_cron(global: &mut GlobalOpts, args: &[String]) -> Result<i32, 
             let client = global.build_client()?;
             let list = if internal {
                 client
+                    .admin()
                     .list_internal_cron_triggers(tenant_id)
                     .map_err(CliExit::from_sdk)?
             } else {

@@ -854,14 +854,14 @@ fn strict_parsing_rejects_every_malformed_field() {
     pub_obj.insert("auth".into(), JsonValue::from("public"));
     pub_obj.insert("token".into(), JsonValue::Null);
     assert!(
-        TunnelInfo::from_json_str(&JsonValue::Object(pub_obj.clone().to_json_string()))
+        TunnelInfo::from_json_str(&JsonValue::Object(pub_obj.clone()).to_json_string())
             .unwrap()
             .token
             .is_none()
     );
     pub_obj.remove("token");
     assert!(
-        TunnelInfo::from_json_str(&JsonValue::Object(pub_obj.clone().to_json_string()))
+        TunnelInfo::from_json_str(&JsonValue::Object(pub_obj.clone()).to_json_string())
             .unwrap()
             .token
             .is_none()
@@ -1319,7 +1319,7 @@ fn malformed_tunnel_generation_conflict_current_is_rejected() {
         r#"{"generation":2}"#,
     ] {
         assert!(
-            TunnelGenerationCurrent::from_json_value(&parse_json(bad_json).unwrap()).is_err(),
+            TunnelGenerationCurrent::from_json_str(bad_json).is_err(),
             "expected error for {bad_json}"
         );
     }

@@ -13,8 +13,8 @@ use rvisor_sdk::{
 use crate::json::{JsonObject, JsonValue, parse_json};
 
 use super::args::{
-    CliExit, EXIT_OK, GlobalOpts, next_value, parse_f64, parse_u32, parse_u64, retry_unavailable,
-    try_consume_global,
+    CliExit, EXIT_ERROR, EXIT_OK, GlobalOpts, next_value, parse_f64, parse_u32, parse_u64,
+    retry_unavailable, try_consume_global,
 };
 use super::console;
 use super::duration::{parse_cpu_millis, parse_duration_ms, parse_size_mib};
@@ -50,6 +50,7 @@ pub(crate) fn cmd_sandbox(global: &mut GlobalOpts, args: &[String]) -> Result<i3
     }
 }
 
+#[derive(Default)]
 struct CreateConstraintFlags {
     any_set: bool,
     arch: Option<GuestArch>,

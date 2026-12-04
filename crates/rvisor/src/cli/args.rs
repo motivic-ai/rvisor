@@ -125,6 +125,7 @@ impl CliExit {
             | Error::TunnelConflict { .. }
             | Error::TunnelGenerationConflict { .. }
             | Error::TunnelNotTokenAuth { .. }
+            | Error::TunnelGone { .. }
             | Error::TunnelLimit { .. }
             | Error::Transport(_)
             | Error::Protocol(_)

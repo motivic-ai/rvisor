@@ -4,7 +4,7 @@ use rvisor_sdk::{
 };
 
 use super::args::{
-    CliExit, EXIT_OK, GlobalOpts, next_value, parse_u32, parse_u64, try_consume_global,
+    CliExit, EXIT_OK, EXIT_USAGE, GlobalOpts, next_value, parse_u32, parse_u64, try_consume_global,
 };
 use super::duration::{parse_cpu_millis, parse_duration_ms, parse_size_mib};
 use super::help::print_subcommand_help;
@@ -194,6 +194,7 @@ pub(crate) fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i
             let client = global.build_client()?;
             let list = if internal {
                 client
+                    .admin()
                     .list_internal_functions()
                     .map_err(CliExit::from_sdk)?
             } else {

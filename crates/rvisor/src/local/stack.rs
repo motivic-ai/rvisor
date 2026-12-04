@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::hex_encode;
+
 use crate::sim::{SimConfig, SimServer};
 
 use super::config::{EffectiveBackend, LocalMode, LocalUpOptions, MAX_LOCAL_WORKERS, WorkerKind};
 use super::fixtures::{
-    LocalGuest, LocalShellGuest, client_api_url, client_rpc_url, create_api_key_file_if_missing,
-    find_fixtures_dir, find_ubuntu_tarball, resolve_vivid_wiring, seed_fixture_blobs,
-    seed_ubuntu_shell_blob, write_ephemeral_key_file,
+    LocalGuest, LocalShellGuest, VividWorkerWiring, client_api_url, client_rpc_url,
+    create_api_key_file_if_missing, find_fixtures_dir, find_ubuntu_tarball, resolve_vivid_wiring,
+    seed_fixture_blobs, seed_ubuntu_shell_blob, write_ephemeral_key_file,
 };
 use super::health::{
     client_addr_for_bind, find_binary, find_workspace_root, wait_for_addr_or_stdout,
@@ -32,19 +34,19 @@ use super::spawn::{
 };
 
 pub struct LocalStack {
-    edge: Option<LocalEdge>,
+    pub(super) edge: Option<LocalEdge>,
     api_addr: SocketAddr,
-    api_url: String,
+    pub(super) api_url: String,
     rpc_addr: Option<SocketAddr>,
-    rpc_url: Option<String>,
+    pub(super) rpc_url: Option<String>,
     data_addr: Option<SocketAddr>,
-    data_url: Option<String>,
+    pub(super) data_url: Option<String>,
     data_socket: Option<PathBuf>,
-    data_worker_socket: Option<PathBuf>,
-    guest: Option<LocalGuest>,
-    shell_guest: Option<LocalShellGuest>,
-    vivid: Option<VividWorkerWiring>,
-    api_key_file: Option<PathBuf>,
+    pub(super) data_worker_socket: Option<PathBuf>,
+    pub(super) guest: Option<LocalGuest>,
+    pub(super) shell_guest: Option<LocalShellGuest>,
+    pub(super) vivid: Option<VividWorkerWiring>,
+    pub(super) api_key_file: Option<PathBuf>,
     /// The API's URL when it serves beyond loopback without a key.
     exposed_without_auth: Option<String>,
     backend: EffectiveBackend,
@@ -53,7 +55,7 @@ pub struct LocalStack {
     // Drop order is declaration order: stop worker/data-relay/api/scheduler/data children
     // before closing the data Unix socket bridge / unlinking the data-worker socket and
     // removing temp dirs.
-    children: Vec<ChildGuard>,
+    pub(super) children: Vec<ChildGuard>,
     _pid_file_guard: Option<PidFileGuard>,
     _data_bridge: Option<DataUnixBridge>,
     _data_worker_socket_guard: Option<UnixSocketPathGuard>,

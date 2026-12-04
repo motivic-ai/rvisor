@@ -1,3 +1,18 @@
+use std::fs;
+use std::io::{self, Read};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use rvisor_blob::{LocalDirStore, hex_encode};
+
+use super::fixtures::{
+    VIVID_KERNEL_NAME, client_api_url, client_rpc_url, write_ephemeral_key_file,
+};
+use super::process::{DRAIN_CHUNK_BYTES, MAX_UNIX_SOCKET_PATH_BYTES, TAIL_MAX_BYTES, drain_pipe};
+use super::spawn::{add_worker_edge, check_edge_capability, try_start_data_service};
 use super::*;
 
 /// Written by a child: a file this process wrote can still be open for writing in another

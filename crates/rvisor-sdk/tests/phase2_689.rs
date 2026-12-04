@@ -485,7 +485,7 @@ fn attach_ticket_json_serialization_and_validation() {
             ),
         }
     });
-    let client = Client::connect(srv.base_url()).unwrap();
+    let client = Client::connect(&srv.addr).unwrap();
     let req = AttachTicketRequest {
         kind: AttachKind::Exec,
         offset: 128,

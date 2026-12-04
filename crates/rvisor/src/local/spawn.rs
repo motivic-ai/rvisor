@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_blob::hex_encode;
+
 use crate::json::parse_json;
 
-use super::config::{EgressUplinkMode, LocalUpOptions, WorkerKind};
-use super::fixtures::VividWorkerWiring;
+use super::config::{EgressUplinkMode, LocalUpOptions};
+use super::fixtures::{LocalShellGuest, VividWorkerWiring};
 use super::health::{
     client_addr_for_bind, find_binary, wait_for_addr_or_stdout, write_file_atomic,
 };
@@ -188,7 +190,7 @@ pub(super) fn add_worker_edge(cmd: &mut Command, tunnel: SocketAddr) {
 }
 
 impl RealParts {
-    fn rpc_url(&self) -> Option<String> {
+    pub(super) fn rpc_url(&self) -> Option<String> {
         self.rpc_addr.map(|a| format!("rvrp://{a}"))
     }
 }
@@ -201,14 +203,14 @@ pub(super) struct LocalEdge {
 }
 
 impl LocalEdge {
-    fn summary(&self) -> String {
+    pub(super) fn summary(&self) -> String {
         format!(
             "edge listen={} service_id={} tun={}\n",
             self.listen, self.service_id, self.device
         )
     }
 
-    fn env_lines(&self) -> String {
+    pub(super) fn env_lines(&self) -> String {
         format!(
             "RVISOR_EDGE_URL=http://{}\nRVISOR_EDGE_SERVICE_ID={}\nRVISOR_EDGE_TUN={}\n",
             self.listen, self.service_id, self.device

@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -13,6 +13,7 @@ use crate::json::JsonValue;
 
 use super::config::{DEV_DOCKER_IMAGE, WorkerKind};
 use super::health::write_file_atomic;
+use super::stack::LocalStack;
 
 pub struct TempDirGuard {
     pub(super) path: PathBuf,
@@ -52,7 +53,7 @@ impl Drop for TempDirGuard {
 /// RAII child process guard. On Unix the child leads its own process group, and [`Drop`]
 /// kills that group (so a worker's wardens go with it) before reaping the tracked PID.
 pub struct ChildGuard {
-    finish_on_term: bool,
+    pub(super) finish_on_term: bool,
     pub(super) label: String,
     child: Option<Child>,
     _stdin: Option<std::process::ChildStdin>,
@@ -94,7 +95,7 @@ impl ChildGuard {
         Self::spawn_with_logs(cmd, label, logs, keep_stdin_open)
     }
 
-    fn spawn_with_logs(
+    pub(super) fn spawn_with_logs(
         cmd: &mut Command,
         label: String,
         logs: Option<(fs::File, fs::File)>,
@@ -160,7 +161,7 @@ impl ChildGuard {
     }
 
     #[cfg(unix)]
-    fn running_null_worker(&mut self) -> Option<&Child> {
+    pub(super) fn running_null_worker(&mut self) -> Option<&Child> {
         if !self.finish_on_term {
             return None;
         }
@@ -289,7 +290,7 @@ impl Drop for DockerCidGuard {
     }
 }
 
-pub(super) struct PidFileGuard(PathBuf);
+pub(super) struct PidFileGuard(pub(super) PathBuf);
 
 impl Drop for PidFileGuard {
     fn drop(&mut self) {
@@ -401,9 +402,7 @@ pub fn install_termination_flag() -> Arc<AtomicBool> {
     flag
 }
 
-/// Running local stack handle. Dropping this handle reaps every child PID and cleans up
-
-pub(super) fn format_env_file(stack: &LocalStack, api_key: Option<&str>) -> String {
+pub fn format_env_file(stack: &LocalStack, api_key: Option<&str>) -> String {
     let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
     if let Some(ref rpc_url) = stack.rpc_url {
         content.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
@@ -456,7 +455,7 @@ pub(super) struct UnixSocketPathGuard {
 }
 
 impl UnixSocketPathGuard {
-    fn allocate(
+    pub(super) fn allocate(
         state_dir: &Path,
         filename: &str,
         fallback_prefix: &str,
@@ -478,7 +477,7 @@ impl UnixSocketPathGuard {
         })
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -515,7 +514,7 @@ pub(super) struct DataUnixBridge {
 
 #[cfg(unix)]
 impl DataUnixBridge {
-    fn start(state_dir: &Path, upstream_addr: SocketAddr) -> Result<Self, String> {
+    pub(super) fn start(state_dir: &Path, upstream_addr: SocketAddr) -> Result<Self, String> {
         use std::collections::HashMap;
         use std::net::{Shutdown, TcpStream};
         use std::os::unix::fs::PermissionsExt;
@@ -648,7 +647,7 @@ impl DataUnixBridge {
         })
     }
 
-    fn socket_path(&self) -> &Path {
+    pub(super) fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 }

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::dashboard::{
@@ -11,7 +12,7 @@ use crate::local::{
 };
 
 use super::args::{
-    CliExit, EXIT_OK, GlobalOpts, next_value, parse_local_workers, parse_u32, parse_u64,
+    CliExit, EXIT_OK, EXIT_USAGE, GlobalOpts, next_value, parse_local_workers, parse_u32, parse_u64,
 };
 use super::duration::parse_duration;
 use super::help::print_subcommand_help;
@@ -72,11 +73,11 @@ pub(crate) fn parse_local_opts(
             }
             "--workers" => {
                 let raw = next_value(args, &mut i, "--workers")?;
-                opts.workers = parse_local_workers(&raw)?;
+                opts.workers = parse_local_workers(&raw, "--workers")?;
             }
             arg if arg.starts_with("--workers=") => {
                 let raw = &arg["--workers=".len()..];
-                opts.workers = parse_local_workers(raw)?;
+                opts.workers = parse_local_workers(raw, "--workers")?;
             }
             "--bind-host" => {
                 let raw = next_value(args, &mut i, "--bind-host")?;
@@ -340,7 +341,7 @@ pub(crate) struct DashboardCliOpts {
     quiet: bool,
 }
 
-fn parse_dashboard_args_with_env<F>(
+pub(super) fn parse_dashboard_args_with_env<F>(
     global: &mut GlobalOpts,
     args: &[String],
     mut get_var: F,

@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_sdk::json::parse_json;
 use rvisor_sdk::registry::{
     BuildEntry, BuildListResponse, ClearBaseImageResponse, CreateFamilyResponse,
     DeleteBuildResponse, DeleteProfileResponse, DeleteSnapshotResponse, DeleteTemplateResponse,

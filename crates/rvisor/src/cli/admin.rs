@@ -6,8 +6,8 @@ use rvisor_sdk::{
 use crate::json::{JsonObject, JsonValue, parse_json};
 
 use super::args::{
-    CliExit, EXIT_OK, GlobalOpts, next_value, parse_single_str_arg, parse_single_u64_arg,
-    parse_u64, try_consume_global,
+    CliExit, EXIT_OK, EXIT_USAGE, GlobalOpts, next_value, parse_single_str_arg,
+    parse_single_u64_arg, parse_u64, try_consume_global,
 };
 use super::help::print_subcommand_help;
 
