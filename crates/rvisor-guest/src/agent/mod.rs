@@ -199,6 +199,7 @@ where
         .min(MAX_FRAME_PAYLOAD_LEN as usize);
     let active = Arc::new(ActiveExecs::new());
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let active_streams = AtomicUsize::new(0);
     let managed = Arc::new(ManagedExecManager::new(
         config.max_concurrent_execs,
         Arc::clone(&in_flight),
@@ -218,6 +219,7 @@ where
             config: &config,
             writer: &writer,
             manager: &managed,
+            active_streams: &active_streams,
             scope,
         };
         let outcome = loop {
@@ -314,10 +316,12 @@ where
                     operation_id,
                     timeout_ms,
                 } => {
-                    // An exec's slot is freed after its result is written, so none in flight
-                    // means nothing of theirs is still on its way to the host.
+                    // Both running exec slots and active stream pumps are tracked until their last
+                    // frame is written, so zero in both means nothing is still on its way to the host.
                     let refusal = if in_flight.load(Ordering::Acquire) > 0 {
                         Some("an exec is running".to_owned())
+                    } else if active_streams.load(Ordering::Acquire) > 0 {
+                        Some("an exec stream is active".to_owned())
                     } else {
                         let (done, flushed) = mpsc::channel();
                         thread::Builder::new()

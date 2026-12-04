@@ -4,6 +4,7 @@ mod manager;
 mod output_ring;
 
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use rvisor_protocol::{FrameHeader, WardenControlMessage as Msg, WardenExecStart};
@@ -11,13 +12,14 @@ use rvisor_protocol::{FrameHeader, WardenControlMessage as Msg, WardenExecStart}
 pub(super) use manager::ManagedExecManager;
 use manager::{ERRNO_EAGAIN, ExecStreamReceiver};
 
-use super::{AgentConfig, AgentError, FrameWriter};
+use super::{AgentConfig, AgentError, FrameWriter, SlotGuard};
 
 /// Scoped dispatch context for managed `ExecHandle` control frames inside [`super::serve_on`].
 pub(super) struct ExecDispatch<'scope, 'env, W> {
     pub(super) config: &'scope AgentConfig,
     pub(super) writer: &'scope FrameWriter<W>,
     pub(super) manager: &'scope ManagedExecManager,
+    pub(super) active_streams: &'scope AtomicUsize,
     pub(super) scope: &'scope thread::Scope<'scope, 'env>,
 }
 
@@ -131,11 +133,14 @@ impl<'scope, W: Write + Send> ExecDispatch<'scope, '_, W> {
     ) -> Result<(), AgentError> {
         reap_finished(handles);
         let writer = self.writer;
+        let active_streams = self.active_streams;
         let reply_ver = hdr.version;
         let corr_id = hdr.correlation_id;
+        active_streams.fetch_add(1, Ordering::AcqRel);
         match thread::Builder::new()
             .name(format!("vivid-exec-sub-{exec_id}-{corr_id}"))
             .spawn_scoped(self.scope, move || {
+                let _stream_guard = SlotGuard(active_streams);
                 while let Some(ev) = rx.recv() {
                     let frame = Msg::ExecStreamEvent(ev);
                     if writer
@@ -150,11 +155,14 @@ impl<'scope, W: Write + Send> ExecDispatch<'scope, '_, W> {
                 handles.push(h);
                 Ok(())
             }
-            Err(_) => self.writer.send_error(
-                corr_id,
-                ERRNO_EAGAIN,
-                "could not start exec stream pump".into(),
-            ),
+            Err(_) => {
+                active_streams.fetch_sub(1, Ordering::Release);
+                self.writer.send_error(
+                    corr_id,
+                    ERRNO_EAGAIN,
+                    "could not start exec stream pump".into(),
+                )
+            }
         }
     }
 }

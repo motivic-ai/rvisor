@@ -822,8 +822,8 @@ impl CompletionGuard {
     fn complete(mut self, state: WardenExecState) {
         self.completed = true;
         self.inner.mark_completed(self.exec_id);
-        drop(self.slot.take());
         self.session.finish(state);
+        drop(self.slot.take());
     }
 }
 
@@ -831,11 +831,11 @@ impl Drop for CompletionGuard {
     fn drop(&mut self) {
         if !self.completed {
             self.inner.mark_completed(self.exec_id);
-            drop(self.slot.take());
             self.session.finish(failed_state(
                 ERRNO_EIO,
                 "sandbox exec: background pump terminated unexpectedly",
             ));
+            drop(self.slot.take());
         }
     }
 }
