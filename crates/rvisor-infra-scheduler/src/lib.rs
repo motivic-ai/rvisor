@@ -18,6 +18,7 @@
 
 pub mod admission_policy;
 pub mod batch;
+pub mod billing;
 pub mod blackout;
 pub mod bursting;
 pub mod constraint_hooks;
@@ -48,6 +49,12 @@ pub use batch::{
     DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL, DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom,
     MAX_BATCH_DEFER_MS, batch_promote_at, discover_membership_shard_count,
     discover_membership_shard_count_with_mtls, effective_batch_room_shards,
+};
+pub use billing::{
+    ActiveBilledJob, BillingRateCard, DEFAULT_QUOTA_GRACE_MS, DataClientQuotaBackend,
+    HeartbeatBillingReport, InMemoryQuotaBackend, PreemptionAction, QUOTA_EXHAUSTED_REASON,
+    QuotaAdmissionDenied, QuotaBillingConfig, QuotaBillingEnforcer, QuotaDebitBackend,
+    QuotaDebitError, compute_heartbeat_debit, heartbeat_debit_id, tenant_account_key,
 };
 pub use blackout::{
     BlackoutAction, BlackoutConfigError, BlackoutHoldReason, BlackoutJobSpec, BlackoutPlan,

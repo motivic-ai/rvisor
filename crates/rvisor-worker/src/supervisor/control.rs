@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{BlobId, ExitReason, ExitRecord, PROTOCOL_VERSION, is_supported_version};
+use rvisor_protocol::{
+    BlobId, ExitReason, ExitRecord, PROTOCOL_VERSION, WardenMaintenanceNotice, is_supported_version,
+};
 use rvisor_warden_control::{
     WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenTerminate,
 };
@@ -23,6 +25,14 @@ use super::{
 pub enum TerminateDelivery {
     Delivered,
     AlreadyGone,
+}
+
+/// Result of routing a [`WardenMaintenanceNotice`] to a sandbox's [`SandboxControl`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MaintenanceDelivery {
+    Delivered,
+    AlreadyGone,
+    Failed,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -81,6 +91,7 @@ pub struct SandboxControl {
     inner: Mutex<SandboxControlInner>,
     changed: Condvar,
     renew_acks: AtomicU64,
+    maintenance_acks: AtomicU64,
     force_fence_killed: AtomicBool,
     ready: AtomicBool,
     next_corr_id: AtomicU64,
@@ -109,6 +120,7 @@ impl SandboxControl {
             inner: Mutex::new(SandboxControlInner::default()),
             changed: Condvar::new(),
             renew_acks: AtomicU64::new(0),
+            maintenance_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
@@ -131,6 +143,7 @@ impl SandboxControl {
             }),
             changed: Condvar::new(),
             renew_acks: AtomicU64::new(0),
+            maintenance_acks: AtomicU64::new(0),
             force_fence_killed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             next_corr_id: AtomicU64::new(10),
@@ -323,6 +336,29 @@ impl SandboxControl {
         } else {
             guard.pending_renew = Some(pending);
             true
+        }
+    }
+
+    /// Deliver a graceful maintenance notice (`WardenControlMessage::NotifyMaintenance`)
+    /// over the warden's control socket.
+    pub fn notify_maintenance(&self, notice: WardenMaintenanceNotice) -> MaintenanceDelivery {
+        if notice.validate().is_err() {
+            return MaintenanceDelivery::Failed;
+        }
+        let ver = self.protocol_version();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || guard.exit_finalized || guard.terminated {
+            return MaintenanceDelivery::AlreadyGone;
+        }
+        let Some(ref mut stream) = guard.write_stream else {
+            return MaintenanceDelivery::Failed;
+        };
+        let _ = stream.set_write_timeout(Some(WARDEN_WRITE_TIMEOUT));
+        let corr = self.next_corr_id.fetch_add(1, Ordering::Relaxed);
+        let msg = WardenControlMessage::NotifyMaintenance(notice);
+        match write_warden_frame_with_version(stream, ver, &msg, corr) {
+            Ok(()) => MaintenanceDelivery::Delivered,
+            Err(_) => MaintenanceDelivery::Failed,
         }
     }
 
@@ -576,6 +612,14 @@ impl SandboxControl {
 
     pub fn renew_acks(&self) -> u64 {
         self.renew_acks.load(Ordering::Relaxed)
+    }
+
+    pub fn note_maintenance_ack(&self) {
+        self.maintenance_acks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn maintenance_acks(&self) -> u64 {
+        self.maintenance_acks.load(Ordering::Relaxed)
     }
 
     pub fn was_force_fence_killed(&self) -> bool {

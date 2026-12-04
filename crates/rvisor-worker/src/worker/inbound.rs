@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream, SvidRoleKind};
 use rvisor_protocol::{
-    BlobId, PROTOCOL_VERSION, SnapshotParts, SnapshotResponse, SnapshotStatus, TerminateResponse,
-    TerminateStatus, WorkerMessage,
+    BlobId, MaintenanceNoticeResponse, MaintenanceNoticeStatus, PROTOCOL_VERSION, SnapshotParts,
+    SnapshotResponse, SnapshotStatus, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
 use crate::mtls::WorkerMtlsListener;
@@ -20,7 +20,7 @@ use super::exec;
 use super::exit_outbox::handle_exit_ack;
 use super::lifecycle::{
     handle_cancel_request, handle_console_attach, handle_console_read, handle_drain_request,
-    handle_lease_renew_response, handle_terminate_request,
+    handle_lease_renew_response, handle_maintenance_notice_request, handle_terminate_request,
 };
 use super::shared::WorkerShared;
 use super::snapshot::handle_snapshot_request;
@@ -207,6 +207,15 @@ pub(super) fn inbound_peer(addr: SocketAddr) -> Peer {
     }
 }
 
+fn maintenance_notice_authorized(shared: &WorkerShared, peer: Peer) -> bool {
+    match peer {
+        Peer::ControlPlane => true,
+        Peer::Mtls(SvidRoleKind::Api | SvidRoleKind::Scheduler) => true,
+        Peer::Loopback => shared.peer_key.is_none(),
+        Peer::Mtls(_) | Peer::Remote => false,
+    }
+}
+
 pub(super) fn run_connection_loop(
     mut stream: ConnectionReader,
     writer: Arc<FrameWriter>,
@@ -257,6 +266,7 @@ pub(super) fn run_connection_loop(
                     | WorkerMessage::ConsoleAttachRequest(_)
                     | WorkerMessage::ConsoleReadRequest(_)
                     | WorkerMessage::ExecRequest(_)
+                    | WorkerMessage::MaintenanceNoticeRequest(_)
             )
         {
             continue;
@@ -346,6 +356,18 @@ pub(super) fn run_connection_loop(
                     );
                     return Err(err);
                 }
+            }
+            WorkerMessage::MaintenanceNoticeRequest(req) => {
+                if is_inbound_peer && !maintenance_notice_authorized(&shared, peer) {
+                    let resp =
+                        WorkerMessage::MaintenanceNoticeResponse(MaintenanceNoticeResponse {
+                            job_id: req.job_id,
+                            status: MaintenanceNoticeStatus::NotFound,
+                        });
+                    let _ = writer.send(&resp, hdr.correlation_id);
+                    continue;
+                }
+                handle_maintenance_notice_request(&shared, &writer, hdr.correlation_id, req);
             }
             WorkerMessage::DrainRequest(req) => {
                 handle_drain_request(&shared, &writer, hdr.correlation_id, req);

@@ -1,12 +1,16 @@
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use rvisor_protocol::{
     Attempt, BlobId, ExitReason, ExitRecord, JobId, PlacementEpoch, RECORD_VERSION,
+    WardenMaintenanceKind, WardenMaintenanceNotice,
 };
+use rvisor_warden_control::WardenControlMessage;
 
-use crate::supervisor::{SandboxControl, TerminateDelivery};
+use crate::supervisor::{MaintenanceDelivery, SandboxControl, TerminateDelivery};
+use crate::wire::{FrameRead, WardenFrameReader};
 
 fn killed_record() -> ExitRecord {
     ExitRecord {
@@ -225,4 +229,61 @@ fn moved_exit_without_committed_stop_carries_no_manifest() {
     };
     assert_eq!(control.finalize_exit(&mut rec), None);
     assert_eq!(rec.reason, ExitReason::Exited);
+}
+
+#[test]
+fn notify_maintenance_delivers_frame_tracks_acks_and_handles_closed_control() {
+    let (worker_end, mut warden_end) = UnixStream::pair().expect("unix stream pair");
+    let control = SandboxControl::with_stream(worker_end);
+    let notice = WardenMaintenanceNotice {
+        id: "quota-1-1".into(),
+        kind: WardenMaintenanceKind::Terminate,
+        grace_ms: 5_000,
+        reason: Some("quota_exhausted".into()),
+    };
+
+    assert_eq!(
+        control.notify_maintenance(notice.clone()),
+        MaintenanceDelivery::Delivered
+    );
+
+    let _ = warden_end.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut reader = WardenFrameReader::new();
+    match reader
+        .read_once(&mut warden_end)
+        .expect("read warden frame")
+    {
+        FrameRead::Frame(_, WardenControlMessage::NotifyMaintenance(got)) => {
+            assert_eq!(got, notice);
+        }
+        other => panic!("expected NotifyMaintenance frame, got {other:?}"),
+    }
+
+    assert_eq!(control.maintenance_acks(), 0);
+    control.note_maintenance_ack();
+    control.note_maintenance_ack();
+    assert_eq!(control.maintenance_acks(), 2);
+
+    // Invalid token fails validation without touching the socket.
+    let bad = WardenMaintenanceNotice {
+        id: "bad id".into(),
+        kind: WardenMaintenanceKind::Terminate,
+        grace_ms: 1_000,
+        reason: None,
+    };
+    assert_eq!(control.notify_maintenance(bad), MaintenanceDelivery::Failed);
+
+    // Closed control handle returns AlreadyGone.
+    control.mark_closed();
+    assert_eq!(
+        control.notify_maintenance(notice.clone()),
+        MaintenanceDelivery::AlreadyGone
+    );
+
+    // Unattached (no write stream) but open control handle returns Failed.
+    let unattached = SandboxControl::new();
+    assert_eq!(
+        unattached.notify_maintenance(notice),
+        MaintenanceDelivery::Failed
+    );
 }

@@ -421,6 +421,10 @@ pub(in crate::supervisor) fn try_launch_warden_until_ready(
                 spec.control.record_renew_ack();
                 continue;
             }
+            Ok(FrameRead::Frame(_, WardenControlMessage::NotifyMaintenanceAck)) => {
+                spec.control.note_maintenance_ack();
+                continue;
+            }
             Ok(FrameRead::Frame(_, _)) => continue,
             Ok(FrameRead::Timeout) => {
                 if let Ok(Some(status)) = child.try_wait() {

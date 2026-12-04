@@ -320,6 +320,7 @@ fn test_shared(state: SchedulerState, log: LogHandle) -> SchedulerShared {
         hook_chain_evals: AtomicU64::new(0),
         admission_policy: None,
         worker_catalog: None,
+        billing: None,
         state: Mutex::new(state),
         placement_cv: Condvar::new(),
         commit_cv: Condvar::new(),

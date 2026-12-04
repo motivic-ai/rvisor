@@ -87,10 +87,11 @@ pub use worker::{
     CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
     ConsoleReadResponse, ConsoleStatus, DrainRequest, DrainResponse, ExitReport, FrameHeader,
     HostArch, HostCapabilities, HostProbe, JobLimits, JoinRequest, JoinResponse, LeaseRenewRequest,
-    LeaseRenewResponse, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode, SnapshotParts,
-    SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem,
-    SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest, TerminateResponse,
-    TerminateStatus, WorkerMessage,
+    LeaseRenewResponse, MaintenanceNoticeRequest, MaintenanceNoticeResponse,
+    MaintenanceNoticeStatus, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode,
+    SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TelemetryBatch, TerminateRequest,
+    TerminateResponse, TerminateStatus, WorkerMessage,
 };
 pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
 

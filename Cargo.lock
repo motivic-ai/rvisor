@@ -1294,6 +1294,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-common",
  "rvisor-infra-ami",
+ "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
  "rvisor-infra-svid",

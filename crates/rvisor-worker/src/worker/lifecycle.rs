@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::{
     BlobId, CancelRequest, CancelResponse, CancelStatus, ConsoleAttachRequest,
     ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse, ConsoleStatus, DrainRequest,
-    DrainResponse, ExitReason, JobId, LeaseRenewResponse, PROTOCOL_VERSION, PlacementEpoch,
+    DrainResponse, ExitReason, JobId, LeaseRenewResponse, MaintenanceNoticeRequest,
+    MaintenanceNoticeResponse, MaintenanceNoticeStatus, PROTOCOL_VERSION, PlacementEpoch,
     TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
 use crate::console::RING_BYTES;
 use crate::journal::now_unix_ms;
-use crate::supervisor::{SandboxControl, TerminateDelivery};
+use crate::supervisor::{MaintenanceDelivery, SandboxControl, TerminateDelivery};
 use crate::wire::FrameWriter;
 
 use super::REWRITTEN_EXIT_ACK_WAIT;
@@ -180,6 +181,39 @@ pub(super) fn handle_terminate_request(
     });
     let _ = writer.send(&resp, correlation_id);
     Ok(())
+}
+
+/// Deliver a fenced [`MaintenanceNoticeRequest`] to the active sandbox matching
+/// `(job_id, attempt, epoch)` and reply with [`WorkerMessage::MaintenanceNoticeResponse`].
+pub(super) fn handle_maintenance_notice_request(
+    shared: &WorkerShared,
+    writer: &FrameWriter,
+    correlation_id: u64,
+    req: MaintenanceNoticeRequest,
+) {
+    let control = {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .sandboxes
+            .get(&req.job_id)
+            .filter(|entry| entry.record.attempt == req.attempt && entry.record.epoch == req.epoch)
+            .map(|entry| Arc::clone(&entry.control))
+    };
+
+    let status = match control {
+        Some(control) => match control.notify_maintenance(req.notice) {
+            MaintenanceDelivery::Delivered => MaintenanceNoticeStatus::Delivered,
+            MaintenanceDelivery::AlreadyGone => MaintenanceNoticeStatus::NotFound,
+            MaintenanceDelivery::Failed => MaintenanceNoticeStatus::Failed,
+        },
+        None => MaintenanceNoticeStatus::NotFound,
+    };
+
+    let resp = WorkerMessage::MaintenanceNoticeResponse(MaintenanceNoticeResponse {
+        job_id: req.job_id,
+        status,
+    });
+    let _ = writer.send(&resp, correlation_id);
 }
 
 /// Answer a console attach and, if accepted, give the connection to the console

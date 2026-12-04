@@ -140,6 +140,7 @@ impl SchedulerServer {
             all_excluded_timeout_ms: config.all_excluded_timeout_ms,
             local_region: config.region.clone(),
             blackout_coordinator: config.blackout_coordinator,
+            billing: config.billing.clone(),
             ..SchedulerState::new(shard_id, initial_leader_term, diagnostics.clone())
         };
 
@@ -232,6 +233,7 @@ impl SchedulerServer {
             hook_chain_evals: AtomicU64::new(0),
             admission_policy: config.admission_policy,
             worker_catalog: config.worker_catalog,
+            billing: config.billing,
             state: Mutex::new(initial_state),
             placement_cv: Condvar::new(),
             commit_cv: Condvar::new(),

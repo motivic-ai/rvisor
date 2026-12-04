@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, JobId, JobKind, JobLimits, JobRuntime, JobTier,
-    PROTOCOL_VERSION, PlacementEpoch, PlacementRecord, RECORD_VERSION, WorkerId,
+    PROTOCOL_VERSION, PlacementEpoch, PlacementRecord, RECORD_VERSION, TenantId, WorkerId,
 };
 
 use crate::batch::FleetRoom;
@@ -49,6 +49,14 @@ impl SchedulerState {
             return false;
         };
         coord.region_name(rid).is_some() && !coord.is_admitting_new_placements(rid)
+    }
+
+    /// Returns `true` when [`Self::billing`] is configured and refuses new placement for
+    /// `tenant_id` (`quota_exhausted`).
+    pub(in crate::scheduler) fn is_tenant_quota_denied(&self, tenant_id: TenantId) -> bool {
+        self.billing
+            .as_ref()
+            .is_some_and(|billing| billing.check_admission(tenant_id).is_err())
     }
 
     fn build_hook_chain_context(&self, cand: &CandidateJob) -> BurstPlacementContext {
@@ -218,6 +226,9 @@ impl SchedulerState {
                 continue;
             }
             if job.retry_after.is_some_and(|r| now < r) {
+                continue;
+            }
+            if self.is_tenant_quota_denied(job.request.tenant_id) {
                 continue;
             }
             let Some(cand) = self.candidate(job_id, job, now) else {
@@ -393,6 +404,17 @@ impl SchedulerState {
             }
 
             if self.is_job_region_cordoned(job_id) {
+                self.pending_queue.push_back(job_id);
+                continue;
+            }
+
+            let tenant_id = self
+                .jobs
+                .get(&job_id)
+                .expect("checked above")
+                .request
+                .tenant_id;
+            if self.is_tenant_quota_denied(tenant_id) {
                 self.pending_queue.push_back(job_id);
                 continue;
             }

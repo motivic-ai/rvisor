@@ -17,6 +17,7 @@ use rvisor_protocol::{
 };
 
 use crate::admission_policy::{WorkerCatalogSnapshot, WorkerJoinAdmissionPolicy};
+use crate::billing::{ActiveBilledJob, PreemptionAction, QuotaBillingEnforcer};
 use crate::diagnostics::Diagnostics;
 use crate::hook_chain::{BurstPlacementContext, HookChainHandle};
 use crate::log_handle::{LogHandle, PlacementAppendResult};
@@ -56,6 +57,7 @@ pub(super) struct SchedulerShared {
     pub(super) hook_chain_evals: AtomicU64,
     pub(super) admission_policy: Option<Arc<WorkerJoinAdmissionPolicy>>,
     pub(super) worker_catalog: Option<Arc<WorkerCatalogSnapshot>>,
+    pub(super) billing: Option<Arc<QuotaBillingEnforcer>>,
     pub(super) state: Mutex<SchedulerState>,
     pub(super) placement_cv: Condvar,
     pub(super) commit_cv: Condvar,
@@ -138,6 +140,49 @@ impl SchedulerShared {
 
     pub(super) fn is_shutdown(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+
+    /// Dispatch billing preemption actions (`NotifyMaintenance` / `Terminate`) onto target
+    /// workers' outbound queues, populating live `(leader_term, lease_term)` for terminates.
+    pub(super) fn dispatch_preemption_actions(&self, actions: Vec<PreemptionAction>) {
+        if actions.is_empty() || self.is_shutdown() {
+            return;
+        }
+        let frames: Vec<(Arc<WorkerOutbound>, WorkerMessage)> = {
+            let state = self.lock_state();
+            if state.shutdown {
+                return;
+            }
+            let leader_term = state.leader_term;
+            actions
+                .into_iter()
+                .filter_map(|action| match action {
+                    PreemptionAction::NotifyMaintenance { worker_id, request } => {
+                        state.workers.get(&worker_id).map(|w| {
+                            (
+                                Arc::clone(&w.outbound),
+                                WorkerMessage::MaintenanceNoticeRequest(request),
+                            )
+                        })
+                    }
+                    PreemptionAction::Terminate {
+                        worker_id,
+                        mut request,
+                    } => state.workers.get(&worker_id).map(|w| {
+                        request.leader_term = leader_term;
+                        request.lease_term = w.lease_term;
+                        (
+                            Arc::clone(&w.outbound),
+                            WorkerMessage::TerminateRequest(request),
+                        )
+                    }),
+                })
+                .collect()
+        };
+        for (outbound, msg) in frames {
+            let corr = self.next_correlation_id();
+            let _ = outbound.enqueue(&msg, corr);
+        }
     }
 
     pub(super) fn execute_dispatches(&self, dispatches: Vec<DispatchItem>) {
@@ -263,6 +308,21 @@ impl SchedulerShared {
                     };
 
                     updated_workers.insert(dispatch.worker_id);
+                    if let Some(ref billing) = self.billing {
+                        billing.record_job_started(
+                            ActiveBilledJob {
+                                job_id: dispatch.job_id,
+                                tenant_id: dispatch.spawn_item.tenant_id,
+                                worker_id: dispatch.worker_id,
+                                attempt,
+                                epoch,
+                                cpu_millis: dispatch.spawn_item.limits.cpu_millis,
+                                memory_mib: dispatch.spawn_item.limits.memory_mib,
+                                gpu_count: dispatch.spawn_item.gpu_count,
+                            },
+                            super::unix_now_ms(),
+                        );
+                    }
                     if should_send {
                         if let Some(existing) = batches.iter_mut().find(|b| {
                             b.worker_id == dispatch.worker_id
