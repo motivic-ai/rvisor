@@ -98,6 +98,26 @@ fn native_gpu_scrub_worker_python_compiles() {
     assert!(status.success(), "the Python in {script}: {status}");
 }
 
+#[test]
+fn native_gpu_scrub_worker_self_test_passes() {
+    let script = format!(
+        "{}/../rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let output = Command::new("bash")
+        .args([&script, "--self-test"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run native_gpu_scrub_worker.sh --self-test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("self-test: PASS"),
+        "native_gpu_scrub_worker.sh --self-test: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+}
+
 const CARD: &str = "GPU-0123abcd-0123-abcd-0123-0123456789ab";
 const OTHER_CARD: &str = "GPU-ffffffff-0123-abcd-0123-0123456789ab";
 const SCRUB_LINE: &str = "SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 \
