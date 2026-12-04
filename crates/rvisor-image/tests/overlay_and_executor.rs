@@ -6,9 +6,9 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rvisor_blob::{
     BlobId, BlobStore, FamilyArenaStore, FamilyId, LocalDirStore, hash_data, hash_index,
@@ -23,29 +23,11 @@ use rvisor_image::{
     ingest_dir, ingest_single_binary,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-image-ovexec-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-ovexec-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
@@ -63,7 +45,7 @@ fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
 
 #[test]
 fn overlay_extent_splice_4k_in_multi_mib_file_reuses_untouched_extents() {
-    let tmp = TempDir::new("splice-4k");
+    let tmp = temp_dir("splice-4k");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let src_dir = tmp.path().join("src");
     fs::create_dir_all(src_dir.join("etc")).expect("mkdir");
@@ -189,7 +171,7 @@ fn overlay_extent_splice_4k_in_multi_mib_file_reuses_untouched_extents() {
 
 #[test]
 fn overlay_metadata_only_chmod_chown_writes_zero_data_bytes() {
-    let tmp = TempDir::new("meta-only");
+    let tmp = temp_dir("meta-only");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let src_dir = tmp.path().join("src");
     fs::create_dir_all(src_dir.join("etc")).expect("mkdir");
@@ -247,7 +229,7 @@ fn overlay_metadata_only_chmod_chown_writes_zero_data_bytes() {
 
 #[test]
 fn overlay_whiteouts_recreation_subtree_removal_symlinks_specials_hardlinks_and_scratch() {
-    let tmp = TempDir::new("whiteouts-scratch");
+    let tmp = temp_dir("whiteouts-scratch");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let opts = IngestOptions::default();
 
@@ -550,7 +532,7 @@ impl StepRunner for MockBuildRunner {
 
 #[test]
 fn executor_multistage_build_caching_invalidation_and_copy_features() {
-    let tmp = TempDir::new("exec-multistage");
+    let tmp = temp_dir("exec-multistage");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let opts = IngestOptions::default();
 
@@ -833,7 +815,7 @@ CMD ["--serve"]
 
 #[test]
 fn executor_family_arena_isolation_copy_out_and_o1_purge() {
-    let tmp = TempDir::new("family-copyout");
+    let tmp = temp_dir("family-copyout");
     let arena = FamilyArenaStore::open(tmp.path().join("arena")).expect("open arena");
     let shared: Arc<LocalDirStore> = arena.shared_store();
     let family_id = FamilyId(0xB01D_0001);
@@ -1000,7 +982,7 @@ impl BaseImageResolver for StaticResolver {
 
 #[test]
 fn executor_committed_image_runner_custom_resolver_and_default_guards() {
-    let tmp = TempDir::new("committed-runner");
+    let tmp = temp_dir("committed-runner");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let opts = IngestOptions::default();
 
@@ -1326,7 +1308,7 @@ fn assert_closure_resident(store: &dyn BlobStore, root: &BlobId) {
 
 #[test]
 fn p0_build_index_refs_resident_in_shared_store_after_family_purge() {
-    let tmp = TempDir::new("p0-gc");
+    let tmp = temp_dir("p0-gc");
     let arena = FamilyArenaStore::open(tmp.path().join("arena")).expect("open arena");
     let shared: Arc<LocalDirStore> = arena.shared_store();
     let family_id = FamilyId(0xB01D_0002);
@@ -2141,7 +2123,7 @@ fn r2_p1_entrypoint_keeps_cmd_set_in_same_stage() {
 #[test]
 fn r2_p2_non_utf8_copy_source_names_rejected() {
     use std::os::unix::ffi::OsStrExt;
-    let tmp = TempDir::new("non-utf8");
+    let tmp = temp_dir("non-utf8");
     let ctx_dir = tmp.path().join("ctx");
     fs::create_dir_all(ctx_dir.join("d")).unwrap();
     for name in [b"\xff", b"\xfe"] {
@@ -3100,7 +3082,7 @@ WORKDIR /srv/run
 
 #[test]
 fn builder_stage_run_cached_with_step_store_and_gc_closure_safe() {
-    let tmp = TempDir::new("builder-step-cache");
+    let tmp = temp_dir("builder-step-cache");
     let arena = FamilyArenaStore::open(tmp.path().join("arena")).expect("open arena");
     let shared: Arc<LocalDirStore> = arena.shared_store();
     let family_id = FamilyId(0xB01D_0042);
@@ -3535,7 +3517,7 @@ fn add_archive_rejects_symlink_traversal_and_hardlink_escape() {
 
 #[test]
 fn purged_step_build_index_falls_back_to_cold_cache_miss() {
-    let tmp = TempDir::new("purged-step-cache-index");
+    let tmp = temp_dir("purged-step-cache-index");
     let arena = FamilyArenaStore::open(tmp.path().join("arena")).expect("open arena");
     let shared: Arc<LocalDirStore> = arena.shared_store();
     let family_id = FamilyId(0xB01D_0099);
@@ -4061,7 +4043,7 @@ fn fresh_checkout_different_mtimes_hits_cache_end_to_end() {
     use std::fs::{File, FileTimes};
     use std::time::{Duration, UNIX_EPOCH};
 
-    let tmp = TempDir::new("fresh-checkout");
+    let tmp = temp_dir("fresh-checkout");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let dir_a = tmp.path().join("checkout-a");
     let dir_b = tmp.path().join("checkout-b");

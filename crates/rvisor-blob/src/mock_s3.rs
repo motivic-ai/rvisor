@@ -17,8 +17,8 @@ use crate::hash::sha256_single;
 use crate::key::hex_encode;
 use crate::s3::{iter_xml_blocks, normalize_etag, parse_xml_tag, xml_escape};
 use crate::sigv4::{
-    S3Credentials, base64_encode, format_http_date, format_iso8601_utc_ms, md5,
-    parse_authorization_header, uri_decode, verify_request_signature,
+    S3Credentials, format_http_date, format_iso8601_utc_ms, md5, parse_authorization_header,
+    uri_decode, verify_request_signature,
 };
 use crate::tiered::now_unix_ms_with_offset;
 
@@ -701,7 +701,7 @@ fn handle_put_bucket_lifecycle(
     state: &MockS3State,
 ) -> MockHttpResponse {
     if let Some(sent_md5) = req_header(&req.headers, "content-md5") {
-        let expected_md5 = base64_encode(&md5(&req.body));
+        let expected_md5 = rvisor_common::base64::encode_std(&md5(&req.body));
         if sent_md5.trim() != expected_md5 {
             return MockHttpResponse::xml_error(
                 400,
@@ -1157,7 +1157,7 @@ fn handle_delete_objects(
             "Missing required header for this request: Content-MD5",
         );
     };
-    if sent_md5.trim() != base64_encode(&md5(&req.body)) {
+    if sent_md5.trim() != rvisor_common::base64::encode_std(&md5(&req.body)) {
         return MockHttpResponse::xml_error(
             400,
             "Bad Request",

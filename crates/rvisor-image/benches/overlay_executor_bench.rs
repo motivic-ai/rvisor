@@ -10,9 +10,8 @@
 //! ```
 
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rvisor_blob::{FamilyArenaStore, FamilyId, LocalDirStore};
@@ -24,29 +23,11 @@ use rvisor_image::{
 
 const TRIALS: usize = 3;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-image-ovbench-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-ovbench-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
@@ -174,7 +155,7 @@ fn bench_overlay_commit_and_build_executor() {
     println!("\n--- Raw Per-Trial Measurements ---");
     for trial in 0..TRIALS {
         // ---- Part A trial ----
-        let tmp_a = TempDir::new("part-a");
+        let tmp_a = temp_dir("part-a");
         let store_a = LocalDirStore::open(tmp_a.path().join("store")).expect("open store_a");
 
         // Build 100 MiB multi-extent base image + 200 nested small files.
@@ -263,7 +244,7 @@ fn bench_overlay_commit_and_build_executor() {
         meta_100_ms.push(t_meta);
 
         // ---- Part B trial ----
-        let tmp_b = TempDir::new("part-b");
+        let tmp_b = temp_dir("part-b");
         let arena = FamilyArenaStore::open(tmp_b.path().join("arena")).expect("open arena");
         let shared: Arc<LocalDirStore> = arena.shared_store();
         let base_img = ingest_single_binary(

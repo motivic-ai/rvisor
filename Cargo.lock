@@ -1067,9 +1067,11 @@ dependencies = [
  "rotary-sha256",
  "rustls",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-protocol",
  "sha2 0.11.2",
  "snap",
+ "tempfile",
  "webpki-roots",
  "zstd",
 ]
@@ -1117,10 +1119,12 @@ dependencies = [
  "rustix",
  "rustls",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-protocol",
  "rvisor-worker-pager",
  "sha2 0.11.2",
  "tar",
+ "tempfile",
  "webpki-roots",
  "zstd",
 ]
@@ -1445,6 +1449,7 @@ name = "rvisor-ring"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "tempfile",
 ]
 
 [[package]]

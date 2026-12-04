@@ -20,8 +20,8 @@ use crate::frame::{FRAMED_MAGIC, decode_framed_header};
 use crate::hash::LeafManifest;
 use crate::key::{format_key, hex_encode, parse_key};
 use crate::sigv4::{
-    S3Credentials, SigV4Request, base64_encode, canonical_query_string, canonical_uri,
-    format_amz_date, md5, parse_http_date_ms, parse_iso8601_utc_ms, sign_request, uri_encode,
+    S3Credentials, SigV4Request, canonical_query_string, canonical_uri, format_amz_date, md5,
+    parse_http_date_ms, parse_iso8601_utc_ms, sign_request, uri_encode,
 };
 use crate::store::{BlobMeta, BlobStore};
 
@@ -1429,7 +1429,7 @@ impl S3Store {
     /// Includes both SigV4 `x-amz-content-sha256` and RFC 1321 `Content-MD5` headers as
     /// required by AWS S3 and S3-compatible servers.
     pub fn put_bucket_lifecycle(&self, xml: &str) -> Result<(), BlobError> {
-        let content_md5 = base64_encode(&md5(xml.as_bytes()));
+        let content_md5 = rvisor_common::base64::encode_std(&md5(xml.as_bytes()));
         let query = vec![("lifecycle".into(), String::new())];
         let headers = vec![
             ("content-type".into(), "application/xml".into()),
@@ -2003,7 +2003,10 @@ impl S3Store {
             xml.push_str("</Delete>");
             let headers = vec![
                 ("content-type".into(), "application/xml".into()),
-                ("content-md5".into(), base64_encode(&md5(xml.as_bytes()))),
+                (
+                    "content-md5".into(),
+                    rvisor_common::base64::encode_std(&md5(xml.as_bytes())),
+                ),
             ];
             let query = vec![("delete".into(), String::new())];
             let resp =

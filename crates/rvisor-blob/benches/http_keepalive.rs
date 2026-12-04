@@ -11,10 +11,9 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,22 +25,11 @@ const WARMUP_REQS: usize = 50;
 const REQS_PER_TRIAL: usize = 500;
 const GET_BODY_BYTES: usize = 64 * 1024;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct EphemeralTls {
@@ -51,15 +39,15 @@ struct EphemeralTls {
 }
 
 fn generate_ephemeral_ec_p256_certs() -> EphemeralTls {
-    let tmp = TempDir::new("rvisor-blob-bench-tls");
-    let ca_key = tmp.0.join("ca_key.pem");
-    let ca_cert_pem = tmp.0.join("ca_cert.pem");
-    let ca_cert_der = tmp.0.join("ca_cert.der");
-    let leaf_key_pem = tmp.0.join("leaf_key.pem");
-    let leaf_key_der = tmp.0.join("leaf_key.der");
-    let leaf_csr = tmp.0.join("leaf.csr");
-    let leaf_ext = tmp.0.join("leaf_ext.cnf");
-    let leaf_cert_der = tmp.0.join("leaf_cert.der");
+    let tmp = temp_dir("rvisor-blob-bench-tls");
+    let ca_key = tmp.path().join("ca_key.pem");
+    let ca_cert_pem = tmp.path().join("ca_cert.pem");
+    let ca_cert_der = tmp.path().join("ca_cert.der");
+    let leaf_key_pem = tmp.path().join("leaf_key.pem");
+    let leaf_key_der = tmp.path().join("leaf_key.der");
+    let leaf_csr = tmp.path().join("leaf.csr");
+    let leaf_ext = tmp.path().join("leaf_ext.cnf");
+    let leaf_cert_der = tmp.path().join("leaf_cert.der");
 
     let run_openssl = |args: &[&str]| {
         let out = Command::new("openssl")

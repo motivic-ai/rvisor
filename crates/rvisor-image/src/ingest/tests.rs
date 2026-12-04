@@ -1,8 +1,5 @@
-use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::tar::{Builder as TarBuilder, EntryType, Header as TarHeader};
 use rvisor_blob::split_fixed;
@@ -77,22 +74,12 @@ fn decodes_linux_rdev() {
 
 #[test]
 fn ingest_rootfs_tar_profiled_matches_unprofiled_and_records_all_phases() {
-    struct TempDir(PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "rvisor-image-profiled-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir).expect("create temp dir");
-    let tmp = TempDir(dir);
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-image-profiled-test-")
+        .tempdir()
+        .expect("create temp dir");
 
-    let tar_path = tmp.0.join("corpus.tar");
+    let tar_path = tmp.path().join("corpus.tar");
     let spec = crate::corpus::CorpusSpec::parse("files-16", crate::corpus::DEFAULT_CORPUS_SEED)
         .expect("valid corpus spec");
     {
@@ -103,7 +90,7 @@ fn ingest_rootfs_tar_profiled_matches_unprofiled_and_records_all_phases() {
     for (label, budget_bytes) in [("in_memory", 256 * 1024 * 1024usize), ("spooled", 64usize)] {
         let opts = IngestOptions::default()
             .with_small_file_memory_budget(budget_bytes)
-            .with_spool_dir(tmp.0.clone());
+            .with_spool_dir(tmp.path().to_path_buf());
 
         let store_a = rvisor_blob::MemoryStore::new();
         let expected = ingest_rootfs_tar(
@@ -228,20 +215,10 @@ fn ingest_rootfs_tar_profiled_matches_unprofiled_and_records_all_phases() {
 
 #[test]
 fn small_file_dedupe_matches_across_in_memory_and_spooled_storage() {
-    struct TempDir(PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "rvisor-image-dedupe-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir).expect("create temp dir");
-    let tmp = TempDir(dir);
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-image-dedupe-test-")
+        .tempdir()
+        .expect("create temp dir");
 
     let alpha = b"alpha-content-0123456789"; // 24 bytes
     let beta = b"beta--content-abcdefghij"; // 24 bytes
@@ -273,7 +250,7 @@ fn small_file_dedupe_matches_across_in_memory_and_spooled_storage() {
     // With a 4096-byte budget all five files remain in memory (both-in-mem dedup).
     let opts_in_mem = IngestOptions::default()
         .with_small_file_memory_budget(4096)
-        .with_spool_dir(tmp.0.clone());
+        .with_spool_dir(tmp.path().to_path_buf());
     let store_in_mem = rvisor_blob::MemoryStore::new();
     let res_in_mem = ingest_rootfs_tar(
         &store_in_mem,
@@ -288,7 +265,7 @@ fn small_file_dedupe_matches_across_in_memory_and_spooled_storage() {
     // (both-spooled dedup).
     let opts_spooled = IngestOptions::default()
         .with_small_file_memory_budget(32)
-        .with_spool_dir(tmp.0.clone());
+        .with_spool_dir(tmp.path().to_path_buf());
     let store_spooled = rvisor_blob::MemoryStore::new();
     let res_spooled = ingest_rootfs_tar(
         &store_spooled,
@@ -333,22 +310,12 @@ fn small_file_dedupe_matches_across_in_memory_and_spooled_storage() {
 
 #[test]
 fn small_file_deduper_handles_hash_collisions_and_caps_bucket_chain() {
-    struct TempDir(PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "rvisor-image-collision-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir).expect("create temp dir");
-    let tmp = TempDir(dir);
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-image-collision-test-")
+        .tempdir()
+        .expect("create temp dir");
 
-    let mut spool = anonymous_spool(&tmp.0).expect("create anonymous spool");
+    let mut spool = anonymous_spool(tmp.path()).expect("create anonymous spool");
     let p0 = b"payload-00000000";
     let p1 = b"payload-11111111";
     let p2 = b"payload-22222222";

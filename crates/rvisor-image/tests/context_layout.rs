@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -570,23 +568,11 @@ fn floor_keeps_complete_subtrees_and_rereads_only_the_edited_group() {
     }
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("rv-ctx-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rv-ctx-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 struct PagerTrackingStore {
@@ -640,8 +626,8 @@ impl PagerBlobStore for PagerTrackingStore {
 
 #[test]
 fn put_files_writes_sidecar_only_above_blob_cap() {
-    let dir = TempDir::new("sc");
-    let store = LocalDirStore::open(dir.0.join("store")).unwrap();
+    let dir = temp_dir("sc");
+    let store = LocalDirStore::open(dir.path().join("store")).unwrap();
     let cap = 2 * DEFAULT_LEAF_SIZE as usize;
     let opts = ContextUploadOptions {
         ingest: rvisor_image::IngestOptions::default().with_blob_cap(cap),
@@ -688,9 +674,9 @@ fn put_files_writes_sidecar_only_above_blob_cap() {
 
 #[test]
 fn pager_partial_read_of_large_context_upload_uses_sidecar_without_full_get() {
-    let dir = TempDir::new("pg");
+    let dir = temp_dir("pg");
     let store = Arc::new(PagerTrackingStore {
-        inner: LocalDirStore::open(dir.0.join("store")).unwrap(),
+        inner: LocalDirStore::open(dir.path().join("store")).unwrap(),
         data_gets: AtomicU64::new(0),
         sidecar_hits: AtomicU64::new(0),
     });
@@ -711,14 +697,14 @@ fn pager_partial_read_of_large_context_upload_uses_sidecar_without_full_get() {
     store.data_gets.store(0, Ordering::Relaxed);
     store.sidecar_hits.store(0, Ordering::Relaxed);
 
-    let mut config = PagerConfig::new(dir.0.join("cache"));
+    let mut config = PagerConfig::new(dir.path().join("cache"));
     config.fetch_unit_bytes = DEFAULT_LEAF_SIZE as usize;
     let daemon = PagerDaemon::new(config, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
     let job = JobId::new(1, 1);
     daemon
         .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
         .unwrap();
-    let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
+    let socket = daemon.bind_unix(dir.path().join("pager.sock")).unwrap();
     let pager = PagerClientBlobStore::new(PagerClient::connect_unix(job, socket).unwrap());
 
     let reader = ImageReader::load(&pager, &context_id).unwrap();

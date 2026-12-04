@@ -16,7 +16,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,28 +23,11 @@ use rvisor_blob::{BlobStore, Codec, DEFAULT_LEAF_SIZE, FramedBlob, LocalDirStore
 use rvisor_protocol::BlobClass;
 use sha2::{Digest, Sha256};
 
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn gib_per_sec(bytes: usize, dur: Duration) -> f64 {
@@ -753,7 +735,7 @@ fn bench_blob_cap_local_dir_and_fetch_unit() {
     };
 
     println!("\n=== 3. BLOB CAP: LocalDirStore::put_data THROUGHPUT & DEDUPE ({mode}) ===");
-    let tmp = TempDir::new("rvisor-blob-bench");
+    let tmp = temp_dir("rvisor-blob-bench");
     let data = build_mixed_guest_memory(total_bytes);
 
     println!(

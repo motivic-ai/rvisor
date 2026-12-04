@@ -211,11 +211,7 @@ mod linux {
             }
             hasher.update(&buf[..n]);
         }
-        Ok(hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect())
+        Ok(rvisor_common::hex::encode_lower(&hasher.finalize()))
     }
 
     /// The SHA-256 of one file of the disk, read with `debugfs`.

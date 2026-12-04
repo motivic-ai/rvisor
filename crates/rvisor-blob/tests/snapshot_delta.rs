@@ -3,37 +3,17 @@
 //! Tests for `SnapshotParts`, delta-written / full-read `ExtentTree`, `SnapshotManifest`
 //! provenance-only parent tracking, and `FamilyArenaStore` prefix deletion & copy-out (Issue #100).
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use rvisor_blob::{
     BlobStore, DEFAULT_BLOB_CAP, EXTENT_PAGE_SIZE, ExtentTree, FamilyArenaStore, FamilyId,
     IndexEnvelope, IndexKind, LocalDirStore, SnapshotKind, SnapshotManifest, SnapshotMode,
     SnapshotParts,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rv-snap-delta-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rv-snap-delta-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn fill_pattern(buf: &mut [u8], seed: u64) {
@@ -131,7 +111,7 @@ fn snapshot_parts_invariants_and_manifest_parent_not_in_gc_refs() {
     }
 
     // Verify SnapshotManifest round-trips and keeps `parent_snapshot` out of `IndexEnvelope.refs`.
-    let tmp = TempDir::new("manifest");
+    let tmp = temp_dir("manifest");
     let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
     let (fs_root, _) = store
         .put_index(&IndexEnvelope::new(
@@ -189,7 +169,7 @@ fn snapshot_parts_invariants_and_manifest_parent_not_in_gc_refs() {
 
 #[test]
 fn delta_chain_depth_100_matches_full_snapshot_byte_for_byte_with_false_dirt_suppression() {
-    let tmp = TempDir::new("depth100");
+    let tmp = temp_dir("depth100");
     let arena = FamilyArenaStore::open(tmp.path().join("arena")).unwrap();
     let shared = arena.shared_store();
 
@@ -312,7 +292,7 @@ fn delta_chain_depth_100_matches_full_snapshot_byte_for_byte_with_false_dirt_sup
 
 #[test]
 fn issue100_review_hardening_rvet_rvmf_bounds_peer_and_copy_out_fail_closed() {
-    let tmp = TempDir::new("hardening");
+    let tmp = temp_dir("hardening");
     let arena = FamilyArenaStore::open(tmp.path().join("arena")).unwrap();
     let shared = arena.shared_store();
 

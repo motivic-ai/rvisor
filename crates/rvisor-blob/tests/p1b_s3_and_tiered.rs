@@ -7,11 +7,9 @@
 //! - `MemoryStore` and `TieredStore` (read-through promotion, write-through durability, cross-region fallback)
 //! - BYOB `ExternalRangeStore` (`A:F13`, `B:F17`: prefix auth, traversal defense, tenant-keyed cache, VersionId & ETag `If-Match` pinning)
 
-use std::fs;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,22 +21,11 @@ use rvisor_blob::{
     encode_framed, format_key, hash_data, hmac_sha256, sign_request, validate_key_within_prefix,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn s3_config_for(server: &MockS3Server, bucket: &str, versioned: bool) -> S3Config {
@@ -586,8 +573,8 @@ fn versioned_s3_gc_concurrent_rewrite_vs_stale_sweep_stress() {
 
 #[test]
 fn tiered_store_promotion_durability_cross_region_fallback_and_merged_list() {
-    let tmp = TempDir::new("rvisor-blob-p1b-tiered");
-    let local_disk = Arc::new(LocalDirStore::open(&tmp.0).expect("open LocalDirStore"));
+    let tmp = temp_dir("rvisor-blob-p1b-tiered");
+    let local_disk = Arc::new(LocalDirStore::open(tmp.path()).expect("open LocalDirStore"));
     let ram = Arc::new(MemoryStore::new());
 
     let regional_srv =

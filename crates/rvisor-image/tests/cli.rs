@@ -5,9 +5,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{
     BlobClass, BlobId, BlobStore, IndexKind, LocalDirStore, hex_decode_32, hex_encode,
@@ -15,29 +14,11 @@ use rvisor_blob::{
 use rvisor_image::ImageReader;
 use sha2::{Digest, Sha256};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-image-cli-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-cli-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn run(args: &[&str]) -> Output {
@@ -79,7 +60,7 @@ fn tree(root: &Path) {
 
 #[test]
 fn directory_import_rejects_a_blob_dir_under_the_source() {
-    let tmp = TempDir::new("overlap");
+    let tmp = temp_dir("overlap");
     let src = tmp.path().join("src");
     fs::create_dir(&src).unwrap();
     fs::write(src.join("a"), vec![0u8; 65_537]).unwrap();
@@ -131,7 +112,7 @@ fn directory_import_rejects_a_symlinked_lock_directory() {
 }
 
 fn reject_symlinked_store_directory(name: &str) {
-    let tmp = TempDir::new("store-symlink");
+    let tmp = temp_dir("store-symlink");
     let src = tmp.path().join("src");
     let target = src.join("z");
     let store = tmp.path().join("store");
@@ -160,7 +141,7 @@ fn reject_symlinked_store_directory(name: &str) {
 
 #[test]
 fn directory_import_accepts_a_source_beside_the_stores_write_directories() {
-    let tmp = TempDir::new("store-parent");
+    let tmp = temp_dir("store-parent");
     let store = tmp.path().join("store");
     let src = store.join("src");
     fs::create_dir_all(&src).unwrap();
@@ -186,7 +167,7 @@ fn directory_import_accepts_a_source_beside_the_stores_write_directories() {
 #[cfg(target_os = "linux")]
 #[test]
 fn directory_import_reads_a_tree_too_deep_for_an_absolute_path() {
-    let tmp = TempDir::new("deep");
+    let tmp = temp_dir("deep");
     let deep = format!("src{}", format!("/{}", "d".repeat(254)).repeat(16));
     let sh = |script: &str| {
         let status = Command::new("sh")
@@ -220,7 +201,7 @@ fn directory_import_reads_a_tree_too_deep_for_an_absolute_path() {
 
 #[test]
 fn import_writes_an_image_and_a_spec_the_store_resolves() {
-    let tmp = TempDir::new("import");
+    let tmp = temp_dir("import");
     tree(&tmp.path().join("root"));
     let root = tmp.path().join("root");
     let blobs = tmp.path().join("blobs");
@@ -274,7 +255,7 @@ fn import_writes_an_image_and_a_spec_the_store_resolves() {
 
 #[test]
 fn ls_and_inspect_describe_the_image() {
-    let tmp = TempDir::new("ls");
+    let tmp = temp_dir("ls");
     tree(&tmp.path().join("root"));
     let root = tmp.path().join("root");
     let blobs = tmp.path().join("blobs");
@@ -321,7 +302,7 @@ fn ls_and_inspect_describe_the_image() {
 
 #[test]
 fn import_of_a_rootfs_tarball_keeps_the_archive_owners() {
-    let tmp = TempDir::new("rootfs-tar");
+    let tmp = temp_dir("rootfs-tar");
     let tar_path = tmp.path().join("rootfs.tar");
     let mut builder = tar::Builder::new(fs::File::create(&tar_path).unwrap());
     let mut header = tar::Header::new_gnu();
@@ -415,7 +396,7 @@ fn rootfs_tar(path: &Path, entries: &[(&str, tar::EntryType, &str)]) {
 #[test]
 fn ls_escapes_spaces_so_every_line_splits_into_its_fields() {
     use tar::EntryType::{Char, Regular, Symlink};
-    let tmp = TempDir::new("ls-escape");
+    let tmp = temp_dir("ls-escape");
     let tar_path = tmp.path().join("rootfs.tar");
     rootfs_tar(
         &tar_path,
@@ -469,7 +450,7 @@ fn ls_escapes_spaces_so_every_line_splits_into_its_fields() {
 
 #[test]
 fn a_refused_spec_names_the_stored_image_and_writes_no_spec() {
-    let tmp = TempDir::new("refused");
+    let tmp = temp_dir("refused");
     let tar_path = tmp.path().join("rootfs.tar");
     rootfs_tar(&tar_path, &[("tool", tar::EntryType::Regular, "t")]);
     let blobs = tmp.path().join("blobs");
@@ -514,7 +495,7 @@ fn a_refused_spec_names_the_stored_image_and_writes_no_spec() {
 
 #[test]
 fn bad_arguments_exit_2_and_a_missing_image_exits_1() {
-    let tmp = TempDir::new("bad");
+    let tmp = temp_dir("bad");
     let blobs = tmp.path().join("blobs");
     let blobs = blobs.to_str().unwrap();
     let id = format!("81{}", "ab".repeat(32));
@@ -567,7 +548,7 @@ fn bad_arguments_exit_2_and_a_missing_image_exits_1() {
 
 #[test]
 fn import_budget_flags_enforce_limits_and_reject_bad_values() {
-    let tmp = TempDir::new("import-budgets");
+    let tmp = temp_dir("import-budgets");
     let root = tmp.path().join("root");
     tree(&root);
     let tar_path = tmp.path().join("rootfs.tar");

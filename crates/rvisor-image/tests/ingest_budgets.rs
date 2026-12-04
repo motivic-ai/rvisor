@@ -7,51 +7,32 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use rvisor_blob::{MemoryStore, hex_encode};
+use rvisor_blob::{MemoryStore, sha256_hex};
 use rvisor_image::{
     ImageConfig, ImageError, ImageRef, IngestOptions, OciRegistryClient, PullOptions,
     RegistryHttpTransport, RegistryRequest, RegistryResponse, ingest_dir, ingest_docker_save,
     ingest_oci_dir, ingest_oci_tar, ingest_rootfs_tar, ingest_single_binary,
 };
-use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
 // Test Helpers
 // ---------------------------------------------------------------------------
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-image-budgets-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-budgets-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn sha256_digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex_encode(&Sha256::digest(bytes)))
+    format!("sha256:{}", sha256_hex(bytes))
 }
 
 fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
@@ -364,7 +345,7 @@ fn gzip_bomb_rejected_across_all_tar_ingestors() {
     );
 
     // 4. ingest_oci_dir
-    let tmp = TempDir::new("oci-dir-bomb");
+    let tmp = temp_dir("oci-dir-bomb");
     write_oci_dir(tmp.path(), &layout);
     assert_invalid_archive_contains(
         ingest_oci_dir(&store, tmp.path(), &opts),
@@ -445,7 +426,7 @@ fn max_archive_bytes_enforced_across_all_archive_ingestors() {
     );
 
     // 4. ingest_oci_dir (layer blob file exceeds max_archive_bytes, metadata files are small)
-    let tmp = TempDir::new("oci-dir-archive-bytes");
+    let tmp = temp_dir("oci-dir-archive-bytes");
     write_oci_dir(tmp.path(), &layout);
     let dir_opts = IngestOptions::default().with_max_archive_bytes(8192);
     assert_invalid_archive_contains(
@@ -491,7 +472,7 @@ fn max_layer_entries_enforced_on_layers_and_outer_archives() {
         "max_layer_entries",
     );
 
-    let tmp = TempDir::new("oci-dir-entries");
+    let tmp = temp_dir("oci-dir-entries");
     write_oci_dir(tmp.path(), &layout);
     assert_invalid_archive_contains(
         ingest_oci_dir(&store, tmp.path(), &opts),
@@ -555,7 +536,7 @@ fn cross_layer_total_uncompressed_bytes_enforced_everywhere_including_pull() {
     );
 
     // 3. ingest_oci_dir
-    let tmp = TempDir::new("oci-dir-total-bytes");
+    let tmp = temp_dir("oci-dir-total-bytes");
     write_oci_dir(tmp.path(), &layout);
     assert_invalid_archive_contains(
         ingest_oci_dir(&store, tmp.path(), &opts),
@@ -641,7 +622,7 @@ fn cross_layer_total_inodes_enforced_everywhere_including_pull() {
     );
 
     // 3. ingest_oci_dir
-    let tmp = TempDir::new("oci-dir-total-inodes");
+    let tmp = temp_dir("oci-dir-total-inodes");
     write_oci_dir(tmp.path(), &layout);
     assert_invalid_archive_contains(
         ingest_oci_dir(&store, tmp.path(), &opts),
@@ -767,7 +748,7 @@ fn hardlink_churn_cannot_bypass_inode_budget() {
 #[test]
 fn ingest_dir_enforces_inodes_bytes_and_entries_budgets() {
     let store = MemoryStore::new();
-    let tmp = TempDir::new("host-dir");
+    let tmp = temp_dir("host-dir");
     fs::create_dir_all(tmp.path().join("sub")).unwrap();
     for i in 0..5 {
         fs::write(tmp.path().join(format!("sub/f{i}.bin")), vec![b'x'; 1024]).unwrap();

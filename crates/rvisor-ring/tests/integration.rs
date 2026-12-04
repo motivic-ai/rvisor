@@ -8,12 +8,10 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,30 +26,11 @@ use rvisor_ring::{
     peer_cred, recv_all_fds, recv_fds, send_all_fds, send_fds,
 };
 
-/// Unique per-test temporary directory removed automatically on drop.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("rvisor-ring-test-{prefix}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create unique test temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-ring-test-{prefix}-"))
+        .tempdir()
+        .expect("create unique test temp dir")
 }
 
 /// RAII guard ensuring spawned child processes are always terminated and reaped even on panic.
@@ -779,7 +758,7 @@ fn adversarial_concurrent_payload_corruption_never_panics_or_reads_oob() {
 
 #[test]
 fn scm_rights_single_multi_and_peercred() {
-    let tmp = TempDir::new("fdpass");
+    let tmp = temp_dir("fdpass");
     let sock_path = tmp.path().join("fdpass.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -844,7 +823,7 @@ fn scm_rights_chunked_transfer_exceeding_linux_scm_max_fd() {
     const TOTAL_FDS: usize = 300;
     const DISTINCT_POOL: usize = 64;
 
-    let tmp = TempDir::new("fdpass-chunked");
+    let tmp = temp_dir("fdpass-chunked");
     let sock_path = tmp.path().join("chunked.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     let client = UnixStream::connect(&sock_path).unwrap();
@@ -894,7 +873,7 @@ fn scm_rights_chunked_transfer_exceeding_linux_scm_max_fd() {
 
 #[test]
 fn recv_all_fds_enforces_max_bounds() {
-    let tmp = TempDir::new("fdpass-bounds");
+    let tmp = temp_dir("fdpass-bounds");
     let sock_path = tmp.path().join("bounds.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     let client = UnixStream::connect(&sock_path).unwrap();
@@ -934,7 +913,7 @@ fn ring_pair_create_and_handshake_over_unix_socket() {
     assert_eq!(buf, b"pong");
 
     // Part B: RingPair::send_to_peer + attach_from_peer over UnixListener/UnixStream.
-    let tmp = TempDir::new("pair-handshake");
+    let tmp = temp_dir("pair-handshake");
     let sock_path = tmp.path().join("pair.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -1031,7 +1010,7 @@ fn cross_process_helper() {
 
 #[test]
 fn cross_process_ring_pair_handshake_and_peercred() {
-    let tmp = TempDir::new("cross-proc");
+    let tmp = temp_dir("cross-proc");
     let sock_path = tmp.path().join("xproc.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
 

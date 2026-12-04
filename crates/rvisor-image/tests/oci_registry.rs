@@ -13,10 +13,8 @@
 //! - Optional live HTTPS Docker Hub pull test (`RVISOR_LIVE_REGISTRY_TEST=1`)
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,47 +22,29 @@ use std::time::Duration;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, LocalDirStore, hex_decode_32, hex_encode};
+use rvisor_blob::{
+    BlobId, BlobStore, IndexEnvelope, LocalDirStore, hex_decode_32, hex_encode, sha256_hex,
+};
 use rvisor_image::{
     HttpRegistryTransport, ImageError, ImageReader, ImageRef, OciRegistryClient, PullOptions,
     RegistryAuth, RegistryHttpTransport, RegistryRequest, RegistryResponse, TargetPlatform,
     pull_oci_image,
 };
-use sha2::{Digest as _, Sha256};
 use tar::{Builder, EntryType, Header};
 
 #[path = "support/whiteout_cases.rs"]
 mod whiteout_cases;
 use whiteout_cases::{WhiteoutCase, whiteout_cases};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-oci-reg-test-{label}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-oci-reg-test-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn sha256_oci(bytes: &[u8]) -> String {
-    let d: [u8; 32] = Sha256::digest(bytes).into();
-    format!("sha256:{}", hex_encode(&d))
+    format!("sha256:{}", sha256_hex(bytes))
 }
 
 fn build_gzip_layer(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
@@ -616,7 +596,7 @@ fn mock_registry_multiplatform_bearer_redirect_and_auth_stripping() {
     );
 
     let server = b.start();
-    let tmp = TempDir::new("multiplatform");
+    let tmp = temp_dir("multiplatform");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
     let client = OciRegistryClient::new();
 
@@ -801,7 +781,7 @@ fn shared_base_layer_dedupes_even_with_cold_client_and_warm_blob_store() {
     );
 
     let server = b.start();
-    let tmp = TempDir::new("cold-client-dedupe");
+    let tmp = temp_dir("cold-client-dedupe");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
     let opts = PullOptions::default().with_insecure_http(true);
 
@@ -911,7 +891,7 @@ fn rejects_tampered_manifest_config_and_layer_digests() {
     );
 
     let server = b.start();
-    let tmp = TempDir::new("tamper");
+    let tmp = temp_dir("tamper");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
     let opts = PullOptions::default().with_insecure_http(true);
 
@@ -995,7 +975,7 @@ fn regression_cross_credential_token_isolation_and_bearer_override() {
     );
 
     let server = b.start();
-    let tmp = TempDir::new("cred-isolation");
+    let tmp = temp_dir("cred-isolation");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
     let client = OciRegistryClient::new();
     let image_ref = ImageRef::parse(&format!("{}/private/app:v1", server.registry_addr)).unwrap();
@@ -1099,7 +1079,7 @@ fn regression_rejects_https_to_http_downgrade_on_realm_and_redirect() {
         }
     }
 
-    let tmp = TempDir::new("https-downgrade");
+    let tmp = temp_dir("https-downgrade");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
     let image_ref = ImageRef::parse("registry.example/org/app:v1").unwrap();
     let opts = PullOptions::default().with_auth(RegistryAuth::Basic {
@@ -1212,7 +1192,7 @@ fn regression_layer_zip_bomb_entry_cap_compressed_cap_and_sha512_upfront_rejecti
     );
 
     let server = b.start();
-    let tmp = TempDir::new("layer-limits");
+    let tmp = temp_dir("layer-limits");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
     let client = OciRegistryClient::new();
 
@@ -1385,7 +1365,7 @@ fn cli_pull_writes_the_image_and_a_spec_for_it() {
         manifest,
     );
     let server = b.start();
-    let tmp = TempDir::new("cli-pull");
+    let tmp = temp_dir("cli-pull");
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_rvisor-image"))
         .arg("pull")
@@ -1476,7 +1456,7 @@ fn pull_refuses_a_tree_deeper_than_path_max_and_walks_a_deep_one_on_a_small_stac
         ],
     );
     let server = b.start();
-    let tmp = TempDir::new("pull-deep");
+    let tmp = temp_dir("pull-deep");
     let blobs = tmp.path().to_path_buf();
     let addr = server.registry_addr;
     let opts = PullOptions::default().with_insecure_http(true);
@@ -1525,7 +1505,7 @@ fn pull_measures_whiteouts_by_their_target() {
         );
     }
     let server = b.start();
-    let tmp = TempDir::new("pull-whiteouts");
+    let tmp = temp_dir("pull-whiteouts");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
     let opts = PullOptions::default().with_insecure_http(true);
     for (i, WhiteoutCase { upper, outcome, .. }) in cases.into_iter().enumerate() {
@@ -1566,7 +1546,7 @@ fn pull_refuses_a_multi_megabyte_path_before_splitting_it() {
     let mut b = MockOciRegistryBuilder::new("tok-huge");
     add_image(&mut b, "huge/path", &[layer]);
     let server = b.start();
-    let tmp = TempDir::new("pull-huge-path");
+    let tmp = temp_dir("pull-huge-path");
 
     // 512 MiB of address space: the 32 MB path split into 16M one-byte `Vec`s needs about 900 MB.
     let out = std::process::Command::new("sh")
@@ -1600,7 +1580,7 @@ fn live_pull_busybox_from_docker_hub_https() {
         return;
     }
 
-    let tmp = TempDir::new("live-docker-hub");
+    let tmp = temp_dir("live-docker-hub");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
     let client = OciRegistryClient::new();
     let image_ref = ImageRef::parse("busybox:1.36").expect("parse busybox:1.36");

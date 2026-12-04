@@ -193,7 +193,7 @@ fn version_of(meta: &fs::Metadata) -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    rvisor_blob::hex_encode(bytes)
 }
 
 fn id_for(n: u64) -> BlobId {

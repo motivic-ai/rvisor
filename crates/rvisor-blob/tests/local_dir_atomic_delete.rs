@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,30 +20,11 @@ const CHILD_ROLE: &str = "RVISOR_BLOB_ATOMIC_DELETE_CHILD";
 const CHILD_ROOT: &str = "RVISOR_BLOB_ATOMIC_DELETE_ROOT";
 const MARK: &str = "RVBLOB-CHILD";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-blob-atomic-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-blob-atomic-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 struct ChildGuard {
@@ -152,7 +133,7 @@ fn spin(ns: u64) {
 
 #[test]
 fn put_from_another_process_survives_conditional_delete() {
-    let dir = TempDir::new("xproc");
+    let dir = temp_dir("xproc");
     let store = LocalDirStore::open(dir.path()).unwrap();
     let id = hash_data(child_payload());
     let mut child = ChildGuard::spawn("writer", dir.path());
@@ -191,7 +172,7 @@ fn writers_and_deleters_on_separate_instances_lose_no_put() {
     const WRITERS: usize = 3;
     const DELETERS: usize = 3;
     const IDS: usize = 8;
-    let dir = TempDir::new("stress");
+    let dir = temp_dir("stress");
     let open = || LocalDirStore::open(dir.path()).unwrap();
     let payloads: Vec<Vec<u8>> = (0..IDS)
         .map(|i| format!("stress payload {i}").into_bytes())
@@ -296,7 +277,7 @@ fn writers_and_deleters_on_separate_instances_lose_no_put() {
 
 #[test]
 fn a_crashed_lock_holder_does_not_block_puts() {
-    let dir = TempDir::new("crash");
+    let dir = temp_dir("crash");
     let store = Arc::new(LocalDirStore::open(dir.path()).unwrap());
     let id = hash_data(child_payload());
     let mut holder = ChildGuard::spawn("lock-holder", dir.path());
@@ -328,7 +309,7 @@ fn a_crashed_lock_holder_does_not_block_puts() {
 
 #[test]
 fn lock_files_and_leftover_temps_are_not_blobs() {
-    let dir = TempDir::new("leftovers");
+    let dir = temp_dir("leftovers");
     let arena = FamilyArenaStore::open(dir.path()).unwrap();
     let store = arena.shared_store();
     let kept = store.put_data(b"kept").unwrap().0;
@@ -359,7 +340,7 @@ fn lock_files_and_leftover_temps_are_not_blobs() {
 #[cfg(unix)]
 #[test]
 fn a_symlinked_stripe_lock_is_refused_and_its_target_is_not_created() {
-    let dir = TempDir::new("lock-link");
+    let dir = temp_dir("lock-link");
     let id = LocalDirStore::open(dir.path().join("other"))
         .unwrap()
         .put_data(b"data")

@@ -13,7 +13,6 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Barrier;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -31,25 +30,11 @@ use vivid_images::{ImageTreeBuilder, NodeSpec, build_rich_image};
 
 const BS: usize = 4096;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-lower-{label}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-lower-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 // ---------------------------------------------------------------------------
@@ -316,14 +301,14 @@ impl Erofs {
 }
 
 fn lower_of(
-    tmp: &TempDir,
+    tmp: &tempfile::TempDir,
     build: impl FnOnce(&LocalDirStore, &mut ImageTreeBuilder),
 ) -> (PathBuf, rvisor_image::RootLowerStats) {
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let mut b = ImageTreeBuilder::new();
     build(&store, &mut b);
     let (image_id, _) = b.finish(&store);
-    let out = tmp.path.join("lower.erofs");
+    let out = tmp.path().join("lower.erofs");
     let stats = build_root_lower(&store, &image_id, &out).expect("build_root_lower");
     (out, stats)
 }
@@ -361,17 +346,17 @@ fn fsck(image: &Path) {
 
 #[test]
 fn rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
-    let tmp = TempDir::new("rich");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let tmp = temp_dir("rich");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let (image_id, _, big_bytes) = build_rich_image(&store);
-    let out = tmp.path.join("rich.erofs");
+    let out = tmp.path().join("rich.erofs");
     let stats = build_root_lower(&store, &image_id, &out).expect("build_root_lower");
     let meta = fs::metadata(&out).unwrap();
     assert_eq!(stats.size_bytes, meta.len());
     assert_eq!(stats.allocated_bytes, meta.blocks() * 512);
     assert_eq!(stats.lower_key, root_lower_key(&image_id));
     assert_eq!(
-        fs::read_dir(&tmp.path).unwrap().count(),
+        fs::read_dir(tmp.path()).unwrap().count(),
         2,
         "the store and the image, and no temporary file"
     );
@@ -565,7 +550,7 @@ fn every_name_is_found_where_the_kernel_looks_and_no_other_is() {
     varied.push(vec![b'L'; 255]);
     dirs.push(("varied".to_owned(), varied));
 
-    let tmp = TempDir::new("names");
+    let tmp = temp_dir("names");
     let (out, stats) = lower_of(&tmp, |_, b| {
         b.root_spec(NodeSpec::dir(0o755));
         for (dir, names) in &dirs {
@@ -654,7 +639,7 @@ fn every_name_is_found_where_the_kernel_looks_and_no_other_is() {
 
 #[test]
 fn holes_stay_holes_and_a_block_that_starts_with_zeros_keeps_its_bytes() {
-    let tmp = TempDir::new("holes");
+    let tmp = temp_dir("holes");
     // Data from the middle of one block to the middle of another, a hole of a megabyte, then
     // blocks whose first bytes are zero and whose last are not.
     let mut tail = vec![0u8; 3 * BS];
@@ -703,7 +688,7 @@ fn holes_stay_holes_and_a_block_that_starts_with_zeros_keeps_its_bytes() {
 
 #[test]
 fn a_sparse_file_keeps_its_size_and_data_past_four_gib() {
-    let tmp = TempDir::new("four-gib");
+    let tmp = temp_dir("four-gib");
     let last = 1u64 << 32;
     let (out, stats) = lower_of(&tmp, |store, b| {
         b.add_sparse_file(
@@ -732,9 +717,9 @@ fn a_sparse_file_keeps_its_size_and_data_past_four_gib() {
 fn the_lower_accepts_a_tree_over_the_root_disk_budgets() {
     use rvisor_image::{RootDiskOptions, RootDiskWriter, build_root_disk};
 
-    let tmp = TempDir::new("budgets");
-    let store = LocalDirStore::open(tmp.path.join("store")).unwrap();
-    let mut opts = RootDiskOptions::new(64 << 20, tmp.path.join("work"));
+    let tmp = temp_dir("budgets");
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+    let mut opts = RootDiskOptions::new(64 << 20, tmp.path().join("work"));
     opts.writer = RootDiskWriter::Native;
     let size = opts.max_staged_bytes + 1;
     let mut b = ImageTreeBuilder::new();
@@ -742,18 +727,18 @@ fn the_lower_accepts_a_tree_over_the_root_disk_budgets() {
     let (id, _) = b.finish(&store);
     for (inodes, expected) in [(1, "max_inodes"), (2, "max_staged_bytes")] {
         opts.max_inodes = inodes;
-        let err = build_root_disk(&store, &id, &opts, &tmp.path.join("disk")).unwrap_err();
+        let err = build_root_disk(&store, &id, &opts, &tmp.path().join("disk")).unwrap_err();
         assert!(
             matches!(err, ImageError::RootDiskBudgetExceeded { budget, .. } if budget == expected)
         );
     }
-    let stats = build_root_lower(&store, &id, &tmp.path.join("lower")).unwrap();
+    let stats = build_root_lower(&store, &id, &tmp.path().join("lower")).unwrap();
     assert_eq!((stats.inode_count, stats.file_bytes), (6, size));
 }
 
 #[test]
 fn the_root_has_the_inits_mountpoints_and_keeps_the_images_own() {
-    let tmp = TempDir::new("mountpoints");
+    let tmp = temp_dir("mountpoints");
     let (out, stats) = lower_of(&tmp, |store, b| {
         b.add_dir(&[b"proc"], NodeSpec::dir(0o555).owner(7, 8).mtime(9, 0));
         b.add_file(store, &[b"proc", b"kept"], b"k", NodeSpec::file(0o644));
@@ -801,7 +786,7 @@ fn the_root_has_the_inits_mountpoints_and_keeps_the_images_own() {
 
 #[test]
 fn inline_and_external_symlinks_end_before_regular_file_data() {
-    let tmp = TempDir::new("symlinks");
+    let tmp = temp_dir("symlinks");
     let target = vec![b'z'; BS - 1];
     let (out, stats) = lower_of(&tmp, |store, b| {
         b.add_file(store, &[b"a"], b"A", NodeSpec::file(0o644));
@@ -824,9 +809,9 @@ fn inline_and_external_symlinks_end_before_regular_file_data() {
 
 #[test]
 fn empty_or_nul_image_symlinks_leave_no_lower_or_temporary_file() {
-    let tmp = TempDir::new("invalid-link");
-    let store = LocalDirStore::open(tmp.path.join("store")).unwrap();
-    let out = tmp.path.join("lower.erofs");
+    let tmp = temp_dir("invalid-link");
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+    let out = tmp.path().join("lower.erofs");
     for target in [&b""[..], b"a\0b"] {
         let mut b = ImageTreeBuilder::new();
         b.add_symlink(&[b"link"], target, NodeSpec::symlink());
@@ -835,7 +820,7 @@ fn empty_or_nul_image_symlinks_leave_no_lower_or_temporary_file() {
         assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
         assert!(!out.exists());
         assert_eq!(
-            fs::read_dir(&tmp.path).unwrap().count(),
+            fs::read_dir(tmp.path()).unwrap().count(),
             1,
             "only the store"
         );
@@ -844,7 +829,7 @@ fn empty_or_nul_image_symlinks_leave_no_lower_or_temporary_file() {
 
 #[test]
 fn lookup_zero_fills_the_last_directory_block_after_its_logical_end() {
-    let tmp = TempDir::new("dir-tail");
+    let tmp = temp_dir("dir-tail");
     let (out, _) = lower_of(&tmp, |store, b| {
         // Sorts after the added `sys`.
         b.add_file(store, &[b"tail"], b"", NodeSpec::file(0o644));
@@ -870,7 +855,7 @@ fn lookup_zero_fills_the_last_directory_block_after_its_logical_end() {
 #[test]
 #[should_panic(expected = "bogus dirent")]
 fn readdir_rejects_a_name_offset_that_lookup_masks() {
-    let tmp = TempDir::new("dir-offset");
+    let tmp = temp_dir("dir-offset");
     let (out, _) = lower_of(&tmp, |store, b| {
         b.add_file(store, &[b"a"], b"", NodeSpec::file(0o644));
     });
@@ -888,7 +873,7 @@ fn readdir_rejects_a_name_offset_that_lookup_masks() {
 
 #[test]
 fn attributes_of_any_size_keep_the_data_after_them_in_one_block() {
-    let tmp = TempDir::new("xattr");
+    let tmp = temp_dir("xattr");
     let sizes = [0usize, 1, 3, 900, 3900, 4000, 4096, 9000, 60_000];
     let (out, stats) = lower_of(&tmp, |_, b| {
         b.root_spec(
@@ -939,12 +924,12 @@ fn attributes_of_any_size_keep_the_data_after_them_in_one_block() {
 
 #[test]
 fn an_attribute_value_past_what_erofs_stores_is_refused() {
-    let tmp = TempDir::new("xattr-big");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let tmp = temp_dir("xattr-big");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let mut b = ImageTreeBuilder::new();
     b.root_spec(NodeSpec::dir(0o755).xattr(b"user.big".to_vec(), vec![1u8; 65_536]));
     let (image_id, _) = b.finish(&store);
-    let out = tmp.path.join("lower.erofs");
+    let out = tmp.path().join("lower.erofs");
     let err = build_root_lower(&store, &image_id, &out).unwrap_err();
     assert!(
         matches!(&err, ImageError::InvalidFormat(m) if m.contains("user.big") && m.contains("65536")),
@@ -952,7 +937,7 @@ fn an_attribute_value_past_what_erofs_stores_is_refused() {
     );
     assert!(!out.exists());
     assert_eq!(
-        fs::read_dir(&tmp.path).unwrap().count(),
+        fs::read_dir(tmp.path()).unwrap().count(),
         1,
         "only the store"
     );
@@ -960,11 +945,11 @@ fn an_attribute_value_past_what_erofs_stores_is_refused() {
 
 #[test]
 fn two_builds_are_the_same_bytes_and_the_key_is_the_images() {
-    let tmp = TempDir::new("same");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let tmp = temp_dir("same");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let (image_id, _, _) = build_rich_image(&store);
     let build = |name: &str, image_id: &rvisor_blob::BlobId| {
-        let out = tmp.path.join(name);
+        let out = tmp.path().join(name);
         let stats = build_root_lower(&store, image_id, &out).expect("build_root_lower");
         (fs::read(&out).unwrap(), stats)
     };
@@ -985,10 +970,10 @@ fn two_builds_are_the_same_bytes_and_the_key_is_the_images() {
 
 #[test]
 fn ensure_builds_once_hands_the_lower_out_open_and_builds_over_what_is_not_the_keys() {
-    let tmp = TempDir::new("ensure");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let tmp = temp_dir("ensure");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let (image_id, _, _) = build_rich_image(&store);
-    let direct = tmp.path.join("direct.erofs");
+    let direct = tmp.path().join("direct.erofs");
     build_root_lower(&store, &image_id, &direct).expect("build_root_lower");
     let want = fs::read(&direct).unwrap();
     let read = |lower: &RootLower| {
@@ -997,7 +982,7 @@ fn ensure_builds_once_hands_the_lower_out_open_and_builds_over_what_is_not_the_k
         bytes
     };
     // The directory is made by the first build.
-    let cache = tmp.path.join("cache").join("lowers");
+    let cache = tmp.path().join("cache").join("lowers");
     let ensure = || ensure_root_lower(&store, &image_id, &cache).expect("ensure_root_lower");
 
     let first = ensure();
@@ -1048,7 +1033,7 @@ fn ensure_builds_once_hands_the_lower_out_open_and_builds_over_what_is_not_the_k
     let rebuilt = ensure();
     assert!(rebuilt.built);
     assert!(fs::symlink_metadata(&rebuilt.path).unwrap().is_file());
-    let linked = tmp.path.join("linked.erofs");
+    let linked = tmp.path().join("linked.erofs");
     fs::hard_link(&rebuilt.path, &linked).unwrap();
     assert_eq!(fs::read(&linked).unwrap(), want);
 
@@ -1062,10 +1047,10 @@ fn ensure_builds_once_hands_the_lower_out_open_and_builds_over_what_is_not_the_k
 
 #[test]
 fn a_build_removes_the_temporary_files_a_crash_left_for_its_key() {
-    let tmp = TempDir::new("ensure-left");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let tmp = temp_dir("ensure-left");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let (image_id, _, _) = build_rich_image(&store);
-    let cache = tmp.path.join("cache");
+    let cache = tmp.path().join("cache");
     fs::create_dir(&cache).unwrap();
     let key = rvisor_blob::hex_encode(&root_lower_key(&image_id));
     // Every temporary name this process could take for the key next, as a worker restarted
@@ -1107,10 +1092,10 @@ fn a_build_removes_the_temporary_files_a_crash_left_for_its_key() {
 
 #[test]
 fn of_several_callers_one_builds_and_all_get_its_file() {
-    let tmp = TempDir::new("ensure-many");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let tmp = temp_dir("ensure-many");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let (image_id, _, _) = build_rich_image(&store);
-    let cache = tmp.path.join("cache");
+    let cache = tmp.path().join("cache");
     let barrier = Barrier::new(8);
     let lowers: Vec<RootLower> = thread::scope(|scope| {
         let callers: Vec<_> = (0..8)
@@ -1147,10 +1132,10 @@ fn what_dump_erofs_reports_is_what_was_asked_for() {
         eprintln!("SKIPPED dump.erofs: erofs-utils is not installed");
         return;
     };
-    let tmp = TempDir::new("dump");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let tmp = temp_dir("dump");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
     let (image_id, _, big_bytes) = build_rich_image(&store);
-    let out = tmp.path.join("rich.erofs");
+    let out = tmp.path().join("rich.erofs");
     let stats = build_root_lower(&store, &image_id, &out).expect("build_root_lower");
     let run = |args: &[&str]| {
         let output = Command::new(&dump)
@@ -1205,10 +1190,10 @@ fn what_dump_erofs_reports_is_what_was_asked_for() {
 
 #[test]
 fn lower_and_upper_leave_an_existing_temporary_sibling_alone() {
-    let tmp = TempDir::new("held");
-    let store = LocalDirStore::open(tmp.path.join("store")).unwrap();
+    let tmp = temp_dir("held");
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
     let (image_id, _) = ImageTreeBuilder::new().finish(&store);
-    let held = tmp.path.join("held");
+    let held = tmp.path().join("held");
     fs::create_dir(&held).unwrap();
     let out = held.join("out");
     let pid = std::process::id();
@@ -1230,8 +1215,8 @@ fn lower_and_upper_leave_an_existing_temporary_sibling_alone() {
 
 #[test]
 fn the_upper_is_an_empty_ext4_with_the_two_directories_overlayfs_needs() {
-    let tmp = TempDir::new("upper");
-    let out = tmp.path.join("upper.ext4");
+    let tmp = temp_dir("upper");
+    let out = tmp.path().join("upper.ext4");
     let size = 96u64 << 20;
     build_root_upper(size, &out).expect("build_root_upper");
     let meta = fs::metadata(&out).unwrap();
@@ -1241,26 +1226,26 @@ fn the_upper_is_an_empty_ext4_with_the_two_directories_overlayfs_needs() {
         "{} bytes allocated",
         meta.blocks() * 512
     );
-    assert_eq!(fs::read_dir(&tmp.path).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 
-    let again = tmp.path.join("again.ext4");
+    let again = tmp.path().join("again.ext4");
     build_root_upper(size, &again).expect("build_root_upper");
     assert!(
         fs::read(&out).unwrap() == fs::read(&again).unwrap(),
         "same bytes"
     );
-    let other = tmp.path.join("other.ext4");
+    let other = tmp.path().join("other.ext4");
     build_root_upper(size + 4096 * 8192, &other).expect("build_root_upper");
     assert_ne!(fs::metadata(&other).unwrap().len(), size);
 
     for bad in [0, 4096, (2 << 20) - 4096, (64 << 20) + 1] {
-        let err = build_root_upper(bad, &tmp.path.join("bad.ext4")).unwrap_err();
+        let err = build_root_upper(bad, &tmp.path().join("bad.ext4")).unwrap_err();
         assert!(
             matches!(err, ImageError::InvalidFormat(_)),
             "{bad}: {err:?}"
         );
     }
-    assert!(!tmp.path.join("bad.ext4").exists());
+    assert!(!tmp.path().join("bad.ext4").exists());
 
     let sbin = |name: &str| {
         ["/usr/sbin", "/sbin"]
@@ -1319,9 +1304,9 @@ fn set_lower_mtime_secs_ago(erofs_path: &Path, secs: u64) -> SystemTime {
 
 #[test]
 fn lru_eviction_removes_least_recently_handed_out_lower_first() {
-    let tmp = TempDir::new("lru-evict");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
-    let cache = tmp.path.join("cache");
+    let tmp = temp_dir("lru-evict");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let cache = tmp.path().join("cache");
     let img_a = build_tagged_image(&store, b"image-a");
     let img_b = build_tagged_image(&store, b"image-b");
     let img_c = build_tagged_image(&store, b"image-c");
@@ -1390,9 +1375,9 @@ fn lru_eviction_removes_least_recently_handed_out_lower_first() {
 
 #[test]
 fn mode_0444_cache_hit_updates_recency_for_lru_eviction() {
-    let tmp = TempDir::new("lru-0444");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
-    let cache = tmp.path.join("cache");
+    let tmp = temp_dir("lru-0444");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let cache = tmp.path().join("cache");
     let img_a = build_tagged_image(&store, b"0444-a");
     let img_b = build_tagged_image(&store, b"0444-b");
     let img_c = build_tagged_image(&store, b"0444-c");
@@ -1442,10 +1427,10 @@ fn mode_0444_cache_hit_updates_recency_for_lru_eviction() {
 
 #[test]
 fn pinned_lower_with_nlink_gt_one_is_skipped_until_unlinked() {
-    let tmp = TempDir::new("lru-nlink");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
-    let cache = tmp.path.join("cache");
-    let job_dir = tmp.path.join("job");
+    let tmp = temp_dir("lru-nlink");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let cache = tmp.path().join("cache");
+    let job_dir = tmp.path().join("job");
     fs::create_dir(&job_dir).unwrap();
     let img_a = build_tagged_image(&store, b"pin-a");
     let img_b = build_tagged_image(&store, b"pin-b");
@@ -1508,9 +1493,9 @@ fn pinned_lower_with_nlink_gt_one_is_skipped_until_unlinked() {
 
 #[test]
 fn newly_built_lower_larger_than_budget_is_not_evicted() {
-    let tmp = TempDir::new("lru-protect");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
-    let cache = tmp.path.join("cache");
+    let tmp = temp_dir("lru-protect");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let cache = tmp.path().join("cache");
     let img_a = build_tagged_image(&store, b"protect-a");
     let img_b = build_tagged_image(&store, b"protect-b");
 
@@ -1530,9 +1515,9 @@ fn newly_built_lower_larger_than_budget_is_not_evicted() {
 
 #[test]
 fn cross_key_crash_temp_sweep_removes_unlocked_and_keeps_locked() {
-    let tmp = TempDir::new("lru-temps");
-    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
-    let cache = tmp.path.join("cache");
+    let tmp = temp_dir("lru-temps");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let cache = tmp.path().join("cache");
     fs::create_dir(&cache).unwrap();
 
     let key_x = "a".repeat(64);
@@ -1593,7 +1578,7 @@ fn cross_key_crash_temp_sweep_removes_unlocked_and_keeps_locked() {
 
     // Sweeping a nonexistent directory is a no-op.
     assert_eq!(
-        evict_root_lowers(&tmp.path.join("absent"), 0).expect("absent dir"),
+        evict_root_lowers(&tmp.path().join("absent"), 0).expect("absent dir"),
         EvictRootLowersStats::default()
     );
 }

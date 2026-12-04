@@ -28,7 +28,6 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rvisor_blob::LocalDirStore;
@@ -169,26 +168,11 @@ impl Config {
     }
 }
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(parent: &Path, label: &str) -> io::Result<Self> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(parent)?;
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!("rvisor-ingest-dedup-{label}-{pid}-{seq}"));
-        fs::create_dir(&path)?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir_in(parent: &Path, label: &str) -> io::Result<tempfile::TempDir> {
+    fs::create_dir_all(parent)?;
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-ingest-dedup-{label}-"))
+        .tempdir_in(parent)
 }
 
 #[derive(Clone, Copy)]
@@ -748,10 +732,10 @@ fn throughput_mib_s(bytes: u64, wall_ms: f64) -> f64 {
 fn bench_corpus(cfg: &Config, name: &str, pack_limit: usize) -> Result<(), String> {
     let spec =
         CorpusSpec::parse(name, cfg.seed).ok_or_else(|| format!("invalid corpus name: {name}"))?;
-    let tmp = TempDir::new(&cfg.work_dir, name).map_err(|e| format!("temp dir: {e}"))?;
+    let tmp = temp_dir_in(&cfg.work_dir, name).map_err(|e| format!("temp dir: {e}"))?;
 
     // 1. Write the corpus tar.
-    let tar_path = tmp.path.join("corpus.tar");
+    let tar_path = tmp.path().join("corpus.tar");
     let cpu0 = process_cpu_ns();
     let t0 = Instant::now();
     let manifest = {
@@ -771,8 +755,8 @@ fn bench_corpus(cfg: &Config, name: &str, pack_limit: usize) -> Result<(), Strin
     );
 
     // 2. Measure full `ingest_rootfs_tar` as the whole-ingest reference.
-    let store_dir = tmp.path.join("store");
-    let ingest_spool_dir = tmp.path.join("ingest-spool");
+    let store_dir = tmp.path().join("store");
+    let ingest_spool_dir = tmp.path().join("ingest-spool");
     fs::create_dir(&ingest_spool_dir).map_err(|e| format!("create ingest spool dir: {e}"))?;
     let entries = manifest.regular_files
         + manifest.directories
@@ -810,7 +794,7 @@ fn bench_corpus(cfg: &Config, name: &str, pack_limit: usize) -> Result<(), Strin
     );
 
     // 3. Extract packable small-file payloads into a contiguous spool file and drop `corpus.tar`.
-    let spool_path = tmp.path.join("packable_spool.bin");
+    let spool_path = tmp.path().join("packable_spool.bin");
     let payload_store =
         PayloadStore::extract_from_tar(&tar_path, &spool_path, pack_limit, cfg.dup_pct, cfg.seed)
             .map_err(|e| format!("extract packable payloads: {e}"))?;
