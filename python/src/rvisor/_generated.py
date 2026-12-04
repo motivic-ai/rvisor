@@ -45,6 +45,39 @@ IMAGE_BUILD_STATE_VALUES: Tuple[str, ...] = ("pending", "running", "succeeded", 
 ServiceTokenScope = Literal["sandboxes:read", "sandboxes:write", "functions:read", "functions:write", "workflows:read", "workflows:write", "ingress:write", "admin"]
 SERVICE_TOKEN_SCOPE_VALUES: Tuple[str, ...] = ("sandboxes:read", "sandboxes:write", "functions:read", "functions:write", "workflows:read", "workflows:write", "ingress:write", "admin",)
 
+GroupPlacementMode = Literal["independent", "gang"]
+GROUP_PLACEMENT_MODE_VALUES: Tuple[str, ...] = ("independent", "gang",)
+
+GroupLocality = Literal["none", "same_host", "same_az", "spread"]
+GROUP_LOCALITY_VALUES: Tuple[str, ...] = ("none", "same_host", "same_az", "spread",)
+
+GroupFateSharing = Literal["independent", "terminate_group", "checkpoint_restart"]
+GROUP_FATE_SHARING_VALUES: Tuple[str, ...] = ("independent", "terminate_group", "checkpoint_restart",)
+
+GpuInterconnectTier = Literal["none", "pcie", "nvlink", "nvswitch", "nvlink_fabric"]
+GPU_INTERCONNECT_TIER_VALUES: Tuple[str, ...] = ("none", "pcie", "nvlink", "nvswitch", "nvlink_fabric",)
+
+FsFileKind = Literal["regular", "directory", "symlink", "fifo", "char_dev", "block_dev", "socket", "other"]
+FS_FILE_KIND_VALUES: Tuple[str, ...] = ("regular", "directory", "symlink", "fifo", "char_dev", "block_dev", "socket", "other",)
+
+FsWatchEventKind = Literal["created", "modified", "deleted", "renamed", "attr_changed", "overflow"]
+FS_WATCH_EVENT_KIND_VALUES: Tuple[str, ...] = ("created", "modified", "deleted", "renamed", "attr_changed", "overflow",)
+
+ExecStateKind = Literal["running", "exited", "failed"]
+EXEC_STATE_KIND_VALUES: Tuple[str, ...] = ("running", "exited", "failed",)
+
+SecretMountMode = Literal["egress", "env"]
+SECRET_MOUNT_MODE_VALUES: Tuple[str, ...] = ("egress", "env",)
+
+SecretSubstitutionScope = Literal["headers", "body", "headers_and_body"]
+SECRET_SUBSTITUTION_SCOPE_VALUES: Tuple[str, ...] = ("headers", "body", "headers_and_body",)
+
+BucketProvider = Literal["s3", "r2", "gcs"]
+BUCKET_PROVIDER_VALUES: Tuple[str, ...] = ("s3", "r2", "gcs",)
+
+BucketMountMode = Literal["ro", "rw"]
+BUCKET_MOUNT_MODE_VALUES: Tuple[str, ...] = ("ro", "rw",)
+
 @dataclass
 class ApiErrorEnvelope:
     error: str
@@ -186,6 +219,14 @@ class CreateSandboxRequest:
     env: Optional[Dict[str, str]] = None
     labels: Optional[Dict[str, str]] = None
     batch_start_deadline_unix_ms: Optional[int] = None
+    idle_timeout_ms: Optional[int] = None
+    auto_pause: Optional[bool] = None
+    auto_resume: Optional[bool] = None
+    regions: Optional[List[str]] = None
+    region_fallback: Optional[bool] = None
+    egress_secrets: Optional[List[SecretMount]] = None
+    env_secrets: Optional[List[str]] = None
+    bucket_mounts: Optional[List[CloudBucketMount]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -214,6 +255,22 @@ class CreateSandboxRequest:
             out["labels"] = dict(self.labels)
         if self.batch_start_deadline_unix_ms is not None:
             out["batch_start_deadline_unix_ms"] = self.batch_start_deadline_unix_ms
+        if self.idle_timeout_ms is not None:
+            out["idle_timeout_ms"] = self.idle_timeout_ms
+        if self.auto_pause is not None:
+            out["auto_pause"] = self.auto_pause
+        if self.auto_resume is not None:
+            out["auto_resume"] = self.auto_resume
+        if self.regions is not None:
+            out["regions"] = list(self.regions)
+        if self.region_fallback is not None:
+            out["region_fallback"] = self.region_fallback
+        if self.egress_secrets is not None:
+            out["egress_secrets"] = [_item.to_dict() for _item in self.egress_secrets]
+        if self.env_secrets is not None:
+            out["env_secrets"] = list(self.env_secrets)
+        if self.bucket_mounts is not None:
+            out["bucket_mounts"] = [_item.to_dict() for _item in self.bucket_mounts]
         return out
 
     @classmethod
@@ -232,6 +289,14 @@ class CreateSandboxRequest:
             env=dict(data["env"]) if data.get("env") is not None else None,
             labels=dict(data["labels"]) if data.get("labels") is not None else None,
             batch_start_deadline_unix_ms=int(data["batch_start_deadline_unix_ms"]) if data.get("batch_start_deadline_unix_ms") is not None else None,
+            idle_timeout_ms=int(data["idle_timeout_ms"]) if data.get("idle_timeout_ms") is not None else None,
+            auto_pause=bool(data["auto_pause"]) if data.get("auto_pause") is not None else None,
+            auto_resume=bool(data["auto_resume"]) if data.get("auto_resume") is not None else None,
+            regions=list(data["regions"]) if data.get("regions") is not None else None,
+            region_fallback=bool(data["region_fallback"]) if data.get("region_fallback") is not None else None,
+            egress_secrets=[SecretMount.from_dict(_item) for _item in data["egress_secrets"]] if data.get("egress_secrets") is not None else None,
+            env_secrets=list(data["env_secrets"]) if data.get("env_secrets") is not None else None,
+            bucket_mounts=[CloudBucketMount.from_dict(_item) for _item in data["bucket_mounts"]] if data.get("bucket_mounts") is not None else None,
         )
 
 @dataclass
@@ -251,6 +316,15 @@ class Sandbox:
     exit_reason: Optional[SandboxExitReason] = None
     last_snapshot_id: Optional[str] = None
     deduplicated: Optional[bool] = None
+    idle_timeout_ms: Optional[int] = None
+    auto_pause: Optional[bool] = None
+    auto_resume: Optional[bool] = None
+    regions: Optional[List[str]] = None
+    region_fallback: Optional[bool] = None
+    placed_region: Optional[str] = None
+    egress_secrets: Optional[List[SecretMount]] = None
+    env_secrets: Optional[List[str]] = None
+    bucket_mounts: Optional[List[CloudBucketMount]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -274,6 +348,24 @@ class Sandbox:
         out["updated_unix_ms"] = self.updated_unix_ms
         if self.deduplicated is not None:
             out["deduplicated"] = self.deduplicated
+        if self.idle_timeout_ms is not None:
+            out["idle_timeout_ms"] = self.idle_timeout_ms
+        if self.auto_pause is not None:
+            out["auto_pause"] = self.auto_pause
+        if self.auto_resume is not None:
+            out["auto_resume"] = self.auto_resume
+        if self.regions is not None:
+            out["regions"] = list(self.regions)
+        if self.region_fallback is not None:
+            out["region_fallback"] = self.region_fallback
+        if self.placed_region is not None:
+            out["placed_region"] = self.placed_region
+        if self.egress_secrets is not None:
+            out["egress_secrets"] = [_item.to_dict() for _item in self.egress_secrets]
+        if self.env_secrets is not None:
+            out["env_secrets"] = list(self.env_secrets)
+        if self.bucket_mounts is not None:
+            out["bucket_mounts"] = [_item.to_dict() for _item in self.bucket_mounts]
         return out
 
     @classmethod
@@ -294,6 +386,15 @@ class Sandbox:
             exit_reason=data["exit_reason"] if data.get("exit_reason") is not None else None,
             last_snapshot_id=data["last_snapshot_id"] if data.get("last_snapshot_id") is not None else None,
             deduplicated=bool(data["deduplicated"]) if data.get("deduplicated") is not None else None,
+            idle_timeout_ms=int(data["idle_timeout_ms"]) if data.get("idle_timeout_ms") is not None else None,
+            auto_pause=bool(data["auto_pause"]) if data.get("auto_pause") is not None else None,
+            auto_resume=bool(data["auto_resume"]) if data.get("auto_resume") is not None else None,
+            regions=list(data["regions"]) if data.get("regions") is not None else None,
+            region_fallback=bool(data["region_fallback"]) if data.get("region_fallback") is not None else None,
+            placed_region=data["placed_region"] if data.get("placed_region") is not None else None,
+            egress_secrets=[SecretMount.from_dict(_item) for _item in data["egress_secrets"]] if data.get("egress_secrets") is not None else None,
+            env_secrets=list(data["env_secrets"]) if data.get("env_secrets") is not None else None,
+            bucket_mounts=[CloudBucketMount.from_dict(_item) for _item in data["bucket_mounts"]] if data.get("bucket_mounts") is not None else None,
         )
 
 @dataclass
@@ -1615,6 +1716,859 @@ class ServiceTokenListResponse:
             items=[ServiceToken.from_dict(_item) for _item in data["items"]],
         )
 
+@dataclass
+class GpuAffinitySpec:
+    min_interconnect: Optional[GpuInterconnectTier] = None
+    require_same_az: Optional[bool] = None
+    require_same_nvlink_fabric: Optional[bool] = None
+    require_single_nvlink_island: Optional[bool] = None
+    min_nvlink_links_per_gpu: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.min_interconnect is not None:
+            out["min_interconnect"] = self.min_interconnect
+        if self.require_same_az is not None:
+            out["require_same_az"] = self.require_same_az
+        if self.require_same_nvlink_fabric is not None:
+            out["require_same_nvlink_fabric"] = self.require_same_nvlink_fabric
+        if self.require_single_nvlink_island is not None:
+            out["require_single_nvlink_island"] = self.require_single_nvlink_island
+        if self.min_nvlink_links_per_gpu is not None:
+            out["min_nvlink_links_per_gpu"] = self.min_nvlink_links_per_gpu
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GpuAffinitySpec:
+        return cls(
+            min_interconnect=data["min_interconnect"] if data.get("min_interconnect") is not None else None,
+            require_same_az=bool(data["require_same_az"]) if data.get("require_same_az") is not None else None,
+            require_same_nvlink_fabric=bool(data["require_same_nvlink_fabric"]) if data.get("require_same_nvlink_fabric") is not None else None,
+            require_single_nvlink_island=bool(data["require_single_nvlink_island"]) if data.get("require_single_nvlink_island") is not None else None,
+            min_nvlink_links_per_gpu=int(data["min_nvlink_links_per_gpu"]) if data.get("min_nvlink_links_per_gpu") is not None else None,
+        )
+
+@dataclass
+class JobGroupMember:
+    rank: int
+    job_id: str
+    alias: str
+    state: SandboxState
+    worker_id: Optional[str] = None
+    region: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["rank"] = self.rank
+        out["job_id"] = self.job_id
+        out["alias"] = self.alias
+        out["state"] = self.state
+        if self.worker_id is not None:
+            out["worker_id"] = self.worker_id
+        if self.region is not None:
+            out["region"] = self.region
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> JobGroupMember:
+        return cls(
+            rank=int(data["rank"]),
+            job_id=data["job_id"],
+            alias=data["alias"],
+            state=data["state"],
+            worker_id=data["worker_id"] if data.get("worker_id") is not None else None,
+            region=data["region"] if data.get("region") is not None else None,
+        )
+
+@dataclass
+class CreateJobGroupRequest:
+    name: str
+    image: str
+    world_size: int
+    command: Optional[List[str]] = None
+    vcpus: Optional[float] = None
+    ram_mib: Optional[int] = None
+    tier: Optional[JobTier] = None
+    runtime: Optional[JobRuntime] = None
+    placement: Optional[GroupPlacementMode] = None
+    locality: Optional[GroupLocality] = None
+    anti_affinity_host: Optional[bool] = None
+    fate_sharing: Optional[GroupFateSharing] = None
+    gpu_affinity: Optional[GpuAffinitySpec] = None
+    master_port: Optional[int] = None
+    env: Optional[Dict[str, str]] = None
+    labels: Optional[Dict[str, str]] = None
+    regions: Optional[List[str]] = None
+    region_fallback: Optional[bool] = None
+    wait: Optional[bool] = None
+    wait_timeout_ms: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["name"] = self.name
+        out["image"] = self.image
+        out["world_size"] = self.world_size
+        if self.command is not None:
+            out["command"] = list(self.command)
+        if self.vcpus is not None:
+            out["vcpus"] = self.vcpus
+        if self.ram_mib is not None:
+            out["ram_mib"] = self.ram_mib
+        if self.tier is not None:
+            out["tier"] = self.tier
+        if self.runtime is not None:
+            out["runtime"] = self.runtime
+        if self.placement is not None:
+            out["placement"] = self.placement
+        if self.locality is not None:
+            out["locality"] = self.locality
+        if self.anti_affinity_host is not None:
+            out["anti_affinity_host"] = self.anti_affinity_host
+        if self.fate_sharing is not None:
+            out["fate_sharing"] = self.fate_sharing
+        if self.gpu_affinity is not None:
+            out["gpu_affinity"] = self.gpu_affinity.to_dict()
+        if self.master_port is not None:
+            out["master_port"] = self.master_port
+        if self.env is not None:
+            out["env"] = dict(self.env)
+        if self.labels is not None:
+            out["labels"] = dict(self.labels)
+        if self.regions is not None:
+            out["regions"] = list(self.regions)
+        if self.region_fallback is not None:
+            out["region_fallback"] = self.region_fallback
+        if self.wait is not None:
+            out["wait"] = self.wait
+        if self.wait_timeout_ms is not None:
+            out["wait_timeout_ms"] = self.wait_timeout_ms
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CreateJobGroupRequest:
+        return cls(
+            name=data["name"],
+            image=data["image"],
+            world_size=int(data["world_size"]),
+            command=list(data["command"]) if data.get("command") is not None else None,
+            vcpus=float(data["vcpus"]) if data.get("vcpus") is not None else None,
+            ram_mib=int(data["ram_mib"]) if data.get("ram_mib") is not None else None,
+            tier=data["tier"] if data.get("tier") is not None else None,
+            runtime=data["runtime"] if data.get("runtime") is not None else None,
+            placement=data["placement"] if data.get("placement") is not None else None,
+            locality=data["locality"] if data.get("locality") is not None else None,
+            anti_affinity_host=bool(data["anti_affinity_host"]) if data.get("anti_affinity_host") is not None else None,
+            fate_sharing=data["fate_sharing"] if data.get("fate_sharing") is not None else None,
+            gpu_affinity=GpuAffinitySpec.from_dict(data["gpu_affinity"]) if data.get("gpu_affinity") is not None else None,
+            master_port=int(data["master_port"]) if data.get("master_port") is not None else None,
+            env=dict(data["env"]) if data.get("env") is not None else None,
+            labels=dict(data["labels"]) if data.get("labels") is not None else None,
+            regions=list(data["regions"]) if data.get("regions") is not None else None,
+            region_fallback=bool(data["region_fallback"]) if data.get("region_fallback") is not None else None,
+            wait=bool(data["wait"]) if data.get("wait") is not None else None,
+            wait_timeout_ms=int(data["wait_timeout_ms"]) if data.get("wait_timeout_ms") is not None else None,
+        )
+
+@dataclass
+class JobGroup:
+    id: str
+    name: str
+    world_size: int
+    placement: GroupPlacementMode
+    locality: GroupLocality
+    anti_affinity_host: bool
+    fate_sharing: GroupFateSharing
+    master_addr: str
+    master_port: int
+    members: List[JobGroupMember]
+    created_unix_ms: int
+    updated_unix_ms: int
+    gpu_affinity: Optional[GpuAffinitySpec] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["id"] = self.id
+        out["name"] = self.name
+        out["world_size"] = self.world_size
+        out["placement"] = self.placement
+        out["locality"] = self.locality
+        out["anti_affinity_host"] = self.anti_affinity_host
+        out["fate_sharing"] = self.fate_sharing
+        if self.gpu_affinity is not None:
+            out["gpu_affinity"] = self.gpu_affinity.to_dict()
+        out["master_addr"] = self.master_addr
+        out["master_port"] = self.master_port
+        out["members"] = [_item.to_dict() for _item in self.members]
+        out["created_unix_ms"] = self.created_unix_ms
+        out["updated_unix_ms"] = self.updated_unix_ms
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> JobGroup:
+        return cls(
+            id=data["id"],
+            name=data["name"],
+            world_size=int(data["world_size"]),
+            placement=data["placement"],
+            locality=data["locality"],
+            anti_affinity_host=bool(data["anti_affinity_host"]),
+            fate_sharing=data["fate_sharing"],
+            master_addr=data["master_addr"],
+            master_port=int(data["master_port"]),
+            members=[JobGroupMember.from_dict(_item) for _item in data["members"]],
+            created_unix_ms=int(data["created_unix_ms"]),
+            updated_unix_ms=int(data["updated_unix_ms"]),
+            gpu_affinity=GpuAffinitySpec.from_dict(data["gpu_affinity"]) if data.get("gpu_affinity") is not None else None,
+        )
+
+@dataclass
+class JobGroupListResponse:
+    items: List[JobGroup]
+    next_cursor: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["items"] = [_item.to_dict() for _item in self.items]
+        if self.next_cursor is not None:
+            out["next_cursor"] = self.next_cursor
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> JobGroupListResponse:
+        return cls(
+            items=[JobGroup.from_dict(_item) for _item in data["items"]],
+            next_cursor=data["next_cursor"] if data.get("next_cursor") is not None else None,
+        )
+
+@dataclass
+class FsStat:
+    kind: FsFileKind
+    size: int
+    mode: int
+    uid: int
+    gid: int
+    nlink: int
+    ino: int
+    atime_ns: int
+    mtime_ns: int
+    ctime_ns: int
+    symlink_target: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["kind"] = self.kind
+        out["size"] = self.size
+        out["mode"] = self.mode
+        out["uid"] = self.uid
+        out["gid"] = self.gid
+        out["nlink"] = self.nlink
+        out["ino"] = self.ino
+        out["atime_ns"] = self.atime_ns
+        out["mtime_ns"] = self.mtime_ns
+        out["ctime_ns"] = self.ctime_ns
+        if self.symlink_target is not None:
+            out["symlink_target"] = self.symlink_target
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FsStat:
+        return cls(
+            kind=data["kind"],
+            size=int(data["size"]),
+            mode=int(data["mode"]),
+            uid=int(data["uid"]),
+            gid=int(data["gid"]),
+            nlink=int(data["nlink"]),
+            ino=int(data["ino"]),
+            atime_ns=int(data["atime_ns"]),
+            mtime_ns=int(data["mtime_ns"]),
+            ctime_ns=int(data["ctime_ns"]),
+            symlink_target=data["symlink_target"] if data.get("symlink_target") is not None else None,
+        )
+
+@dataclass
+class FsDirEntry:
+    name: str
+    kind: FsFileKind
+    ino: int
+    size: int
+    mode: int
+    mtime_ns: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["name"] = self.name
+        out["kind"] = self.kind
+        out["ino"] = self.ino
+        out["size"] = self.size
+        out["mode"] = self.mode
+        out["mtime_ns"] = self.mtime_ns
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FsDirEntry:
+        return cls(
+            name=data["name"],
+            kind=data["kind"],
+            ino=int(data["ino"]),
+            size=int(data["size"]),
+            mode=int(data["mode"]),
+            mtime_ns=int(data["mtime_ns"]),
+        )
+
+@dataclass
+class FsLsResponse:
+    path: str
+    entries: List[FsDirEntry]
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["path"] = self.path
+        out["entries"] = [_item.to_dict() for _item in self.entries]
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FsLsResponse:
+        return cls(
+            path=data["path"],
+            entries=[FsDirEntry.from_dict(_item) for _item in data["entries"]],
+        )
+
+@dataclass
+class FsMkdirRequest:
+    path: str
+    mode: Optional[int] = None
+    parents: Optional[bool] = None
+    as_root: Optional[bool] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["path"] = self.path
+        if self.mode is not None:
+            out["mode"] = self.mode
+        if self.parents is not None:
+            out["parents"] = self.parents
+        if self.as_root is not None:
+            out["as_root"] = self.as_root
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FsMkdirRequest:
+        return cls(
+            path=data["path"],
+            mode=int(data["mode"]) if data.get("mode") is not None else None,
+            parents=bool(data["parents"]) if data.get("parents") is not None else None,
+            as_root=bool(data["as_root"]) if data.get("as_root") is not None else None,
+        )
+
+@dataclass
+class FsMvRequest:
+    src: str
+    dst: str
+    replace: Optional[bool] = None
+    as_root: Optional[bool] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["src"] = self.src
+        out["dst"] = self.dst
+        if self.replace is not None:
+            out["replace"] = self.replace
+        if self.as_root is not None:
+            out["as_root"] = self.as_root
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FsMvRequest:
+        return cls(
+            src=data["src"],
+            dst=data["dst"],
+            replace=bool(data["replace"]) if data.get("replace") is not None else None,
+            as_root=bool(data["as_root"]) if data.get("as_root") is not None else None,
+        )
+
+@dataclass
+class FsOpResponse:
+    ok: bool
+    path: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["ok"] = self.ok
+        out["path"] = self.path
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FsOpResponse:
+        return cls(
+            ok=bool(data["ok"]),
+            path=data["path"],
+        )
+
+@dataclass
+class FsWatchEvent:
+    watch_id: int
+    seq: int
+    kind: FsWatchEventKind
+    path: str
+    is_dir: bool
+    old_path: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["watch_id"] = self.watch_id
+        out["seq"] = self.seq
+        out["kind"] = self.kind
+        out["path"] = self.path
+        if self.old_path is not None:
+            out["old_path"] = self.old_path
+        out["is_dir"] = self.is_dir
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FsWatchEvent:
+        return cls(
+            watch_id=int(data["watch_id"]),
+            seq=int(data["seq"]),
+            kind=data["kind"],
+            path=data["path"],
+            is_dir=bool(data["is_dir"]),
+            old_path=data["old_path"] if data.get("old_path") is not None else None,
+        )
+
+@dataclass
+class ExecStartRequest:
+    command: List[str]
+    env: Optional[Dict[str, str]] = None
+    workdir: Optional[str] = None
+    timeout_ms: Optional[int] = None
+    stdin: Optional[str] = None
+    detached: Optional[bool] = None
+    stream: Optional[bool] = None
+    max_output_buffer_bytes: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["command"] = list(self.command)
+        if self.env is not None:
+            out["env"] = dict(self.env)
+        if self.workdir is not None:
+            out["workdir"] = self.workdir
+        if self.timeout_ms is not None:
+            out["timeout_ms"] = self.timeout_ms
+        if self.stdin is not None:
+            out["stdin"] = self.stdin
+        if self.detached is not None:
+            out["detached"] = self.detached
+        if self.stream is not None:
+            out["stream"] = self.stream
+        if self.max_output_buffer_bytes is not None:
+            out["max_output_buffer_bytes"] = self.max_output_buffer_bytes
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecStartRequest:
+        return cls(
+            command=list(data["command"]),
+            env=dict(data["env"]) if data.get("env") is not None else None,
+            workdir=data["workdir"] if data.get("workdir") is not None else None,
+            timeout_ms=int(data["timeout_ms"]) if data.get("timeout_ms") is not None else None,
+            stdin=data["stdin"] if data.get("stdin") is not None else None,
+            detached=bool(data["detached"]) if data.get("detached") is not None else None,
+            stream=bool(data["stream"]) if data.get("stream") is not None else None,
+            max_output_buffer_bytes=int(data["max_output_buffer_bytes"]) if data.get("max_output_buffer_bytes") is not None else None,
+        )
+
+@dataclass
+class ExecStartedResponse:
+    exec_id: str
+    state: ExecStateKind
+    pid: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["exec_id"] = self.exec_id
+        if self.pid is not None:
+            out["pid"] = self.pid
+        out["state"] = self.state
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecStartedResponse:
+        return cls(
+            exec_id=data["exec_id"],
+            state=data["state"],
+            pid=int(data["pid"]) if data.get("pid") is not None else None,
+        )
+
+@dataclass
+class ExecStatusResponse:
+    exec_id: str
+    state: ExecStateKind
+    stdout_bytes: int
+    stderr_bytes: int
+    stdout_dropped_bytes: int
+    stderr_dropped_bytes: int
+    pid: Optional[int] = None
+    exit_code: Optional[int] = None
+    signal: Optional[int] = None
+    error_code: Optional[int] = None
+    error_message: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["exec_id"] = self.exec_id
+        out["state"] = self.state
+        if self.pid is not None:
+            out["pid"] = self.pid
+        if self.exit_code is not None:
+            out["exit_code"] = self.exit_code
+        if self.signal is not None:
+            out["signal"] = self.signal
+        if self.error_code is not None:
+            out["error_code"] = self.error_code
+        if self.error_message is not None:
+            out["error_message"] = self.error_message
+        out["stdout_bytes"] = self.stdout_bytes
+        out["stderr_bytes"] = self.stderr_bytes
+        out["stdout_dropped_bytes"] = self.stdout_dropped_bytes
+        out["stderr_dropped_bytes"] = self.stderr_dropped_bytes
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecStatusResponse:
+        return cls(
+            exec_id=data["exec_id"],
+            state=data["state"],
+            stdout_bytes=int(data["stdout_bytes"]),
+            stderr_bytes=int(data["stderr_bytes"]),
+            stdout_dropped_bytes=int(data["stdout_dropped_bytes"]),
+            stderr_dropped_bytes=int(data["stderr_dropped_bytes"]),
+            pid=int(data["pid"]) if data.get("pid") is not None else None,
+            exit_code=int(data["exit_code"]) if data.get("exit_code") is not None else None,
+            signal=int(data["signal"]) if data.get("signal") is not None else None,
+            error_code=int(data["error_code"]) if data.get("error_code") is not None else None,
+            error_message=data["error_message"] if data.get("error_message") is not None else None,
+        )
+
+@dataclass
+class ExecOutputResponse:
+    exec_id: str
+    stdout: str
+    stdout_offset: int
+    stdout_next_offset: int
+    stderr: str
+    stderr_offset: int
+    stderr_next_offset: int
+    done: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["exec_id"] = self.exec_id
+        out["stdout"] = self.stdout
+        out["stdout_offset"] = self.stdout_offset
+        out["stdout_next_offset"] = self.stdout_next_offset
+        out["stderr"] = self.stderr
+        out["stderr_offset"] = self.stderr_offset
+        out["stderr_next_offset"] = self.stderr_next_offset
+        out["done"] = self.done
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecOutputResponse:
+        return cls(
+            exec_id=data["exec_id"],
+            stdout=data["stdout"],
+            stdout_offset=int(data["stdout_offset"]),
+            stdout_next_offset=int(data["stdout_next_offset"]),
+            stderr=data["stderr"],
+            stderr_offset=int(data["stderr_offset"]),
+            stderr_next_offset=int(data["stderr_next_offset"]),
+            done=bool(data["done"]),
+        )
+
+@dataclass
+class ExecKillRequest:
+    signal: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.signal is not None:
+            out["signal"] = self.signal
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecKillRequest:
+        return cls(
+            signal=int(data["signal"]) if data.get("signal") is not None else None,
+        )
+
+@dataclass
+class ExecKillResponse:
+    exec_id: str
+    signaled: bool
+    signal: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["exec_id"] = self.exec_id
+        out["signaled"] = self.signaled
+        out["signal"] = self.signal
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecKillResponse:
+        return cls(
+            exec_id=data["exec_id"],
+            signaled=bool(data["signaled"]),
+            signal=int(data["signal"]),
+        )
+
+@dataclass
+class SecretMount:
+    name: str
+    mode: SecretMountMode
+    allowed_hosts: Optional[List[str]] = None
+    placeholder: Optional[str] = None
+    scope: Optional[SecretSubstitutionScope] = None
+    env_var: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["name"] = self.name
+        out["mode"] = self.mode
+        if self.allowed_hosts is not None:
+            out["allowed_hosts"] = list(self.allowed_hosts)
+        if self.placeholder is not None:
+            out["placeholder"] = self.placeholder
+        if self.scope is not None:
+            out["scope"] = self.scope
+        if self.env_var is not None:
+            out["env_var"] = self.env_var
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SecretMount:
+        return cls(
+            name=data["name"],
+            mode=data["mode"],
+            allowed_hosts=list(data["allowed_hosts"]) if data.get("allowed_hosts") is not None else None,
+            placeholder=data["placeholder"] if data.get("placeholder") is not None else None,
+            scope=data["scope"] if data.get("scope") is not None else None,
+            env_var=data["env_var"] if data.get("env_var") is not None else None,
+        )
+
+@dataclass
+class PutSecretRequest:
+    value: str
+    description: Optional[str] = None
+    allowed_hosts: Optional[List[str]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["value"] = self.value
+        if self.description is not None:
+            out["description"] = self.description
+        if self.allowed_hosts is not None:
+            out["allowed_hosts"] = list(self.allowed_hosts)
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PutSecretRequest:
+        return cls(
+            value=data["value"],
+            description=data["description"] if data.get("description") is not None else None,
+            allowed_hosts=list(data["allowed_hosts"]) if data.get("allowed_hosts") is not None else None,
+        )
+
+@dataclass
+class SecretMetadata:
+    name: str
+    version: int
+    created_unix_ms: int
+    updated_unix_ms: int
+    description: Optional[str] = None
+    allowed_hosts: Optional[List[str]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["name"] = self.name
+        out["version"] = self.version
+        if self.description is not None:
+            out["description"] = self.description
+        if self.allowed_hosts is not None:
+            out["allowed_hosts"] = list(self.allowed_hosts)
+        out["created_unix_ms"] = self.created_unix_ms
+        out["updated_unix_ms"] = self.updated_unix_ms
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SecretMetadata:
+        return cls(
+            name=data["name"],
+            version=int(data["version"]),
+            created_unix_ms=int(data["created_unix_ms"]),
+            updated_unix_ms=int(data["updated_unix_ms"]),
+            description=data["description"] if data.get("description") is not None else None,
+            allowed_hosts=list(data["allowed_hosts"]) if data.get("allowed_hosts") is not None else None,
+        )
+
+@dataclass
+class SecretListResponse:
+    items: List[SecretMetadata]
+    next_cursor: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["items"] = [_item.to_dict() for _item in self.items]
+        if self.next_cursor is not None:
+            out["next_cursor"] = self.next_cursor
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SecretListResponse:
+        return cls(
+            items=[SecretMetadata.from_dict(_item) for _item in data["items"]],
+            next_cursor=data["next_cursor"] if data.get("next_cursor") is not None else None,
+        )
+
+@dataclass
+class CloudBucketMount:
+    provider: BucketProvider
+    bucket: str
+    mount_path: str
+    prefix: Optional[str] = None
+    mode: Optional[BucketMountMode] = None
+    endpoint: Optional[str] = None
+    region: Optional[str] = None
+    credentials_secret: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["provider"] = self.provider
+        out["bucket"] = self.bucket
+        if self.prefix is not None:
+            out["prefix"] = self.prefix
+        out["mount_path"] = self.mount_path
+        if self.mode is not None:
+            out["mode"] = self.mode
+        if self.endpoint is not None:
+            out["endpoint"] = self.endpoint
+        if self.region is not None:
+            out["region"] = self.region
+        if self.credentials_secret is not None:
+            out["credentials_secret"] = self.credentials_secret
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CloudBucketMount:
+        return cls(
+            provider=data["provider"],
+            bucket=data["bucket"],
+            mount_path=data["mount_path"],
+            prefix=data["prefix"] if data.get("prefix") is not None else None,
+            mode=data["mode"] if data.get("mode") is not None else None,
+            endpoint=data["endpoint"] if data.get("endpoint") is not None else None,
+            region=data["region"] if data.get("region") is not None else None,
+            credentials_secret=data["credentials_secret"] if data.get("credentials_secret") is not None else None,
+        )
+
+@dataclass
+class BillingUsageSummary:
+    tenant_id: str
+    period_start_unix_ms: int
+    period_end_unix_ms: int
+    cpu_ms: int
+    memory_mib_ms: int
+    gpu_ms: int
+    egress_bytes: int
+    storage_gib_hours: float
+    total_cost_micros: int
+    credit_balance_micros: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["tenant_id"] = self.tenant_id
+        out["period_start_unix_ms"] = self.period_start_unix_ms
+        out["period_end_unix_ms"] = self.period_end_unix_ms
+        out["cpu_ms"] = self.cpu_ms
+        out["memory_mib_ms"] = self.memory_mib_ms
+        out["gpu_ms"] = self.gpu_ms
+        out["egress_bytes"] = self.egress_bytes
+        out["storage_gib_hours"] = self.storage_gib_hours
+        out["total_cost_micros"] = self.total_cost_micros
+        if self.credit_balance_micros is not None:
+            out["credit_balance_micros"] = self.credit_balance_micros
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BillingUsageSummary:
+        return cls(
+            tenant_id=data["tenant_id"],
+            period_start_unix_ms=int(data["period_start_unix_ms"]),
+            period_end_unix_ms=int(data["period_end_unix_ms"]),
+            cpu_ms=int(data["cpu_ms"]),
+            memory_mib_ms=int(data["memory_mib_ms"]),
+            gpu_ms=int(data["gpu_ms"]),
+            egress_bytes=int(data["egress_bytes"]),
+            storage_gib_hours=float(data["storage_gib_hours"]),
+            total_cost_micros=int(data["total_cost_micros"]),
+            credit_balance_micros=int(data["credit_balance_micros"]) if data.get("credit_balance_micros") is not None else None,
+        )
+
+@dataclass
+class BillingDebitEntry:
+    id: str
+    resource: str
+    quantity: float
+    unit: str
+    amount_micros: int
+    timestamp_unix_ms: int
+    job_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["id"] = self.id
+        if self.job_id is not None:
+            out["job_id"] = self.job_id
+        out["resource"] = self.resource
+        out["quantity"] = self.quantity
+        out["unit"] = self.unit
+        out["amount_micros"] = self.amount_micros
+        out["timestamp_unix_ms"] = self.timestamp_unix_ms
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BillingDebitEntry:
+        return cls(
+            id=data["id"],
+            resource=data["resource"],
+            quantity=float(data["quantity"]),
+            unit=data["unit"],
+            amount_micros=int(data["amount_micros"]),
+            timestamp_unix_ms=int(data["timestamp_unix_ms"]),
+            job_id=data["job_id"] if data.get("job_id") is not None else None,
+        )
+
+@dataclass
+class BillingLedgerResponse:
+    items: List[BillingDebitEntry]
+    next_cursor: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        out["items"] = [_item.to_dict() for _item in self.items]
+        if self.next_cursor is not None:
+            out["next_cursor"] = self.next_cursor
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BillingLedgerResponse:
+        return cls(
+            items=[BillingDebitEntry.from_dict(_item) for _item in data["items"]],
+            next_cursor=data["next_cursor"] if data.get("next_cursor") is not None else None,
+        )
+
 ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "healthz": {"method": "GET", "path": "/healthz", "tag": "system", "idempotent": False, "request": None, "response": "HealthResponse"},
     "get_quotas": {"method": "GET", "path": "/v1/quotas", "tag": "system", "idempotent": False, "request": None, "response": "QuotasResponse"},
@@ -1670,6 +2624,25 @@ ENDPOINTS: Dict[str, Dict[str, Any]] = {
     "list_service_tokens": {"method": "GET", "path": "/v1/service-tokens", "tag": "tokens", "idempotent": False, "request": None, "response": "ServiceTokenListResponse"},
     "create_service_token": {"method": "POST", "path": "/v1/service-tokens", "tag": "tokens", "idempotent": False, "request": "CreateServiceTokenRequest", "response": "IssuedServiceToken"},
     "delete_service_token": {"method": "DELETE", "path": "/v1/service-tokens/{id}", "tag": "tokens", "idempotent": False, "request": None, "response": "DeleteResponse"},
+    "create_job_group": {"method": "POST", "path": "/v1/job-groups", "tag": "job-groups", "idempotent": True, "request": "CreateJobGroupRequest", "response": "JobGroup"},
+    "list_job_groups": {"method": "GET", "path": "/v1/job-groups", "tag": "job-groups", "idempotent": False, "request": None, "response": "JobGroupListResponse"},
+    "get_job_group": {"method": "GET", "path": "/v1/job-groups/{group_id}", "tag": "job-groups", "idempotent": False, "request": None, "response": "JobGroup"},
+    "delete_job_group": {"method": "DELETE", "path": "/v1/job-groups/{group_id}", "tag": "job-groups", "idempotent": False, "request": None, "response": "DeleteResponse"},
+    "fs_stat": {"method": "GET", "path": "/v1/sandboxes/{job_id}/fs/stat", "tag": "fs", "idempotent": False, "request": None, "response": "FsStat"},
+    "fs_ls": {"method": "GET", "path": "/v1/sandboxes/{job_id}/fs/ls", "tag": "fs", "idempotent": False, "request": None, "response": "FsLsResponse"},
+    "fs_mkdir": {"method": "POST", "path": "/v1/sandboxes/{job_id}/fs/mkdir", "tag": "fs", "idempotent": False, "request": "FsMkdirRequest", "response": "FsOpResponse"},
+    "fs_rm": {"method": "DELETE", "path": "/v1/sandboxes/{job_id}/fs", "tag": "fs", "idempotent": False, "request": None, "response": "DeleteResponse"},
+    "fs_mv": {"method": "POST", "path": "/v1/sandboxes/{job_id}/fs/mv", "tag": "fs", "idempotent": False, "request": "FsMvRequest", "response": "FsOpResponse"},
+    "exec_start": {"method": "POST", "path": "/v1/sandboxes/{job_id}/exec/start", "tag": "exec", "idempotent": False, "request": "ExecStartRequest", "response": "ExecStartedResponse"},
+    "exec_poll": {"method": "GET", "path": "/v1/sandboxes/{job_id}/exec/{exec_id}", "tag": "exec", "idempotent": False, "request": None, "response": "ExecStatusResponse"},
+    "exec_output": {"method": "GET", "path": "/v1/sandboxes/{job_id}/exec/{exec_id}/output", "tag": "exec", "idempotent": False, "request": None, "response": "ExecOutputResponse"},
+    "exec_kill": {"method": "POST", "path": "/v1/sandboxes/{job_id}/exec/{exec_id}/kill", "tag": "exec", "idempotent": False, "request": "ExecKillRequest", "response": "ExecKillResponse"},
+    "put_secret": {"method": "PUT", "path": "/v1/secrets/{name}", "tag": "secrets", "idempotent": False, "request": "PutSecretRequest", "response": "SecretMetadata"},
+    "list_secrets": {"method": "GET", "path": "/v1/secrets", "tag": "secrets", "idempotent": False, "request": None, "response": "SecretListResponse"},
+    "get_secret": {"method": "GET", "path": "/v1/secrets/{name}", "tag": "secrets", "idempotent": False, "request": None, "response": "SecretMetadata"},
+    "delete_secret": {"method": "DELETE", "path": "/v1/secrets/{name}", "tag": "secrets", "idempotent": False, "request": None, "response": "DeleteResponse"},
+    "get_billing_usage": {"method": "GET", "path": "/v1/billing/usage", "tag": "billing", "idempotent": False, "request": None, "response": "BillingUsageSummary"},
+    "list_billing_ledger": {"method": "GET", "path": "/v1/billing/ledger", "tag": "billing", "idempotent": False, "request": None, "response": "BillingLedgerResponse"},
 }
 
 class GeneratedApiError(Exception):
@@ -1777,272 +2750,367 @@ class GeneratedHttpClient:
             ) from None
 
     def healthz(self) -> HealthResponse:
-        path = "/healthz"
-        raw = self._request("GET", path)
-        return HealthResponse.from_dict(raw)
+        _url_path = "/healthz"
+        _raw = self._request("GET", _url_path)
+        return HealthResponse.from_dict(_raw)
 
     def get_quotas(self) -> QuotasResponse:
-        path = "/v1/quotas"
-        raw = self._request("GET", path)
-        return QuotasResponse.from_dict(raw)
+        _url_path = "/v1/quotas"
+        _raw = self._request("GET", _url_path)
+        return QuotasResponse.from_dict(_raw)
 
     def create_sandbox(self, req: Optional[CreateSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Sandbox:
-        path = "/v1/sandboxes"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return Sandbox.from_dict(raw)
+        _url_path = "/v1/sandboxes"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return Sandbox.from_dict(_raw)
 
     def list_sandboxes(self, *, cursor: Optional[str] = None, limit: Optional[int] = None, after: Optional[str] = None, state: Optional[SandboxState] = None) -> SandboxListResponse:
-        path = "/v1/sandboxes"
-        raw = self._request("GET", path, query={"cursor": cursor, "limit": limit, "after": after, "state": state})
-        return SandboxListResponse.from_dict(raw)
+        _url_path = "/v1/sandboxes"
+        _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit, "after": after, "state": state})
+        return SandboxListResponse.from_dict(_raw)
 
     def get_sandbox(self, id: str) -> Sandbox:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}"
-        raw = self._request("GET", path)
-        return Sandbox.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return Sandbox.from_dict(_raw)
 
     def delete_sandbox(self, id: str) -> DeleteResponse:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}"
-        raw = self._request("DELETE", path)
-        return DeleteResponse.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
 
     def terminate_sandbox(self, id: str, req: Optional[TerminateSandboxRequest] = None) -> TerminateSandboxResponse:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/terminate"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None)
-        return TerminateSandboxResponse.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/terminate"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return TerminateSandboxResponse.from_dict(_raw)
 
     def resume_sandbox(self, id: str, req: Optional[ResumeSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Sandbox:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/resume"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return Sandbox.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/resume"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return Sandbox.from_dict(_raw)
 
     def fork_sandbox(self, id: str, req: Optional[ForkSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Sandbox:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/fork"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return Sandbox.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/fork"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return Sandbox.from_dict(_raw)
 
     def snapshot_sandbox(self, id: str, req: Optional[SnapshotSandboxRequest] = None, *, idempotency_key: Optional[str] = None) -> Snapshot:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/snapshot"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return Snapshot.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/snapshot"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return Snapshot.from_dict(_raw)
 
     def get_sandbox_logs(self, id: str, *, tail: Optional[int] = None, follow: Optional[bool] = None, since_unix_ms: Optional[int] = None) -> SandboxLogsResponse:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/logs"
-        raw = self._request("GET", path, query={"tail": tail, "follow": follow, "since_unix_ms": since_unix_ms})
-        return SandboxLogsResponse.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/logs"
+        _raw = self._request("GET", _url_path, query={"tail": tail, "follow": follow, "since_unix_ms": since_unix_ms})
+        return SandboxLogsResponse.from_dict(_raw)
 
     def exec_sandbox(self, id: str, req: Optional[ExecSandboxRequest] = None) -> ExecSandboxResponse:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/exec"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None)
-        return ExecSandboxResponse.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/exec"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return ExecSandboxResponse.from_dict(_raw)
 
     def clone_snapshot(self, snapshot_id: str, req: Optional[CloneSnapshotRequest] = None, *, idempotency_key: Optional[str] = None) -> Sandbox:
-        path = f"/v1/snapshots/{urllib.parse.quote(str(snapshot_id), safe='')}/clone"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return Sandbox.from_dict(raw)
+        _url_path = f"/v1/snapshots/{urllib.parse.quote(str(snapshot_id), safe='')}/clone"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return Sandbox.from_dict(_raw)
 
     def delete_snapshot(self, snapshot_id: str) -> DeleteResponse:
-        path = f"/v1/snapshots/{urllib.parse.quote(str(snapshot_id), safe='')}"
-        raw = self._request("DELETE", path)
-        return DeleteResponse.from_dict(raw)
+        _url_path = f"/v1/snapshots/{urllib.parse.quote(str(snapshot_id), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
 
     def put_tunnel(self, id: str, port: int, req: Optional[PutTunnelRequest] = None) -> Tunnel:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
-        raw = self._request("PUT", path, body=req.to_dict() if req is not None else None)
-        return Tunnel.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
+        _raw = self._request("PUT", _url_path, body=req.to_dict() if req is not None else None)
+        return Tunnel.from_dict(_raw)
 
     def list_tunnels(self, id: str) -> TunnelListResponse:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels"
-        raw = self._request("GET", path)
-        return TunnelListResponse.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels"
+        _raw = self._request("GET", _url_path)
+        return TunnelListResponse.from_dict(_raw)
 
     def get_tunnel(self, id: str, port: int) -> Tunnel:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
-        raw = self._request("GET", path)
-        return Tunnel.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return Tunnel.from_dict(_raw)
 
     def delete_tunnel(self, id: str, port: int) -> DeleteResponse:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
-        raw = self._request("DELETE", path)
-        return DeleteResponse.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
 
     def rotate_tunnel(self, id: str, port: int) -> Tunnel:
-        path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}/rotate"
-        raw = self._request("POST", path)
-        return Tunnel.from_dict(raw)
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(id), safe='')}/tunnels/{urllib.parse.quote(str(port), safe='')}/rotate"
+        _raw = self._request("POST", _url_path)
+        return Tunnel.from_dict(_raw)
 
     def create_function(self, req: Optional[CreateFunctionRequest] = None, *, idempotency_key: Optional[str] = None) -> FunctionPool:
-        path = "/v1/functions"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return FunctionPool.from_dict(raw)
+        _url_path = "/v1/functions"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return FunctionPool.from_dict(_raw)
 
     def list_functions(self, *, cursor: Optional[str] = None, limit: Optional[int] = None) -> FunctionListResponse:
-        path = "/v1/functions"
-        raw = self._request("GET", path, query={"cursor": cursor, "limit": limit})
-        return FunctionListResponse.from_dict(raw)
+        _url_path = "/v1/functions"
+        _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit})
+        return FunctionListResponse.from_dict(_raw)
 
     def get_function(self, name: str) -> FunctionPool:
-        path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}"
-        raw = self._request("GET", path)
-        return FunctionPool.from_dict(raw)
+        _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return FunctionPool.from_dict(_raw)
 
     def update_function(self, name: str, req: Optional[UpdateFunctionRequest] = None) -> FunctionPool:
-        path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}"
-        raw = self._request("PATCH", path, body=req.to_dict() if req is not None else None)
-        return FunctionPool.from_dict(raw)
+        _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("PATCH", _url_path, body=req.to_dict() if req is not None else None)
+        return FunctionPool.from_dict(_raw)
 
     def delete_function(self, name: str) -> DeleteResponse:
-        path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}"
-        raw = self._request("DELETE", path)
-        return DeleteResponse.from_dict(raw)
+        _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
 
     def rollback_function(self, name: str, req: Optional[RollbackFunctionRequest] = None) -> FunctionPool:
-        path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}/rollback"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None)
-        return FunctionPool.from_dict(raw)
+        _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}/rollback"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return FunctionPool.from_dict(_raw)
 
     def admit_function(self, name: str, req: Optional[FunctionAdmissionRequest] = None) -> FunctionAdmissionResponse:
-        path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}/admissions"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None)
-        return FunctionAdmissionResponse.from_dict(raw)
+        _url_path = f"/v1/functions/{urllib.parse.quote(str(name), safe='')}/admissions"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return FunctionAdmissionResponse.from_dict(_raw)
 
     def create_workflow(self, req: Optional[CreateWorkflowRequest] = None, *, idempotency_key: Optional[str] = None) -> Workflow:
-        path = "/v1/workflows"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return Workflow.from_dict(raw)
+        _url_path = "/v1/workflows"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return Workflow.from_dict(_raw)
 
     def list_workflows(self, *, cursor: Optional[str] = None, limit: Optional[int] = None) -> WorkflowListResponse:
-        path = "/v1/workflows"
-        raw = self._request("GET", path, query={"cursor": cursor, "limit": limit})
-        return WorkflowListResponse.from_dict(raw)
+        _url_path = "/v1/workflows"
+        _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit})
+        return WorkflowListResponse.from_dict(_raw)
 
     def get_workflow(self, name: str) -> Workflow:
-        path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}"
-        raw = self._request("GET", path)
-        return Workflow.from_dict(raw)
+        _url_path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return Workflow.from_dict(_raw)
 
     def update_workflow(self, name: str, req: Optional[UpdateWorkflowRequest] = None) -> Workflow:
-        path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}"
-        raw = self._request("PATCH", path, body=req.to_dict() if req is not None else None)
-        return Workflow.from_dict(raw)
+        _url_path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("PATCH", _url_path, body=req.to_dict() if req is not None else None)
+        return Workflow.from_dict(_raw)
 
     def delete_workflow(self, name: str) -> DeleteResponse:
-        path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}"
-        raw = self._request("DELETE", path)
-        return DeleteResponse.from_dict(raw)
+        _url_path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
 
     def start_workflow_run(self, name: str, req: Optional[StartWorkflowRunRequest] = None, *, idempotency_key: Optional[str] = None) -> WorkflowRun:
-        path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}/runs"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return WorkflowRun.from_dict(raw)
+        _url_path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}/runs"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return WorkflowRun.from_dict(_raw)
 
     def list_workflow_runs(self, name: str, *, cursor: Optional[str] = None, limit: Optional[int] = None, state: Optional[WorkflowRunState] = None) -> WorkflowRunListResponse:
-        path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}/runs"
-        raw = self._request("GET", path, query={"cursor": cursor, "limit": limit, "state": state})
-        return WorkflowRunListResponse.from_dict(raw)
+        _url_path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}/runs"
+        _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit, "state": state})
+        return WorkflowRunListResponse.from_dict(_raw)
 
     def get_workflow_run(self, name: str, run_id: str) -> WorkflowRun:
-        path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}/runs/{urllib.parse.quote(str(run_id), safe='')}"
-        raw = self._request("GET", path)
-        return WorkflowRun.from_dict(raw)
+        _url_path = f"/v1/workflows/{urllib.parse.quote(str(name), safe='')}/runs/{urllib.parse.quote(str(run_id), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return WorkflowRun.from_dict(_raw)
 
     def create_cron_trigger(self, req: Optional[CreateCronTriggerRequest] = None, *, idempotency_key: Optional[str] = None) -> CronTrigger:
-        path = "/v1/triggers/cron"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return CronTrigger.from_dict(raw)
+        _url_path = "/v1/triggers/cron"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return CronTrigger.from_dict(_raw)
 
     def list_cron_triggers(self, *, cursor: Optional[str] = None, limit: Optional[int] = None) -> CronTriggerListResponse:
-        path = "/v1/triggers/cron"
-        raw = self._request("GET", path, query={"cursor": cursor, "limit": limit})
-        return CronTriggerListResponse.from_dict(raw)
+        _url_path = "/v1/triggers/cron"
+        _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit})
+        return CronTriggerListResponse.from_dict(_raw)
 
     def get_cron_trigger(self, id: str) -> CronTrigger:
-        path = f"/v1/triggers/cron/{urllib.parse.quote(str(id), safe='')}"
-        raw = self._request("GET", path)
-        return CronTrigger.from_dict(raw)
+        _url_path = f"/v1/triggers/cron/{urllib.parse.quote(str(id), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return CronTrigger.from_dict(_raw)
 
     def update_cron_trigger(self, id: str, req: Optional[UpdateCronTriggerRequest] = None) -> CronTrigger:
-        path = f"/v1/triggers/cron/{urllib.parse.quote(str(id), safe='')}"
-        raw = self._request("PATCH", path, body=req.to_dict() if req is not None else None)
-        return CronTrigger.from_dict(raw)
+        _url_path = f"/v1/triggers/cron/{urllib.parse.quote(str(id), safe='')}"
+        _raw = self._request("PATCH", _url_path, body=req.to_dict() if req is not None else None)
+        return CronTrigger.from_dict(_raw)
 
     def delete_cron_trigger(self, id: str) -> DeleteResponse:
-        path = f"/v1/triggers/cron/{urllib.parse.quote(str(id), safe='')}"
-        raw = self._request("DELETE", path)
-        return DeleteResponse.from_dict(raw)
+        _url_path = f"/v1/triggers/cron/{urllib.parse.quote(str(id), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
 
     def create_image_build_context(self, req: Optional[CreateImageBuildContextRequest] = None) -> ImageBuildContext:
-        path = "/v1/image-builds/contexts"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None)
-        return ImageBuildContext.from_dict(raw)
+        _url_path = "/v1/image-builds/contexts"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return ImageBuildContext.from_dict(_raw)
 
     def create_image_build(self, req: Optional[CreateImageBuildRequest] = None, *, idempotency_key: Optional[str] = None) -> ImageBuild:
-        path = "/v1/image-builds"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
-        return ImageBuild.from_dict(raw)
+        _url_path = "/v1/image-builds"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return ImageBuild.from_dict(_raw)
 
     def get_image_build(self, id: str) -> ImageBuild:
-        path = f"/v1/image-builds/{urllib.parse.quote(str(id), safe='')}"
-        raw = self._request("GET", path)
-        return ImageBuild.from_dict(raw)
+        _url_path = f"/v1/image-builds/{urllib.parse.quote(str(id), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return ImageBuild.from_dict(_raw)
 
     def list_aliases(self) -> AliasListResponse:
-        path = "/v1/aliases"
-        raw = self._request("GET", path)
-        return AliasListResponse.from_dict(raw)
+        _url_path = "/v1/aliases"
+        _raw = self._request("GET", _url_path)
+        return AliasListResponse.from_dict(_raw)
 
     def put_alias(self, alias: str, req: Optional[PutAliasRequest] = None) -> AliasBinding:
-        path = f"/v1/aliases/{urllib.parse.quote(str(alias), safe='')}"
-        raw = self._request("PUT", path, body=req.to_dict() if req is not None else None)
-        return AliasBinding.from_dict(raw)
+        _url_path = f"/v1/aliases/{urllib.parse.quote(str(alias), safe='')}"
+        _raw = self._request("PUT", _url_path, body=req.to_dict() if req is not None else None)
+        return AliasBinding.from_dict(_raw)
 
     def delete_alias(self, alias: str) -> DeleteResponse:
-        path = f"/v1/aliases/{urllib.parse.quote(str(alias), safe='')}"
-        raw = self._request("DELETE", path)
-        return DeleteResponse.from_dict(raw)
+        _url_path = f"/v1/aliases/{urllib.parse.quote(str(alias), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
 
     def list_ingress_routes(self) -> IngressRouteListResponse:
-        path = "/v1/ingress/routes"
-        raw = self._request("GET", path)
-        return IngressRouteListResponse.from_dict(raw)
+        _url_path = "/v1/ingress/routes"
+        _raw = self._request("GET", _url_path)
+        return IngressRouteListResponse.from_dict(_raw)
 
     def put_ingress_route(self, hostname: str, req: Optional[PutIngressRouteRequest] = None) -> IngressRoute:
-        path = f"/v1/ingress/routes/{urllib.parse.quote(str(hostname), safe='')}"
-        raw = self._request("PUT", path, body=req.to_dict() if req is not None else None)
-        return IngressRoute.from_dict(raw)
+        _url_path = f"/v1/ingress/routes/{urllib.parse.quote(str(hostname), safe='')}"
+        _raw = self._request("PUT", _url_path, body=req.to_dict() if req is not None else None)
+        return IngressRoute.from_dict(_raw)
 
     def delete_ingress_route(self, hostname: str) -> DeleteResponse:
-        path = f"/v1/ingress/routes/{urllib.parse.quote(str(hostname), safe='')}"
-        raw = self._request("DELETE", path)
-        return DeleteResponse.from_dict(raw)
+        _url_path = f"/v1/ingress/routes/{urllib.parse.quote(str(hostname), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
 
     def list_ingress_certs(self) -> IngressCertListResponse:
-        path = "/v1/ingress/certs"
-        raw = self._request("GET", path)
-        return IngressCertListResponse.from_dict(raw)
+        _url_path = "/v1/ingress/certs"
+        _raw = self._request("GET", _url_path)
+        return IngressCertListResponse.from_dict(_raw)
 
     def create_ingress_cert(self, req: Optional[CreateIngressCertRequest] = None) -> IngressCert:
-        path = "/v1/ingress/certs"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None)
-        return IngressCert.from_dict(raw)
+        _url_path = "/v1/ingress/certs"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return IngressCert.from_dict(_raw)
 
     def get_ingress_cert(self, id: str) -> IngressCert:
-        path = f"/v1/ingress/certs/{urllib.parse.quote(str(id), safe='')}"
-        raw = self._request("GET", path)
-        return IngressCert.from_dict(raw)
+        _url_path = f"/v1/ingress/certs/{urllib.parse.quote(str(id), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return IngressCert.from_dict(_raw)
 
     def list_service_tokens(self) -> ServiceTokenListResponse:
-        path = "/v1/service-tokens"
-        raw = self._request("GET", path)
-        return ServiceTokenListResponse.from_dict(raw)
+        _url_path = "/v1/service-tokens"
+        _raw = self._request("GET", _url_path)
+        return ServiceTokenListResponse.from_dict(_raw)
 
     def create_service_token(self, req: Optional[CreateServiceTokenRequest] = None) -> IssuedServiceToken:
-        path = "/v1/service-tokens"
-        raw = self._request("POST", path, body=req.to_dict() if req is not None else None)
-        return IssuedServiceToken.from_dict(raw)
+        _url_path = "/v1/service-tokens"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return IssuedServiceToken.from_dict(_raw)
 
     def delete_service_token(self, id: str) -> DeleteResponse:
-        path = f"/v1/service-tokens/{urllib.parse.quote(str(id), safe='')}"
-        raw = self._request("DELETE", path)
-        return DeleteResponse.from_dict(raw)
+        _url_path = f"/v1/service-tokens/{urllib.parse.quote(str(id), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
+
+    def create_job_group(self, req: Optional[CreateJobGroupRequest] = None, *, idempotency_key: Optional[str] = None) -> JobGroup:
+        _url_path = "/v1/job-groups"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None, idempotency_key=idempotency_key)
+        return JobGroup.from_dict(_raw)
+
+    def list_job_groups(self, *, cursor: Optional[str] = None, limit: Optional[int] = None) -> JobGroupListResponse:
+        _url_path = "/v1/job-groups"
+        _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit})
+        return JobGroupListResponse.from_dict(_raw)
+
+    def get_job_group(self, group_id: str) -> JobGroup:
+        _url_path = f"/v1/job-groups/{urllib.parse.quote(str(group_id), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return JobGroup.from_dict(_raw)
+
+    def delete_job_group(self, group_id: str) -> DeleteResponse:
+        _url_path = f"/v1/job-groups/{urllib.parse.quote(str(group_id), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
+
+    def fs_stat(self, job_id: str, *, path: Optional[str] = None, follow_symlinks: Optional[bool] = None, as_root: Optional[bool] = None) -> FsStat:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/stat"
+        _raw = self._request("GET", _url_path, query={"path": path, "follow_symlinks": follow_symlinks, "as_root": as_root})
+        return FsStat.from_dict(_raw)
+
+    def fs_ls(self, job_id: str, *, path: Optional[str] = None, as_root: Optional[bool] = None) -> FsLsResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/ls"
+        _raw = self._request("GET", _url_path, query={"path": path, "as_root": as_root})
+        return FsLsResponse.from_dict(_raw)
+
+    def fs_mkdir(self, job_id: str, req: Optional[FsMkdirRequest] = None) -> FsOpResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/mkdir"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return FsOpResponse.from_dict(_raw)
+
+    def fs_rm(self, job_id: str, *, path: Optional[str] = None, recursive: Optional[bool] = None, force: Optional[bool] = None, as_root: Optional[bool] = None) -> DeleteResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs"
+        _raw = self._request("DELETE", _url_path, query={"path": path, "recursive": recursive, "force": force, "as_root": as_root})
+        return DeleteResponse.from_dict(_raw)
+
+    def fs_mv(self, job_id: str, req: Optional[FsMvRequest] = None) -> FsOpResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/fs/mv"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return FsOpResponse.from_dict(_raw)
+
+    def exec_start(self, job_id: str, req: Optional[ExecStartRequest] = None) -> ExecStartedResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/start"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return ExecStartedResponse.from_dict(_raw)
+
+    def exec_poll(self, job_id: str, exec_id: str) -> ExecStatusResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return ExecStatusResponse.from_dict(_raw)
+
+    def exec_output(self, job_id: str, exec_id: str, *, stdout_offset: Optional[int] = None, stderr_offset: Optional[int] = None, max_bytes: Optional[int] = None) -> ExecOutputResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/output"
+        _raw = self._request("GET", _url_path, query={"stdout_offset": stdout_offset, "stderr_offset": stderr_offset, "max_bytes": max_bytes})
+        return ExecOutputResponse.from_dict(_raw)
+
+    def exec_kill(self, job_id: str, exec_id: str, req: Optional[ExecKillRequest] = None) -> ExecKillResponse:
+        _url_path = f"/v1/sandboxes/{urllib.parse.quote(str(job_id), safe='')}/exec/{urllib.parse.quote(str(exec_id), safe='')}/kill"
+        _raw = self._request("POST", _url_path, body=req.to_dict() if req is not None else None)
+        return ExecKillResponse.from_dict(_raw)
+
+    def put_secret(self, name: str, req: Optional[PutSecretRequest] = None) -> SecretMetadata:
+        _url_path = f"/v1/secrets/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("PUT", _url_path, body=req.to_dict() if req is not None else None)
+        return SecretMetadata.from_dict(_raw)
+
+    def list_secrets(self, *, cursor: Optional[str] = None, limit: Optional[int] = None) -> SecretListResponse:
+        _url_path = "/v1/secrets"
+        _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit})
+        return SecretListResponse.from_dict(_raw)
+
+    def get_secret(self, name: str) -> SecretMetadata:
+        _url_path = f"/v1/secrets/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("GET", _url_path)
+        return SecretMetadata.from_dict(_raw)
+
+    def delete_secret(self, name: str) -> DeleteResponse:
+        _url_path = f"/v1/secrets/{urllib.parse.quote(str(name), safe='')}"
+        _raw = self._request("DELETE", _url_path)
+        return DeleteResponse.from_dict(_raw)
+
+    def get_billing_usage(self, *, start_unix_ms: Optional[int] = None, end_unix_ms: Optional[int] = None) -> BillingUsageSummary:
+        _url_path = "/v1/billing/usage"
+        _raw = self._request("GET", _url_path, query={"start_unix_ms": start_unix_ms, "end_unix_ms": end_unix_ms})
+        return BillingUsageSummary.from_dict(_raw)
+
+    def list_billing_ledger(self, *, cursor: Optional[str] = None, limit: Optional[int] = None, start_unix_ms: Optional[int] = None, end_unix_ms: Optional[int] = None) -> BillingLedgerResponse:
+        _url_path = "/v1/billing/ledger"
+        _raw = self._request("GET", _url_path, query={"cursor": cursor, "limit": limit, "start_unix_ms": start_unix_ms, "end_unix_ms": end_unix_ms})
+        return BillingLedgerResponse.from_dict(_raw)
 

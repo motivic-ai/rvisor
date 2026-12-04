@@ -1994,6 +1994,799 @@
           }
         }
       }
+    },
+    "/v1/job-groups": {
+      "post": {
+        "operationId": "create_job_group",
+        "summary": "Create a gang-scheduled job group",
+        "tags": ["job-groups"],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateJobGroupRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/JobGroup" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "list_job_groups",
+        "summary": "List job groups",
+        "tags": ["job-groups"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/JobGroupListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/job-groups/{group_id}": {
+      "get": {
+        "operationId": "get_job_group",
+        "summary": "Get a job group",
+        "tags": ["job-groups"],
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/JobGroup" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_job_group",
+        "summary": "Delete a job group",
+        "tags": ["job-groups"],
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/fs/stat": {
+      "get": {
+        "operationId": "fs_stat",
+        "summary": "Stat a path in a sandbox filesystem",
+        "tags": ["fs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "follow_symlinks",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          },
+          {
+            "name": "as_root",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FsStat" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/fs/ls": {
+      "get": {
+        "operationId": "fs_ls",
+        "summary": "List directory entries in a sandbox filesystem",
+        "tags": ["fs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "as_root",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FsLsResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/fs/mkdir": {
+      "post": {
+        "operationId": "fs_mkdir",
+        "summary": "Create a directory in a sandbox filesystem",
+        "tags": ["fs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/FsMkdirRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FsOpResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/fs": {
+      "delete": {
+        "operationId": "fs_rm",
+        "summary": "Remove a file or directory in a sandbox filesystem",
+        "tags": ["fs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          },
+          {
+            "name": "as_root",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/fs/mv": {
+      "post": {
+        "operationId": "fs_mv",
+        "summary": "Move or rename a path in a sandbox filesystem",
+        "tags": ["fs"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/FsMvRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FsOpResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/exec/start": {
+      "post": {
+        "operationId": "exec_start",
+        "summary": "Start a managed streaming or detached exec handle",
+        "tags": ["exec"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ExecStartRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExecStartedResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/exec/{exec_id}": {
+      "get": {
+        "operationId": "exec_poll",
+        "summary": "Poll status of a managed exec handle",
+        "tags": ["exec"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "exec_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExecStatusResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/exec/{exec_id}/output": {
+      "get": {
+        "operationId": "exec_output",
+        "summary": "Fetch buffered stdout/stderr output from a managed exec handle",
+        "tags": ["exec"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "exec_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "stdout_offset",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "stderr_offset",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "max_bytes",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExecOutputResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{job_id}/exec/{exec_id}/kill": {
+      "post": {
+        "operationId": "exec_kill",
+        "summary": "Send a POSIX signal to a managed exec handle",
+        "tags": ["exec"],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "exec_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ExecKillRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExecKillResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/secrets/{name}": {
+      "put": {
+        "operationId": "put_secret",
+        "summary": "Create or update a tenant secret",
+        "tags": ["secrets"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PutSecretRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SecretMetadata" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "get_secret",
+        "summary": "Get tenant secret metadata",
+        "tags": ["secrets"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SecretMetadata" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_secret",
+        "summary": "Delete a tenant secret",
+        "tags": ["secrets"],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeleteResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/secrets": {
+      "get": {
+        "operationId": "list_secrets",
+        "summary": "List tenant secrets",
+        "tags": ["secrets"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SecretListResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/billing/usage": {
+      "get": {
+        "operationId": "get_billing_usage",
+        "summary": "Get tenant billing usage summary",
+        "tags": ["billing"],
+        "parameters": [
+          {
+            "name": "start_unix_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "end_unix_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BillingUsageSummary" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/billing/ledger": {
+      "get": {
+        "operationId": "list_billing_ledger",
+        "summary": "List tenant billing debit ledger entries",
+        "tags": ["billing"],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int32" }
+          },
+          {
+            "name": "start_unix_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          },
+          {
+            "name": "end_unix_ms",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "format": "int64" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BillingLedgerResponse" }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2037,6 +2830,50 @@
       "ServiceTokenScope": {
         "type": "string",
         "enum": ["sandboxes:read", "sandboxes:write", "functions:read", "functions:write", "workflows:read", "workflows:write", "ingress:write", "admin"]
+      },
+      "GroupPlacementMode": {
+        "type": "string",
+        "enum": ["independent", "gang"]
+      },
+      "GroupLocality": {
+        "type": "string",
+        "enum": ["none", "same_host", "same_az", "spread"]
+      },
+      "GroupFateSharing": {
+        "type": "string",
+        "enum": ["independent", "terminate_group", "checkpoint_restart"]
+      },
+      "GpuInterconnectTier": {
+        "type": "string",
+        "enum": ["none", "pcie", "nvlink", "nvswitch", "nvlink_fabric"]
+      },
+      "FsFileKind": {
+        "type": "string",
+        "enum": ["regular", "directory", "symlink", "fifo", "char_dev", "block_dev", "socket", "other"]
+      },
+      "FsWatchEventKind": {
+        "type": "string",
+        "enum": ["created", "modified", "deleted", "renamed", "attr_changed", "overflow"]
+      },
+      "ExecStateKind": {
+        "type": "string",
+        "enum": ["running", "exited", "failed"]
+      },
+      "SecretMountMode": {
+        "type": "string",
+        "enum": ["egress", "env"]
+      },
+      "SecretSubstitutionScope": {
+        "type": "string",
+        "enum": ["headers", "body", "headers_and_body"]
+      },
+      "BucketProvider": {
+        "type": "string",
+        "enum": ["s3", "r2", "gcs"]
+      },
+      "BucketMountMode": {
+        "type": "string",
+        "enum": ["ro", "rw"]
       },
       "ApiErrorEnvelope": {
         "type": "object",
@@ -2104,7 +2941,15 @@
           "name": { "type": "string" },
           "env": { "type": "object", "additionalProperties": { "type": "string" } },
           "labels": { "type": "object", "additionalProperties": { "type": "string" } },
-          "batch_start_deadline_unix_ms": { "type": "integer", "format": "int64" }
+          "batch_start_deadline_unix_ms": { "type": "integer", "format": "int64" },
+          "idle_timeout_ms": { "type": "integer", "format": "int64" },
+          "auto_pause": { "type": "boolean" },
+          "auto_resume": { "type": "boolean" },
+          "regions": { "type": "array", "items": { "type": "string" } },
+          "region_fallback": { "type": "boolean" },
+          "egress_secrets": { "type": "array", "items": { "$ref": "#/components/schemas/SecretMount" } },
+          "env_secrets": { "type": "array", "items": { "type": "string" } },
+          "bucket_mounts": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBucketMount" } }
         }
       },
       "Sandbox": {
@@ -2125,7 +2970,16 @@
           "last_snapshot_id": { "type": "string" },
           "created_unix_ms": { "type": "integer", "format": "int64" },
           "updated_unix_ms": { "type": "integer", "format": "int64" },
-          "deduplicated": { "type": "boolean" }
+          "deduplicated": { "type": "boolean" },
+          "idle_timeout_ms": { "type": "integer", "format": "int64" },
+          "auto_pause": { "type": "boolean" },
+          "auto_resume": { "type": "boolean" },
+          "regions": { "type": "array", "items": { "type": "string" } },
+          "region_fallback": { "type": "boolean" },
+          "placed_region": { "type": "string" },
+          "egress_secrets": { "type": "array", "items": { "$ref": "#/components/schemas/SecretMount" } },
+          "env_secrets": { "type": "array", "items": { "type": "string" } },
+          "bucket_mounts": { "type": "array", "items": { "$ref": "#/components/schemas/CloudBucketMount" } }
         }
       },
       "SandboxListSummary": {
@@ -2632,6 +3486,319 @@
         "required": ["items"],
         "properties": {
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/ServiceToken" } }
+        }
+      },
+      "GpuAffinitySpec": {
+        "type": "object",
+        "properties": {
+          "min_interconnect": { "$ref": "#/components/schemas/GpuInterconnectTier" },
+          "require_same_az": { "type": "boolean" },
+          "require_same_nvlink_fabric": { "type": "boolean" },
+          "require_single_nvlink_island": { "type": "boolean" },
+          "min_nvlink_links_per_gpu": { "type": "integer", "format": "int32" }
+        }
+      },
+      "JobGroupMember": {
+        "type": "object",
+        "required": ["rank", "job_id", "alias", "state"],
+        "properties": {
+          "rank": { "type": "integer", "format": "int32" },
+          "job_id": { "type": "string" },
+          "alias": { "type": "string" },
+          "state": { "$ref": "#/components/schemas/SandboxState" },
+          "worker_id": { "type": "string" },
+          "region": { "type": "string" }
+        }
+      },
+      "CreateJobGroupRequest": {
+        "type": "object",
+        "required": ["name", "image", "world_size"],
+        "properties": {
+          "name": { "type": "string" },
+          "image": { "type": "string" },
+          "world_size": { "type": "integer", "format": "int32" },
+          "command": { "type": "array", "items": { "type": "string" } },
+          "vcpus": { "type": "number", "format": "double" },
+          "ram_mib": { "type": "integer", "format": "int32" },
+          "tier": { "$ref": "#/components/schemas/JobTier" },
+          "runtime": { "$ref": "#/components/schemas/JobRuntime" },
+          "placement": { "$ref": "#/components/schemas/GroupPlacementMode" },
+          "locality": { "$ref": "#/components/schemas/GroupLocality" },
+          "anti_affinity_host": { "type": "boolean" },
+          "fate_sharing": { "$ref": "#/components/schemas/GroupFateSharing" },
+          "gpu_affinity": { "$ref": "#/components/schemas/GpuAffinitySpec" },
+          "master_port": { "type": "integer", "format": "int32" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+          "regions": { "type": "array", "items": { "type": "string" } },
+          "region_fallback": { "type": "boolean" },
+          "wait": { "type": "boolean" },
+          "wait_timeout_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "JobGroup": {
+        "type": "object",
+        "required": ["id", "name", "world_size", "placement", "locality", "anti_affinity_host", "fate_sharing", "master_addr", "master_port", "members", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "world_size": { "type": "integer", "format": "int32" },
+          "placement": { "$ref": "#/components/schemas/GroupPlacementMode" },
+          "locality": { "$ref": "#/components/schemas/GroupLocality" },
+          "anti_affinity_host": { "type": "boolean" },
+          "fate_sharing": { "$ref": "#/components/schemas/GroupFateSharing" },
+          "gpu_affinity": { "$ref": "#/components/schemas/GpuAffinitySpec" },
+          "master_addr": { "type": "string" },
+          "master_port": { "type": "integer", "format": "int32" },
+          "members": { "type": "array", "items": { "$ref": "#/components/schemas/JobGroupMember" } },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "JobGroupListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/JobGroup" } },
+          "next_cursor": { "type": "string" }
+        }
+      },
+      "FsStat": {
+        "type": "object",
+        "required": ["kind", "size", "mode", "uid", "gid", "nlink", "ino", "atime_ns", "mtime_ns", "ctime_ns"],
+        "properties": {
+          "kind": { "$ref": "#/components/schemas/FsFileKind" },
+          "size": { "type": "integer", "format": "int64" },
+          "mode": { "type": "integer", "format": "int32" },
+          "uid": { "type": "integer", "format": "int32" },
+          "gid": { "type": "integer", "format": "int32" },
+          "nlink": { "type": "integer", "format": "int64" },
+          "ino": { "type": "integer", "format": "int64" },
+          "atime_ns": { "type": "integer", "format": "int64" },
+          "mtime_ns": { "type": "integer", "format": "int64" },
+          "ctime_ns": { "type": "integer", "format": "int64" },
+          "symlink_target": { "type": "string" }
+        }
+      },
+      "FsDirEntry": {
+        "type": "object",
+        "required": ["name", "kind", "ino", "size", "mode", "mtime_ns"],
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "$ref": "#/components/schemas/FsFileKind" },
+          "ino": { "type": "integer", "format": "int64" },
+          "size": { "type": "integer", "format": "int64" },
+          "mode": { "type": "integer", "format": "int32" },
+          "mtime_ns": { "type": "integer", "format": "int64" }
+        }
+      },
+      "FsLsResponse": {
+        "type": "object",
+        "required": ["path", "entries"],
+        "properties": {
+          "path": { "type": "string" },
+          "entries": { "type": "array", "items": { "$ref": "#/components/schemas/FsDirEntry" } }
+        }
+      },
+      "FsMkdirRequest": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string" },
+          "mode": { "type": "integer", "format": "int32" },
+          "parents": { "type": "boolean" },
+          "as_root": { "type": "boolean" }
+        }
+      },
+      "FsMvRequest": {
+        "type": "object",
+        "required": ["src", "dst"],
+        "properties": {
+          "src": { "type": "string" },
+          "dst": { "type": "string" },
+          "replace": { "type": "boolean" },
+          "as_root": { "type": "boolean" }
+        }
+      },
+      "FsOpResponse": {
+        "type": "object",
+        "required": ["ok", "path"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "path": { "type": "string" }
+        }
+      },
+      "FsWatchEvent": {
+        "type": "object",
+        "required": ["watch_id", "seq", "kind", "path", "is_dir"],
+        "properties": {
+          "watch_id": { "type": "integer", "format": "int64" },
+          "seq": { "type": "integer", "format": "int64" },
+          "kind": { "$ref": "#/components/schemas/FsWatchEventKind" },
+          "path": { "type": "string" },
+          "old_path": { "type": "string" },
+          "is_dir": { "type": "boolean" }
+        }
+      },
+      "ExecStartRequest": {
+        "type": "object",
+        "required": ["command"],
+        "properties": {
+          "command": { "type": "array", "items": { "type": "string" } },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "workdir": { "type": "string" },
+          "timeout_ms": { "type": "integer", "format": "int64" },
+          "stdin": { "type": "string" },
+          "detached": { "type": "boolean" },
+          "stream": { "type": "boolean" },
+          "max_output_buffer_bytes": { "type": "integer", "format": "int32" }
+        }
+      },
+      "ExecStartedResponse": {
+        "type": "object",
+        "required": ["exec_id", "state"],
+        "properties": {
+          "exec_id": { "type": "string" },
+          "pid": { "type": "integer", "format": "int32" },
+          "state": { "$ref": "#/components/schemas/ExecStateKind" }
+        }
+      },
+      "ExecStatusResponse": {
+        "type": "object",
+        "required": ["exec_id", "state", "stdout_bytes", "stderr_bytes", "stdout_dropped_bytes", "stderr_dropped_bytes"],
+        "properties": {
+          "exec_id": { "type": "string" },
+          "state": { "$ref": "#/components/schemas/ExecStateKind" },
+          "pid": { "type": "integer", "format": "int32" },
+          "exit_code": { "type": "integer", "format": "int32" },
+          "signal": { "type": "integer", "format": "int32" },
+          "error_code": { "type": "integer", "format": "int32" },
+          "error_message": { "type": "string" },
+          "stdout_bytes": { "type": "integer", "format": "int64" },
+          "stderr_bytes": { "type": "integer", "format": "int64" },
+          "stdout_dropped_bytes": { "type": "integer", "format": "int64" },
+          "stderr_dropped_bytes": { "type": "integer", "format": "int64" }
+        }
+      },
+      "ExecOutputResponse": {
+        "type": "object",
+        "required": ["exec_id", "stdout", "stdout_offset", "stdout_next_offset", "stderr", "stderr_offset", "stderr_next_offset", "done"],
+        "properties": {
+          "exec_id": { "type": "string" },
+          "stdout": { "type": "string" },
+          "stdout_offset": { "type": "integer", "format": "int64" },
+          "stdout_next_offset": { "type": "integer", "format": "int64" },
+          "stderr": { "type": "string" },
+          "stderr_offset": { "type": "integer", "format": "int64" },
+          "stderr_next_offset": { "type": "integer", "format": "int64" },
+          "done": { "type": "boolean" }
+        }
+      },
+      "ExecKillRequest": {
+        "type": "object",
+        "properties": {
+          "signal": { "type": "integer", "format": "int32" }
+        }
+      },
+      "ExecKillResponse": {
+        "type": "object",
+        "required": ["exec_id", "signaled", "signal"],
+        "properties": {
+          "exec_id": { "type": "string" },
+          "signaled": { "type": "boolean" },
+          "signal": { "type": "integer", "format": "int32" }
+        }
+      },
+      "SecretMount": {
+        "type": "object",
+        "required": ["name", "mode"],
+        "properties": {
+          "name": { "type": "string" },
+          "mode": { "$ref": "#/components/schemas/SecretMountMode" },
+          "allowed_hosts": { "type": "array", "items": { "type": "string" } },
+          "placeholder": { "type": "string" },
+          "scope": { "$ref": "#/components/schemas/SecretSubstitutionScope" },
+          "env_var": { "type": "string" }
+        }
+      },
+      "PutSecretRequest": {
+        "type": "object",
+        "required": ["value"],
+        "properties": {
+          "value": { "type": "string" },
+          "description": { "type": "string" },
+          "allowed_hosts": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "SecretMetadata": {
+        "type": "object",
+        "required": ["name", "version", "created_unix_ms", "updated_unix_ms"],
+        "properties": {
+          "name": { "type": "string" },
+          "version": { "type": "integer", "format": "int64" },
+          "description": { "type": "string" },
+          "allowed_hosts": { "type": "array", "items": { "type": "string" } },
+          "created_unix_ms": { "type": "integer", "format": "int64" },
+          "updated_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "SecretListResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/SecretMetadata" } },
+          "next_cursor": { "type": "string" }
+        }
+      },
+      "CloudBucketMount": {
+        "type": "object",
+        "required": ["provider", "bucket", "mount_path"],
+        "properties": {
+          "provider": { "$ref": "#/components/schemas/BucketProvider" },
+          "bucket": { "type": "string" },
+          "prefix": { "type": "string" },
+          "mount_path": { "type": "string" },
+          "mode": { "$ref": "#/components/schemas/BucketMountMode" },
+          "endpoint": { "type": "string" },
+          "region": { "type": "string" },
+          "credentials_secret": { "type": "string" }
+        }
+      },
+      "BillingUsageSummary": {
+        "type": "object",
+        "required": ["tenant_id", "period_start_unix_ms", "period_end_unix_ms", "cpu_ms", "memory_mib_ms", "gpu_ms", "egress_bytes", "storage_gib_hours", "total_cost_micros"],
+        "properties": {
+          "tenant_id": { "type": "string" },
+          "period_start_unix_ms": { "type": "integer", "format": "int64" },
+          "period_end_unix_ms": { "type": "integer", "format": "int64" },
+          "cpu_ms": { "type": "integer", "format": "int64" },
+          "memory_mib_ms": { "type": "integer", "format": "int64" },
+          "gpu_ms": { "type": "integer", "format": "int64" },
+          "egress_bytes": { "type": "integer", "format": "int64" },
+          "storage_gib_hours": { "type": "number", "format": "double" },
+          "total_cost_micros": { "type": "integer", "format": "int64" },
+          "credit_balance_micros": { "type": "integer", "format": "int64" }
+        }
+      },
+      "BillingDebitEntry": {
+        "type": "object",
+        "required": ["id", "resource", "quantity", "unit", "amount_micros", "timestamp_unix_ms"],
+        "properties": {
+          "id": { "type": "string" },
+          "job_id": { "type": "string" },
+          "resource": { "type": "string" },
+          "quantity": { "type": "number", "format": "double" },
+          "unit": { "type": "string" },
+          "amount_micros": { "type": "integer", "format": "int64" },
+          "timestamp_unix_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "BillingLedgerResponse": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/BillingDebitEntry" } },
+          "next_cursor": { "type": "string" }
         }
       }
     }

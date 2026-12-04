@@ -109,6 +109,16 @@ function invokeOperation(
       return api.createCronTrigger(body, opts);
     case "get_cron_trigger":
       return api.getCronTrigger(String(p["id"]), opts);
+    case "create_job_group":
+      return api.createJobGroup(body, opts);
+    case "fs_stat":
+      return api.fsStat(String(p["job_id"]), q, opts);
+    case "exec_start":
+      return api.execStart(String(p["job_id"]), body, opts);
+    case "put_secret":
+      return api.putSecret(String(p["name"]), body, opts);
+    case "get_billing_usage":
+      return api.getBillingUsage(q, opts);
     default:
       throw new Error(`Unhandled conformance operation: ${c.operation}`);
   }
@@ -343,7 +353,7 @@ describe("TypeScript SDK cross-SDK conformance", () => {
   });
 
   test("generated schema metadata includes HTTP endpoints and RVRP constants", () => {
-    assert.equal(HTTP_ENDPOINTS.length, 54);
+    assert.equal(HTTP_ENDPOINTS.length, 73);
     assert.equal(RVRP_PROTOCOL_VERSION, 2);
     assert.equal(RVRP_METHODS.CreateSandbox, 1);
     assert.equal(RVRP_METHODS.SnapshotSandbox, 7);

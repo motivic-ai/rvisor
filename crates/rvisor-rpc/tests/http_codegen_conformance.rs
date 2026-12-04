@@ -124,6 +124,26 @@ fn conformance_spec_operations_match_generated_rust_sdk() {
         generated_sdk::endpoints::get_cron_trigger_path("cron-01JCRON0000000000001"),
         "/v1/triggers/cron/cron-01JCRON0000000000001"
     );
+    assert_eq!(
+        generated_sdk::endpoints::create_job_group_path(),
+        "/v1/job-groups"
+    );
+    assert_eq!(
+        generated_sdk::endpoints::fs_stat_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/fs/stat"
+    );
+    assert_eq!(
+        generated_sdk::endpoints::exec_start_path("sbx-01JABC1234567890XYZ01"),
+        "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec/start"
+    );
+    assert_eq!(
+        generated_sdk::endpoints::put_secret_path("openai-key"),
+        "/v1/secrets/openai-key"
+    );
+    assert_eq!(
+        generated_sdk::endpoints::get_billing_usage_path(),
+        "/v1/billing/usage"
+    );
 
     // Exercise generated Rust request models and JSON serialization (#2906 Part 2 fields).
     let create_req = generated_sdk::CreateSandboxRequest {
@@ -144,6 +164,14 @@ fn conformance_spec_operations_match_generated_rust_sdk() {
         env: None,
         labels: None,
         batch_start_deadline_unix_ms: None,
+        idle_timeout_ms: None,
+        auto_pause: None,
+        auto_resume: None,
+        regions: None,
+        region_fallback: None,
+        egress_secrets: None,
+        env_secrets: None,
+        bucket_mounts: None,
     };
     let json = create_req.to_json();
     assert!(json.contains("\"image\":\"alpine:3.20\""));

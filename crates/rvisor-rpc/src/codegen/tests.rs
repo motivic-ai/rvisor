@@ -13,9 +13,9 @@ fn parses_production_http_schema_and_enforces_2906_invariants() {
     let schema = parse_http_schema(HTTP_SCHEMA).expect("parse rvisor_http.toml");
     assert_eq!(schema.api_name, "rvisor");
     assert_eq!(schema.base_path, "/v1");
-    assert!(schema.enums.len() >= 10);
-    assert!(schema.models.len() >= 40);
-    assert_eq!(schema.endpoints.len(), 54);
+    assert!(schema.enums.len() >= 21);
+    assert!(schema.models.len() >= 60);
+    assert_eq!(schema.endpoints.len(), 73);
 
     // #2906 Part 2 invariants: zero compat shims, no /v1/frontend/*, no queue_object_id/next_revision.
     for ep in &schema.endpoints {

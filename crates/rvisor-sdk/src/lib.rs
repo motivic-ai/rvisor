@@ -17,6 +17,7 @@ pub mod console;
 pub mod cron;
 pub mod error;
 pub mod functions;
+pub mod generated;
 mod http;
 pub mod ingress_certs;
 pub(crate) mod json;
