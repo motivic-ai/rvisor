@@ -3,32 +3,41 @@
 # of four cases, with what the worker did checked:
 #
 #   crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh clean|held|timeout|resume NEW_DIRECTORY
+#   crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh --self-test
 #
 #   clean    the card is idle. The worker's first scrub line says clean and one clean mark is
-#            there; job 1 is admitted and exits 0; a second scrub line says clean; job 2, which
-#            the script submits only after it has read that line, is admitted and exits 0.
+#            there; a CPU job created without --gpu is admitted, confirms /dev has no nvidia*
+#            nodes and cuInit fails, exits 0, and triggers no card scrub; GPU job 1 created
+#            with --gpu <kind> is admitted, confirms cuDeviceGetCount=1 with the card's exact
+#            UUID and model, and exits 0; a second scrub line says clean; GPU job 2, submitted
+#            with --gpu <kind> only after that line, is admitted, confirms the card's UUID and
+#            model, and exits 0.
 #   held     another process holds the card (native_gpu_probe/holder.c, 256 MiB). The first scrub
-#            line says exit status 1 with a dirty verdict that names that process; two jobs are
-#            refused with NoCapacity; there is no clean mark at any check and one scrub line in
-#            all when the worker has exited, the holder still alive.
+#            line says exit status 1 with a dirty verdict that names that process; two GPU jobs
+#            created with --gpu <kind> are refused with NoCapacity; there is no clean mark at
+#            any check and one scrub line in all when the worker has exited, the holder still
+#            alive.
 #   timeout  the scrub is cut by --gpu-scrub-timeout-ms (SCRUB_TIMEOUT_MS, default 3000): the
 #            worker's line says the command timed out and was killed; at one reading the
 #            command's group leader is gone and the worker is alone in the leaf cgroup it was
-#            started in; a job submitted after that line is refused with NoCapacity; the card
-#            lists no compute process at a reading before the script stops the worker and at
-#            one after the worker's exit and the removal of the run's cgroup.
-#   resume   the card is idle and the job is a CUDA program (issue 1457): native_gpu_probe/ckpt.c
-#            fills 64 MiB of device memory, launches a kernel over it, prints READY and waits
-#            for a line of input. The script stops the job with `rvisor snapshot --mode stop`,
-#            whose answer names a manifest and captured parts 7 (filesystem, memory, GPU); the
-#            job's record then says stopped with that manifest. After it has read the scrub
-#            line that follows, the script resumes the same job with `rvisor resume`: the job
-#            is admitted and runs under another epoch, the warden prints its line for the GPU
-#            checkpoint resume, and `ckpt state`, run in the guest with `rvisor exec`, prints
-#            the driver's checkpoint state of the process as running. Given one line of
-#            input, the guest launches its kernel once more, compares all of its device
-#            memory with what that many launches give, prints VERIFY ok and exits 0. It has
-#            printed no second READY, which a restart of the program would.
+#            started in; a GPU job submitted with --gpu <kind> after that line is refused with
+#            NoCapacity; the card lists no compute process at a reading before the script stops
+#            the worker and at one after the worker's exit and the removal of the run's cgroup.
+#   resume   the card is idle and the job is a CUDA program created with --gpu <kind>
+#            (issue 1457): native_gpu_probe/ckpt.c fills 64 MiB of device memory, launches a
+#            kernel over it, prints READY and waits for a line of input. The script stops the
+#            job with `rvisor snapshot --mode stop`, whose answer names a manifest and captured
+#            parts 7 (filesystem, memory, GPU); the job's record then says stopped with that
+#            manifest. After it has read the scrub line that follows, the script resumes the
+#            same job with `rvisor resume` (inheriting its GPU request): the job is admitted
+#            and runs under another epoch, the warden prints its line for the GPU checkpoint
+#            resume, and `ckpt state`, run in the guest with `rvisor exec`, prints the driver's
+#            checkpoint state of the process as running. Given one line of input, the guest
+#            launches its kernel once more, compares all of its device memory with what that
+#            many launches give, prints VERIFY ok and exits 0. It has printed no second READY,
+#            which a restart of the program would.
+#   --self-test  runs offline checks (no root, no NVIDIA card) on GPU kind derivation/matching,
+#            hardware line parsing, protocol v7 frame decoding, and compiling card_check.c.
 #
 # These are readings and an order of events, not causes. A mark that came and went between two
 # checks, a scrub that wrote no line, when a line was written, and what the worker would have
@@ -38,23 +47,25 @@
 # device memory is the guest's own: the script reads the guest's lines, not the card. One
 # worker and one card: where a resumed job would be placed among several is not asked.
 #
-# It starts rvisor-infra-scheduler, rvisor-infra-api and one rvisor-worker (--gpu-every-job,
-# --gpu-scrub-command, the broker configured to run as the calling user) from BIN_DIR when that
-# is set, otherwise from target/release or target/debug of this checkout, whichever first holds
-# the executables it needs. They are not built here: cargo build -p rvisor -p rvisor-image
-# -p rvisor-warden -p rvisor-worker -p rvisor-infra-scheduler -p rvisor-infra-api, and for the
-# resume case -p rvisor-warden-gpuio, whose rvisor-gpu-checkpoint goes into the guest. The job
-# is a 129-byte static program that exits 0, except in the resume case. There the script
-# compiles ckpt.c and its kernel with cc and nvcc and puts them in a root directory with the
-# shared libraries the host's loader resolves for them, the driver's libcuda.so.1 among them,
-# and the driver's libnvidia-ptxjitcompiler.so.1 as ldconfig lists it.
+# It starts rvisor-infra-scheduler, rvisor-infra-api and one rvisor-worker (--gpu-scrub-command,
+# the broker configured to run as the calling user) from BIN_DIR when that is set, otherwise from
+# target/release or target/debug of this checkout, whichever first holds the executables it needs.
+# They are not built here: cargo build -p rvisor -p rvisor-image -p rvisor-warden -p rvisor-worker
+# -p rvisor-infra-scheduler -p rvisor-infra-api, and for the resume case -p rvisor-warden-gpuio,
+# whose rvisor-gpu-checkpoint goes into the guest. For held and timeout, the job is a 129-byte
+# static program that exits 0 (refused before start). For clean, the script compiles
+# native_gpu_probe/card_check.c with cc and puts it in a root directory with libcuda.so.1 and
+# the shared libraries the host's loader resolves for them. For resume, the script compiles ckpt.c
+# and its kernel with cc and nvcc and puts them in a root directory with the shared libraries the
+# host's loader resolves for them, the driver's libcuda.so.1 among them, and the driver's
+# libnvidia-ptxjitcompiler.so.1 as ldconfig lists it.
 #
 # Admission is read from the frames the worker sends to the scheduler, through a loopback relay
 # that takes the first connection made to it, since the worker prints nothing for a NoCapacity.
 # The first admission reply decoded for each create must name the job that create returned,
 # attempt 1 and the expected decision. The run also fails on a decoded reply with another
 # decision or another job for its request, on a failed start, on a worker frame that is not
-# version 6 or an admission reply that is not 32 bytes, on a socket error in the relay, when
+# version 7 or an admission reply that is not 32 bytes, on a socket error in the relay, when
 # the relay reads the end of either side's connection, and when part of a worker frame is all
 # it holds once both sides are quiet at its stop. The relay tries to pass on each chunk it
 # reads; when its send of a worker's chunk has returned or raised, it decodes the complete
@@ -97,28 +108,38 @@
 # executables, the scrub command and the tools on PATH are trusted.
 #
 # Environment: SCRUB_CMD (default: native_gpu_scrub.sh next to this script), BIN_DIR,
+# GPU_KIND (optional override for the --gpu <kind> selector, 1..=16 ASCII graphic bytes matching
+# the host card's model; derived from nvidia-smi's model name when unset),
 # SCRUB_TIMEOUT_MS (the timeout case only, 1000 to 99999), CUDA_HOME (default /usr/local/cuda).
 # Needs x86_64 Linux with cgroup v2, python3 3.9 or later, one NVIDIA card with nvidia-smi, what
-# native_gpu_scrub.sh needs, for the held case cc and the CUDA toolkit, and for the resume case
-# those, nvcc, ldd and ldconfig.
+# native_gpu_scrub.sh needs, for the clean case cc, ldd and ldconfig, for the held case cc and
+# the CUDA toolkit, and for the resume case those, nvcc, ldd and ldconfig.
 set -u
 umask 077
 dir=${BASH_SOURCE[0]%/*}
 [ "$dir" != "${BASH_SOURCE[0]}" ] || dir=.
 HERE=$(cd -- "$dir" && pwd) || exit 2
 SCRUB_CMD=${SCRUB_CMD:-$HERE/native_gpu_scrub.sh}
-if (( $# != 2 )) || [[ ! $1 =~ ^(clean|held|timeout|resume)$ || -z $2 ]]; then
-    echo 'usage: native_gpu_scrub_worker.sh clean|held|timeout|resume NEW_DIRECTORY' >&2
-    exit 2
+if (( $# == 1 )) && [[ $1 == --self-test ]]; then
+    MODE=--self-test
+    DEST=''
+else
+    if (( $# != 2 )) || [[ ! $1 =~ ^(clean|held|timeout|resume)$ || -z $2 ]]; then
+        echo 'usage: native_gpu_scrub_worker.sh clean|held|timeout|resume NEW_DIRECTORY' >&2
+        echo '       native_gpu_scrub_worker.sh --self-test' >&2
+        exit 2
+    fi
+    if [[ $SCRUB_CMD != /* || ! -f $SCRUB_CMD || ! -x $SCRUB_CMD ]]; then
+        echo 'SCRUB_CMD must be the absolute path of an executable file' >&2
+        exit 2
+    fi
+    if (( EUID == 0 )); then echo 'run as the user the broker is to run as, not root' >&2; exit 2; fi
+    # mkdir is the exclusive claim: an earlier run's directory is never reused.
+    mkdir -m 700 -- "$2" || exit 1
+    MODE=$1
+    DEST=$2
 fi
-if [[ $SCRUB_CMD != /* || ! -f $SCRUB_CMD || ! -x $SCRUB_CMD ]]; then
-    echo 'SCRUB_CMD must be the absolute path of an executable file' >&2
-    exit 2
-fi
-if (( EUID == 0 )); then echo 'run as the user the broker is to run as, not root' >&2; exit 2; fi
-# mkdir is the exclusive claim: an earlier run's directory is never reused.
-mkdir -m 700 -- "$2" || exit 1
-exec python3 -Iu - "$1" "$SCRUB_CMD" "$2" "$HERE" <<'PY'
+exec python3 -Iu - "$MODE" "$SCRUB_CMD" "$DEST" "$HERE" <<'PY'
 import base64
 import json
 import os
@@ -138,10 +159,192 @@ import threading
 import time
 import traceback
 
+WORKER_PROTOCOL_VERSION = 7
 UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+HARDWARE_ROW = re.compile(
+    r"(.+),\s*(GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}),\s*(\S+)"
+)
+BRAND_TOKENS = {"nvidia", "geforce", "tesla", "quadro"}
 
 def public(text):
     return UUID.sub("<UUID>", text)
+
+def gpu_model_tokens(text):
+    return [tok.lower() for tok in re.split(r"[^A-Za-z0-9]+", text) if tok]
+
+def gpu_model_matches(advertised_model, requested_kind):
+    req_tokens = gpu_model_tokens(requested_kind)
+    adv_tokens = gpu_model_tokens(advertised_model)
+    if not req_tokens or not adv_tokens:
+        return False
+    return all(rt in adv_tokens for rt in req_tokens)
+
+def validate_gpu_kind(kind, card_model):
+    if not (1 <= len(kind) <= 16) or not all(0x21 <= ord(c) <= 0x7E for c in kind):
+        raise ValueError(f"GPU_KIND must be 1 to 16 ASCII graphic bytes, got {kind!r}")
+    lowered = kind.lower()
+    if not gpu_model_matches(card_model, lowered):
+        raise ValueError(f"GPU_KIND {lowered!r} does not match card model {card_model!r}")
+    return lowered
+
+def derive_gpu_kind(card_model, override=None):
+    if override is not None and override != "":
+        return validate_gpu_kind(override, card_model)
+    tokens = gpu_model_tokens(card_model)
+    if not tokens:
+        raise ValueError(f"cannot derive GPU_KIND from empty card model {card_model!r}")
+    trimmed = [tok for tok in tokens if tok not in BRAND_TOKENS] or tokens
+    chosen = ""
+    for tok in trimmed:
+        cand = tok if not chosen else f"{chosen}-{tok}"
+        if len(cand) <= 16:
+            chosen = cand
+        elif not chosen:
+            continue
+        else:
+            break
+    if not chosen:
+        chosen = next((tok for tok in tokens if len(tok) <= 16), "")
+    if not chosen:
+        raise ValueError(f"no token <= 16 bytes in card model {card_model!r}; set GPU_KIND")
+    return validate_gpu_kind(chosen, card_model)
+
+def parse_hardware_output(text):
+    rows = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(rows) != 1:
+        raise RuntimeError(f"expected exactly one GPU row from nvidia-smi, got {len(rows)}")
+    match = HARDWARE_ROW.fullmatch(rows[0])
+    if not match:
+        raise RuntimeError(f"unexpected nvidia-smi hardware row: {rows[0]!r}")
+    model = match[1].strip()
+    if not model:
+        raise RuntimeError(f"empty GPU model in nvidia-smi row: {rows[0]!r}")
+    return model, match[2], match[3]
+
+def job_text(shard, sequence):
+    bits = (shard << 64) | sequence
+    return "job-" + "".join("0123456789abcdefghjkmnpqrstvwxyz"[(bits >> (75 - 5 * i)) & 31] for i in range(16))
+
+def decode_worker_frames(buf, seen_out, failed_out, on_note=None):
+    while len(buf) >= 20:
+        magic, version, kind, size, _ = struct.unpack_from("<4sHHIQ", buf)
+        if magic != b"RVSP" or version != WORKER_PROTOCOL_VERSION or size > 16 * 1024 * 1024:
+            raise ValueError(f"a worker frame with magic {bytes(magic)!r}, version {version}, {size} bytes")
+        if len(buf) < 20 + size:
+            return
+        body = bytes(buf[20:20 + size])
+        del buf[:20 + size]
+        if kind == 4:
+            if size != 32:
+                raise ValueError(f"an admission reply of {size} bytes")
+            shard, sequence, attempt, tag, reason = struct.unpack_from("<HQIBB", body, 16)
+            decision = {(0, 0): "Admitted", (1, 5): "Refused(NoCapacity)"}.get(
+                (tag, reason), f"decision({tag},{reason})")
+            line = (f"request={body[:16].hex()} job={job_text(shard, sequence)} attempt={attempt} "
+                    f"{decision} payload={body.hex()}")
+            seen_out.append((line, (body[:16].hex(), job_text(shard, sequence), str(attempt), decision)))
+            if on_note:
+                on_note(line)
+        if kind == 5 and body[38:39] == b"\x01":
+            failed_out.append(body.hex())
+            if on_note:
+                on_note(f"SpawnReadyEvent Failed payload={body.hex()}")
+
+def run_self_test(tools_dir):
+    # 1. GPU model matching and kind derivation (mirrors crates/rvisor-protocol/src/gpu.rs).
+    assert gpu_model_matches("NVIDIA H100 80GB HBM3", "H100")
+    assert gpu_model_matches("NVIDIA H100 80GB HBM3", "h100-80gb")
+    assert gpu_model_matches("NVIDIA GeForce RTX 5090", "rtx-5090")
+    assert not gpu_model_matches("NVIDIA GeForce RTX 5090", "rtx-4090")
+    assert not gpu_model_matches("NVIDIA L40S", "L4")
+    assert not gpu_model_matches("NVIDIA A100-SXM4-80GB", "A10")
+    assert derive_gpu_kind("NVIDIA L40S") == "l40s"
+    assert derive_gpu_kind("NVIDIA GeForce RTX 5090") == "rtx-5090"
+    assert derive_gpu_kind("NVIDIA H100 80GB HBM3") == "h100-80gb-hbm3"
+    assert derive_gpu_kind("NVIDIA A100-SXM4-80GB") == "a100-sxm4-80gb"
+    assert derive_gpu_kind("NVIDIA L4") == "l4"
+    assert derive_gpu_kind("Tesla T4") == "t4"
+    assert derive_gpu_kind("NVIDIA GeForce RTX 5090", "RTX-5090") == "rtx-5090"
+    for bad in ("", "12345678901234567", "rtx 5090", "l40s"):
+        try:
+            validate_gpu_kind(bad, "NVIDIA GeForce RTX 5090")
+            raise AssertionError(f"expected validate_gpu_kind to reject {bad!r}")
+        except ValueError:
+            pass
+
+    # 2. Hardware output parsing.
+    sample_uuid = "GPU-11111111-2222-3333-4444-555555555555"
+    assert parse_hardware_output(f"NVIDIA GeForce RTX 5090, {sample_uuid}, 580.178.04\n") == (
+        "NVIDIA GeForce RTX 5090", sample_uuid, "580.178.04"
+    )
+    assert parse_hardware_output(f"NVIDIA L40S, {sample_uuid}, 615.71.09\n") == (
+        "NVIDIA L40S", sample_uuid, "615.71.09"
+    )
+    for bad_hw in ("", f"A, {sample_uuid}, 580\nB, {sample_uuid}, 580\n", "malformed"):
+        try:
+            parse_hardware_output(bad_hw)
+            raise AssertionError(f"expected parse_hardware_output to reject {bad_hw!r}")
+        except RuntimeError:
+            pass
+
+    # 3. Protocol v7 frame decoding (Admitted, Refused(NoCapacity), SpawnReadyEvent Failed,
+    #    chunked delivery, and rejection of v6 / bad length).
+    req_id = bytes(range(16))
+    admit_body = req_id + struct.pack("<HQIBB", 0, 1, 1, 0, 0)
+    refuse_body = req_id + struct.pack("<HQIBB", 0, 2, 1, 1, 5)
+    ready_fail_body = req_id + struct.pack("<HQIQ", 0, 3, 1, 1) + b"\x01" + struct.pack("<iH", -14, 0)
+    assert len(admit_body) == 32
+    assert ready_fail_body[38:39] == b"\x01"
+    wire_bytes = (
+        struct.pack("<4sHHIQ", b"RVSP", 7, 4, len(admit_body), 1) + admit_body +
+        struct.pack("<4sHHIQ", b"RVSP", 7, 4, len(refuse_body), 2) + refuse_body +
+        struct.pack("<4sHHIQ", b"RVSP", 7, 5, len(ready_fail_body), 3) + ready_fail_body
+    )
+    buf, seen_out, failed_out = bytearray(), [], []
+    for i in range(0, len(wire_bytes), 7):
+        buf.extend(wire_bytes[i:i + 7])
+        decode_worker_frames(buf, seen_out, failed_out)
+    assert not buf
+    assert len(seen_out) == 2
+    assert seen_out[0][1][2:] == ("1", "Admitted")
+    assert seen_out[1][1][2:] == ("1", "Refused(NoCapacity)")
+    assert len(failed_out) == 1
+
+    v6_frame = bytearray(struct.pack("<4sHHIQ", b"RVSP", 6, 4, len(admit_body), 1) + admit_body)
+    try:
+        decode_worker_frames(v6_frame, [], [])
+        raise AssertionError("expected protocol v6 frame to be rejected")
+    except ValueError as e:
+        assert "version 6" in str(e)
+
+    bad_len = bytearray(struct.pack("<4sHHIQ", b"RVSP", 7, 4, 31, 1) + admit_body[:31])
+    try:
+        decode_worker_frames(bad_len, [], [])
+        raise AssertionError("expected 31-byte admission reply to be rejected")
+    except ValueError as e:
+        assert "31 bytes" in str(e)
+
+    # 4. Compile card_check.c with strict warnings and verify usage exit code.
+    src = tools_dir / "native_gpu_probe" / "card_check.c"
+    assert src.is_file(), f"missing {src}"
+    with tempfile.TemporaryDirectory(prefix="rvgs-selftest.") as tmp:
+        bin_path = Path(tmp) / "card_check"
+        res = sp.run(
+            ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(bin_path), "-ldl"],
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode == 0, f"card_check.c compile failed: {res.stderr}"
+        usage = sp.run([str(bin_path)], capture_output=True, text=True, check=False)
+        assert usage.returncode == 2, f"expected exit 2 on missing arg, got {usage.returncode}"
+        bad_arg = sp.run([str(bin_path), "bogus"], capture_output=True, text=True, check=False)
+        assert bad_arg.returncode == 2, f"expected exit 2 on bogus arg, got {bad_arg.returncode}"
+
+    print("native_gpu_scrub_worker.sh --self-test: PASS")
+    return 0
+
+case, scrub, dest, here = sys.argv[1:]
+if case == "--self-test":
+    sys.exit(run_self_test(Path(here)))
 
 sys.excepthook = lambda kind, value, trace: sys.stderr.write(
     public("".join(traceback.format_exception(kind, value, trace))))
@@ -150,7 +353,6 @@ threading.excepthook = lambda args: errors.append(
 # Children stay waitable, which exited() relies on.
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
-case, scrub, dest, here = sys.argv[1:]
 out = Path(dest).resolve()
 tools = Path(here)
 root = tools.parents[2]
@@ -171,9 +373,14 @@ uuid = ""
 env = {k: v for k, v in os.environ.items() if not k.startswith("RVISOR_")}
 env["LC_ALL"] = "C"
 expected = {
-    "clean": ["first scrub line clean, one mark", "first job admitted", "first guest exited zero",
-              "second scrub line clean, one mark", "second job, submitted after that line, admitted",
-              "second guest exited zero"],
+    "clean": ["first scrub line clean, one mark",
+              "CPU job without --gpu admitted",
+              "CPU guest saw no GPU, exited zero, and left the card unscrubbed",
+              "first GPU job admitted",
+              "first GPU guest saw card UUID and model and exited zero",
+              "second scrub line clean, one mark",
+              "second GPU job, submitted after that line, admitted",
+              "second GPU guest saw card UUID and model and exited zero"],
     "held": ["holder ready and on card", "scrub line with exit 1 and a dirty verdict naming the holder",
              "first job refused", "second job refused",
              "one scrub line and no mark after worker exit, holder alive"],
@@ -306,32 +513,8 @@ def card_clear(stage):
         raise RuntimeError(f"{stage} compute list is nonempty or ambiguous: {rows!r}")
     return f"{stage}-apps.stdout: 0 rows, nvidia-smi exit 0"
 
-def job_text(shard, sequence):
-    bits = (shard << 64) | sequence
-    return "job-" + "".join("0123456789abcdefghjkmnpqrstvwxyz"[(bits >> (75 - 5 * i)) & 31] for i in range(16))
-
 def frames(buf):
-    while len(buf) >= 20:
-        magic, version, kind, size, _ = struct.unpack_from("<4sHHIQ", buf)
-        if magic != b"RVSP" or version != 6 or size > 16 * 1024 * 1024:
-            raise ValueError(f"a worker frame with magic {bytes(magic)!r}, version {version}, {size} bytes")
-        if len(buf) < 20 + size:
-            return
-        body = bytes(buf[20:20 + size])
-        del buf[:20 + size]
-        if kind == 4:
-            if size != 32:
-                raise ValueError(f"an admission reply of {size} bytes")
-            shard, sequence, attempt, tag, reason = struct.unpack_from("<HQIBB", body, 16)
-            decision = {(0, 0): "Admitted", (1, 5): "Refused(NoCapacity)"}.get(
-                (tag, reason), f"decision({tag},{reason})")
-            line = (f"request={body[:16].hex()} job={job_text(shard, sequence)} attempt={attempt} "
-                    f"{decision} payload={body.hex()}")
-            seen.append((line, (body[:16].hex(), job_text(shard, sequence), str(attempt), decision)))
-            note(line, wire)
-        if kind == 5 and body[38:39] == b"\x01":
-            failed_starts.append(body.hex())
-            note(f"SpawnReadyEvent Failed payload={body.hex()}", wire)
+    decode_worker_frames(buf, seen, failed_starts, lambda line: note(line, wire))
 
 def start_observer(scheduler):
     global listener
@@ -420,11 +603,14 @@ def clean_scrub(index):
         raise RuntimeError("more scrub lines than expected before the next submission")
     return line
 
-def submit(n, decision, cpu=250, memory=256):
+def submit(n, decision, cpu=250, memory=256, *, gpu_kind=None, spec_digest=None):
     request = secrets.token_hex(16)
     name = f"create-{n}"
-    command(name, [cli, "--url", api_url, "create", "--request-id", request, "--no-wait",
-                   "--spec-digest", spec, "--cpu-millis", cpu, "--memory-mib", memory])
+    argv = [cli, "--url", api_url, "create", "--request-id", request, "--no-wait",
+            "--spec-digest", spec_digest or spec, "--cpu-millis", cpu, "--memory-mib", memory]
+    if gpu_kind is not None:
+        argv.extend(["--gpu", gpu_kind])
+    command(name, argv)
     job = re.search(r"^job_id: (job-[0-9a-z]{16})$", contents(name+".stdout"), re.M)
     if not job:
         raise RuntimeError("create returned no job_id")
@@ -489,6 +675,45 @@ def closure(paths):
             elif "=>" in line and "not found" in line:
                 raise RuntimeError(f"ldd {path}: {line.strip()}")
     return libs, loader
+
+def stage_card_check_guests():
+    # /bench/card_check with libcuda.so.1 and its loader closure, imported twice: once for the
+    # GPU job (`gpu`) and once for the CPU job (`no-gpu`).
+    src = tools / "native_gpu_probe" / "card_check.c"
+    command("card-check-build", ["cc", "-O2", "-Wall", "-Wextra", "-Werror", src,
+                                 "-o", out / "card_check", "-ldl"])
+    command("ldconfig", ["ldconfig", "-p"])
+    libcuda = re.search(r"^\s*libcuda\.so\.1 \(libc6,x86-64\) => (/\S+)$",
+                        contents("ldconfig.stdout"), re.M)
+    if not libcuda:
+        raise RuntimeError("ldconfig lists no libcuda.so.1")
+    libs, loader = closure([out / "card_check", libcuda[1]])
+    libs["libcuda.so.1"] = Path(libcuda[1])
+    if loader is None or "libc.so.6" not in libs or "libcuda.so.1" not in libs:
+        raise RuntimeError(f"ldd gave no loader, libc or libcuda: {sorted(libs)}")
+    rootfs = out / "rootfs"
+    libdir_rel = libs["libc.so.6"].parent.relative_to("/")
+    libdir = rootfs / libdir_rel
+    for d in (rootfs / "bench", libdir, rootfs / loader.parent.relative_to("/"),
+              *(rootfs / d for d in ("tmp", "proc", "dev", "sys", "etc"))):
+        d.mkdir(parents=True, exist_ok=True)
+    for source, dest_path, mode in ((out / "card_check", rootfs / "bench/card_check", 0o755),
+                                    (loader, rootfs / loader.relative_to("/"), 0o755),
+                                    *((found, libdir / name, 0o755) for name, found in libs.items())):
+        shutil.copyfile(source, dest_path)
+        dest_path.chmod(mode)
+    record(name="guest-card-check", loader=str(loader), libdir=str(libdir_rel),
+           libs={name: str(found) for name, found in sorted(libs.items())})
+    ld_env = f"LD_LIBRARY_PATH=/{libdir_rel}"
+    command("import-gpu", [binaries / "rvisor-image", "import", rootfs, "--format", "dir",
+                           "--blob-dir", out / "blobs", "--env", ld_env, "--",
+                           "/bench/card_check", "gpu"], timeout=180)
+    gpu_spec = re.search(r"^spec_digest=([0-9a-f]{64})$", contents("import-gpu.stdout"), re.M)[1]
+    command("import-cpu", [binaries / "rvisor-image", "import", rootfs, "--format", "dir",
+                           "--blob-dir", out / "blobs", "--env", ld_env, "--",
+                           "/bench/card_check", "no-gpu"], timeout=180)
+    cpu_spec = re.search(r"^spec_digest=([0-9a-f]{64})$", contents("import-cpu.stdout"), re.M)[1]
+    return gpu_spec, cpu_spec
 
 def stage_cuda_guest():
     # /bench/ckpt, its PTX kernel and the checkpoint helper, with the shared libraries the
@@ -730,6 +955,9 @@ try:
         raise RuntimeError("SCRUB_TIMEOUT_MS must be 1000 to 99999")
     record(os=platform.system(), kernel=platform.release(), arch=platform.machine())
     command("hardware", ["nvidia-smi", "--query-gpu=name,uuid,driver_version", "--format=csv,noheader"])
+    card_model, hw_uuid, driver_version = parse_hardware_output(contents("hardware.stdout"))
+    gpu_kind = derive_gpu_kind(card_model, os.environ.get("GPU_KIND"))
+    record(name="gpu-target", card_model=card_model, driver_version=driver_version, gpu_kind=gpu_kind)
     command("revision", ["git", "-C", root, "rev-parse", "HEAD"], checked=False)
     command("revision-changes", ["git", "-C", root, "status", "--porcelain"], checked=False)
     names = ["rvisor", "rvisor-image", "rvisor-warden", "rvisor-worker",
@@ -747,8 +975,12 @@ try:
     env["TMPDIR"] = str(scratch/"tmp")
     cuda = os.environ.get("CUDA_HOME", "/usr/local/cuda")
     (out/"rootfs").mkdir()
-    if case == "resume":
+    cpu_spec = None
+    if case == "clean":
+        spec, cpu_spec = stage_card_check_guests()
+    elif case == "resume":
         stage_cuda_guest()
+        spec = re.search(r"^spec_digest=([0-9a-f]{64})$", contents("import.stdout"), re.M)[1]
     else:
         guest = out/"rootfs/true"
         # A 129-byte ELF64 executable, one PT_LOAD, entry 0x400078: xor edi,edi; mov eax,60; syscall.
@@ -756,7 +988,7 @@ try:
         guest.chmod(0o755)
         command("import", [binaries/"rvisor-image", "import", out/"rootfs", "--format", "dir",
                            "--blob-dir", out/"blobs", "--", "/true"])
-    spec = re.search(r"^spec_digest=([0-9a-f]{64})$", contents("import.stdout"), re.M)[1]
+        spec = re.search(r"^spec_digest=([0-9a-f]{64})$", contents("import.stdout"), re.M)[1]
     # mkdir fails on a name that exists, so only a mkdir that reported success makes the name
     # this run's. One cut at its deadline does not: teardown tries an rmdir of it.
     made = Path("/sys/fs/cgroup/rvgs." + secrets.token_hex(4))
@@ -794,6 +1026,8 @@ try:
     if len(rows) != 1 or not re.fullmatch(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}, .+", rows[0]):
         raise RuntimeError("expected exactly one GPU UUID")
     uuid = rows[0].split(",")[0]
+    if uuid != hw_uuid:
+        raise RuntimeError(f"card UUID changed between hardware ({hw_uuid}) and before ({uuid}) queries")
     if case == "held":
         row = re.search(rf"^{holder.pid}, .+", contents("before-apps.stdout"), re.M)
         if not row:
@@ -808,24 +1042,42 @@ try:
                      "--warden-bin", binaries/"rvisor-warden", "--peer-key-file", peer_key, "--cgroup-root", cg,
                      "--gpu-broker-cgroup-parent", cg, "--gpu-broker-uid", os.getuid(),
                      "--gpu-broker-gid", os.getgid(), "--gpu-scrub-command", scrub,
-                     "--gpu-scrub-timeout-ms", timeout, "--gpu-every-job"], service=True)
+                     "--gpu-scrub-timeout-ms", timeout], service=True)
     worker_pid = int(until("actual worker PID", lambda: re.search(r"^worker_pid=(\d+)\n",
                            contents("worker.stdout"), re.M))[1])
     record(name="worker-exec", pid=worker_pid, sudo_pid=worker.pid)
     if case == "clean":
         observed("first scrub line clean, one mark", clean_scrub(1))
-        first, line = submit(1, "Admitted")
-        observed("first job admitted", line)
-        observed("first guest exited zero", wait_exit(1, first))
+        cpu_job, line = submit("cpu", "Admitted", 500, 1024, gpu_kind=None, spec_digest=cpu_spec)
+        observed("CPU job without --gpu admitted", line)
+        cpu_exit = wait_exit("cpu", cpu_job)
+        no_gpu = ask("output-cpu", ["output", cpu_job],
+                     r"^NO_GPU ok dev_nvidia=0 cuInit=(-?\d+)\r?$", 30)
+        if int(no_gpu[1]) == 0:
+            raise RuntimeError(f"CPU job unexpectedly succeeded cuInit: {no_gpu[0].strip()}")
+        if len(scrub_lines()) != 1 or len(marks()) != 1:
+            raise RuntimeError(f"CPU job changed scrub state: scrubs={len(scrub_lines())} marks={len(marks())}")
+        observed("CPU guest saw no GPU, exited zero, and left the card unscrubbed",
+                 f"{no_gpu[0].strip()} | {cpu_exit}")
+        id_pat = rf"^GPU count=1 uuid={re.escape(uuid)} model={re.escape(card_model)}\r?$"
+        first, line = submit(1, "Admitted", 500, 1024, gpu_kind=gpu_kind, spec_digest=spec)
+        observed("first GPU job admitted", f"gpu={gpu_kind} | {line}")
+        first_exit = wait_exit(1, first)
+        first_id = ask("output-1", ["output", first], id_pat, 30)
+        observed("first GPU guest saw card UUID and model and exited zero",
+                 f"{first_id[0].strip()} | {first_exit}")
         observed("second scrub line clean, one mark", clean_scrub(2))
-        second, line = submit(2, "Admitted")
-        observed("second job, submitted after that line, admitted", line)
-        observed("second guest exited zero", wait_exit(2, second))
-        clean_scrub(3)  # Let the second job's release finish before shutdown.
+        second, line = submit(2, "Admitted", 500, 1024, gpu_kind=gpu_kind, spec_digest=spec)
+        observed("second GPU job, submitted after that line, admitted", f"gpu={gpu_kind} | {line}")
+        second_exit = wait_exit(2, second)
+        second_id = ask("output-2", ["output", second], id_pat, 30)
+        observed("second GPU guest saw card UUID and model and exited zero",
+                 f"{second_id[0].strip()} | {second_exit}")
+        clean_scrub(3)  # Let the second GPU job's release finish before shutdown.
     elif case == "resume":
         observed("first scrub line clean, one mark", clean_scrub(1))
-        job, line = submit(1, "Admitted", 1000, 2048)
-        observed("CUDA job admitted", line)
+        job, line = submit(1, "Admitted", 1000, 2048, gpu_kind=gpu_kind)
+        observed("CUDA job admitted", f"gpu={gpu_kind} | {line}")
         ready = ask("output-ready", ["output", job], r"^READY pid=(\d+) mib=64\r?$", 90)
         first = ask("get-first", ["get", job], r"^epoch: (\d+)$", 30)
         observed("guest ready with 64 MiB of device memory", f"{job} epoch={first[1]} {ready[0].strip()}")
@@ -899,7 +1151,7 @@ try:
             observed("no compute process on card before the script stops the worker", card_clear("post-timeout"))
         number = 2 if case == "held" else 1
         for n in range(1, number+1):
-            job, line = submit(n, "Refused(NoCapacity)")
+            job, line = submit(n, "Refused(NoCapacity)", gpu_kind=gpu_kind)
             if marks():
                 raise RuntimeError("unexpected persistent clean mark")
             label = (("first job refused", "second job refused")[n-1] if case == "held"
