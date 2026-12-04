@@ -32,9 +32,12 @@ pub use layout::{
 };
 pub use lease::LeaseFence;
 pub use rvisor_protocol::{
-    ExitReason, ExitRecord, FrameHeader, WardenControlMessage, WardenSnapshot,
-    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
-    WardenTerminate, WireError,
+    ExitReason, ExitRecord, FrameHeader, WardenControlMessage, WardenExecOutputSlice,
+    WardenExecStart, WardenExecState, WardenExecStatus, WardenExecStreamEvent,
+    WardenExecStreamKind, WardenFsDirEntry, WardenFsFileKind, WardenFsRequest, WardenFsResponse,
+    WardenFsStat, WardenFsWatchEvent, WardenFsWatchEventKind, WardenMaintenanceKind,
+    WardenMaintenanceNotice, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
 };
 pub use server::{ControlCommand, ControlHandle, WardenControlConfig, WardenControlServer};
 pub use version::{

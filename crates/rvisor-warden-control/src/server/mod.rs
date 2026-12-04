@@ -20,10 +20,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(doc)]
-use rvisor_protocol::WardenControlMessage;
 use rvisor_protocol::{
-    ExitRecord, WardenExec, WardenExecResult, WardenSnapshot, WardenSnapshotCommitted,
+    ExitRecord, WardenControlMessage, WardenExec, WardenExecResult, WardenExecStart,
+    WardenFsRequest, WardenMaintenanceNotice, WardenSnapshot, WardenSnapshotCommitted,
     WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
 };
 
@@ -54,7 +53,8 @@ pub struct WardenControlConfig {
     pub write_timeout: Duration,
     /// Maximum number of concurrently connected control clients.
     pub max_clients: usize,
-    /// Maximum number of Exec and Snapshot commands waiting for the runtime across all clients.
+    /// Maximum number of queued runtime commands (`Exec*`, `Fs*`, `Snapshot`, and
+    /// `NotifyMaintenance`) waiting across all clients.
     pub max_pending_commands: usize,
     /// Optional per-connection `SO_SNDBUF` size (in bytes) applied to accepted client sockets
     /// on Linux; `None` leaves the host's default buffer size untouched.
@@ -103,6 +103,99 @@ pub enum ControlCommand {
     },
     /// Update the guest console terminal window size (`rows`, `cols`).
     ConsoleResize { rows: u16, cols: u16 },
+    /// Deliver a maintenance or graceful-exit notice to the running sandbox (`#2903`).
+    NotifyMaintenance {
+        notice: WardenMaintenanceNotice,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Start a managed streaming/background guest exec session (`#2894`).
+    ExecStart {
+        request: WardenExecStart,
+        admitted_at: Instant,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Poll the status of a managed guest exec session (`#2894`).
+    ExecPoll {
+        exec_id: u64,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Read a slice of buffered stdout/stderr from a managed guest exec session (`#2894`).
+    ExecOutput {
+        exec_id: u64,
+        stdout_offset: u64,
+        stderr_offset: u64,
+        max_bytes: u32,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Signal a running managed guest exec session (`#2894`).
+    ExecKill {
+        exec_id: u64,
+        signo: i32,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Subscribe a control connection to live output/completion events for `exec_id` (`#2894`).
+    ExecSubscribe {
+        exec_id: u64,
+        stdout_offset: u64,
+        stderr_offset: u64,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Direct sandbox filesystem request (`#2893`).
+    FsRequest {
+        request: WardenFsRequest,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Data chunk for an open filesystem write stream (`#2893`).
+    FsWriteChunk {
+        stream_id: u64,
+        data: Vec<u8>,
+        finish: bool,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Abort an open filesystem write stream (`#2893`).
+    FsWriteAbort {
+        stream_id: u64,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Close an active filesystem watch (`#2893`).
+    FsWatchClose {
+        watch_id: u64,
+        client_id: u64,
+        correlation_id: u64,
+    },
+}
+
+impl ControlCommand {
+    /// Whether this command was admitted against `max_pending_commands`.
+    const fn counts_toward_pending_limit(&self) -> bool {
+        match self {
+            Self::StartColdBoot(_)
+            | Self::Terminate(_)
+            | Self::StartFromManifest(_)
+            | Self::ConsoleResize { .. } => false,
+            Self::Exec { .. }
+            | Self::Snapshot { .. }
+            | Self::NotifyMaintenance { .. }
+            | Self::ExecStart { .. }
+            | Self::ExecPoll { .. }
+            | Self::ExecOutput { .. }
+            | Self::ExecKill { .. }
+            | Self::ExecSubscribe { .. }
+            | Self::FsRequest { .. }
+            | Self::FsWriteChunk { .. }
+            | Self::FsWriteAbort { .. }
+            | Self::FsWatchClose { .. } => true,
+        }
+    }
 }
 
 /// Wakeup callback invoked when a control command is queued or the server shuts down.
@@ -265,10 +358,7 @@ impl WardenControlServer {
     }
 
     fn command_taken(&self, cmd: ControlCommand) -> ControlCommand {
-        if matches!(
-            cmd,
-            ControlCommand::Exec { .. } | ControlCommand::Snapshot { .. }
-        ) {
+        if cmd.counts_toward_pending_limit() {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.pending_commands -= 1;
         }
@@ -332,6 +422,39 @@ impl WardenControlServer {
     ) -> Result<(), ControlError> {
         self.handle()
             .notify_exec_result(client_id, correlation_id, result)
+    }
+
+    /// See [`ControlHandle::send_client_message`].
+    pub fn send_client_message(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        msg: &WardenControlMessage,
+    ) -> Result<bool, ControlError> {
+        self.handle()
+            .send_client_message(client_id, correlation_id, msg)
+    }
+
+    /// See [`ControlHandle::reply_error`].
+    pub fn reply_error(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        code: i32,
+        message: impl Into<String>,
+    ) -> Result<bool, ControlError> {
+        self.handle()
+            .reply_error(client_id, correlation_id, code, message)
+    }
+
+    /// See [`ControlHandle::notify_maintenance_ack`].
+    pub fn notify_maintenance_ack(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+    ) -> Result<bool, ControlError> {
+        self.handle()
+            .notify_maintenance_ack(client_id, correlation_id)
     }
 
     /// Stop accepting new clients, close active client connections, join all

@@ -3131,3 +3131,260 @@ fn gpu_request_spawn_item_roundtrip_and_validation() {
     bad_zero[gpu_base..gpu_base + 2].fill(0);
     assert!(WorkerMessage::decode_frame(&bad_zero).is_err());
 }
+
+#[test]
+fn wave2b_warden_control_messages_roundtrip_discriminants_and_bounds() {
+    use rvisor_protocol::{
+        MAX_EXEC_BUFFER_BYTES, MAX_EXEC_OUTPUT_BYTES, MAX_FS_CHUNK_BYTES, WardenExec,
+        WardenExecOutputSlice, WardenExecStart, WardenExecState, WardenExecStatus,
+        WardenExecStreamEvent, WardenExecStreamKind, WardenFsDirEntry, WardenFsFileKind,
+        WardenFsRequest, WardenFsResponse, WardenFsStat, WardenFsWatchEvent,
+        WardenFsWatchEventKind, WardenMaintenanceKind, WardenMaintenanceNotice,
+    };
+
+    let sample_exec = WardenExec {
+        argv: vec!["/bin/echo".into(), "hello".into()],
+        env: vec![("FOO".into(), "BAR".into())],
+        workdir: Some("/work".into()),
+        timeout_ms: 5_000,
+    };
+
+    let samples: Vec<(u16, WardenControlMessage)> = vec![
+        (
+            123,
+            WardenControlMessage::NotifyMaintenance(WardenMaintenanceNotice {
+                id: "maint-1".into(),
+                kind: WardenMaintenanceKind::Terminate,
+                grace_ms: 30_000,
+                reason: Some("quota_exhausted".into()),
+            }),
+        ),
+        (
+            123,
+            WardenControlMessage::NotifyMaintenance(WardenMaintenanceNotice {
+                id: "maint-2".into(),
+                kind: WardenMaintenanceKind::Migrate,
+                grace_ms: 5_000,
+                reason: None,
+            }),
+        ),
+        (124, WardenControlMessage::NotifyMaintenanceAck),
+        (
+            125,
+            WardenControlMessage::ExecStart(WardenExecStart {
+                exec: sample_exec,
+                detached: true,
+                stream: true,
+                max_output_buffer_bytes: MAX_EXEC_BUFFER_BYTES,
+            }),
+        ),
+        (
+            126,
+            WardenControlMessage::ExecStarted {
+                exec_id: 42,
+                pid: 1001,
+            },
+        ),
+        (127, WardenControlMessage::ExecPoll { exec_id: 42 }),
+        (
+            128,
+            WardenControlMessage::ExecStatus(WardenExecStatus {
+                exec_id: 42,
+                state: WardenExecState::Exited {
+                    exit_code: 137,
+                    signal: Some(9),
+                },
+                stdout_bytes: 512,
+                stderr_bytes: 16,
+                stdout_dropped_bytes: 0,
+                stderr_dropped_bytes: 4,
+            }),
+        ),
+        (
+            129,
+            WardenControlMessage::ExecOutput {
+                exec_id: 42,
+                stdout_offset: 0,
+                stderr_offset: 4,
+                max_bytes: MAX_EXEC_OUTPUT_BYTES as u32,
+            },
+        ),
+        (
+            130,
+            WardenControlMessage::ExecOutputSlice(WardenExecOutputSlice {
+                exec_id: 42,
+                stdout: b"out".to_vec(),
+                stdout_offset: 0,
+                stdout_next_offset: 3,
+                stderr: b"err".to_vec(),
+                stderr_offset: 4,
+                stderr_next_offset: 7,
+                done: true,
+            }),
+        ),
+        (
+            131,
+            WardenControlMessage::ExecKill {
+                exec_id: 42,
+                signo: 15,
+            },
+        ),
+        (132, WardenControlMessage::ExecKillAck),
+        (
+            133,
+            WardenControlMessage::ExecSubscribe {
+                exec_id: 42,
+                stdout_offset: 3,
+                stderr_offset: 7,
+            },
+        ),
+        (
+            134,
+            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Chunk {
+                exec_id: 42,
+                stream: WardenExecStreamKind::Stdout,
+                offset: 3,
+                data: b"more".to_vec(),
+            }),
+        ),
+        (
+            134,
+            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Truncated {
+                exec_id: 42,
+                stream: WardenExecStreamKind::Stderr,
+                dropped_until: 128,
+            }),
+        ),
+        (
+            134,
+            WardenControlMessage::ExecStreamEvent(WardenExecStreamEvent::Done {
+                exec_id: 42,
+                state: WardenExecState::Failed {
+                    code: -2,
+                    message: "not found".into(),
+                },
+            }),
+        ),
+        (
+            135,
+            WardenControlMessage::FsRequest(WardenFsRequest::Stat {
+                path: "/work/a".into(),
+                follow_symlinks: false,
+                as_root: true,
+            }),
+        ),
+        (
+            135,
+            WardenControlMessage::FsRequest(WardenFsRequest::WriteOpen {
+                path: "/work/b".into(),
+                atomic: true,
+                mode: 0o600,
+                create_parents: true,
+                as_root: false,
+            }),
+        ),
+        (
+            136,
+            WardenControlMessage::FsResponse(WardenFsResponse::Stat(WardenFsStat {
+                kind: WardenFsFileKind::Regular,
+                size: 123,
+                mode: 0o100_644,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                ino: 7,
+                atime_ns: 1,
+                mtime_ns: 2,
+                ctime_ns: 3,
+                symlink_target: None,
+            })),
+        ),
+        (
+            136,
+            WardenControlMessage::FsResponse(WardenFsResponse::Entries(vec![WardenFsDirEntry {
+                name: "b".into(),
+                kind: WardenFsFileKind::Regular,
+                ino: 8,
+                size: 10,
+                mode: 0o644,
+                mtime_ns: 2,
+            }])),
+        ),
+        (
+            137,
+            WardenControlMessage::FsDataChunk {
+                stream_id: 9,
+                data: vec![0xAB; 64],
+                eof: true,
+            },
+        ),
+        (
+            138,
+            WardenControlMessage::FsWriteChunk {
+                stream_id: 10,
+                data: vec![0xCD; 32],
+                finish: false,
+            },
+        ),
+        (139, WardenControlMessage::FsWriteAbort { stream_id: 10 }),
+        (
+            140,
+            WardenControlMessage::FsWatchEvent(WardenFsWatchEvent {
+                watch_id: 11,
+                seq: 1,
+                kind: WardenFsWatchEventKind::Created,
+                path: "/work/b".into(),
+                old_path: None,
+                is_dir: false,
+            }),
+        ),
+        (141, WardenControlMessage::FsWatchClose { watch_id: 11 }),
+    ];
+
+    for (msg_type, msg) in &samples {
+        let frame = msg.encode_frame(55).unwrap();
+        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
+        assert_eq!(
+            (hdr.version, hdr.msg_type, hdr.correlation_id),
+            (PROTOCOL_VERSION, *msg_type, 55)
+        );
+        assert_eq!(&decoded, msg);
+
+        // Trailing bytes are rejected.
+        let mut with_trailing = frame[FrameHeader::WIRE_LEN..].to_vec();
+        with_trailing.push(0);
+        assert_eq!(
+            WardenControlMessage::decode_payload(PROTOCOL_VERSION, *msg_type, &with_trailing),
+            Err(WireError::TrailingBytes(1))
+        );
+
+        // Non-empty payloads fail cleanly when truncated by 1 byte.
+        let payload = &frame[FrameHeader::WIRE_LEN..];
+        if !payload.is_empty() {
+            assert!(
+                matches!(
+                    WardenControlMessage::decode_payload(
+                        PROTOCOL_VERSION,
+                        *msg_type,
+                        &payload[..payload.len() - 1]
+                    ),
+                    Err(WireError::BufferTooShort { .. })
+                ),
+                "truncated msg_type {msg_type} must fail with BufferTooShort"
+            );
+        }
+    }
+
+    // Bounds checks on decode for FsDataChunk / FsWriteChunk.
+    let mut oversized_chunk = Vec::new();
+    oversized_chunk.extend_from_slice(&1u64.to_le_bytes());
+    oversized_chunk.extend_from_slice(&((MAX_FS_CHUNK_BYTES + 1) as u32).to_le_bytes());
+    assert_eq!(
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 137, &oversized_chunk),
+        Err(WireError::InvalidField("fs_data_chunk.data"))
+    );
+    assert_eq!(
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 138, &oversized_chunk),
+        Err(WireError::InvalidField("fs_write_chunk.data"))
+    );
+}

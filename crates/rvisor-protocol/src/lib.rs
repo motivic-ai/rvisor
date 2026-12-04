@@ -20,6 +20,8 @@ pub mod peer_auth;
 pub mod records;
 pub mod vivid_agent;
 pub mod warden;
+pub mod warden_exec_handle;
+pub mod warden_fs;
 pub mod wire;
 pub mod worker;
 
@@ -58,9 +60,20 @@ pub use records::{
     PreemptionOutcome, canonical_mesh_ids, validate_mesh_ids,
 };
 pub use warden::{
-    LifecycleEvent, MAX_AGENT_INFO_STRING_LEN, MAX_QUIESCE_TIMEOUT_MS, WardenControlMessage,
-    WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest,
-    WardenStatus, WardenTerminate,
+    LifecycleEvent, MAX_AGENT_INFO_STRING_LEN, MAX_MAINTENANCE_TOKEN_LEN, MAX_QUIESCE_TIMEOUT_MS,
+    WardenControlMessage, WardenMaintenanceKind, WardenMaintenanceNotice, WardenSnapshot,
+    WardenSnapshotCommitted, WardenStartColdBoot, WardenStartFromManifest, WardenStatus,
+    WardenTerminate,
+};
+pub use warden_exec_handle::{
+    MAX_EXEC_BUFFER_BYTES, MAX_EXEC_ERROR_LEN, MAX_EXEC_STREAM_CHUNK_BYTES, WardenExecOutputSlice,
+    WardenExecStart, WardenExecState, WardenExecStatus, WardenExecStreamEvent,
+    WardenExecStreamKind,
+};
+pub use warden_fs::{
+    MAX_FS_CHUNK_BYTES, MAX_FS_DIR_ENTRIES, MAX_FS_NAME_BYTES, MAX_FS_PATH_BYTES, WardenFsDirEntry,
+    WardenFsFileKind, WardenFsRequest, WardenFsResponse, WardenFsStat, WardenFsWatchEvent,
+    WardenFsWatchEventKind, validate_fs_path,
 };
 pub use worker::{
     AdmitDecision, AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, CancelRequest,

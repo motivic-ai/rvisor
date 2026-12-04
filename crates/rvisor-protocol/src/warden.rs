@@ -4,8 +4,13 @@
 //! A warden binds one listening Unix socket and never connects out; the worker
 //! connects to it and speaks these framed messages using [`FrameHeader`].
 
+use crate::exec::MAX_EXEC_OUTPUT_BYTES;
 use crate::ids::{Attempt, BlobId, JobId, PlacementEpoch, WorkerId};
 use crate::records::ExitRecord;
+use crate::warden_exec_handle::{
+    WardenExecOutputSlice, WardenExecStart, WardenExecStatus, WardenExecStreamEvent,
+};
+use crate::warden_fs::{MAX_FS_CHUNK_BYTES, WardenFsRequest, WardenFsResponse, WardenFsWatchEvent};
 use crate::worker::{
     Cursor, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, put_str, put_u16, put_u32, put_u64,
 };
@@ -14,6 +19,9 @@ use crate::{WardenExec, WardenExecResult};
 
 /// Maximum UTF-8 byte length of each string field in [`WardenControlMessage::AgentInfo`].
 pub const MAX_AGENT_INFO_STRING_LEN: usize = 128;
+
+/// Maximum UTF-8 byte length of `id` and `reason` tokens in [`WardenMaintenanceNotice`].
+pub const MAX_MAINTENANCE_TOKEN_LEN: usize = 128;
 
 /// Maximum permitted quiesce timeout in milliseconds (`5 min`) for
 /// [`WardenControlMessage::Quiesce`].
@@ -94,6 +102,82 @@ pub enum WardenStatus {
     Idle = 0,
     Running = 1,
     Exited = 2,
+}
+
+/// Reason category carried by a [`WardenMaintenanceNotice`] (`#2903`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum WardenMaintenanceKind {
+    Migrate = 0,
+    Pause = 1,
+    Terminate = 2,
+    Renumber = 3,
+}
+
+impl WardenMaintenanceKind {
+    fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
+        match cur.get_u8()? {
+            0 => Ok(Self::Migrate),
+            1 => Ok(Self::Pause),
+            2 => Ok(Self::Terminate),
+            3 => Ok(Self::Renumber),
+            v => Err(WireError::InvalidDiscriminant {
+                field: "maintenance.kind",
+                value: u64::from(v),
+            }),
+        }
+    }
+}
+
+/// Graceful maintenance or exit notice delivered to a running sandbox (`#2903`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WardenMaintenanceNotice {
+    /// Non-empty single-token identifier (no whitespace/control chars, `<= MAX_MAINTENANCE_TOKEN_LEN`).
+    pub id: String,
+    pub kind: WardenMaintenanceKind,
+    pub grace_ms: u32,
+    /// Optional single-token reason (e.g. `"quota_exhausted"`), bounded by [`MAX_MAINTENANCE_TOKEN_LEN`].
+    pub reason: Option<String>,
+}
+
+impl WardenMaintenanceNotice {
+    /// Validate bounded token fields on this maintenance notice.
+    pub fn validate(&self) -> Result<(), WireError> {
+        validate_maintenance_token(&self.id, "maintenance.id")?;
+        if let Some(reason) = &self.reason {
+            validate_maintenance_token(reason, "maintenance.reason")?;
+        }
+        Ok(())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        self.validate()?;
+        put_str(out, &self.id)?;
+        out.push(self.kind as u8);
+        put_u32(out, self.grace_ms);
+        put_str(out, self.reason.as_deref().unwrap_or(""))?;
+        Ok(())
+    }
+
+    fn decode(cur: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let id = get_bounded_str(cur, MAX_MAINTENANCE_TOKEN_LEN, "maintenance.id")?;
+        validate_maintenance_token(&id, "maintenance.id")?;
+        let kind = WardenMaintenanceKind::decode(cur)?;
+        let grace_ms = cur.get_u32()?;
+        let raw_reason = get_bounded_str(cur, MAX_MAINTENANCE_TOKEN_LEN, "maintenance.reason")?;
+        let reason = if raw_reason.is_empty() {
+            None
+        } else {
+            validate_maintenance_token(&raw_reason, "maintenance.reason")?;
+            Some(raw_reason)
+        };
+        Ok(Self {
+            id,
+            kind,
+            grace_ms,
+            reason,
+        })
+    }
 }
 
 /// Framed messages spoken over the warden's control listening socket.
@@ -196,6 +280,73 @@ pub enum WardenControlMessage {
     /// Vivid guest agent: agent-to-host acknowledgement
     /// of [`Self::Lifecycle`] under the request's correlation id after acting on the event.
     LifecycleAck,
+    /// Deliver a maintenance or graceful-exit notice to the running sandbox (`#2903`).
+    NotifyMaintenance(WardenMaintenanceNotice),
+    /// Warden acknowledgement of [`Self::NotifyMaintenance`].
+    NotifyMaintenanceAck,
+    /// Start a managed streaming/background guest exec session (`#2894`).
+    ExecStart(WardenExecStart),
+    /// Reply to [`Self::ExecStart`] naming the assigned exec handle and guest PID.
+    ExecStarted {
+        exec_id: u64,
+        pid: u32,
+    },
+    /// Poll the current state and buffered output counters of a managed exec session.
+    ExecPoll {
+        exec_id: u64,
+    },
+    /// Reply to [`Self::ExecPoll`].
+    ExecStatus(WardenExecStatus),
+    /// Read a bounded slice of buffered stdout/stderr from a managed exec session.
+    ExecOutput {
+        exec_id: u64,
+        stdout_offset: u64,
+        stderr_offset: u64,
+        max_bytes: u32,
+    },
+    /// Reply to [`Self::ExecOutput`].
+    ExecOutputSlice(WardenExecOutputSlice),
+    /// Send a POSIX signal (`1..=64`) to a running managed exec session.
+    ExecKill {
+        exec_id: u64,
+        signo: i32,
+    },
+    /// Acknowledgement of [`Self::ExecKill`].
+    ExecKillAck,
+    /// Subscribe this control connection to live output/completion events for `exec_id`.
+    ExecSubscribe {
+        exec_id: u64,
+        stdout_offset: u64,
+        stderr_offset: u64,
+    },
+    /// Server-to-client streaming event for a subscribed managed exec session.
+    ExecStreamEvent(WardenExecStreamEvent),
+    /// Direct sandbox filesystem request (`#2893`).
+    FsRequest(WardenFsRequest),
+    /// Direct sandbox filesystem response (`#2893`).
+    FsResponse(WardenFsResponse),
+    /// Server-to-client data chunk for an open filesystem read stream.
+    FsDataChunk {
+        stream_id: u64,
+        data: Vec<u8>,
+        eof: bool,
+    },
+    /// Client-to-server data chunk for an open filesystem write stream.
+    FsWriteChunk {
+        stream_id: u64,
+        data: Vec<u8>,
+        finish: bool,
+    },
+    /// Client-to-server abort of an open filesystem write stream.
+    FsWriteAbort {
+        stream_id: u64,
+    },
+    /// Server-to-client notification for an active filesystem watch.
+    FsWatchEvent(WardenFsWatchEvent),
+    /// Client-to-server close of an active filesystem watch.
+    FsWatchClose {
+        watch_id: u64,
+    },
 }
 
 impl WardenControlMessage {
@@ -222,6 +373,25 @@ impl WardenControlMessage {
     const MSG_QUIESCED: u16 = 120;
     const MSG_LIFECYCLE: u16 = 121;
     const MSG_LIFECYCLE_ACK: u16 = 122;
+    const MSG_NOTIFY_MAINTENANCE: u16 = 123;
+    const MSG_NOTIFY_MAINTENANCE_ACK: u16 = 124;
+    const MSG_EXEC_START: u16 = 125;
+    const MSG_EXEC_STARTED: u16 = 126;
+    const MSG_EXEC_POLL: u16 = 127;
+    const MSG_EXEC_STATUS: u16 = 128;
+    const MSG_EXEC_OUTPUT: u16 = 129;
+    const MSG_EXEC_OUTPUT_SLICE: u16 = 130;
+    const MSG_EXEC_KILL: u16 = 131;
+    const MSG_EXEC_KILL_ACK: u16 = 132;
+    const MSG_EXEC_SUBSCRIBE: u16 = 133;
+    const MSG_EXEC_STREAM_EVENT: u16 = 134;
+    const MSG_FS_REQUEST: u16 = 135;
+    const MSG_FS_RESPONSE: u16 = 136;
+    const MSG_FS_DATA_CHUNK: u16 = 137;
+    const MSG_FS_WRITE_CHUNK: u16 = 138;
+    const MSG_FS_WRITE_ABORT: u16 = 139;
+    const MSG_FS_WATCH_EVENT: u16 = 140;
+    const MSG_FS_WATCH_CLOSE: u16 = 141;
 
     /// Encode this message at [`PROTOCOL_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -374,6 +544,118 @@ impl WardenControlMessage {
                 Self::MSG_LIFECYCLE
             }
             Self::LifecycleAck => Self::MSG_LIFECYCLE_ACK,
+            Self::NotifyMaintenance(notice) => {
+                notice.encode(&mut payload)?;
+                Self::MSG_NOTIFY_MAINTENANCE
+            }
+            Self::NotifyMaintenanceAck => Self::MSG_NOTIFY_MAINTENANCE_ACK,
+            Self::ExecStart(req) => {
+                req.encode(&mut payload)?;
+                Self::MSG_EXEC_START
+            }
+            Self::ExecStarted { exec_id, pid } => {
+                put_u64(&mut payload, *exec_id);
+                put_u32(&mut payload, *pid);
+                Self::MSG_EXEC_STARTED
+            }
+            Self::ExecPoll { exec_id } => {
+                put_u64(&mut payload, *exec_id);
+                Self::MSG_EXEC_POLL
+            }
+            Self::ExecStatus(status) => {
+                status.encode(&mut payload)?;
+                Self::MSG_EXEC_STATUS
+            }
+            Self::ExecOutput {
+                exec_id,
+                stdout_offset,
+                stderr_offset,
+                max_bytes,
+            } => {
+                if *max_bytes as usize > MAX_EXEC_OUTPUT_BYTES {
+                    return Err(WireError::InvalidField("exec_output.max_bytes"));
+                }
+                put_u64(&mut payload, *exec_id);
+                put_u64(&mut payload, *stdout_offset);
+                put_u64(&mut payload, *stderr_offset);
+                put_u32(&mut payload, *max_bytes);
+                Self::MSG_EXEC_OUTPUT
+            }
+            Self::ExecOutputSlice(slice) => {
+                slice.encode(&mut payload)?;
+                Self::MSG_EXEC_OUTPUT_SLICE
+            }
+            Self::ExecKill { exec_id, signo } => {
+                if !(1..=64).contains(signo) {
+                    return Err(WireError::InvalidField("exec_kill.signo"));
+                }
+                put_u64(&mut payload, *exec_id);
+                payload.extend_from_slice(&signo.to_le_bytes());
+                Self::MSG_EXEC_KILL
+            }
+            Self::ExecKillAck => Self::MSG_EXEC_KILL_ACK,
+            Self::ExecSubscribe {
+                exec_id,
+                stdout_offset,
+                stderr_offset,
+            } => {
+                put_u64(&mut payload, *exec_id);
+                put_u64(&mut payload, *stdout_offset);
+                put_u64(&mut payload, *stderr_offset);
+                Self::MSG_EXEC_SUBSCRIBE
+            }
+            Self::ExecStreamEvent(event) => {
+                event.encode(&mut payload)?;
+                Self::MSG_EXEC_STREAM_EVENT
+            }
+            Self::FsRequest(req) => {
+                req.encode(&mut payload)?;
+                Self::MSG_FS_REQUEST
+            }
+            Self::FsResponse(resp) => {
+                resp.encode(&mut payload)?;
+                Self::MSG_FS_RESPONSE
+            }
+            Self::FsDataChunk {
+                stream_id,
+                data,
+                eof,
+            } => {
+                if data.len() > MAX_FS_CHUNK_BYTES {
+                    return Err(WireError::InvalidField("fs_data_chunk.data"));
+                }
+                put_u64(&mut payload, *stream_id);
+                put_u32(&mut payload, data.len() as u32);
+                payload.extend_from_slice(data);
+                payload.push(u8::from(*eof));
+                Self::MSG_FS_DATA_CHUNK
+            }
+            Self::FsWriteChunk {
+                stream_id,
+                data,
+                finish,
+            } => {
+                if data.len() > MAX_FS_CHUNK_BYTES {
+                    return Err(WireError::InvalidField("fs_write_chunk.data"));
+                }
+                put_u64(&mut payload, *stream_id);
+                put_u32(&mut payload, data.len() as u32);
+                payload.extend_from_slice(data);
+                payload.push(u8::from(*finish));
+                Self::MSG_FS_WRITE_CHUNK
+            }
+            Self::FsWriteAbort { stream_id } => {
+                put_u64(&mut payload, *stream_id);
+                Self::MSG_FS_WRITE_ABORT
+            }
+            Self::FsWatchEvent(event) => {
+                event.encode(&mut payload)?;
+                Self::MSG_FS_WATCH_EVENT
+            }
+            Self::FsWatchClose { watch_id } => {
+                put_u64(&mut payload, *watch_id);
+                Self::MSG_FS_WATCH_CLOSE
+            }
         };
 
         let payload_len =
@@ -560,6 +842,91 @@ impl WardenControlMessage {
                 }
             }
             Self::MSG_LIFECYCLE_ACK => Self::LifecycleAck,
+            Self::MSG_NOTIFY_MAINTENANCE => {
+                Self::NotifyMaintenance(WardenMaintenanceNotice::decode(&mut cur)?)
+            }
+            Self::MSG_NOTIFY_MAINTENANCE_ACK => Self::NotifyMaintenanceAck,
+            Self::MSG_EXEC_START => Self::ExecStart(WardenExecStart::decode(&mut cur)?),
+            Self::MSG_EXEC_STARTED => Self::ExecStarted {
+                exec_id: cur.get_u64()?,
+                pid: cur.get_u32()?,
+            },
+            Self::MSG_EXEC_POLL => Self::ExecPoll {
+                exec_id: cur.get_u64()?,
+            },
+            Self::MSG_EXEC_STATUS => Self::ExecStatus(WardenExecStatus::decode(&mut cur)?),
+            Self::MSG_EXEC_OUTPUT => {
+                let exec_id = cur.get_u64()?;
+                let stdout_offset = cur.get_u64()?;
+                let stderr_offset = cur.get_u64()?;
+                let max_bytes = cur.get_u32()?;
+                if max_bytes as usize > MAX_EXEC_OUTPUT_BYTES {
+                    return Err(WireError::InvalidField("exec_output.max_bytes"));
+                }
+                Self::ExecOutput {
+                    exec_id,
+                    stdout_offset,
+                    stderr_offset,
+                    max_bytes,
+                }
+            }
+            Self::MSG_EXEC_OUTPUT_SLICE => {
+                Self::ExecOutputSlice(WardenExecOutputSlice::decode(&mut cur)?)
+            }
+            Self::MSG_EXEC_KILL => {
+                let exec_id = cur.get_u64()?;
+                let signo = i32::from_le_bytes(cur.get_array::<4>()?);
+                if !(1..=64).contains(&signo) {
+                    return Err(WireError::InvalidField("exec_kill.signo"));
+                }
+                Self::ExecKill { exec_id, signo }
+            }
+            Self::MSG_EXEC_KILL_ACK => Self::ExecKillAck,
+            Self::MSG_EXEC_SUBSCRIBE => Self::ExecSubscribe {
+                exec_id: cur.get_u64()?,
+                stdout_offset: cur.get_u64()?,
+                stderr_offset: cur.get_u64()?,
+            },
+            Self::MSG_EXEC_STREAM_EVENT => {
+                Self::ExecStreamEvent(WardenExecStreamEvent::decode(&mut cur)?)
+            }
+            Self::MSG_FS_REQUEST => Self::FsRequest(WardenFsRequest::decode(&mut cur)?),
+            Self::MSG_FS_RESPONSE => Self::FsResponse(WardenFsResponse::decode(&mut cur)?),
+            Self::MSG_FS_DATA_CHUNK => {
+                let stream_id = cur.get_u64()?;
+                let len = cur.get_u32()? as usize;
+                if len > MAX_FS_CHUNK_BYTES {
+                    return Err(WireError::InvalidField("fs_data_chunk.data"));
+                }
+                let data = cur.get_slice(len)?.to_vec();
+                let eof = cur.get_bool("fs_data_chunk.eof")?;
+                Self::FsDataChunk {
+                    stream_id,
+                    data,
+                    eof,
+                }
+            }
+            Self::MSG_FS_WRITE_CHUNK => {
+                let stream_id = cur.get_u64()?;
+                let len = cur.get_u32()? as usize;
+                if len > MAX_FS_CHUNK_BYTES {
+                    return Err(WireError::InvalidField("fs_write_chunk.data"));
+                }
+                let data = cur.get_slice(len)?.to_vec();
+                let finish = cur.get_bool("fs_write_chunk.finish")?;
+                Self::FsWriteChunk {
+                    stream_id,
+                    data,
+                    finish,
+                }
+            }
+            Self::MSG_FS_WRITE_ABORT => Self::FsWriteAbort {
+                stream_id: cur.get_u64()?,
+            },
+            Self::MSG_FS_WATCH_EVENT => Self::FsWatchEvent(WardenFsWatchEvent::decode(&mut cur)?),
+            Self::MSG_FS_WATCH_CLOSE => Self::FsWatchClose {
+                watch_id: cur.get_u64()?,
+            },
             v => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "warden_control.msg_type",
@@ -614,3 +981,17 @@ fn get_bounded_str(
         .map(ToOwned::to_owned)
         .map_err(|_| WireError::InvalidField(field))
 }
+
+fn validate_maintenance_token(token: &str, field: &'static str) -> Result<(), WireError> {
+    if token.is_empty()
+        || token.len() > MAX_MAINTENANCE_TOKEN_LEN
+        || token.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(WireError::InvalidField(field));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "warden_test.rs"]
+mod tests;

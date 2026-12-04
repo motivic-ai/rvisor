@@ -208,3 +208,52 @@ fn invalid_payload_keeps_framing_intact() {
     assert_eq!(hdr.correlation_id, 89);
     assert_eq!(msg, WardenControlMessage::Status(WardenStatus::Running));
 }
+
+#[test]
+fn worst_case_wave2b_fs_entries_and_exec_output_fit_default_frame_limit() {
+    use rvisor_protocol::{
+        MAX_EXEC_OUTPUT_BYTES, MAX_FS_DIR_ENTRIES, MAX_FS_NAME_BYTES, WardenExecOutputSlice,
+        WardenFsDirEntry, WardenFsFileKind, WardenFsResponse,
+    };
+
+    let max_entries: Vec<WardenFsDirEntry> = (0..MAX_FS_DIR_ENTRIES)
+        .map(|i| WardenFsDirEntry {
+            name: "a".repeat(MAX_FS_NAME_BYTES),
+            kind: WardenFsFileKind::Regular,
+            ino: i as u64 + 1,
+            size: 4096,
+            mode: 0o644,
+            mtime_ns: 1_700_000_000,
+        })
+        .collect();
+    let entries_msg = WardenControlMessage::FsResponse(WardenFsResponse::Entries(max_entries));
+    let mut wire = Vec::new();
+    write_frame(&mut wire, 101, &entries_msg).unwrap();
+    let mut cursor = Cursor::new(wire);
+    let (hdr, decoded) = read_frame(&mut cursor, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hdr.correlation_id, 101);
+    assert!(hdr.payload_len as usize <= DEFAULT_MAX_FRAME_PAYLOAD_LEN);
+    assert_eq!(decoded, entries_msg);
+
+    let max_slice = WardenControlMessage::ExecOutputSlice(WardenExecOutputSlice {
+        exec_id: 7,
+        stdout: vec![b'x'; MAX_EXEC_OUTPUT_BYTES],
+        stdout_offset: 0,
+        stdout_next_offset: MAX_EXEC_OUTPUT_BYTES as u64,
+        stderr: vec![b'y'; MAX_EXEC_OUTPUT_BYTES],
+        stderr_offset: 0,
+        stderr_next_offset: MAX_EXEC_OUTPUT_BYTES as u64,
+        done: true,
+    });
+    let mut wire = Vec::new();
+    write_frame(&mut wire, 102, &max_slice).unwrap();
+    let mut cursor = Cursor::new(wire);
+    let (hdr, decoded) = read_frame(&mut cursor, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hdr.correlation_id, 102);
+    assert!(hdr.payload_len as usize <= DEFAULT_MAX_FRAME_PAYLOAD_LEN);
+    assert_eq!(decoded, max_slice);
+}
