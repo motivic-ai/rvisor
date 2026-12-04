@@ -17,6 +17,8 @@ use core::marker::PhantomData;
 use std::cell::Cell;
 use std::sync::OnceLock;
 
+use rvisor_kernel_abi::errno::Errno;
+
 /// Opaque identifier for a host-managed memory region (private anonymous,
 /// shareable backing, or read-only file-backed).
 ///
@@ -55,6 +57,24 @@ pub enum HostError {
     NotFound,
     Unsupported,
     Io(i32),
+}
+
+impl HostError {
+    /// Convert this host boundary error into a positive Linux [`Errno`].
+    ///
+    /// Guarantees a non-zero errno: [`HostError::Io`] values `<= 0` map to
+    /// [`Errno::EIO`] so callers can never accidentally synthesize `Errno(0)`.
+    #[inline]
+    pub const fn to_errno(self) -> Errno {
+        match self {
+            Self::OutOfMemory => Errno::ENOMEM,
+            Self::InvalidArgument => Errno::EINVAL,
+            Self::NotFound => Errno::ENOENT,
+            Self::Unsupported => Errno::EOPNOTSUPP,
+            Self::Io(raw) if raw > 0 => Errno(raw),
+            Self::Io(_) => Errno::EIO,
+        }
+    }
 }
 
 impl core::fmt::Display for HostError {
@@ -326,5 +346,17 @@ mod tests {
             assert_eq!(host().monotonic_nanos(), 100);
         });
         assert!(try_host().is_none());
+    }
+
+    #[test]
+    fn host_error_to_errno_is_always_positive_and_consistent() {
+        assert_eq!(HostError::OutOfMemory.to_errno(), Errno::ENOMEM);
+        assert_eq!(HostError::InvalidArgument.to_errno(), Errno::EINVAL);
+        assert_eq!(HostError::NotFound.to_errno(), Errno::ENOENT);
+        assert_eq!(HostError::Unsupported.to_errno(), Errno::EOPNOTSUPP);
+        assert_eq!(HostError::Io(Errno::EAGAIN.0).to_errno(), Errno::EAGAIN);
+        assert_eq!(HostError::Io(0).to_errno(), Errno::EIO);
+        assert_eq!(HostError::Io(-1).to_errno(), Errno::EIO);
+        assert_eq!(HostError::Io(i32::MIN).to_errno(), Errno::EIO);
     }
 }
