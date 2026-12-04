@@ -11,6 +11,7 @@
 //! runs on and answers nobody. [`Client`] is the host's end of all of it.
 
 mod exec;
+mod exec_handle;
 mod lifecycle;
 
 use std::collections::BTreeMap;
@@ -30,6 +31,7 @@ use rvisor_protocol::{
 };
 
 use exec::ActiveExecs;
+use exec_handle::{ExecDispatch, ManagedExecManager, reap_finished};
 pub use lifecycle::{Guest, LinuxGuest};
 pub use rvisor_protocol::vivid_agent::{AgentInfo, Client, ClientError};
 
@@ -196,8 +198,13 @@ where
         .max_frame_payload_len
         .min(MAX_FRAME_PAYLOAD_LEN as usize);
     let active = Arc::new(ActiveExecs::new());
-    let writer = FrameWriter::new(writer, Arc::clone(&active));
-    let in_flight = AtomicUsize::new(0);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let active_streams = AtomicUsize::new(0);
+    let managed = Arc::new(ManagedExecManager::new(
+        config.max_concurrent_execs,
+        Arc::clone(&in_flight),
+    ));
+    let writer = FrameWriter::new(writer, Arc::clone(&active), Arc::clone(&managed));
     let mut introduced = false;
     // The operation the guest is quiesced for, the last restore applications were told of, and
     // the last one applied in full.
@@ -208,6 +215,13 @@ where
 
     thread::scope(|scope| {
         let mut handles: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+        let exec_dispatch = ExecDispatch {
+            config: &config,
+            writer: &writer,
+            manager: &managed,
+            active_streams: &active_streams,
+            scope,
+        };
         let outcome = loop {
             let (hdr, msg) = match read_frame(&mut reader, max_payload) {
                 Ok(Some(frame)) => frame,
@@ -302,10 +316,12 @@ where
                     operation_id,
                     timeout_ms,
                 } => {
-                    // An exec's slot is freed after its result is written, so none in flight
-                    // means nothing of theirs is still on its way to the host.
+                    // Both running exec slots and active stream pumps are tracked until their last
+                    // frame is written, so zero in both means nothing is still on its way to the host.
                     let refusal = if in_flight.load(Ordering::Acquire) > 0 {
                         Some("an exec is running".to_owned())
+                    } else if active_streams.load(Ordering::Acquire) > 0 {
+                        Some("an exec stream is active".to_owned())
                     } else {
                         let (done, flushed) = mpsc::channel();
                         thread::Builder::new()
@@ -370,14 +386,7 @@ where
                 Msg::Exec(req) => {
                     let corr_id = hdr.correlation_id;
                     let reply_ver = hdr.version;
-                    let mut i = 0;
-                    while i < handles.len() {
-                        if handles[i].is_finished() {
-                            let _ = handles.swap_remove(i).join();
-                        } else {
-                            i += 1;
-                        }
-                    }
+                    reap_finished(&mut handles);
                     let acquired = in_flight
                         .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
                             (n < config.max_concurrent_execs).then_some(n + 1)
@@ -387,7 +396,7 @@ where
                         writer.send_busy(reply_ver, corr_id, "too many concurrent sandbox execs")
                     } else {
                         let (cfg, w, slots, act) =
-                            (&config, &writer, &in_flight, Arc::clone(&active));
+                            (&config, &writer, in_flight.as_ref(), Arc::clone(&active));
                         let asked_in = writer.restore();
                         match thread::Builder::new()
                             .name(format!("vivid-exec-{corr_id}"))
@@ -410,6 +419,32 @@ where
                         }
                     }
                 }
+                Msg::ExecStart(req) => exec_dispatch.handle_start(hdr, req, &mut handles),
+                Msg::ExecPoll { exec_id } => exec_dispatch.handle_poll(hdr, exec_id),
+                Msg::ExecOutput {
+                    exec_id,
+                    stdout_offset,
+                    stderr_offset,
+                    max_bytes,
+                } => exec_dispatch.handle_output(
+                    hdr,
+                    exec_id,
+                    stdout_offset,
+                    stderr_offset,
+                    max_bytes,
+                ),
+                Msg::ExecKill { exec_id, signo } => exec_dispatch.handle_kill(hdr, exec_id, signo),
+                Msg::ExecSubscribe {
+                    exec_id,
+                    stdout_offset,
+                    stderr_offset,
+                } => exec_dispatch.handle_subscribe(
+                    hdr,
+                    exec_id,
+                    stdout_offset,
+                    stderr_offset,
+                    &mut handles,
+                ),
                 _ => writer.send_error(
                     hdr.correlation_id,
                     CONTROL_ERR_UNEXPECTED_MESSAGE,
@@ -420,7 +455,9 @@ where
                 break Err(err);
             }
         };
+        writer.close();
         active.shutdown_all();
+        managed.shutdown_all();
         for h in handles {
             let _ = h.join();
         }
@@ -444,6 +481,7 @@ impl Drop for SlotGuard<'_> {
 struct WriterState<W> {
     inner: W,
     poisoned: Option<(ErrorKind, String)>,
+    closing: bool,
     /// The restore the host last announced; zero before any.
     restore: u64,
 }
@@ -451,18 +489,25 @@ struct WriterState<W> {
 struct FrameWriter<W> {
     state: Mutex<WriterState<W>>,
     active: Arc<ActiveExecs>,
+    managed: Arc<ManagedExecManager>,
 }
 
 impl<W: Write> FrameWriter<W> {
-    fn new(inner: W, active: Arc<ActiveExecs>) -> Self {
+    fn new(inner: W, active: Arc<ActiveExecs>, managed: Arc<ManagedExecManager>) -> Self {
         Self {
             state: Mutex::new(WriterState {
                 inner,
                 poisoned: None,
+                closing: false,
                 restore: 0,
             }),
             active,
+            managed,
         }
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closing = true;
     }
 
     fn restore(&self) -> u64 {
@@ -502,6 +547,9 @@ impl<W: Write> FrameWriter<W> {
             if let Some((kind, msg)) = &g.poisoned {
                 return Err(AgentError::Io(io::Error::new(*kind, msg.clone())));
             }
+            if g.closing {
+                return Ok(());
+            }
             if asked_in.is_some_and(|restore| restore != g.restore) {
                 return Ok(());
             }
@@ -514,6 +562,7 @@ impl<W: Write> FrameWriter<W> {
             }
         };
         self.active.shutdown_all();
+        self.managed.cancel_all();
         Err(AgentError::Io(write_err))
     }
 
