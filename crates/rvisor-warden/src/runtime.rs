@@ -846,6 +846,12 @@ impl RunningSandbox {
             let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
             let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
             let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
+            if let Some(ref resolved) = resolved_user {
+                elf_spec.uid = u64::from(resolved.uid);
+                elf_spec.euid = u64::from(resolved.uid);
+                elf_spec.gid = u64::from(resolved.gid);
+                elf_spec.egid = u64::from(resolved.gid);
+            }
             elf_spec.execfn = Some(&boot.execfn);
             if exe.is_none() {
                 elf_spec.exe_origin = vfs

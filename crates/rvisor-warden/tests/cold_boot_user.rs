@@ -111,7 +111,13 @@ unsafe extern "C" {
     fn getegid() -> u32;
     fn getgroups(size: i32, list: *mut u32) -> i32;
     fn setuid(uid: u32) -> i32;
+    fn getauxval(kind: usize) -> usize;
 }
+
+const AT_UID: usize = 11;
+const AT_EUID: usize = 12;
+const AT_GID: usize = 13;
+const AT_EGID: usize = 14;
 
 fn emit(line: &str) {
     let mut out = std::io::stdout().lock();
@@ -137,6 +143,16 @@ fn check_identity(exp_uid: u32, exp_gid: u32, exp_groups: &[u32], file_path: &st
     let gid = unsafe { getgid() };
     let egid = unsafe { getegid() };
     assert_eq!((uid, euid, gid, egid), (exp_uid, exp_uid, exp_gid, exp_gid));
+
+    let aux_uid = unsafe { getauxval(AT_UID) } as u32;
+    let aux_euid = unsafe { getauxval(AT_EUID) } as u32;
+    let aux_gid = unsafe { getauxval(AT_GID) } as u32;
+    let aux_egid = unsafe { getauxval(AT_EGID) } as u32;
+    assert_eq!(
+        (aux_uid, aux_euid, aux_gid, aux_egid),
+        (exp_uid, exp_uid, exp_gid, exp_gid),
+        "auxv AT_UID/AT_EUID/AT_GID/AT_EGID mismatch"
+    );
 
     let groups = read_groups();
     assert_eq!(groups, exp_groups, "supplementary groups mismatch");
@@ -194,7 +210,15 @@ fn main() {
     match mode.as_str() {
         "numeric" => {
             check_identity(1000, 2000, &[], "/tmp/numeric.txt");
+            let status = std::process::Command::new("/bin/guest")
+                .arg("numeric-exec")
+                .status()
+                .expect("exec child guest");
+            assert!(status.success(), "exec child probe failed: {status:?}");
             emit("PASS_NUMERIC");
+        }
+        "numeric-exec" => {
+            check_identity(1000, 2000, &[], "/tmp/numeric-exec.txt");
         }
         "alice-snapshot" => {
             check_identity(1000, 1000, &[10, 50], "/tmp/alice-before.txt");

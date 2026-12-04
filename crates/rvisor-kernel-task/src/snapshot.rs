@@ -838,6 +838,17 @@ impl TaskTreeSnapshot {
                 task.groups.len() as u64,
                 u64::from(MAX_SNAPSHOT_GROUPS_PER_TASK),
             )?;
+            let c = task.credentials;
+            if [
+                c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid,
+            ]
+            .contains(&u32::MAX)
+                || task.groups.contains(&u32::MAX)
+            {
+                return Err(TaskTreeSnapshotError::Validation(
+                    "invalid u32::MAX uid/gid in task credentials or groups",
+                ));
+            }
             if let Some(ref ext) = task.fp_ext {
                 if ext.feature_mask == 0 {
                     return Err(TaskTreeSnapshotError::Validation(
