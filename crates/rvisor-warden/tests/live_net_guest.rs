@@ -23,9 +23,8 @@ use rvisor_kernel_net::addr::{JobId as NetJobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpSocketId};
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
-use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta as NetMeta, VecTxSink};
+use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta, VecTxSink};
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::NicFrameMeta as RingMeta;
 use rvisor_worker_switch::{
     AliasDirectory, EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory,
     LocationLookup, ManualClock, MockUpstreamResolver, MonotonicClock, NicPort, RateLimits,
@@ -585,13 +584,9 @@ impl EchoPeer {
 }
 
 impl WardenNicDriver for EchoPeer {
-    fn process_rx_batch(&self, frames: &[(RingMeta, &[u8])]) {
+    fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
         let now = self.now_us();
-        let batch: Vec<(NetMeta, &[u8])> = frames
-            .iter()
-            .map(|&(m, b)| (NetMeta::new(m.flags, m.gso_mss, m.payload_len), b))
-            .collect();
-        let _ = self.stack.process_rx_batch(&batch, now);
+        let _ = self.stack.process_rx_batch(frames, now);
         let mut conns = self.conns.lock().unwrap();
         while let Ok((conn, _)) = self.stack.tcp_accept(self.listener) {
             conns.push(conn);
@@ -617,7 +612,7 @@ impl WardenNicDriver for EchoPeer {
 
     fn drain_tx_batch(
         &self,
-        emit: &mut dyn FnMut(RingMeta, &[u8]) -> Result<(), ShmNicError>,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
     ) -> usize {
         let mut sink = VecTxSink::new();
         let _ = self.stack.drain_tx_batch(&mut sink, self.now_us());
@@ -625,8 +620,7 @@ impl WardenNicDriver for EchoPeer {
         pending.extend(sink.frames);
         let mut sent = 0;
         while let Some(f) = pending.pop_front() {
-            let meta = RingMeta::new(f.meta.flags, f.meta.gso_mss, f.meta.payload_len);
-            if emit(meta, &f.bytes).is_err() {
+            if emit(f.meta, &f.bytes).is_err() {
                 pending.push_front(f);
                 break;
             }

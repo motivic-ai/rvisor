@@ -30,10 +30,10 @@ pub use ip::{
     parse_ipv6, write_ipv4_header, write_ipv6_header,
 };
 pub use nic::{
-    CapturedFrame, ChecksumMode, NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS,
-    NIC_FLAG_EGRESS, NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_FRAME_META_LEN,
-    NIC_FRAME_META_VERSION, NIC_MAX_GSO_PAYLOAD_LEN, NicDevice, NicFrameMeta, SlabTxSink,
-    TxFrameSink, VecTxSink,
+    CapturedFrame, ChecksumMode, NIC_DEFAULT_CAPACITY, NIC_DEFAULT_MAX_MSG_LEN,
+    NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_GSO,
+    NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_FRAME_META_LEN, NIC_FRAME_META_VERSION,
+    NIC_MAX_GSO_PAYLOAD_LEN, NicDevice, NicFrameMeta, SlabTxSink, TxFrameSink, VecTxSink,
 };
 pub use tcp::{
     ParsedTcpSegment, TCP_ACK, TCP_CWR, TCP_ECE, TCP_FIN, TCP_MAX_OPT_LEN, TCP_MIN_HDR_LEN,

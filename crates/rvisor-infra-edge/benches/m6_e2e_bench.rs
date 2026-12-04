@@ -40,7 +40,6 @@ use rvisor_kernel_net::wire::nic::{
     NicFrameMeta as NetNicMeta, VecTxSink,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, CaptureEgressSink, EgressBlock, EgressPolicy, InMemoryAliasDirectory,
     InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock, MeshSet,
@@ -105,9 +104,7 @@ impl BenchWardenNode {
         }
         let mut sent = 0usize;
         while let Some(frame) = self.pending_tx.pop_front() {
-            let meta =
-                RingNicMeta::new(frame.meta.flags, frame.meta.gso_mss, frame.meta.payload_len);
-            match self.warden_nic.tx_send_meta(meta, &frame.bytes) {
+            match self.warden_nic.tx_send_meta(frame.meta, &frame.bytes) {
                 Ok(_) => {
                     if frame.meta.has_flag(NIC_FLAG_GSO) {
                         self.gso_frames_tx += 1;

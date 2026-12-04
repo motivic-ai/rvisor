@@ -55,7 +55,6 @@ use rvisor_kernel_net::wire::nic::{
     NicFrameMeta as NetNicMeta, VecTxSink,
 };
 use rvisor_protocol::{JobId, PlacementEpoch, RequestId};
-use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, EgressBlock as SwitchEgressBlock, EgressPolicy, InMemoryAliasDirectory,
     InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock, MeshSet,
@@ -86,11 +85,6 @@ const fn to_net_job_id(id: JobId) -> NetJobId {
 const fn net_v4(ip: Ipv4Addr, port: u16) -> NetSocketAddr {
     let [a, b, c, d] = ip.octets();
     NetSocketAddr::v4(a, b, c, d, port)
-}
-
-#[inline]
-fn net_meta_to_ring_meta(m: NetNicMeta) -> RingNicMeta {
-    RingNicMeta::new(m.flags, m.gso_mss, m.payload_len)
 }
 
 #[inline]
@@ -202,8 +196,7 @@ impl WardenNetNode {
         }
         let mut sent = 0usize;
         while let Some(frame) = self.pending_tx.pop_front() {
-            let meta = net_meta_to_ring_meta(frame.meta);
-            match self.warden_nic.tx_send_meta(meta, &frame.bytes) {
+            match self.warden_nic.tx_send_meta(frame.meta, &frame.bytes) {
                 Ok(_) => sent += 1,
                 Err(e) if e.is_would_block() => {
                     self.pending_tx.push_front(frame);

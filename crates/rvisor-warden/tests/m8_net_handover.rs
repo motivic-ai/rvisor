@@ -50,10 +50,10 @@ use rvisor_kernel_net::tls::{
 };
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
-use rvisor_kernel_net::wire::nic::{NicFrameMeta as NetMeta, VecTxSink};
+use rvisor_kernel_net::wire::nic::{NicFrameMeta, VecTxSink};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, TableConfig, held_lock_count};
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::{DEFAULT_SPIN_ITERS, NicFrameMeta as RingMeta};
+use rvisor_ring::DEFAULT_SPIN_ITERS;
 use rvisor_warden::handover_transport::UnixSocketHandoverTransport;
 use rvisor_warden::net_handover::{
     BlueNetHandoverConfig, BlueNetHandoverState, GreenNetHandoverConfig,
@@ -130,12 +130,12 @@ fn pump_endpoint(stack: &NetStack, nic: &mut WardenShmNicHandle) -> usize {
     let mut sink = VecTxSink::default();
     stack.drain_tx_batch(&mut sink, now);
     for frame in sink.frames {
-        let ring_meta = RingMeta::new(
+        let meta = NicFrameMeta::new(
             frame.meta.flags,
             frame.meta.gso_mss,
             frame.bytes.len() as u32,
         );
-        let nic_frame = nic_frame_from_meta(ring_meta, frame.bytes).expect("nic_frame_from_meta");
+        let nic_frame = nic_frame_from_meta(meta, frame.bytes).expect("nic_frame_from_meta");
         nic.tx_send(&nic_frame).expect("nic tx_send");
         moved += 1;
     }
@@ -146,15 +146,12 @@ fn pump_endpoint(stack: &NetStack, nic: &mut WardenShmNicHandle) -> usize {
         rx_frames.push(frame);
     }
     if !rx_frames.is_empty() {
-        let batch: Vec<(NetMeta, &[u8])> = rx_frames
+        let batch: Vec<(NicFrameMeta, &[u8])> = rx_frames
             .iter()
             .map(|f| {
-                let rm = nic_frame_meta_from_header(&f.header, false)
+                let meta = nic_frame_meta_from_header(&f.header, false)
                     .expect("nic_frame_meta_from_header");
-                (
-                    NetMeta::new(rm.flags, rm.gso_mss, rm.payload_len),
-                    f.payload.as_slice(),
-                )
+                (meta, f.payload.as_slice())
             })
             .collect();
         let _ = stack.process_rx_batch(&batch, next_now_us());

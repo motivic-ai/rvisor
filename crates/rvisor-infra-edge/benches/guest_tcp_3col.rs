@@ -112,7 +112,7 @@ mod linux_x86_64 {
     };
     use rvisor_kernel_net::vfs_seam::NetSubsystem;
     use rvisor_kernel_net::wire::ip::IpAddrBytes;
-    use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
+    use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta, VecTxSink};
     use rvisor_kernel_platform::{
         BackingRegistry, KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapPlatform,
     };
@@ -123,7 +123,6 @@ mod linux_x86_64 {
     use rvisor_kernel_table::{DeferredList, QuiescenceDomain};
     use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
     use rvisor_protocol::{JobId, PlacementEpoch};
-    use rvisor_ring::NicFrameMeta as RingNicMeta;
     use rvisor_worker_switch::{
         AliasDirectory, EgressBlock, EgressPolicy, InMemoryAliasDirectory,
         InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock, MeshSet,
@@ -1141,7 +1140,7 @@ done
                         let _ = guest_net.drain_nic_tx(&mut g_tx);
                         if !g_tx.frames.is_empty() {
                             did_work = true;
-                            let batch: Vec<(NetNicMeta, &[u8])> = g_tx
+                            let batch: Vec<(NicFrameMeta, &[u8])> = g_tx
                                 .frames
                                 .iter()
                                 .map(|f| (f.meta, f.bytes.as_slice()))
@@ -1155,7 +1154,7 @@ done
                         let _ = peer_stack.drain_tx_batch(&mut p_tx, now_us);
                         if !p_tx.frames.is_empty() {
                             did_work = true;
-                            let batch: Vec<(NetNicMeta, &[u8])> = p_tx
+                            let batch: Vec<(NicFrameMeta, &[u8])> = p_tx
                                 .frames
                                 .iter()
                                 .map(|f| (f.meta, f.bytes.as_slice()))
@@ -1232,16 +1231,6 @@ done
     // Production NIC Drivers + Switch Pump + Internet Peer Echo Guard
     // ========================================================================
 
-    #[inline]
-    const fn ring_meta_to_net(m: RingNicMeta) -> NetNicMeta {
-        NetNicMeta::new(m.flags, m.gso_mss, m.payload_len)
-    }
-
-    #[inline]
-    const fn net_meta_to_ring(m: NetNicMeta) -> RingNicMeta {
-        RingNicMeta::new(m.flags, m.gso_mss, m.payload_len)
-    }
-
     struct NetSubsystemNicDriver {
         net: Arc<NetSubsystem>,
         pending_tx: Mutex<VecDeque<CapturedFrame>>,
@@ -1257,29 +1246,16 @@ done
     }
 
     impl WardenNicDriver for NetSubsystemNicDriver {
-        fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
+        fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
             if frames.is_empty() {
                 return;
             }
-            const STACK_CAP: usize = 64;
-            if frames.len() <= STACK_CAP {
-                let mut stack_batch = [(NetNicMeta::new(0, 0, 0), &[][..]); STACK_CAP];
-                for (dst, &(meta, bytes)) in stack_batch.iter_mut().zip(frames.iter()) {
-                    *dst = (ring_meta_to_net(meta), bytes);
-                }
-                let _ = self.net.process_nic_rx(&stack_batch[..frames.len()]);
-            } else {
-                let heap_batch: Vec<(NetNicMeta, &[u8])> = frames
-                    .iter()
-                    .map(|&(meta, bytes)| (ring_meta_to_net(meta), bytes))
-                    .collect();
-                let _ = self.net.process_nic_rx(&heap_batch);
-            }
+            let _ = self.net.process_nic_rx(frames);
         }
 
         fn drain_tx_batch(
             &self,
-            emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
+            emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
         ) -> usize {
             let mut sink = VecTxSink::new();
             let _ = self.net.drain_nic_tx(&mut sink);
@@ -1289,8 +1265,7 @@ done
 
             let mut emitted = 0usize;
             while let Some(frame) = pending.pop_front() {
-                let meta = net_meta_to_ring(frame.meta);
-                match emit(meta, &frame.bytes) {
+                match emit(frame.meta, &frame.bytes) {
                     Ok(()) => emitted += 1,
                     Err(_) => {
                         pending.push_front(frame);
@@ -1342,34 +1317,19 @@ done
     }
 
     impl WardenNicDriver for PeerEchoNicDriver {
-        fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
+        fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
             if frames.is_empty() {
                 return;
             }
             let now_us = self.now_us();
-            const STACK_CAP: usize = 64;
-            if frames.len() <= STACK_CAP {
-                let mut stack_batch = [(NetNicMeta::new(0, 0, 0), &[][..]); STACK_CAP];
-                for (dst, &(meta, bytes)) in stack_batch.iter_mut().zip(frames.iter()) {
-                    *dst = (ring_meta_to_net(meta), bytes);
-                }
-                let _ = self
-                    .peer_stack
-                    .process_rx_batch(&stack_batch[..frames.len()], now_us);
-            } else {
-                let heap_batch: Vec<(NetNicMeta, &[u8])> = frames
-                    .iter()
-                    .map(|&(meta, bytes)| (ring_meta_to_net(meta), bytes))
-                    .collect();
-                let _ = self.peer_stack.process_rx_batch(&heap_batch, now_us);
-            }
+            let _ = self.peer_stack.process_rx_batch(frames, now_us);
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.step(now_us);
         }
 
         fn drain_tx_batch(
             &self,
-            emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
+            emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
         ) -> usize {
             let now_us = self.now_us();
             let mut sink = VecTxSink::new();
@@ -1380,8 +1340,7 @@ done
 
             let mut emitted = 0usize;
             while let Some(frame) = pending.pop_front() {
-                let meta = net_meta_to_ring(frame.meta);
-                match emit(meta, &frame.bytes) {
+                match emit(frame.meta, &frame.bytes) {
                     Ok(()) => emitted += 1,
                     Err(_) => {
                         pending.push_front(frame);
@@ -1498,7 +1457,7 @@ done
 
                         match peer_udp.recv_from(&mut udp_buf) {
                             Ok((n, _)) if n > 0 => {
-                                let batch = [(NetNicMeta::new(0, 0, n as u32), &udp_buf[..n])];
+                                let batch = [(NicFrameMeta::new(0, 0, n as u32), &udp_buf[..n])];
                                 let _ = peer_stack.process_rx_batch(&batch, now_us);
                             }
                             Ok(_) => {}
@@ -5029,7 +4988,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                             match peer_udp.recv_from(&mut udp_buf) {
                                 Ok((n, _)) if n > 0 => {
                                     rx_packets_bg.fetch_add(1, Ordering::Relaxed);
-                                    let batch = [(NetNicMeta::new(0, 0, n as u32), &udp_buf[..n])];
+                                    let batch =
+                                        [(NicFrameMeta::new(0, 0, n as u32), &udp_buf[..n])];
                                     let _ = peer_stack.process_rx_batch(&batch, now_us);
                                 }
                                 Ok(_) => {}

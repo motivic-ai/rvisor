@@ -24,8 +24,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rvisor_kernel_net::wire::{NIC_FLAG_TX_CSUM, NicFrameMeta};
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::{NIC_FLAG_TX_CSUM, NicFrameMeta};
 use rvisor_worker_switch::{
     EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory, ManualClock,
     MockUpstreamResolver, NicFrame, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort,

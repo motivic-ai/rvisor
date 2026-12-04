@@ -59,10 +59,7 @@ use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpConfig, TcpSocketId};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
-use rvisor_kernel_net::wire::nic::{
-    CapturedFrame, NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS,
-    NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NicFrameMeta as NetNicMeta, VecTxSink,
-};
+use rvisor_kernel_net::wire::nic::{CapturedFrame, NicFrameMeta, VecTxSink};
 use rvisor_kernel_platform::{
     BackingRegistry, KvmPlatform, LinuxHost, PtracePlatform, SeccompTrapPlatform,
 };
@@ -73,7 +70,6 @@ use rvisor_kernel_sys::{
 use rvisor_kernel_table::{DeferredList, QuiescenceDomain};
 use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, EgressBlock, EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory,
     IpCidr, LocationEntry, LocationLookup, ManualClock, MeshSet, MockUpstreamResolver,
@@ -88,16 +84,6 @@ const PEER_PORT: u16 = 9090;
 const LINUX_TCP_NODELAY: i32 = 1;
 const FOUR_LAYER_PASS_MARKER: &[u8] = b"RVISOR_4LAYER_GUEST_PASS\n";
 const LOOPBACK_PASS_MARKER: &[u8] = b"RVISOR_LOOPBACK_GUEST_PASS\n";
-
-// Compile-time check that `rvisor-kernel-net` and `rvisor-ring` NIC metadata flag bits match 1:1.
-const _: () = {
-    assert!(NIC_FLAG_TX_CSUM == rvisor_ring::NIC_FLAG_TX_CSUM);
-    assert!(NIC_FLAG_RX_CSUM == rvisor_ring::NIC_FLAG_RX_CSUM);
-    assert!(NIC_FLAG_GSO == rvisor_ring::NIC_FLAG_GSO);
-    assert!(NIC_FLAG_DEDICATED_INGRESS == rvisor_ring::NIC_FLAG_DEDICATED_INGRESS);
-    assert!(NIC_FLAG_EGRESS == rvisor_ring::NIC_FLAG_EGRESS);
-    assert!(NIC_FLAG_CONTROL_ENDPOINT == rvisor_ring::NIC_FLAG_CONTROL_ENDPOINT);
-};
 
 // ============================================================================
 // Process-wide LinuxHost + Platforms sharing a single BackingRegistry
@@ -188,16 +174,6 @@ impl FileOps for TestStdioFileOps {
 // Reusable `WardenNicDriver` backed by `Arc<NetSubsystem>`
 // ============================================================================
 
-#[inline]
-const fn ring_meta_to_net(m: RingNicMeta) -> NetNicMeta {
-    NetNicMeta::new(m.flags, m.gso_mss, m.payload_len)
-}
-
-#[inline]
-const fn net_meta_to_ring(m: NetNicMeta) -> RingNicMeta {
-    RingNicMeta::new(m.flags, m.gso_mss, m.payload_len)
-}
-
 /// Production-shaped [`WardenNicDriver`] bridging [`NetSubsystem`] to
 /// [`WardenShmNicPump`] with FIFO backpressure retention so zero TX frames are
 /// ever dropped on `RingFull`.
@@ -216,29 +192,16 @@ impl NetSubsystemNicDriver {
 }
 
 impl WardenNicDriver for NetSubsystemNicDriver {
-    fn process_rx_batch(&self, frames: &[(RingNicMeta, &[u8])]) {
+    fn process_rx_batch(&self, frames: &[(NicFrameMeta, &[u8])]) {
         if frames.is_empty() {
             return;
         }
-        const STACK_CAP: usize = 64;
-        if frames.len() <= STACK_CAP {
-            let mut stack_batch = [(NetNicMeta::new(0, 0, 0), &[][..]); STACK_CAP];
-            for (dst, &(meta, bytes)) in stack_batch.iter_mut().zip(frames.iter()) {
-                *dst = (ring_meta_to_net(meta), bytes);
-            }
-            let _ = self.net.process_nic_rx(&stack_batch[..frames.len()]);
-        } else {
-            let heap_batch: Vec<(NetNicMeta, &[u8])> = frames
-                .iter()
-                .map(|&(meta, bytes)| (ring_meta_to_net(meta), bytes))
-                .collect();
-            let _ = self.net.process_nic_rx(&heap_batch);
-        }
+        let _ = self.net.process_nic_rx(frames);
     }
 
     fn drain_tx_batch(
         &self,
-        emit: &mut dyn FnMut(RingNicMeta, &[u8]) -> Result<(), ShmNicError>,
+        emit: &mut dyn FnMut(NicFrameMeta, &[u8]) -> Result<(), ShmNicError>,
     ) -> usize {
         let mut sink = VecTxSink::new();
         let _ = self.net.drain_nic_tx(&mut sink);
@@ -248,8 +211,7 @@ impl WardenNicDriver for NetSubsystemNicDriver {
 
         let mut emitted = 0usize;
         while let Some(frame) = pending.pop_front() {
-            let meta = net_meta_to_ring(frame.meta);
-            match emit(meta, &frame.bytes) {
+            match emit(frame.meta, &frame.bytes) {
                 Ok(()) => emitted += 1,
                 Err(_) => {
                     pending.push_front(frame);
@@ -467,7 +429,7 @@ impl InternetPeerEchoGuard {
                     match peer_udp.recv_from(&mut udp_buf) {
                         Ok((n, _)) if n > 0 => {
                             stats.rx_packets += 1;
-                            let batch = [(NetNicMeta::new(0, 0, n as u32), &udp_buf[..n])];
+                            let batch = [(NicFrameMeta::new(0, 0, n as u32), &udp_buf[..n])];
                             let _ = peer_stack.process_rx_batch(&batch, now_us);
                         }
                         Ok(_) => {}

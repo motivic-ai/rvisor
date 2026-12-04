@@ -75,11 +75,9 @@ use rvisor_kernel_net::tls::{
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
 use rvisor_kernel_net::wire::nic::{
     CapturedFrame, ChecksumMode, NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS,
-    NIC_FLAG_EGRESS, NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NicFrameMeta as NetNicMeta,
-    VecTxSink,
+    NIC_FLAG_GSO, NIC_FLAG_RX_CSUM, NicFrameMeta as NetNicMeta, VecTxSink,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_HTTPS, DedicatedIngressIp,
     DnsMessage, DnsRecord, EgressBlock, EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory,
@@ -97,24 +95,6 @@ use rvisor_worker_switch::{
 #[inline]
 const fn to_net_job_id(id: JobId) -> NetJobId {
     NetJobId::new(id.shard, id.sequence)
-}
-
-#[inline]
-fn net_meta_to_ring_meta(m: NetNicMeta) -> RingNicMeta {
-    // Assert 1:1 bit parity between rvisor-kernel-net and rvisor-ring flag constants.
-    debug_assert_eq!(NIC_FLAG_TX_CSUM, rvisor_ring::NIC_FLAG_TX_CSUM);
-    debug_assert_eq!(NIC_FLAG_RX_CSUM, rvisor_ring::NIC_FLAG_RX_CSUM);
-    debug_assert_eq!(NIC_FLAG_GSO, rvisor_ring::NIC_FLAG_GSO);
-    debug_assert_eq!(
-        NIC_FLAG_DEDICATED_INGRESS,
-        rvisor_ring::NIC_FLAG_DEDICATED_INGRESS
-    );
-    debug_assert_eq!(NIC_FLAG_EGRESS, rvisor_ring::NIC_FLAG_EGRESS);
-    debug_assert_eq!(
-        NIC_FLAG_CONTROL_ENDPOINT,
-        rvisor_ring::NIC_FLAG_CONTROL_ENDPOINT
-    );
-    RingNicMeta::new(m.flags, m.gso_mss, m.payload_len)
 }
 
 #[inline]
@@ -182,8 +162,7 @@ impl WardenNetNode {
 
         let mut sent = 0usize;
         while let Some(frame) = self.pending_tx.pop_front() {
-            let meta = net_meta_to_ring_meta(frame.meta);
-            match self.warden_nic.tx_send_meta(meta, &frame.bytes) {
+            match self.warden_nic.tx_send_meta(frame.meta, &frame.bytes) {
                 Ok(_) => {
                     if frame.meta.has_flag(NIC_FLAG_GSO) {
                         self.tx_gso_frames_sent += 1;

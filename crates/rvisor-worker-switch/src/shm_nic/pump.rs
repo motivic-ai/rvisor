@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token, Waker};
-use rvisor_ring::{
+use rvisor_kernel_net::wire::{
     NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_GSO, NIC_FLAG_RX_CSUM,
-    NIC_FLAG_TX_CSUM, NicFrameMeta, PeerCred, RingError, peer_cred,
+    NIC_FLAG_TX_CSUM, NicFrameMeta,
 };
+use rvisor_ring::{PeerCred, RingError, peer_cred};
 
 use crate::nic::{NicFrameFlags, VirtNicFrameHeader};
 
