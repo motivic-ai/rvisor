@@ -186,12 +186,8 @@ fn truncating_proxy_stress_never_returns_clean_ok() {
                 };
                 let _ = st.send(
                     &ExecStreamRequest {
-                        job_shard: 1,
-                        job_seq: 1,
-                        chunk_count: 4,
-                        chunk_bytes: 1024,
-                        delay_ms: 0,
-                        stdin_chunk: Vec::new(),
+                        job_id: "job-0001000000000001".to_owned(),
+                        stdin_chunk: b"bulk:4:1024".to_vec(),
                     }
                     .encode(),
                 );
@@ -264,8 +260,7 @@ fn concurrent_32_stream_tls13_drain_stress() {
                 let rec = c
                     .get_sandbox(
                         &GetSandboxRequest {
-                            job_shard: resp.job_shard,
-                            job_seq: resp.job_seq,
+                            job_id: resp.job_id.clone(),
                         },
                         &auth_opts(),
                     )
@@ -274,8 +269,7 @@ fn concurrent_32_stream_tls13_drain_stress() {
                 let term = c
                     .terminate_sandbox(
                         &TerminateSandboxRequest {
-                            job_shard: resp.job_shard,
-                            job_seq: resp.job_seq,
+                            job_id: resp.job_id,
                             grace_ms: 1000,
                         },
                         &auth_opts(),
@@ -325,7 +319,7 @@ fn rapid_tls13_reconnect_stress_rust_and_python() {
         let r = cli
             .create_sandbox(&mk_create_req(&format!("rapid-rs-{i}")), &auth_opts())
             .unwrap_or_else(|e| panic!("Rust rapid TLS create cycle {i} failed: {e:?}"));
-        assert_eq!(r.job_shard, 1);
+        assert!(r.job_id.starts_with("job-0001"));
     }
 
     let py_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
@@ -356,7 +350,7 @@ for i in range(60):
             memory_mib=128,
             name=f"rapid-py-{i}",
         ))
-        assert resp.job_shard == 1
+        assert resp.job_id.startswith("job-0001")
 print("RAPID_PY_TLS_OK")
 "#;
     let out = Command::new("python3")
@@ -523,8 +517,8 @@ fn deterministic_frame_and_codec_decoder_fuzz_50k() {
 fn sandbox_record_requires_a_known_exit_reason_byte() {
     use rvisor_rpc::edge::SandboxExitReason::{Exited, Failed, Killed, Moved, None, Signaled};
 
-    let mut wire = vec![0; 94];
-    wire[..4].copy_from_slice(&90u32.to_le_bytes());
+    let mut wire = vec![0; 88];
+    wire[..4].copy_from_slice(&84u32.to_le_bytes());
     for (byte, reason) in [
         (0, None),
         (1, Exited),
@@ -533,25 +527,25 @@ fn sandbox_record_requires_a_known_exit_reason_byte() {
         (4, Killed),
         (5, Failed),
     ] {
-        wire[93] = byte;
+        wire[87] = byte;
         let record = SandboxRecord::decode(&wire).unwrap();
         assert_eq!(record.exit_reason, reason);
         assert_eq!(record.encode(), wire);
     }
-    wire[93] = 6;
+    wire[87] = 6;
     assert!(SandboxRecord::decode(&wire).is_err());
     wire.pop();
-    wire[..4].copy_from_slice(&89u32.to_le_bytes());
+    wire[..4].copy_from_slice(&83u32.to_le_bytes());
     assert!(SandboxRecord::decode(&wire).is_err());
 }
 
 #[test]
 fn restore_reply_contains_one_length_prefixed_sandbox_record() {
     use rvisor_rpc::edge::RestoreSandboxResponse;
-    let mut wire = vec![0; 99];
-    wire[..4].copy_from_slice(&95u32.to_le_bytes());
+    let mut wire = vec![0; 93];
+    wire[..4].copy_from_slice(&89u32.to_le_bytes());
     wire[4] = 1;
-    wire[5..9].copy_from_slice(&90u32.to_le_bytes());
+    wire[5..9].copy_from_slice(&84u32.to_le_bytes());
     let reply = RestoreSandboxResponse::decode(&wire).unwrap();
     assert!(reply.deduplicated);
     assert_eq!(reply.sandbox, SandboxRecord::decode(&wire[5..]).unwrap());
@@ -1015,14 +1009,14 @@ fields = [{ name = "x", type = "u32" }]
 }
 
 struct SyncTestHandler {
-    delay_ms: u64,
+    sleep_ms: u64,
     multi_frame_reply: bool,
 }
 
 impl RpcHandler for SyncTestHandler {
     fn handle_unary(&self, ctx: &RequestContext, req: &[u8]) -> Result<Vec<u8>, RpcError> {
-        if self.delay_ms > 0 {
-            thread::sleep(Duration::from_millis(self.delay_ms));
+        if self.sleep_ms > 0 {
+            thread::sleep(Duration::from_millis(self.sleep_ms));
         }
         let mut out = req.to_vec();
         out.extend_from_slice(&ctx.stream_id.to_le_bytes());
@@ -1053,7 +1047,7 @@ fn adversarial_sync_client_tls_rejection_deadline_multiframe_and_goaway() {
     let mut server = RvrpServer::start(
         RvrpServerConfig::default(),
         Arc::new(SyncTestHandler {
-            delay_ms: 0,
+            sleep_ms: 0,
             multi_frame_reply: true,
         }),
     )
@@ -1086,7 +1080,7 @@ fn adversarial_sync_client_tls_rejection_deadline_multiframe_and_goaway() {
     let mut slow_server = RvrpServer::start(
         RvrpServerConfig::default(),
         Arc::new(SyncTestHandler {
-            delay_ms: 400,
+            sleep_ms: 400,
             multi_frame_reply: false,
         }),
     )
@@ -1106,7 +1100,7 @@ fn adversarial_sync_client_tls_rejection_deadline_multiframe_and_goaway() {
     let mut slow_server2 = RvrpServer::start(
         RvrpServerConfig::default(),
         Arc::new(SyncTestHandler {
-            delay_ms: 120,
+            sleep_ms: 120,
             multi_frame_reply: false,
         }),
     )
@@ -1296,12 +1290,8 @@ fn adversarial_flow_control_unary_and_cancelled_streams_do_not_leak_window() {
             .expect("open_stream_exec");
         st.send(
             &ExecStreamRequest {
-                job_shard: 1,
-                job_seq: 1,
-                chunk_count: 8,
-                chunk_bytes: 2048,
-                delay_ms: 2,
-                stdin_chunk: Vec::new(),
+                job_id: "job-0001000000000001".to_owned(),
+                stdin_chunk: b"bulk:8:2048".to_vec(),
             }
             .encode(),
         )
@@ -1318,12 +1308,8 @@ fn adversarial_flow_control_unary_and_cancelled_streams_do_not_leak_window() {
     final_st
         .send(
             &ExecStreamRequest {
-                job_shard: 1,
-                job_seq: 1,
-                chunk_count: 12,
-                chunk_bytes: 2048,
-                delay_ms: 0,
-                stdin_chunk: Vec::new(),
+                job_id: "job-0001000000000001".to_owned(),
+                stdin_chunk: b"bulk:12:2048".to_vec(),
             }
             .encode(),
         )

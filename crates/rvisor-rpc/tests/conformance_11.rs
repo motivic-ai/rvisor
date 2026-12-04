@@ -92,7 +92,7 @@ fn run_rust_11_properties(use_tls: bool) {
             &auth_opts().with_meta("x-trace-id", "trace-p1"),
         )
         .expect("create_sandbox");
-    let (job_shard, job_seq) = (created.job_shard, created.job_seq);
+    let job_id = created.job_id.clone();
 
     // P7 metadata verification
     assert!(
@@ -105,9 +105,15 @@ fn run_rust_11_properties(use_tls: bool) {
     );
 
     let got = client
-        .get_sandbox(&GetSandboxRequest { job_shard, job_seq }, &auth_opts())
+        .get_sandbox(
+            &GetSandboxRequest {
+                job_id: job_id.clone(),
+            },
+            &auth_opts(),
+        )
         .expect("get_sandbox");
     assert_eq!(got.name, "alpine-primary");
+    assert_eq!(got.job_id, job_id);
 
     let listed = client
         .list_sandboxes(&ListSandboxesRequest { limit: 10 }, &auth_opts())
@@ -119,29 +125,34 @@ fn run_rust_11_properties(use_tls: bool) {
         let c = Arc::clone(&client);
         mux_handles.push(thread::spawn(move || {
             let name = format!("sb-mux-{i}");
+            let tier = if i % 2 == 0 {
+                JobTier::Spot
+            } else {
+                JobTier::Batch
+            };
             let r = c
-                .create_sandbox(&mk_create_req(&name, JobTier::Spot), &auth_opts())
+                .create_sandbox(&mk_create_req(&name, tier), &auth_opts())
                 .expect("mux create");
             let g = c
                 .get_sandbox(
                     &GetSandboxRequest {
-                        job_shard: r.job_shard,
-                        job_seq: r.job_seq,
+                        job_id: r.job_id.clone(),
                     },
                     &auth_opts(),
                 )
                 .expect("mux get");
             assert_eq!(g.name, name);
+            assert_eq!(g.tier, tier);
             let t = c
                 .terminate_sandbox(
                     &TerminateSandboxRequest {
-                        job_shard: r.job_shard,
-                        job_seq: r.job_seq,
+                        job_id: r.job_id.clone(),
                         grace_ms: 1000,
                     },
                     &auth_opts(),
                 )
                 .expect("mux terminate");
+            assert_eq!(t.job_id, r.job_id);
             assert_eq!(t.status, 1);
         }));
     }
@@ -155,11 +166,7 @@ fn run_rust_11_properties(use_tls: bool) {
         exec_st
             .send(
                 &ExecStreamRequest {
-                    job_shard,
-                    job_seq,
-                    chunk_count: 0,
-                    chunk_bytes: 0,
-                    delay_ms: 0,
+                    job_id: job_id.clone(),
                     stdin_chunk: msg.as_bytes().to_vec(),
                 }
                 .encode(),
@@ -190,12 +197,8 @@ fn run_rust_11_properties(use_tls: bool) {
     bulk_st
         .send(
             &ExecStreamRequest {
-                job_shard,
-                job_seq,
-                chunk_count: 16,
-                chunk_bytes: 8192,
-                delay_ms: 0,
-                stdin_chunk: Vec::new(),
+                job_id: job_id.clone(),
+                stdin_chunk: b"bulk:16:8192".to_vec(),
             }
             .encode(),
         )
@@ -243,11 +246,7 @@ fn run_rust_11_properties(use_tls: bool) {
     cancel_st
         .send(
             &ExecStreamRequest {
-                job_shard,
-                job_seq,
-                chunk_count: 0,
-                chunk_bytes: 0,
-                delay_ms: 0,
+                job_id: job_id.clone(),
                 stdin_chunk: b"wait-cancel".to_vec(),
             }
             .encode(),
@@ -267,7 +266,9 @@ fn run_rust_11_properties(use_tls: bool) {
     // --- P7: Bearer auth rejection ---
     let unauth = client
         .get_sandbox(
-            &GetSandboxRequest { job_shard, job_seq },
+            &GetSandboxRequest {
+                job_id: job_id.clone(),
+            },
             &CallOptions::with_auth("wrong-token"),
         )
         .unwrap_err();
@@ -286,7 +287,12 @@ fn run_rust_11_properties(use_tls: bool) {
         .unwrap_err();
     assert_eq!(too_big.code, StatusCode::ResourceExhausted);
     let still_ok = big_client
-        .get_sandbox(&GetSandboxRequest { job_shard, job_seq }, &auth_opts())
+        .get_sandbox(
+            &GetSandboxRequest {
+                job_id: job_id.clone(),
+            },
+            &auth_opts(),
+        )
         .expect("connection must survive oversized message rejection");
     assert_eq!(still_ok.name, "alpine-primary");
     drop(big_client);
@@ -417,11 +423,7 @@ fn run_rust_11_properties(use_tls: bool) {
     drop_st
         .send(
             &ExecStreamRequest {
-                job_shard,
-                job_seq,
-                chunk_count: 0,
-                chunk_bytes: 0,
-                delay_ms: 0,
+                job_id: job_id.clone(),
                 stdin_chunk: b"drop-mid-stream".to_vec(),
             }
             .encode(),
@@ -454,11 +456,7 @@ fn run_rust_11_properties(use_tls: bool) {
     drain_st
         .send(
             &ExecStreamRequest {
-                job_shard,
-                job_seq,
-                chunk_count: 0,
-                chunk_bytes: 0,
-                delay_ms: 0,
+                job_id: job_id.clone(),
                 stdin_chunk: b"slow-drain".to_vec(),
             }
             .encode(),
@@ -472,7 +470,12 @@ fn run_rust_11_properties(use_tls: bool) {
     }
     assert!(client.conn().is_draining(), "client must observe GOAWAY");
     let post_goaway = client
-        .get_sandbox(&GetSandboxRequest { job_shard, job_seq }, &auth_opts())
+        .get_sandbox(
+            &GetSandboxRequest {
+                job_id: job_id.clone(),
+            },
+            &auth_opts(),
+        )
         .unwrap_err();
     assert_eq!(post_goaway.code, StatusCode::Unavailable);
     let drain_out = match drain_st.recv_next().expect("in-flight drain recv") {
@@ -569,24 +572,26 @@ with make_conn() as conn:
 
     # P1 + P7: CRUD + auth + metadata
     c = cli.create_sandbox(mk_create("py-alpine"), metadata=[("x-py-client", "ok")])
-    sh, seq = c.job_shard, c.job_seq
-    assert cli.get_sandbox(edge.GetSandboxRequest(job_shard=sh, job_seq=seq)).name == "py-alpine"
+    jid = c.job_id
+    assert cli.get_sandbox(edge.GetSandboxRequest(job_id=jid)).name == "py-alpine"
 
     # P7: bad token rejected
     try:
-        cli.get_sandbox(edge.GetSandboxRequest(job_shard=sh, job_seq=seq), auth_token="bad")
+        cli.get_sandbox(edge.GetSandboxRequest(job_id=jid), auth_token="bad")
         raise AssertionError("expected UNAUTHENTICATED")
     except rt.RvrpError as e:
         assert e.code == rt.StatusCode.UNAUTHENTICATED, e
 
-    # P1: 8 concurrent multiplexed RPCs on 1 connection
+    # P1: 8 concurrent multiplexed RPCs on 1 connection (Spot + Batch)
     errs = []
     def worker(idx):
         try:
-            r = cli.create_sandbox(mk_create(f"py-mux-{idx}", edge.JobTier.SPOT))
-            assert cli.get_sandbox(edge.GetSandboxRequest(job_shard=r.job_shard, job_seq=r.job_seq)).name == f"py-mux-{idx}"
-            t = cli.terminate_sandbox(edge.TerminateSandboxRequest(job_shard=r.job_shard, job_seq=r.job_seq, grace_ms=1000))
-            assert t.status == 1
+            tier = edge.JobTier.SPOT if idx % 2 == 0 else edge.JobTier.BATCH
+            r = cli.create_sandbox(mk_create(f"py-mux-{idx}", tier))
+            g = cli.get_sandbox(edge.GetSandboxRequest(job_id=r.job_id))
+            assert g.name == f"py-mux-{idx}" and g.tier == tier
+            t = cli.terminate_sandbox(edge.TerminateSandboxRequest(job_id=r.job_id, grace_ms=1000))
+            assert t.job_id == r.job_id and t.status == 1
         except Exception as exc:
             errs.append(exc)
     ts = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
@@ -597,7 +602,7 @@ with make_conn() as conn:
     # P2: bidi StreamExec + half-close
     with cli.open_stream_exec() as st:
         for i, chunk in enumerate((b"py-", b"bidi")):
-            st.send(edge.ExecStreamRequest(job_shard=sh, job_seq=seq, chunk_count=0, chunk_bytes=0, delay_ms=0, stdin_chunk=chunk).encode())
+            st.send(edge.ExecStreamRequest(job_id=jid, stdin_chunk=chunk).encode())
             out = edge.ExecStreamChunk.decode(st.recv_next())
             assert out.seq == i and out.data == chunk
         st.close_send()
@@ -607,7 +612,7 @@ with make_conn() as conn:
 
     # P3: flow control (16 x 8 KiB = 128 KiB over 16 KiB stream window)
     with cli.open_stream_exec(deadline_ms=10000) as lst:
-        lst.send(edge.ExecStreamRequest(job_shard=sh, job_seq=seq, chunk_count=16, chunk_bytes=8192, delay_ms=0, stdin_chunk=b"").encode())
+        lst.send(edge.ExecStreamRequest(job_id=jid, stdin_chunk=b"bulk:16:8192").encode())
         lst.close_send()
         n = 0
         while True:
@@ -628,7 +633,7 @@ with make_conn() as conn:
 
     # P5: cancel
     st_c = cli.open_stream_exec()
-    st_c.send(edge.ExecStreamRequest(job_shard=sh, job_seq=seq, chunk_count=0, chunk_bytes=0, delay_ms=0, stdin_chunk=b"wait-cancel").encode())
+    st_c.send(edge.ExecStreamRequest(job_id=jid, stdin_chunk=b"wait-cancel").encode())
     time.sleep(0.03)
     st_c.cancel()
 
@@ -652,7 +657,7 @@ with make_conn() as conn:
 with make_conn() as dconn:
     dcli = edge.EdgeServiceClient(dconn, auth_token=token)
     with dcli.open_stream_exec() as dst:
-        dst.send(edge.ExecStreamRequest(job_shard=1, job_seq=1, chunk_count=0, chunk_bytes=0, delay_ms=0, stdin_chunk=b"drop-mid-stream").encode())
+        dst.send(edge.ExecStreamRequest(job_id="job-0001000000000001", stdin_chunk=b"drop-mid-stream").encode())
         first_chunk = edge.ExecStreamChunk.decode(dst.recv_next())
         assert first_chunk.data == b"partial-before-drop"
         try:

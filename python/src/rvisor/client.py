@@ -734,7 +734,7 @@ class Client(WorkflowsMixin):
             constraint_payload = effective_constraints.to_payload_fields()
 
         # RVRP CreateSandbox has no resume/clone mode, non-rvisor runtime, manifest digest, image
-        # ref, shape class, deadline, batch tier, inline spec (argv/env/tty), or scheduling constraints.
+        # ref, shape class, deadline, batch within_ms, inline spec (argv/env/tty), or scheduling constraints.
         if (
             self._rpc is not None
             and mode_enum == CreateMode.CREATE
@@ -747,7 +747,7 @@ class Client(WorkflowsMixin):
             and not inline_spec
             and within_ms is None
             and effective_constraints is None
-            and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
+            and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT, JobTier.BATCH)
         ):
             return self._rpc.create_sandbox(
                 request_id=req_id,
@@ -771,8 +771,9 @@ class Client(WorkflowsMixin):
             and not inline_spec
             and shape_class is None
             and deadline_unix_ms is None
+            and within_ms is None
             and effective_constraints is None
-            and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT)
+            and tier_enum in (JobTier.ON_DEMAND, JobTier.SPOT, JobTier.BATCH)
             and (
                 (mode_enum == CreateMode.CLONE and job_id is None)
                 or (mode_enum == CreateMode.RESUME and job_id is not None)

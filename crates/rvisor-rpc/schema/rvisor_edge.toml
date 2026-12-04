@@ -7,12 +7,12 @@
 #   - Little-endian fixed-size fields first, then length-prefixed (u32) strings/bytes/lists.
 #   - Every message envelope begins with a `u32` LE `body_len`: older decoders read the known
 #     prefix and cleanly skip any unknown trailing fields.
-#   - Connect-time `HELLO` negotiates protocol version (`N` and `N - 1`).
+#   - Connect-time `HELLO` negotiates protocol version (v2-only pre-1.0).
 
 [service]
 name = "EdgeService"
 protocol_version = 2
-min_protocol_version = 1
+min_protocol_version = 2
 
 [[enum]]
 name = "JobTier"
@@ -20,6 +20,7 @@ repr = "u8"
 variants = [
   { name = "OnDemand", value = 0 },
   { name = "Spot", value = 1 },
+  { name = "Batch", value = 2 },
 ]
 
 [[enum]]
@@ -87,8 +88,7 @@ fields = [
 [[message]]
 name = "CreateSandboxResponse"
 fields = [
-  { name = "job_shard", ty = "u16" },
-  { name = "job_seq", ty = "u64" },
+  { name = "job_id", ty = "string" },
   { name = "state", ty = "SandboxState" },
   { name = "deduplicated", ty = "bool" },
   { name = "worker_id", ty = "u64" },
@@ -99,15 +99,13 @@ fields = [
 [[message]]
 name = "GetSandboxRequest"
 fields = [
-  { name = "job_shard", ty = "u16" },
-  { name = "job_seq", ty = "u64" },
+  { name = "job_id", ty = "string" },
 ]
 
 [[message]]
 name = "SandboxRecord"
 fields = [
-  { name = "job_shard", ty = "u16" },
-  { name = "job_seq", ty = "u64" },
+  { name = "job_id", ty = "string" },
   { name = "state", ty = "SandboxState" },
   { name = "tier", ty = "JobTier" },
   { name = "preemption", ty = "PreemptionOutcome" },
@@ -139,30 +137,27 @@ fields = [
 [[message]]
 name = "TerminateSandboxRequest"
 fields = [
-  { name = "job_shard", ty = "u16" },
-  { name = "job_seq", ty = "u64" },
+  { name = "job_id", ty = "string" },
   { name = "grace_ms", ty = "u32" },
 ]
 
 [[message]]
 name = "TerminateSandboxResponse"
 fields = [
-  { name = "job_shard", ty = "u16" },
-  { name = "job_seq", ty = "u64" },
+  { name = "job_id", ty = "string" },
   { name = "status", ty = "u8" },
   { name = "exit_code", ty = "i32" },
 ]
 
-# A sandbox from a snapshot manifest. `Resume` keeps `job_shard:job_seq` (the job must be
-# stopped) and the job's tier and limits; `Clone` gets a new job id and ignores it.
+# A sandbox from a snapshot manifest. `Resume` passes the stopped sandbox's `job_id`
+# and keeps the job's tier and limits; `Clone` passes empty `""` and ignores it.
 [[message]]
 name = "RestoreSandboxRequest"
 fields = [
   { name = "request_id", ty = "bytes16" },
   { name = "manifest_digest", ty = "bytes32" }, # A zero digest resumes from the job's last snapshot. A clone requires a nonzero digest.
   { name = "mode", ty = "RestoreMode" },
-  { name = "job_shard", ty = "u16" },
-  { name = "job_seq", ty = "u64" },
+  { name = "job_id", ty = "string" },
   { name = "tier", ty = "JobTier" },
   { name = "preemption", ty = "PreemptionOutcome" },
   { name = "wait_ready", ty = "bool" },
@@ -182,16 +177,14 @@ fields = [
 [[message]]
 name = "SnapshotSandboxRequest"
 fields = [
-  { name = "job_shard", ty = "u16" },
-  { name = "job_seq", ty = "u64" },
+  { name = "job_id", ty = "string" },
   { name = "mode", ty = "SnapshotMode" },
 ]
 
 [[message]]
 name = "SnapshotSandboxResponse"
 fields = [
-  { name = "job_shard", ty = "u16" },
-  { name = "job_seq", ty = "u64" },
+  { name = "job_id", ty = "string" },
   { name = "manifest_digest", ty = "bytes32" },
   { name = "captured_parts", ty = "u8" },
 ]
@@ -199,11 +192,7 @@ fields = [
 [[message]]
 name = "ExecStreamRequest"
 fields = [
-  { name = "job_shard", ty = "u16" },
-  { name = "job_seq", ty = "u64" },
-  { name = "chunk_count", ty = "u32" },
-  { name = "chunk_bytes", ty = "u32" },
-  { name = "delay_ms", ty = "u32" },
+  { name = "job_id", ty = "string" },
   { name = "stdin_chunk", ty = "bytes" },
 ]
 

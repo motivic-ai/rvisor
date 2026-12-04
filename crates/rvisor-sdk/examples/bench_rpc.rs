@@ -173,8 +173,7 @@ fn main() {
         .unwrap()
         .job_id;
     let get = GetSandboxRequest {
-        job_shard: id.shard,
-        job_seq: id.sequence,
+        job_id: id.to_string(),
     };
     let create = CreateSandboxRequest::new().with_wait_ready(false);
 

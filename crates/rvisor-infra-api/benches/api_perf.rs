@@ -1426,7 +1426,7 @@ fn bench_edge_rvrp_on_cluster(
                     .create_sandbox(&req, &opts)
                     .expect("RVRP warmup create");
                 assert!(!resp.deduplicated, "unexpected warmup dedup");
-                warmup_ids.push(JobId::new(resp.job_shard, resp.job_seq));
+                warmup_ids.push(resp.job_id.parse::<JobId>().expect("parse job_id"));
             }
 
             barrier_c.wait();
@@ -1441,7 +1441,7 @@ fn bench_edge_rvrp_on_cluster(
                     .expect("RVRP timed create");
                 let ns = t0.elapsed().as_nanos() as u64;
                 assert!(!resp.deduplicated, "unexpected timed dedup");
-                let jid = JobId::new(resp.job_shard, resp.job_seq);
+                let jid: JobId = resp.job_id.parse().expect("parse job_id");
                 black_box(jid);
                 lats.push(ns);
                 timed_ids.push(jid);
@@ -1550,7 +1550,7 @@ fn bench_edge_rvrp_sync_on_cluster(
                     .expect("RVRP sync warmup create");
                 let resp = CreateSandboxResponse::decode(raw).expect("decode warmup resp");
                 assert!(!resp.deduplicated, "unexpected warmup dedup");
-                warmup_ids.push(JobId::new(resp.job_shard, resp.job_seq));
+                warmup_ids.push(resp.job_id.parse::<JobId>().expect("parse job_id"));
             }
 
             barrier_c.wait();
@@ -1568,7 +1568,7 @@ fn bench_edge_rvrp_sync_on_cluster(
                 let resp = CreateSandboxResponse::decode(raw).expect("decode timed resp");
                 let ns = t0.elapsed().as_nanos() as u64;
                 assert!(!resp.deduplicated, "unexpected timed dedup");
-                let jid = JobId::new(resp.job_shard, resp.job_seq);
+                let jid: JobId = resp.job_id.parse().expect("parse job_id");
                 black_box(jid);
                 lats.push(ns);
                 timed_ids.push(jid);

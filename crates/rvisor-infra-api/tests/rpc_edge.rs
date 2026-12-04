@@ -536,8 +536,7 @@ fn resume_request(id: JobId, n: u8) -> RestoreSandboxRequest {
         request_id: [n; 16],
         manifest_digest: [0; 32],
         mode: RestoreMode::Resume,
-        job_shard: id.shard,
-        job_seq: id.sequence,
+        job_id: id.to_string(),
         tier: JobTier::OnDemand,
         preemption: PreemptionOutcome::Move,
         wait_ready: false,
@@ -556,16 +555,13 @@ fn restore_with_zero_digest_uses_the_stopped_jobs_current_snapshot() {
         let job = client
             .create_sandbox(&base_create_req([n; 16], ""), &opts)
             .unwrap();
-        let id = JobId::new(job.job_shard, job.job_seq);
+        let id: JobId = job.job_id.parse().unwrap();
         end_job(&log, place_job(&log, id, 1), ExitReason::Moved, digest);
         let req = resume_request(id, n + 2);
         let result = client.restore_sandbox(&req, &opts);
         let err = if digest.is_some() {
             let resumed = result.unwrap();
-            assert_eq!(
-                JobId::new(resumed.sandbox.job_shard, resumed.sandbox.job_seq),
-                id
-            );
+            assert_eq!(resumed.sandbox.job_id, id.to_string());
             assert_eq!(
                 log.query_job(id).create_request.unwrap().manifest_digest,
                 snapshot
@@ -615,7 +611,7 @@ fn digest_free_resume_retry_replays_after_later_stop_without_snapshot_on_http_an
     let rvrp_created = client
         .create_sandbox(&base_create_req([0x11; 16], ""), &opts)
         .unwrap();
-    let rvrp_id = JobId::new(rvrp_created.job_shard, rvrp_created.job_seq);
+    let rvrp_id: JobId = rvrp_created.job_id.parse().unwrap();
     end_job(
         &log,
         place_job(&log, rvrp_id, 1),
@@ -626,21 +622,12 @@ fn digest_free_resume_retry_replays_after_later_stop_without_snapshot_on_http_an
     // 1. Accept digest-free resume with request_id [0x21; 16].
     let rvrp_resume = resume_request(rvrp_id, 0x21);
     let first = client.restore_sandbox(&rvrp_resume, &opts).unwrap();
-    assert_eq!(
-        JobId::new(first.sandbox.job_shard, first.sandbox.job_seq),
-        rvrp_id
-    );
+    assert_eq!(first.sandbox.job_id, rvrp_id.to_string());
     assert_eq!(log.query_job(rvrp_id).incarnation, 2);
 
     // 2. Retry while incarnation 2 is pending -> replay.
     let while_pending = client.restore_sandbox(&rvrp_resume, &opts).unwrap();
-    assert_eq!(
-        JobId::new(
-            while_pending.sandbox.job_shard,
-            while_pending.sandbox.job_seq
-        ),
-        rvrp_id
-    );
+    assert_eq!(while_pending.sandbox.job_id, rvrp_id.to_string());
     assert_eq!(log.query_job(rvrp_id).incarnation, 2);
 
     // 3. Incarnation 2 stops without a snapshot of its own.
@@ -649,10 +636,7 @@ fn digest_free_resume_retry_replays_after_later_stop_without_snapshot_on_http_an
 
     // 4. Retry with the original accepted request_id -> replay, NOT InvalidArgument.
     let after_stop = client.restore_sandbox(&rvrp_resume, &opts).unwrap();
-    assert_eq!(
-        JobId::new(after_stop.sandbox.job_shard, after_stop.sandbox.job_seq),
-        rvrp_id
-    );
+    assert_eq!(after_stop.sandbox.job_id, rvrp_id.to_string());
     assert_eq!(log.query_job(rvrp_id).incarnation, 2);
 
     // 5. Fresh digest-free resume with a new request_id -> refused with InvalidArgument.
@@ -789,11 +773,8 @@ fn resumed_batch_uses_the_fronts_batch_gate() {
 
     let restored = client.restore_sandbox(&req, &opts).unwrap();
     assert!(!restored.deduplicated);
-    assert_eq!(
-        (restored.sandbox.job_shard, restored.sandbox.job_seq),
-        (id.shard, id.sequence)
-    );
-    assert_eq!(restored.sandbox.tier, JobTier::Spot);
+    assert_eq!(restored.sandbox.job_id, id.to_string());
+    assert_eq!(restored.sandbox.tier, JobTier::Batch);
     assert_eq!(
         log.query_job(id)
             .create_request
@@ -803,6 +784,27 @@ fn resumed_batch_uses_the_fronts_batch_gate() {
             .unwrap(),
         rvisor_protocol::JobTier::Batch
     );
+
+    // Direct RVRP Batch create respects enable_batch_tier.
+    let mut batch_create = base_create_req([0x99; 16], "rpc-batch");
+    batch_create.tier = JobTier::Batch;
+    assert_eq!(
+        disabled_client
+            .create_sandbox(&batch_create, &opts)
+            .unwrap_err()
+            .code,
+        StatusCode::InvalidArgument
+    );
+    let batch_created = client.create_sandbox(&batch_create, &opts).unwrap();
+    let batch_got = client
+        .get_sandbox(
+            &GetSandboxRequest {
+                job_id: batch_created.job_id,
+            },
+            &opts,
+        )
+        .unwrap();
+    assert_eq!(batch_got.tier, JobTier::Batch);
 }
 
 #[test]
@@ -819,7 +821,7 @@ fn resume_retry_reports_the_killed_job_and_fresh_resumes_are_refused() {
             &opts,
         )
         .unwrap();
-    let id = JobId::new(job.job_shard, job.job_seq);
+    let id: JobId = job.job_id.parse().unwrap();
     end_job(
         &log,
         place_job(&log, id, 1),
@@ -845,8 +847,7 @@ fn resume_retry_reports_the_killed_job_and_fresh_resumes_are_refused() {
         error_message: String::new(),
     });
     let get = GetSandboxRequest {
-        job_shard: id.shard,
-        job_seq: id.sequence,
+        job_id: id.to_string(),
     };
     assert_eq!(
         client.get_sandbox(&get, &opts).unwrap().state,
@@ -895,15 +896,14 @@ fn get_and_list_report_killed_and_exited_reasons() {
         let job = client
             .create_sandbox(&base_create_req([n; 16], ""), &opts)
             .unwrap();
-        let id = JobId::new(job.job_shard, job.job_seq);
+        let id: JobId = job.job_id.parse().unwrap();
         if let Some(reason) = reason {
             end_job(&log, place_job(&log, id, 1), reason, None);
         }
         let record = client
             .get_sandbox(
                 &GetSandboxRequest {
-                    job_shard: id.shard,
-                    job_seq: id.sequence,
+                    job_id: id.to_string(),
                 },
                 &opts,
             )
@@ -923,7 +923,7 @@ fn get_and_list_report_killed_and_exited_reasons() {
             .unwrap();
         assert_eq!(list.sandboxes.len(), limit as usize);
         for ((id, reason), record) in expected_records.iter().zip(list.sandboxes) {
-            assert_eq!(JobId::new(record.job_shard, record.job_seq), *id);
+            assert_eq!(record.job_id, id.to_string());
             assert_eq!(record.exit_reason, *reason);
         }
     }
@@ -972,11 +972,11 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
     assert_eq!(c1.state, SandboxState::Pending);
     assert!(!c1.deduplicated);
 
+    let c1_id: JobId = c1.job_id.parse().unwrap();
     let g1 = client
         .get_sandbox(
             &GetSandboxRequest {
-                job_shard: c1.job_shard,
-                job_seq: c1.job_seq,
+                job_id: c1.job_id.clone(),
             },
             &opts,
         )
@@ -991,7 +991,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
     // Create sandbox #2 with `wait_ready: true`, default CPU/mem (0 -> 1000/512),
     // and image_digest fallback when spec_digest is zero.
     let log_bg = shared_log.clone();
-    let expected_job2 = JobId::new(0, c1.job_seq + 1);
+    let expected_job2 = JobId::new(0, c1_id.sequence + 1);
     let placer = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -1040,8 +1040,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
         .create_sandbox(&req2, &opts)
         .expect("create #2 wait_ready");
     placer.join().unwrap();
-    assert_eq!(c2.job_shard, expected_job2.shard);
-    assert_eq!(c2.job_seq, expected_job2.sequence);
+    assert_eq!(c2.job_id, expected_job2.to_string());
     assert_eq!(c2.state, SandboxState::Running);
     assert_eq!(c2.worker_id, 77);
     assert_eq!(c2.attempt, 1);
@@ -1053,8 +1052,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
     let g2 = client
         .get_sandbox(
             &GetSandboxRequest {
-                job_shard: c2.job_shard,
-                job_seq: c2.job_seq,
+                job_id: c2.job_id.clone(),
             },
             &opts,
         )
@@ -1077,14 +1075,13 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
         .list_sandboxes(&ListSandboxesRequest { limit: 1 }, &opts)
         .expect("list limit=1");
     assert_eq!(lim1.sandboxes.len(), 1);
-    assert_eq!(lim1.sandboxes[0].job_seq, c1.job_seq);
+    assert_eq!(lim1.sandboxes[0].job_id, c1.job_id);
 
     // Terminate sandbox #2 -> verifies live RVSP TerminateRequest delivery to mock worker.
     let term = client
         .terminate_sandbox(
             &TerminateSandboxRequest {
-                job_shard: c2.job_shard,
-                job_seq: c2.job_seq,
+                job_id: c2.job_id.clone(),
                 grace_ms: 2500,
             },
             &opts,
@@ -1123,8 +1120,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
     let g2_exited = client
         .get_sandbox(
             &GetSandboxRequest {
-                job_shard: c2.job_shard,
-                job_seq: c2.job_seq,
+                job_id: c2.job_id.clone(),
             },
             &opts,
         )
@@ -1136,8 +1132,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
     let term_again = client
         .terminate_sandbox(
             &TerminateSandboxRequest {
-                job_shard: c2.job_shard,
-                job_seq: c2.job_seq,
+                job_id: c2.job_id.clone(),
                 grace_ms: 1000,
             },
             &opts,
@@ -1234,8 +1229,7 @@ fn tls13_end_to_end_crud_and_debug_redaction() {
     let got = client
         .get_sandbox(
             &GetSandboxRequest {
-                job_shard: created.job_shard,
-                job_seq: created.job_seq,
+                job_id: created.job_id.clone(),
             },
             &opts,
         )
@@ -1246,11 +1240,7 @@ fn tls13_end_to_end_crud_and_debug_redaction() {
     let mut exec = client.open_stream_exec(&opts).expect("open TLS exec");
     exec.send(
         &ExecStreamRequest {
-            job_shard: created.job_shard,
-            job_seq: created.job_seq,
-            chunk_count: 0,
-            chunk_bytes: 0,
-            delay_ms: 0,
+            job_id: created.job_id,
             stdin_chunk: b"encrypted-hello".to_vec(),
         }
         .encode(),
@@ -1400,17 +1390,13 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         .create_sandbox(&base_create_req(shared_req_id, "svc-main"), &opts_20)
         .expect("tenant 20 create with identical request_id");
     assert!(!sb20.deduplicated);
-    assert_ne!(
-        (sb10.job_shard, sb10.job_seq),
-        (sb20.job_shard, sb20.job_seq)
-    );
+    assert_ne!(sb10.job_id, sb20.job_id);
 
     // Cross-tenant isolation: Tenant 20 cannot get, terminate, or stream-exec Tenant 10's sandbox.
     let err_get = client
         .get_sandbox(
             &GetSandboxRequest {
-                job_shard: sb10.job_shard,
-                job_seq: sb10.job_seq,
+                job_id: sb10.job_id.clone(),
             },
             &opts_20,
         )
@@ -1420,8 +1406,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     let err_term = client
         .terminate_sandbox(
             &TerminateSandboxRequest {
-                job_shard: sb10.job_shard,
-                job_seq: sb10.job_seq,
+                job_id: sb10.job_id.clone(),
                 grace_ms: 500,
             },
             &opts_20,
@@ -1433,11 +1418,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     cross_exec
         .send(
             &ExecStreamRequest {
-                job_shard: sb10.job_shard,
-                job_seq: sb10.job_seq,
-                chunk_count: 0,
-                chunk_bytes: 0,
-                delay_ms: 0,
+                job_id: sb10.job_id.clone(),
                 stdin_chunk: b"probe".to_vec(),
             }
             .encode(),
@@ -1453,19 +1434,13 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         .list_sandboxes(&ListSandboxesRequest { limit: 100 }, &opts_10)
         .unwrap();
     assert_eq!(l10.sandboxes.len(), 1);
-    assert_eq!(
-        (l10.sandboxes[0].job_shard, l10.sandboxes[0].job_seq),
-        (sb10.job_shard, sb10.job_seq)
-    );
+    assert_eq!(l10.sandboxes[0].job_id, sb10.job_id);
 
     let l20 = client
         .list_sandboxes(&ListSandboxesRequest { limit: 100 }, &opts_20)
         .unwrap();
     assert_eq!(l20.sandboxes.len(), 1);
-    assert_eq!(
-        (l20.sandboxes[0].job_shard, l20.sandboxes[0].job_seq),
-        (sb20.job_shard, sb20.job_seq)
-    );
+    assert_eq!(l20.sandboxes[0].job_id, sb20.job_id);
 
     let l_admin = client
         .list_sandboxes(&ListSandboxesRequest { limit: 100 }, &opts_admin)
@@ -1493,10 +1468,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         rvrp_retry.deduplicated,
         "expected deduplicated=true on RVRP retry"
     );
-    assert_eq!(
-        JobId::new(rvrp_retry.job_shard, rvrp_retry.job_seq).to_string(),
-        http_job_id
-    );
+    assert_eq!(rvrp_retry.job_id, http_job_id);
 
     for (key, opts, request_id) in [
         (t10_key.as_str(), &opts_10, [0x51; 16]),
@@ -1541,10 +1513,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         .create_sandbox(&base_create_req(req_rvrp_first, ""), &opts_10)
         .unwrap();
     assert!(retry.deduplicated);
-    assert_eq!(
-        (retry.job_shard, retry.job_seq),
-        (rvrp_first.job_shard, rvrp_first.job_seq)
-    );
+    assert_eq!(retry.job_id, rvrp_first.job_id);
 
     let http_retry_body = format!(
         r#"{{"request_id":"{}","tier":"on-demand","memory_mib":512}}"#,
@@ -1558,7 +1527,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     );
     assert_eq!(
         extract_json_str(&http_retry.body, "job_id").unwrap(),
-        JobId::new(rvrp_first.job_shard, rvrp_first.job_seq).to_string()
+        rvrp_first.job_id
     );
 
     // RVRP takes `image_digest` as the spec when `spec_digest` is zero; HTTP ignores it. The
@@ -1582,7 +1551,7 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     assert_eq!(http_same.status, 200, "{}", http_same.body);
     assert_eq!(
         extract_json_str(&http_same.body, "job_id").unwrap(),
-        JobId::new(rvrp_image_only.job_shard, rvrp_image_only.job_seq).to_string()
+        rvrp_image_only.job_id
     );
     let other_spec = format!(
         r#"{{"request_id":"{}","spec_digest":"{}"}}"#,
@@ -1748,16 +1717,16 @@ fn stream_exec_bidi_backpressure_caps_cancel_and_deadline() {
         .create_sandbox(&base_create_req([0x71; 16], "exec-box"), &opts)
         .expect("create exec sandbox");
 
-    // 5a. Bidirectional echo + half-close.
+    // 5a. Bidirectional echo + half-close (also tests empty job_id on subsequent frames).
     let mut echo = client.open_stream_exec(&opts).expect("open echo stream");
     for (idx, part) in ["hello-", "rvrp-", "edge"].iter().enumerate() {
         echo.send(
             &ExecStreamRequest {
-                job_shard: sb.job_shard,
-                job_seq: sb.job_seq,
-                chunk_count: 0,
-                chunk_bytes: 0,
-                delay_ms: 0,
+                job_id: if idx == 0 {
+                    sb.job_id.clone()
+                } else {
+                    String::new()
+                },
                 stdin_chunk: part.as_bytes().to_vec(),
             }
             .encode(),
@@ -1775,22 +1744,22 @@ fn stream_exec_bidi_backpressure_caps_cancel_and_deadline() {
     echo.close_send().expect("half-close");
     assert_eq!(echo.recv_next().expect("EndOk"), RecvItem::EndOk);
 
-    // 5b. Flow-control bulk streaming (64 KiB across 16 KiB stream window).
+    // 5b. Flow-control streaming (64 KiB across 16 KiB stream window via 16 x 4 KiB chunks).
     let mut bulk = client.open_stream_exec(&opts).expect("open bulk stream");
-    bulk.send(
-        &ExecStreamRequest {
-            job_shard: sb.job_shard,
-            job_seq: sb.job_seq,
-            chunk_count: 16,
-            chunk_bytes: 4096,
-            delay_ms: 0,
-            stdin_chunk: Vec::new(),
-        }
-        .encode(),
-    )
-    .expect("send bulk req");
-    bulk.close_send().expect("half-close bulk");
+    let payload = vec![b'x'; 4096];
     for expected_seq in 0..16u32 {
+        bulk.send(
+            &ExecStreamRequest {
+                job_id: if expected_seq == 0 {
+                    sb.job_id.clone()
+                } else {
+                    String::new()
+                },
+                stdin_chunk: payload.clone(),
+            }
+            .encode(),
+        )
+        .expect("send bulk chunk");
         match bulk.recv_next().expect("recv bulk chunk") {
             RecvItem::Data(b) => {
                 let c = ExecStreamChunk::decode(&b).unwrap();
@@ -1800,63 +1769,65 @@ fn stream_exec_bidi_backpressure_caps_cancel_and_deadline() {
             other => panic!("expected bulk chunk {expected_seq}, got {other:?}"),
         }
     }
+    bulk.close_send().expect("half-close bulk");
     assert_eq!(bulk.recv_next().expect("bulk EndOk"), RecvItem::EndOk);
 
-    // 5c. OOM caps reject hostile chunk_count / chunk_bytes.
-    let mut bad_count = client.open_stream_exec(&opts).unwrap();
-    bad_count
+    // 5c. Reject malformed job_id and mid-stream target sandbox switching.
+    let mut bad_id = client.open_stream_exec(&opts).unwrap();
+    bad_id
         .send(
             &ExecStreamRequest {
-                job_shard: sb.job_shard,
-                job_seq: sb.job_seq,
-                chunk_count: 5000,
-                chunk_bytes: 16,
-                delay_ms: 0,
-                stdin_chunk: Vec::new(),
+                job_id: "not-a-job-id".to_owned(),
+                stdin_chunk: b"x".to_vec(),
             }
             .encode(),
         )
         .unwrap();
     assert_eq!(
-        bad_count.recv_next().unwrap_err().code,
+        bad_id.recv_next().unwrap_err().code,
         StatusCode::InvalidArgument
     );
 
-    let mut bad_bytes = client.open_stream_exec(&opts).unwrap();
-    bad_bytes
+    let other_sb = client
+        .create_sandbox(&base_create_req([0x72; 16], "exec-box-2"), &opts)
+        .expect("create second exec sandbox");
+    let mut switch_st = client.open_stream_exec(&opts).unwrap();
+    switch_st
         .send(
             &ExecStreamRequest {
-                job_shard: sb.job_shard,
-                job_seq: sb.job_seq,
-                chunk_count: 1,
-                chunk_bytes: 512 * 1024,
-                delay_ms: 0,
-                stdin_chunk: Vec::new(),
+                job_id: sb.job_id.clone(),
+                stdin_chunk: b"first".to_vec(),
+            }
+            .encode(),
+        )
+        .unwrap();
+    assert!(matches!(switch_st.recv_next().unwrap(), RecvItem::Data(_)));
+    switch_st
+        .send(
+            &ExecStreamRequest {
+                job_id: other_sb.job_id.clone(),
+                stdin_chunk: b"second".to_vec(),
             }
             .encode(),
         )
         .unwrap();
     assert_eq!(
-        bad_bytes.recv_next().unwrap_err().code,
+        switch_st.recv_next().unwrap_err().code,
         StatusCode::InvalidArgument
     );
 
-    // 5d. Mid-stream CANCEL interrupts delayed stream promptly and keeps connection healthy.
+    // 5d. Mid-stream CANCEL interrupts open stream promptly and keeps connection healthy.
     let mut cancel_st = client.open_stream_exec(&opts).unwrap();
     cancel_st
         .send(
             &ExecStreamRequest {
-                job_shard: sb.job_shard,
-                job_seq: sb.job_seq,
-                chunk_count: 50,
-                chunk_bytes: 32,
-                delay_ms: 50,
-                stdin_chunk: Vec::new(),
+                job_id: sb.job_id.clone(),
+                stdin_chunk: b"open".to_vec(),
             }
             .encode(),
         )
         .unwrap();
-    thread::sleep(Duration::from_millis(30));
+    assert!(matches!(cancel_st.recv_next().unwrap(), RecvItem::Data(_)));
     cancel_st.cancel();
     drop(cancel_st);
 
@@ -1864,27 +1835,22 @@ fn stream_exec_bidi_backpressure_caps_cancel_and_deadline() {
     let got = client
         .get_sandbox(
             &GetSandboxRequest {
-                job_shard: sb.job_shard,
-                job_seq: sb.job_seq,
+                job_id: sb.job_id.clone(),
             },
             &opts,
         )
         .expect("connection healthy after cancel");
     assert_eq!(got.name, "exec-box");
 
-    // 5e. Deadline expiry terminates delayed stream promptly with DeadlineExceeded.
+    // 5e. Deadline expiry terminates open stream promptly with DeadlineExceeded.
     let short_opts = CallOptions::default().with_deadline(Duration::from_millis(90));
     let mut dl_st = client.open_stream_exec(&short_opts).unwrap();
     let t0 = Instant::now();
     dl_st
         .send(
             &ExecStreamRequest {
-                job_shard: sb.job_shard,
-                job_seq: sb.job_seq,
-                chunk_count: 30,
-                chunk_bytes: 32,
-                delay_ms: 60,
-                stdin_chunk: Vec::new(),
+                job_id: sb.job_id.clone(),
+                stdin_chunk: b"wait".to_vec(),
             }
             .encode(),
         )
@@ -1927,24 +1893,26 @@ fn graceful_goaway_drain_finishes_inflight_and_rejects_new() {
         .create_sandbox(&base_create_req([0x81; 16], "drain-box"), &opts)
         .expect("create drain sandbox");
 
-    // Open an in-flight stream lasting ~180 ms before initiating drain.
+    // Open an in-flight stream and exchange the first chunk before initiating drain.
     let mut inflight = client.open_stream_exec(&opts).expect("open inflight");
     inflight
         .send(
             &ExecStreamRequest {
-                job_shard: sb.job_shard,
-                job_seq: sb.job_seq,
-                chunk_count: 3,
-                chunk_bytes: 16,
-                delay_ms: 60,
-                stdin_chunk: Vec::new(),
+                job_id: sb.job_id.clone(),
+                stdin_chunk: b"chunk-0".to_vec(),
             }
             .encode(),
         )
-        .expect("send inflight");
-    inflight.close_send().expect("half-close inflight");
+        .expect("send inflight 0");
+    match inflight.recv_next().expect("recv inflight 0") {
+        RecvItem::Data(b) => {
+            let c = ExecStreamChunk::decode(&b).unwrap();
+            assert_eq!(c.seq, 0);
+            assert_eq!(c.data, b"chunk-0");
+        }
+        other => panic!("expected inflight chunk 0, got {other:?}"),
+    }
 
-    thread::sleep(Duration::from_millis(30));
     server.initiate_rpc_drain();
 
     // Wait briefly for GOAWAY frame delivery.
@@ -1961,25 +1929,35 @@ fn graceful_goaway_drain_finishes_inflight_and_rejects_new() {
     let err_new = client
         .get_sandbox(
             &GetSandboxRequest {
-                job_shard: sb.job_shard,
-                job_seq: sb.job_seq,
+                job_id: sb.job_id.clone(),
             },
             &opts,
         )
         .expect_err("new stream after GOAWAY must fail");
     assert_eq!(err_new.code, StatusCode::Unavailable);
 
-    // The already in-flight stream must complete all 3 chunks and EndOk cleanly!
-    for expected_seq in 0..3u32 {
+    // The already in-flight stream must complete remaining chunks and EndOk cleanly!
+    for expected_seq in 1..3u32 {
+        let data = format!("chunk-{expected_seq}").into_bytes();
+        inflight
+            .send(
+                &ExecStreamRequest {
+                    job_id: String::new(),
+                    stdin_chunk: data.clone(),
+                }
+                .encode(),
+            )
+            .expect("send inflight follow-up");
         match inflight.recv_next().expect("recv inflight chunk") {
             RecvItem::Data(b) => {
                 let c = ExecStreamChunk::decode(&b).unwrap();
                 assert_eq!(c.seq, expected_seq);
-                assert_eq!(c.data.len(), 16);
+                assert_eq!(c.data, data);
             }
             other => panic!("expected inflight chunk {expected_seq}, got {other:?}"),
         }
     }
+    inflight.close_send().expect("half-close inflight");
     assert_eq!(
         inflight.recv_next().expect("inflight EndOk"),
         RecvItem::EndOk
@@ -2082,8 +2060,7 @@ fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
     let got = client
         .get_sandbox(
             &GetSandboxRequest {
-                job_shard: created.job_shard,
-                job_seq: created.job_seq,
+                job_id: created.job_id,
             },
             &opts,
         )
@@ -2333,7 +2310,7 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
     let req_a = base_create_req([0xA1; 16], "web");
     let resp_a = client.create_sandbox(&req_a, &opts).expect("create A");
     assert!(!resp_a.deduplicated);
-    let job_a = JobId::new(resp_a.job_shard, resp_a.job_seq);
+    let job_a: JobId = resp_a.job_id.parse().unwrap();
     assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_a);
 
     assert_eq!(
@@ -2347,7 +2324,7 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
     let req_b = base_create_req([0xB2; 16], "web");
     let resp_b = client.create_sandbox(&req_b, &opts).expect("create B");
     assert!(!resp_b.deduplicated);
-    let job_b = JobId::new(resp_b.job_shard, resp_b.job_seq);
+    let job_b: JobId = resp_b.job_id.parse().unwrap();
     assert_ne!(job_a, job_b);
     assert_eq!(server.aliases().get(50, "web").unwrap().job_id, job_b);
 
@@ -2364,7 +2341,7 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
         .create_sandbox(&req_a, &opts)
         .expect("idempotent replay A #1");
     assert!(replay_a1.deduplicated);
-    assert_eq!(JobId::new(replay_a1.job_shard, replay_a1.job_seq), job_a);
+    assert_eq!(replay_a1.job_id, job_a.to_string());
     assert_eq!(
         server.aliases().get(50, "web").unwrap().job_id,
         job_b,
@@ -2379,7 +2356,7 @@ fn idempotent_retry_never_rolls_back_rebound_or_deleted_alias() {
         .create_sandbox(&req_a, &opts)
         .expect("idempotent replay A #2");
     assert!(replay_a2.deduplicated);
-    assert_eq!(JobId::new(replay_a2.job_shard, replay_a2.job_seq), job_a);
+    assert_eq!(replay_a2.job_id, job_a.to_string());
     assert!(
         server.aliases().get(50, "web").is_none(),
         "stale idempotent retry resurrected deleted alias!"
@@ -2434,8 +2411,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
         let t0 = Instant::now();
         let res = cli_bg.terminate_sandbox(
             &TerminateSandboxRequest {
-                job_shard: sb_unplaced.job_shard,
-                job_seq: sb_unplaced.job_seq,
+                job_id: sb_unplaced.job_id,
                 grace_ms: 500,
             },
             &CallOptions::default().with_deadline(Duration::from_millis(500)),
@@ -2456,8 +2432,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
     let got = client
         .get_sandbox(
             &GetSandboxRequest {
-                job_shard: sb_other.job_shard,
-                job_seq: sb_other.job_seq,
+                job_id: sb_other.job_id,
             },
             &opts,
         )
@@ -2481,7 +2456,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
     );
 
     // Also verify SyncClientConn::call_unary_slice works seamlessly with stream-dispatched TerminateSandbox.
-    let job_placed = JobId::new(created.job_shard, created.job_seq);
+    let job_placed: JobId = created.job_id.parse().unwrap();
     shared_log
         .append_placement(
             LeaderTerm(2),
@@ -2491,8 +2466,7 @@ fn terminate_off_event_loop_prevents_hol_blocking_on_shared_conn() {
     let mut sync_conn =
         SyncClientConn::connect(rpc_addr, ClientConnectConfig::default()).expect("sync connect");
     let req_bytes = TerminateSandboxRequest {
-        job_shard: job_placed.shard,
-        job_seq: job_placed.sequence,
+        job_id: job_placed.to_string(),
         grace_ms: 1234,
     }
     .encode();
@@ -2524,11 +2498,7 @@ fn stream_exec_bounds_infinite_empty_frames_with_resource_exhausted() {
         .unwrap();
 
     let empty_frame = ExecStreamRequest {
-        job_shard: sb.job_shard,
-        job_seq: sb.job_seq,
-        chunk_count: 0,
-        chunk_bytes: 0,
-        delay_ms: 0,
+        job_id: sb.job_id,
         stdin_chunk: Vec::new(),
     }
     .encode();
@@ -2597,36 +2567,29 @@ fn list_sandboxes_above_256_jobs_preserves_tier_preemption_and_limits_over_remot
         let created = client
             .create_sandbox(&req, &opts)
             .expect("create sandbox for >256 list test");
-        expected.push((
-            created.job_shard,
-            created.job_seq,
-            tier,
-            preemption,
-            cpu_millis,
-            memory_mib,
-        ));
+        expected.push((created.job_id, tier, preemption, cpu_millis, memory_mib));
     }
 
     let list = client
         .list_sandboxes(&ListSandboxesRequest { limit: 0 }, &opts)
         .expect("list 257 sandboxes");
     assert_eq!(list.sandboxes.len(), TOTAL);
-    for (rec, &(shard, seq, tier, preemption, cpu_millis, memory_mib)) in
+    for (rec, (job_id, tier, preemption, cpu_millis, memory_mib)) in
         list.sandboxes.iter().zip(expected.iter())
     {
-        assert_eq!((rec.job_shard, rec.job_seq), (shard, seq));
-        assert_eq!(rec.tier, tier, "job {shard}:{seq} tier mismatch");
+        assert_eq!(&rec.job_id, job_id);
+        assert_eq!(rec.tier, *tier, "job {job_id} tier mismatch");
         assert_eq!(
-            rec.preemption, preemption,
-            "job {shard}:{seq} preemption mismatch"
+            rec.preemption, *preemption,
+            "job {job_id} preemption mismatch"
         );
         assert_eq!(
-            rec.cpu_millis, cpu_millis,
-            "job {shard}:{seq} cpu_millis mismatch"
+            rec.cpu_millis, *cpu_millis,
+            "job {job_id} cpu_millis mismatch"
         );
         assert_eq!(
-            rec.memory_mib, memory_mib,
-            "job {shard}:{seq} memory_mib mismatch"
+            rec.memory_mib, *memory_mib,
+            "job {job_id} memory_mib mismatch"
         );
     }
 }
