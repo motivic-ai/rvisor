@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use rvisor_blob::{BlobId, BlobStore};
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, IndexEnvelope, LeafManifest};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo};
 use rvisor_kernel_core::Platform;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext};
@@ -100,6 +100,96 @@ pub struct LiveRestoreInfo {
     pub preload_report: PreloadReport,
 }
 
+/// Outcome of a live (`SnapshotMode::Fork`) snapshot paired with an
+/// `after_phase1` hook that runs immediately after Phase 1 CoW freeze and guest
+/// resume, overlapping with Phase 2 blob hashing and writes.
+#[derive(Debug)]
+pub(crate) enum LiveSnapshotWithHookOutcome {
+    /// Phase 1 failed before the world was unfrozen for Phase 2; `after_phase1`
+    /// was not invoked.
+    Phase1Failed(WardenError),
+    /// Phase 1 succeeded, `after_phase1` returned `Ok(())`, and Phase 2
+    /// committed durably to the `BlobStore`.
+    Committed(Box<CommittedSnapshot>),
+    /// Phase 1 succeeded and `after_phase1` returned `Ok(())`, but Phase 2
+    /// failed while hashing/writing blobs. Callers must not re-run
+    /// `after_phase1` or fence a healthy resumed sandbox.
+    Phase2FailedAfterHook(WardenError),
+    /// Phase 1 succeeded, `after_phase1` returned `Err(msg)`. Phase 2 was
+    /// cancelled/discarded and snapshot lineage was not advanced.
+    HookFailed(String),
+}
+
+/// Wrapper around a [`BlobStore`] that aborts subsequent Phase 2 writes once
+/// `cancelled` is set (e.g. when the post-Phase-1 GPU resume hook fails).
+struct CancellableBlobStore {
+    inner: Arc<dyn BlobStore>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellableBlobStore {
+    #[inline]
+    fn check_cancelled(&self) -> Result<(), BlobError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(BlobError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "snapshot Phase 2 aborted after post-Phase-1 hook failure",
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl BlobStore for CancellableBlobStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.check_cancelled()?;
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+
+    fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
+        self.inner.get_range_into(id, offset, dst)
+    }
+
+    fn ranges_are_local(&self) -> bool {
+        self.inner.ranges_are_local()
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        self.check_cancelled()?;
+        self.inner.store_leaf_manifest(id, manifest)
+    }
+
+    fn put_data(&self, data: &[u8]) -> Result<(BlobId, BlobMeta), BlobError> {
+        self.check_cancelled()?;
+        self.inner.put_data(data)
+    }
+
+    fn put_index(&self, env: &IndexEnvelope) -> Result<(BlobId, BlobMeta), BlobError> {
+        self.check_cancelled()?;
+        self.inner.put_index(env)
+    }
+}
+
 /// Object-safe live snapshot & lazy-backing introspection seam stored inside [`crate::runtime::RunningSandbox`].
 pub(crate) trait LiveSnapshotOps: Send + Sync {
     fn snapshot_live(
@@ -107,6 +197,20 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError>;
+
+    /// Live snapshot (`SnapshotMode::Fork`) running `after_phase1` right after
+    /// Phase 1 CoW freeze, guest resume, and `teardown_gate` release, in
+    /// parallel with Phase 2 blob hashing and writes while `lineage` and
+    /// `commit_gate` remain held. If `after_phase1` returns `Err`, Phase 2
+    /// cancellation is signalled first, then `on_hook_failure` runs immediately
+    /// (before waiting for Phase 2 to unwind).
+    fn snapshot_live_with_after_phase1(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        after_phase1: &mut dyn FnMut() -> Result<(), String>,
+        on_hook_failure: &mut dyn FnMut(),
+    ) -> LiveSnapshotWithHookOutcome;
 
     /// A snapshot that ends the sandbox: the world stays stopped through the commit and
     /// `end`; if `end` returns `true` the guest is killed before the world resumes.
@@ -163,25 +267,56 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) test_after_vfs_capture: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+enum CaptureContinuation<'a> {
+    Live,
+    LiveWithAfterPhase1 {
+        after_phase1: &'a mut dyn FnMut() -> Result<(), String>,
+        on_hook_failure: &'a mut dyn FnMut(),
+    },
+    End(&'a mut dyn FnMut(&CommittedSnapshot) -> bool),
+}
+
 impl<P: Platform + 'static> LiveSnapshotState<P> {
     fn capture(
         &self,
         store: &Arc<dyn BlobStore>,
         mut options: CaptureOptions,
-        end: Option<&mut dyn FnMut(&CommittedSnapshot) -> bool>,
-    ) -> Result<CommittedSnapshot, WardenError> {
-        options.parts.validate()?;
+        continuation: CaptureContinuation<'_>,
+    ) -> LiveSnapshotWithHookOutcome {
+        if let Err(err) = options.parts.validate() {
+            return LiveSnapshotWithHookOutcome::Phase1Failed(WardenError::Snapshot(err));
+        }
         if !options.parts.contains(SnapshotParts::MEMORY) {
-            return Err(WardenError::Snapshot(SnapshotError::InvalidParts(
-                "live sandbox snapshots require SnapshotParts::MEMORY (FS_ONLY is unsupported)",
-            )));
+            return LiveSnapshotWithHookOutcome::Phase1Failed(WardenError::Snapshot(
+                SnapshotError::InvalidParts(
+                    "live sandbox snapshots require SnapshotParts::MEMORY (FS_ONLY is unsupported)",
+                ),
+            ));
         }
         if options.guest_cpu.is_none() {
             options.guest_cpu = self.guest_cpu;
         }
+        let is_ending = matches!(continuation, CaptureContinuation::End(_));
         options.allow_multitask_capture = true;
-        options.world_stays_stopped_through_commit = end.is_some();
+        options.world_stays_stopped_through_commit = is_ending;
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (end_cb, after_phase1_hooks) = match continuation {
+            CaptureContinuation::Live => (None, None),
+            CaptureContinuation::LiveWithAfterPhase1 {
+                after_phase1,
+                on_hook_failure,
+            } => (None, Some((after_phase1, on_hook_failure))),
+            CaptureContinuation::End(end) => (Some(end), None),
+        };
+
+        enum Phase1Step<'a> {
+            Frozen(
+                Box<rvisor_warden_snapshot::FrozenSnapshot>,
+                std::sync::RwLockReadGuard<'a, ()>,
+            ),
+            Committed(Box<CommittedSnapshot>),
+        }
 
         // Phase 1 (STW): exclude host exec, upgrade Weak<MmManager>, pause guest,
         // resolve all live AddressSpaces *under STW* (preventing races with concurrent
@@ -189,7 +324,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
         // capture `RVPT0002` task tree + `RVFS0001` VFS/FDs + `/proc` metadata +
         // `/run/rvisor` guestfs state, resume guest immediately, then drop `mm` and
         // `gate` before hashing/uploading.
-        let (frozen, _commit) = 'phase1: {
+        let phase1: Result<Phase1Step<'_>, WardenError> = (|| {
             if self.exited.load(Ordering::Acquire) {
                 return Err(WardenError::SandboxExited);
             }
@@ -230,7 +365,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 return Err(WardenError::SandboxExited);
             }
             let quiesce_volumes = self.fs_guard.has_volumes()
-                && end.is_some()
+                && end_cb.is_some()
                 && options.parts.contains(SnapshotParts::FILESYSTEM);
             if self.fs_guard.has_volumes() && !quiesce_volumes {
                 return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
@@ -559,9 +694,9 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     .monotonic_nanos()
                     .saturating_sub(companion_start),
             );
-            let Some(end) = end else {
+            let Some(end) = end_cb else {
                 let _ = stopped.resume();
-                break 'phase1 (frozen, commit);
+                return Ok(Phase1Step::Frozen(Box::new(frozen), commit));
             };
             // Ending modes: the world stays stopped through the commit, and the guest is
             // killed before it resumes, so it never runs past the captured point.
@@ -588,14 +723,102 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 }
             }
             drop(stopped);
-            return Ok(committed);
+            Ok(Phase1Step::Committed(Box::new(committed)))
+        })();
+
+        let (frozen, _commit) = match phase1 {
+            Ok(Phase1Step::Frozen(frozen, commit)) => (*frozen, commit),
+            Ok(Phase1Step::Committed(committed)) => {
+                return LiveSnapshotWithHookOutcome::Committed(committed);
+            }
+            Err(err) => return LiveSnapshotWithHookOutcome::Phase1Failed(err),
         };
 
         // Phase 2 (world running): hash frozen extents, filter false dirt, pack blobs,
         // update persistent CoW ExtentTree, commit manifest, and release frozen holds.
-        let committed = frozen.commit_to_store(store)?;
-        *lineage_guard = committed.lineage.clone();
-        Ok(committed)
+        let Some((after_phase1, on_hook_failure)) = after_phase1_hooks else {
+            return match frozen.commit_to_store(store) {
+                Ok(committed) => {
+                    *lineage_guard = committed.lineage.clone();
+                    LiveSnapshotWithHookOutcome::Committed(Box::new(committed))
+                }
+                Err(err) => {
+                    LiveSnapshotWithHookOutcome::Phase2FailedAfterHook(WardenError::Snapshot(err))
+                }
+            };
+        };
+
+        // Overlap `after_phase1` (e.g. GPU checkpoint resume) with Phase 2 blob
+        // hashing and disk writes while keeping `lineage_guard` and `_commit`
+        // held until both finish. If `after_phase1` fails, cancel subsequent
+        // Phase 2 store writes immediately, invoke `on_hook_failure` (e.g. fence
+        // & terminate), and discard any uncommitted result.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let commit_store: Arc<dyn BlobStore> = Arc::new(CancellableBlobStore {
+            inner: Arc::clone(store),
+            cancelled: Arc::clone(&cancelled),
+        });
+        let frozen_slot = Mutex::new(Some(frozen));
+        let (hook_res, commit_res) = std::thread::scope(|scope| {
+            let spawn_res = std::thread::Builder::new()
+                .name("warden-snapshot-phase2".into())
+                .spawn_scoped(scope, || {
+                    let frozen = frozen_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .expect("phase2 thread owns frozen snapshot");
+                    frozen.commit_to_store(&commit_store)
+                });
+            match spawn_res {
+                Ok(commit_handle) => {
+                    let hook_res = after_phase1();
+                    if hook_res.is_err() {
+                        cancelled.store(true, Ordering::Release);
+                        on_hook_failure();
+                    }
+                    let commit_res = commit_handle.join().unwrap_or_else(|_| {
+                        Err(SnapshotError::InvalidArgument(
+                            "snapshot Phase 2 commit thread panicked".into(),
+                        ))
+                    });
+                    (hook_res, commit_res)
+                }
+                Err(_) => {
+                    // Thread-exhaustion fallback: still run `after_phase1` before
+                    // Phase 2 hashing/writes on the current thread.
+                    let hook_res = after_phase1();
+                    let frozen = frozen_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let commit_res = if hook_res.is_ok() {
+                        match frozen {
+                            Some(f) => f.commit_to_store(&commit_store),
+                            None => Err(SnapshotError::InvalidArgument(
+                                "frozen snapshot missing on Phase 2 fallback".into(),
+                            )),
+                        }
+                    } else {
+                        cancelled.store(true, Ordering::Release);
+                        on_hook_failure();
+                        drop(frozen);
+                        Err(SnapshotError::InvalidArgument(
+                            "snapshot Phase 2 aborted after post-Phase-1 hook failure".into(),
+                        ))
+                    };
+                    (hook_res, commit_res)
+                }
+            }
+        });
+
+        match (hook_res, commit_res) {
+            (Err(hook_err), _) => LiveSnapshotWithHookOutcome::HookFailed(hook_err),
+            (Ok(()), Ok(committed)) => {
+                *lineage_guard = committed.lineage.clone();
+                LiveSnapshotWithHookOutcome::Committed(Box::new(committed))
+            }
+            (Ok(()), Err(err)) => {
+                LiveSnapshotWithHookOutcome::Phase2FailedAfterHook(WardenError::Snapshot(err))
+            }
+        }
     }
 }
 
@@ -605,7 +828,29 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
         store: &Arc<dyn BlobStore>,
         options: CaptureOptions,
     ) -> Result<CommittedSnapshot, WardenError> {
-        self.capture(store, options, None)
+        match self.capture(store, options, CaptureContinuation::Live) {
+            LiveSnapshotWithHookOutcome::Committed(committed) => Ok(*committed),
+            LiveSnapshotWithHookOutcome::Phase1Failed(err)
+            | LiveSnapshotWithHookOutcome::Phase2FailedAfterHook(err) => Err(err),
+            LiveSnapshotWithHookOutcome::HookFailed(msg) => Err(WardenError::Internal(msg)),
+        }
+    }
+
+    fn snapshot_live_with_after_phase1(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        after_phase1: &mut dyn FnMut() -> Result<(), String>,
+        on_hook_failure: &mut dyn FnMut(),
+    ) -> LiveSnapshotWithHookOutcome {
+        self.capture(
+            store,
+            options,
+            CaptureContinuation::LiveWithAfterPhase1 {
+                after_phase1,
+                on_hook_failure,
+            },
+        )
     }
 
     fn snapshot_and_end(
@@ -614,7 +859,12 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
         options: CaptureOptions,
         end: &mut dyn FnMut(&CommittedSnapshot) -> bool,
     ) -> Result<CommittedSnapshot, WardenError> {
-        self.capture(store, options, Some(end))
+        match self.capture(store, options, CaptureContinuation::End(end)) {
+            LiveSnapshotWithHookOutcome::Committed(committed) => Ok(*committed),
+            LiveSnapshotWithHookOutcome::Phase1Failed(err)
+            | LiveSnapshotWithHookOutcome::Phase2FailedAfterHook(err) => Err(err),
+            LiveSnapshotWithHookOutcome::HookFailed(msg) => Err(WardenError::Internal(msg)),
+        }
     }
 
     fn backing_stats(&self) -> BackingStatsSnapshot {
@@ -1600,6 +1850,373 @@ mod tests {
             );
 
             mm.destroy_address_space(&reg, as_h).unwrap();
+        });
+    }
+
+    struct TestGate {
+        state: Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+
+    impl TestGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(false),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+
+        fn open(&self) {
+            *self.state.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+
+        fn wait(&self, timeout: std::time::Duration, label: &str) {
+            let mut g = self.state.lock().unwrap();
+            let deadline = std::time::Instant::now() + timeout;
+            while !*g {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting on test gate `{label}`");
+                let (next, _) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+            }
+        }
+    }
+
+    struct GatedPhase2Store {
+        inner: MemoryStore,
+        block_on_kind: Option<rvisor_blob::IndexKind>,
+        fail_on_kind: Option<rvisor_blob::IndexKind>,
+        entered: Arc<TestGate>,
+        release: Arc<TestGate>,
+        manifest_puts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl BlobStore for GatedPhase2Store {
+        fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+            if id.tag.class() == BlobClass::Index
+                && let Ok(env) = IndexEnvelope::decode(data)
+            {
+                if env.kind == rvisor_blob::IndexKind::Manifest {
+                    self.manifest_puts.fetch_add(1, Ordering::Relaxed);
+                }
+                if self.block_on_kind == Some(env.kind) {
+                    self.entered.open();
+                    self.release
+                        .wait(std::time::Duration::from_secs(5), "release_phase2");
+                }
+                if self.fail_on_kind == Some(env.kind) {
+                    return Err(BlobError::Io(std::io::Error::other(
+                        "injected phase2 store error",
+                    )));
+                }
+            }
+            self.inner.put(id, data)
+        }
+
+        fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+            self.inner.get(id)
+        }
+
+        fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+            self.inner.get_range(id, offset, len)
+        }
+
+        fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+            self.inner.head(id)
+        }
+
+        fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+            self.inner.delete(id, expected_version)
+        }
+
+        fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+            self.inner.list(class)
+        }
+    }
+
+    fn with_parked_live_snapshot_state<F>(f: F)
+    where
+        F: FnOnce(&LiveSnapshotState<DummyPlatform>, &Arc<ExtentPool>),
+    {
+        use crate::fs_mount::{SandboxFs, WeakMmHost};
+
+        crate::runtime::ensure_host_initialized();
+        let q = QuiescenceDomain::new();
+        let ts = TableSet::new(Arc::clone(&q));
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+        let plat = Arc::new(DummyPlatform::default());
+        let pool = Arc::new(ExtentPool::new());
+        let mm = Arc::new(
+            MmManager::new(
+                &ts,
+                Arc::clone(&pool),
+                Arc::clone(&plat),
+                MmConfig::default(),
+            )
+            .unwrap(),
+        );
+        let reg = q.register();
+        let as_h = mm.create_address_space(&reg).unwrap();
+        let fs = SandboxFs::build(
+            &reg,
+            &tasks,
+            Arc::new(WeakMmHost(Arc::downgrade(&mm))),
+            Default::default(),
+        )
+        .unwrap();
+        let init = tasks
+            .spawn_init_process(
+                &reg,
+                rvisor_kernel_task::TaskHandleSet {
+                    address_space: as_h,
+                    fs_context: fs.fs_ctx(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let state = LiveSnapshotState {
+            tasks: Arc::clone(&tasks),
+            quiescence: Arc::clone(&q),
+            mm: Arc::downgrade(&mm),
+            kernel: Weak::new(),
+            as_raw_id: 1,
+            vcpus: rvisor_kernel_sys::VcpuRegistry::new(plat),
+            stw: StopTheWorldCoordinator::new(),
+            exited: Arc::new(AtomicBool::new(false)),
+            teardown_gate: Arc::new(RwLock::new(true)),
+            commit_gate: Arc::new(RwLock::new(())),
+            lineage: Mutex::new(SnapshotLineage::new()),
+            vdso: None,
+            profile_recorder: None,
+            backings: Vec::new(),
+            signal_delivery_lock: Arc::default(),
+            fs_guard: fs.snapshot_guard(),
+            guest_cpu: None,
+            exec_env: Vec::new(),
+            test_on_task_capture: None,
+            test_after_vfs_capture: None,
+        };
+
+        struct SetTrueOnDrop<'a>(&'a AtomicBool);
+        impl Drop for SetTrueOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let tasks_bg = Arc::clone(&tasks);
+        let q_bg = Arc::clone(&q);
+        let mut owner = init.owner;
+        std::thread::scope(|scope| {
+            let _stop_runner = SetTrueOnDrop(&done);
+            let runner = scope.spawn(move || {
+                let mut r = q_bg.register();
+                while !done_bg.load(Ordering::Acquire) {
+                    let (next_owner, _) = tasks_bg.park_if_stop_requested(owner, &mut r);
+                    owner = next_owner;
+                    std::thread::yield_now();
+                }
+                owner
+            });
+            f(&state, &pool);
+            done.store(true, Ordering::Release);
+            let _owner = runner.join().unwrap();
+        });
+
+        let _ = fs.teardown(&reg);
+        mm.destroy_address_space(&reg, as_h).unwrap();
+        drop(state);
+        drop(mm);
+        assert_eq!(
+            pool.live_frames(),
+            0,
+            "frozen holds must all be released after teardown"
+        );
+    }
+
+    #[test]
+    fn snapshot_live_with_after_phase1_overlaps_hook_with_blocked_phase2_store() {
+        with_parked_live_snapshot_state(|state, _pool| {
+            let entered = TestGate::new();
+            let release = TestGate::new();
+            let manifest_puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store: Arc<dyn BlobStore> = Arc::new(GatedPhase2Store {
+                inner: MemoryStore::new(),
+                block_on_kind: Some(rvisor_blob::IndexKind::Manifest),
+                fail_on_kind: None,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                manifest_puts: Arc::clone(&manifest_puts),
+            });
+
+            let mut hook_ran_while_phase2_blocked = false;
+            let mut teardown_gate_unlocked_during_hook = false;
+            let opts = CaptureOptions::durable_full(JobId::new(91, 1), HostArch::Arm64);
+            let outcome = state.snapshot_live_with_after_phase1(
+                &store,
+                opts,
+                &mut || {
+                    // Phase 2 must already have entered `put_index(SnapshotManifest)`
+                    // while we are inside `after_phase1`, proving true overlap!
+                    entered.wait(std::time::Duration::from_secs(5), "phase2_entered");
+                    teardown_gate_unlocked_during_hook = state.teardown_gate.try_read().is_ok();
+                    hook_ran_while_phase2_blocked = true;
+                    release.open();
+                    Ok(())
+                },
+                &mut || panic!("on_hook_failure must not run when hook succeeds"),
+            );
+
+            assert!(hook_ran_while_phase2_blocked);
+            assert!(
+                teardown_gate_unlocked_during_hook,
+                "teardown_gate must already be dropped before after_phase1 runs"
+            );
+            let committed = match outcome {
+                LiveSnapshotWithHookOutcome::Committed(c) => c,
+                other => panic!("expected Committed, got {other:?}"),
+            };
+            assert_eq!(manifest_puts.load(Ordering::Relaxed), 1);
+            assert_eq!(state.lineage().last_manifest, Some(committed.manifest_id));
+        });
+    }
+
+    #[test]
+    fn snapshot_live_with_after_phase1_phase2_failure_keeps_hook_once_and_preserves_lineage() {
+        with_parked_live_snapshot_state(|state, _pool| {
+            let entered = TestGate::new();
+            let release = TestGate::new();
+            release.open();
+            let manifest_puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store: Arc<dyn BlobStore> = Arc::new(GatedPhase2Store {
+                inner: MemoryStore::new(),
+                block_on_kind: None,
+                fail_on_kind: Some(rvisor_blob::IndexKind::Manifest),
+                entered,
+                release,
+                manifest_puts,
+            });
+
+            let mut hook_calls = 0usize;
+            let opts = CaptureOptions::durable_full(JobId::new(91, 2), HostArch::Arm64);
+            let outcome = state.snapshot_live_with_after_phase1(
+                &store,
+                opts,
+                &mut || {
+                    hook_calls += 1;
+                    Ok(())
+                },
+                &mut || panic!("on_hook_failure must not run when hook succeeds"),
+            );
+
+            assert_eq!(hook_calls, 1, "after_phase1 must run exactly once");
+            assert!(
+                matches!(
+                    outcome,
+                    LiveSnapshotWithHookOutcome::Phase2FailedAfterHook(WardenError::Snapshot(_))
+                ),
+                "expected Phase2FailedAfterHook, got {outcome:?}"
+            );
+            assert_eq!(
+                state.lineage().last_manifest,
+                None,
+                "failed Phase 2 must not advance snapshot lineage"
+            );
+        });
+    }
+
+    #[test]
+    fn snapshot_live_with_after_phase1_hook_failure_cancels_phase2_before_manifest() {
+        with_parked_live_snapshot_state(|state, _pool| {
+            let entered = TestGate::new();
+            let release = TestGate::new();
+            let manifest_puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store: Arc<dyn BlobStore> = Arc::new(GatedPhase2Store {
+                inner: MemoryStore::new(),
+                // Block on TableImage (RVPT0002), which runs before SnapshotManifest.
+                block_on_kind: Some(rvisor_blob::IndexKind::TableImageIndex),
+                fail_on_kind: None,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                manifest_puts: Arc::clone(&manifest_puts),
+            });
+
+            // Once `after_phase1` observes Phase 2 blocked on TableImage, it returns
+            // `Err`; `capture` sets `cancelled = true` and then invokes `on_hook_failure`
+            // which releases TableImage, guaranteeing the subsequent SnapshotManifest
+            // write observes `cancelled == true` with zero timing races.
+            let mut failure_cb_ran = false;
+            let opts = CaptureOptions::durable_full(JobId::new(91, 3), HostArch::Arm64);
+            let outcome = state.snapshot_live_with_after_phase1(
+                &store,
+                opts,
+                &mut || {
+                    entered.wait(std::time::Duration::from_secs(5), "table_image_entered");
+                    Err("simulated GPU resume failure".into())
+                },
+                &mut || {
+                    failure_cb_ran = true;
+                    release.open();
+                },
+            );
+
+            assert!(failure_cb_ran, "on_hook_failure must run on hook error");
+
+            assert!(
+                matches!(
+                    outcome,
+                    LiveSnapshotWithHookOutcome::HookFailed(ref m)
+                        if m == "simulated GPU resume failure"
+                ),
+                "expected HookFailed, got {outcome:?}"
+            );
+            assert_eq!(
+                manifest_puts.load(Ordering::Relaxed),
+                0,
+                "cancelled Phase 2 must not commit a SnapshotManifest"
+            );
+            assert_eq!(
+                state.lineage().last_manifest,
+                None,
+                "aborted snapshot must not advance lineage"
+            );
+        });
+    }
+
+    #[test]
+    fn snapshot_live_with_after_phase1_phase1_error_skips_hook() {
+        with_parked_live_snapshot_state(|state, _pool| {
+            let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+            let mut hook_calls = 0usize;
+            let mut opts = CaptureOptions::durable_full(JobId::new(91, 4), HostArch::Arm64);
+            opts.parts = SnapshotParts::FILESYSTEM;
+            let outcome = state.snapshot_live_with_after_phase1(
+                &store,
+                opts,
+                &mut || {
+                    hook_calls += 1;
+                    Ok(())
+                },
+                &mut || panic!("on_hook_failure must not run on Phase 1 failure"),
+            );
+
+            assert_eq!(
+                hook_calls, 0,
+                "Phase 1 failure must not invoke after_phase1"
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    LiveSnapshotWithHookOutcome::Phase1Failed(WardenError::Snapshot(
+                        SnapshotError::InvalidParts(_)
+                    ))
+                ),
+                "expected Phase1Failed(InvalidParts), got {outcome:?}"
+            );
         });
     }
 }

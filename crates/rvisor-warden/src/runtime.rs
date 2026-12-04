@@ -57,7 +57,9 @@ use crate::guestfs_bridge::{
 use crate::image::{ResolvedColdBoot, resolve_guest_user};
 use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
 use crate::services::{NetServices, NicSource};
-use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
+use crate::snapshot::{
+    LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState, LiveSnapshotWithHookOutcome,
+};
 use crate::tasks::WardenSpawner;
 use crate::tty::{TtyHandle, TtySize};
 use crate::vdso::GuestVdso;
@@ -253,6 +255,20 @@ impl LiveSnapshotter {
         self.0.snapshot_live(store, options)
     }
 
+    /// Live snapshot (`SnapshotMode::Fork`) running `after_phase1` right after
+    /// Phase 1 CoW freeze, guest resume, and `teardown_gate` release, overlapping
+    /// with Phase 2 blob hashing and disk writes.
+    pub(crate) fn snapshot_live_with_after_phase1(
+        &self,
+        store: &Arc<dyn BlobStore>,
+        options: CaptureOptions,
+        after_phase1: &mut dyn FnMut() -> Result<(), String>,
+        on_hook_failure: &mut dyn FnMut(),
+    ) -> LiveSnapshotWithHookOutcome {
+        self.0
+            .snapshot_live_with_after_phase1(store, options, after_phase1, on_hook_failure)
+    }
+
     /// Same as [`RunningSandbox::snapshot_and_end`].
     pub fn snapshot_and_end(
         &self,
@@ -279,6 +295,21 @@ impl LiveSnapshotter {
                 options: CaptureOptions,
             ) -> Result<CommittedSnapshot, WardenError> {
                 self.0.snapshot_live(store, options)
+            }
+
+            fn snapshot_live_with_after_phase1(
+                &self,
+                store: &Arc<dyn BlobStore>,
+                options: CaptureOptions,
+                after_phase1: &mut dyn FnMut() -> Result<(), String>,
+                on_hook_failure: &mut dyn FnMut(),
+            ) -> LiveSnapshotWithHookOutcome {
+                self.0.snapshot_live_with_after_phase1(
+                    store,
+                    options,
+                    after_phase1,
+                    on_hook_failure,
+                )
             }
 
             fn snapshot_and_end(

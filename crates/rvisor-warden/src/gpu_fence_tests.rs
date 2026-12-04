@@ -3,12 +3,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+use rvisor_blob::{
+    BlobClass, BlobError, BlobMeta, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind,
+    LocalDirStore,
+};
 use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_protocol::{
@@ -26,6 +29,7 @@ use rvisor_warden_gpuio::server::{BrokerServer, BrokerShutdownHandle, FnExecutor
 
 use super::{
     SandboxEnding, SnapshotReply, SupervisorWake, start_sandbox_from_manifest, take_snapshot,
+    take_snapshot_with_store,
 };
 use crate::cli::ControlSocketArgs;
 use crate::error::warden_error_codes;
@@ -701,4 +705,471 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
         server.shutdown();
         drop(broker);
     }
+}
+
+struct TestGate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl TestGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration, label: &str) {
+        let mut g = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        while !*g {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for gate `{label}`");
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+        }
+    }
+}
+
+/// Deterministic Phase 2 `BlobStore` wrapper for GPU Fork snapshot overlap and
+/// error-path tests. Passes `pack_gpu_snapshot_meta` (`put_data`) and Phase 1
+/// image exports through untouched while gating or failing a specific Phase 2
+/// `IndexKind` (`TableImage` or `SnapshotManifest`).
+struct GatedPhase2BlobStore {
+    inner: LocalDirStore,
+    block_on_kind: Option<IndexKind>,
+    fail_on_kind: Option<IndexKind>,
+    entered: Arc<TestGate>,
+    release: Arc<TestGate>,
+    manifest_puts: Arc<AtomicUsize>,
+}
+
+impl BlobStore for GatedPhase2BlobStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        if id.tag.class() == BlobClass::Index
+            && let Ok(env) = IndexEnvelope::decode(data)
+        {
+            if env.kind == IndexKind::Manifest {
+                self.manifest_puts.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.block_on_kind == Some(env.kind) {
+                self.entered.open();
+                self.release
+                    .wait(Duration::from_secs(10), "release_phase2_store");
+            }
+            if self.fail_on_kind == Some(env.kind) {
+                return Err(BlobError::Io(std::io::Error::other(
+                    "injected phase2 disk full",
+                )));
+            }
+        }
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+fn read_helper_log(sandbox: &RunningSandbox) -> Option<String> {
+    let probe = sandbox.executor.exec(WardenExec {
+        argv: vec!["rvisor-gpu-checkpoint".into(), "probe-helper-log".into()],
+        env: Vec::new(),
+        workdir: None,
+        timeout_ms: 5_000,
+    });
+    match probe {
+        WardenExecResult::Exited {
+            exit_code: 1,
+            stdout,
+            ..
+        } => {
+            let text = String::from_utf8_lossy(&stdout);
+            text.lines()
+                .find_map(|l| l.strip_prefix("HELPER_LOG_PRESENT:"))
+                .map(str::to_owned)
+        }
+        WardenExecResult::Exited { exit_code: 0, .. } => None,
+        other => panic!("unexpected probe-helper-log result: {other:?}"),
+    }
+}
+
+#[test]
+fn gpu_fork_snapshot_resumes_gpu_before_phase2_blob_writes_finish() {
+    let _guard = BROKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = StandinGpuEnv::new("gpu-fork-overlap");
+    let broker = env.fresh_broker("gpuio.sock");
+    let sandbox =
+        env.launch_sandbox_with_gpus(&broker.gpus, "idle", "0\nok: quiesce\n", "0\nok: resume\n");
+    let gpus_weak = sandbox.installed_gpus_weak().expect("installed_gpus");
+    let proxy = gpus_weak
+        .upgrade()
+        .expect("live gpus")
+        .nvidia_proxy()
+        .expect("nvidia_proxy")
+        .clone();
+
+    let entered = TestGate::new();
+    let release = TestGate::new();
+    let manifest_puts = Arc::new(AtomicUsize::new(0));
+    let slow_store: Arc<dyn BlobStore> = Arc::new(GatedPhase2BlobStore {
+        inner: LocalDirStore::open(&env.blobs).unwrap(),
+        block_on_kind: Some(IndexKind::Manifest),
+        fail_on_kind: None,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        manifest_puts: Arc::clone(&manifest_puts),
+    });
+
+    let snapshotter = sandbox.live_snapshotter();
+    let executor = sandbox.executor.clone();
+    let gpus_for_snap = broker.gpus.clone();
+    let installed_for_snap = sandbox.installed_gpus_weak();
+    let console_output = sandbox.console_output();
+    let ending = Arc::new(SandboxEnding::default());
+    let wake = Arc::new(SupervisorWake::default());
+    let (reply_tx, reply_rx) = mpsc::channel::<SnapshotReply>();
+
+    let snap_thread = {
+        let ending = Arc::clone(&ending);
+        let wake = Arc::clone(&wake);
+        thread::spawn(move || {
+            take_snapshot_with_store(
+                slow_store,
+                &snapshotter,
+                &executor,
+                Some(&gpus_for_snap),
+                &installed_for_snap,
+                JobId::new(24, 1),
+                WardenSnapshot {
+                    epoch: PlacementEpoch(1),
+                    mode: SnapshotMode::Fork,
+                    parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
+                },
+                &ending,
+                &wake,
+                &console_output,
+                &mut |r| {
+                    let _ = reply_tx.send(r);
+                },
+            );
+        })
+    };
+
+    // Wait until Phase 2 is actively blocked on the slow BlobStore manifest write.
+    entered.wait(Duration::from_secs(10), "phase2_manifest_blocked");
+
+    // While Phase 2 is STILL blocked, `rvisor-gpu-checkpoint resume` must already
+    // run inside the guest (overlapping GPU resume/execution with Phase 2).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let log_during_phase2 = loop {
+        if let Some(log) = read_helper_log(&sandbox)
+            && log.contains("quiesce")
+            && log.contains("resume")
+        {
+            break log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run_gpu_checkpoint_resume did not run while Phase 2 BlobStore write was blocked"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        log_during_phase2.contains("resume"),
+        "expected resume call while Phase 2 blocked: {log_during_phase2}"
+    );
+    // SnapshotCommitted must NOT be acknowledged until Phase 2 actually commits.
+    assert!(
+        matches!(reply_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "SnapshotCommitted must wait for Phase 2 durability"
+    );
+
+    // Unblock Phase 2 and verify SnapshotCommitted succeeds without double-resuming.
+    release.open();
+    let reply = reply_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("take_snapshot must reply after Phase 2 unblocks");
+    snap_thread.join().expect("snapshot thread panicked");
+    assert!(reply.is_ok(), "Fork GPU snapshot must succeed: {reply:?}");
+    assert_eq!(manifest_puts.load(Ordering::Relaxed), 1);
+
+    let final_log = read_helper_log(&sandbox).expect("helper log must exist");
+    let resume_count = final_log
+        .split(';')
+        .filter(|entry| entry.starts_with("resume"))
+        .count();
+    assert_eq!(
+        resume_count, 1,
+        "GPU resume must run exactly once (no double-resume): {final_log}"
+    );
+    assert_eq!(proxy.gate().state(), GateState::Open);
+    assert!(!wake.take_events().forced_terminate);
+
+    drop(proxy);
+    let _ = sandbox.send_sigkill();
+    drop(sandbox);
+    assert!(
+        gpus_weak.upgrade().is_none(),
+        "InstalledSandboxGpus leaked after drop(sandbox)"
+    );
+}
+
+#[test]
+fn gpu_fork_snapshot_phase2_error_after_gpu_resumed_keeps_sandbox_healthy_without_double_resume() {
+    let _guard = BROKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = StandinGpuEnv::new("gpu-fork-phase2-err");
+    let broker = env.fresh_broker("gpuio.sock");
+    let sandbox =
+        env.launch_sandbox_with_gpus(&broker.gpus, "idle", "0\nok: quiesce\n", "0\nok: resume\n");
+    let gpus_weak = sandbox.installed_gpus_weak().expect("installed_gpus");
+    let proxy = gpus_weak
+        .upgrade()
+        .expect("live gpus")
+        .nvidia_proxy()
+        .expect("nvidia_proxy")
+        .clone();
+
+    let entered = TestGate::new();
+    let release = TestGate::new();
+    release.open();
+    let fail_store: Arc<dyn BlobStore> = Arc::new(GatedPhase2BlobStore {
+        inner: LocalDirStore::open(&env.blobs).unwrap(),
+        block_on_kind: None,
+        fail_on_kind: Some(IndexKind::Manifest),
+        entered,
+        release,
+        manifest_puts: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let snapshotter = sandbox.live_snapshotter();
+    let ending = SandboxEnding::default();
+    let wake = SupervisorWake::default();
+    let mut reply_slot: Option<SnapshotReply> = None;
+    take_snapshot_with_store(
+        fail_store,
+        &snapshotter,
+        &sandbox.executor,
+        Some(&broker.gpus),
+        &sandbox.installed_gpus_weak(),
+        JobId::new(24, 2),
+        WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
+        },
+        &ending,
+        &wake,
+        &sandbox.console_output(),
+        &mut |r| reply_slot = Some(r),
+    );
+
+    let (code, msg) = reply_slot
+        .expect("take_snapshot must reply")
+        .expect_err("Phase 2 store error must return snapshot error");
+    assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+    assert!(
+        msg.contains("injected phase2 disk full"),
+        "expected Phase 2 store error, got: {msg}"
+    );
+    assert!(
+        !msg.contains("rollback"),
+        "must not run rollback resume after GPU already resumed: {msg}"
+    );
+
+    // Sandbox must remain healthy, unfenced, and running with exactly one resume call.
+    assert_eq!(proxy.gate().state(), GateState::Open);
+    assert!(!wake.take_events().forced_terminate);
+    let probe = sandbox.executor.exec(WardenExec {
+        argv: vec!["rvisor-gpu-checkpoint".into(), "probe-gpu-open".into()],
+        env: Vec::new(),
+        workdir: None,
+        timeout_ms: 5_000,
+    });
+    assert!(
+        matches!(probe, WardenExecResult::Exited { exit_code: 0, .. }),
+        "healthy sandbox must still open /dev/nvidiactl after Phase 2 error: {probe:?}"
+    );
+    let log = read_helper_log(&sandbox).expect("helper log must exist");
+    let resume_count = log
+        .split(';')
+        .filter(|entry| entry.starts_with("resume"))
+        .count();
+    assert_eq!(
+        resume_count, 1,
+        "GPU resume must have run exactly once (no double-resume): {log}"
+    );
+
+    // Subsequent healthy Fork snapshot onto the real LocalDirStore must succeed.
+    let mut retry_reply: Option<SnapshotReply> = None;
+    take_snapshot(
+        &env.blobs,
+        &snapshotter,
+        &sandbox.executor,
+        Some(&broker.gpus),
+        &sandbox.installed_gpus_weak(),
+        JobId::new(24, 2),
+        WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
+        },
+        &ending,
+        &wake,
+        &sandbox.console_output(),
+        &mut |r| retry_reply = Some(r),
+    );
+    assert!(
+        retry_reply.expect("retry reply").is_ok(),
+        "subsequent Fork GPU snapshot must succeed after Phase 2 failure"
+    );
+
+    drop(proxy);
+    drop(snapshotter);
+    let _ = sandbox.send_sigkill();
+    drop(sandbox);
+    assert!(
+        gpus_weak.upgrade().is_none(),
+        "InstalledSandboxGpus leaked after drop(sandbox)"
+    );
+}
+
+#[test]
+fn gpu_fork_snapshot_resume_failure_fences_while_phase2_blocked_and_discards_snapshot() {
+    let _guard = BROKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = StandinGpuEnv::new("gpu-fork-resume-fail");
+    let broker = env.fresh_broker("gpuio.sock");
+    let sandbox = env.launch_sandbox_with_gpus(
+        &broker.gpus,
+        "idle",
+        "0\nok: quiesce\n",
+        "1\nfailed: overlap resume error\n",
+    );
+    let gpus_weak = sandbox.installed_gpus_weak().expect("installed_gpus");
+    let proxy = gpus_weak
+        .upgrade()
+        .expect("live gpus")
+        .nvidia_proxy()
+        .expect("nvidia_proxy")
+        .clone();
+
+    let entered = TestGate::new();
+    let release = TestGate::new();
+    let manifest_puts = Arc::new(AtomicUsize::new(0));
+    let slow_store: Arc<dyn BlobStore> = Arc::new(GatedPhase2BlobStore {
+        inner: LocalDirStore::open(&env.blobs).unwrap(),
+        block_on_kind: Some(IndexKind::TableImageIndex),
+        fail_on_kind: None,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        manifest_puts: Arc::clone(&manifest_puts),
+    });
+
+    let snapshotter = sandbox.live_snapshotter();
+    let executor = sandbox.executor.clone();
+    let gpus_for_snap = broker.gpus.clone();
+    let installed_for_snap = sandbox.installed_gpus_weak();
+    let console_output = sandbox.console_output();
+    let ending = Arc::new(SandboxEnding::default());
+    let wake = Arc::new(SupervisorWake::default());
+    let (reply_tx, reply_rx) = mpsc::channel::<SnapshotReply>();
+
+    let snap_thread = {
+        let ending = Arc::clone(&ending);
+        let wake = Arc::clone(&wake);
+        thread::spawn(move || {
+            take_snapshot_with_store(
+                slow_store,
+                &snapshotter,
+                &executor,
+                Some(&gpus_for_snap),
+                &installed_for_snap,
+                JobId::new(24, 3),
+                WardenSnapshot {
+                    epoch: PlacementEpoch(1),
+                    mode: SnapshotMode::Fork,
+                    parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
+                },
+                &ending,
+                &wake,
+                &console_output,
+                &mut |r| {
+                    let _ = reply_tx.send(r);
+                },
+            );
+        })
+    };
+
+    // Wait for GPU resume failure to fence the proxy immediately (even if Phase 2
+    // is still blocked in TableImage). Because `cancelled = true` happens-before
+    // `fence_and_terminate_sandbox`, opening `release` afterwards is guaranteed to
+    // abort Phase 2 before `SnapshotManifest` is ever written.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while proxy.gate().state() != GateState::Fenced {
+        assert!(
+            Instant::now() < deadline,
+            "failed GPU resume must fence proxy even while Phase 2 is blocked"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    release.open();
+
+    let reply = reply_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("take_snapshot must reply after resume failure");
+    snap_thread.join().expect("snapshot thread panicked");
+
+    let (code, msg) = reply.expect_err("failed GPU resume must return error");
+    assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+    assert!(
+        msg.contains("resume") && msg.contains("failed: overlap resume error"),
+        "expected resume error, got: {msg}"
+    );
+    assert_eq!(
+        manifest_puts.load(Ordering::Relaxed),
+        0,
+        "aborted snapshot must not commit a SnapshotManifest"
+    );
+
+    let gate_state = proxy.gate().state();
+    let open_ctl_fenced = matches!(proxy.open_ctl(2), Err(PassthroughError::Fenced));
+    let guest_exit = sandbox
+        .task_control()
+        .wait_exit(Duration::from_secs(5))
+        .expect("failed resume must kill init");
+    let forced_terminate = wake.take_events().forced_terminate;
+    assert_fenced_and_terminated(gate_state, open_ctl_fenced, guest_exit, forced_terminate);
+
+    drop(proxy);
+    let _ = sandbox.send_sigkill();
+    drop(sandbox);
+    assert!(
+        gpus_weak.upgrade().is_none(),
+        "InstalledSandboxGpus leaked after drop(sandbox)"
+    );
 }
