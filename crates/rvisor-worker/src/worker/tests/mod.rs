@@ -1,12 +1,21 @@
 //! Unit tests for `rvisor_worker::worker`, split by subsystem.
 
-mod core_and_snapshot;
+mod core_lifecycle;
+mod exit_outbox_and_cleanup;
+mod gpu_retry_series;
+mod gpu_scrub;
 mod hooks_and_gpu;
-mod series_and_cleanup;
-mod vivid_and_monitor;
-
-use core_and_snapshot::starting_entry;
-use vivid_and_monitor::{VIVID_COLD_BOOT, spawn_one, vivid_item, vivid_test_worker};
+mod snapshot;
+mod spec_options;
+mod spec_options_errors;
+mod state_and_reclaim;
+mod telemetry_reattach;
+mod telemetry_series;
+#[cfg(target_os = "linux")]
+mod vivid_images_cases;
+#[cfg(target_os = "linux")]
+mod vivid_images_lifecycle;
+mod vivid_monitor;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -217,3 +226,94 @@ pub(super) fn make_test_shared(
         next_snapshot_id: AtomicU64::new(1),
     })
 }
+
+pub(super) fn starting_entry(job_id: JobId, epoch: PlacementEpoch) -> ActiveSandboxEntry {
+    ActiveSandboxEntry {
+        record: ActiveSandboxRecord {
+            job_id,
+            request_id: [0x5A; 16],
+            attempt: Attempt(1),
+            epoch,
+            worker_id: 1,
+            limits: JobLimits {
+                cpu_millis: 100,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: now_unix_ms() + 60_000,
+            control_socket_path: PathBuf::from("/nonexistent/sock"),
+            exit_journal_path: PathBuf::from("/nonexistent/exit"),
+            runtime: JobRuntime::Rvisor,
+            is_image_build: false,
+            process_pid: 0,
+            process_start_ticks: 0,
+        },
+        tenant_id: 1,
+        control: Arc::new(SandboxControl::new()),
+        console: None,
+        is_checkpointable: true,
+        has_gpu: false,
+        gpu_vram_mib: 0,
+    }
+}
+
+/// The job leaves the active table, its `Failed` exit enters the outbox and the exited
+/// table in the same journal write, and a terminate then answers `AlreadyExited`.
+
+pub(super) fn vivid_item(job_id: JobId, source: SpawnSource) -> SpawnItem {
+    SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
+        request_id: [job_id.sequence as u8; 16],
+        job_id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(2),
+        source,
+        mode: rvisor_protocol::SpawnMode::Clone,
+        runtime: JobRuntime::Vivid,
+        limits: JobLimits {
+            cpu_millis: 500,
+            memory_mib: 64,
+        },
+        deadline_unix_ms: now_unix_ms() + 60_000,
+        tenant_id: 7,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+    }
+}
+
+/// A worker with `vivid` set, a control-plane writer, and the end its replies arrive on.
+pub(super) fn vivid_test_worker(
+    tmp: &TestTempDir,
+    vivid: Option<Monitor>,
+    hooks: Vec<Arc<dyn JobLifecycleHook>>,
+) -> (Arc<WorkerShared>, Arc<FrameWriter>, TcpStream) {
+    let mut inner = Arc::try_unwrap(make_test_shared(
+        tmp,
+        test_worker_state(30_000, 5_000),
+        Arc::new(LocalSnapshotBackend),
+        None,
+    ))
+    .ok()
+    .expect("unique Arc");
+    inner.vivid = vivid;
+    inner.job_lifecycle_hooks = hooks;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let writer = Arc::new(FrameWriter::with_protocol_version(client, PROTOCOL_VERSION));
+    (Arc::new(inner), writer, server)
+}
+
+pub(super) fn spawn_one(shared: &Arc<WorkerShared>, writer: &Arc<FrameWriter>, item: SpawnItem) {
+    let batch = SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![item],
+    };
+    handle_spawn_batch(shared, writer, 9, batch).unwrap();
+}
+
+pub(super) const VIVID_COLD_BOOT: SpawnSource = SpawnSource::ColdBoot { spec: BlobId::ZERO };

@@ -830,5 +830,5 @@ impl JobSeriesStore {
 }
 
 #[cfg(test)]
-#[path = "job_series_test.rs"]
+#[path = "job_series_test/mod.rs"]
 mod tests;
