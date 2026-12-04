@@ -320,6 +320,8 @@ impl ExecSession {
                 replay,
                 live: None,
                 session: None,
+                last_stdout_end: from_stdout_offset.max(guard.stdout.total_written()),
+                last_stderr_end: from_stderr_offset.max(guard.stderr.total_written()),
                 terminal_seen: false,
             };
         }
@@ -329,6 +331,8 @@ impl ExecSession {
             replay,
             live: Some(rx),
             session: Some(Arc::clone(self)),
+            last_stdout_end: from_stdout_offset,
+            last_stderr_end: from_stderr_offset,
             terminal_seen: false,
         }
     }
@@ -343,19 +347,86 @@ pub struct ExecStreamReceiver {
     replay: VecDeque<ExecStreamEvent>,
     live: Option<mpsc::Receiver<ExecStreamEvent>>,
     session: Option<Arc<ExecSession>>,
+    last_stdout_end: u64,
+    last_stderr_end: u64,
     terminal_seen: bool,
 }
 
 impl ExecStreamReceiver {
+    fn record_progress(&mut self, ev: &ExecStreamEvent) {
+        match ev {
+            ExecStreamEvent::Chunk {
+                stream,
+                offset,
+                data,
+            } => {
+                let end = offset.saturating_add(data.len() as u64);
+                match stream {
+                    ExecOutputStream::Stdout => {
+                        self.last_stdout_end = self.last_stdout_end.max(end);
+                    }
+                    ExecOutputStream::Stderr => {
+                        self.last_stderr_end = self.last_stderr_end.max(end);
+                    }
+                }
+            }
+            ExecStreamEvent::Truncated {
+                stream,
+                dropped_until,
+            } => match stream {
+                ExecOutputStream::Stdout => {
+                    self.last_stdout_end = self.last_stdout_end.max(*dropped_until);
+                }
+                ExecOutputStream::Stderr => {
+                    self.last_stderr_end = self.last_stderr_end.max(*dropped_until);
+                }
+            },
+            ExecStreamEvent::Exited { .. } | ExecStreamEvent::Failed { .. } => {}
+        }
+    }
+
+    fn finalize_with_terminal(&mut self, terminal: ExecStreamEvent) -> ExecStreamEvent {
+        self.live = None;
+        if let Some(session) = self.session.take() {
+            let guard = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let stdout_total = guard.stdout.total_written();
+            let stderr_total = guard.stderr.total_written();
+            drop(guard);
+            let mut pending = VecDeque::new();
+            if self.last_stdout_end < stdout_total {
+                self.last_stdout_end = stdout_total;
+                pending.push_back(ExecStreamEvent::Truncated {
+                    stream: ExecOutputStream::Stdout,
+                    dropped_until: stdout_total,
+                });
+            }
+            if self.last_stderr_end < stderr_total {
+                self.last_stderr_end = stderr_total;
+                pending.push_back(ExecStreamEvent::Truncated {
+                    stream: ExecOutputStream::Stderr,
+                    dropped_until: stderr_total,
+                });
+            }
+            if let Some(first) = pending.pop_front() {
+                for ev in pending {
+                    self.replay.push_back(ev);
+                }
+                self.replay.push_back(terminal);
+                return first;
+            }
+        }
+        self.terminal_seen = true;
+        terminal
+    }
+
     fn on_event(&mut self, ev: ExecStreamEvent) -> ExecStreamEvent {
         if matches!(
             ev,
             ExecStreamEvent::Exited { .. } | ExecStreamEvent::Failed { .. }
         ) {
-            self.terminal_seen = true;
-            self.live = None;
-            self.session = None;
+            return self.finalize_with_terminal(ev);
         }
+        self.record_progress(&ev);
         ev
     }
 
@@ -364,11 +435,12 @@ impl ExecStreamReceiver {
         if self.terminal_seen {
             return None;
         }
-        let session = self.session.take()?;
-        let guard = session.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ev = guard.terminal_event()?;
-        self.terminal_seen = true;
-        Some(ev)
+        let session = self.session.as_ref()?;
+        let ev = {
+            let guard = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.terminal_event()?
+        };
+        Some(self.finalize_with_terminal(ev))
     }
 
     /// Block until the next stream event arrives, returning `None` after the terminal event.
@@ -513,6 +585,8 @@ impl ExecManager {
             return Err(ExecError::SandboxExited);
         }
 
+        let id = ExecId::new(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
+        let session = Arc::new(ExecSession::new(id, opts.clamped_buffer_bytes()));
         let finished_threads = {
             let mut reg = self
                 .inner
@@ -520,18 +594,20 @@ impl ExecManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let finished = reg.take_finished_threads();
+            if self.inner.shutdown.load(Ordering::Acquire) {
+                return Err(ExecError::SandboxExited);
+            }
             if reg.active_count >= MAX_ACTIVE_EXECS {
                 return Err(ExecError::TooManyActive);
             }
             reg.active_count += 1;
+            reg.sessions.insert(id, Arc::clone(&session));
             finished
         };
         for handle in finished_threads {
             let _ = handle.join();
         }
 
-        let id = ExecId::new(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
-        let session = Arc::new(ExecSession::new(id, opts.clamped_buffer_bytes()));
         let timeout = opts.effective_timeout(&req);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), Errno>>(1);
 
@@ -550,6 +626,7 @@ impl ExecManager {
                         .registry
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
+                    reg.sessions.remove(&id);
                     reg.active_count = reg.active_count.saturating_sub(1);
                     return Err(ExecError::Errno(Errno::EAGAIN));
                 }
@@ -557,14 +634,23 @@ impl ExecManager {
 
         match init_rx.recv() {
             Ok(Ok(())) => {
-                let mut reg = self
-                    .inner
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                reg.sessions.insert(id, session);
-                reg.pump_threads.insert(id, join_handle);
-                reg.evict_completed();
+                let join_now = {
+                    let mut reg = self
+                        .inner
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    reg.evict_completed();
+                    if self.inner.shutdown.load(Ordering::Acquire) {
+                        Some(join_handle)
+                    } else {
+                        reg.pump_threads.insert(id, join_handle);
+                        None
+                    }
+                };
+                if let Some(handle) = join_now {
+                    let _ = handle.join();
+                }
                 Ok(ExecHandle {
                     manager: self.clone(),
                     id,
@@ -577,6 +663,7 @@ impl ExecManager {
                         .registry
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
+                    reg.sessions.remove(&id);
                     reg.active_count = reg.active_count.saturating_sub(1);
                 }
                 let _ = join_handle.join();
@@ -589,6 +676,7 @@ impl ExecManager {
                         .registry
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
+                    reg.sessions.remove(&id);
                     reg.active_count = reg.active_count.saturating_sub(1);
                 }
                 let _ = join_handle.join();
@@ -668,8 +756,8 @@ impl ExecManager {
         statuses
     }
 
-    /// Signal all active background execs to stop (used during sandbox termination).
-    pub fn kill_all(&self) {
+    /// Latch teardown and kill every task in the sandbox (used during sandbox termination).
+    pub(crate) fn kill_all(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
         self.inner.executor.kill_all();
     }

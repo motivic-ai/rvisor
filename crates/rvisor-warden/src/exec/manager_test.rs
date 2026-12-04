@@ -181,19 +181,22 @@ fn session_slow_subscriber_gets_truncated_and_still_receives_terminal_event() {
 
     let events: Vec<ExecStreamEvent> = rx.by_ref().collect();
     assert_eq!(
-        events.first(),
-        Some(&ExecStreamEvent::Chunk {
-            stream: ExecOutputStream::Stdout,
-            offset: 0,
-            data: b"aaaa".to_vec(),
-        })
-    );
-    assert_eq!(
-        events.last(),
-        Some(&ExecStreamEvent::Exited {
-            exit_code: 0,
-            signal: None,
-        })
+        events,
+        vec![
+            ExecStreamEvent::Chunk {
+                stream: ExecOutputStream::Stdout,
+                offset: 0,
+                data: b"aaaa".to_vec(),
+            },
+            ExecStreamEvent::Truncated {
+                stream: ExecOutputStream::Stdout,
+                dropped_until: 12,
+            },
+            ExecStreamEvent::Exited {
+                exit_code: 0,
+                signal: None,
+            },
+        ]
     );
 }
 
