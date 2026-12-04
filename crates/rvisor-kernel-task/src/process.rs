@@ -2035,6 +2035,7 @@ impl TaskTables {
                     let st = tg_guard.write(&self.tg_sig_state);
                     st.stopped = GROUP_STOPPED | (others << GROUP_STOP_COUNT_SHIFT);
                     st.stop_signal = stop_sig;
+                    st.stop_continue_epoch = st.stop_continue_epoch.wrapping_add(1);
                     (GroupStop::Started, others == 0, stop_sig)
                 }
             };
@@ -2059,29 +2060,47 @@ impl TaskTables {
     /// state, setting `WAIT_EVENT_CONTINUED`, waking parent's `child_wait_queue`,
     /// and queuing `SIGCHLD` to parent (unless `SA_NOCLDSTOP`).
     pub fn notify_group_continued(&self, tg: Handle<ThreadGroup>, thread: &RegisteredThread) {
-        let was_stopped = self
-            .tg_signal_lock
-            .write(&self.thread_groups, tg)
-            .is_some_and(|mut tg_guard| {
-                if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
-                    a.stop_task.store(Handle::INVALID, Ordering::Release);
-                }
-                let st = tg_guard.write(&self.tg_sig_state);
-                let prev = st.stopped & GROUP_STOPPED != 0;
-                st.stopped = 0;
-                st.stop_signal = 0;
-                self.clear_group_stop_pending_locked(&mut tg_guard, false);
-                prev
-            });
-        if was_stopped {
-            self.report_group_continued(tg, thread);
+        let continue_epoch =
+            self.tg_signal_lock
+                .write(&self.thread_groups, tg)
+                .and_then(|mut tg_guard| {
+                    if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
+                        a.stop_task.store(Handle::INVALID, Ordering::Release);
+                    }
+                    let st = tg_guard.write(&self.tg_sig_state);
+                    let epoch = if st.stopped & GROUP_STOPPED != 0 {
+                        st.stop_continue_epoch = st.stop_continue_epoch.wrapping_add(1);
+                        Some(st.stop_continue_epoch)
+                    } else {
+                        None
+                    };
+                    st.stopped = 0;
+                    st.stop_signal = 0;
+                    self.clear_group_stop_pending_locked(&mut tg_guard, false);
+                    epoch
+                });
+        if let Some(epoch) = continue_epoch {
+            self.report_group_continued(tg, epoch, thread);
         }
     }
 
-    /// Tell the parent that `tg` continued, unless it has stopped again since.
+    /// Tell the parent that `tg` continued for `expected_epoch`, unless another
+    /// stop/continue transition has occurred since (stale report).
+    ///
+    /// Like Linux's `signal_struct->flags` (`SIGNAL_STOP_STOPPED` /
+    /// `SIGNAL_STOP_CONTINUED` in `kernel/signal.c:do_notify_parent_cldstop` and
+    /// `kernel/exit.c:wait_task_stopped`/`wait_task_continued`), `wait_event_flags`
+    /// keeps only the latest pending stop/continue bit (overwriting the opposite bit
+    /// on transition), while `SIGCHLD` is a standard coalesced signal. Checking
+    /// `stop_continue_epoch == expected_epoch` under `process_tree_lock` +
+    /// `tg_signal_lock` prevents a delayed continue report from an earlier running
+    /// period from resurrecting `WAIT_EVENT_CONTINUED` or sending a duplicate
+    /// `SIGCHLD` after a later stop/continue cycle has already been reported or
+    /// consumed by the parent.
     pub(crate) fn report_group_continued(
         &self,
         tg: Handle<ThreadGroup>,
+        expected_epoch: u64,
         thread: &RegisteredThread,
     ) {
         let notify = {
@@ -2093,11 +2112,14 @@ impl TaskTables {
             else {
                 return;
             };
-            let stopped_again = self
+            let stale = self
                 .tg_signal_lock
                 .read(&self.thread_groups, tg)
-                .is_none_or(|g| g.read(&self.tg_sig_state).stopped & GROUP_STOPPED != 0);
-            if stopped_again {
+                .is_none_or(|g| {
+                    let st = g.read(&self.tg_sig_state);
+                    st.stopped & GROUP_STOPPED != 0 || st.stop_continue_epoch != expected_epoch
+                });
+            if stale {
                 return;
             }
             let child_tgid = {
@@ -2912,6 +2934,9 @@ impl TaskTables {
                 }
             }
             let st = tg_guard.write(&self.tg_sig_state);
+            if st.stopped & GROUP_STOPPED != 0 {
+                st.stop_continue_epoch = st.stop_continue_epoch.wrapping_add(1);
+            }
             st.stopped = 0;
             st.stop_signal = 0;
             self.clear_group_stop_pending_locked(&mut tg_guard, true);
