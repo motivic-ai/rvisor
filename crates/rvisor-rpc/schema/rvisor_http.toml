@@ -1,0 +1,1284 @@
+# Single-source public HTTP `/v1/*` API schema for rvisor (#2892, #2906 Part 2).
+# Processed by `rvrpc-codegen` (zero external dependencies) to emit:
+#   - Rust HTTP types + endpoint builders (`crates/rvisor-sdk/src/generated.rs`)
+#   - Python 3.10+ stdlib dataclasses + HTTP client (`python/src/rvisor/_generated.py`)
+#   - Zero-dependency TypeScript types + fetch client (`sdk/ts/src/generated.ts`)
+#   - Deterministic OpenAPI 3.1.0 specification (`docs/openapi.json`)
+#
+# Contract invariants (#2906 Part 2):
+#   - Canonical field names only (zero compat shims): `wait`, `vcpus`, `ram_mib`,
+#     `command`, `auth: "token" | "public"`, `queue_name`, cron `*_unix_ms`.
+#   - Uniform delete envelope: `{"deleted": true, "id": "..."}`.
+#   - Opaque prefixed IDs (`sbx-...`, `snap-...`, `tun-...`, `cron-...`, `bld-...`,
+#     `cert-...`, `tok-...`, `run-...`).
+#   - Idempotent mutating routes honor the `Idempotency-Key` request header.
+
+[api]
+name = "rvisor"
+version = "1.0.0"
+title = "rvisor Public HTTP API"
+base_path = "/v1"
+
+# ---------------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------------
+
+[[enum]]
+name = "JobTier"
+values = ["on-demand", "spot", "batch"]
+
+[[enum]]
+name = "JobRuntime"
+values = ["rvisor", "vivid", "bare"]
+
+[[enum]]
+name = "PreemptionOutcome"
+values = ["move", "stop", "terminate"]
+
+[[enum]]
+name = "SandboxState"
+values = ["pending", "running", "stopped", "exited"]
+
+[[enum]]
+name = "SandboxExitReason"
+values = ["none", "exited", "signaled", "moved", "killed", "failed"]
+
+[[enum]]
+name = "SnapshotMode"
+values = ["fork", "stop"]
+
+[[enum]]
+name = "TunnelAuth"
+values = ["token", "public"]
+
+[[enum]]
+name = "WorkflowRunState"
+values = ["pending", "running", "succeeded", "failed", "cancelled"]
+
+[[enum]]
+name = "ImageBuildState"
+values = ["pending", "running", "succeeded", "failed"]
+
+[[enum]]
+name = "ServiceTokenScope"
+values = ["sandboxes:read", "sandboxes:write", "functions:read", "functions:write", "workflows:read", "workflows:write", "ingress:write", "admin"]
+
+# ---------------------------------------------------------------------------
+# Common, Health & Quotas
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "ApiErrorEnvelope"
+fields = [
+  { name = "error", ty = "string", required = true },
+  { name = "message", ty = "string", required = true },
+  { name = "request_id", ty = "string" },
+  { name = "retry_after_s", ty = "u64" },
+]
+
+[[model]]
+name = "DeleteResponse"
+fields = [
+  { name = "deleted", ty = "bool", required = true },
+  { name = "id", ty = "string", required = true },
+]
+
+[[model]]
+name = "HealthResponse"
+fields = [
+  { name = "status", ty = "string", required = true },
+  { name = "version", ty = "string" },
+]
+
+[[model]]
+name = "TierQuota"
+fields = [
+  { name = "limit", ty = "u32", required = true },
+  { name = "used", ty = "u32", required = true },
+]
+
+[[model]]
+name = "QuotasResponse"
+fields = [
+  { name = "tenant_id", ty = "string", required = true },
+  { name = "max_vcpus", ty = "f64", required = true },
+  { name = "used_vcpus", ty = "f64", required = true },
+  { name = "max_ram_mib", ty = "u64", required = true },
+  { name = "used_ram_mib", ty = "u64", required = true },
+  { name = "max_sandboxes", ty = "u32", required = true },
+  { name = "used_sandboxes", ty = "u32", required = true },
+  { name = "on_demand", ty = "TierQuota" },
+  { name = "spot", ty = "TierQuota" },
+  { name = "batch", ty = "TierQuota" },
+]
+
+# ---------------------------------------------------------------------------
+# Sandboxes & Snapshots
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "CreateSandboxRequest"
+fields = [
+  { name = "image", ty = "string", required = true },
+  { name = "command", ty = "list<string>" },
+  { name = "vcpus", ty = "f64" },
+  { name = "ram_mib", ty = "u32" },
+  { name = "tier", ty = "JobTier" },
+  { name = "runtime", ty = "JobRuntime" },
+  { name = "preemption", ty = "PreemptionOutcome" },
+  { name = "wait", ty = "bool" },
+  { name = "wait_timeout_ms", ty = "u64" },
+  { name = "name", ty = "string" },
+  { name = "env", ty = "map<string>" },
+  { name = "labels", ty = "map<string>" },
+  { name = "batch_start_deadline_unix_ms", ty = "u64" },
+]
+
+[[model]]
+name = "Sandbox"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "state", ty = "SandboxState", required = true },
+  { name = "image", ty = "string", required = true },
+  { name = "vcpus", ty = "f64", required = true },
+  { name = "ram_mib", ty = "u32", required = true },
+  { name = "tier", ty = "JobTier", required = true },
+  { name = "runtime", ty = "JobRuntime", required = true },
+  { name = "preemption", ty = "PreemptionOutcome", required = true },
+  { name = "name", ty = "string" },
+  { name = "exit_code", ty = "i32" },
+  { name = "exit_reason", ty = "SandboxExitReason" },
+  { name = "last_snapshot_id", ty = "string" },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+  { name = "deduplicated", ty = "bool" },
+]
+
+[[model]]
+name = "SandboxListSummary"
+fields = [
+  { name = "total", ty = "u32", required = true },
+  { name = "pending", ty = "u32", required = true },
+  { name = "running", ty = "u32", required = true },
+  { name = "stopped", ty = "u32", required = true },
+  { name = "exited", ty = "u32", required = true },
+]
+
+[[model]]
+name = "SandboxListResponse"
+fields = [
+  { name = "items", ty = "list<Sandbox>", required = true },
+  { name = "next_cursor", ty = "string" },
+  { name = "summary", ty = "SandboxListSummary", required = true },
+]
+
+[[model]]
+name = "TerminateSandboxRequest"
+fields = [
+  { name = "grace_ms", ty = "u32" },
+  { name = "wait", ty = "bool" },
+]
+
+[[model]]
+name = "TerminateSandboxResponse"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "state", ty = "SandboxState", required = true },
+  { name = "exit_code", ty = "i32" },
+]
+
+[[model]]
+name = "ResumeSandboxRequest"
+fields = [
+  { name = "snapshot_id", ty = "string" },
+  { name = "wait", ty = "bool" },
+  { name = "wait_timeout_ms", ty = "u64" },
+]
+
+[[model]]
+name = "ForkSandboxRequest"
+fields = [
+  { name = "name", ty = "string" },
+  { name = "vcpus", ty = "f64" },
+  { name = "ram_mib", ty = "u32" },
+  { name = "tier", ty = "JobTier" },
+  { name = "wait", ty = "bool" },
+  { name = "wait_timeout_ms", ty = "u64" },
+]
+
+[[model]]
+name = "SnapshotSandboxRequest"
+fields = [
+  { name = "mode", ty = "SnapshotMode", required = true },
+  { name = "name", ty = "string" },
+]
+
+[[model]]
+name = "Snapshot"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "sandbox_id", ty = "string", required = true },
+  { name = "mode", ty = "SnapshotMode", required = true },
+  { name = "size_bytes", ty = "u64", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "name", ty = "string" },
+]
+
+[[model]]
+name = "CloneSnapshotRequest"
+fields = [
+  { name = "name", ty = "string" },
+  { name = "vcpus", ty = "f64" },
+  { name = "ram_mib", ty = "u32" },
+  { name = "tier", ty = "JobTier" },
+  { name = "wait", ty = "bool" },
+  { name = "wait_timeout_ms", ty = "u64" },
+]
+
+[[model]]
+name = "SandboxLogEntry"
+fields = [
+  { name = "timestamp_unix_ms", ty = "u64", required = true },
+  { name = "stream", ty = "string", required = true },
+  { name = "line", ty = "string", required = true },
+]
+
+[[model]]
+name = "SandboxLogsResponse"
+fields = [
+  { name = "sandbox_id", ty = "string", required = true },
+  { name = "entries", ty = "list<SandboxLogEntry>", required = true },
+  { name = "truncated", ty = "bool" },
+]
+
+[[model]]
+name = "ExecSandboxRequest"
+fields = [
+  { name = "command", ty = "list<string>", required = true },
+  { name = "env", ty = "map<string>" },
+  { name = "workdir", ty = "string" },
+  { name = "timeout_ms", ty = "u64" },
+  { name = "stdin", ty = "string" },
+]
+
+[[model]]
+name = "ExecSandboxResponse"
+fields = [
+  { name = "exit_code", ty = "i32", required = true },
+  { name = "stdout", ty = "string", required = true },
+  { name = "stderr", ty = "string", required = true },
+  { name = "timed_out", ty = "bool", required = true },
+  { name = "duration_ms", ty = "u64", required = true },
+]
+
+# ---------------------------------------------------------------------------
+# Tunnels
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "PutTunnelRequest"
+fields = [
+  { name = "auth", ty = "TunnelAuth", required = true },
+  { name = "protocol", ty = "string" },
+]
+
+[[model]]
+name = "Tunnel"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "sandbox_id", ty = "string", required = true },
+  { name = "port", ty = "u16", required = true },
+  { name = "auth", ty = "TunnelAuth", required = true },
+  { name = "url", ty = "string", required = true },
+  { name = "token", ty = "string" },
+  { name = "generation", ty = "u64", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "TunnelListResponse"
+fields = [
+  { name = "items", ty = "list<Tunnel>", required = true },
+]
+
+# ---------------------------------------------------------------------------
+# Functions
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "CreateFunctionRequest"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "image", ty = "string", required = true },
+  { name = "command", ty = "list<string>" },
+  { name = "vcpus", ty = "f64" },
+  { name = "ram_mib", ty = "u32" },
+  { name = "min_replicas", ty = "u32" },
+  { name = "max_replicas", ty = "u32" },
+  { name = "concurrency", ty = "u32" },
+  { name = "queue_name", ty = "string" },
+  { name = "env", ty = "map<string>" },
+]
+
+[[model]]
+name = "UpdateFunctionRequest"
+fields = [
+  { name = "image", ty = "string" },
+  { name = "command", ty = "list<string>" },
+  { name = "vcpus", ty = "f64" },
+  { name = "ram_mib", ty = "u32" },
+  { name = "min_replicas", ty = "u32" },
+  { name = "max_replicas", ty = "u32" },
+  { name = "concurrency", ty = "u32" },
+  { name = "queue_name", ty = "string" },
+  { name = "env", ty = "map<string>" },
+]
+
+[[model]]
+name = "RollbackFunctionRequest"
+fields = [
+  { name = "revision", ty = "u64", required = true },
+]
+
+[[model]]
+name = "FunctionPool"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "revision", ty = "u64", required = true },
+  { name = "image", ty = "string", required = true },
+  { name = "command", ty = "list<string>" },
+  { name = "vcpus", ty = "f64", required = true },
+  { name = "ram_mib", ty = "u32", required = true },
+  { name = "min_replicas", ty = "u32", required = true },
+  { name = "max_replicas", ty = "u32", required = true },
+  { name = "concurrency", ty = "u32", required = true },
+  { name = "queue_name", ty = "string" },
+  { name = "active_replicas", ty = "u32", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "FunctionListResponse"
+fields = [
+  { name = "items", ty = "list<FunctionPool>", required = true },
+  { name = "next_cursor", ty = "string" },
+]
+
+[[model]]
+name = "FunctionAdmissionRequest"
+fields = [
+  { name = "queue_name", ty = "string", required = true },
+  { name = "pending_messages", ty = "u64", required = true },
+  { name = "oldest_message_age_ms", ty = "u64" },
+]
+
+[[model]]
+name = "FunctionAdmissionResponse"
+fields = [
+  { name = "function_name", ty = "string", required = true },
+  { name = "admitted", ty = "bool", required = true },
+  { name = "desired_replicas", ty = "u32", required = true },
+  { name = "queue_name", ty = "string", required = true },
+]
+
+# ---------------------------------------------------------------------------
+# Workflows
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "CreateWorkflowRequest"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "entry_function", ty = "string", required = true },
+  { name = "description", ty = "string" },
+  { name = "max_retries", ty = "u32" },
+  { name = "timeout_ms", ty = "u64" },
+]
+
+[[model]]
+name = "UpdateWorkflowRequest"
+fields = [
+  { name = "entry_function", ty = "string" },
+  { name = "description", ty = "string" },
+  { name = "max_retries", ty = "u32" },
+  { name = "timeout_ms", ty = "u64" },
+]
+
+[[model]]
+name = "Workflow"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "entry_function", ty = "string", required = true },
+  { name = "description", ty = "string" },
+  { name = "max_retries", ty = "u32", required = true },
+  { name = "timeout_ms", ty = "u64", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "WorkflowListResponse"
+fields = [
+  { name = "items", ty = "list<Workflow>", required = true },
+  { name = "next_cursor", ty = "string" },
+]
+
+[[model]]
+name = "StartWorkflowRunRequest"
+fields = [
+  { name = "input", ty = "any" },
+  { name = "timeout_ms", ty = "u64" },
+]
+
+[[model]]
+name = "WorkflowRun"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "workflow_name", ty = "string", required = true },
+  { name = "state", ty = "WorkflowRunState", required = true },
+  { name = "output", ty = "any" },
+  { name = "error", ty = "string" },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "WorkflowRunListResponse"
+fields = [
+  { name = "items", ty = "list<WorkflowRun>", required = true },
+  { name = "next_cursor", ty = "string" },
+]
+
+# ---------------------------------------------------------------------------
+# Cron Triggers
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "CreateCronTriggerRequest"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "schedule", ty = "string", required = true },
+  { name = "target", ty = "string", required = true },
+  { name = "enabled", ty = "bool" },
+  { name = "payload", ty = "any" },
+]
+
+[[model]]
+name = "UpdateCronTriggerRequest"
+fields = [
+  { name = "schedule", ty = "string" },
+  { name = "target", ty = "string" },
+  { name = "enabled", ty = "bool" },
+  { name = "payload", ty = "any" },
+]
+
+[[model]]
+name = "CronTrigger"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "schedule", ty = "string", required = true },
+  { name = "target", ty = "string", required = true },
+  { name = "enabled", ty = "bool", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+  { name = "next_run_unix_ms", ty = "u64" },
+  { name = "last_run_unix_ms", ty = "u64" },
+]
+
+[[model]]
+name = "CronTriggerListResponse"
+fields = [
+  { name = "items", ty = "list<CronTrigger>", required = true },
+  { name = "next_cursor", ty = "string" },
+]
+
+# ---------------------------------------------------------------------------
+# Image Builds
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "CreateImageBuildContextRequest"
+fields = [
+  { name = "sha256", ty = "string", required = true },
+  { name = "size_bytes", ty = "u64", required = true },
+  { name = "content_type", ty = "string" },
+]
+
+[[model]]
+name = "ImageBuildContext"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "upload_url", ty = "string", required = true },
+  { name = "expires_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "CreateImageBuildRequest"
+fields = [
+  { name = "context_id", ty = "string", required = true },
+  { name = "tag", ty = "string", required = true },
+  { name = "dockerfile", ty = "string" },
+  { name = "build_args", ty = "map<string>" },
+]
+
+[[model]]
+name = "ImageBuild"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "tag", ty = "string", required = true },
+  { name = "state", ty = "ImageBuildState", required = true },
+  { name = "image_digest", ty = "string" },
+  { name = "error", ty = "string" },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+# ---------------------------------------------------------------------------
+# Aliases, Ingress, Certs & Service Tokens
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "PutAliasRequest"
+fields = [
+  { name = "target", ty = "string", required = true },
+]
+
+[[model]]
+name = "AliasBinding"
+fields = [
+  { name = "alias", ty = "string", required = true },
+  { name = "target", ty = "string", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "AliasListResponse"
+fields = [
+  { name = "items", ty = "list<AliasBinding>", required = true },
+]
+
+[[model]]
+name = "PutIngressRouteRequest"
+fields = [
+  { name = "target", ty = "string", required = true },
+  { name = "auth", ty = "TunnelAuth" },
+  { name = "cert_id", ty = "string" },
+]
+
+[[model]]
+name = "IngressRoute"
+fields = [
+  { name = "hostname", ty = "string", required = true },
+  { name = "target", ty = "string", required = true },
+  { name = "auth", ty = "TunnelAuth", required = true },
+  { name = "cert_id", ty = "string" },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "IngressRouteListResponse"
+fields = [
+  { name = "items", ty = "list<IngressRoute>", required = true },
+]
+
+[[model]]
+name = "CreateIngressCertRequest"
+fields = [
+  { name = "hostname", ty = "string", required = true },
+  { name = "certificate_pem", ty = "string", required = true },
+  { name = "private_key_pem", ty = "string", required = true },
+]
+
+[[model]]
+name = "IngressCert"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "hostname", ty = "string", required = true },
+  { name = "not_after_unix_ms", ty = "u64", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "IngressCertListResponse"
+fields = [
+  { name = "items", ty = "list<IngressCert>", required = true },
+]
+
+[[model]]
+name = "CreateServiceTokenRequest"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "scopes", ty = "list<ServiceTokenScope>", required = true },
+  { name = "expires_unix_ms", ty = "u64" },
+]
+
+[[model]]
+name = "ServiceToken"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "scopes", ty = "list<ServiceTokenScope>", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "expires_unix_ms", ty = "u64" },
+]
+
+[[model]]
+name = "IssuedServiceToken"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "token", ty = "string", required = true },
+  { name = "scopes", ty = "list<ServiceTokenScope>", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "expires_unix_ms", ty = "u64" },
+]
+
+[[model]]
+name = "ServiceTokenListResponse"
+fields = [
+  { name = "items", ty = "list<ServiceToken>", required = true },
+]
+
+# ---------------------------------------------------------------------------
+# Endpoints: Health & Quotas
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "healthz"
+method = "GET"
+path = "/healthz"
+tag = "system"
+summary = "Check API health"
+response = "HealthResponse"
+
+[[endpoint]]
+name = "get_quotas"
+method = "GET"
+path = "/v1/quotas"
+tag = "system"
+summary = "Get tenant resource quotas"
+response = "QuotasResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Sandboxes
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "create_sandbox"
+method = "POST"
+path = "/v1/sandboxes"
+tag = "sandboxes"
+summary = "Create a sandbox"
+request = "CreateSandboxRequest"
+response = "Sandbox"
+idempotent = true
+
+[[endpoint]]
+name = "list_sandboxes"
+method = "GET"
+path = "/v1/sandboxes"
+tag = "sandboxes"
+summary = "List sandboxes"
+response = "SandboxListResponse"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+  { name = "after", ty = "string" },
+  { name = "state", ty = "SandboxState" },
+]
+
+[[endpoint]]
+name = "get_sandbox"
+method = "GET"
+path = "/v1/sandboxes/{id}"
+tag = "sandboxes"
+summary = "Get a sandbox"
+path_params = [
+  { name = "id", ty = "string" },
+]
+response = "Sandbox"
+
+[[endpoint]]
+name = "delete_sandbox"
+method = "DELETE"
+path = "/v1/sandboxes/{id}"
+tag = "sandboxes"
+summary = "Delete a sandbox"
+path_params = [
+  { name = "id", ty = "string" },
+]
+response = "DeleteResponse"
+
+[[endpoint]]
+name = "terminate_sandbox"
+method = "POST"
+path = "/v1/sandboxes/{id}/terminate"
+tag = "sandboxes"
+summary = "Terminate a running sandbox"
+path_params = [
+  { name = "id", ty = "string" },
+]
+request = "TerminateSandboxRequest"
+response = "TerminateSandboxResponse"
+
+[[endpoint]]
+name = "resume_sandbox"
+method = "POST"
+path = "/v1/sandboxes/{id}/resume"
+tag = "sandboxes"
+summary = "Resume a stopped sandbox"
+path_params = [
+  { name = "id", ty = "string" },
+]
+request = "ResumeSandboxRequest"
+response = "Sandbox"
+idempotent = true
+
+[[endpoint]]
+name = "fork_sandbox"
+method = "POST"
+path = "/v1/sandboxes/{id}/fork"
+tag = "sandboxes"
+summary = "Fork a sandbox"
+path_params = [
+  { name = "id", ty = "string" },
+]
+request = "ForkSandboxRequest"
+response = "Sandbox"
+idempotent = true
+
+[[endpoint]]
+name = "snapshot_sandbox"
+method = "POST"
+path = "/v1/sandboxes/{id}/snapshot"
+tag = "sandboxes"
+summary = "Snapshot a sandbox"
+path_params = [
+  { name = "id", ty = "string" },
+]
+request = "SnapshotSandboxRequest"
+response = "Snapshot"
+idempotent = true
+
+[[endpoint]]
+name = "get_sandbox_logs"
+method = "GET"
+path = "/v1/sandboxes/{id}/logs"
+tag = "sandboxes"
+summary = "Fetch sandbox logs"
+path_params = [
+  { name = "id", ty = "string" },
+]
+query_params = [
+  { name = "tail", ty = "u32" },
+  { name = "follow", ty = "bool" },
+  { name = "since_unix_ms", ty = "u64" },
+]
+response = "SandboxLogsResponse"
+
+[[endpoint]]
+name = "exec_sandbox"
+method = "POST"
+path = "/v1/sandboxes/{id}/exec"
+tag = "sandboxes"
+summary = "Execute a command in a sandbox"
+path_params = [
+  { name = "id", ty = "string" },
+]
+request = "ExecSandboxRequest"
+response = "ExecSandboxResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Snapshots
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "clone_snapshot"
+method = "POST"
+path = "/v1/snapshots/{snapshot_id}/clone"
+tag = "snapshots"
+summary = "Clone a sandbox from a snapshot"
+path_params = [
+  { name = "snapshot_id", ty = "string" },
+]
+request = "CloneSnapshotRequest"
+response = "Sandbox"
+idempotent = true
+
+[[endpoint]]
+name = "delete_snapshot"
+method = "DELETE"
+path = "/v1/snapshots/{snapshot_id}"
+tag = "snapshots"
+summary = "Delete a snapshot"
+path_params = [
+  { name = "snapshot_id", ty = "string" },
+]
+response = "DeleteResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Tunnels
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "put_tunnel"
+method = "PUT"
+path = "/v1/sandboxes/{id}/tunnels/{port}"
+tag = "tunnels"
+summary = "Create or update a sandbox tunnel"
+path_params = [
+  { name = "id", ty = "string" },
+  { name = "port", ty = "u16" },
+]
+request = "PutTunnelRequest"
+response = "Tunnel"
+
+[[endpoint]]
+name = "list_tunnels"
+method = "GET"
+path = "/v1/sandboxes/{id}/tunnels"
+tag = "tunnels"
+summary = "List sandbox tunnels"
+path_params = [
+  { name = "id", ty = "string" },
+]
+response = "TunnelListResponse"
+
+[[endpoint]]
+name = "get_tunnel"
+method = "GET"
+path = "/v1/sandboxes/{id}/tunnels/{port}"
+tag = "tunnels"
+summary = "Get a sandbox tunnel"
+path_params = [
+  { name = "id", ty = "string" },
+  { name = "port", ty = "u16" },
+]
+response = "Tunnel"
+
+[[endpoint]]
+name = "delete_tunnel"
+method = "DELETE"
+path = "/v1/sandboxes/{id}/tunnels/{port}"
+tag = "tunnels"
+summary = "Delete a sandbox tunnel"
+path_params = [
+  { name = "id", ty = "string" },
+  { name = "port", ty = "u16" },
+]
+response = "DeleteResponse"
+
+[[endpoint]]
+name = "rotate_tunnel"
+method = "POST"
+path = "/v1/sandboxes/{id}/tunnels/{port}/rotate"
+tag = "tunnels"
+summary = "Rotate a sandbox tunnel token"
+path_params = [
+  { name = "id", ty = "string" },
+  { name = "port", ty = "u16" },
+]
+response = "Tunnel"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Functions
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "create_function"
+method = "POST"
+path = "/v1/functions"
+tag = "functions"
+summary = "Create a function pool"
+request = "CreateFunctionRequest"
+response = "FunctionPool"
+idempotent = true
+
+[[endpoint]]
+name = "list_functions"
+method = "GET"
+path = "/v1/functions"
+tag = "functions"
+summary = "List function pools"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+]
+response = "FunctionListResponse"
+
+[[endpoint]]
+name = "get_function"
+method = "GET"
+path = "/v1/functions/{name}"
+tag = "functions"
+summary = "Get a function pool"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "FunctionPool"
+
+[[endpoint]]
+name = "update_function"
+method = "PATCH"
+path = "/v1/functions/{name}"
+tag = "functions"
+summary = "Update a function pool"
+path_params = [
+  { name = "name", ty = "string" },
+]
+request = "UpdateFunctionRequest"
+response = "FunctionPool"
+
+[[endpoint]]
+name = "delete_function"
+method = "DELETE"
+path = "/v1/functions/{name}"
+tag = "functions"
+summary = "Delete a function pool"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "DeleteResponse"
+
+[[endpoint]]
+name = "rollback_function"
+method = "POST"
+path = "/v1/functions/{name}/rollback"
+tag = "functions"
+summary = "Rollback a function pool to a prior revision"
+path_params = [
+  { name = "name", ty = "string" },
+]
+request = "RollbackFunctionRequest"
+response = "FunctionPool"
+
+[[endpoint]]
+name = "admit_function"
+method = "POST"
+path = "/v1/functions/{name}/admissions"
+tag = "functions"
+summary = "Report queue demand for function admission"
+path_params = [
+  { name = "name", ty = "string" },
+]
+request = "FunctionAdmissionRequest"
+response = "FunctionAdmissionResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Workflows
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "create_workflow"
+method = "POST"
+path = "/v1/workflows"
+tag = "workflows"
+summary = "Create a workflow"
+request = "CreateWorkflowRequest"
+response = "Workflow"
+idempotent = true
+
+[[endpoint]]
+name = "list_workflows"
+method = "GET"
+path = "/v1/workflows"
+tag = "workflows"
+summary = "List workflows"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+]
+response = "WorkflowListResponse"
+
+[[endpoint]]
+name = "get_workflow"
+method = "GET"
+path = "/v1/workflows/{name}"
+tag = "workflows"
+summary = "Get a workflow"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "Workflow"
+
+[[endpoint]]
+name = "update_workflow"
+method = "PATCH"
+path = "/v1/workflows/{name}"
+tag = "workflows"
+summary = "Update a workflow"
+path_params = [
+  { name = "name", ty = "string" },
+]
+request = "UpdateWorkflowRequest"
+response = "Workflow"
+
+[[endpoint]]
+name = "delete_workflow"
+method = "DELETE"
+path = "/v1/workflows/{name}"
+tag = "workflows"
+summary = "Delete a workflow"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "DeleteResponse"
+
+[[endpoint]]
+name = "start_workflow_run"
+method = "POST"
+path = "/v1/workflows/{name}/runs"
+tag = "workflows"
+summary = "Start a workflow run"
+path_params = [
+  { name = "name", ty = "string" },
+]
+request = "StartWorkflowRunRequest"
+response = "WorkflowRun"
+idempotent = true
+
+[[endpoint]]
+name = "list_workflow_runs"
+method = "GET"
+path = "/v1/workflows/{name}/runs"
+tag = "workflows"
+summary = "List workflow runs"
+path_params = [
+  { name = "name", ty = "string" },
+]
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+  { name = "state", ty = "WorkflowRunState" },
+]
+response = "WorkflowRunListResponse"
+
+[[endpoint]]
+name = "get_workflow_run"
+method = "GET"
+path = "/v1/workflows/{name}/runs/{run_id}"
+tag = "workflows"
+summary = "Get a workflow run"
+path_params = [
+  { name = "name", ty = "string" },
+  { name = "run_id", ty = "string" },
+]
+response = "WorkflowRun"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Cron Triggers
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "create_cron_trigger"
+method = "POST"
+path = "/v1/triggers/cron"
+tag = "cron"
+summary = "Create a cron trigger"
+request = "CreateCronTriggerRequest"
+response = "CronTrigger"
+idempotent = true
+
+[[endpoint]]
+name = "list_cron_triggers"
+method = "GET"
+path = "/v1/triggers/cron"
+tag = "cron"
+summary = "List cron triggers"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+]
+response = "CronTriggerListResponse"
+
+[[endpoint]]
+name = "get_cron_trigger"
+method = "GET"
+path = "/v1/triggers/cron/{id}"
+tag = "cron"
+summary = "Get a cron trigger"
+path_params = [
+  { name = "id", ty = "string" },
+]
+response = "CronTrigger"
+
+[[endpoint]]
+name = "update_cron_trigger"
+method = "PATCH"
+path = "/v1/triggers/cron/{id}"
+tag = "cron"
+summary = "Update a cron trigger"
+path_params = [
+  { name = "id", ty = "string" },
+]
+request = "UpdateCronTriggerRequest"
+response = "CronTrigger"
+
+[[endpoint]]
+name = "delete_cron_trigger"
+method = "DELETE"
+path = "/v1/triggers/cron/{id}"
+tag = "cron"
+summary = "Delete a cron trigger"
+path_params = [
+  { name = "id", ty = "string" },
+]
+response = "DeleteResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Image Builds
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "create_image_build_context"
+method = "POST"
+path = "/v1/image-builds/contexts"
+tag = "image-builds"
+summary = "Create an image build context upload slot"
+request = "CreateImageBuildContextRequest"
+response = "ImageBuildContext"
+
+[[endpoint]]
+name = "create_image_build"
+method = "POST"
+path = "/v1/image-builds"
+tag = "image-builds"
+summary = "Start an image build"
+request = "CreateImageBuildRequest"
+response = "ImageBuild"
+idempotent = true
+
+[[endpoint]]
+name = "get_image_build"
+method = "GET"
+path = "/v1/image-builds/{id}"
+tag = "image-builds"
+summary = "Get an image build"
+path_params = [
+  { name = "id", ty = "string" },
+]
+response = "ImageBuild"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Aliases, Ingress, Certs & Service Tokens
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "list_aliases"
+method = "GET"
+path = "/v1/aliases"
+tag = "aliases"
+summary = "List tenant aliases"
+response = "AliasListResponse"
+
+[[endpoint]]
+name = "put_alias"
+method = "PUT"
+path = "/v1/aliases/{alias}"
+tag = "aliases"
+summary = "Create or update an alias"
+path_params = [
+  { name = "alias", ty = "string" },
+]
+request = "PutAliasRequest"
+response = "AliasBinding"
+
+[[endpoint]]
+name = "delete_alias"
+method = "DELETE"
+path = "/v1/aliases/{alias}"
+tag = "aliases"
+summary = "Delete an alias"
+path_params = [
+  { name = "alias", ty = "string" },
+]
+response = "DeleteResponse"
+
+[[endpoint]]
+name = "list_ingress_routes"
+method = "GET"
+path = "/v1/ingress/routes"
+tag = "ingress"
+summary = "List ingress routes"
+response = "IngressRouteListResponse"
+
+[[endpoint]]
+name = "put_ingress_route"
+method = "PUT"
+path = "/v1/ingress/routes/{hostname}"
+tag = "ingress"
+summary = "Create or update an ingress route"
+path_params = [
+  { name = "hostname", ty = "string" },
+]
+request = "PutIngressRouteRequest"
+response = "IngressRoute"
+
+[[endpoint]]
+name = "delete_ingress_route"
+method = "DELETE"
+path = "/v1/ingress/routes/{hostname}"
+tag = "ingress"
+summary = "Delete an ingress route"
+path_params = [
+  { name = "hostname", ty = "string" },
+]
+response = "DeleteResponse"
+
+[[endpoint]]
+name = "list_ingress_certs"
+method = "GET"
+path = "/v1/ingress/certs"
+tag = "ingress"
+summary = "List ingress TLS certificates"
+response = "IngressCertListResponse"
+
+[[endpoint]]
+name = "create_ingress_cert"
+method = "POST"
+path = "/v1/ingress/certs"
+tag = "ingress"
+summary = "Upload an ingress TLS certificate"
+request = "CreateIngressCertRequest"
+response = "IngressCert"
+
+[[endpoint]]
+name = "get_ingress_cert"
+method = "GET"
+path = "/v1/ingress/certs/{id}"
+tag = "ingress"
+summary = "Get an ingress TLS certificate"
+path_params = [
+  { name = "id", ty = "string" },
+]
+response = "IngressCert"
+
+[[endpoint]]
+name = "list_service_tokens"
+method = "GET"
+path = "/v1/service-tokens"
+tag = "tokens"
+summary = "List service tokens"
+response = "ServiceTokenListResponse"
+
+[[endpoint]]
+name = "create_service_token"
+method = "POST"
+path = "/v1/service-tokens"
+tag = "tokens"
+summary = "Create a service token"
+request = "CreateServiceTokenRequest"
+response = "IssuedServiceToken"
+
+[[endpoint]]
+name = "delete_service_token"
+method = "DELETE"
+path = "/v1/service-tokens/{id}"
+tag = "tokens"
+summary = "Revoke a service token"
+path_params = [
+  { name = "id", ty = "string" },
+]
+response = "DeleteResponse"

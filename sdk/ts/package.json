@@ -1,0 +1,18 @@
+{
+  "name": "@rvisor/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript SDK for the rvisor sandbox and control-plane API",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./generated": "./src/generated.ts"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "dependencies": {}
+}
