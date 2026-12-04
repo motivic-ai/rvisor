@@ -2,12 +2,10 @@
 //!
 //! Run in release mode for accurate numbers:
 //! ```sh
-//! cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-blob --bench format_bench
 //! ```
 //!
-//! Marked `#[ignore]` so default `cargo test --workspace` stays fast. Under `debug_assertions`,
-//! buffer sizes and iteration counts scale down so `cargo xtask test rvisor-blob` (`--include-ignored`)
-//! verifies all benchmark paths cleanly in < 1 second without bitrot.
+//! Pass an optional case substring argument (e.g. `hashing`, `lz4`, `blob_cap`, `codecs`) to run a subset.
 
 #![forbid(unsafe_code)]
 
@@ -142,8 +140,6 @@ fn rotary_hash_many_on(backend: &str, chunks: &[&[u8]], out: &mut [[u8; 32]]) {
     with_safe_stack(|| rotary_sha256::hash_many_on(backend, chunks, out));
 }
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1`"]
 fn bench_hashing_rotary_vs_sha2() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -668,8 +664,6 @@ fn summarize_gibs(mut vals: Vec<f64>) -> (f64, f64, f64) {
     (vals[vals.len() / 2], vals[0], vals[vals.len() - 1])
 }
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1`"]
 fn bench_per_leaf_lz4_framing() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -736,8 +730,6 @@ fn bench_per_leaf_lz4_framing() {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1`"]
 fn bench_blob_cap_local_dir_and_fetch_unit() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -899,8 +891,6 @@ fn bench_blob_cap_local_dir_and_fetch_unit() {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1`"]
 fn bench_leaf_codec_candidates() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -1110,6 +1100,28 @@ fn bench_leaf_codec_candidates() {
                     dec_max
                 );
             }
+        }
+    }
+}
+
+fn main() {
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let cases: [(&str, fn()); 4] = [
+        ("bench_hashing_rotary_vs_sha2", bench_hashing_rotary_vs_sha2),
+        ("bench_per_leaf_lz4_framing", bench_per_leaf_lz4_framing),
+        (
+            "bench_blob_cap_local_dir_and_fetch_unit",
+            bench_blob_cap_local_dir_and_fetch_unit,
+        ),
+        ("bench_leaf_codec_candidates", bench_leaf_codec_candidates),
+    ];
+
+    for (name, func) in cases {
+        if filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())) {
+            func();
         }
     }
 }

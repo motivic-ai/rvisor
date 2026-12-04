@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+mock-s3 = []
+
 [dependencies]
 libc = { workspace = true }
 lz4_flex = { workspace = true }
@@ -18,8 +21,13 @@ sha2 = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]
+rvisor-blob = { workspace = true, features = ["mock-s3"] }
 snap = { workspace = true }
 zstd = { workspace = true }
+
+[[bench]]
+name = "format_bench"
+harness = false
 
 [[bench]]
 name = "http_keepalive"
