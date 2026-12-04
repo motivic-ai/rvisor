@@ -26,10 +26,10 @@ mod mtls;
 mod tests;
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -61,9 +61,6 @@ pub use self::http_status::MAX_HTTP_BODY_BYTES;
 pub use self::metrics::{
     DaemonStatusSnapshot, RegionBlackoutStatusSnapshot, RolloutStatusSnapshot,
 };
-
-/// Atomic counter for unique temporary file names during atomic addr-file writes.
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Live handle to a running `rvisor-infra-autoscaler` daemon instance.
 ///
@@ -433,14 +430,5 @@ fn write_addr_file_atomic(path: &Path, addr: SocketAddr) -> io::Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("addr");
-    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-    let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        writeln!(f, "{addr}")?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)
+    rvisor_common::fs::write_addr_file(path, addr)
 }

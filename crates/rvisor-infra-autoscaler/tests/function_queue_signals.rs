@@ -4,12 +4,9 @@
 //! into [`PoolLoad::Function`], [`PoolSignals`], and [`PoolAutoscaler`].
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,42 +24,23 @@ use rvisor_infra_data::{
 };
 use rvisor_protocol::{HostArch, ShapeClassId};
 
-struct TempDirGuard {
-    path: PathBuf,
-}
+use tempfile::TempDir;
 
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-autoscaler-queue-test-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self { path: dir }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(tag: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-autoscaler-queue-test-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct TestDataServer {
-    _tmp: TempDirGuard,
+    _tmp: TempDir,
     handle: DataServerHandle,
 }
 
 impl TestDataServer {
     fn start(tag: &str) -> Self {
-        let tmp = TempDirGuard::new(tag);
+        let tmp = temp_dir(tag);
         let log = Arc::new(
             LocalWalDataLog::open(tmp.path().join("wal"), DurabilityMode::WalBuffered)
                 .expect("open wal"),
