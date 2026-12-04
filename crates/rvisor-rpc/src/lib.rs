@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Production shared-tier multiplexed binary RPC transport (`rvisor-rpc` / `RVRP`)
-//! and single-source schema code generator for `rvisor` (Issue #98).
+//! and single-source schema code generator for `rvisor`.
 //!
 //! # Unified Framing (`RVRP` + `RVDT`)
 //!
@@ -26,7 +26,7 @@
 //!   frame (16-byte header) = 32 bytes framing round-trip, with `FLAG_DURABLE` and
 //!   `FLAG_STALE_OK` carried directly in the 1-byte header flags field.
 //! - **Versioning:** connect-time `HELLO` negotiates `[MIN_PROTOCOL_VERSION, CURRENT_PROTOCOL_VERSION]`
-//!   (`N` and `N - 1`), and schema envelopes carry a `u32` length prefix so older decoders
+//!   (v2-only pre-1.0), and schema envelopes carry a `u32` length prefix so older decoders
 //!   skip unknown trailing fields cleanly.
 
 pub mod codegen;

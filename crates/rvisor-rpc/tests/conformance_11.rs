@@ -291,13 +291,15 @@ fn run_rust_11_properties(use_tls: bool) {
     assert_eq!(still_ok.name, "alpine-primary");
     drop(big_client);
 
-    // --- P10: HELLO version negotiation (N, N-1, incompatible) + forward-compat envelope ---
+    // --- P10: HELLO v2-only version negotiation (reject v1 & incompatible) + forward-compat envelope ---
     let mut v1_cfg = mk_client_cfg();
     v1_cfg.min_version = 1;
     v1_cfg.max_version = 1;
-    let v1_conn = ClientConn::connect(server.addr(), v1_cfg).expect("connect v1");
-    assert_eq!(v1_conn.negotiated_version(), 1);
-    drop(v1_conn);
+    let v1_err = match ClientConn::connect(server.addr(), v1_cfg) {
+        Ok(_) => panic!("v1-only version range [1, 1] must be rejected on v2-only server"),
+        Err(e) => e,
+    };
+    assert_eq!(v1_err.code, StatusCode::InvalidArgument);
 
     let mut bad_v_cfg = mk_client_cfg();
     bad_v_cfg.min_version = 9;
@@ -669,9 +671,12 @@ with make_conn(enforce_client_max_send=False) as bconn:
         assert e.code == rt.StatusCode.RESOURCE_EXHAUSTED, e
     assert bconn.ping() < 2.0
 
-# P10: N-1 version negotiation & incompatible rejection
-with make_conn(min_version=1, max_version=1) as v1c:
-    assert v1c.negotiated_version == 1
+# P10: v2-only version negotiation (v1 & incompatible ranges rejected)
+try:
+    make_conn(min_version=1, max_version=1)
+    raise AssertionError("expected v1 rejection on v2-only server")
+except rt.RvrpError as e:
+    assert e.code == rt.StatusCode.INVALID_ARGUMENT, e
 try:
     make_conn(min_version=9, max_version=10)
     raise AssertionError("expected version mismatch rejection")

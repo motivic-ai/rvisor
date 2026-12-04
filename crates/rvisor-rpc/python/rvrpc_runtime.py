@@ -27,7 +27,7 @@ HEADER_STRUCT = struct.Struct("<BBHIII")
 HELLO_STRUCT = struct.Struct("<4sHHIII")
 
 CURRENT_PROTOCOL_VERSION = 2
-MIN_PROTOCOL_VERSION = 1
+MIN_PROTOCOL_VERSION = 2
 
 MAX_HARD_FRAME_PAYLOAD = 16 * 1024 * 1024
 DEFAULT_MAX_MSG_BYTES = 1024 * 1024
@@ -125,18 +125,33 @@ class RvrpError(Exception):
 def validate_frame_header(
     ftype: int, flags: int, sid: int, plen: int, max_payload: int
 ) -> Optional[str]:
-    """Mirror `FrameHeader::validate` in `wire.rs`; returns error message or `None`."""
+    """Mirror `FrameHeader::validate` in `wire/frame.rs`; returns error message or `None`."""
     if flags & (~KNOWN_FLAGS_MASK & 0xFF):
         return f"unknown frame flags 0x{flags & (~KNOWN_FLAGS_MASK & 0xFF):02x}"
     cap = min(max_payload, MAX_HARD_FRAME_PAYLOAD)
     if plen > cap:
         return f"frame payload_len {plen} exceeds cap {cap}"
-    if ftype in (FRAME_HELLO, FRAME_PING, FRAME_GOAWAY):
+    if ftype == FRAME_HELLO:
         if sid != 0:
             return f"connection frame type {ftype} must use stream_id=0, got {sid}"
-    elif ftype in (FRAME_OPEN, FRAME_DATA, FRAME_END_STREAM, FRAME_CANCEL):
+        if plen != HELLO_STRUCT.size:
+            return f"HELLO frame must have payload_len={HELLO_STRUCT.size}, got {plen}"
+    elif ftype == FRAME_PING:
+        if sid != 0:
+            return f"connection frame type {ftype} must use stream_id=0, got {sid}"
+        if plen != 0:
+            return f"PING frame must have payload_len=0, got {plen}"
+    elif ftype == FRAME_GOAWAY:
+        if sid != 0:
+            return f"connection frame type {ftype} must use stream_id=0, got {sid}"
+    elif ftype in (FRAME_OPEN, FRAME_DATA, FRAME_END_STREAM):
         if sid == 0:
             return f"stream frame type {ftype} must use non-zero stream_id"
+    elif ftype == FRAME_CANCEL:
+        if sid == 0:
+            return f"stream frame type {ftype} must use non-zero stream_id"
+        if plen != 0:
+            return f"CANCEL frame must have payload_len=0, got {plen}"
     elif ftype == FRAME_WINDOW_UPDATE:
         if plen != 0:
             return "WINDOW_UPDATE frame must have payload_len=0"
@@ -192,8 +207,8 @@ def decode_end_stream_payload(flags: int, payload: bytes) -> Tuple[str, bytes]:
         off += msg_len
         (det_len,) = struct.unpack_from("<I", payload, off)
         off += 4
-        if off + det_len > len(payload):
-            return (msg, payload[off:])
+        if off + det_len != len(payload):
+            return ("invalid END_STREAM details length (truncated or trailing bytes)", b"")
         return (msg, payload[off : off + det_len])
     return (payload.decode("utf-8", errors="replace"), b"")
 
@@ -530,9 +545,10 @@ class RvrpClientConn:
                         if self.negotiated_version is not None:
                             fail_msg = "duplicate HELLO(ACK) from server"
                             break
-                        if len(payload) < HELLO_STRUCT.size:
+                        if len(payload) != HELLO_STRUCT.size:
                             self._handshake_err = RvrpError(
-                                StatusCode.INVALID_ARGUMENT, "short HELLO ACK"
+                                StatusCode.INVALID_ARGUMENT,
+                                f"invalid HELLO ACK length {len(payload)} != {HELLO_STRUCT.size}",
                             )
                             self._cond.notify_all()
                             continue
@@ -546,6 +562,7 @@ class RvrpClientConn:
                         elif (
                             minv == 0
                             or minv != maxv
+                            or maxv < MIN_PROTOCOL_VERSION
                             or maxv < self._offered_min_version
                             or maxv > self._offered_max_version
                         ):
