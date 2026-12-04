@@ -347,36 +347,56 @@ impl LocationLookup for InMemoryLocationDirectory {
 struct CachedLocation {
     entry: LocationEntry,
     expires_at_ms: u64,
+    seq: u64,
 }
 
 /// Per-switch location cache with monotonic `PlacementEpoch` enforcement,
-/// immediate eviction on worker departure (`on_worker_departed`), and a
-/// configurable TTL backstop.
+/// immediate eviction on worker departure (`on_worker_departed`), a
+/// configurable TTL backstop, and a hard cap on live entries.
 ///
 /// An expired entry is the same as no entry, for every method. Expired entries are dropped by
-/// a sweep, which runs when the number of entries stored reaches a mark; the mark is then set
-/// to twice what the sweep kept, [`LocationCache::SWEEP_FLOOR`] at least. So what is stored
-/// never exceeds twice the entries that were unexpired at the last sweep (or the floor). That
-/// is not a bound in terms of what is unexpired now: after a burst, the burst's entries stay
-/// once expired until the number stored reaches the mark the burst left, which traffic to a
-/// few destinations never does.
+/// a sweep, which runs when the number of entries stored reaches a mark or exceeds
+/// `max_entries`; the mark is then set to twice what the sweep kept, [`LocationCache::SWEEP_FLOOR`]
+/// at least (clamped to `max_entries + 1`). If live non-expired entries still exceed
+/// `max_entries` after sweeping expired entries, the oldest entries (by expiry then insertion
+/// order) are evicted so memory stays strictly bounded.
 pub struct LocationCache {
     entries: HashMap<JobId, CachedLocation>,
     ttl_ms: u64,
     sweep_at: usize,
+    max_entries: usize,
+    next_seq: u64,
 }
 
 impl LocationCache {
     /// Stored entries below which no sweep for expired ones runs.
     pub const SWEEP_FLOOR: usize = 1024;
 
-    /// Create a cache with the given TTL backstop in milliseconds.
+    /// Default hard upper bound on live entries retained in the cache.
+    pub const DEFAULT_MAX_ENTRIES: usize = 65_536;
+
+    /// Create a cache with the given TTL backstop in milliseconds and
+    /// [`Self::DEFAULT_MAX_ENTRIES`] capacity.
     pub fn new(ttl_ms: u64) -> Self {
         Self {
             entries: HashMap::new(),
             ttl_ms,
             sweep_at: Self::SWEEP_FLOOR,
+            max_entries: Self::DEFAULT_MAX_ENTRIES,
+            next_seq: 0,
         }
+    }
+
+    /// Configure the hard upper bound on live entries (clamped to at least 1).
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries.max(1);
+        self.sweep_at = self.sweep_at.min(self.max_entries.saturating_add(1));
+        self
+    }
+
+    /// Return the configured hard upper bound on live entries.
+    pub const fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     /// Look up a fresh (non-expired) cached location entry.
@@ -419,16 +439,50 @@ impl LocationCache {
             return false;
         }
         let ttl = remaining_ttl_ms.min(self.ttl_ms);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
         self.entries.insert(
             entry.job_id,
             CachedLocation {
                 entry,
                 expires_at_ms: now_ms.saturating_add(ttl),
+                seq,
             },
         );
-        if self.entries.len() >= self.sweep_at {
+        if self.entries.len() >= self.sweep_at || self.entries.len() > self.max_entries {
             self.entries.retain(|_, c| now_ms < c.expires_at_ms);
-            self.sweep_at = (self.entries.len() * 2).max(Self::SWEEP_FLOOR);
+            if self.entries.len() > self.max_entries {
+                let excess = self.entries.len() - self.max_entries;
+                let batch = if self.max_entries >= 32 {
+                    excess.max(self.max_entries / 16)
+                } else {
+                    excess
+                };
+                let to_evict = batch.min(self.entries.len().saturating_sub(1));
+                if to_evict > 0 {
+                    let mut candidates: Vec<(JobId, u64, u64)> = self
+                        .entries
+                        .iter()
+                        .filter(|&(id, _)| *id != entry.job_id)
+                        .map(|(&id, c)| (id, c.expires_at_ms, c.seq))
+                        .collect();
+                    let evict_count = to_evict.min(candidates.len());
+                    if evict_count > 0 {
+                        if evict_count < candidates.len() {
+                            candidates
+                                .select_nth_unstable_by_key(evict_count - 1, |&(_, exp, seq)| {
+                                    (exp, seq)
+                                });
+                        }
+                        for &(id, _, _) in &candidates[..evict_count] {
+                            self.entries.remove(&id);
+                        }
+                    }
+                }
+            }
+            self.sweep_at = (self.entries.len() * 2)
+                .max(Self::SWEEP_FLOOR)
+                .min(self.max_entries.saturating_add(1));
         }
         true
     }
@@ -478,6 +532,8 @@ impl LocationCache {
         existing.entry.region_id = new_region_id;
         existing.entry.epoch = new_epoch;
         existing.expires_at_ms = now_ms.saturating_add(self.ttl_ms);
+        existing.seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
         true
     }
 
@@ -682,6 +738,43 @@ mod tests {
         }
         assert_eq!(cache.len() as u64, 2 * n);
         assert!(cache.get(JobId::new(1, 0), 10_005).is_none());
+    }
+
+    #[test]
+    fn live_entries_are_bounded_by_max_entries() {
+        // Small cap: exact eviction of oldest entries while preserving the newest.
+        let mut small = LocationCache::new(60_000).with_max_entries(8);
+        assert_eq!(small.max_entries(), 8);
+        for i in 0..20u64 {
+            assert!(small.upsert(entry_at(JobId::new(1, i), 10, 1), 100));
+            assert!(
+                small.len() <= 8,
+                "cache exceeded small cap at i={i}: {}",
+                small.len()
+            );
+        }
+        assert_eq!(small.len(), 8);
+        assert!(small.get(JobId::new(1, 0), 100).is_none());
+        assert!(small.get(JobId::new(1, 19), 100).is_some());
+
+        // Larger cap: batch eviction keeps sustained live floods strictly bounded.
+        let cap = 128usize;
+        let mut cache = LocationCache::new(60_000).with_max_entries(cap);
+        for i in 0..(cap as u64 * 4) {
+            assert!(cache.upsert(entry_at(JobId::new(2, i), 10, 1), 1_000));
+            assert!(
+                cache.len() <= cap,
+                "cache exceeded cap at i={i}: {}",
+                cache.len()
+            );
+        }
+        // Most recent entry is always retained; oldest entries were evicted.
+        assert!(cache.get(JobId::new(2, 0), 1_000).is_none());
+        assert!(
+            cache
+                .get(JobId::new(2, cap as u64 * 4 - 1), 1_000)
+                .is_some()
+        );
     }
 
     #[test]
