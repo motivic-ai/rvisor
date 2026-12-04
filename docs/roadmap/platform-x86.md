@@ -46,7 +46,7 @@ Last updated at `origin/main` = `495cac7c5` (2026-12-04). Earlier warden scorebo
 Roadmap items 1a–1e from 1 December and all immediate post-pause obligations (`#2542`, `#2530` adoption, `#2561` / `#1971` lazy arms & quiet `files-2000000` sittings, `#2057` `mapped_ahead` `256K` + run counts, and `#1483` asks 2 & 5) have landed. Remaining work in priority order:
 
 1. **Remaining Vivid V0 items & follow-ups:**
-   - **x86-64 guest power-off (`docs/designs/vivid-machine.md` section 7, `#2666`):** Awaiting orchestrator decision on `#2666` (minimal `HW_REDUCED_ACPI` vs PV I/O port vs agent channel), then implement and un-ignore `guest_reset_and_power_off_are_reported_distinctly` in `tests/acceptance_v0.rs`.
+   - **x86-64 guest power-off (`docs/designs/vivid-machine.md` section 7, `#2666`):** Owner approved Option 1 (`HW_REDUCED_ACPI`: minimal `RSDP`/`XSDT`/`FADT` with `SLEEP_CONTROL_REG` + `_S5_` `DSDT`); implement, measure/record `CONFIG_ACPI` boot-time delta in `BENCHMARKS.md`, and un-ignore `guest_reset_and_power_off_are_reported_distinctly` in `tests/acceptance_v0.rs`.
    - **Firecracker comparison benchmark** in `crates/rvisor-vivid/benches/` (and paired end-to-end benchmark with devex once a Vivid job runs end-to-end, `#1363`).
    - **Follow-ups from earlier threads:** PMU CPUID policy and machine-check MSRs (`#1481`), and hosted Intel CI boot diagnosis once devex runs `platform-x86/boot-diag-hv` (`#1938`).
 2. **Extended FP state (`#1382`):** Kernel PR `#2761` carries extended FP/XSAVE state across task tables, `fork`, and snapshots with end-to-end AVX/AVX-512 verification; verify and close `#1382` once `#2761` lands.
@@ -75,6 +75,7 @@ Roadmap items 1a–1e from 1 December and all immediate post-pause obligations (
 - **x86-64 `SeccompTrapPlatform` thread, fork, and hot-path model (PRs #323, #503, #576, #1037, #1127, #1177):** One stub thread per running vCPU cloned by Thread 0, stacked MM + vCPU filters (standalone vCPU filter on parallel slot-0 boot), consolidated single `rw_shm_fd`, fd-cached extent maps, uncached `MapSource::Device`, `/proc`-free parallel slot-0 spawn, bounded non-blocking `DyingStubs` reap sweep, no pre-warmed idle stub pool, and sharded `spaces`/`vcpus` + atomic `kick`/`vcpu.inner` fast paths + zero-copy volatile `UserRegs` SHM handoff. Settled by `fork_cost`, `trap_cost`, `systrap_mt`, and `device_map` in `BENCHMARKS.md`.
 - **Live stub descriptor handover uses zero-extra-thread MM-thread `FUTEX_WAIT` + `recvfrom(MSG_PEEK)` lifeline and 5-FD `SCM_RIGHTS` transfer (PR #1153, `live_handover` bench, #953):** Settled by `BENCHMARKS.md`: zero spawn/teardown penalty, `14 KiB` stub PSS, `0.183% core`/100 idle spaces at `lifeline = 1000 ms`, and `185.7 µs` (1 vCPU) / `318.4 µs` (4 vCPUs) live cutover.
 - **Per-thread identity for syscall-site patching is the `%gs` base, validated, with fallback to the trap path (PR #350):** Reopen if Linux grows a per-thread user-readable register.
+- **x86-64 Vivid guest power-off uses minimal `HW_REDUCED_ACPI` (`#2666`, owner decision 2026-12-04):** Minimal `RSDP`/`XSDT`/`FADT` with `SLEEP_CONTROL_REG` + `_S5_` `DSDT` so stock Linux `poweroff` / `reboot(LINUX_REBOOT_CMD_POWER_OFF)` cleanly reports `MachineExit::PowerOff` distinct from `MachineExit::Reset`, with `CONFIG_ACPI` boot-time delta measured in `crates/rvisor-vivid/BENCHMARKS.md`.
 - **x86-64 `PtracePlatform` uses lazy, ref-counted, restore-on-drop tracer/vCPU/MM co-pinning (PRs #1280, #1300) and a default 1-stub fresh-stub pool (`DEFAULT_STUB_POOL_SIZE = 1`, PR #2795 `5773fb5ac`):** Co-pinning settled by 3-round interleaved A/B in `BENCHMARKS.md` (`SYS_getpid` mean `18.48 -> 8.23 µs` [`2.25×`], p99 `51.56 -> 13.90 µs` [`3.71×`], `fault+map+resume` p50 `105.13 -> 24.57 µs` [`4.28×`]). Pool size `1` settled by 3-run `fork_cost` at `8ff0bad66` (`new_address_space` p50 `109.2 -> 2.2 µs` back-to-back / `125.9 -> 2.4 µs` paused; whole life cycle `-83.8 µs` / `-135.6 µs`; `6 kB` PSS idle; `pool=2` and `pool=4` slower in paused mode).
 - **x86-64 `KvmPlatform` Ring-0 `iretq` fast path after exceptions + fork-safe TLS-cached `gettid`, keeping the 4-byte `#PF` IDT stub (PR #2739 `2718e75c9`):** Reuses the existing Ring-0 `pop rax; iretq` / `mov cr3` stub to skip `KVM_SYNC_X86_SREGS` on demand and COW faults (`-180 ns` on `#PF -> map -> resume`, `-110 ns` on `SYS_getpid` via cached `gettid`). A follow-up Ring-0 `#PF` scratch stub skipping `ioctl_get_sregs()` measured `+40 to +100 ns` slower on nested AMD SVM (where `KVM_GET_SREGS` reads the in-RAM VMCB) and was rejected under the Core Engineering Rule.
 
@@ -134,9 +135,11 @@ Roadmap items 1a–1e from 1 December and all immediate post-pause obligations (
 - **kernel (`#1382`, `#1483`):** Merging `#2761` (extended FP/XSAVE state in task tables, `fork`, and snapshots); `[contract]` proposal for batched `protect` (`#1483` ask 3).
 - **storage (`#1788`):** Prefetch scheduling overlap on Vivid restore.
 - **control (`#2156`):** Advertising the Vivid machine view and matching at placement.
-- **orchestrator (`#2666`, `#261`):** Vivid x86-64 guest power-off mechanism (`#2666`); bare-metal x86-64 KVM host when available (`#261`).
+- **orchestrator (`#261`):** Bare-metal x86-64 KVM host when available.
 
 ### Answered or done recently
+
+- **Closed `#2666` (Vivid x86-64 guest power-off):** Orchestrator approved Option 1 (`HW_REDUCED_ACPI` with `CONFIG_ACPI` boot-time measurement).
 
 - **Closed `#2561` (Vivid full-tree root layouts & lazy fetch):** Landed `--arms` + `LazyJobDisk` arms (`#2653` `029bc31a0`), quiet `files-2000000` ext4 + loopback XFS `enumerate`/`verify` sittings (`#2720` `f2dd99f27`), and storage's paired fetch-policy sittings (`#2796`).
 - **Closed `#2542` (Vivid monitor control-socket send budget):** Landed `#2651` (`eef9485ea`, kernel signed off, orchestrator queued via `#2710`).
