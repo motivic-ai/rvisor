@@ -106,6 +106,13 @@ pub struct ApiSingleJobTarget {
     pub endpoint: Option<SocketAddr>,
 }
 
+/// Target sandbox for transparent edge-side `auto_resume` wake-up on a paused job tunnel.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct AutoResumeTarget {
+    pub job_id: JobId,
+    pub tenant_id: TenantId,
+}
+
 /// Target payload when `"target": { "kind": "replica_pool", ... }`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApiReplicaPoolTarget {
@@ -116,6 +123,11 @@ pub struct ApiReplicaPoolTarget {
     pub drain_timeout_ms: u64,
     pub hold_timeout_ms: Option<u64>,
     pub max_held: Option<u32>,
+    /// Optional owning sandbox [`JobId`] for single-sandbox job tunnels (used with `auto_resume`).
+    pub owner_job_id: Option<JobId>,
+    /// Whether the edge should transparently wake a paused owning sandbox via
+    /// `POST /v1/sandboxes/<owner_job_id>/resume` when zero ready replicas are present.
+    pub auto_resume: bool,
     pub replicas: Vec<ApiReplicaEntry>,
 }
 

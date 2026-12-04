@@ -197,6 +197,23 @@ pub(super) fn parse_ingress_lookup(
                 })?),
                 None => None,
             };
+            let owner_job_id_raw = match optional_str(target_obj, "owner_job_id")? {
+                Some(raw) => Some(raw),
+                None => match optional_str(target_obj, "resume_job_id")? {
+                    Some(raw) => Some(raw),
+                    None => optional_str(obj, "owner_job_id")?,
+                },
+            };
+            let owner_job_id = match owner_job_id_raw {
+                Some(raw) => Some(parse_job_id(raw)?),
+                None => None,
+            };
+            let auto_resume = optional_bool(target_obj, "auto_resume")?.unwrap_or(false);
+            if auto_resume && owner_job_id.is_none() {
+                return Err(ApiClientError::InvalidResponse(
+                    "`auto_resume` requires `owner_job_id`".into(),
+                ));
+            }
 
             let replicas_arr = common_json::req_array(target_obj, "replicas")
                 .map_err(|e| ApiClientError::InvalidResponse(e.to_string()))?;
@@ -241,6 +258,8 @@ pub(super) fn parse_ingress_lookup(
                 drain_timeout_ms,
                 hold_timeout_ms,
                 max_held,
+                owner_job_id,
+                auto_resume,
                 replicas,
             })
         }

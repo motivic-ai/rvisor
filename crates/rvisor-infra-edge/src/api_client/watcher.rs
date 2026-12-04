@@ -1,12 +1,18 @@
 use std::collections::HashMap;
 use std::net::{Shutdown, TcpStream};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use rvisor_protocol::JobId;
 
 use crate::proxy_tier::{
     IngressDirectory, IngressResolveError, ReplicaWakeup, ScaleFromZeroCoordinator, WakeDemand,
     WakeupError,
+};
+
+use super::auto_resume::{
+    build_sandbox_resume_body, parse_sandbox_resume_response, sandbox_resume_path,
 };
 
 use super::codec::json;
@@ -703,13 +709,16 @@ pub(crate) fn parse_wakeup_response(
 }
 
 /// [`ReplicaWakeup`] implementation posting non-blocking `POST /v1/internal/ingress/wakeup`
-/// (`"wait": false`) and watching the paired [`DirectoryVersionWatcher`] so held requests are
-/// woken as soon as a ready replica appears in the directory.
+/// (`"wait": false`) for replica-pool services — or `POST /v1/sandboxes/<job_id>/resume?wait=false`
+/// for single-sandbox `auto_resume` job tunnels — and watching the paired
+/// [`DirectoryVersionWatcher`] so held requests are woken as soon as a ready replica appears in
+/// the directory.
 pub struct ApiReplicaWakeup {
     config: ApiClientConfig,
     client: HttpApiClient,
     directory: Arc<ApiIngressDirectory>,
     watcher: Arc<DirectoryVersionWatcher>,
+    auto_resume_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl ApiReplicaWakeup {
@@ -732,7 +741,19 @@ impl ApiReplicaWakeup {
             client,
             directory,
             watcher,
+            auto_resume_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn auto_resume_lock(&self, service_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.auto_resume_locks.lock().unwrap();
+        if let Some(existing) = locks.get(service_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(service_id.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     pub fn watcher(&self) -> &Arc<DirectoryVersionWatcher> {
@@ -782,10 +803,44 @@ impl ApiReplicaWakeup {
 
         parse_wakeup_response(&resp, &self.directory)
     }
+
+    /// Post a non-blocking `POST /v1/sandboxes/{job_id}/resume?wait=false` (`{"wait":false}`)
+    /// to wake a paused sandbox backing an `auto_resume` job tunnel.
+    pub fn resume_sandbox(&self, job_id: JobId) -> Result<(), ApiClientError> {
+        let path = sandbox_resume_path(job_id);
+        let body = build_sandbox_resume_body();
+        let resp = self.client.request(
+            "POST",
+            &path,
+            Some(body.as_bytes()),
+            self.config.bearer_token.as_deref(),
+            self.config.io_timeout,
+        )?;
+        parse_sandbox_resume_response(&resp, &self.directory)
+    }
 }
 
 impl ReplicaWakeup for ApiReplicaWakeup {
     fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
+        if let Some(target) = self.directory.auto_resume_target(service_id) {
+            let svc_lock = self.auto_resume_lock(service_id);
+            {
+                let _guard = svc_lock.lock().unwrap();
+                if service_has_ready_replica(&self.directory, service_id) {
+                    return Ok(());
+                }
+                if self.watcher.is_watching(service_id) {
+                    self.watcher.watch(service_id, Instant::now() + demand.wait);
+                    return Ok(());
+                }
+                self.resume_sandbox(target.job_id)
+                    .map_err(|e| WakeupError(e.to_string()))?;
+                self.watcher.watch(service_id, Instant::now() + demand.wait);
+            }
+            self.watcher.refresh_service(service_id);
+            return Ok(());
+        }
+
         let _ = self
             .wakeup_service(service_id, demand)
             .map_err(|e| WakeupError(e.to_string()))?;
