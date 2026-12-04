@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, kill_process_group, pidfd_open};
 use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult};
 
@@ -22,10 +23,10 @@ const READ_BATCH: usize = 16 * 1024;
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(50);
 const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 
-const ERRNO_EIO: i32 = -5;
-const ERRNO_E2BIG: i32 = -7;
-const ERRNO_EINVAL: i32 = -22;
-const ERRNO_ETIMEDOUT: i32 = -110;
+const ERRNO_EIO: i32 = -Errno::IO.raw_os_error();
+const ERRNO_E2BIG: i32 = -Errno::TOOBIG.raw_os_error();
+const ERRNO_EINVAL: i32 = -Errno::INVAL.raw_os_error();
+const ERRNO_ETIMEDOUT: i32 = -Errno::TIMEDOUT.raw_os_error();
 
 /// Tracks active execs so session shutdown can cancel and kill every running command.
 pub(super) struct ActiveExecs(Mutex<(bool, Vec<Arc<ExecControl>>)>);
@@ -378,7 +379,7 @@ fn poll_fds(
             stdout: stdout_idx.is_some_and(|i| !fds[i].revents().is_empty()),
             stderr: stderr_idx.is_some_and(|i| !fds[i].revents().is_empty()),
         })),
-        Err(rustix::io::Errno::INTR) => Ok(None),
+        Err(Errno::INTR) => Ok(None),
         Err(err) => Err(io::Error::from(err)),
     }
 }
@@ -434,7 +435,6 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::Path;
 
-    use rustix::io::Errno;
     use rustix::process::test_kill_process;
 
     use super::*;

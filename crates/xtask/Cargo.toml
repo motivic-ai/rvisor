@@ -7,8 +7,5 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
-[dependencies]
-
-
 [lints]
 workspace = true
