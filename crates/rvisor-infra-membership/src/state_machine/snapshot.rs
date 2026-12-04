@@ -14,7 +14,7 @@ use crate::types::{DepartureReason, MAX_LEASE_DURATION_MS, WorkerStatus};
 use super::{LocalLeaseDeadline, MembershipStateMachine};
 
 /// Binary magic prefix for serialized membership snapshots (`"RVMS"`).
-pub const SNAPSHOT_MAGIC: [u8; 4] = *b"RVMS";
+pub const SNAPSHOT_MAGIC: [u8; 4] = rvisor_protocol::magic::MEMBERSHIP_SNAPSHOT_MAGIC;
 
 /// Current membership snapshot schema version.
 ///

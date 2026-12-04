@@ -14,7 +14,7 @@ use crate::error::MembershipError;
 use super::codec::MembershipMessage;
 
 /// 4-byte frame magic identifying membership RPC frames (`"RVMB"`).
-pub const MEMBERSHIP_FRAME_MAGIC: [u8; 4] = *b"RVMB";
+pub const MEMBERSHIP_FRAME_MAGIC: [u8; 4] = rvisor_protocol::magic::MEMBERSHIP_FRAME_MAGIC;
 
 /// Current `"RVMB"` wire protocol version.
 ///
