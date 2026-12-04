@@ -1,13 +1,13 @@
-//! NVIDIA RM and UVM ioctl sequences, built from the `rvisor-warden-gpu` ABI tables.
+//! NVIDIA RM and UVM ioctl sequences, built from local self-contained ABI definitions.
 //!
 //! The sequences follow what gVisor's nvproxy forwards and what tinygrad's NV backend
 //! issues against `/dev/nvidiactl`, `/dev/nvidia#` and `/dev/nvidia-uvm`.
 
 use std::mem::offset_of;
 
-use rvisor_warden_gpu::abi::constants as c;
-use rvisor_warden_gpu::abi::structs as s;
-use rvisor_warden_gpu::abi::{ClassId, DriverAbi, DriverVersion, IoctlKind, NvHandle, NvP64};
+use crate::abi::constants as c;
+use crate::abi::structs as s;
+use crate::abi::{ClassId, DriverAbi, DriverVersion, IoctlKind, NvHandle, NvP64};
 
 use crate::issuer::{Direct, Issuer, Nested};
 use crate::share::{MapChild, MapReq, share_mapping};
@@ -82,7 +82,7 @@ pub fn resolve_abi(
     v: DriverVersion,
     profile_override: Option<DriverVersion>,
 ) -> Result<(DriverAbi, String), String> {
-    let pick = |p: DriverVersion| DriverAbi::for_version(p, true).map_err(|e| e.to_string());
+    let pick = |p: DriverVersion| DriverAbi::for_version(p, true);
     if let Some(p) = profile_override {
         return Ok((
             pick(p)?,
@@ -172,7 +172,7 @@ pub fn rm_alloc(
     let op = format!("RM_ALLOC class={:#x}", class.raw());
     let req = nv_iowr(c::NV_ESC_RM_ALLOC, s::Nvos21Parameters::SIZE);
     call(io, &op, ctl, req, &mut b, nested)?;
-    let out = s::Nvos21Parameters::from_bytes(&b).map_err(|e| e.to_string())?;
+    let out = s::Nvos21Parameters::from_bytes(&b)?;
     check(&op, out.status)?;
     Ok(out.h_object_new.0)
 }
@@ -228,12 +228,7 @@ fn rm_free_client(io: &dyn Issuer, ctl: i32, root: u32) -> Result<(), String> {
     .to_bytes();
     let req = nv_iowr(c::NV_ESC_RM_FREE, s::Nvos00Parameters::SIZE);
     call(io, "RM_FREE", ctl, req, &mut b, None)?;
-    check(
-        "RM_FREE",
-        s::Nvos00Parameters::from_bytes(&b)
-            .map_err(|e| e.to_string())?
-            .status,
-    )
+    check("RM_FREE", s::Nvos00Parameters::from_bytes(&b)?.status)
 }
 
 pub fn root_client(io: &dyn Issuer, ctl: i32) -> Result<u32, String> {
@@ -263,7 +258,7 @@ pub fn card_info(io: &dyn Issuer, ctl: i32) -> Result<Vec<s::NvIoctlCardInfo>, S
         .as_chunks::<{ s::NvIoctlCardInfo::SIZE }>()
         .0
         .iter()
-        .map(|chunk| s::NvIoctlCardInfo::from_bytes(chunk).map_err(|e| e.to_string()))
+        .map(|chunk| s::NvIoctlCardInfo::from_bytes(chunk))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(cards.into_iter().filter(|ci| ci.valid != 0).collect())
 }
@@ -379,7 +374,7 @@ fn map_memory(io: &dyn Issuer, s: &Session, memory: u32, mapfd: i32) -> Result<u
         s::NvIoctlNvos33ParametersWithFd::SIZE,
     );
     call(io, "RM_MAP_MEMORY", s.ctl, req, &mut b, None)?;
-    let out = s::NvIoctlNvos33ParametersWithFd::from_bytes(&b).map_err(|e| e.to_string())?;
+    let out = s::NvIoctlNvos33ParametersWithFd::from_bytes(&b)?;
     check("RM_MAP_MEMORY", out.params.status)?;
     Ok(out.params.p_linear_address.0)
 }
