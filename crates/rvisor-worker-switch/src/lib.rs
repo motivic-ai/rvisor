@@ -21,6 +21,7 @@ pub mod nic;
 pub mod policy;
 pub mod policy_spec;
 pub mod ratelimit;
+mod resolver_cache;
 pub mod shm_nic;
 pub mod switch;
 pub mod tunnel;

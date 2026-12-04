@@ -9,9 +9,7 @@
 //! ```
 
 use std::hint::black_box;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,32 +18,6 @@ use rvisor_worker_switch::{
     InMemoryNicPort, NicFrame, NicPort, SharedMemNicPort, UnixNicConnection, UnixNicListener,
     default_shm_nic_ring_config,
 };
-
-static TEMP_CTR: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_CTR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-nic-bench-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create unique bench temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn percentile_ns(sorted: &[u64], pct: f64) -> u64 {
     if sorted.is_empty() {
@@ -59,11 +31,14 @@ fn make_unix_pair(
     label: &str,
     capacity: usize,
 ) -> (
-    TempDirGuard,
+    tempfile::TempDir,
     rvisor_worker_switch::UnixNicPort,
     UnixNicConnection,
 ) {
-    let dir = TempDirGuard::new(label);
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("rvisor-nic-bench-{label}-"))
+        .tempdir()
+        .expect("create unique bench temp dir");
     let sock_path = dir.path().join("nic.sock");
     let listener = UnixNicListener::bind(&sock_path).expect("bind unix bench socket");
     let path_client = sock_path.clone();

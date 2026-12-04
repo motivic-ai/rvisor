@@ -5,7 +5,7 @@
 - **Commit**: `1379c5ca0fa06c151d8b6042c538b1e848877bf1` (`1379c5c`)
 - **Command**:
   ```bash
-  cargo test -p rvisor-worker-switch --release --test acceptance_t6 bench_ -- --nocapture
+  cargo bench -p rvisor-worker-switch --bench switch_dataplane_bench
   ```
 - **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)`
 - **Build Profile**: `--release` (optimized)

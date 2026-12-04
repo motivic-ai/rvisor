@@ -1726,10 +1726,12 @@ dependencies = [
  "nix",
  "ring",
  "rustix",
+ "rvisor-common",
  "rvisor-kernel-net",
  "rvisor-protocol",
  "rvisor-ring",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

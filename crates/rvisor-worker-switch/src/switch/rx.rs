@@ -7,7 +7,7 @@ use crate::address::parse_ip_packet;
 use crate::nic::{NicFrame, NicFrameFlags, VirtNicFrameHeader};
 use crate::tunnel::{
     MovedPayload, TUNNEL_PROTOCOL_VERSION, TunnelFlags, TunnelHeader, TunnelMessageType,
-    decode_tunnel_datagram, encode_tunnel_datagram,
+    decode_tunnel_datagram, encode_tunnel_datagram, peek_aead_replay_info,
 };
 
 use super::state::{EdgeSender, SwitchState, TunnelTxRun};
@@ -138,6 +138,19 @@ impl Switch {
         now: u64,
         gro_touched: &mut Vec<JobId>,
     ) {
+        let replay_info = peek_aead_replay_info(datagram);
+        if let Some((replay_key, seq)) = replay_info
+            && !self
+                .state
+                .lock()
+                .unwrap()
+                .replay_table
+                .check(replay_key, seq)
+        {
+            self.state.lock().unwrap().stats.crypto_auth_drops += 1;
+            return;
+        }
+
         let (header, payload) = match decode_tunnel_datagram(
             datagram,
             self.config.region_id,
@@ -150,7 +163,16 @@ impl Switch {
             }
         };
 
-        self.state.lock().unwrap().stats.tunnel_rx_datagrams += 1;
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some((replay_key, seq)) = replay_info
+                && !st.replay_table.accept(replay_key, seq)
+            {
+                st.stats.crypto_auth_drops += 1;
+                return;
+            }
+            st.stats.tunnel_rx_datagrams += 1;
+        }
 
         // 1. Control frames (`Moved` & `UnknownSandbox`) updating peer location cache.
         match header.msg_type {

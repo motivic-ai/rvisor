@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+rvisor-common = { workspace = true }
 rvisor-protocol = { workspace = true }
 ring = { workspace = true }
 rvisor-ring = { workspace = true }
@@ -15,6 +16,9 @@ rvisor-kernel-net = { workspace = true }
 mio = { workspace = true, features = ["os-ext"] }
 socket2 = { workspace = true }
 rustix = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true }
@@ -44,4 +48,8 @@ harness = false
 
 [[bench]]
 name = "mesh_paths"
+harness = false
+
+[[bench]]
+name = "switch_dataplane_bench"
 harness = false

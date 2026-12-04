@@ -20,7 +20,7 @@ use crate::hold::{HeldItem, HeldPayload, HoldKey, HoldLimits, HoldQueue};
 use crate::location::{LocationCache, LocationEntry, LocationLookup};
 use crate::nic::NicFrame;
 use crate::policy::EgressBlock;
-use crate::tunnel::{NonceGenerator, TunnelTransport};
+use crate::tunnel::{NonceGenerator, TunnelReplayTable, TunnelTransport};
 
 mod clock;
 mod config;
@@ -145,6 +145,7 @@ impl Switch {
                 location_cache: LocationCache::new(ttl),
                 hold_queue: HoldQueue::new(hold_limits),
                 edge_ingress_peers: EdgeIngressPeers::default(),
+                replay_table: TunnelReplayTable::new(),
                 stats: SwitchStats::default(),
                 next_token: FIRST_SANDBOX_TOKEN,
                 tokens: HashMap::new(),

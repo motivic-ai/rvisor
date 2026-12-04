@@ -13,7 +13,7 @@ use crate::location::{LocationCache, MeshNames, MeshSet};
 use crate::nic::{NicFrame, NicPort};
 use crate::policy::{DedicatedIngressIp, EgressBlock, SandboxPolicyEngine};
 use crate::ratelimit::SandboxRateLimiter;
-use crate::tunnel::{MAX_GSO_BYTES, MAX_GSO_SEGMENTS};
+use crate::tunnel::{MAX_GSO_BYTES, MAX_GSO_SEGMENTS, TunnelReplayTable};
 
 use super::{Switch, SwitchStats};
 
@@ -214,6 +214,7 @@ pub(super) struct SwitchState {
     pub(super) location_cache: LocationCache,
     pub(super) hold_queue: HoldQueue,
     pub(super) edge_ingress_peers: EdgeIngressPeers,
+    pub(super) replay_table: TunnelReplayTable,
     pub(super) stats: SwitchStats,
     pub(super) next_token: usize,
     pub(super) tokens: HashMap<Token, JobId>,

@@ -40,49 +40,44 @@ pub(super) const MAX_STATE_TOKEN_LEN: usize = 4 * 1024 * 1024;
 // ============================================================================
 
 pub(super) struct WireReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    inner: rvisor_common::bin::BinReader<'a>,
 }
 
 impl<'a> WireReader<'a> {
     pub(super) fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
+        Self {
+            inner: rvisor_common::bin::BinReader::new(buf),
+        }
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], SwitchUpgradeError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or(SwitchUpgradeError::InvalidWire("wire offset overflow"))?;
-        if end > self.buf.len() {
-            return Err(SwitchUpgradeError::InvalidWire("truncated wire payload"));
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
+        self.inner
+            .get_slice(n)
+            .map_err(|_| SwitchUpgradeError::InvalidWire("truncated wire payload"))
     }
 
     fn read_u8(&mut self) -> Result<u8, SwitchUpgradeError> {
-        Ok(self.take(1)?[0])
+        self.inner
+            .get_u8()
+            .map_err(|_| SwitchUpgradeError::InvalidWire("truncated wire payload"))
     }
 
     fn read_u16(&mut self) -> Result<u16, SwitchUpgradeError> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        self.inner
+            .get_u16()
+            .map_err(|_| SwitchUpgradeError::InvalidWire("truncated wire payload"))
     }
 
     fn read_u32(&mut self) -> Result<u32, SwitchUpgradeError> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.inner
+            .get_u32()
+            .map_err(|_| SwitchUpgradeError::InvalidWire("truncated wire payload"))
     }
 
     fn read_u64(&mut self) -> Result<u64, SwitchUpgradeError> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+        self.inner
+            .get_u64()
+            .map_err(|_| SwitchUpgradeError::InvalidWire("truncated wire payload"))
     }
 
     fn read_job_id(&mut self) -> Result<JobId, SwitchUpgradeError> {
@@ -94,11 +89,17 @@ impl<'a> WireReader<'a> {
     fn read_ip_addr(&mut self) -> Result<IpAddr, SwitchUpgradeError> {
         match self.read_u8()? {
             4 => {
-                let b = self.take(4)?;
-                Ok(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])))
+                let b = self
+                    .inner
+                    .get_exact::<4>()
+                    .map_err(|_| SwitchUpgradeError::InvalidWire("truncated wire payload"))?;
+                Ok(IpAddr::V4(Ipv4Addr::from(b)))
             }
             6 => {
-                let b: [u8; 16] = self.take(16)?.try_into().unwrap();
+                let b = self
+                    .inner
+                    .get_exact::<16>()
+                    .map_err(|_| SwitchUpgradeError::InvalidWire("truncated wire payload"))?;
                 Ok(IpAddr::V6(Ipv6Addr::from(b)))
             }
             _ => Err(SwitchUpgradeError::InvalidWire("invalid IP address family")),
@@ -112,22 +113,21 @@ impl<'a> WireReader<'a> {
     }
 
     fn read_bytes(&mut self, max_len: usize) -> Result<Vec<u8>, SwitchUpgradeError> {
-        let len = self.read_u32()? as usize;
-        if len > max_len {
-            return Err(SwitchUpgradeError::InvalidWire(
-                "wire byte vector exceeds maximum bound",
-            ));
-        }
-        Ok(self.take(len)?.to_vec())
+        self.inner
+            .get_len_prefixed_u32(max_len)
+            .map(<[u8]>::to_vec)
+            .map_err(|e| match e {
+                rvisor_common::bin::BinError::LengthExceeded { .. } => {
+                    SwitchUpgradeError::InvalidWire("wire byte vector exceeds maximum bound")
+                }
+                _ => SwitchUpgradeError::InvalidWire("truncated wire payload"),
+            })
     }
 
     pub(super) fn finish(self) -> Result<(), SwitchUpgradeError> {
-        if self.remaining() != 0 {
-            return Err(SwitchUpgradeError::InvalidWire(
-                "trailing bytes in switch upgrade payload",
-            ));
-        }
-        Ok(())
+        self.inner.finish_exact().map_err(|_| {
+            SwitchUpgradeError::InvalidWire("trailing bytes in switch upgrade payload")
+        })
     }
 }
 

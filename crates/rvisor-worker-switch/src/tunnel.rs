@@ -8,6 +8,7 @@
 //!   + ciphertext + 16-byte Poly1305 tag, with 64-byte header+prefix AAD)
 //! - Non-blocking UDP socket transport ([`TunnelTransport`], [`UdpTunnelTransport`])
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
@@ -18,12 +19,16 @@ use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use socket2::SockRef;
 
 use crate::crypto::{
-    AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, aead_open_in_place, aead_seal_in_place,
-    hmac_sha256_parts, verify_hmac_sha256_parts,
+    AEAD_KEY_LEN, AEAD_NONCE_LEN, aead_open_in_place, aead_seal_in_place, hmac_sha256_parts,
+    verify_hmac_sha256_parts,
 };
 
 pub use rvisor_protocol::wire::rvtn::{
-    HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN, TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION,
+    AEAD_TAG_LEN, FLAG_AUTHENTICATED, FLAG_CONTROL_ENDPOINT, FLAG_DEDICATED_INGRESS,
+    FLAG_EDGE_INGRESS, FLAG_EGRESS_OUTBOUND, FLAG_EGRESS_RETURN, FLAG_ENCRYPTED,
+    FLAG_HAIRPIN_OUTBOUND, FLAG_HAIRPIN_RETURN, HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN,
+    MOVED_PAYLOAD_LEN, MSG_TYPE_DATA, MSG_TYPE_HAIRPIN_ENCAP, MSG_TYPE_MOVED,
+    MSG_TYPE_UNKNOWN_SANDBOX, TUNNEL_HEADER_LEN, TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION,
 };
 
 /// Fixed wire size of [`AeadEnvelopePrefix`] (`key_id: 2 + reserved: 2 + nonce_salt: 4 + seq: 8`).
@@ -53,13 +58,13 @@ pub const MAX_GSO_BYTES: usize = 65_507;
 #[repr(u8)]
 pub enum TunnelMessageType {
     /// Encapsulated inner IPv4/IPv6 packet between worker switches or edge and switch.
-    Data = 0,
+    Data = MSG_TYPE_DATA,
     /// Control notification announcing that a sandbox moved to a newer `(worker, epoch)`.
-    Moved = 1,
+    Moved = MSG_TYPE_MOVED,
     /// Control notification announcing that the sandbox is not hosted on the target worker.
-    UnknownSandbox = 2,
+    UnknownSandbox = MSG_TYPE_UNKNOWN_SANDBOX,
     /// L10 authenticated & encrypted cross-region hairpin relay frame.
-    HairpinEncap = 3,
+    HairpinEncap = MSG_TYPE_HAIRPIN_ENCAP,
 }
 
 impl TunnelMessageType {
@@ -67,10 +72,10 @@ impl TunnelMessageType {
     #[inline]
     pub const fn from_u8(v: u8) -> Result<Self, TunnelError> {
         match v {
-            0 => Ok(Self::Data),
-            1 => Ok(Self::Moved),
-            2 => Ok(Self::UnknownSandbox),
-            3 => Ok(Self::HairpinEncap),
+            MSG_TYPE_DATA => Ok(Self::Data),
+            MSG_TYPE_MOVED => Ok(Self::Moved),
+            MSG_TYPE_UNKNOWN_SANDBOX => Ok(Self::UnknownSandbox),
+            MSG_TYPE_HAIRPIN_ENCAP => Ok(Self::HairpinEncap),
             other => Err(TunnelError::InvalidMessageType(other)),
         }
     }
@@ -96,25 +101,25 @@ impl TunnelFlags {
     /// No optional flags set (standard sandbox-to-sandbox `Data` or unflagged control frame).
     pub const NONE: Self = Self(0);
     /// Traffic arriving on or replying via a dedicated public IP.
-    pub const DEDICATED_INGRESS: Self = Self(1 << 0);
+    pub const DEDICATED_INGRESS: Self = Self(FLAG_DEDICATED_INGRESS);
     /// Return internet egress packet (edge -> switch via shared egress port block).
-    pub const EGRESS_RETURN: Self = Self(1 << 1);
+    pub const EGRESS_RETURN: Self = Self(FLAG_EGRESS_RETURN);
     /// Authenticated edge-to-sandbox control-endpoint packet (exec/PTY, `/48` control prefix).
-    pub const CONTROL_ENDPOINT: Self = Self(1 << 2);
+    pub const CONTROL_ENDPOINT: Self = Self(FLAG_CONTROL_ENDPOINT);
     /// L10 hairpin relay: return traffic from origin region to remote worker region.
-    pub const HAIRPIN_RETURN: Self = Self(1 << 3);
+    pub const HAIRPIN_RETURN: Self = Self(FLAG_HAIRPIN_RETURN);
     /// L10 hairpin relay: outbound reply from remote worker region back to origin region.
-    pub const HAIRPIN_OUTBOUND: Self = Self(1 << 4);
+    pub const HAIRPIN_OUTBOUND: Self = Self(FLAG_HAIRPIN_OUTBOUND);
     /// Outbound internet egress packet (switch -> edge).
-    pub const EGRESS_OUTBOUND: Self = Self(1 << 5);
+    pub const EGRESS_OUTBOUND: Self = Self(FLAG_EGRESS_OUTBOUND);
     /// Payload is encrypted & authenticated with RFC 8439 ChaCha20-Poly1305
     /// (`AeadEnvelopePrefix (16B) || ciphertext || Poly1305 tag (16B)`).
-    pub const ENCRYPTED: Self = Self(1 << 6);
+    pub const ENCRYPTED: Self = Self(FLAG_ENCRYPTED);
     /// Header + payload are authenticated with an appended 32-byte HMAC-SHA256 tag
     /// using the intra-region `tunnel_key`.
-    pub const AUTHENTICATED: Self = Self(1 << 7);
+    pub const AUTHENTICATED: Self = Self(FLAG_AUTHENTICATED);
     /// Edge-initiated ingress packet (edge -> switch) or its reply (switch -> edge).
-    pub const EDGE_INGRESS: Self = Self(1 << 8);
+    pub const EDGE_INGRESS: Self = Self(FLAG_EDGE_INGRESS);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -236,7 +241,7 @@ pub struct TunnelHeader {
 
 impl TunnelHeader {
     /// Fixed binary size in bytes.
-    pub const WIRE_LEN: usize = 48;
+    pub const WIRE_LEN: usize = TUNNEL_HEADER_LEN;
 
     /// Construct a `Data` tunnel header at the current protocol version (`N = 2`).
     pub const fn data(
@@ -485,7 +490,7 @@ impl NonceGenerator {
             .expect("system CSPRNG unavailable");
         Self {
             nonce_salt: u32::from_le_bytes(r[..4].try_into().unwrap()),
-            counter: AtomicU64::new(u64::from_le_bytes(r[4..].try_into().unwrap()) >> 1),
+            counter: AtomicU64::new((u64::from_le_bytes(r[4..].try_into().unwrap()) >> 1).max(1)),
         }
     }
 
@@ -682,7 +687,7 @@ pub struct MovedPayload {
 
 impl MovedPayload {
     /// Fixed wire size in bytes.
-    pub const WIRE_LEN: usize = 40;
+    pub const WIRE_LEN: usize = MOVED_PAYLOAD_LEN;
 
     /// Encode this `Moved` payload into 40 little-endian bytes.
     pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
@@ -1019,344 +1024,182 @@ impl TunnelTransport for UdpTunnelTransport {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Maximum distinct encrypted tunnel senders tracked in [`TunnelReplayTable`].
+pub const MAX_TUNNEL_REPLAY_SENDERS: usize = 1024;
 
-    fn first_nonces(
-        g: &NonceGenerator,
-        n: usize,
-    ) -> std::collections::HashSet<[u8; AEAD_NONCE_LEN]> {
-        (0..n).map(|_| g.next_prefix(0).nonce()).collect()
-    }
+/// Sliding 128-packet anti-replay window for authenticated/encrypted `RVTN` tunnels
+/// (RFC 6479 style).
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct ReplayWindow {
+    highest_seq: u64,
+    bitmap: u128,
+    initialized: bool,
+}
 
-    #[test]
-    fn switch_instances_under_one_key_never_reuse_a_nonce() {
-        let a = first_nonces(&NonceGenerator::new(), 1000);
-        let b = first_nonces(&NonceGenerator::new(), 1000);
-        assert!(a.is_disjoint(&b));
-    }
-
-    #[test]
-    fn header_v2_only_round_trip_and_v1_rejection() {
-        assert!(!is_supported_tunnel_version(0));
-        assert!(!is_supported_tunnel_version(1));
-        assert!(is_supported_tunnel_version(TUNNEL_PROTOCOL_VERSION));
-        assert!(!is_supported_tunnel_version(3));
-
-        let hdr = TunnelHeader::data(
-            JobId::new(7, 42),
-            999,
-            PlacementEpoch(12),
-            1,
-            1,
-            TunnelFlags::EGRESS_RETURN,
-            128,
-        );
-        let raw = hdr.encode().unwrap();
-        assert_eq!(raw.len(), 48);
-        assert_eq!(TunnelHeader::decode(&raw).unwrap(), hdr);
-
-        // v1 and other non-v2 versions must be rejected on both encode and decode.
-        for bad_ver in [0u8, 1, 3] {
-            let mut bad_hdr = hdr;
-            bad_hdr.version = bad_ver;
-            assert!(matches!(
-                bad_hdr.encode(),
-                Err(TunnelError::UnsupportedVersion(v)) if v == bad_ver
-            ));
-            let mut bad_raw = raw;
-            bad_raw[4] = bad_ver;
-            assert!(matches!(
-                TunnelHeader::decode(&bad_raw),
-                Err(TunnelError::UnsupportedVersion(v)) if v == bad_ver
-            ));
+impl ReplayWindow {
+    /// Create a fresh empty replay window.
+    pub const fn new() -> Self {
+        Self {
+            highest_seq: 0,
+            bitmap: 0,
+            initialized: false,
         }
     }
 
-    #[test]
-    fn inter_region_aead_round_trip_and_tamper_rejection() {
-        let crypto = TunnelCrypto {
-            inter_region_key: [0x42u8; 32],
-            inter_region_key_id: 3,
-            intra_region_key: Some([0x11u8; 32]),
-        };
-        let nonce_gen = NonceGenerator::new();
-        let hdr = TunnelHeader::data(
-            JobId::new(2, 55),
-            100,
-            PlacementEpoch(3),
-            1,
-            2,
-            TunnelFlags::NONE,
-            0,
-        );
-        let payload = b"secret cross-region inner ip packet";
-        let wire = encode_tunnel_datagram(hdr, payload, &crypto, &nonce_gen).unwrap();
-        assert_eq!(
-            wire.len(),
-            TunnelHeader::WIRE_LEN + AEAD_ENVELOPE_OVERHEAD + payload.len()
-        );
-        let (dec_hdr, dec_payload) = decode_tunnel_datagram(&wire, 2, &crypto).unwrap();
-        assert!(dec_hdr.flags.contains(TunnelFlags::ENCRYPTED));
-        assert_eq!(dec_hdr.network_id, 100);
-        assert_eq!(dec_hdr.job_id, JobId::new(2, 55));
-        assert_eq!(dec_payload, payload);
-
-        // Tampering with AAD (network_id byte at offset 24) must fail authentication!
-        let mut tampered_aad = wire.clone();
-        tampered_aad[24] ^= 0x01;
-        assert!(matches!(
-            decode_tunnel_datagram(&tampered_aad, 2, &crypto),
-            Err(TunnelError::AuthenticationFailed)
-        ));
-
-        // Tampering with AEAD envelope prefix (key_id/seq at offset 56) must fail authentication!
-        let mut tampered_prefix = wire.clone();
-        tampered_prefix[56] ^= 0x01;
-        assert!(matches!(
-            decode_tunnel_datagram(&tampered_prefix, 2, &crypto),
-            Err(TunnelError::AuthenticationFailed)
-        ));
-
-        // Tampering with ciphertext must fail authentication!
-        let mut tampered_ct = wire.clone();
-        tampered_ct[TunnelHeader::WIRE_LEN + AeadEnvelopePrefix::WIRE_LEN] ^= 0x80;
-        assert!(matches!(
-            decode_tunnel_datagram(&tampered_ct, 2, &crypto),
-            Err(TunnelError::AuthenticationFailed)
-        ));
-    }
-
-    #[test]
-    fn intra_region_hmac_and_moved_and_unknown_sandbox_round_trip() {
-        let crypto = TunnelCrypto {
-            inter_region_key: [0x42u8; 32],
-            inter_region_key_id: 0,
-            intra_region_key: Some([0x11u8; 32]),
-        };
-        let nonce_gen = NonceGenerator::new();
-
-        let moved = MovedPayload {
-            new_worker_id: 42,
-            new_epoch: PlacementEpoch(9),
-            new_region_id: 2,
-            new_worker_addr: "127.0.0.1:54321".parse().unwrap(),
-        };
-        let bytes = moved.encode();
-        assert_eq!(bytes.len(), 40);
-        assert_eq!(MovedPayload::decode(&bytes).unwrap(), moved);
-
-        let moved_hdr = TunnelHeader::moved(JobId::new(3, 999), 50, PlacementEpoch(9), 1, 1);
-        let wire = encode_tunnel_datagram(moved_hdr, &bytes, &crypto, &nonce_gen).unwrap();
-        assert_eq!(
-            wire.len(),
-            TunnelHeader::WIRE_LEN + MovedPayload::WIRE_LEN + HMAC_TRAILER_LEN
-        );
-        let (dec_hdr, dec_body) = decode_tunnel_datagram(&wire, 1, &crypto).unwrap();
-        assert_eq!(dec_hdr.msg_type, TunnelMessageType::Moved);
-        assert!(dec_hdr.flags.contains(TunnelFlags::AUTHENTICATED));
-        assert_eq!(MovedPayload::decode(&dec_body).unwrap(), moved);
-
-        let unk =
-            encode_unknown_sandbox_frame(JobId::new(3, 999), 50, PlacementEpoch(9), 1, 1).unwrap();
-        let dec_unk = TunnelHeader::decode(&unk).unwrap();
-        assert_eq!(dec_unk.msg_type, TunnelMessageType::UnknownSandbox);
-        assert_eq!(dec_unk.payload_len, 0);
-    }
-
-    #[cfg(target_os = "linux")]
-    fn read_linux_sysctl_usize(path: &str) -> Option<usize> {
-        std::fs::read_to_string(path).ok()?.trim().parse().ok()
-    }
-
-    #[test]
-    fn udp_tunnel_transport_scales_socket_buffers_to_4mib_default() {
-        let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap())
-            .expect("bind UdpTunnelTransport");
-        let (eff_recv, eff_send) = transport.effective_socket_buffer_sizes();
-        assert!(eff_recv > 0, "expected non-zero effective SO_RCVBUF");
-        assert!(eff_send > 0, "expected non-zero effective SO_SNDBUF");
-
-        #[cfg(target_os = "linux")]
-        {
-            const DEFAULT_212K: usize = 212 * 1024;
-            if let Some(rmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/rmem_max") {
-                let expected_min = DEFAULT_UDP_SOCKET_BUF_BYTES.min(rmem_max);
-                assert!(
-                    eff_recv >= expected_min,
-                    "expected effective SO_RCVBUF ({eff_recv}) >= min(4 MiB, rmem_max={rmem_max}) = {expected_min}"
-                );
-                if rmem_max > DEFAULT_212K {
-                    assert!(
-                        eff_recv > DEFAULT_212K,
-                        "expected effective SO_RCVBUF ({eff_recv}) to exceed default 212 KiB"
-                    );
-                }
-            }
-            if let Some(wmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/wmem_max") {
-                let expected_min = DEFAULT_UDP_SOCKET_BUF_BYTES.min(wmem_max);
-                assert!(
-                    eff_send >= expected_min,
-                    "expected effective SO_SNDBUF ({eff_send}) >= min(4 MiB, wmem_max={wmem_max}) = {expected_min}"
-                );
-                if wmem_max > DEFAULT_212K {
-                    assert!(
-                        eff_send > DEFAULT_212K,
-                        "expected effective SO_SNDBUF ({eff_send}) to exceed default 212 KiB"
-                    );
-                }
-            }
+    /// Read-only check whether `seq` would be accepted, without advancing state.
+    /// Call before AEAD decryption so obvious replays are rejected cheaply and forged frames
+    /// never advance replay state.
+    pub const fn check(&self, seq: u64) -> bool {
+        if !self.initialized {
+            return true;
         }
-    }
-
-    #[test]
-    fn udp_tunnel_transport_custom_and_clamped_buffer_sizes_never_fail() {
-        let transport =
-            UdpTunnelTransport::bind_with_buffer_sizes("127.0.0.1:0".parse().unwrap(), 0, 0)
-                .expect("bind with OS default buffers")
-                .with_socket_buffer_sizes(1024 * 1024, 512 * 1024);
-        let (eff_recv, eff_send) = transport.effective_socket_buffer_sizes();
-        assert!(eff_recv > 0);
-        assert!(eff_send > 0);
-
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(rmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/rmem_max") {
-                assert!(eff_recv >= (1024 * 1024).min(rmem_max));
-            }
-            if let Some(wmem_max) = read_linux_sysctl_usize("/proc/sys/net/core/wmem_max") {
-                assert!(eff_send >= (512 * 1024).min(wmem_max));
-            }
+        if seq > self.highest_seq {
+            return true;
         }
-
-        // Requesting an oversized buffer must be best-effort and never fail bind.
-        let huge = UdpTunnelTransport::bind_with_buffer_sizes(
-            "127.0.0.1:0".parse().unwrap(),
-            512 * 1024 * 1024,
-            512 * 1024 * 1024,
-        )
-        .expect("oversized SO_RCVBUF/SO_SNDBUF request must degrade gracefully");
-        let (huge_recv, huge_send) = huge.effective_socket_buffer_sizes();
-        assert!(huge_recv > 0);
-        assert!(huge_send > 0);
+        let delta = self.highest_seq - seq;
+        if delta >= 128 {
+            return false;
+        }
+        (self.bitmap & (1u128 << delta)) == 0
     }
 
-    #[cfg(target_os = "linux")]
-    fn fd_is_nonblocking(fd: BorrowedFd<'_>) -> bool {
-        // O_NONBLOCK is 0o4000 on Linux x86_64 and aarch64 (asm-generic/fcntl.h).
-        const O_NONBLOCK: u64 = 0o4000;
-        let path = format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
-        let contents = std::fs::read_to_string(&path).expect("read /proc/self/fdinfo");
-        let raw = contents
-            .lines()
-            .find_map(|line| line.strip_prefix("flags:"))
-            .expect("flags line in /proc/self/fdinfo")
-            .trim();
-        let flags = u64::from_str_radix(raw, 8).expect("octal flags in /proc/self/fdinfo");
-        (flags & O_NONBLOCK) != 0
-    }
-
-    fn assert_fd_nonblocking(fd: BorrowedFd<'_>, expected: bool, msg: &str) {
-        #[cfg(target_os = "linux")]
-        assert_eq!(fd_is_nonblocking(fd), expected, "{msg}");
-        #[cfg(not(target_os = "linux"))]
-        let _ = (fd, expected, msg);
-    }
-
-    #[test]
-    fn udp_tunnel_transport_from_socket_and_handover_socket() {
-        let raw = UdpSocket::bind("127.0.0.1:0").expect("bind raw UdpSocket");
-        let expected_addr = raw.local_addr().unwrap();
-        let (before_recv, before_send) = configure_udp_socket_buffers(&raw, 64 * 1024, 96 * 1024);
-        assert_fd_nonblocking(raw.as_fd(), false, "fresh UdpSocket must start blocking");
-        let transport = UdpTunnelTransport::from_socket(raw).expect("from_socket");
-        assert_eq!(transport.local_addr(), expected_addr);
-        let fd = transport.handover_socket().expect("handover_socket");
-        assert_fd_nonblocking(fd, true, "from_socket must set O_NONBLOCK");
-        let (eff_recv, eff_send) = transport.effective_socket_buffer_sizes();
-        assert!(eff_recv > 0);
-        assert!(eff_send > 0);
-        assert_eq!((eff_recv, eff_send), (before_recv, before_send));
-        assert_eq!(SockRef::from(&fd).recv_buffer_size().unwrap(), before_recv);
-        assert_eq!(SockRef::from(&fd).send_buffer_size().unwrap(), before_send);
-        let mut buf = [0u8; 64];
-        assert!(transport.try_recv_from(&mut buf).unwrap().is_none());
-    }
-
-    #[test]
-    fn udp_tunnel_transport_from_socket_rejects_invalid_descriptors_without_mutating() {
-        // 1. Bound TCP listener (SOCK_STREAM, not SOCK_DGRAM).
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind TcpListener");
-        assert_fd_nonblocking(listener.as_fd(), false, "TcpListener must start blocking");
-        let tcp_dup = listener
-            .as_fd()
-            .try_clone_to_owned()
-            .expect("dup TcpListener fd");
-        let err = UdpTunnelTransport::from_socket(UdpSocket::from(tcp_dup))
-            .err()
-            .expect("from_socket must reject SOCK_STREAM");
-        assert!(
-            matches!(err, TunnelError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput),
-            "expected InvalidInput for TCP listener, got {err:?}"
-        );
-        assert_fd_nonblocking(
-            listener.as_fd(),
-            false,
-            "rejected TcpListener must keep its blocking flag",
-        );
-
-        // 2. Unbound UDP socket (SOCK_DGRAM, local port 0).
-        let unbound = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .expect("create unbound UDP socket");
-        assert_fd_nonblocking(
-            unbound.as_fd(),
-            false,
-            "unbound UDP socket must start blocking",
-        );
-        let unbound_dup = unbound
-            .as_fd()
-            .try_clone_to_owned()
-            .expect("dup unbound UDP fd");
-        let err = UdpTunnelTransport::from_socket(UdpSocket::from(unbound_dup))
-            .err()
-            .expect("from_socket must reject unbound UDP socket");
-        assert!(
-            matches!(err, TunnelError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput),
-            "expected InvalidInput for unbound UDP socket, got {err:?}"
-        );
-        assert_fd_nonblocking(
-            unbound.as_fd(),
-            false,
-            "rejected unbound UDP socket must keep its blocking flag",
-        );
-
-        // 3. Non-socket descriptor (pipe reader).
-        let (pipe_reader, _pipe_writer) = std::io::pipe().expect("create pipe");
-        assert_fd_nonblocking(
-            pipe_reader.as_fd(),
-            false,
-            "pipe reader must start blocking",
-        );
-        let pipe_dup = pipe_reader
-            .as_fd()
-            .try_clone_to_owned()
-            .expect("dup pipe reader fd");
-        let err = UdpTunnelTransport::from_socket(UdpSocket::from(pipe_dup))
-            .err()
-            .expect("from_socket must reject non-socket pipe fd");
-        assert!(
-            matches!(err, TunnelError::Io(_)),
-            "expected Io error for pipe fd, got {err:?}"
-        );
-        assert_fd_nonblocking(
-            pipe_reader.as_fd(),
-            false,
-            "rejected pipe fd must keep its blocking flag",
-        );
+    /// Record `seq` after AEAD verification succeeds. Returns `false` if replayed or too old.
+    pub fn accept(&mut self, seq: u64) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            if shift >= 128 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.highest_seq = seq;
+            true
+        } else {
+            let delta = self.highest_seq - seq;
+            if delta >= 128 {
+                return false;
+            }
+            let mask = 1u128 << delta;
+            if (self.bitmap & mask) != 0 {
+                return false;
+            }
+            self.bitmap |= mask;
+            true
+        }
     }
 }
+
+/// Per-sender identity for [`TunnelReplayTable`], keyed by `(src_region_id, key_id, nonce_salt)`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct TunnelReplayKey {
+    pub src_region_id: u16,
+    pub key_id: u16,
+    pub nonce_salt: u32,
+}
+
+#[derive(Clone, Debug)]
+struct SenderReplayEntry {
+    window: ReplayWindow,
+    last_accept: u64,
+}
+
+/// Bounded per-sender sliding replay table for encrypted `RVTN` datagrams.
+#[derive(Clone, Debug, Default)]
+pub struct TunnelReplayTable {
+    senders: HashMap<TunnelReplayKey, SenderReplayEntry>,
+    clock: u64,
+}
+
+impl TunnelReplayTable {
+    /// Create an empty bounded replay table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of currently tracked senders.
+    pub fn len(&self) -> usize {
+        self.senders.len()
+    }
+
+    /// Whether no senders are tracked.
+    pub fn is_empty(&self) -> bool {
+        self.senders.is_empty()
+    }
+
+    /// Read-only check before AEAD open. Sequence `0` is allowed for unsequenced test frames.
+    pub fn check(&self, key: TunnelReplayKey, seq: u64) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        match self.senders.get(&key) {
+            Some(entry) => entry.window.check(seq),
+            None => true,
+        }
+    }
+
+    /// Commit `seq` for `key` ONLY AFTER AEAD verification succeeds.
+    /// Evicts the least recently active sender when at [`MAX_TUNNEL_REPLAY_SENDERS`].
+    pub fn accept(&mut self, key: TunnelReplayKey, seq: u64) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if !self.senders.contains_key(&key)
+            && self.senders.len() >= MAX_TUNNEL_REPLAY_SENDERS
+            && let Some(&victim) = self
+                .senders
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_accept)
+                .map(|(k, _)| k)
+        {
+            self.senders.remove(&victim);
+        }
+        let entry = self
+            .senders
+            .entry(key)
+            .or_insert_with(|| SenderReplayEntry {
+                window: ReplayWindow::new(),
+                last_accept: 0,
+            });
+        if !entry.window.accept(seq) {
+            return false;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_accept = self.clock;
+        true
+    }
+}
+
+/// Peek `(TunnelReplayKey, seq)` from an encrypted `RVTN` datagram without decrypting or
+/// mutating any state. Returns `None` for non-encrypted or malformed frames.
+pub fn peek_aead_replay_info(datagram: &[u8]) -> Option<(TunnelReplayKey, u64)> {
+    let header = TunnelHeader::decode(datagram).ok()?;
+    if !header.flags.contains(TunnelFlags::ENCRYPTED) {
+        return None;
+    }
+    let aad_len = TunnelHeader::WIRE_LEN + AeadEnvelopePrefix::WIRE_LEN;
+    if datagram.len() < aad_len {
+        return None;
+    }
+    let prefix =
+        AeadEnvelopePrefix::decode(&datagram[TunnelHeader::WIRE_LEN..aad_len], header.version)
+            .ok()?;
+    Some((
+        TunnelReplayKey {
+            src_region_id: header.src_region_id,
+            key_id: prefix.key_id,
+            nonce_salt: prefix.nonce_salt,
+        },
+        prefix.seq,
+    ))
+}
+
+#[cfg(test)]
+#[path = "tunnel_test.rs"]
+mod tests;
