@@ -425,3 +425,7 @@ pub fn on_plpmtu_probe_acked(
     }
     Some(probe)
 }
+
+#[cfg(test)]
+#[path = "rack_test.rs"]
+mod tests;
