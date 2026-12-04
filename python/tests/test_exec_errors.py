@@ -15,21 +15,21 @@ import rvisor as rvisor_pkg
 from rvisor import (
     ApiError,
     Client,
-    DEFAULT_EXEC_TIMEOUT_MS,
+    ExecResult,
+    NotFoundError,
+    RvisorTimeoutError,
+    Sandbox,
+    TransportError,
+)
+from rvisor.errors import (
     ExecBusyError,
     ExecFailedError,
     ExecLimitError,
-    ExecResult,
     ExecTimeoutError,
-    MAX_EXEC_TIMEOUT_MS,
-    NotFoundError,
-    Sandbox,
     SandboxNotRunningError,
-    TimeoutError as RvisorTimeoutError,
-    TransportError,
     UnsupportedOperationError,
-    rvisor,
 )
+from rvisor.types import DEFAULT_EXEC_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS, SandboxInfo
 
 
 Reply = tuple[int, bytes, str] | tuple[int, bytes, str, dict[str, str]]
@@ -111,6 +111,7 @@ def _json_reply(
 
 class ExecErrorsAndTimeoutsTests(unittest.TestCase):
     def test_package_root_and_namespace_exports(self) -> None:
+        from rvisor import errors as errors_mod
         for name in (
             "ExecTimeoutError",
             "SandboxNotRunningError",
@@ -118,11 +119,10 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
             "ExecFailedError",
             "ExecBusyError",
         ):
-            cls = getattr(rvisor_pkg, name)
-            self.assertIs(getattr(rvisor, name), cls)
-            self.assertIn(name, rvisor_pkg.__all__)
+            cls = getattr(errors_mod, name)
             self.assertTrue(issubclass(cls, ApiError))
         self.assertTrue(issubclass(ExecTimeoutError, RvisorTimeoutError))
+        self.assertTrue(issubclass(RvisorTimeoutError, TimeoutError))
         self.assertEqual(DEFAULT_EXEC_TIMEOUT_MS, 60_000)
         self.assertEqual(MAX_EXEC_TIMEOUT_MS, 3_600_000)
 
@@ -441,7 +441,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
 
                 sb = Sandbox(
                     client=client,
-                    _info=rvisor.SandboxInfo(job_id="job-0000000000000001", state="running"),
+                    _info=SandboxInfo(job_id="job-0000000000000001", state="running"),
                     _track=False,
                 )
                 for bad_timeout in (

@@ -138,11 +138,11 @@ class UnsupportedOperationError(ApiError):
     """HTTP 501 Not Implemented (for example, M2/M3 endpoint on a G1 server)."""
 
 
-class TimeoutError(RvisorError):
+class RvisorTimeoutError(RvisorError, TimeoutError):
     """Timed out waiting for a sandbox state transition or operation."""
 
 
-class ExecTimeoutError(ApiError, TimeoutError):
+class ExecTimeoutError(ApiError, RvisorTimeoutError):
     """HTTP 408 `exec_timeout`: command exceeded its execution timeout."""
 
     def __init__(
@@ -206,7 +206,7 @@ class DataError(RvisorError):
         super().__init__(detail)
 
 
-class DataTimeoutError(DataError, TimeoutError):
+class DataTimeoutError(DataError, RvisorTimeoutError):
     """Data service operation timed out (`RVDT` status 16)."""
 
     def __init__(self, message: str = "operation timed out", *, status_code: int = 16) -> None:

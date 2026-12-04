@@ -34,7 +34,7 @@ _REPO_PY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "
 if os.path.isdir(_REPO_PY) and _REPO_PY not in sys.path:
     sys.path.insert(0, _REPO_PY)
 
-from rvisor import Client, JobRuntime, JobTier, Sandbox  # noqa: E402
+from rvisor import Client, Sandbox  # noqa: E402
 
 
 def _ms(t0: float) -> float:
@@ -84,9 +84,9 @@ def run_demo(with_vivid: bool) -> dict[str, Any]:
         launch_kwargs = _pick_spec_or_image()
         t0 = time.perf_counter()
         web_sb = Sandbox.create(
-            runtime=JobRuntime.RVISOR,
-            tier=JobTier.ON_DEMAND,
-            wait_ready=True,
+            runtime="rvisor",
+            tier="on-demand",
+            wait=True,
             client=client,
             **launch_kwargs,
         )
@@ -187,9 +187,9 @@ def run_demo(with_vivid: bool) -> dict[str, Any]:
         if with_vivid:
             t0 = time.perf_counter()
             vivid_sb = Sandbox.create(
-                runtime=JobRuntime.VIVID,
-                tier=JobTier.ON_DEMAND,
-                wait_ready=True,
+                runtime="vivid",
+                tier="on-demand",
+                wait=True,
                 client=client,
                 **launch_kwargs,
             )

@@ -32,13 +32,14 @@ def work(x, nap=0.0):
     time.sleep(nap)
     return x * 2
 """
-_FN_CALLER = """import json, sys, time, rvisor
-fn = rvisor.DeployedFunction(sys.argv[1], tenant_id=int(sys.argv[2]))
+_FN_CALLER = """import json, sys, time
+from rvisor.deploy import DeployedFunction, FunctionDeadlineError
+fn = DeployedFunction(sys.argv[1], tenant_id=int(sys.argv[2]))
 start = time.monotonic()
 try:
     r = fn.call(*json.loads(sys.argv[3]), _deadline=float(sys.argv[4]))
     out = {"value": r.value, "job_id": r.job_id, "attempts": r.attempts}
-except rvisor.FunctionDeadlineError as exc:
+except FunctionDeadlineError as exc:
     out = {"deadline": str(exc)}
 out["seconds"] = time.monotonic() - start
 print(json.dumps(out))
@@ -149,6 +150,7 @@ def _host_reachable_ipv4() -> str | None:
 
 
 _WF_MODULE = """import rvisor
+from rvisor.workflow_runner import current_workflow_run_id, workflow_step
 
 _TENANT_NS = "tenant-1"
 
@@ -170,13 +172,13 @@ def step_add_ten_flaky(x, run_id):
 
 
 def two_step_pipeline(x):
-    run_id = rvisor.current_workflow_run_id()
-    doubled = rvisor.workflow_step("double", x, run_id)
-    return rvisor.workflow_step("add-ten", doubled, run_id)
+    run_id = current_workflow_run_id()
+    doubled = workflow_step("double", x, run_id)
+    return workflow_step("add-ten", doubled, run_id)
 """
 
 _WF_SUBMITTER = """import importlib.util, json, sys, time
-import rvisor
+from rvisor.workflow_deploy import DeployedWorkflow, deploy_workflow
 
 wf_name, mod_path, tenant_id = sys.argv[1], sys.argv[2], int(sys.argv[3])
 spec = importlib.util.spec_from_file_location("e2e_wf_app", mod_path)
@@ -185,7 +187,7 @@ sys.modules["e2e_wf_app"] = mod
 spec.loader.exec_module(mod)
 
 t0 = time.monotonic()
-rvisor.deploy_workflow(
+deploy_workflow(
     mod.two_step_pipeline,
     steps={"double": mod.step_double, "add-ten": mod.step_add_ten_flaky},
     name=wf_name,
@@ -199,17 +201,17 @@ rvisor.deploy_workflow(
 )
 deploy_s = time.monotonic() - t0
 t1 = time.monotonic()
-run = rvisor.DeployedWorkflow(wf_name, tenant_id=tenant_id).start(21, _deadline=180.0)
+run = DeployedWorkflow(wf_name, tenant_id=tenant_id).start(21, _deadline=180.0)
 submit_s = time.monotonic() - t1
 print(json.dumps({"run_id": run.run_id, "deploy_s": deploy_s, "submit_s": submit_s}))
 """
 
 _WF_READER = """import json, sys, time
-import rvisor
+from rvisor.workflow_deploy import DeployedWorkflow
 
 wf_name, run_id, tenant_id = sys.argv[1], sys.argv[2], int(sys.argv[3])
 t0 = time.monotonic()
-res = rvisor.DeployedWorkflow(wf_name, tenant_id=tenant_id).get_run(run_id).wait(timeout=180.0)
+res = DeployedWorkflow(wf_name, tenant_id=tenant_id).get_run(run_id).wait(timeout=180.0)
 wait_s = time.monotonic() - t0
 print(json.dumps({
     "value": res.value,

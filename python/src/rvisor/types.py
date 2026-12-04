@@ -6,7 +6,16 @@ from dataclasses import dataclass, field
 from enum import Enum
 import math
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
+
+TierLiteral = Literal["on-demand", "spot", "batch"]
+RuntimeLiteral = Literal["rvisor", "vivid", "bare"]
+SnapshotModeLiteral = Literal["stop", "live", "fork", "template", "pass"]
+PreemptionLiteral = Literal["move", "stop", "terminate"]
+TunnelAuthLiteral = Literal["public", "token"]
+GuestOsLiteral = Literal["linux"]
+GuestArchLiteral = Literal["x86_64", "arm64"]
+AuthModeLiteral = Literal["public", "bearer_token"]
 
 from .ids import parse_job_id, parse_worker_id
 
@@ -126,11 +135,13 @@ class SnapshotMode(str, Enum):
         if isinstance(value, cls):
             return value
         normalized = value.strip().lower()
+        if normalized == "live":
+            return cls.FORK
         for member in cls:
             if member.value == normalized:
                 return member
         raise ValueError(
-            f"invalid SnapshotMode {value!r} (expected 'stop', 'fork', 'template', or 'pass')"
+            f"invalid SnapshotMode {value!r} (expected 'stop', 'live', 'fork', 'template', or 'pass')"
         )
 
 

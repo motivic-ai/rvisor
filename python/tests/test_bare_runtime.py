@@ -9,7 +9,8 @@ import unittest
 
 import rvisor
 from rvisor.ids import format_job_id
-from rvisor import ApiError, Client, JobRuntime, PreemptionOutcome, Sandbox, SandboxInfo
+from rvisor import ApiError, Client, Sandbox
+from rvisor.types import JobRuntime, PreemptionOutcome, SandboxInfo
 
 SPEC_HEX = "22" * 32
 ADMIN_KEY = "rvk_py_bare_admin"
@@ -242,8 +243,7 @@ class BareRuntimeTests(unittest.TestCase):
         self.assertEqual(fake_rpc.calls, ["create_sandbox"])
         self.assertEqual(rv.job_id, "job-0000000000000033")
 
-    def test_job_runtime_exported_from_package_root(self) -> None:
-        self.assertIs(rvisor.JobRuntime, JobRuntime)
+    def test_job_runtime_values(self) -> None:
         self.assertEqual(JobRuntime.RVISOR.value, "rvisor")
         self.assertEqual(JobRuntime.VIVID.value, "vivid")
         self.assertEqual(JobRuntime.BARE.value, "bare")
@@ -268,14 +268,10 @@ class BareRuntimeTests(unittest.TestCase):
         sb = Sandbox.create(runtime="vivid", client=client)
         self.assertEqual(sb.runtime, JobRuntime.VIVID)
 
-        # Functions and workflows still refuse vivid (sandboxes only in this slice).
+        # Functions still refuse vivid; workflows now accept vivid (canonical validation).
         for rt in ("vivid", JobRuntime.VIVID):
             with self.assertRaises(ValueError):
                 client.create_function("fn-vivid", 10, image="img", runtime=rt)
-            with self.assertRaises(ValueError):
-                client.create_workflow("wf-vivid", runtime=rt)
-            with self.assertRaises(ValueError):
-                client.patch_workflow("wf-vivid", runtime=rt)
 
 
 if __name__ == "__main__":

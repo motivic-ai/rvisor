@@ -17,20 +17,20 @@ import threading
 import unittest
 from unittest import mock
 
-from rvisor import rvisor
+import rvisor
 from rvisor import rpc
-from rvisor.client import Client, resolve_api_url
+from rvisor.client import Client, generate_request_id, resolve_api_url
 from rvisor.errors import (
     ApiError,
     ConfigurationError,
     NotFoundError,
-    TimeoutError as RvisorTimeoutError,
+    RvisorTimeoutError,
     TransportError,
     UnsupportedOperationError,
 )
 from rvisor.rvrpc_runtime import RvrpError, StatusCode
 from rvisor.ids import format_worker_id
-from rvisor.types import CreateMode, JobTier, PreemptionOutcome
+from rvisor.types import CreateMode, ExitReason, JobTier, PreemptionOutcome, SandboxInfo
 
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _CRATE_PY = os.path.join(_REPO, "crates", "rvisor-rpc", "python")
@@ -92,7 +92,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual((only.base_url, only.rpc_url), ("rvrp://127.0.0.1:9", "rvrp://127.0.0.1:9"))
         self.assertEqual(resolve_api_url(), "rvrp://127.0.0.1:9")
         with self.assertRaises(ConfigurationError):
-            only.list_workers()
+            only.list_workflows()
 
         os.environ["RVISOR_API_URL"] = "http://127.0.0.1:8"
         both = Client()
@@ -118,7 +118,7 @@ class ConfigTest(unittest.TestCase):
 
         self.assertIsInstance(m(StatusCode.NOT_FOUND), NotFoundError)
         self.assertEqual(m(StatusCode.NOT_FOUND).status, 404)
-        self.assertIsInstance(m(StatusCode.UNIMPLEMENTED), rvisor.UnsupportedOperationError)
+        self.assertIsInstance(m(StatusCode.UNIMPLEMENTED), UnsupportedOperationError)
         self.assertIsInstance(m(StatusCode.DEADLINE_EXCEEDED), RvisorTimeoutError)
         for code, status in (
             (StatusCode.UNAUTHENTICATED, 401),
@@ -136,7 +136,7 @@ class ConfigTest(unittest.TestCase):
     def test_a_stopped_record_is_resumable_and_an_exited_one_is_not(self) -> None:
         edge = rpc.edge
 
-        def info(state: int, **over: object) -> rvisor.SandboxInfo:
+        def info(state: int, **over: object) -> SandboxInfo:
             fields: dict[str, object] = dict(
                 job_shard=0, job_seq=7, state=state, tier=edge.JobTier.ON_DEMAND,
                 preemption=edge.PreemptionOutcome.MOVE, worker_id=0, attempt=0, epoch=0,
@@ -149,14 +149,14 @@ class ConfigTest(unittest.TestCase):
 
         stopped = info(edge.SandboxState.STOPPED, exit_count=1, last_snapshot=b"\xab" * 32)
         self.assertEqual((stopped.state, stopped.last_snapshot), ("stopped", "ab" * 32))
-        self.assertEqual(stopped.exit.reason, rvisor.ExitReason.MOVED)
+        self.assertEqual(stopped.exit.reason, ExitReason.MOVED)
 
         exited = info(edge.SandboxState.EXITED, exit_code=3, exit_count=1)
         self.assertEqual((exited.state, exited.last_snapshot), ("exited", None))
-        self.assertEqual((exited.exit.reason, exited.exit.exit_code), (rvisor.ExitReason.EXITED, 3))
+        self.assertEqual((exited.exit.reason, exited.exit.exit_code), (ExitReason.EXITED, 3))
 
-        for reason in (rvisor.ExitReason.KILLED, rvisor.ExitReason.SIGNALED, rvisor.ExitReason.FAILED,
-                       rvisor.ExitReason.MOVED, rvisor.ExitReason.EXITED):
+        for reason in (ExitReason.KILLED, ExitReason.SIGNALED, ExitReason.FAILED,
+                       ExitReason.MOVED, ExitReason.EXITED):
             record = info(edge.SandboxState.EXITED, exit_reason=edge.SandboxExitReason[reason.name])
             self.assertEqual(record.exit.reason, reason)
 
@@ -176,7 +176,7 @@ class ConfigTest(unittest.TestCase):
             info = client.resume_sandbox(job_id)
             self.assertEqual(info.job_id, job_id)
             self.assertEqual((info.tier, info.preemption_outcome), (JobTier.SPOT, PreemptionOutcome.STOP))
-            self.assertEqual(info.exit.reason, rvisor.ExitReason.KILLED)
+            self.assertEqual(info.exit.reason, ExitReason.KILLED)
         method, body, _ = call.call_args.args
         self.assertEqual(method, edge.METHOD_RESTORE_SANDBOX)
         req = edge.RestoreSandboxRequest.decode(body)
@@ -216,6 +216,56 @@ class ConfigTest(unittest.TestCase):
         s.close()
         with self.assertRaises(TransportError):
             Client(f"rvrp://127.0.0.1:{port}").get_sandbox("job-0000000000000001")
+
+    def test_create_sandbox_with_image_bypasses_rvrp_and_never_drops_image(self) -> None:
+        self.assertFalse(hasattr(Client, "stream_exec"))
+        c = Client("http://127.0.0.1:1")
+        self.addCleanup(c.close)
+        fake_rpc = mock.Mock()
+        c._rpc = fake_rpc
+        seen: list[dict[str, object]] = []
+
+        def fake_request(method: str, path: str, *, json_body=None, **kwargs):  # type: ignore[no-untyped-def]
+            seen.append({"method": method, "path": path, "json_body": json_body})
+            from rvisor.transport import RawHttpResponse
+
+            return RawHttpResponse(
+                status=201,
+                reason="Created",
+                headers={"content-type": "application/json"},
+                body=b'{"job_id":"job-0000000000000001","state":"running","image":"ubuntu:24.04"}',
+            )
+
+        with mock.patch.object(c, "_request", side_effect=fake_request):
+            info = c.create_sandbox(image="ubuntu:24.04")
+        fake_rpc.create_sandbox.assert_not_called()
+        self.assertEqual(info.job_id, "job-0000000000000001")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["json_body"]["image"], "ubuntu:24.04")  # type: ignore[index]
+
+    def test_rpc_wait_ready_defaults_true_matching_http(self) -> None:
+        edge = rpc.edge
+        transport = object.__new__(rpc.RpcTransport)
+        reply = edge.CreateSandboxResponse(
+            job_shard=0, job_seq=7, state=edge.SandboxState.RUNNING, deduplicated=False,
+            worker_id=0, attempt=1, epoch=1,
+        ).encode()
+
+        for wait_arg, expected_wire in ((None, True), (True, True), (False, False)):
+            with mock.patch.object(rpc.RpcTransport, "_call", return_value=reply) as call:
+                transport.create_sandbox(
+                    request_id="00" * 16,
+                    spec_digest=None,
+                    image_digest=None,
+                    tier=JobTier.ON_DEMAND,
+                    preemption_outcome=PreemptionOutcome.MOVE,
+                    cpu_millis=None,
+                    memory_mib=None,
+                    wait_ready=wait_arg,
+                )
+            _, body, _ = call.call_args.args
+            req = edge.CreateSandboxRequest.decode(body)
+            self.assertEqual(req.wait_ready, expected_wire)
 
 
 def _stop(proc: subprocess.Popen) -> None:
@@ -287,7 +337,7 @@ class LiveApiTest(unittest.TestCase):
     def test_lifecycle_over_rvrp(self) -> None:
         c = self.client()
         self.assertGreater(c.ping(), 0.0)
-        req_id = rvisor.generate_request_id()
+        req_id = generate_request_id()
         created = c.create_sandbox(
             request_id=req_id,
             tier=JobTier.SPOT,
@@ -314,7 +364,7 @@ class LiveApiTest(unittest.TestCase):
             c.terminate_sandbox(created.id, grace_ms=0)
         self.assertEqual(unplaced.exception.status, 409)
 
-        chunks = c.stream_exec(created.id, stdin=b"hi", chunk_count=2, chunk_bytes=8)
+        chunks = c._require_rpc().stream_exec(created.id, stdin=b"hi", chunk_count=2, chunk_bytes=8)
         self.assertEqual([ch.data for ch in chunks], [b"x" * 8, b"x" * 8, b"hi"])
         self.assertEqual([ch.seq for ch in chunks], [0, 1, 2])
 
@@ -399,7 +449,7 @@ class LiveApiTest(unittest.TestCase):
         for c in (streamer, pinger):
             self.addCleanup(c.close)
         sb = streamer.create_sandbox(wait_ready=False)
-        self.assertEqual(len(streamer.stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
+        self.assertEqual(len(streamer._require_rpc().stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
         self.assertGreater(pinger.ping(), 0.0)
 
         _stop(proc)
@@ -408,7 +458,7 @@ class LiveApiTest(unittest.TestCase):
         fresh = Client(url, api_key=_ADMIN)
         self.addCleanup(fresh.close)
         sb = fresh.create_sandbox(wait_ready=False)
-        self.assertEqual(len(streamer.stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
+        self.assertEqual(len(streamer._require_rpc().stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
         self.assertGreater(pinger.ping(), 0.0)
         self.assertEqual(pinger.get_sandbox(sb.id).id, sb.id)
 

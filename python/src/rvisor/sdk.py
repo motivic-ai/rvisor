@@ -1,14 +1,15 @@
-"""Modal-inspired high-level Python SDK surface (`from rvisor import rvisor`)."""
+"""High-level Python SDK surface (`import rvisor`)."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import partial, wraps
+from functools import partial
 import math
 import shlex
 import threading
+import time
 from typing import Any, Callable, Concatenate, Generic, Iterator, Mapping, ParamSpec, Protocol, Sequence, TypeVar, overload
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
@@ -40,7 +41,7 @@ from .compute import (
     WorkflowRunStatus,
     _register_compute_frame_getter,
     resolve_effective_tier,
-    validate_schedule,
+    validate_tier,
 )
 from .data import (
     ABSENT,
@@ -73,117 +74,40 @@ from .data import (
     get_default_data_client,
     reset_default_data_client,
 )
-from .data_client import (
-    Consistency,
-    DataClient,
-    DataSession,
-    LockMode,
-    ObjectKind,
-    StatusCode,
-    resolve_data_url,
-)
+from .data_client import DataClient, DataSession
 from .errors import (
-    ApiError,
-    BoundViolationError,
-    CasMismatchError,
-    ConfigurationError,
-    DataError,
-    DataTimeoutError,
-    DrainingError,
-    ExecBusyError,
-    ExecFailedError,
-    ExecLimitError,
-    ExecTimeoutError,
-    FutureError,
-    FutureResolvedError,
-    LockContendedError,
-    LockError,
-    LockExpiredError,
-    LockNotHeldError,
-    LockTakenError,
     NotFoundError,
-    NotLeaderError,
-    RevisionConflictError,
-    RingLaggedError,
     RvisorError,
-    SandboxNotRunningError,
-    TimeoutError,
-    TransportError,
-    TunnelConflictError,
-    TunnelGenerationConflictError,
     TunnelGoneError,
-    TunnelLimitError,
-    TunnelNotTokenAuthError,
-    TxConflictError,
-    UnsupportedOperationError,
 )
 from .types import (
-    AcmeChallenge,
     AliasBinding,
-    AliasListResponse,
-    ApiKeyMetadata,
     AttachTicket,
     AttachTicketKind,
-    CertificateList,
-    CertificateMetadata,
+    AuthModeLiteral,
     CreateMode,
-    CustomDomainRecord,
-    DeleteAliasResponse,
-    DeleteFunctionPoolResponse,
-    DeleteIngressRouteResponse,
-    DeleteTunnelResponse,
     ExecResult,
-    ExitReason,
-    FrontendQuotasResponse,
-    FrontendSandboxItem,
-    FrontendSandboxResponse,
-    FrontendSandboxesResponse,
-    FrontendSandboxesSummary,
-    FrontendWorkersResponse,
-    FrontendWorkersSummary,
-    FunctionPool,
-    FunctionPoolList,
-    FunctionQueueSample,
-    FunctionRevision,
-    FunctionRevisionStatus,
-    FunctionStatus,
     GpuConstraint,
     GuestArch,
+    GuestArchLiteral,
     GuestOs,
-    HealthStatus,
-    IngressLookupResponse,
-    IngressRouteRecord,
-    IssuedApiKey,
-    IssuedServiceToken,
+    GuestOsLiteral,
     JobRuntime,
     JobTier,
     MAX_EXEC_TIMEOUT_MS,
+    PreemptionLiteral,
     PreemptionOutcome,
-    RetireFunctionRevisionResponse,
-    RevokedServiceToken,
+    RuntimeLiteral,
     SandboxExit,
     SandboxInfo,
-    ScaleFunctionResponse,
     SchedulingConstraints,
-    ServiceAuthMode,
-    ServiceTokenList,
-    ServiceTokenMetadata,
-    ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
-    StoreCertificateRequest,
-    TenantQuotaSnapshot,
-    TenantRecord,
-    TerminateOutcome,
+    SnapshotModeLiteral,
     TerminateResponse,
-    TierQuotaConfig,
-    TierQuotaUsage,
+    TierLiteral,
     TunnelAuth,
-    TunnelCurrent,
-    TunnelGenerationCurrent,
     TunnelInfo,
-    TunnelList,
-    WorkerInfo,
     validate_digest,
     validate_job_id,
 )
@@ -380,13 +304,60 @@ def reset_default_client() -> None:
 
 @dataclass(frozen=True)
 class Image:
-    """Image, cold-boot spec, snapshot, or multi-step build recipe descriptor."""
+    """Image, OCI reference, Dockerfile recipe, cold-boot spec, or snapshot descriptor.
+
+    Supports all 5 explicit constructor kwargs:
+    `Image(name=..., oci=..., dockerfile=..., snapshot_id=..., snapshot_name=...)`.
+    Image builds default to `tier="spot"`.
+    """
 
     name: str | None = None
+    oci: str | None = None
+    dockerfile: str | None = None
+    snapshot_id: str | None = None
+    snapshot_name: str | None = None
     image_digest: str | None = None
     spec_digest: str | None = None
     manifest_digest: str | None = None
     build_recipe: ImageBuildRecipe | None = None
+    tier: JobTier = JobTier.SPOT
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tier", JobTier.coerce(self.tier))
+        if self.oci is not None:
+            trimmed_oci = self.oci.strip()
+            if not trimmed_oci:
+                raise ValueError("oci image reference must not be empty")
+            object.__setattr__(self, "oci", trimmed_oci)
+            if self.name is None:
+                object.__setattr__(self, "name", trimmed_oci)
+        if self.dockerfile is not None and self.build_recipe is None:
+            parsed = Image.from_dockerfile(self.dockerfile, name=self.name)
+            object.__setattr__(self, "build_recipe", parsed.build_recipe)
+            if self.name is None:
+                object.__setattr__(self, "name", parsed.name)
+        if self.snapshot_id is not None:
+            sid = self.snapshot_id.strip()
+            if not sid:
+                raise ValueError("snapshot_id must not be empty")
+            object.__setattr__(self, "snapshot_id", sid)
+            if self.manifest_digest is None and len(sid) == 64:
+                try:
+                    object.__setattr__(self, "manifest_digest", validate_digest(sid, "snapshot_id"))
+                except ValueError:
+                    pass
+        if self.snapshot_name is not None:
+            sname = self.snapshot_name.strip()
+            if not sname:
+                raise ValueError("snapshot_name must not be empty")
+            object.__setattr__(self, "snapshot_name", sname)
+            if self.name is None:
+                object.__setattr__(self, "name", f"snapshot:{sname}")
+
+    @classmethod
+    def from_oci(cls, ref: str) -> Image:
+        """Reference an OCI registry image (for example, `'ghcr.io/org/app:v1'`)."""
+        return cls(oci=ref)
 
     @classmethod
     def ubuntu_slim(cls, tag: str = "latest") -> Image:
@@ -396,7 +367,7 @@ class Image:
 
     @classmethod
     def debian_slim(cls, python_version: str = "3.12") -> Image:
-        """Lightweight Debian+Python base image reference (Modal-style)."""
+        """Lightweight Debian+Python base image reference."""
         ref = f"python:{python_version}-slim"
         return cls(name=ref, build_recipe=ImageBuildRecipe(base_image=ref))
 
@@ -435,6 +406,7 @@ class Image:
                 steps.append(ImageBuildStep(instruction=instr, args=arg, snapshot_mode="delta"))
         return cls(
             name=name or f"dockerfile:{base}",
+            dockerfile=text + "\n",
             build_recipe=ImageBuildRecipe(
                 base_image=base,
                 steps=tuple(steps),
@@ -448,12 +420,15 @@ class Image:
         base = (
             self.build_recipe.base_image
             if self.build_recipe is not None
-            else (self.name or "ubuntu-slim:latest")
+            else (self.name or self.oci or "ubuntu-slim:latest")
         )
         prior = self.build_recipe.steps if self.build_recipe is not None else ()
         no_cache = self.build_recipe.no_cache if self.build_recipe is not None else False
         return Image(
             name=self.name or base,
+            oci=self.oci,
+            snapshot_id=self.snapshot_id,
+            snapshot_name=self.snapshot_name,
             image_digest=self.image_digest,
             spec_digest=self.spec_digest,
             manifest_digest=self.manifest_digest,
@@ -463,6 +438,7 @@ class Image:
                 final_snapshot_mode="full",
                 no_cache=no_cache,
             ),
+            tier=self.tier,
         )
 
     def run_commands(self, *commands: str) -> Image:
@@ -555,7 +531,8 @@ class Image:
         """Start a new sandbox from an existing `Snapshot` or manifest digest."""
         if isinstance(snapshot, Snapshot):
             return cls(
-                name=f"snapshot:{snapshot.snapshot_id}",
+                name=f"snapshot:{snapshot.id}",
+                snapshot_id=snapshot.id,
                 manifest_digest=validate_digest(snapshot.manifest_digest, "manifest_digest"),
             )
         return cls.from_digest(snapshot)
@@ -574,10 +551,17 @@ def _resolve_image_args(
     i_dig = image_digest
 
     if isinstance(image, Snapshot):
-        img_name = f"snapshot:{image.snapshot_id}"
+        img_name = f"snapshot:{image.id}"
         m_dig = m_dig or image.manifest_digest
     elif isinstance(image, Image):
-        img_name = image.name
+        if image.build_recipe is not None and (
+            image.build_recipe.steps or image.build_recipe.dockerfile_override is not None
+        ):
+            raise NotImplementedError(
+                "Image build_recipe cannot be executed directly by Sandbox.create yet; "
+                "build the image into a snapshot or registry image first"
+            )
+        img_name = image.name or image.oci
         m_dig = m_dig or image.manifest_digest
         s_dig = s_dig or image.spec_digest
         i_dig = i_dig or image.image_digest
@@ -785,10 +769,11 @@ class Sandbox:
         self,
         *,
         image: Image | Snapshot | str | None = None,
-        runtime: str | JobRuntime | None = None,
-        tier: str | JobTier = JobTier.ON_DEMAND,
+        runtime: RuntimeLiteral | JobRuntime | None = None,
+        tier: TierLiteral | JobTier = "on-demand",
+        within: float | None = None,
         within_ms: int | None = None,
-        preemption_outcome: str | PreemptionOutcome | None = None,
+        preemption_outcome: PreemptionLiteral | PreemptionOutcome | None = None,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
         shape_class: int | None = None,
@@ -800,10 +785,10 @@ class Sandbox:
         argv: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
         tty: bool | None = None,
-        wait_ready: bool | None = None,
+        wait: bool = True,
         constraints: SchedulingConstraints | None = None,
-        arch: str | GuestArch | None = None,
-        os: str | GuestOs | None = None,
+        arch: GuestArchLiteral | GuestArch | None = None,
+        os: GuestOsLiteral | GuestOs | None = None,
         cpu_caps: Sequence[str] | None = None,
         cpu_perf: float | None = None,
         cpu_class: str | None = None,
@@ -834,6 +819,11 @@ class Sandbox:
         if _info is not None:
             self._info = _info
         else:
+            if within is not None and within_ms is not None:
+                raise ValueError("pass either `within` (seconds) or `within_ms`, not both")
+            eff_within_ms = (
+                max(1, round(float(within) * 1000.0)) if within is not None else within_ms
+            )
             img_name, m_dig, s_dig, i_dig = _resolve_image_args(
                 image,
                 manifest_digest=manifest_digest,
@@ -855,13 +845,13 @@ class Sandbox:
                 env=env,
                 tty=tty,
                 tier=tier,
-                within_ms=within_ms,
+                within_ms=eff_within_ms,
                 preemption_outcome=preemption_outcome,
                 cpu_millis=cpu_millis,
                 memory_mib=memory_mib,
                 shape_class=shape_class,
                 deadline_unix_ms=deadline_unix_ms,
-                wait_ready=wait_ready,
+                wait=wait,
                 constraints=constraints,
                 arch=arch,
                 os=os,
@@ -886,10 +876,11 @@ class Sandbox:
         cls,
         *,
         image: Image | Snapshot | str | None = None,
-        runtime: str | JobRuntime | None = None,
-        tier: str | JobTier = JobTier.ON_DEMAND,
+        runtime: RuntimeLiteral | JobRuntime | None = None,
+        tier: TierLiteral | JobTier = "on-demand",
+        within: float | None = None,
         within_ms: int | None = None,
-        preemption_outcome: str | PreemptionOutcome | None = None,
+        preemption_outcome: PreemptionLiteral | PreemptionOutcome | None = None,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
         shape_class: int | None = None,
@@ -901,10 +892,10 @@ class Sandbox:
         argv: Sequence[str] | None = None,
         env: Mapping[str, str] | None = None,
         tty: bool | None = None,
-        wait_ready: bool | None = None,
+        wait: bool = True,
         constraints: SchedulingConstraints | None = None,
-        arch: str | GuestArch | None = None,
-        os: str | GuestOs | None = None,
+        arch: GuestArchLiteral | GuestArch | None = None,
+        os: GuestOsLiteral | GuestOs | None = None,
         cpu_caps: Sequence[str] | None = None,
         cpu_perf: float | None = None,
         cpu_class: str | None = None,
@@ -919,17 +910,12 @@ class Sandbox:
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
-        """Create and return a new `Sandbox`.
-
-        Args:
-            runtime: Isolation runtime (`'rvisor'`, `'bare'`, or `'vivid'`). `'vivid'`
-                runs a VM runtime with no network in this slice and is refused by APIs
-                until Vivid admission lands.
-        """
+        """Create and return a new `Sandbox` (ready by default: `wait=True`, `tier='on-demand'`)."""
         return cls(
             image=image,
             runtime=runtime,
             tier=tier,
+            within=within,
             within_ms=within_ms,
             preemption_outcome=preemption_outcome,
             cpu_millis=cpu_millis,
@@ -943,7 +929,7 @@ class Sandbox:
             argv=argv,
             env=env,
             tty=tty,
-            wait_ready=wait_ready,
+            wait=wait,
             constraints=constraints,
             arch=arch,
             os=os,
@@ -978,12 +964,12 @@ class Sandbox:
         snapshot: Snapshot | str,
         *,
         request_id: str | None = None,
-        tier: str | JobTier = JobTier.ON_DEMAND,
-        preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
+        tier: TierLiteral | JobTier = "on-demand",
+        preemption_outcome: PreemptionLiteral | PreemptionOutcome = "move",
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
         name: str | None = None,
-        wait_ready: bool | None = None,
+        wait: bool = True,
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
@@ -1003,7 +989,7 @@ class Sandbox:
             cpu_millis=cpu_millis,
             memory_mib=memory_mib,
             name=name,
-            wait_ready=wait_ready,
+            wait=wait,
         )
         return cls(app=app, client=c, _info=info, _track=True)
 
@@ -1015,20 +1001,16 @@ class Sandbox:
         *,
         manifest_digest: str | Snapshot | None = None,
         request_id: str | None = None,
-        tier: str | JobTier = JobTier.ON_DEMAND,
-        preemption_outcome: str | PreemptionOutcome = PreemptionOutcome.MOVE,
+        tier: TierLiteral | JobTier = "on-demand",
+        preemption_outcome: PreemptionLiteral | PreemptionOutcome = "move",
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
         name: str | None = None,
-        wait_ready: bool | None = None,
+        wait: bool = True,
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
-        """Resume a paused sandbox by ID or resume this handle in place, using its client.
-
-        Only a paused sandbox resumes. One that ended any other way is refused (`ApiError` 409)
-        and stays ended; `Sandbox.clone` starts a new sandbox from a snapshot of it.
-        """
+        """Resume a paused sandbox by ID or resume this handle in place, using its client."""
         m_dig: str | None = None
         if isinstance(manifest_digest, Snapshot):
             m_dig = validate_digest(manifest_digest.manifest_digest, "manifest_digest")
@@ -1050,7 +1032,7 @@ class Sandbox:
             cpu_millis=cpu_millis,
             memory_mib=memory_mib,
             name=name,
-            wait_ready=wait_ready,
+            wait=wait,
         )
         if handle is not None:
             handle._info = info
@@ -1114,7 +1096,8 @@ class Sandbox:
 
     def bind_alias(self, alias: str, *, network_id: int | None = None) -> AliasBinding:
         """Bind a tenant-scoped alias (`PUT /v1/aliases/<alias>`) to this sandbox."""
-        return self._client.set_alias(alias, self._info.job_id, network_id=network_id)
+        from .admin import AdminClient
+        return AdminClient.set_alias(self._client, alias, self._info.job_id, network_id=network_id)  # type: ignore[arg-type]
 
     def tunnel(self, port: int, *, public: bool = False) -> Tunnel:
         """Get or create a tunnel exposing `port` (`PUT /v1/sandboxes/<id>/tunnels/<port>`).
@@ -1248,41 +1231,73 @@ class Sandbox:
         with self.attach(kill_on_close=kill_on_close, heartbeat_timeout=heartbeat_timeout) as session:
             return console_interact(session, raw=raw, stdin_fd=stdin_fd, stdout_fd=stdout_fd)
 
-    def output(self, *, offset: int = 0) -> SandboxOutput:
-        """What this sandbox has written to its console from byte `offset`."""
-        return self._client.sandbox_output(self._info.job_id, offset=offset)
+    def logs(
+        self,
+        *,
+        follow: bool = False,
+        offset: int = 0,
+        poll_interval: float = 0.05,
+    ) -> SandboxOutput | Iterator[bytes]:
+        """Read or stream console output written by this sandbox from byte `offset`.
+
+        With `follow=False` (default), returns a `SandboxOutput` snapshot.
+        With `follow=True`, yields `bytes` chunks until the sandbox exits.
+        """
+        if not follow:
+            return self._client.sandbox_output(self._info.job_id, offset=offset)
+
+        def _stream() -> Iterator[bytes]:
+            cursor = offset
+            while True:
+                out = self._client.sandbox_output(self._info.job_id, offset=cursor)
+                if out.data:
+                    yield out.data
+                    cursor = out.next_offset
+                if self.status().is_terminal:
+                    tail = self._client.sandbox_output(self._info.job_id, offset=cursor)
+                    if tail.data:
+                        yield tail.data
+                    break
+                time.sleep(poll_interval)
+
+        return _stream()
 
     def pause(self) -> Snapshot:
         """Durably stop this sandbox and return the snapshot from which it can resume."""
-        snap = self.snapshot(mode=SnapshotMode.STOP)
+        snap = self.snapshot(mode="stop")
         self._info = replace(self._info, state="stopped", last_snapshot=snap.manifest_digest)
         return snap
 
-    def snapshot(self, *, mode: str | SnapshotMode = SnapshotMode.STOP) -> Snapshot:
-        """Capture a snapshot of this sandbox (M2+/M3+)."""
+    def snapshot(self, *, mode: SnapshotModeLiteral | SnapshotMode = "stop") -> Snapshot:
+        """Capture a snapshot of this sandbox (`'stop'`, `'live'`, `'fork'`, `'template'`)."""
         return self._client.snapshot_sandbox(self._info.job_id, mode=mode)
 
     def fork(
         self,
         *,
         request_id: str | None = None,
-        tier: str | JobTier | None = None,
-        preemption_outcome: str | PreemptionOutcome | None = None,
-        wait_ready: bool | None = None,
+        tier: TierLiteral | JobTier | None = None,
+        preemption_outcome: PreemptionLiteral | PreemptionOutcome | None = None,
+        wait: bool = True,
     ) -> Sandbox:
-        """Fork this sandbox into a new independent `Sandbox` (M3+)."""
+        """Fork this sandbox into a new independent `Sandbox` (ready by default: `wait=True`)."""
         info = self._client.fork_sandbox(
             self._info.job_id,
             request_id=request_id,
             tier=tier,
             preemption_outcome=preemption_outcome,
-            wait_ready=wait_ready,
+            wait=wait,
         )
         return Sandbox(app=self._app, client=self._client, _info=info, _track=True)
 
-    def terminate(self, *, grace_ms: int | None = None) -> TerminateResponse:
-        """Request graceful termination (`SIGTERM`, then `SIGKILL` after grace period)."""
-        resp = self._client.terminate_sandbox(self._info.job_id, grace_ms=grace_ms)
+    def terminate(
+        self,
+        *,
+        grace: float | None = None,
+        grace_ms: int | None = None,
+    ) -> TerminateResponse:
+        """Request graceful termination (`SIGTERM`, then `SIGKILL` after grace period in seconds)."""
+        resp = self._client.terminate_sandbox(self._info.job_id, grace=grace, grace_ms=grace_ms)
         self._terminated_locally = True
         return resp
 
@@ -1352,6 +1367,7 @@ class App:
         self._workflows: dict[str, WorkflowHandle] = {}
         self._steps: dict[str, StepHandle] = {}
         self._services: dict[str, ServiceHandle] = {}
+        self._classes: dict[str, type[Any]] = {}
 
     @property
     def sandboxes(self) -> list[Sandbox]:
@@ -1410,7 +1426,7 @@ class App:
         self,
         name: str | None = None,
         **kwargs: Any,
-    ) -> tuple[FutureHandle, FutureControl]:
+    ) -> Future:
         """Create a `Future` scoped to this `App`'s namespace / ephemeral session."""
         kwargs.setdefault("app", self)
         return Future(name, **kwargs)
@@ -1454,29 +1470,29 @@ class App:
         fn: Callable[..., _T] | None = None,
         *,
         name: str | None = None,
-        schedule: str | JobTier = JobTier.SPOT,
+        tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: str | JobRuntime = JobRuntime.RVISOR,
+        runtime: RuntimeLiteral | JobRuntime = "rvisor",
         image: Any = None,
-        trigger: Cron | None = None,
+        schedule: Cron | None = None,
         serialize: str = "pickle",
         cpu_millis: int = 1000,
         memory_mib: int = 512,
         auto_worker: bool = True,
         worker_concurrency: int = 4,
     ) -> Any:
-        """Register a named deployed `Function` on this `App` (defaults to `schedule='spot'`)."""
+        """Register a named deployed `Function` on this `App` (defaults to `tier='spot'`)."""
 
         def decorator(func: Callable[..., _T]) -> FunctionHandle:
             handle = FunctionHandle(
                 func,
                 name=name,
                 app=self,
-                schedule=schedule,
+                tier=tier,
                 within=within,
                 runtime=runtime,
                 image=image,
-                trigger=trigger,
+                schedule=schedule,
                 serialize=serialize,
                 cpu_millis=cpu_millis,
                 memory_mib=memory_mib,
@@ -1490,28 +1506,102 @@ class App:
             return decorator(fn)
         return decorator
 
+    def cron(
+        self,
+        expr: str | Cron,
+        *,
+        name: str | None = None,
+        tier: TierLiteral | JobTier = "spot",
+        within: float | None = None,
+        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        image: Any = None,
+        at_least_once: bool = True,
+        cancel_existing_run: bool = False,
+        serialize: str = "pickle",
+        cpu_millis: int = 1000,
+        memory_mib: int = 512,
+    ) -> Callable[[Callable[..., _T]], FunctionHandle]:
+        """Register a cron-scheduled function on this `App` (`@app.cron('*/5 * * * *')`)."""
+        cron_obj = (
+            expr
+            if isinstance(expr, Cron)
+            else Cron(
+                expr,
+                at_least_once=at_least_once,
+                cancel_existing_run=cancel_existing_run,
+            )
+        )
+        return self.function(
+            name=name,
+            tier=tier,
+            within=within,
+            runtime=runtime,
+            image=image,
+            schedule=cron_obj,
+            serialize=serialize,
+            cpu_millis=cpu_millis,
+            memory_mib=memory_mib,
+        )
+
+    def cls(
+        self,
+        target_cls: type[_T] | None = None,
+        *,
+        name: str | None = None,
+        tier: TierLiteral | JobTier = "spot",
+        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        image: Any = None,
+        cpu_millis: int = 1000,
+        memory_mib: int = 512,
+    ) -> Any:
+        """Register a stateful class on this `App` (`@app.cls(image=...)`)."""
+        resolved_tier = JobTier.coerce(tier)
+        resolved_rt = JobRuntime.coerce(runtime)
+
+        def decorator(klass: type[_T]) -> type[_T]:
+            cls_name = name or klass.__name__
+            setattr(
+                klass,
+                "_rvisor_cls_spec",
+                {
+                    "name": cls_name,
+                    "app_name": self.name,
+                    "tier": resolved_tier.value,
+                    "runtime": resolved_rt.value,
+                    "image": image,
+                    "cpu_millis": int(cpu_millis),
+                    "memory_mib": int(memory_mib),
+                },
+            )
+            self._classes[cls_name] = klass
+            return klass
+
+        if target_cls is not None:
+            return decorator(target_cls)
+        return decorator
+
     def workflow(
         self,
         fn: Callable[..., _T] | None = None,
         *,
         name: str | None = None,
-        schedule: str | JobTier = JobTier.SPOT,
+        tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: str | JobRuntime = JobRuntime.RVISOR,
-        trigger: Cron | None = None,
+        runtime: RuntimeLiteral | JobRuntime = "rvisor",
+        schedule: Cron | None = None,
         serialize: str = "pickle",
     ) -> Any:
-        """Register a named deployed `Workflow` on this `App` (defaults to `schedule='spot'`)."""
+        """Register a named deployed `Workflow` on this `App` (defaults to `tier='spot'`)."""
 
         def decorator(func: Callable[..., _T]) -> WorkflowHandle:
             handle = WorkflowHandle(
                 func,
                 name=name,
                 app=self,
-                schedule=schedule,
+                tier=tier,
                 within=within,
                 runtime=runtime,
-                trigger=trigger,
+                schedule=schedule,
                 serialize=serialize,
             )
             self._workflows[handle.name] = handle
@@ -1526,20 +1616,20 @@ class App:
         fn: Callable[..., _T] | None = None,
         *,
         name: str | None = None,
-        schedule: str | JobTier = JobTier.SPOT,
+        tier: TierLiteral | JobTier = "spot",
         within: float | None = None,
-        runtime: str | JobRuntime = JobRuntime.RVISOR,
+        runtime: RuntimeLiteral | JobRuntime = "rvisor",
         retry_policy: RetryPolicy | None = None,
         serialize: str = "pickle",
     ) -> Any:
-        """Register a durable `Step` scoped to this `App` (defaults to `schedule='spot'`)."""
+        """Register a durable `Step` scoped to this `App` (defaults to `tier='spot'`)."""
 
         def decorator(func: Callable[..., _T]) -> StepHandle:
             handle = StepHandle(
                 func,
                 name=name,
                 app=self,
-                schedule=schedule,
+                tier=tier,
                 within=within,
                 runtime=runtime,
                 retry_policy=retry_policy,
@@ -1563,19 +1653,19 @@ class App:
         load_factor_pct: int = 125,
         exposure: str | ExposureMode = ExposureMode.SHARED_PROXY,
         per_request_router: bool = True,
-        drain_timeout_ms: int = 30_000,
+        drain_timeout: float = 30.0,
         scale_from_zero: ScaleFromZeroConfig | None = None,
-        auth: str | AuthMode = AuthMode.PUBLIC,
+        auth: AuthModeLiteral | AuthMode = "public",
         min_replicas: int = 0,
         max_replicas: int = 16,
         target_in_flight: int = 32,
-        schedule: str | JobTier = JobTier.ON_DEMAND,
-        runtime: str | JobRuntime = JobRuntime.RVISOR,
+        tier: TierLiteral | JobTier = "on-demand",
+        runtime: RuntimeLiteral | JobRuntime = "rvisor",
         image: Any = None,
         cpu_millis: int = 1000,
         memory_mib: int = 512,
     ) -> Any:
-        """Thin SDK spelling for a deployed long-lived service replica pool (Issue #210 / #212)."""
+        """Thin SDK spelling for a deployed long-lived service replica pool."""
 
         def decorator(func: Callable[..., _T]) -> ServiceHandle:
             handle = Server(
@@ -1588,13 +1678,13 @@ class App:
                 load_factor_pct=load_factor_pct,
                 exposure=exposure,
                 per_request_router=per_request_router,
-                drain_timeout_ms=drain_timeout_ms,
+                drain_timeout=drain_timeout,
                 scale_from_zero=scale_from_zero,
                 auth=auth,
                 min_replicas=min_replicas,
                 max_replicas=max_replicas,
                 target_in_flight=target_in_flight,
-                schedule=schedule,
+                tier=tier,
                 runtime=runtime,
                 image=image,
                 cpu_millis=cpu_millis,
@@ -1607,522 +1697,74 @@ class App:
             return decorator(fn)
         return decorator
 
+    def deploy(
+        self,
+        *,
+        image: Image | str | None = None,
+        python: str = "python3",
+        env: Mapping[str, str] | None = None,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+        data_client: DataClient | None = None,
+        **pool: Any,
+    ) -> dict[str, Any]:
+        """Deploy all registered `@app.function` and `@app.workflow` entries on this `App`."""
+        from .deploy import deploy_function
+        from .workflow_deploy import deploy_workflow
+
+        resolved_client = _get_default_client(client=client, app=self)
+        resolved_data = get_default_data_client(data_client=data_client, app=self)
+        default_img = (
+            (image.name or image.oci) if isinstance(image, Image) else image
+        )
+
+        deployed_fns: dict[str, Any] = {}
+        for fn_name, handle in self._functions.items():
+            fn_img = handle.image
+            if isinstance(fn_img, Image):
+                fn_img = fn_img.name or fn_img.oci
+            eff_img = fn_img or default_img
+            if not eff_img:
+                raise ValueError(
+                    f"App.deploy requires an `image` for function {fn_name!r}"
+                )
+            deployed_fns[fn_name] = deploy_function(
+                handle,
+                image=str(eff_img),
+                name=fn_name,
+                python=python,
+                env=env,
+                tenant_id=tenant_id,
+                client=resolved_client,
+                data_client=resolved_data,
+                tier=handle.tier,
+                **pool,
+            )
+
+        deployed_wfs: dict[str, Any] = {}
+        for wf_name, handle in self._workflows.items():
+            if not default_img:
+                raise ValueError(
+                    f"App.deploy requires an `image` for workflow {wf_name!r}"
+                )
+            step_map = {k: h._fn for k, h in self._steps.items()}
+            deployed_wfs[wf_name] = deploy_workflow(
+                handle,
+                steps=step_map,
+                image=str(default_img),
+                name=wf_name,
+                python=python,
+                env=env,
+                tenant_id=tenant_id,
+                client=resolved_client,
+                data_client=resolved_data,
+                tier=handle.tier,
+                **pool,
+            )
+
+        return {"functions": deployed_fns, "workflows": deployed_wfs}
+
     def __call__(self, fn: Callable[..., _T]) -> FunctionHandle:
         """Allow `@rvisor.App("name")` to be used directly as a function decorator."""
         return self.function(fn)
 
-
-class _FrontendNamespace:
-    """Read-only `/v1/frontend/*` JSON display namespace (`rvisor.frontend.*`)."""
-
-    @staticmethod
-    def sandboxes(*, client: Client | None = None) -> FrontendSandboxesResponse:
-        """Read-only JSON display summary of sandboxes (`GET /v1/frontend/sandboxes`)."""
-        return _get_default_client(client=client).frontend_sandboxes()
-
-    @staticmethod
-    def sandbox(job_id: str, *, client: Client | None = None) -> FrontendSandboxResponse:
-        """Read-only JSON display view of one sandbox (`GET /v1/frontend/sandboxes/<id>`)."""
-        return _get_default_client(client=client).frontend_sandbox(job_id)
-
-    @staticmethod
-    def workers(*, client: Client | None = None) -> FrontendWorkersResponse:
-        """Read-only JSON display summary of workers (`GET /v1/frontend/workers`)."""
-        return _get_default_client(client=client).frontend_workers()
-
-    @staticmethod
-    def quotas(
-        *,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> FrontendQuotasResponse:
-        """Read-only JSON display of tenant quotas (`GET /v1/frontend/quotas`)."""
-        return _get_default_client(client=client).frontend_quotas(tenant_id=tenant_id)
-
-
-class _AliasesNamespace:
-    """Tenant-scoped sandbox alias directory (`rvisor.aliases.*`)."""
-
-    @staticmethod
-    def list(*, client: Client | None = None) -> AliasListResponse:
-        return _get_default_client(client=client).list_aliases()
-
-    @staticmethod
-    def get(alias: str, *, client: Client | None = None) -> AliasBinding:
-        return _get_default_client(client=client).get_alias(alias)
-
-    @staticmethod
-    def set(
-        alias: str,
-        job_id: str,
-        *,
-        network_id: int | None = None,
-        client: Client | None = None,
-    ) -> AliasBinding:
-        return _get_default_client(client=client).set_alias(alias, job_id, network_id=network_id)
-
-    @staticmethod
-    def delete(alias: str, *, client: Client | None = None) -> DeleteAliasResponse:
-        return _get_default_client(client=client).delete_alias(alias)
-
-
-class _TenantsNamespace:
-    """Tenant, API key, and quota management (`rvisor.tenants.*`)."""
-
-    @staticmethod
-    def create(
-        tenant_id: int,
-        *,
-        name: str | None = None,
-        quota_mode: str | None = None,
-        enabled: bool | None = None,
-        issue_key: bool = False,
-        api_key: str | None = None,
-        client: Client | None = None,
-    ) -> TenantRecord:
-        return _get_default_client(client=client).create_tenant(
-            tenant_id,
-            name=name,
-            quota_mode=quota_mode,
-            enabled=enabled,
-            issue_key=issue_key,
-            api_key=api_key,
-        )
-
-    @staticmethod
-    def list(*, client: Client | None = None) -> list[TenantRecord]:
-        return _get_default_client(client=client).list_tenants()
-
-    @staticmethod
-    def get(tenant_id: int, *, client: Client | None = None) -> TenantRecord:
-        return _get_default_client(client=client).get_tenant(tenant_id)
-
-    @staticmethod
-    def issue_key(
-        tenant_id: int,
-        *,
-        label: str | None = None,
-        api_key: str | None = None,
-        client: Client | None = None,
-    ) -> IssuedApiKey:
-        return _get_default_client(client=client).issue_tenant_key(
-            tenant_id, label=label, api_key=api_key
-        )
-
-    @staticmethod
-    def keys(tenant_id: int, *, client: Client | None = None) -> list[ApiKeyMetadata]:
-        return _get_default_client(client=client).list_tenant_keys(tenant_id)
-
-    @staticmethod
-    def quotas(tenant_id: int, *, client: Client | None = None) -> TenantQuotaSnapshot:
-        return _get_default_client(client=client).get_tenant_quotas(tenant_id)
-
-
-class _IngressNamespace:
-    """Shared-address ingress route & custom-domain directory (`rvisor.ingress.*`)."""
-
-    @staticmethod
-    def upsert_route(
-        hostname: str,
-        *,
-        job_id: str,
-        port: int = 8080,
-        network_id: int | None = None,
-        exposure_mode: str = "shared_proxy",
-        tls_mode: str = "terminate",
-        auth_mode: str | ServiceAuthMode | None = None,
-        cert_id: int | None = None,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> IngressRouteRecord:
-        return _get_default_client(client=client).upsert_ingress_route(
-            hostname,
-            job_id=job_id,
-            port=port,
-            network_id=network_id,
-            exposure_mode=exposure_mode,
-            tls_mode=tls_mode,
-            auth_mode=auth_mode,
-            cert_id=cert_id,
-            tenant_id=tenant_id,
-        )
-
-    @staticmethod
-    def delete_route(hostname: str, *, client: Client | None = None) -> DeleteIngressRouteResponse:
-        return _get_default_client(client=client).delete_ingress_route(hostname)
-
-    @staticmethod
-    def lookup(hostname: str, *, client: Client | None = None) -> IngressLookupResponse:
-        return _get_default_client(client=client).lookup_ingress(hostname)
-
-    @staticmethod
-    def register_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
-        return _get_default_client(client=client).register_ingress_domain(hostname)
-
-    @staticmethod
-    def get_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
-        return _get_default_client(client=client).get_ingress_domain(hostname)
-
-    @staticmethod
-    def verify_domain(
-        hostname: str, txt_token: str, *, client: Client | None = None
-    ) -> CustomDomainRecord:
-        return _get_default_client(client=client).verify_ingress_domain(hostname, txt_token)
-
-    @staticmethod
-    def revoke_domain(hostname: str, *, client: Client | None = None) -> CustomDomainRecord:
-        return _get_default_client(client=client).revoke_ingress_domain(hostname)
-
-    @staticmethod
-    def set_acme_http01(
-        hostname: str,
-        token: str,
-        key_authorization: str,
-        *,
-        client: Client | None = None,
-    ) -> AcmeChallenge:
-        return _get_default_client(client=client).set_acme_http01(
-            hostname, token, key_authorization
-        )
-
-    @staticmethod
-    def lookup_acme_http01(
-        hostname: str,
-        token: str,
-        *,
-        client: Client | None = None,
-    ) -> AcmeChallenge:
-        return _get_default_client(client=client).lookup_acme_http01(hostname, token)
-
-    @staticmethod
-    def store_cert(
-        cert_id: int | StoreCertificateRequest,
-        cert_chain_pem: str | None = None,
-        private_key: str | None = None,
-        *,
-        hostname: str | None = None,
-        is_wildcard: bool = False,
-        tenant_id: int | None = None,
-        expires_at_unix_ms: int | None = None,
-        client: Client | None = None,
-    ) -> CertificateMetadata:
-        return _get_default_client(client=client).store_cert(
-            cert_id,
-            cert_chain_pem,
-            private_key,
-            hostname=hostname,
-            is_wildcard=is_wildcard,
-            tenant_id=tenant_id,
-            expires_at_unix_ms=expires_at_unix_ms,
-        )
-
-    @staticmethod
-    def list_certs(
-        *,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> CertificateList:
-        return _get_default_client(client=client).list_certs(tenant_id=tenant_id)
-
-    @staticmethod
-    def get_cert(
-        cert_id: int,
-        *,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> CertificateMetadata:
-        return _get_default_client(client=client).get_cert(cert_id, tenant_id=tenant_id)
-
-
-class _TokensNamespace:
-    """Service and workspace bearer token management (`rvisor.tokens.*`)."""
-
-    @staticmethod
-    def issue_service_token(
-        service_id: str,
-        *,
-        label: str | None = None,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> IssuedServiceToken:
-        return _get_default_client(client=client).issue_service_token(
-            service_id, label=label, tenant_id=tenant_id
-        )
-
-    @staticmethod
-    def list_service_tokens(
-        service_id: str,
-        *,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> ServiceTokenList:
-        return _get_default_client(client=client).list_service_tokens(
-            service_id, tenant_id=tenant_id
-        )
-
-    @staticmethod
-    def revoke_service_token(
-        service_id: str,
-        token_id: str,
-        *,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> RevokedServiceToken:
-        return _get_default_client(client=client).revoke_service_token(
-            service_id, token_id, tenant_id=tenant_id
-        )
-
-    @staticmethod
-    def issue_workspace_service_token(
-        *,
-        label: str | None = None,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> IssuedServiceToken:
-        return _get_default_client(client=client).issue_workspace_service_token(
-            label=label, tenant_id=tenant_id
-        )
-
-    @staticmethod
-    def list_workspace_service_tokens(
-        *,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> ServiceTokenList:
-        return _get_default_client(client=client).list_workspace_service_tokens(
-            tenant_id=tenant_id
-        )
-
-    @staticmethod
-    def revoke_workspace_service_token(
-        token_id: str,
-        *,
-        tenant_id: int | None = None,
-        client: Client | None = None,
-    ) -> RevokedServiceToken:
-        return _get_default_client(client=client).revoke_workspace_service_token(
-            token_id, tenant_id=tenant_id
-        )
-
-
-class _RvisorNamespace:
-    """Namespace exposed via `from rvisor import rvisor`."""
-
-    frontend = _FrontendNamespace()
-    aliases = _AliasesNamespace()
-    tenants = _TenantsNamespace()
-    ingress = _IngressNamespace()
-    tokens = _TokensNamespace()
-
-    App = App
-    Sandbox = Sandbox
-    Tunnel = Tunnel
-    TunnelAuth = TunnelAuth
-    TunnelCurrent = TunnelCurrent
-    TunnelGenerationCurrent = TunnelGenerationCurrent
-    TunnelInfo = TunnelInfo
-    TunnelList = TunnelList
-    DeleteTunnelResponse = DeleteTunnelResponse
-    Image = Image
-    Snapshot = Snapshot
-    ExecResult = ExecResult
-    Client = Client
-    JobTier = JobTier
-    JobRuntime = JobRuntime
-    PreemptionOutcome = PreemptionOutcome
-    CreateMode = CreateMode
-    SnapshotMode = SnapshotMode
-    TerminateOutcome = TerminateOutcome
-    ExitReason = ExitReason
-    SandboxInfo = SandboxInfo
-    SandboxExit = SandboxExit
-    WorkerInfo = WorkerInfo
-    TerminateResponse = TerminateResponse
-    HealthStatus = HealthStatus
-    FrontendSandboxesSummary = FrontendSandboxesSummary
-    FrontendSandboxItem = FrontendSandboxItem
-    FrontendSandboxesResponse = FrontendSandboxesResponse
-    FrontendSandboxResponse = FrontendSandboxResponse
-    FrontendWorkersSummary = FrontendWorkersSummary
-    FrontendWorkersResponse = FrontendWorkersResponse
-    TierQuotaConfig = TierQuotaConfig
-    ShardQuotaUsage = ShardQuotaUsage
-    TierQuotaUsage = TierQuotaUsage
-    TenantQuotaSnapshot = TenantQuotaSnapshot
-    FrontendQuotasResponse = FrontendQuotasResponse
-    AliasBinding = AliasBinding
-    AliasListResponse = AliasListResponse
-    DeleteAliasResponse = DeleteAliasResponse
-    ApiKeyMetadata = ApiKeyMetadata
-    IssuedApiKey = IssuedApiKey
-    TenantRecord = TenantRecord
-    IngressRouteRecord = IngressRouteRecord
-    DeleteIngressRouteResponse = DeleteIngressRouteResponse
-    IngressLookupResponse = IngressLookupResponse
-    CustomDomainRecord = CustomDomainRecord
-    ServiceAuthMode = ServiceAuthMode
-    ServiceTokenMetadata = ServiceTokenMetadata
-    IssuedServiceToken = IssuedServiceToken
-    ServiceTokenList = ServiceTokenList
-    RevokedServiceToken = RevokedServiceToken
-    AcmeChallenge = AcmeChallenge
-    StoreCertificateRequest = StoreCertificateRequest
-    CertificateMetadata = CertificateMetadata
-    CertificateList = CertificateList
-    FunctionPool = FunctionPool
-    FunctionPoolList = FunctionPoolList
-    FunctionRevision = FunctionRevision
-    FunctionQueueSample = FunctionQueueSample
-    FunctionRevisionStatus = FunctionRevisionStatus
-    FunctionStatus = FunctionStatus
-    RetireFunctionRevisionResponse = RetireFunctionRevisionResponse
-    ScaleFunctionResponse = ScaleFunctionResponse
-    DeleteFunctionPoolResponse = DeleteFunctionPoolResponse
-
-    # Compute primitives (Issue #210 / #212)
-    Function = staticmethod(Function)
-    FunctionHandle = FunctionHandle
-    FunctionCall = FunctionCall
-    Workflow = staticmethod(Workflow)
-    WorkflowHandle = WorkflowHandle
-    WorkflowRun = WorkflowRun
-    WorkflowRunStatus = WorkflowRunStatus
-    Step = staticmethod(Step)
-    StepHandle = StepHandle
-    StepCall = StepCall
-    StepRecord = StepRecord
-    Cron = Cron
-    RetryPolicy = RetryPolicy
-    BalancingPolicy = BalancingPolicy
-    ExposureMode = ExposureMode
-    AuthMode = AuthMode
-    ScaleFromZeroConfig = ScaleFromZeroConfig
-    ServiceSpec = ServiceSpec
-    ServiceHandle = ServiceHandle
-    Server = staticmethod(Server)
-    ImageBuildStep = ImageBuildStep
-    ImageBuildRecipe = ImageBuildRecipe
-    validate_schedule = staticmethod(validate_schedule)
-    resolve_effective_tier = staticmethod(resolve_effective_tier)
-
-    # Data primitives & client
-    Ring = Ring
-    Queue = Queue
-    Dict = Dict
-    Counter = Counter
-    Lock = Lock
-    RLock = RLock
-    RWLock = RWLock
-    Future = Future
-    FutureHandle = FutureHandle
-    FutureControl = FutureControl
-    FutureNotification = FutureNotification
-    RingEntry = RingEntry
-    RingAppendResult = RingAppendResult
-    RingSeekResult = RingSeekResult
-    RingStats = RingStats
-    QueueMessage = QueueMessage
-    QueuePutResult = QueuePutResult
-    QueueStats = QueueStats
-    DictEntry = DictEntry
-    DictKeysPage = DictKeysPage
-    DictTxPut = DictTxPut
-    DictTxDelete = DictTxDelete
-    CasResult = CasResult
-    LeaseHandle = LeaseHandle
-    LeaseInfo = LeaseInfo
-    ABSENT = ABSENT
-    DataClient = DataClient
-    DataSession = DataSession
-    Consistency = Consistency
-    ObjectKind = ObjectKind
-    LockMode = LockMode
-    StatusCode = StatusCode
-
-    # Exceptions
-    RvisorError = RvisorError
-    ConfigurationError = ConfigurationError
-    TransportError = TransportError
-    ApiError = ApiError
-    NotFoundError = NotFoundError
-    RevisionConflictError = RevisionConflictError
-    TunnelConflictError = TunnelConflictError
-    TunnelGenerationConflictError = TunnelGenerationConflictError
-    TunnelGoneError = TunnelGoneError
-    TunnelLimitError = TunnelLimitError
-    TunnelNotTokenAuthError = TunnelNotTokenAuthError
-    UnsupportedOperationError = UnsupportedOperationError
-    TimeoutError = TimeoutError
-    ExecTimeoutError = ExecTimeoutError
-    SandboxNotRunningError = SandboxNotRunningError
-    ExecLimitError = ExecLimitError
-    ExecFailedError = ExecFailedError
-    ExecBusyError = ExecBusyError
-    DataError = DataError
-    DataTimeoutError = DataTimeoutError
-    DrainingError = DrainingError
-    NotLeaderError = NotLeaderError
-    RingLaggedError = RingLaggedError
-    LockError = LockError
-    LockContendedError = LockContendedError
-    LockExpiredError = LockExpiredError
-    LockTakenError = LockTakenError
-    LockNotHeldError = LockNotHeldError
-    FutureResolvedError = FutureResolvedError
-    FutureError = FutureError
-    CasMismatchError = CasMismatchError
-    BoundViolationError = BoundViolationError
-    TxConflictError = TxConflictError
-
-    @staticmethod
-    def connect(
-        url: str | None = None,
-        *,
-        api_key: str | None = None,
-        timeout: float = 30.0,
-    ) -> Client:
-        """Create an explicit `Client` targeting `url` (or `RVISOR_API_URL`)."""
-        return Client(url=url, api_key=api_key, timeout=timeout)
-
-    @staticmethod
-    def connect_data(
-        url: str | None = None,
-        *,
-        timeout: float = 30.0,
-        pool_size: int = 32,
-    ) -> DataClient:
-        """Create an explicit binary `RVDT` v2 `DataClient` targeting `url` (or `RVISOR_DATA_URL`)."""
-        return DataClient(url=url, timeout=timeout, pool_size=pool_size)
-
-    @staticmethod
-    def resolve_data_url(url: str | None = None) -> str:
-        """Resolve `url` or `RVISOR_DATA_URL`."""
-        return resolve_data_url(url)
-
-    @staticmethod
-    def reset_default_data_client() -> None:
-        """Close and drop the cached default `DataClient`."""
-        reset_default_data_client()
-
-    @staticmethod
-    def health(*, client: Client | None = None) -> HealthStatus:
-        """Check `GET /healthz` against the active or default client."""
-        return _get_default_client(client=client).health()
-
-    @staticmethod
-    def workers(*, client: Client | None = None) -> list[WorkerInfo]:
-        """List workers via `GET /v1/workers`."""
-        return _get_default_client(client=client).list_workers()
-
-    @staticmethod
-    def generate_request_id() -> str:
-        """Generate a random 32-hex-character idempotency request ID."""
-        return generate_request_id()
-
-    @staticmethod
-    def reset_default_client() -> None:
-        """Close and drop the cached default client."""
-        reset_default_client()
-
-
-rvisor = _RvisorNamespace()

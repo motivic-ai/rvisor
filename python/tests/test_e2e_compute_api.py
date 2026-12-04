@@ -17,6 +17,7 @@ import unittest
 from contextlib import redirect_stdout
 from typing import Any
 
+from rvisor.sdk import reset_default_client
 from test_functions_cron import _MockFunctionsCronServer
 from test_tunnels import _FakeTunnelApiServer
 
@@ -109,7 +110,7 @@ class E2EComputeApiTests(unittest.TestCase):
                 os.environ["RVISOR_DATA_URL"] = data_url
             if spec_digest is not None:
                 os.environ["RVISOR_SPEC_DIGEST"] = spec_digest
-            self.e2e.rvisor.reset_default_client()
+            reset_default_client()
             return self.e2e.run_compute_tier(strict=strict)
         finally:
             for k, v in saved.items():
@@ -117,7 +118,7 @@ class E2EComputeApiTests(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
-            self.e2e.rvisor.reset_default_client()
+            reset_default_client()
 
     def test_compute_api_crud_cases_pass_without_data_url(self) -> None:
         with _MockFunctionsCronServer() as srv:

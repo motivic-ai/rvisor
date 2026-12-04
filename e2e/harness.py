@@ -23,7 +23,10 @@ _SDK_SRC = os.path.join(_REPO_ROOT, "python", "src")
 if _SDK_SRC not in sys.path and os.path.isdir(_SDK_SRC):
     sys.path.insert(0, _SDK_SRC)
 
-from rvisor import resolve_api_key, resolve_api_url, resolve_data_url, rvisor  # noqa: E402
+import rvisor  # noqa: E402
+from rvisor.client import resolve_api_key, resolve_api_url  # noqa: E402
+from rvisor.data_client import resolve_data_url  # noqa: E402
+from rvisor.errors import ConfigurationError, UnsupportedOperationError  # noqa: E402
 
 # Monotonic binary version tag matching `rvisor_protocol::BINARY_VERSION_TAG`.
 _BINARY_VERSION = "v1"
@@ -83,14 +86,14 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
 def _safe_api_url() -> str:
     try:
         return resolve_api_url()
-    except rvisor.ConfigurationError:
+    except ConfigurationError:
         return ""
 
 
 def _safe_data_url() -> str:
     try:
         return resolve_data_url()
-    except rvisor.ConfigurationError:
+    except ConfigurationError:
         return ""
 
 
@@ -119,7 +122,7 @@ def _run_case(
             duration_ms=(time.perf_counter() - t0) * 1000.0,
             detail=str(exc),
         )
-    except rvisor.UnsupportedOperationError as exc:
+    except UnsupportedOperationError as exc:
         elapsed = (time.perf_counter() - t0) * 1000.0
         if strict:
             return CaseResult(

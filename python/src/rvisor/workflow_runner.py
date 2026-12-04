@@ -24,6 +24,7 @@ import sys
 import time
 from typing import Any, Callable, Mapping
 
+from .admin import AdminClient
 from .client import Client
 from .data import ABSENT, Dict, Future, Queue, Ring
 from .data_client import DataClient
@@ -39,6 +40,18 @@ from .replica import (
     replica_job_id,
 )
 from .workflows import WorkflowRunRecordStatus, WorkflowStepStatus, validate_step_key
+
+def _claim_runner(api_client: Any, *args: Any, **kwargs: Any) -> Any:
+    if hasattr(api_client, "claim_workflow_runner"):
+        return api_client.claim_workflow_runner(*args, **kwargs)
+    return AdminClient.claim_workflow_runner(api_client, *args, **kwargs)
+
+
+def _record_step(api_client: Any, *args: Any, **kwargs: Any) -> Any:
+    if hasattr(api_client, "record_workflow_step"):
+        return api_client.record_workflow_step(*args, **kwargs)
+    return AdminClient.record_workflow_step(api_client, *args, **kwargs)
+
 
 ENV_WORKFLOW_NAME = "RVISOR_WORKFLOW_NAME"
 ENV_WORKFLOW_NAMESPACE = "RVISOR_WORKFLOW_NAMESPACE"
@@ -170,7 +183,7 @@ class _DeployedWorkflowContext:
         self, key: str, attempt: int, output_digest: str, step_job_id: str
     ) -> None:
         try:
-            self.api_client.record_workflow_step(
+            _record_step(self.api_client,
                 self.workflow_name,
                 self.run_id,
                 key,
@@ -214,7 +227,7 @@ class _DeployedWorkflowContext:
             )
         call_id = secrets.token_hex(8)
         future_name = f"fn/{step_fn.name}/call/{call_id}"
-        handle, _ = Future(
+        handle = Future(
             future_name,
             namespace=self.namespace,
             codec="bytes",
@@ -302,7 +315,7 @@ class _DeployedWorkflowContext:
                 )
                 self.last_failed = (key, attempt, err_text, exc_job_id, exc)
                 try:
-                    self.api_client.record_workflow_step(
+                    _record_step(self.api_client,
                         self.workflow_name,
                         self.run_id,
                         key,
@@ -403,7 +416,7 @@ def _resolve_output_future(
     namespace: str,
     data_client: DataClient,
 ) -> None:
-    _, control = Future(
+    control = Future(
         run_output_future_name(workflow_name, run_id),
         namespace=namespace,
         codec="bytes",
@@ -447,7 +460,7 @@ def run_workflow_item(
     )
     if job_id:
         try:
-            api_client.claim_workflow_runner(
+            _claim_runner(api_client,
                 workflow_name,
                 run_id,
                 job_id=job_id,
@@ -530,7 +543,7 @@ def run_workflow_item(
         if ok:
             if ctx.last_committed is not None:
                 step_key, step_attempt, step_digest, step_job = ctx.last_committed
-                api_client.record_workflow_step(
+                _record_step(api_client,
                     workflow_name,
                     run_id,
                     step_key,
@@ -542,7 +555,7 @@ def run_workflow_item(
                     **scope,
                 )
             else:
-                api_client.record_workflow_step(
+                _record_step(api_client,
                     workflow_name,
                     run_id,
                     "__run__",
@@ -557,7 +570,7 @@ def run_workflow_item(
             err_text = _truncate_utf8(payload.decode("utf-8", "replace"))
             if ctx.last_failed is not None and caught_exc is ctx.last_failed[4]:
                 step_key, step_attempt, step_err, step_job, _ = ctx.last_failed
-                api_client.record_workflow_step(
+                _record_step(api_client,
                     workflow_name,
                     run_id,
                     step_key,
@@ -569,7 +582,7 @@ def run_workflow_item(
                     **scope,
                 )
             else:
-                api_client.record_workflow_step(
+                _record_step(api_client,
                     workflow_name,
                     run_id,
                     "__run__",
@@ -668,7 +681,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, lambda signum, frame: stop.append(True))
 
     data_client = DataClient()
-    api_client = Client()
+    api_client = AdminClient()
     try:
         source = Dict(source_name, namespace=namespace, codec="bytes", data_client=data_client).get(
             SOURCE_KEY

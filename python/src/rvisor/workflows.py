@@ -244,32 +244,6 @@ class WorkflowStepStatus(str, Enum):
         )
 
 
-def _coerce_tier(tier: JobTier | str) -> str:
-    if isinstance(tier, JobTier):
-        return tier.value
-    if not isinstance(tier, str):
-        raise ValueError(f"invalid tier {tier!r}")
-    normalized = tier.strip().lower()
-    if normalized in ("on-demand", "spot", "batch"):
-        return normalized
-    raise ValueError(f"invalid `tier` {tier!r}: expected `on-demand`, `spot` or `batch`")
-
-
-def _coerce_runtime(runtime: JobRuntime | str) -> str:
-    if isinstance(runtime, JobRuntime):
-        if runtime not in (JobRuntime.RVISOR, JobRuntime.BARE):
-            raise ValueError(
-                f"unsupported workflow runtime {runtime.value!r} (expected `rvisor` or `bare`)"
-            )
-        return runtime.value
-    if not isinstance(runtime, str):
-        raise ValueError(f"invalid runtime {runtime!r}")
-    normalized = runtime.strip().lower()
-    if normalized in ("rvisor", "bare"):
-        return normalized
-    raise ValueError(f"invalid `runtime` {runtime!r}: expected `rvisor` or `bare`")
-
-
 @dataclass(frozen=True)
 class WorkflowDefinition:
     """Stored workflow definition returned by `/v1/workflows` endpoints."""
@@ -307,8 +281,8 @@ class WorkflowDefinition:
             max_retries=int(data["max_retries"]),
             timeout_ms=int(data["timeout_ms"]),
             enabled=bool(data["enabled"]),
-            tier=JobTier(_coerce_tier(str(data["tier"]))),
-            runtime=JobRuntime(_coerce_runtime(str(data["runtime"]))),
+            tier=JobTier.coerce(str(data["tier"])),
+            runtime=JobRuntime.coerce(str(data["runtime"])),
             created_at_unix_ms=int(data["created_at_unix_ms"]),
             updated_at_unix_ms=int(data["updated_at_unix_ms"]),
         )
@@ -595,9 +569,9 @@ class WorkflowsMixin:
                 raise ValueError("`enabled` must be a bool")
             payload["enabled"] = enabled
         if tier is not None:
-            payload["tier"] = _coerce_tier(tier)
+            payload["tier"] = JobTier.coerce(tier).value
         if runtime is not None:
-            payload["runtime"] = _coerce_runtime(runtime)
+            payload["runtime"] = JobRuntime.coerce(runtime).value
 
         resp = self._request(  # type: ignore[attr-defined]
             "POST", "/v1/workflows", json_body=payload, idempotent=False
@@ -614,15 +588,6 @@ class WorkflowsMixin:
         parsed = self._try_parse_json(resp)  # type: ignore[attr-defined]
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from GET /v1/workflows")
-        return WorkflowListResponse.from_dict(parsed)
-
-    def list_internal_workflows(self, *, tenant_id: int | None = None) -> WorkflowListResponse:
-        """Admin-only discovery of workflow definitions (`GET /v1/internal/workflows`)."""
-        path = _append_tenant_query("/v1/internal/workflows", tenant_id)
-        resp = self._request("GET", path)  # type: ignore[attr-defined]
-        parsed = self._try_parse_json(resp)  # type: ignore[attr-defined]
-        if not isinstance(parsed, dict):
-            raise TransportError("expected JSON object from GET /v1/internal/workflows")
         return WorkflowListResponse.from_dict(parsed)
 
     def get_workflow(self, name: str, *, tenant_id: int | None = None) -> WorkflowDefinition:
@@ -678,9 +643,9 @@ class WorkflowsMixin:
                 raise ValueError("`enabled` must be a bool")
             payload["enabled"] = enabled
         if tier is not _UNSET and tier is not None:
-            payload["tier"] = _coerce_tier(tier)
+            payload["tier"] = JobTier.coerce(tier).value
         if runtime is not _UNSET and runtime is not None:
-            payload["runtime"] = _coerce_runtime(runtime)
+            payload["runtime"] = JobRuntime.coerce(runtime).value
 
         path = _append_tenant_query(f"/v1/workflows/{validated_name}", tid)
         resp = self._request(  # type: ignore[attr-defined]
@@ -778,102 +743,3 @@ class WorkflowsMixin:
                 "expected JSON object from POST /v1/workflows/<name>/runs/<id>/cancel"
             )
         return WorkflowRunRecord.from_dict(parsed)
-
-    def claim_workflow_runner(
-        self,
-        name: str,
-        run_id: str,
-        *,
-        job_id: str,
-        attempt: int,
-        tenant_id: int | None = None,
-    ) -> WorkflowRunRecord:
-        """Claim runner ownership for a workflow run
-        (`POST /v1/workflows/<name>/runs/<run_id>/runner`)."""
-        validated_name = validate_workflow_name(name)
-        validated_run_id = validate_run_id(run_id)
-        validated_job_id = validate_job_id(job_id)
-        if (
-            isinstance(attempt, bool)
-            or not isinstance(attempt, int)
-            or attempt < 1
-            or attempt > _U32_MAX
-        ):
-            raise ValueError("`attempt` must be an integer >= 1")
-        tid = _validate_non_zero_tenant_id(tenant_id)
-
-        payload: dict[str, Any] = {
-            "job_id": validated_job_id,
-            "attempt": attempt,
-        }
-        if tid is not None:
-            payload["tenant_id"] = tid
-
-        path = _append_tenant_query(
-            f"/v1/workflows/{validated_name}/runs/{validated_run_id}/runner",
-            tid,
-        )
-        resp = self._request(  # type: ignore[attr-defined]
-            "POST", path, json_body=payload, idempotent=False
-        )
-        parsed = self._try_parse_json(resp)  # type: ignore[attr-defined]
-        if not isinstance(parsed, dict):
-            raise TransportError(
-                "expected JSON object from POST /v1/workflows/<name>/runs/<id>/runner"
-            )
-        return WorkflowRunRecord.from_dict(parsed)
-
-    def record_workflow_step(
-        self,
-        name: str,
-        run_id: str,
-        step_key: str,
-        *,
-        status: WorkflowStepStatus | str,
-        tenant_id: int | None = None,
-        output_digest: str | None = None,
-        error: str | None = None,
-        attempt: int | None = None,
-        complete_run: WorkflowRunRecordStatus | str | None = None,
-        job_id: str | None = None,
-    ) -> WorkflowStepCheckpointResponse:
-        """Record or advance a durable step checkpoint
-        (`POST /v1/workflows/<name>/runs/<run_id>/steps/<step_key>`)."""
-        validated_name = validate_workflow_name(name)
-        validated_run_id = validate_run_id(run_id)
-        validated_step_key = validate_step_key(step_key)
-        tid = _validate_non_zero_tenant_id(tenant_id)
-        step_status = WorkflowStepStatus.coerce(status)
-
-        payload: dict[str, Any] = {"status": step_status.value}
-        if tid is not None:
-            payload["tenant_id"] = tid
-        if output_digest is not None:
-            payload["output_digest"] = validate_output_digest(output_digest)
-        if error is not None:
-            payload["error"] = validate_step_error(error)
-        if attempt is not None:
-            if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1 or attempt > _U32_MAX:
-                raise ValueError("`attempt` must be an integer >= 1")
-            payload["attempt"] = attempt
-        if complete_run is not None:
-            target = WorkflowRunRecordStatus.coerce(complete_run)
-            if target not in (WorkflowRunRecordStatus.SUCCEEDED, WorkflowRunRecordStatus.FAILED):
-                raise ValueError("`complete_run` must be `succeeded` or `failed`")
-            payload["complete_run"] = target.value
-        if job_id is not None:
-            payload["job_id"] = validate_job_id(job_id)
-
-        path = _append_tenant_query(
-            f"/v1/workflows/{validated_name}/runs/{validated_run_id}/steps/{validated_step_key}",
-            tid,
-        )
-        resp = self._request(  # type: ignore[attr-defined]
-            "POST", path, json_body=payload, idempotent=False
-        )
-        parsed = self._try_parse_json(resp)  # type: ignore[attr-defined]
-        if not isinstance(parsed, dict):
-            raise TransportError(
-                "expected JSON object from POST /v1/workflows/<name>/runs/<id>/steps/<key>"
-            )
-        return WorkflowStepCheckpointResponse.from_dict(parsed)

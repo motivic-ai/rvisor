@@ -20,9 +20,12 @@ import time
 from typing import Any
 import unittest
 
-from rvisor import rvisor
-from rvisor.client import resolve_api_key, resolve_api_url
+import rvisor
+from rvisor.admin import AdminClient
+from rvisor.client import generate_request_id, resolve_api_key, resolve_api_url
+from rvisor.errors import ConfigurationError, UnsupportedOperationError
 from rvisor.ids import format_job_id, parse_job_id
+from rvisor.sdk import reset_default_client
 from rvisor.types import (
     CreateMode,
     ExitReason,
@@ -1369,7 +1372,7 @@ class TestTypesAndConfig(unittest.TestCase):
         env.pop("RVISOR_GATEWAY_URL")
         self.assertEqual(resolve_api_url(None, env), "http://legacy:3")
         env.pop("RVISOR_PLATFORM_GATEWAY_URL")
-        with self.assertRaises(rvisor.ConfigurationError):
+        with self.assertRaises(ConfigurationError):
             resolve_api_url(None, env)
 
     def test_api_key_file_after_api_key(self) -> None:
@@ -1386,7 +1389,7 @@ class TestTypesAndConfig(unittest.TestCase):
                 "env-key",
             )
             for path in (bad, os.path.join(tmp, "missing.key")):
-                with self.assertRaises(rvisor.ConfigurationError):
+                with self.assertRaises(ConfigurationError):
                     resolve_api_key(None, {"RVISOR_API_KEY_FILE": path})
 
     def test_types_aliases_and_kv_parser(self) -> None:
@@ -1481,10 +1484,10 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
     def setUp(self) -> None:
         self._old_url = os.environ.get("RVISOR_API_URL")
         self._old_key = os.environ.get("RVISOR_API_KEY")
-        rvisor.reset_default_client()
+        reset_default_client()
 
     def tearDown(self) -> None:
-        rvisor.reset_default_client()
+        reset_default_client()
         if self._old_url is None:
             os.environ.pop("RVISOR_API_URL", None)
         else:
@@ -1500,10 +1503,11 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             os.environ["RVISOR_API_URL"] = srv.url
             os.environ["RVISOR_API_KEY"] = "dev-secret"
 
-            self.assertTrue(rvisor.health().ok)
-            workers = rvisor.workers()
+            self.assertTrue(rvisor.Client().health().ok)
+            workers = AdminClient().list_workers()
             self.assertEqual(len(workers), 1)
             self.assertEqual(workers[0].worker_id, "worker-0000000000001")
+            conns_before_default = srv.accepted_connections
 
             # Zero-arg Sandbox() construction + context manager cleanup.
             with rvisor.Sandbox() as sb0:
@@ -1518,7 +1522,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             self.assertEqual(sb0.poll(), 0)
 
             # Explicit create with idempotent retry, cold-boot digest, spot tier.
-            req_id = rvisor.generate_request_id()
+            req_id = generate_request_id()
             sb1 = rvisor.Sandbox.create(
                 image=rvisor.Image.cold_boot(spec_digest="1" * 64, image_digest="2" * 64),
                 tier=JobTier.SPOT,
@@ -1584,8 +1588,8 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 rvisor.Sandbox.from_id("job-000000000000yghz")
             self.assertEqual(ctx.exception.status, 404)
 
-            # All sequential operations reused a single keep-alive TCP connection!
-            self.assertEqual(srv.accepted_connections, 1)
+            # All sequential default-client Sandbox operations reused a single keep-alive TCP connection!
+            self.assertEqual(srv.accepted_connections - conns_before_default, 1)
         finally:
             srv.close()
 
@@ -1630,7 +1634,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                     self.assertEqual(sb.state, "stopped")
                     self.assertEqual(sb.last_snapshot, snap.manifest_digest)
                 self.assertEqual(client.get_sandbox(job_id).state, "stopped")
-                self.assertIs(sb.resume(manifest_digest=snap, wait_ready=True), sb)
+                self.assertIs(sb.resume(manifest_digest=snap, wait=True), sb)
                 self.assertEqual((sb.id, sb.state), (job_id, "running"))
                 sb.pause()
                 # The bound form resumes with its own client and app, and from the last snapshot when none is named.
@@ -1752,22 +1756,22 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         srv_strict = _MockControlPlane(strict_g1=True)
         try:
             os.environ["RVISOR_API_URL"] = srv_strict.url
-            rvisor.reset_default_client()
+            reset_default_client()
             sb = rvisor.Sandbox()
-            with self.assertRaises(rvisor.UnsupportedOperationError):
+            with self.assertRaises(UnsupportedOperationError):
                 sb.exec("echo", "hi")
-            with self.assertRaises(rvisor.UnsupportedOperationError):
+            with self.assertRaises(UnsupportedOperationError):
                 sb.snapshot()
-            with self.assertRaises(rvisor.UnsupportedOperationError):
+            with self.assertRaises(UnsupportedOperationError):
                 sb.fork()
-            workers = rvisor.workers()
+            workers = AdminClient().list_workers()
             self.assertEqual(workers[0].active_jobs, 1)
         finally:
             srv_strict.close()
 
         srv_kv = _MockControlPlane(plaintext_mode=True)
         try:
-            with rvisor.connect(srv_kv.url) as client:
+            with AdminClient(srv_kv.url) as client:
                 self.assertTrue(client.health().ok)
                 info = client.create_sandbox()
                 self.assertEqual(info.job_id, "job-0000000000000001")
@@ -1779,7 +1783,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
     def test_stale_socket_reconnect_and_thread_safety(self) -> None:
         srv = _MockControlPlane(close_after_first=True)
         try:
-            with rvisor.connect(srv.url) as client:
+            with AdminClient(srv.url) as client:
                 self.assertTrue(client.health().ok)
                 # Server closed connection after request 1; client reconnects transparently.
                 self.assertTrue(client.health().ok)
@@ -1970,7 +1974,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         t = threading.Thread(target=accept_loop, daemon=True)
         t.start()
         try:
-            with rvisor.connect(f"http://{host}:{port}") as client:
+            with AdminClient(f"http://{host}:{port}") as client:
                 # The server answers only once three GET /healthz are in flight, so three sockets pool.
                 with ThreadPoolExecutor(max_workers=3) as ex:
                     self.assertTrue(all(ex.map(lambda _: client.health().ok, range(3))))
@@ -2019,7 +2023,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             "http://127.0.0.1:8080#frag",
             "ftp://127.0.0.1:8080",
         ):
-            with self.assertRaises(rvisor.ConfigurationError, msg=f"bad_url={bad_url!r}"):
+            with self.assertRaises(ConfigurationError, msg=f"bad_url={bad_url!r}"):
                 HttpTransport(bad_url)
 
         srv = _MockControlPlane()
@@ -2034,27 +2038,27 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             # Header injection & invalid timeout validation.
             tr2 = HttpTransport(srv.url)
             try:
-                with self.assertRaises(rvisor.ConfigurationError):
+                with self.assertRaises(ConfigurationError):
                     tr2.request("GET", "/healthz", headers={"X-Bad": "a\x00b"})
-                with self.assertRaises(rvisor.ConfigurationError):
+                with self.assertRaises(ConfigurationError):
                     tr2.request("GET", "/healthz", headers={"X-Bad": "a\r\nb"})
-                with self.assertRaises(rvisor.ConfigurationError):
+                with self.assertRaises(ConfigurationError):
                     tr2.request("GET", "/healthz", timeout=0.0)
-                with self.assertRaises(rvisor.ConfigurationError):
+                with self.assertRaises(ConfigurationError):
                     tr2.request("GET", "/healthz", timeout=-1.0)
-                with self.assertRaises(rvisor.ConfigurationError):
+                with self.assertRaises(ConfigurationError):
                     tr2.request("GET", "/healthz", timeout=float("nan"))
             finally:
                 tr2.close()
 
             # Transient invalid RVISOR_API_URL must NOT poison the cached default client!
             os.environ["RVISOR_API_URL"] = srv.url
-            self.assertTrue(rvisor.health().ok)
+            self.assertTrue(rvisor.Client().health().ok)
             os.environ["RVISOR_API_URL"] = "http://[::1"
-            with self.assertRaises(rvisor.ConfigurationError):
-                rvisor.health()
+            with self.assertRaises(ConfigurationError):
+                rvisor.Client().health()
             os.environ["RVISOR_API_URL"] = srv.url
-            self.assertTrue(rvisor.health().ok)
+            self.assertTrue(rvisor.Client().health().ok)
         finally:
             srv.close()
 
@@ -2075,7 +2079,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
 
         srv = _MockControlPlane()
         try:
-            with rvisor.connect(srv.url) as client:
+            with AdminClient(srv.url) as client:
                 with self.assertRaises(TypeError):
                     client.exec_sandbox("job-0000000000000001", "echo hi")  # type: ignore[arg-type]
                 sb = rvisor.Sandbox(client=client)
@@ -2093,31 +2097,31 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         srv = _MockControlPlane()
         try:
             os.environ["RVISOR_API_URL"] = srv.url
-            rvisor.reset_default_client()
+            reset_default_client()
 
-            with rvisor.Sandbox(
-                tier=rvisor.JobTier.ON_DEMAND, cpu_millis=500, memory_mib=384
+            with AdminClient() as adm, rvisor.Sandbox(
+                tier="on-demand", cpu_millis=500, memory_mib=384
             ) as sb:
-                fe_sbs = rvisor.frontend.sandboxes()
+                fe_sbs = adm.frontend_sandboxes()
                 self.assertEqual(fe_sbs.surface, "frontend_readonly_v1")
                 self.assertEqual(fe_sbs.summary.total, 1)
                 self.assertEqual(fe_sbs.summary.running, 1)
                 self.assertEqual(fe_sbs.summary.shard_count, 1)
                 self.assertEqual([item.id for item in fe_sbs.sandboxes], [sb.id])
 
-                fe_one = rvisor.frontend.sandbox(sb.id)
+                fe_one = adm.frontend_sandbox(sb.id)
                 self.assertEqual(fe_one.surface, "frontend_readonly_v1")
                 self.assertEqual(fe_one.sandbox.id, sb.id)
                 self.assertEqual(fe_one.sandbox.tenant_id, 1)
                 self.assertEqual(fe_one.sandbox.cpu_millis, 500)
                 self.assertEqual(fe_one.sandbox.memory_mib, 384)
 
-                fe_workers = rvisor.frontend.workers()
+                fe_workers = adm.frontend_workers()
                 self.assertEqual(fe_workers.surface, "frontend_readonly_v1")
                 self.assertEqual(fe_workers.summary.total, 1)
                 self.assertEqual(fe_workers.summary.ready, 1)
 
-                fe_quotas = rvisor.frontend.quotas(tenant_id=1)
+                fe_quotas = adm.frontend_quotas(tenant_id=1)
                 self.assertEqual(fe_quotas.surface, "frontend_readonly_v1")
                 self.assertEqual(len(fe_quotas.quotas), 1)
                 self.assertEqual(fe_quotas.quotas[0].tenant_id, 1)
@@ -2125,19 +2129,19 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 self.assertEqual(fe_quotas.quotas[0].on_demand.active_memory_mib, 384)
 
                 with self.assertRaises(rvisor.NotFoundError):
-                    rvisor.frontend.quotas(tenant_id=0)
+                    adm.frontend_quotas(tenant_id=0)
                 with self.assertRaises(rvisor.NotFoundError):
-                    rvisor.frontend.quotas(tenant_id=999)
+                    adm.frontend_quotas(tenant_id=999)
 
                 with self.assertRaises(ValueError):
-                    rvisor.frontend.quotas(tenant_id=-1)
+                    adm.frontend_quotas(tenant_id=-1)
                 with self.assertRaises(ValueError):
-                    rvisor.frontend.quotas(tenant_id=1.5)  # type: ignore[arg-type]
+                    adm.frontend_quotas(tenant_id=1.5)  # type: ignore[arg-type]
                 with self.assertRaises(ValueError):
-                    rvisor.frontend.quotas(tenant_id=1 << 64)
+                    adm.frontend_quotas(tenant_id=1 << 64)
 
                 # Verify read-only enforcement (POST /v1/frontend/* -> 405) and bare ?tenant_id -> 400.
-                with rvisor.connect(srv.url) as client:
+                with AdminClient(srv.url) as client:
                     with self.assertRaises(rvisor.ApiError) as ctx:
                         client._request("POST", "/v1/frontend/sandboxes", json_body={})
                     self.assertEqual(ctx.exception.status, 405)
@@ -2152,52 +2156,52 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         try:
             os.environ["RVISOR_API_URL"] = srv.url
             os.environ.pop("RVISOR_API_KEY", None)
-            rvisor.reset_default_client()
-            with rvisor.Sandbox(tier=rvisor.JobTier.ON_DEMAND) as sb:
+            reset_default_client()
+            with AdminClient() as adm, rvisor.Sandbox(tier="on-demand") as sb:
                 b = sb.bind_alias("web-primary")
                 self.assertEqual(b.alias, "web-primary")
                 self.assertEqual(b.job_id, sb.id)
-                self.assertEqual(rvisor.aliases.get("web-primary").job_id, sb.id)
-                listed = rvisor.aliases.list()
+                self.assertEqual(adm.get_alias("web-primary").job_id, sb.id)
+                listed = adm.list_aliases()
                 self.assertEqual([a.alias for a in listed.aliases], ["web-primary"])
-                deleted = rvisor.aliases.delete("web-primary")
+                deleted = adm.delete_alias("web-primary")
                 self.assertTrue(deleted.deleted)
                 with self.assertRaises(rvisor.NotFoundError):
-                    rvisor.aliases.get("web-primary")
+                    adm.get_alias("web-primary")
                 for bad in ("../etc/passwd", ".", "..", "a/b", "a?b=1"):
                     with self.assertRaises(ValueError):
-                        rvisor.aliases.get(bad)
+                        adm.get_alias(bad)
 
-                created_t = rvisor.tenants.create(42, name="acme", issue_key=True)
+                created_t = adm.create_tenant(42, name="acme", issue_key=True)
                 self.assertEqual(created_t.tenant_id, 42)
                 self.assertEqual(created_t.name, "acme")
                 self.assertIsNotNone(created_t.api_key)
-                self.assertIn(42, {t.tenant_id for t in rvisor.tenants.list()})
-                issued = rvisor.tenants.issue_key(42, label="ci")
+                self.assertIn(42, {t.tenant_id for t in adm.list_tenants()})
+                issued = adm.issue_tenant_key(42, label="ci")
                 self.assertEqual(issued.label, "ci")
-                self.assertEqual(len(rvisor.tenants.keys(42)), 2)
-                detail = rvisor.tenants.get(42)
+                self.assertEqual(len(adm.list_tenant_keys(42)), 2)
+                detail = adm.get_tenant(42)
                 self.assertEqual(len(detail.keys), 2)
-                q = rvisor.tenants.quotas(42)
+                q = adm.get_tenant_quotas(42)
                 self.assertEqual(q.tenant_id, 42)
 
-                dom = rvisor.ingress.register_domain("app.example.com")
+                dom = adm.register_ingress_domain("app.example.com")
                 self.assertEqual(dom.ownership_state, "pending_ownership")
                 assert dom.txt_token is not None
-                self.assertEqual(rvisor.ingress.get_domain("app.example.com").txt_token, dom.txt_token)
-                verified = rvisor.ingress.verify_domain("app.example.com", dom.txt_token)
+                self.assertEqual(adm.get_ingress_domain("app.example.com").txt_token, dom.txt_token)
+                verified = adm.verify_ingress_domain("app.example.com", dom.txt_token)
                 self.assertEqual(verified.ownership_state, "verified")
 
-                route = rvisor.ingress.upsert_route("app.example.com", job_id=sb.id, port=8080)
+                route = adm.upsert_ingress_route("app.example.com", job_id=sb.id, port=8080)
                 self.assertEqual(route.job_id, sb.id)
                 self.assertEqual(route.port, 8080)
-                lk = rvisor.ingress.lookup("app.example.com")
+                lk = adm.lookup_ingress("app.example.com")
                 self.assertTrue(lk.routable)
                 self.assertEqual(lk.job_id, sb.id)
                 self.assertEqual(lk.port, 8080)
-                rm = rvisor.ingress.delete_route("app.example.com")
+                rm = adm.delete_ingress_route("app.example.com")
                 self.assertTrue(rm.deleted)
-                rev = rvisor.ingress.revoke_domain("app.example.com")
+                rev = adm.revoke_ingress_domain("app.example.com")
                 self.assertEqual(rev.ownership_state, "revoked")
         finally:
             srv.close()
@@ -2394,7 +2398,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 self.assertEqual(captured[-1]["env"], {"TERM": "xterm-256color"})
                 self.assertIs(captured[-1]["tty"], True)
 
-                sb = rvisor.Sandbox.create(client=client, image="ubuntu", tty=False, wait_ready=True)
+                sb = rvisor.Sandbox.create(client=client, image="ubuntu", tty=False, wait=True)
                 self.assertEqual(sb.id, "job-0000000000000009")
                 self.assertIs(captured[-1]["tty"], False)
 
@@ -2428,6 +2432,74 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         self.assertEqual(mod._parse_tiers("net"), ["net"])
         self.assertEqual(mod._parse_tiers("g1,m5,net"), ["g1", "m5", "net"])
         self.assertIn("net", mod._parse_tiers("all"))
+
+    def test_wave2a_ergonomic_contracts(self) -> None:
+        # 1. Crisp top-level __all__ (<= 32 symbols), no redundant `rvisor.rvisor`, py.typed present.
+        self.assertLessEqual(len(rvisor.__all__), 32)
+        self.assertGreaterEqual(len(rvisor.__all__), 25)
+        self.assertFalse(hasattr(rvisor, "rvisor"))
+        self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(rvisor.__file__), "py.typed")))
+
+        # 2. RvisorTimeoutError subclasses builtin TimeoutError and does not shadow it in rvisor.errors.
+        self.assertTrue(issubclass(rvisor.RvisorTimeoutError, TimeoutError))
+        self.assertFalse(hasattr(rvisor.errors, "TimeoutError"))
+
+        # 3. Snapshot.id resolves snapshot_id / manifest_digest cleanly.
+        snap = rvisor.Snapshot(snapshot_id="snap-abc", manifest_digest="d" * 64)
+        self.assertEqual(snap.id, "snap-abc")
+
+        # 4. Image supports all 5 explicit kwargs and defaults to tier='spot'.
+        i_name = rvisor.Image(name="ubuntu:24.04")
+        i_oci = rvisor.Image(oci="ghcr.io/org/app:v1")
+        i_df = rvisor.Image(dockerfile="FROM python:3.12-slim\nRUN pip install httpx")
+        i_sid = rvisor.Image(snapshot_id="e" * 64)
+        i_sname = rvisor.Image(snapshot_name="warm-base")
+        self.assertEqual(i_name.name, "ubuntu:24.04")
+        self.assertEqual(i_oci.name, "ghcr.io/org/app:v1")
+        self.assertIsNotNone(i_df.build_recipe)
+        self.assertEqual(i_sid.manifest_digest, "e" * 64)
+        self.assertEqual(i_sname.snapshot_name, "warm-base")
+        self.assertEqual(i_df.tier, JobTier.SPOT)
+
+        # 5. Image build_recipe with steps NEVER silently drops on Sandbox.create.
+        srv = _MockControlPlane()
+        try:
+            with rvisor.Client(srv.url) as client:
+                with self.assertRaises(NotImplementedError):
+                    rvisor.Sandbox.create(image=i_df, client=client)
+                with self.assertRaises(NotImplementedError):
+                    rvisor.Sandbox.create(
+                        image=rvisor.Image.debian_slim().pip_install("numpy"),
+                        client=client,
+                    )
+        finally:
+            srv.close()
+
+        # 6. Default tiers: Sandbox=on-demand, Function/Workflow/Step/Image=spot.
+        app = rvisor.App("tier-defaults")
+
+        @app.function()
+        def f1() -> int:
+            return 1
+
+        @app.workflow()
+        def w1() -> int:
+            return 2
+
+        @app.cron("*/5 * * * *")
+        def c1() -> int:
+            return 3
+
+        @app.cls()
+        class MyWorker:
+            pass
+
+        self.assertEqual(f1.tier, JobTier.SPOT)
+        self.assertEqual(w1.tier, JobTier.SPOT)
+        self.assertEqual(c1.tier, JobTier.SPOT)
+        self.assertIsNotNone(c1.schedule)
+        self.assertEqual(c1.schedule.expr, "*/5 * * * *")  # type: ignore[union-attr]
+        self.assertEqual(MyWorker._rvisor_cls_spec["tier"], "spot")  # type: ignore[attr-defined]
 
 
 if __name__ == "__main__":

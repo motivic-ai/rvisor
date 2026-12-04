@@ -42,17 +42,10 @@ _REPO_PY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "
 if os.path.isdir(_REPO_PY) and _REPO_PY not in sys.path:
     sys.path.insert(0, _REPO_PY)
 
-from rvisor import (  # noqa: E402
-    Client,
-    JobTier,
-    Queue,
-    RevisionConflictError,
-    Sandbox,
-    ServiceAuthMode,
-    WorkflowRunRecordStatus,
-    WorkflowStepStatus,
-    deploy_function,
-)
+from rvisor import Queue, Sandbox  # noqa: E402
+from rvisor.admin import AdminClient  # noqa: E402
+from rvisor.deploy import DeployedFunction, deploy_function  # noqa: E402
+from rvisor.errors import RevisionConflictError  # noqa: E402
 
 
 def _ms(t0: float) -> float:
@@ -82,7 +75,7 @@ def _demo_word_count(text: str) -> dict[str, int]:
 
 def run_pipeline(python_image: str | None) -> dict[str, Any]:
     run_tag = uuid.uuid4().hex[:8]
-    client = Client()
+    client = AdminClient()
     report: dict[str, Any] = {"run_tag": run_tag}
     timings: dict[str, float] = {}
 
@@ -126,7 +119,7 @@ def run_pipeline(python_image: str | None) -> dict[str, Any]:
             min_replicas=0,
             max_replicas=4,
             max_concurrency=4,
-            tier=JobTier.ON_DEMAND,
+            tier="on-demand",
         )
         created_fn = True
         assert pool_r1.revision == 1
@@ -172,7 +165,7 @@ def run_pipeline(python_image: str | None) -> dict[str, Any]:
         if python_image:
             t_py = time.perf_counter()
             py_fn_name = f"doc-py-{run_tag}"
-            deployed = deploy_function(
+            deploy_function(
                 _demo_word_count,
                 image=python_image,
                 name=py_fn_name,
@@ -181,7 +174,10 @@ def run_pipeline(python_image: str | None) -> dict[str, Any]:
                 client=client,
             )
             try:
-                call_res = deployed.call("rvisor serverless functions run inside isolated wardens")
+                deployed_fn = DeployedFunction(py_fn_name, client=client)
+                call_res = deployed_fn.remote(
+                    "rvisor serverless functions run inside isolated wardens"
+                )
                 assert call_res["words"] == 7
                 report["deployed_python_function"] = {
                     "name": py_fn_name,
@@ -221,7 +217,7 @@ def run_pipeline(python_image: str | None) -> dict[str, Any]:
             steps=steps,
             max_retries=2,
             timeout_ms=60_000,
-            tier=JobTier.ON_DEMAND,
+            tier="on-demand",
         )
         created_wf = True
         assert list(wf_def.steps) == steps
@@ -234,8 +230,8 @@ def run_pipeline(python_image: str | None) -> dict[str, Any]:
         # Spawn real sandbox runner and claim runner lease
         launch_kwargs = _pick_spec_or_image()
         runner_sb = Sandbox.create(
-            tier=JobTier.ON_DEMAND,
-            wait_ready=True,
+            tier="on-demand",
+            wait=True,
             client=client,
             **launch_kwargs,
         )
@@ -260,7 +256,7 @@ def run_pipeline(python_image: str | None) -> dict[str, Any]:
             wf_name,
             run1.run_id,
             "extract",
-            status=WorkflowStepStatus.FAILED,
+            status="failed",
             attempt=1,
             error="transient upstream read timeout (simulated)",
             job_id=runner_sb.id,
@@ -277,15 +273,15 @@ def run_pipeline(python_image: str | None) -> dict[str, Any]:
                 wf_name,
                 run1.run_id,
                 step_key,
-                status=WorkflowStepStatus.SUCCEEDED,
+                status="succeeded",
                 attempt=attempt,
                 output_digest=digest,
-                complete_run=WorkflowRunRecordStatus.SUCCEEDED if is_last else None,
+                complete_run="succeeded" if is_last else None,
                 job_id=runner_sb.id,
             )
 
         final_run = client.get_workflow_run(wf_name, run1.run_id)
-        assert final_run.status == WorkflowRunRecordStatus.SUCCEEDED
+        assert final_run.status.value == "succeeded"
         assert len(final_run.steps) == 3
         timings["workflow_e2e_ms"] = _ms(t0)
 
@@ -305,7 +301,7 @@ def run_pipeline(python_image: str | None) -> dict[str, Any]:
             route_host,
             job_id=runner_sb.id,
             port=8080,
-            auth_mode=ServiceAuthMode.BEARER_TOKEN,
+            auth_mode="bearer_token",
         )
         created_route = True
         lookup = client.lookup_ingress(route_host)

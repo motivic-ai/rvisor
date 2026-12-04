@@ -15,18 +15,22 @@ import threading
 import time
 import unittest
 
-from rvisor import (
+from typing import Any
+
+import rvisor
+from rvisor import Cron, RetryPolicy
+from rvisor.compute import (
     AuthMode,
     BalancingPolicy,
-    Cron,
     ExposureMode,
-    JobRuntime,
-    JobTier,
-    RetryPolicy,
     ScaleFromZeroConfig,
     ServiceSpec,
-    rvisor,
+    resolve_effective_tier,
+    validate_tier,
 )
+from rvisor.data import reset_default_data_client
+from rvisor.errors import FutureError
+from rvisor.types import JobRuntime, JobTier
 from test_data import _MockRvdtServer
 
 
@@ -38,34 +42,34 @@ class TestComputeSpecsCronBatchServiceAndImageBuild(unittest.TestCase):
         with self.assertRaises(ValueError):
             JobTier.coerce("general")
 
-        # `within` is only valid with schedule='batch' and > 0.
+        # `within` is only valid with tier='batch' and > 0.
         self.assertEqual(
-            rvisor.validate_schedule("batch", within=60.0),
+            validate_tier("batch", within=60.0),
             (JobTier.BATCH, 60.0),
         )
         with self.assertRaises(ValueError):
-            rvisor.validate_schedule("spot", within=60.0)
+            validate_tier("spot", within=60.0)
         with self.assertRaises(ValueError):
-            rvisor.validate_schedule("batch", within=0.0)
+            validate_tier("batch", within=0.0)
         with self.assertRaises(ValueError):
-            rvisor.validate_schedule("batch", within=-5.0)
+            validate_tier("batch", within=-5.0)
 
         # Batch job promotes to spot when `within` expires while fleet is busy.
         t0 = 1_000.0
         self.assertEqual(
-            rvisor.resolve_effective_tier(
+            resolve_effective_tier(
                 "batch", within=30.0, submitted_at=t0, now=t0 + 10.0, fleet_busy=True
             ),
             JobTier.BATCH,
         )
         self.assertEqual(
-            rvisor.resolve_effective_tier(
+            resolve_effective_tier(
                 "batch", within=30.0, submitted_at=t0, now=t0 + 30.0, fleet_busy=True
             ),
             JobTier.SPOT,
         )
         self.assertEqual(
-            rvisor.resolve_effective_tier(
+            resolve_effective_tier(
                 "batch", within=30.0, submitted_at=t0, now=t0 + 60.0, fleet_busy=False
             ),
             JobTier.BATCH,
@@ -141,7 +145,7 @@ class TestComputeSpecsCronBatchServiceAndImageBuild(unittest.TestCase):
             load_factor_pct=125,
             exposure=ExposureMode.SHARED_PROXY,
             per_request_router=True,
-            drain_timeout_ms=15_000,
+            drain_timeout=15.0,
             scale_from_zero=ScaleFromZeroConfig(hold_timeout_ms=5_000, max_held_requests=128),
             auth=AuthMode.BEARER_TOKEN,
             min_replicas=0,
@@ -201,10 +205,10 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
         self._srv = _MockRvdtServer()
         self._old_data_url = os.environ.get("RVISOR_DATA_URL")
         os.environ["RVISOR_DATA_URL"] = self._srv.url
-        rvisor.reset_default_data_client()
+        reset_default_data_client()
 
     def tearDown(self) -> None:
-        rvisor.reset_default_data_client()
+        reset_default_data_client()
         if self._old_data_url is None:
             os.environ.pop("RVISOR_DATA_URL", None)
         else:
@@ -218,8 +222,8 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
         def square(x: int, *, add: int = 0) -> int:
             return x * x + add
 
-        # Functions default to schedule='spot'.
-        self.assertEqual(square.schedule, JobTier.SPOT)
+        # Functions default to tier='spot'.
+        self.assertEqual(square.tier, JobTier.SPOT)
         self.assertFalse(square.ephemeral)
 
         @rvisor.Function(serialize="bytes")
@@ -227,7 +231,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             return payload[::-1]
 
         self.assertTrue(reverse_bytes.ephemeral)
-        self.assertEqual(reverse_bytes.schedule, JobTier.SPOT)
+        self.assertEqual(reverse_bytes.tier, JobTier.SPOT)
 
         @app.function(auto_worker=False)
         def external_add(a: int, b: int) -> int:
@@ -238,8 +242,12 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             raise RuntimeError(msg)
 
         with app.run():
-            # Blocking .remote()
+            # Blocking .remote() and .with_options(...)
             self.assertEqual(square.remote(6, add=3), 39)
+            self.assertEqual(
+                square.with_options(timeout=5.0, tier="on-demand").remote(5, add=2),
+                27,
+            )
 
             # Non-blocking .spawn() -> awaitable FunctionCall backed by real FutureHandle
             call = square.spawn(7)
@@ -260,7 +268,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             self.assertEqual(ext_call.get(timeout=2.0), 42)
 
             # Remote exceptions surface cleanly as FutureError
-            with self.assertRaises(rvisor.FutureError) as exc_ctx:
+            with self.assertRaises(FutureError) as exc_ctx:
                 boom.remote("kaboom-fn")
             self.assertIn("kaboom-fn", exc_ctx.exception.message)
 
@@ -299,14 +307,18 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             adjusted = [flaky(v, key=f"flaky-{i}") for i, v in enumerate(fetched)]
             return combine(adjusted, key="combine")
 
-        # Workflows and steps default to schedule='spot'.
-        self.assertEqual(pipeline.schedule, JobTier.SPOT)
-        self.assertEqual(fetch.schedule, JobTier.SPOT)
+        # Workflows and steps default to tier='spot'.
+        self.assertEqual(pipeline.tier, JobTier.SPOT)
+        self.assertEqual(fetch.tier, JobTier.SPOT)
 
         with app.run():
-            run = pipeline.start([1, 2, 3, 4], schedule="batch", within=120.0)
-            out = run.wait(timeout=10.0)
+            run = pipeline.start([1, 2, 3, 4], tier="batch", within=120.0)
+            out = run.get(timeout=10.0)
             self.assertEqual(out, 11 + 21 + 31 + 41)
+            waited_st = run.wait(timeout=10.0)
+            self.assertEqual(waited_st.state, "completed")
+            self.assertFalse(hasattr(waited_st, "future_read_token"))
+            self.assertFalse(hasattr(waited_st, "future_write_token"))
             self.assertEqual(step_runs["fetch"], 4)
             self.assertEqual(step_runs["flaky"], 6)  # 4 items + 2 transient retries
             self.assertEqual(step_runs["combine"], 1)
@@ -329,7 +341,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
 
             self.assertEqual(call_count, 1)
             self.assertEqual(st.state, "completed")
-            self.assertEqual(st.schedule, "batch")
+            self.assertEqual(st.tier, "batch")
             self.assertEqual(st.within_s, 120.0)
             self.assertEqual(len(st.steps), 9)
             self.assertEqual(st.decode_output(), 104)
@@ -395,7 +407,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             self.assertEqual(counts["s2"], 0)
             # Resuming must carry s1 forward from journal (never re-running s1) and finish s2+s3.
             run.resume()
-            result = run.wait(timeout=5.0)
+            result = run.get(timeout=5.0)
             self.assertEqual(result, ((5 + 10) * 2) + 5)
             self.assertEqual(counts["s1"], 1)
             self.assertEqual(counts["s2"], 1)
@@ -405,7 +417,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             s1_before_fork = counts["s1"]
             s2_before_fork = counts["s2"]
             forked = run.fork(from_step="s1")
-            fork_res = forked.wait(timeout=5.0)
+            fork_res = forked.get(timeout=5.0)
             self.assertEqual(fork_res, 35)
             self.assertEqual(forked.status().parent_run_id, run.run_id)
             self.assertEqual(counts["s1"], s1_before_fork)
@@ -416,8 +428,8 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             self.assertEqual(paused_run.status().state, "paused")
             cancelled_st = paused_run.cancel()
             self.assertEqual(cancelled_st.state, "cancelled")
-            with self.assertRaises(rvisor.FutureError):
-                paused_run.wait(timeout=2.0)
+            with self.assertRaises(FutureError):
+                paused_run.get(timeout=2.0)
 
     def test_cron_orthogonal_at_least_once_and_cancel_existing_run(self) -> None:
         app = rvisor.App("wf-cron")
@@ -430,11 +442,11 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             hold_ev.wait(timeout=5.0)
             return f"done:{tag}"
 
-        @app.workflow(trigger=Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=True))
+        @app.workflow(schedule=Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=True))
         def cancel_wf(tag: str) -> str:
             return slow_step(tag, key="slow")
 
-        @app.workflow(trigger=Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=False))
+        @app.workflow(schedule=Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=False))
         def overlap_wf(tag: str) -> str:
             return f"ok:{tag}"
 
@@ -453,13 +465,13 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             self.assertNotEqual(r2.run_id, r1.run_id)
             self.assertEqual(r1.status().state, "cancelled")
             hold_ev.set()
-            self.assertEqual(r2.wait(timeout=5.0), "done:slot2")
+            self.assertEqual(r2.get(timeout=5.0), "done:slot2")
 
             # 3. cancel_existing_run=False lets distinct slots run independently.
             o1 = overlap_wf.trigger_cron(slot1, "a")
             o2 = overlap_wf.trigger_cron(slot2, "b")
-            self.assertEqual(o1.wait(timeout=5.0), "ok:a")
-            self.assertEqual(o2.wait(timeout=5.0), "ok:b")
+            self.assertEqual(o1.get(timeout=5.0), "ok:a")
+            self.assertEqual(o2.get(timeout=5.0), "ok:b")
             # Re-delivering slot1 still deduplicates because at_least_once=True!
             self.assertEqual(overlap_wf.trigger_cron(slot1, "a").run_id, o1.run_id)
 
@@ -490,7 +502,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
         # Blocking #1 & #6: Concurrent Function.spawn spawns only one worker pool per frame key
         # and honors explicit App(data_url=...) even when RVISOR_DATA_URL is unset outside app.run().
         saved_env = os.environ.pop("RVISOR_DATA_URL", None)
-        rvisor.reset_default_data_client()
+        reset_default_data_client()
         app_direct = rvisor.App("fn-direct-url", data_url=self._srv.url)
 
         @app_direct.function(worker_concurrency=2)
@@ -510,7 +522,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             self.assertEqual(len(double._workers), 0)
             if saved_env is not None:
                 os.environ["RVISOR_DATA_URL"] = saved_env
-            rvisor.reset_default_data_client()
+            reset_default_data_client()
 
         # Blocking #3 & #4: Pausing during a Step.spawn fan-out pauses cleanly (NOT state='failed'),
         # and cancelling a run prevents in-flight steps from mutating summary_dict or journal_ring.
@@ -554,14 +566,14 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(run_p.status().state, "paused")
             run_p.resume()
-            self.assertEqual(run_p.wait(timeout=5.0), [10, 20])
+            self.assertEqual(run_p.get(timeout=5.0), [10, 20])
             self.assertEqual(run_p.status().state, "completed")
 
             # Blocking #2: journal_seq stays strictly monotonic even after a sparse-seq fork.
             st_p = run_p.status()
             first_key = min(st_p.steps.values(), key=lambda s: s.journal_seq).step_key
             forked_p = run_p.fork(from_step=first_key)
-            self.assertEqual(forked_p.wait(timeout=5.0), [10, 20])
+            self.assertEqual(forked_p.get(timeout=5.0), [10, 20])
             f_seqs = sorted(s.journal_seq for s in forked_p.status().steps.values())
             self.assertEqual(len(f_seqs), len(set(f_seqs)))
             self.assertGreater(f_seqs[-1], f_seqs[0])
@@ -593,7 +605,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             cron_hold.wait(timeout=5.0)
             return f"ok:{tag}"
 
-        @app_cron.workflow(trigger=Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=True))
+        @app_cron.workflow(schedule=Cron("*/5 * * * *", at_least_once=True, cancel_existing_run=True))
         def race_wf(tag: str) -> str:
             return block_step(tag, key="b")
 
@@ -603,10 +615,10 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
         with app_cron.run():
             # Validation error (`within` is only allowed on `batch`) must NOT poison slot_bad.
             with self.assertRaises(ValueError):
-                race_wf.trigger_cron(slot_bad, "x", schedule="spot", within=60.0)
+                race_wf.trigger_cron(slot_bad, "x", tier="spot", within=60.0)
             cron_hold.set()
-            good = race_wf.trigger_cron(slot_bad, "ok-after-err", schedule="spot")
-            self.assertEqual(good.wait(timeout=5.0), "ok:ok-after-err")
+            good = race_wf.trigger_cron(slot_bad, "ok-after-err", tier="spot")
+            self.assertEqual(good.get(timeout=5.0), "ok:ok-after-err")
 
             # Concurrent same-slot deliveries all resolve to the exact same run_id without KeyError.
             cron_hold.clear()
@@ -624,7 +636,7 @@ class TestFunctionsWorkflowsStepsAndCronOnRvdt(unittest.TestCase):
             self.assertNotEqual(r_next.run_id, first_rid)
             self.assertEqual(race_wf.get_run_status(first_rid).state, "cancelled")
             cron_hold.set()
-            self.assertEqual(r_next.wait(timeout=5.0), "ok:next")
+            self.assertEqual(r_next.get(timeout=5.0), "ok:next")
 
 
 if __name__ == "__main__":

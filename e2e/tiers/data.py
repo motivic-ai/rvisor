@@ -9,6 +9,17 @@ import time
 from typing import Any
 
 from harness import CaseResult, _run_case, _safe_data_url, rvisor
+from rvisor.data import ABSENT
+from rvisor.data_client import StatusCode
+from rvisor.errors import (
+    BoundViolationError,
+    FutureError,
+    FutureResolvedError,
+    LockExpiredError,
+    LockTakenError,
+    RingLaggedError,
+    TxConflictError,
+)
 
 def run_data_tier(*, strict: bool) -> list[CaseResult]:
     results: list[CaseResult] = []
@@ -52,7 +63,7 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             try:
                 ring.read(reader="r2")
                 raise AssertionError("expected RingLaggedError for lagged reader r2")
-            except rvisor.RingLaggedError as exc:
+            except RingLaggedError as exc:
                 if exc.earliest_seq <= exc.requested_seq or exc.tail_seq < exc.earliest_seq:
                     raise AssertionError(f"unexpected RingLaggedError bounds: {exc}")
 
@@ -125,13 +136,13 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             got = d.get_many(["pfx:a", "pfx:b", "missing"])
             if got != {"pfx:a": 1, "pfx:b": 2}:
                 raise AssertionError(f"get_many mismatch: {got}")
-            pfx_keys = set(d.keys(prefix=b"pfx:"))
-            if pfx_keys != {b"pfx:a", b"pfx:b"}:
-                raise AssertionError(f"keys(prefix=b'pfx:') mismatch: {pfx_keys}")
+            pfx_keys = set(d.keys(prefix="pfx:"))
+            if pfx_keys != {"pfx:a", "pfx:b"}:
+                raise AssertionError(f"keys(prefix='pfx:') mismatch: {pfx_keys}")
             if d.delete_many(["other"]) != 1:
                 raise AssertionError("delete_many expected 1")
 
-            if not d.cas("cas-k", rvisor.ABSENT, "v1"):
+            if not d.cas("cas-k", ABSENT, "v1"):
                 raise AssertionError("insert-if-absent CAS failed")
             bad = d.cas("cas-k", "wrong", "v2")
             if bad or bad.current != "v1":
@@ -146,7 +157,7 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             try:
                 d.transaction({"cas-k": ver}, {"cas-k": "stale"})
                 raise AssertionError("expected TxConflictError on stale version")
-            except rvisor.TxConflictError:
+            except TxConflictError:
                 pass
 
             # Named persistence across handles.
@@ -159,7 +170,7 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             return f"named={dict_name}, tx_ver={new_ver}, cleared={cleared}"
         finally:
             try:
-                d.delete()
+                d.destroy()
             except rvisor.RvisorError:
                 pass
 
@@ -172,7 +183,7 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             try:
                 c.inc(1)
                 raise AssertionError("expected BoundViolationError above max_value=10")
-            except rvisor.BoundViolationError as exc:
+            except BoundViolationError as exc:
                 if exc.current_value != 10 or exc.min_value != 0 or exc.max_value != 10:
                     raise AssertionError(f"unexpected upper BoundViolationError: {exc}")
 
@@ -181,7 +192,7 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             try:
                 c.dec(5)
                 raise AssertionError("expected BoundViolationError below min_value=0")
-            except rvisor.BoundViolationError as exc:
+            except BoundViolationError as exc:
                 if exc.current_value != 2 or exc.min_value != 0 or exc.max_value != 10:
                     raise AssertionError(f"unexpected lower BoundViolationError: {exc}")
 
@@ -207,16 +218,16 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
         try:
             # Exclusive Lock + monotonic fencing token
             with lk1:
-                t1 = lk1.fencing_token
+                t1 = lk1.fence
                 if t1 is None or t1 <= 0:
-                    raise AssertionError(f"expected positive fencing_token, got {t1}")
+                    raise AssertionError(f"expected positive fence, got {t1}")
                 if lk2.try_acquire() is not None:
                     raise AssertionError("second holder acquired exclusive lock while held")
                 info = lk1.check()
-                if info.fencing_token != t1:
+                if info.fence != t1:
                     raise AssertionError(f"check token mismatch: {info}")
             with lk2:
-                t2 = lk2.fencing_token
+                t2 = lk2.fence
                 if t2 is None or t2 <= t1:
                     raise AssertionError(f"fencing token not monotonic: {t2} <= {t1}")
 
@@ -239,7 +250,7 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             # Shared/Exclusive RWLock
             with rw.read_lock() as r1:
                 with rw.read_lock() as r2:
-                    if r1.fencing_token <= 0 or r2.fencing_token <= 0:
+                    if r1.fence <= 0 or r2.fence <= 0:
                         raise AssertionError("expected valid reader tokens")
                     if rw.try_acquire_write() is not None:
                         raise AssertionError("writer acquired RWLock while readers held it")
@@ -255,16 +266,16 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
             try:
                 short1.check()
                 raise AssertionError("expected LockExpiredError after TTL expiry")
-            except rvisor.LockExpiredError as exc:
-                if exc.last_token != h_short1.fencing_token:
+            except LockExpiredError as exc:
+                if exc.last_token != h_short1.fence:
                     raise AssertionError(f"unexpected LockExpiredError: {exc}")
 
             h_short2 = short2.acquire(ttl=5.0)
             try:
                 short1.check()
                 raise AssertionError("expected LockTakenError after another holder acquired lock")
-            except rvisor.LockTakenError as exc:
-                if exc.current_token != h_short2.fencing_token or exc.current_holder != short2.holder_id:
+            except LockTakenError as exc:
+                if exc.current_token != h_short2.fence or exc.current_holder != short2.holder_id:
                     raise AssertionError(f"unexpected LockTakenError: {exc}")
             short2.release()
 
@@ -277,18 +288,18 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
                     pass
 
     def case_future_handle_control_asyncio_error_and_fanout() -> str:
-        handle, control = rvisor.Future()
-        h_err, c_err = rvisor.Future()
-        h_fan, c_fan = rvisor.Future()
+        fut = rvisor.Future()
+        f_err = rvisor.Future()
+        f_fan = rvisor.Future()
         try:
-            if handle.poll() is not None or handle.done():
+            if fut.poll() is not None or fut.done():
                 raise AssertionError("fresh future should be pending")
-            blob = handle.serialize()
+            blob = fut.read_handle().serialize()
             reconstituted = rvisor.Future.from_handle(blob)
 
             def resolver() -> None:
                 time.sleep(0.03)
-                control.result({"answer": 42})
+                fut.result({"answer": 42})
 
             t = threading.Thread(target=resolver, daemon=True)
             t.start()
@@ -302,41 +313,41 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
                 raise AssertionError(f"unexpected future value: {val!r}")
 
             try:
-                control.result("second")
+                fut.result("second")
                 raise AssertionError("expected FutureResolvedError on double resolve")
-            except rvisor.FutureResolvedError:
+            except FutureResolvedError:
                 pass
 
             # Error resolution
-            c_err.err(RuntimeError("boom-e2e"))
+            f_err.err(RuntimeError("boom-e2e"))
             try:
-                h_err.get(timeout=2.0)
+                f_err.get(timeout=2.0)
                 raise AssertionError("expected FutureError on error-resolved future")
-            except rvisor.FutureError as exc:
+            except FutureError as exc:
                 if "boom-e2e" not in exc.message:
                     raise AssertionError(f"unexpected FutureError message: {exc}")
             try:
-                c_err.err("second-err")
+                f_err.err("second-err")
                 raise AssertionError("expected FutureResolvedError on second err()")
-            except rvisor.FutureResolvedError:
+            except FutureResolvedError:
                 pass
 
             # At-least-once fanout subscribe + ack
-            c_fan.result("fanout-msg")
-            n1 = h_fan.subscribe("sub-1", timeout=2.0)
-            n2 = h_fan.subscribe("sub-2", timeout=2.0)
+            f_fan.result("fanout-msg")
+            n1 = f_fan.subscribe("sub-1", timeout=2.0)
+            n2 = f_fan.subscribe("sub-2", timeout=2.0)
             if n1 is None or n2 is None:
                 raise AssertionError(f"missing fanout notifications: n1={n1}, n2={n2}")
             if n1.value != "fanout-msg" or n2.value != "fanout-msg":
                 raise AssertionError(f"fanout payload mismatch: {n1}, {n2}")
-            if not h_fan.ack(n1.delivery_id) or not n2.ack():
+            if not f_fan.ack(n1.delivery_id) or not n2.ack():
                 raise AssertionError("fanout notification ack failed")
 
             return "await=ok, serialize=ok, error=ok, fanout_subs=2"
         finally:
-            for obj in (control, c_err, c_fan):
+            for obj in (fut, f_err, f_fan):
                 try:
-                    obj.delete()
+                    obj.destroy()
                 except rvisor.RvisorError:
                     pass
 
@@ -359,19 +370,19 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
                 raise AssertionError("named dict did not survive app.run() exit")
 
             # Ephemeral object MUST be automatically reaped on app.run() exit.
-            with rvisor.connect_data() as dc:
+            with rvisor.DataClient() as dc:
                 try:
                     dc.dict_len(ephemeral_id)
                     raise AssertionError(f"ephemeral object {ephemeral_id} was not reaped on app.run() exit")
                 except rvisor.DataError as exc:
-                    if exc.status_code != int(rvisor.StatusCode.NOT_FOUND):
+                    if exc.status_code != int(StatusCode.NOT_FOUND):
                         raise AssertionError(
                             f"expected NotFound (3) for reaped ephemeral object, got {exc}"
                         )
             return f"reaped ephemeral_id={ephemeral_id}, persisted={named_name}"
         finally:
             try:
-                app.dict(named_name).delete()
+                app.dict(named_name).destroy()
             except rvisor.RvisorError:
                 pass
 
