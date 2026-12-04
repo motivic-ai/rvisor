@@ -493,11 +493,14 @@ fn queue_requires_representable_end_sequence() {
 
 #[test]
 fn live_producers_refuse_exhausted_object_id_and_queue_sequence_before_logging() {
-    // 1. Replicated CREATE at next_object_id == u64::MAX is refused before logging; member stays healthy.
+    // 1. Replicated CREATE at next_object_id == REMOTE_ALIAS_ID_BASE is refused before logging; member stays healthy.
     let node = nodes(1, &[]).pop().unwrap();
     wait_for(|| (node.is_leader() && node.read_index().is_ok()).then_some(()));
-    node.propose(create_kind(ObjectKind::Counter, u64::MAX - 1))
-        .unwrap();
+    node.propose(create_kind(
+        ObjectKind::Counter,
+        crate::service::REMOTE_ALIAS_ID_BASE - 1,
+    ))
+    .unwrap();
     let log = Arc::new(RaftDataLog::from_node(node.clone()));
     let svc = service(log.clone());
     let before = node.last_index();

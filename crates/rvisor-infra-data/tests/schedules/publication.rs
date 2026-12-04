@@ -201,9 +201,10 @@ fn sync_over_recovery(kind: ObjectKind, replacement_name: &'static str, isolate:
     };
     let after_delete = leader.last_index();
     let published = publishing.finish().map(|r| (r.object_id, r.created));
-    let live = read_value(&mut c, kind, old_id);
+    let published_id = published.as_ref().map(|&(id, _)| id).unwrap_or(0);
+    let live = read_value(&mut c, kind, published_id);
     let restored = svc.recover_leadership().unwrap();
-    let replay = read_value(&mut c, kind, old_id);
+    let replay = read_value(&mut c, kind, published_id);
     assert!(
         if isolate {
             matches!(&reply, Err(DataError::Timeout(msg)) if msg == "raft operation timed out")
@@ -216,9 +217,9 @@ fn sync_over_recovery(kind: ObjectKind, replacement_name: &'static str, isolate:
     assert!(delete.is_none());
     assert_eq!(
         (old_id, before, tail, after_delete, restored),
-        (1, 1, 1, 1, 2)
+        (crate::service::REMOTE_ALIAS_ID_BASE, 1, 1, 1, 2)
     );
-    assert_eq!(published.unwrap(), (old_id, true));
+    assert_eq!(published.unwrap(), (1, true));
     let empty = if kind == ObjectKind::Counter {
         SyncValue::Counter(0)
     } else {
@@ -226,6 +227,10 @@ fn sync_over_recovery(kind: ObjectKind, replacement_name: &'static str, isolate:
     };
     assert_eq!(live.unwrap(), empty);
     assert_eq!(replay.unwrap(), empty);
+    assert!(matches!(
+        read_value(&mut c, kind, old_id),
+        Err(DataError::NotFound(_))
+    ));
     assert_eq!(leader.leader_term(), term);
 }
 
