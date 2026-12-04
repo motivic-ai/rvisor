@@ -1552,6 +1552,56 @@ fn madvise_dontfork_and_dofork_split_fork_cow_and_errors() {
         Err(FaultError::map_error(shared_base))
     );
 
+    // Regression: installed_prot on a DONTFORK page must stay RW across fork so a
+    // subsequent MADV_DOFORK + fork properly write-protects the parent PTE for CoW.
+    let cow_base = base + 16 * PAGE_U64;
+    mm.mmap_anonymous(
+        &thread,
+        parent,
+        cow_base,
+        PAGE_U64,
+        rw,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    )
+    .unwrap();
+    mm.handle_fault(parent, cow_base, Access::WRITE).unwrap();
+    mm.write_guest_u64(parent, cow_base, 0xAAAA_BBBB_CCCC_DDDD)
+        .unwrap();
+    let pspace = mm.platform_space(parent).unwrap();
+    assert_eq!(platform.lookup_page(pspace, cow_base).unwrap().prot, rw);
+
+    mm.madvise(&thread, parent, cow_base, PAGE_U64, Madvise::DontFork)
+        .unwrap();
+    let cow_child1 = mm.fork_cow(&thread, parent).unwrap();
+    assert_eq!(
+        mm.handle_fault(cow_child1, cow_base, Access::READ),
+        Err(FaultError::map_error(cow_base))
+    );
+    assert_eq!(
+        platform.lookup_page(pspace, cow_base).unwrap().prot,
+        rw,
+        "DONTFORK page must remain writable in parent after fork"
+    );
+
+    mm.madvise(&thread, parent, cow_base, PAGE_U64, Madvise::DoFork)
+        .unwrap();
+    let cow_child2 = mm.fork_cow(&thread, parent).unwrap();
+    assert_eq!(
+        platform.lookup_page(pspace, cow_base).unwrap().prot,
+        Prot::READ,
+        "parent PTE must be write-protected after MADV_DOFORK + fork"
+    );
+    mm.handle_fault(parent, cow_base, Access::WRITE).unwrap();
+    mm.write_guest_u64(parent, cow_base, 0x9999_8888_7777_6666)
+        .unwrap();
+    assert_eq!(
+        mm.read_guest_u64(cow_child2, cow_base).unwrap(),
+        0xAAAA_BBBB_CCCC_DDDD,
+        "parent write after CoW break must not corrupt child2"
+    );
+    mm.destroy_address_space(&thread, cow_child1).unwrap();
+    mm.destroy_address_space(&thread, cow_child2).unwrap();
+
     // Validation & error cases.
     assert_eq!(
         mm.madvise(&thread, parent, base + 1, PAGE_U64, Madvise::DontFork),

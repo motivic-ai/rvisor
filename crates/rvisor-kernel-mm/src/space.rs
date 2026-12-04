@@ -2440,6 +2440,7 @@ impl<P: Platform> MmManager<P> {
                 let total = active.runs().len();
                 for run in active.runs_mut() {
                     if !run.flags.is_immutable()
+                        && !run.flags.is_dontfork()
                         && run.flags.is_private()
                         && (!run.file_content.is_valid() || run.is_cow_private)
                         && let Some(cur_prot) = run.installed_prot
