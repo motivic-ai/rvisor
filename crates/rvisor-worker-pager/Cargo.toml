@@ -36,5 +36,21 @@ harness = false
 name = "lazy_disk"
 harness = false
 
+[[bench]]
+name = "pager_bench"
+harness = false
+
+[[bench]]
+name = "cross_host_prefetch_bench"
+harness = false
+
+[[bench]]
+name = "delta_profile_bench"
+harness = false
+
+[[bench]]
+name = "peer_live_move_bench"
+harness = false
+
 [lints]
 workspace = true
