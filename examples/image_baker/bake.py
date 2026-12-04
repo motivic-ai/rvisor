@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import io
 import json
+import shlex
 import sys
 import tarfile
 import time
@@ -115,7 +116,7 @@ def build_polyglot_recipe(
         )
         .copy_from("py-app", "/app", "/app")
         .run(
-            f"/usr/local/bin/{rust_binary} --version && test -d /app/static",
+            f"{shlex.quote(f'/usr/local/bin/{rust_binary}')} --version && test -d /app/static",
             binds=[BindMount("/tmp/bake-meta/manifest.json", source="manifest.json")],
             tmpfs=[TmpfsMount("/tmp/verify", size="32m")],
         )
@@ -268,6 +269,15 @@ def _poll_build(
         resp = client._request("GET", f"/v1/image-builds/{job_id}")
         data = json.loads(resp.body.decode("utf-8"))
         state = str(data.get("state", "")).lower()
+        if state == "exited":
+            exit_info = data.get("exit") or {}
+            reason = str(exit_info.get("reason", "")).lower()
+            exit_code = exit_info.get("exit_code")
+            if reason == "exited" and exit_code == 0:
+                return data
+            raise RuntimeError(
+                f"image build {job_id} exited unsuccessfully (reason={reason!r}, exit_code={exit_code!r}): {data!r}"
+            )
         if state in ("succeeded", "completed", "done"):
             return data
         if state in ("failed", "cancelled", "canceled", "expired"):
@@ -307,7 +317,7 @@ def _run_live(
 
         submit_resp = active_client._request("POST", "/v1/image-builds", json_body=payload)
         submit_data = json.loads(submit_resp.body.decode("utf-8"))
-        job_id = str(submit_data["job_id"])
+        job_id = str(submit_data.get("id") or submit_data["job_id"])
 
         receipt = _poll_build(
             active_client,

@@ -533,10 +533,11 @@ class ImageBakerExampleTests(unittest.TestCase):
                     )
                 if method == "GET" and path == "/v1/image-builds/job_live_123":
                     poll_count += 1
-                    state = "running" if poll_count == 1 else "succeeded"
-                    body = {"job_id": "job_live_123", "state": state}
-                    if state == "succeeded":
-                        body["image_id"] = "rvim_baked_999"
+                    state = "running" if poll_count == 1 else "exited"
+                    body: dict[str, object] = {"id": "job_live_123", "state": state}
+                    if state == "exited":
+                        body["exit"] = {"reason": "exited", "exit_code": 0, "exit_count": 1}
+                        body["image"] = "image-00000000000000000001"
                     return RawHttpResponse(
                         status=200,
                         reason="OK",
@@ -575,10 +576,10 @@ class ImageBakerExampleTests(unittest.TestCase):
         assert isinstance(result, image_baker.BakeVerificationResult)
         self.assertEqual(result.mode, "live")
         self.assertEqual(result.job_id, "job_live_123")
-        self.assertEqual(result.image_id, "rvim_baked_999")
+        self.assertEqual(result.image_id, "image-00000000000000000001")
         self.assertTrue(result.sandbox_verified)
         self.assertTrue(fake_sandbox.terminated)
-        mock_create.assert_called_once_with(image="rvim_baked_999", client=fake_client)
+        mock_create.assert_called_once_with(image="image-00000000000000000001", client=fake_client)
         self.assertEqual(
             calls,
             [
@@ -588,6 +589,33 @@ class ImageBakerExampleTests(unittest.TestCase):
                 ("GET", "/v1/image-builds/job_live_123"),
             ],
         )
+
+    def test_poll_build_raises_on_nonzero_exit_and_stage_name_rejects_trailing_newline(self) -> None:
+        from rvisor.transport import RawHttpResponse
+
+        with self.assertRaises(ValueError):
+            ImageRecipe.from_oci("alpine:3.20", stage="builder\n").validate()
+        with self.assertRaises(ValueError):
+            ImageRecipe.from_oci("alpine:3.20").to_build_payload(vcpus=float("nan"))
+
+        class FailingClient:
+            def _request(self, method: str, path: str, **kwargs: object) -> RawHttpResponse:
+                return RawHttpResponse(
+                    status=200,
+                    reason="OK",
+                    headers={},
+                    body=json.dumps(
+                        {
+                            "id": "build-00000000000000000002",
+                            "state": "exited",
+                            "exit": {"reason": "exited", "exit_code": 2},
+                        }
+                    ).encode("utf-8"),
+                )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            image_baker._poll_build(FailingClient(), "build-00000000000000000002", poll_interval=0.001)
+        self.assertIn("exit_code=2", str(ctx.exception))
 
 
 if __name__ == "__main__":

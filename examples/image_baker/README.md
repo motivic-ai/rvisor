@@ -19,7 +19,7 @@ End-to-end Python SDK example demonstrating rvisor's language-agnostic `ImageRec
              │ • cargo-registry │  │ • baker-bun  │  │ • baker-uv       │
              │ • cargo-git      │  │              │  │ Bind:            │
              │ • cargo-target   │  │ Output:      │  │ • requirements   │
-             │   (locked)       │  │ /app/dist    │  │ Output:          │
+             │   (locked)       │  │ /web/dist    │  │ Output:          │
              │ Output:          │  │              │  │ site-packages +  │
              │ /out/rv-hasher   │  │              │  │ /app             │
              └────────┬─────────┘  └──────┬───────┘  └────────┬─────────┘

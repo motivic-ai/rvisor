@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, dataclass, replace
 import json
+import math
 import re
 from typing import Any, Literal, Mapping, Sequence
 
@@ -24,7 +25,7 @@ _VALID_CACHE_SHARING = frozenset(("shared", "private", "locked"))
 _VALID_BUILD_TIERS = frozenset(("spot", "on-demand", "batch"))
 _U32_MAX = (1 << 32) - 1
 _U64_MAX = (1 << 64) - 1
-_STAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_STAGE_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _FROM_LINE_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?(?P<base>\S+)(?:\s+AS\s+(?P<stage>\S+))?\s*$",
     re.IGNORECASE,
@@ -818,8 +819,8 @@ class ImageRecipe:
                 f"invalid build tier {tier!r}: expected 'spot', 'on-demand', or 'batch'"
             )
         if vcpus is not None:
-            if isinstance(vcpus, bool) or vcpus <= 0:
-                raise ValueError(f"`vcpus` must be positive, got {vcpus!r}")
+            if isinstance(vcpus, bool) or not isinstance(vcpus, (int, float)) or not math.isfinite(vcpus) or vcpus <= 0:
+                raise ValueError(f"`vcpus` must be a finite positive number, got {vcpus!r}")
         if ram_mib is not None:
             if isinstance(ram_mib, bool) or not isinstance(ram_mib, int) or ram_mib <= 0:
                 raise ValueError(f"`ram_mib` must be a positive integer, got {ram_mib!r}")
