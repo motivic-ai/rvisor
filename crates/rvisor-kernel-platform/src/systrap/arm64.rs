@@ -132,7 +132,8 @@ use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{
-    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE,
+    PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{
     SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGBUS, SIGCHLD, SIGFPE, SIGILL, SIGKILL, SIGSEGV,
@@ -153,7 +154,11 @@ use crate::host::{BackingRegistry, OwnedFd};
 use crate::ptrace::{
     prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range,
 };
-use crate::sys;
+use crate::sys::{
+    self, AF_UNIX, F_ADD_SEALS, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE, FUTEX_WAIT,
+    FUTEX_WAKE, MFD_ALLOW_SEALING, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK,
+    SCM_RIGHTS, SOCK_CLOEXEC, SOCK_SEQPACKET, SOL_SOCKET, errno_to_platform_error,
+};
 
 // ---------------------------------------------------------------------------
 // Stub virtual address layout inside ARM64_LAYOUT.stub_reserved
@@ -332,14 +337,6 @@ const EXIT_NOTIF_SYSCALL: u32 = 5;
 // Linux arm64 ABI / syscall / BPF / sealing / seccomp_notif / epoll constants
 // ---------------------------------------------------------------------------
 
-const MFD_ALLOW_SEALING: usize = 0x0002;
-const F_ADD_SEALS: usize = 1033;
-const F_SEAL_SEAL: usize = 0x0001;
-const F_SEAL_SHRINK: usize = 0x0002;
-const F_SEAL_GROW: usize = 0x0004;
-const F_SEAL_WRITE: usize = 0x0008;
-
-const MAP_FIXED_NOREPLACE: u32 = 0x10_0000;
 const MAP_RESERVE_FLAGS: u32 = (MAP_PRIVATE | MAP_ANONYMOUS) | MAP_FIXED_NOREPLACE;
 const MAP_SHARED_FIXED: u32 = MAP_SHARED | MAP_FIXED;
 const MAP_ANON_FIXED: u32 = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
@@ -347,19 +344,7 @@ const PROT_R: u32 = PROT_READ;
 const PROT_RX: u32 = PROT_READ | PROT_EXEC;
 const PROT_RW: u32 = PROT_READ | PROT_WRITE;
 
-const AF_UNIX: usize = 1;
-const SOCK_SEQPACKET: usize = 5;
-const SOCK_CLOEXEC: usize = 0x8_0000;
-const SOL_SOCKET: c_int = 1;
-const SCM_RIGHTS: c_int = 1;
-const MSG_PEEK: usize = 0x02;
-const MSG_DONTWAIT: usize = 0x40;
 const MSG_PEEK_DONTWAIT: u32 = (MSG_PEEK | MSG_DONTWAIT) as u32;
-const MSG_NOSIGNAL: usize = 0x4000;
-const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
-
-const FUTEX_WAIT: usize = 0;
-const FUTEX_WAKE: usize = 1;
 
 /// Per-iteration futex timeout (50 ms) so warden periodically checks stub liveness
 /// and re-issues `FUTEX_WAKE` if a hostile guest cleared `mm_sleeping`/`stub_sleeping`.
@@ -2527,15 +2512,6 @@ global_asm!(
 // ---------------------------------------------------------------------------
 // Helpers: error decoding, raw atomic projection, timer, ESR, sealed code memfd
 // ---------------------------------------------------------------------------
-
-#[inline]
-fn errno_to_platform_error(errno: i32) -> PlatformError {
-    match errno {
-        e if e == Errno::ENOMEM.raw() => PlatformError::OutOfMemory,
-        e if e == Errno::EINVAL.raw() => PlatformError::InvalidArgument,
-        other => PlatformError::Backend(other),
-    }
-}
 
 /// Reinterpret a raw `*const AtomicU32` field pointer (obtained via `&raw const (*base).field`)
 /// as `&AtomicU32` without ever constructing an intermediate `&Parent` reference.

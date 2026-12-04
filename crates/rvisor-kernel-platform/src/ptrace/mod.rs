@@ -1,7 +1,20 @@
 //! Shared `ptrace` platform helpers and architecture-specific backend exports.
 //!
 //! Architecture-specific implementations live beside one another (`arm64.rs`
-//! today, `x86_64.rs` alongside it for x86-64).
+//! and `x86_64.rs`).
+//!
+//! ## Stub pool support (x86-64 vs arm64)
+//!
+//! - On x86-64, `PtracePlatform` keeps a small pool of pre-booted stub processes
+//!   (`DEFAULT_STUB_POOL_SIZE = 1`, capped at `MAX_STUB_POOL_SIZE = 8`, overridable
+//!   via `RVISOR_PTRACE_STUB_POOL=N`) because the stub thread-group leader runs an
+//!   untraced socketpair RPC loop that can be handed off to any `new_address_space`
+//!   caller (`BENCHMARKS.md`, #1483).
+//! - On arm64, `PtracePlatform` does not implement a stub pool and does not read
+//!   `RVISOR_PTRACE_STUB_POOL`, because each address space spawns a dedicated
+//!   control OS thread (`CtrlHandle`) that owns its traced stub thread-group leader
+//!   directly via `PTRACE_ATTACH` + `PTRACE_O_EXITKILL` (Linux `ptrace` binds a
+//!   tracee strictly to the tracer OS thread that attached to it).
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod arm64;

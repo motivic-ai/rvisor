@@ -9,36 +9,36 @@
 use core::ffi::{c_int, c_long, c_void};
 use std::os::fd::RawFd;
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SIG_SETMASK;
 use rvisor_kernel_core::PlatformError;
 
+pub(super) use crate::sys::{MADV_POPULATE_READ, MAP_FAILED, errno_to_platform_error};
+
 // ---------------------------------------------------------------------------
-// Linux errno & mmap constants
+// Linux errno & mmap constants (sourced from `rvisor-kernel-abi` / `crate::sys`)
 // ---------------------------------------------------------------------------
 
-pub(super) const EPERM: i32 = 1;
-pub(super) const ENOENT: i32 = 2;
-pub(super) const EINTR: i32 = 4;
-pub(super) const EIO: i32 = 5;
-pub(super) const ENXIO: i32 = 6;
-pub(super) const E2BIG: i32 = 7;
-pub(super) const EAGAIN: i32 = 11;
-pub(super) const ENOMEM: i32 = 12;
-pub(super) const EACCES: i32 = 13;
-pub(super) const EFAULT: i32 = 14;
-pub(super) const EEXIST: i32 = 17;
-pub(super) const ENODEV: i32 = 19;
-pub(super) const EINVAL: i32 = 22;
-pub(super) const ENOSYS: i32 = 38;
+pub(super) const EPERM: i32 = Errno::EPERM.raw();
+pub(super) const ENOENT: i32 = Errno::ENOENT.raw();
+pub(super) const EINTR: i32 = Errno::EINTR.raw();
+pub(super) const EIO: i32 = Errno::EIO.raw();
+pub(super) const ENXIO: i32 = Errno::ENXIO.raw();
+pub(super) const E2BIG: i32 = Errno::E2BIG.raw();
+pub(super) const EAGAIN: i32 = Errno::EAGAIN.raw();
+pub(super) const EACCES: i32 = Errno::EACCES.raw();
+pub(super) const EFAULT: i32 = Errno::EFAULT.raw();
+pub(super) const EEXIST: i32 = Errno::EEXIST.raw();
+pub(super) const ENODEV: i32 = Errno::ENODEV.raw();
+pub(super) const EINVAL: i32 = Errno::EINVAL.raw();
+pub(super) const ENOSYS: i32 = Errno::ENOSYS.raw();
 
-pub(super) const PROT_NONE: usize = 0x0;
-pub(super) const PROT_READ: c_int = 0x1;
-pub(super) const PROT_WRITE: c_int = 0x2;
-pub(super) const MAP_SHARED: c_int = 0x01;
-pub(super) const MAP_PRIVATE: c_int = 0x02;
-pub(super) const MAP_ANONYMOUS: c_int = 0x20;
-pub(super) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
-pub(super) const MADV_POPULATE_READ: usize = 22;
+pub(super) const PROT_NONE: usize = crate::sys::PROT_NONE as usize;
+pub(super) const PROT_READ: c_int = crate::sys::PROT_READ as c_int;
+pub(super) const PROT_WRITE: c_int = crate::sys::PROT_WRITE as c_int;
+pub(super) const MAP_SHARED: c_int = crate::sys::MAP_SHARED as c_int;
+pub(super) const MAP_PRIVATE: c_int = crate::sys::MAP_PRIVATE as c_int;
+pub(super) const MAP_ANONYMOUS: c_int = crate::sys::MAP_ANONYMOUS as c_int;
 
 // ---------------------------------------------------------------------------
 // KVM UAPI constants (verified against `/usr/include/linux/kvm.h` & `asm/kvm.h`)
@@ -224,16 +224,6 @@ unsafe extern "C" {
 #[inline]
 pub(super) fn last_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-#[inline]
-pub(super) fn errno_to_platform_error(errno: i32) -> PlatformError {
-    match errno {
-        ENOMEM => PlatformError::OutOfMemory,
-        EINVAL => PlatformError::InvalidArgument,
-        ENOSYS => PlatformError::Unsupported,
-        other => PlatformError::Backend(other),
-    }
 }
 
 #[inline]

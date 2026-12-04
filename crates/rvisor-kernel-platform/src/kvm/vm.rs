@@ -23,9 +23,6 @@ use super::sys::{
     errno_to_platform_error, kvm_ioctl, last_errno, mmap, reset_dirty_rings, unmap_ram,
 };
 
-const O_RDWR: c_int = 2;
-const O_CLOEXEC: c_int = 0x80000;
-
 unsafe extern "C" {
     fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
 }
@@ -74,7 +71,12 @@ impl Kvm {
     /// Opens `/dev/kvm` and verifies `KVM_GET_API_VERSION == 12`.
     pub fn open() -> Result<Self, PlatformError> {
         // SAFETY: `c"/dev/kvm"` is a static NUL-terminated path.
-        let raw_kvm = unsafe { open(c"/dev/kvm".as_ptr(), O_RDWR | O_CLOEXEC) };
+        let raw_kvm = unsafe {
+            open(
+                c"/dev/kvm".as_ptr(),
+                (crate::sys::O_RDWR | crate::sys::O_CLOEXEC) as c_int,
+            )
+        };
         if raw_kvm < 0 {
             let err = last_errno();
             return Err(match err {
