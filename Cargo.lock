@@ -1091,12 +1091,14 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-kernel-core",
  "rvisor-kernel-sys",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-protocol",
  "rvisor-warden-snapshot",
+ "tempfile",
 ]
 
 [[package]]
@@ -1104,7 +1106,9 @@ name = "rvisor-guest"
 version = "0.1.0"
 dependencies = [
  "rustix",
+ "rvisor-common",
  "rvisor-protocol",
+ "tempfile",
 ]
 
 [[package]]
@@ -2371,6 +2375,9 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "zeroize"
