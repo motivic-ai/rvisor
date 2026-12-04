@@ -121,3 +121,56 @@ fn execute_recipe_rejects_empty_recipe_as_invalid_spec() {
     );
     assert_eq!(runner.stats().failed, 1);
 }
+
+#[test]
+fn execute_recipe_blob_base_uses_pinned_stage_base_without_calling_primary_resolver() {
+    use rvisor_image::{BaseImageResolver, ImageError, ResolvedBaseImage, TargetPlatform};
+
+    struct PanicOnResolve;
+
+    impl BaseImageResolver for PanicOnResolve {
+        fn resolve_base_image(
+            &self,
+            image_ref: &str,
+            _platform: &TargetPlatform,
+            _store: &dyn BlobStore,
+        ) -> Result<ResolvedBaseImage, ImageError> {
+            panic!("primary resolver should not be called for pre-pinned blob ref {image_ref:?}");
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("open blob store"));
+    let base_blob = commit_image_with_file(store.as_ref(), "/pinned.txt", b"from-pinned-blob");
+
+    let recipe = ImageRecipe::new()
+        .stage("app", ImageBase::Blob(base_blob))
+        .env("MODE", "pinned");
+
+    let runner = ImageBuildJobRunner::new(Arc::clone(&store), ImageBuildConfig::new())
+        .with_base_resolver(Arc::new(PanicOnResolve));
+
+    let outcome = runner
+        .execute_recipe(
+            JobId {
+                shard: 0,
+                sequence: 3,
+            },
+            1,
+            &recipe,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("pre-pinned ImageBase::Blob must resolve without invoking primary resolver");
+
+    let reader = ImageReader::load(store.as_ref(), &outcome.final_image_id).expect("load final");
+    let ino = reader
+        .resolve_path("/pinned.txt")
+        .expect("resolve /pinned.txt")
+        .expect("exists");
+    assert_eq!(
+        reader.read_file(store.as_ref(), ino).expect("read"),
+        b"from-pinned-blob"
+    );
+}

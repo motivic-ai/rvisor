@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::Arc;
 
 use rvisor_blob::{BlobId, BlobStore, LocalDirStore};
 use rvisor_image::{
-    BuildCacheStore, CacheMountKey, CacheSharing, CommandForm, ImageOverlay, ImageReader,
-    IngestOptions, RunStepContext, TargetPlatform, apply_overlay_to_image,
+    BuildCacheStore, CacheMountKey, CacheSharing, CommandForm, ImageError, ImageOverlay,
+    ImageReader, IngestOptions, RunStepContext, TargetPlatform, apply_overlay_to_image,
 };
 use tempfile::TempDir;
 
@@ -243,4 +244,66 @@ fn bind_and_tmpfs_mounts_resolve_cleanly() {
         }
         other => panic!("expected tmpfs mount 2, got {other:?}"),
     }
+}
+
+#[test]
+fn duplicate_locked_cache_id_in_single_run_step_fails_closed_without_deadlock() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open blob store");
+    let (base_id, base_reader) = commit_empty_image(&store);
+    let cache_store = Arc::new(BuildCacheStore::in_memory());
+    let cmd = CommandForm::Shell("true".into());
+    let env = BTreeMap::new();
+    let mounts = vec![
+        "type=cache,id=same-lock,target=/cache/a,sharing=locked".to_owned(),
+        "type=cache,id=same-lock,target=/cache/b,sharing=locked".to_owned(),
+    ];
+    let ctx = make_ctx(&store, base_id, &base_reader, &cmd, &env, &mounts);
+
+    let err = StepMountSession::prepare(&ctx, Some(&cache_store), 7, "linux/amd64")
+        .expect_err("duplicate cache mount key in one step must fail closed");
+    assert!(
+        matches!(err, ImageError::BuildPlan(ref msg) if msg.contains("duplicate cache mount id")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn concurrent_opposite_order_locked_cache_mounts_preserve_order_without_deadlock() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("open blob store"));
+    let (base_id, _) = commit_empty_image(store.as_ref());
+    let cache_store = Arc::new(BuildCacheStore::in_memory());
+
+    let run_pair = |first: &'static str, second: &'static str| {
+        let store = Arc::clone(&store);
+        let cache_store = Arc::clone(&cache_store);
+        std::thread::spawn(move || {
+            let base_reader = ImageReader::load(store.as_ref(), &base_id).expect("load base");
+            let cmd = CommandForm::Shell("true".into());
+            let env = BTreeMap::new();
+            let mounts = vec![
+                format!("type=cache,id={first},target=/cache/{first},sharing=locked"),
+                format!("type=cache,id={second},target=/cache/{second},sharing=locked"),
+            ];
+            let ctx = make_ctx(store.as_ref(), base_id, &base_reader, &cmd, &env, &mounts);
+            for _ in 0..8 {
+                let session = StepMountSession::prepare(&ctx, Some(&cache_store), 3, "linux/amd64")
+                    .expect("prepare locked pair");
+                assert_eq!(session.mounts().len(), 2);
+                match (&session.mounts()[0], &session.mounts()[1]) {
+                    (StepMount::Cache(m0), StepMount::Cache(m1)) => {
+                        assert_eq!(m0.id, first);
+                        assert_eq!(m1.id, second);
+                    }
+                    other => panic!("expected two cache mounts, got {other:?}"),
+                }
+            }
+        })
+    };
+
+    let t1 = run_pair("alpha", "beta");
+    let t2 = run_pair("beta", "alpha");
+    t1.join().expect("thread 1 completed without deadlock");
+    t2.join().expect("thread 2 completed without deadlock");
 }

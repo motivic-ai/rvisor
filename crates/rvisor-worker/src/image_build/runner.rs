@@ -377,10 +377,10 @@ impl ImageBuildJobRunner {
     }
 }
 
-/// Composite [`BaseImageResolver`] that delegates to a custom primary resolver first and
-/// falls back to pre-pinned `spec.stage_base_blobs` (for example `ImageBase::Blob` entries
-/// emitted by [`rvisor_image::ImageRecipe::to_build_spec`]) when the primary resolver does
-/// not match the reference.
+/// Composite [`BaseImageResolver`] that resolves pre-pinned `spec.stage_base_blobs`
+/// first (for example `ImageBase::Blob` or bases already pinned by
+/// [`rvisor_image::ImageRecipe::to_build_spec`]) and delegates unpinned references to
+/// the custom primary resolver.
 struct SpecFallbackBaseResolver<'a> {
     primary: &'a dyn BaseImageResolver,
     spec: &'a ImageBuildSpec,
@@ -393,20 +393,15 @@ impl BaseImageResolver for SpecFallbackBaseResolver<'_> {
         platform: &TargetPlatform,
         store: &dyn BlobStore,
     ) -> Result<ResolvedBaseImage, ImageError> {
-        match self.primary.resolve_base_image(image_ref, platform, store) {
-            Ok(resolved) => Ok(resolved),
-            Err(primary_err) => {
-                if let Some(&blob_id) = self.spec.stage_base_blobs.get(image_ref) {
-                    if store.head(&blob_id)?.is_none() {
-                        return Err(ImageError::Blob(BlobError::NotFound(blob_id)));
-                    }
-                    return Ok(ResolvedBaseImage {
-                        image_id: blob_id,
-                        manifest_digest: None,
-                    });
-                }
-                Err(primary_err)
+        if let Some(&blob_id) = self.spec.stage_base_blobs.get(image_ref) {
+            if store.head(&blob_id)?.is_none() {
+                return Err(ImageError::Blob(BlobError::NotFound(blob_id)));
             }
+            return Ok(ResolvedBaseImage {
+                image_id: blob_id,
+                manifest_digest: None,
+            });
         }
+        self.primary.resolve_base_image(image_ref, platform, store)
     }
 }

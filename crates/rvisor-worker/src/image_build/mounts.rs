@@ -166,41 +166,25 @@ impl StepMountSession {
             staging_root: None,
         };
 
+        let mut prepared_slots: Vec<Option<StepMount>> = vec![None; parsed.len()];
+        let mut cache_requests: Vec<(usize, rvisor_image::CacheMountSpec, CacheMountKey)> =
+            Vec::new();
+
         for (idx, mount) in parsed.into_iter().enumerate() {
             match mount {
                 RunMount::Cache(spec) => {
-                    let store = cache_store.ok_or_else(|| {
-                        ImageError::BuildPlan(format!(
+                    if cache_store.is_none() {
+                        return Err(ImageError::BuildPlan(format!(
                             "stage {} step {} RUN --mount=type=cache (id={:?}, target={:?}) requires BuildCacheStore to be configured on ImageBuildJobRunner",
                             ctx.stage_index, ctx.step_index, spec.id, spec.target
-                        ))
-                    })?;
+                        )));
+                    }
                     let key = CacheMountKey::new(
                         tenant_id,
                         spec.id.as_str(),
                         platform.clone().expect("parsed when has_cache"),
                     );
-                    let lease = store.acquire(&key, spec.sharing, spec.read_only)?;
-                    let staging_root = session.ensure_staging_root(tenant_id)?;
-                    let host_dir = staging_root.join(format!("cache-{idx}"));
-                    fs::create_dir_all(&host_dir)?;
-
-                    if let Some(base_blob) = lease.base_blob() {
-                        materialize_rvim_tree(cache_blob_store, &base_blob, &host_dir)?;
-                    }
-
-                    session.mounts.push(StepMount::Cache(StepCacheMount {
-                        target: spec.target,
-                        host_dir: host_dir.clone(),
-                        read_only: spec.read_only,
-                        id: spec.id,
-                        sharing: spec.sharing,
-                    }));
-                    session.active_caches.push(ActiveCacheMount {
-                        lease,
-                        host_dir,
-                        read_only: spec.read_only,
-                    });
+                    cache_requests.push((idx, spec, key));
                 }
                 RunMount::Bind(spec) => {
                     let source_image = match spec.from.as_deref() {
@@ -209,7 +193,7 @@ impl StepMountSession {
                             stage_base_blobs.and_then(|map| map.get(from_ref).copied())
                         }
                     };
-                    session.mounts.push(StepMount::Bind(StepBindMount {
+                    prepared_slots[idx] = Some(StepMount::Bind(StepBindMount {
                         target: spec.target,
                         source: spec.source,
                         from: spec.from,
@@ -218,13 +202,61 @@ impl StepMountSession {
                     }));
                 }
                 RunMount::Tmpfs(spec) => {
-                    session.mounts.push(StepMount::Tmpfs(StepTmpfsMount {
+                    prepared_slots[idx] = Some(StepMount::Tmpfs(StepTmpfsMount {
                         target: spec.target,
                         size_bytes: spec.size,
                     }));
                 }
             }
         }
+
+        // Acquire cache leases in canonical `CacheMountKey` order (eliminating AB-BA deadlocks
+        // across concurrent steps) and reject duplicate keys within a single RUN step (eliminating
+        // `sharing=locked` self-deadlocks and conflicting double commits).
+        cache_requests.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        for pair in cache_requests.windows(2) {
+            if pair[0].2 == pair[1].2 {
+                return Err(ImageError::BuildPlan(format!(
+                    "stage {} step {} RUN specifies duplicate cache mount id {:?} (targets {:?} and {:?})",
+                    ctx.stage_index,
+                    ctx.step_index,
+                    pair[0].1.id,
+                    pair[0].1.target,
+                    pair[1].1.target
+                )));
+            }
+        }
+
+        if let Some(store) = cache_store {
+            for (idx, spec, key) in cache_requests {
+                let lease = store.acquire(&key, spec.sharing, spec.read_only)?;
+                let staging_root = session.ensure_staging_root(tenant_id)?;
+                let host_dir = staging_root.join(format!("cache-{idx}"));
+                fs::create_dir_all(&host_dir)?;
+
+                if let Some(base_blob) = lease.base_blob() {
+                    materialize_rvim_tree(cache_blob_store, &base_blob, &host_dir)?;
+                }
+
+                prepared_slots[idx] = Some(StepMount::Cache(StepCacheMount {
+                    target: spec.target,
+                    host_dir: host_dir.clone(),
+                    read_only: spec.read_only,
+                    id: spec.id,
+                    sharing: spec.sharing,
+                }));
+                session.active_caches.push(ActiveCacheMount {
+                    lease,
+                    host_dir,
+                    read_only: spec.read_only,
+                });
+            }
+        }
+
+        session.mounts = prepared_slots
+            .into_iter()
+            .map(|slot| slot.expect("every parsed mount slot populated"))
+            .collect();
 
         Ok(session)
     }
