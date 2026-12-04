@@ -23,8 +23,13 @@
 //!   `Image` on arm64, plus `kernel.config`), 64 MiB ext4 root filesystem (`rootfs.ext4`, with
 //!   optional static agent from a path or built for the selected musl target), and `MANIFEST` under `target/fixtures/x86_64-vivid/` and
 //!   `target/fixtures/arm64-vivid/` (choices and costs in `BENCHMARKS.md`)
+//! - `gpu-checkpoint [--arch x86_64|arm64] [--out <path>] [--check-only <binary>] [--no-self-test]`:
+//!   builds `rvisor-gpu-checkpoint` inside the pinned `GLIBC_2.28` container and audits its
+//!   `DT_NEEDED` allow-list and `GLIBC_*` symbol-version floor (or audits an existing binary with
+//!   `--check-only`)
 //! - `-V`, `--version`, `version`: prints the `vN` binary version tag (`xtask v1`)
 
+mod gpu_checkpoint;
 mod newc;
 mod untar;
 mod vivid_fixture;
@@ -108,6 +113,7 @@ fn main() {
         "local-stack" => cmd_local_stack(&root, &args[1..]),
         "e2e" => cmd_e2e(&root, &args[1..]),
         "fixtures" => cmd_fixtures(&root, &args[1..]),
+        "gpu-checkpoint" => gpu_checkpoint::cmd_gpu_checkpoint(&root, &args[1..]),
         "-V" | "--version" | "version" => {
             println!("xtask {BINARY_VERSION_TAG}");
             Ok(())
@@ -149,6 +155,8 @@ fn print_usage() {
          \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem;\n\
          \x20                                        with --vivid, build the x86-64 and/or arm64 Vivid guest kernel\n\
          \x20                                        and rootfs (`target/fixtures/{{x86_64,arm64}}-vivid/`)\n\
+         \x20 gpu-checkpoint [--arch x86_64|arm64] [--out <path>] [--check-only <binary>] [--no-self-test]\n\
+         \x20                                        Build `rvisor-gpu-checkpoint` against GLIBC 2.28 and audit ELF symbols\n\
          \x20 -V, --version, version                 Print the `vN` binary version tag"
     );
 }
@@ -1808,7 +1816,8 @@ fn ensure_dev_image(root: &Path, force_rebuild: bool) -> Result<(), String> {
 /// - Rule 1 & Rule H1: strict kernel tier DAG (`abi..sys`) and no dep on `rvisor-kernel-platform`
 /// - Rule 4: `#![forbid(unsafe_code)]` across every crate root outside the allowlist
 /// - Rule 5: dependencies in crate manifests reference `[workspace.dependencies]` via `workspace = true`
-/// - Toolchain consistency: `docker/dev.Dockerfile` matches `rust-toolchain.toml` when present
+/// - Toolchain consistency: `docker/dev.Dockerfile` and `docker/gpu-checkpoint.Dockerfile` match
+///   `rust-toolchain.toml` when present
 fn verify_repo_policies(root: &Path) -> Result<(), String> {
     let crates_dir = root.join("crates");
     let mut entries: Vec<PathBuf> = fs::read_dir(&crates_dir)
@@ -1898,27 +1907,45 @@ fn collect_crate_roots(crate_dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn verify_toolchain_alignment(root: &Path) -> Result<(), String> {
     let toolchain_toml = root.join("rust-toolchain.toml");
-    let dockerfile = root.join(DEV_DOCKERFILE);
-    if !toolchain_toml.is_file() || !dockerfile.is_file() {
+    if !toolchain_toml.is_file() {
         return Ok(());
     }
     let tc_text = fs::read_to_string(&toolchain_toml)
         .map_err(|e| format!("failed to read {}: {e}", toolchain_toml.display()))?;
-    let df_text = fs::read_to_string(&dockerfile)
-        .map_err(|e| format!("failed to read {}: {e}", dockerfile.display()))?;
-    check_toolchain_dockerfile_match(&tc_text, &df_text)
+
+    let dev_dockerfile = root.join(DEV_DOCKERFILE);
+    if dev_dockerfile.is_file() {
+        let df_text = fs::read_to_string(&dev_dockerfile)
+            .map_err(|e| format!("failed to read {}: {e}", dev_dockerfile.display()))?;
+        check_toolchain_dockerfile_match(&tc_text, &df_text)?;
+    }
+
+    let gpu_dockerfile = root.join(gpu_checkpoint::GPU_CHECKPOINT_DOCKERFILE);
+    if gpu_dockerfile.is_file() {
+        let df_text = fs::read_to_string(&gpu_dockerfile)
+            .map_err(|e| format!("failed to read {}: {e}", gpu_dockerfile.display()))?;
+        check_toolchain_arg_dockerfile_match(
+            &tc_text,
+            &df_text,
+            gpu_checkpoint::GPU_CHECKPOINT_DOCKERFILE,
+        )?;
+    }
+
+    Ok(())
 }
 
-fn check_toolchain_dockerfile_match(toolchain_toml: &str, dockerfile: &str) -> Result<(), String> {
+fn parse_toolchain_channel(toolchain_toml: &str) -> Result<String, String> {
     let channel = toolchain_toml.lines().find_map(|raw| {
         let line = strip_toml_comment(raw).trim();
         let (k, v) = line.split_once('=')?;
         let val = unquote_toml_str(v);
         (k.trim() == "channel" && !val.is_empty()).then(|| val.to_owned())
     });
-    let Some(channel) = channel else {
-        return Err("rust-toolchain.toml is missing non-empty `channel = \"...\"`".into());
-    };
+    channel.ok_or_else(|| "rust-toolchain.toml is missing non-empty `channel = \"...\"`".into())
+}
+
+fn check_toolchain_dockerfile_match(toolchain_toml: &str, dockerfile: &str) -> Result<(), String> {
+    let channel = parse_toolchain_channel(toolchain_toml)?;
     let expected_prefix = format!("rust:{channel}-");
     let exact_match = format!("rust:{channel}");
     let matched = dockerfile.lines().any(|raw| {
@@ -1937,6 +1964,36 @@ fn check_toolchain_dockerfile_match(toolchain_toml: &str, dockerfile: &str) -> R
     if !matched {
         return Err(format!(
             "toolchain drift: {DEV_DOCKERFILE} `FROM rust:...` does not match rust-toolchain.toml channel `{channel}`"
+        ));
+    }
+    Ok(())
+}
+
+fn check_toolchain_arg_dockerfile_match(
+    toolchain_toml: &str,
+    dockerfile: &str,
+    dockerfile_path: &str,
+) -> Result<(), String> {
+    let channel = parse_toolchain_channel(toolchain_toml)?;
+    let matched = dockerfile.lines().any(|raw| {
+        let mut tokens = raw.split_whitespace();
+        let Some(first) = tokens.next() else {
+            return false;
+        };
+        if !first.eq_ignore_ascii_case("ARG") {
+            return false;
+        }
+        let Some(binding) = tokens.next() else {
+            return false;
+        };
+        let Some(val) = binding.strip_prefix("RUST_TOOLCHAIN=") else {
+            return false;
+        };
+        unquote_toml_str(val) == channel
+    });
+    if !matched {
+        return Err(format!(
+            "toolchain drift: {dockerfile_path} `ARG RUST_TOOLCHAIN=...` does not match rust-toolchain.toml channel `{channel}`"
         ));
     }
     Ok(())
@@ -2986,6 +3043,44 @@ mod tests {
         assert!(check_toolchain_dockerfile_match(tc, df_platform).is_ok());
         assert!(check_toolchain_dockerfile_match(tc, df_bad).is_err());
         assert!(check_toolchain_dockerfile_match("channel = \"\"\n", df_ok).is_err());
+
+        let gpu_ok = "FROM almalinux:8\nARG RUST_TOOLCHAIN=1.100.0\n";
+        let gpu_quoted = "FROM almalinux:8\nARG RUST_TOOLCHAIN=\"1.100.0\"\n";
+        let gpu_bad = "FROM almalinux:8\nARG RUST_TOOLCHAIN=1.96.0\n";
+        let gpu_missing = "FROM almalinux:8\n";
+        assert!(
+            check_toolchain_arg_dockerfile_match(
+                tc,
+                gpu_ok,
+                gpu_checkpoint::GPU_CHECKPOINT_DOCKERFILE
+            )
+            .is_ok()
+        );
+        assert!(
+            check_toolchain_arg_dockerfile_match(
+                tc,
+                gpu_quoted,
+                gpu_checkpoint::GPU_CHECKPOINT_DOCKERFILE
+            )
+            .is_ok()
+        );
+        assert!(
+            check_toolchain_arg_dockerfile_match(
+                tc,
+                gpu_bad,
+                gpu_checkpoint::GPU_CHECKPOINT_DOCKERFILE
+            )
+            .is_err()
+        );
+        assert!(
+            check_toolchain_arg_dockerfile_match(
+                tc,
+                gpu_missing,
+                gpu_checkpoint::GPU_CHECKPOINT_DOCKERFILE
+            )
+            .is_err()
+        );
+        verify_toolchain_alignment(&workspace_root()).unwrap();
     }
 
     #[test]
