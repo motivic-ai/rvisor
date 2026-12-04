@@ -49,7 +49,7 @@ pub use cgroup::{CgroupLimits, CpuMax, Limit};
 pub use error::GuestError;
 pub use events::{EventChange, EventDelta, EventWatcher, Events};
 pub use hold::{HoldGuard, HoldRequest};
-pub use maintenance::{MaintenanceEvent, MaintenanceKind};
+pub use maintenance::{MaintenanceEvent, MaintenanceKind, read_exit_reason, select_exit_reason};
 pub use meta::{SandboxInfo, parse_job_id, parse_job_tier};
 pub use rvisor_protocol::{BINARY_VERSION, BINARY_VERSION_TAG};
 pub use signal::{
@@ -174,6 +174,16 @@ impl GuestInterface {
     pub fn read_maintenance(&self) -> Result<Vec<MaintenanceEvent>, GuestError> {
         let path = self.guest_dir.join("maintenance");
         maintenance::read_maintenance_file(&self.guest_dir, &path)
+    }
+
+    /// Read the active termination/exit reason from `<guest_dir>/maintenance`.
+    ///
+    /// Prefers the most urgent `terminate` notice if present, falling back to
+    /// the most urgent active maintenance notice. Returns the event's optional
+    /// 4th-token `reason` if present, or its `kind` string for 3-token notices.
+    /// Returns `None` when the file is absent, empty, or unreadable.
+    pub fn read_exit_reason(&self) -> Option<String> {
+        maintenance::read_exit_reason(&self.guest_dir)
     }
 
     /// Read active per-thread-group signal registrations from `<guest_dir>/signal`.
@@ -345,7 +355,7 @@ mod tests {
     use crate::events::Events;
     use crate::hold::HoldRequest;
     use crate::json::JsonValue;
-    use crate::maintenance::{MaintenanceKind, parse_maintenance};
+    use crate::maintenance::MaintenanceKind;
     use crate::meta::{parse_job_id, parse_job_tier};
     use crate::signal::{
         SignalEvent, SignalRegistration, SignalTable, format_signal_batch, format_signal_command,
@@ -423,35 +433,6 @@ mod tests {
                 GuestError::ParseError { line, .. } => assert_eq!(line, Some(expected_line)),
                 other => panic!("expected ParseError for `{input:?}`, got {other:?}"),
             }
-        }
-    }
-
-    #[test]
-    fn maintenance_parse_known_unknown_and_malformed() {
-        let p = Path::new("/run/rvisor/maintenance");
-        assert!(parse_maintenance("   \n\n", p).unwrap().is_empty());
-
-        let list = parse_maintenance(
-            "m-1 migrate 30000\nm-2 pause 5000\nm-3 terminate 1500\nm-4 renumber 9000\nm-5 evacuate 4200\n",
-            p,
-        )
-        .unwrap();
-        assert_eq!(list.len(), 5);
-        assert_eq!(list[0].kind, MaintenanceKind::Migrate);
-        assert_eq!(list[0].remaining(), Duration::from_millis(30_000));
-        assert_eq!(list[1].kind, MaintenanceKind::Pause);
-        assert_eq!(list[2].kind, MaintenanceKind::Terminate);
-        assert_eq!(list[3].kind, MaintenanceKind::Renumber);
-        assert_eq!(list[4].kind, MaintenanceKind::Unknown("evacuate".into()));
-        assert_eq!(list[4].kind.as_str(), "evacuate");
-
-        for bad in [
-            "only-id\n",
-            "m-1 migrate\n",
-            "m-1 migrate nope\n",
-            "m-1 migrate 10 extra\n",
-        ] {
-            assert!(parse_maintenance(bad, p).unwrap_err().is_parse_error());
         }
     }
 

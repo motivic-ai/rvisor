@@ -150,7 +150,10 @@ pub(super) fn cmd_maintenance(
         println!("{}", JsonValue::Array(items).to_pretty_string());
     } else {
         for ev in events {
-            println!("{} {} {}ms", ev.id, ev.kind, ev.remaining_ms);
+            match ev.reason_str() {
+                Some(reason) => println!("{} {} {}ms {reason}", ev.id, ev.kind, ev.remaining_ms),
+                None => println!("{} {} {}ms", ev.id, ev.kind, ev.remaining_ms),
+            }
         }
     }
     Ok(())

@@ -124,7 +124,10 @@ fn open_default_checks_guest_root_presence() {
 fn sandbox_info_reads_meta_events_and_maintenance() {
     let sb = FakeSandbox::new("sandbox-info");
     sb.populate_defaults();
-    sb.write_guest("maintenance", "evt-7 migrate 15000\nevt-8 renumber 60000\n");
+    sb.write_guest(
+        "maintenance",
+        "evt-7 migrate 15000\nevt-8 renumber 60000\nevt-9 terminate 5000 quota_exhausted\n",
+    );
     sb.write_guest("events", "cloned 2\nresumed 1\nmaintenance 3\n");
     // Subdirectory inside meta/ should be ignored cleanly.
     fs::create_dir(sb.guest_dir.join("meta").join("nested_dir")).unwrap();
@@ -154,11 +157,19 @@ fn sandbox_info_reads_meta_events_and_maintenance() {
                 id: "evt-7".into(),
                 kind: MaintenanceKind::Migrate,
                 remaining_ms: 15_000,
+                reason: None,
             },
             MaintenanceEvent {
                 id: "evt-8".into(),
                 kind: MaintenanceKind::Renumber,
                 remaining_ms: 60_000,
+                reason: None,
+            },
+            MaintenanceEvent {
+                id: "evt-9".into(),
+                kind: MaintenanceKind::Terminate,
+                remaining_ms: 5_000,
+                reason: Some("quota_exhausted".into()),
             },
         ]
     );
