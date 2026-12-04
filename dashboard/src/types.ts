@@ -107,7 +107,8 @@ export interface QuotaTierUsage {
 }
 
 export interface TenantQuota {
-  tenant_id: number;
+  workspace_id?: string;
+  tenant_id?: number;
   name?: string;
   quota_mode?: string;
   enabled?: boolean;

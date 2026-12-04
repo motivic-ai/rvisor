@@ -18,7 +18,8 @@ from typing import Any
 
 import rvisor
 from rvisor import Client, NotFoundError, Sandbox
-from rvisor.types import ApiDeletedSnapshot, CreateMode, SandboxInfo
+from rvisor.ids import ID_PREFIX_SNAP, format_opaque_id_u64
+from rvisor.types import DeletedResponse, SandboxInfo
 from rvisor.registry import DeleteSnapshotResponse as RegistryDeleteSnapshotResponse
 
 
@@ -81,12 +82,11 @@ class _MockApiServer:
 
 class Phase2ApiSnapshotsTests(unittest.TestCase):
     def test_exports_and_no_registry_name_collision(self) -> None:
-        self.assertIsNot(ApiDeletedSnapshot, RegistryDeleteSnapshotResponse)
+        self.assertIsNot(DeletedResponse, RegistryDeleteSnapshotResponse)
 
     def test_last_snapshot_parsing_get_list_and_kv(self) -> None:
-        snap_hex = "aa" * 32
-        snap_upper = "BB" * 32
-        snap_lower = "bb" * 32
+        snap_a = format_opaque_id_u64(ID_PREFIX_SNAP, 1)
+        snap_b = format_opaque_id_u64(ID_PREFIX_SNAP, 2)
 
         def handler(rec: dict[str, Any]) -> tuple[int, str, str]:
             if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes/job-0000000000000001":
@@ -97,7 +97,7 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                         {
                             "job_id": "job-0000000000000001",
                             "state": "stopped",
-                            "last_snapshot": snap_hex,
+                            "last_snapshot": snap_a,
                         }
                     ),
                 )
@@ -111,7 +111,7 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                 return (
                     200,
                     "text/plain",
-                    f"job_id=job-0000000000000003\nstate=stopped\nlast_snapshot={snap_upper}\n",
+                    f"job_id=job-0000000000000003\nstate=stopped\nlast_snapshot={snap_b}\n",
                 )
             if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes":
                 return (
@@ -123,7 +123,7 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                                 {
                                     "job_id": "job-0000000000000001",
                                     "state": "stopped",
-                                    "last_snapshot": snap_hex,
+                                    "last_snapshot": snap_a,
                                 },
                                 {
                                     "job_id": "job-0000000000000002",
@@ -140,9 +140,9 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
             with Client(srv.url, keep_alive=False) as client:
                 stopped = client.get_sandbox("job-0000000000000001")
                 self.assertEqual(stopped.state, "stopped")
-                self.assertEqual(stopped.last_snapshot, snap_hex)
+                self.assertEqual(stopped.last_snapshot, snap_a)
                 stopped_dict = stopped.to_dict()
-                self.assertEqual(stopped_dict["last_snapshot"], snap_hex)
+                self.assertEqual(stopped_dict["last_snapshot"], snap_a)
                 self.assertEqual(SandboxInfo.from_dict(stopped_dict), stopped)
 
                 running = client.get_sandbox("job-0000000000000002")
@@ -151,54 +151,51 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                 self.assertEqual(SandboxInfo.from_dict(running.to_dict()), running)
 
                 kv_stopped = client.get_sandbox("job-0000000000000003")
-                self.assertEqual(kv_stopped.last_snapshot, snap_lower)
+                self.assertEqual(kv_stopped.last_snapshot, snap_b)
 
                 listed = client.list_sandboxes()
                 self.assertEqual(len(listed), 2)
-                self.assertEqual(listed[0].last_snapshot, snap_hex)
+                self.assertEqual(listed[0].last_snapshot, snap_a)
                 self.assertIsNone(listed[1].last_snapshot)
 
                 sb = Sandbox.from_id("job-0000000000000001", client=client)
-                self.assertEqual(sb.last_snapshot, snap_hex)
+                self.assertEqual(sb.last_snapshot, snap_a)
 
         with self.assertRaises(ValueError):
             SandboxInfo.from_dict(
-                {"job_id": "job-0000000000000009", "state": "stopped", "last_snapshot": "not-hex"}
+                {"job_id": "job-0000000000000009", "state": "stopped", "last_snapshot": "not-snap"}
             )
         with self.assertRaises(ValueError):
             SandboxInfo.from_dict({"job_id": "job-0000000000000009", "state": "stopped", "last_snapshot": 123})
 
-    def test_delete_snapshot_success_tenant_id_plain_text_and_404(self) -> None:
-        digest_a = "aa" * 32
-        digest_b = "bb" * 32
-        digest_c = "cc" * 32
-        digest_missing = "dd" * 32
+    def test_delete_snapshot_success_tenant_id_and_404(self) -> None:
+        snap_a = format_opaque_id_u64(ID_PREFIX_SNAP, 10)
+        snap_b = format_opaque_id_u64(ID_PREFIX_SNAP, 20)
+        snap_missing = format_opaque_id_u64(ID_PREFIX_SNAP, 99)
 
         def handler(rec: dict[str, Any]) -> tuple[int, str, str]:
             if rec["method"] != "DELETE":
                 return (405, "application/json", json.dumps({"error": "method_not_allowed"}))
-            if rec["path"] == f"/v1/snapshots/{digest_a}":
+            if rec["path"] == f"/v1/snapshots/{snap_a}":
                 return (
                     200,
                     "application/json",
-                    json.dumps({"deleted": True, "manifest_digest": digest_a}),
+                    json.dumps({"deleted": True, "id": snap_a}),
                 )
-            if rec["path"] == f"/v1/snapshots/{digest_b}?tenant_id=42":
+            if rec["path"] == f"/v1/snapshots/{snap_b}?tenant_id=42":
                 return (
                     200,
                     "application/json",
-                    json.dumps({"deleted": True, "manifest_digest": digest_b}),
+                    json.dumps({"deleted": True, "id": snap_b}),
                 )
-            if rec["path"] == f"/v1/snapshots/{digest_c}":
-                return (200, "text/plain", f"deleted {digest_c}\n")
-            if rec["path"] == f"/v1/snapshots/{digest_missing}":
+            if rec["path"] == f"/v1/snapshots/{snap_missing}":
                 return (
                     404,
                     "application/json",
                     json.dumps(
                         {
                             "error": "snapshot_not_found",
-                            "message": f"snapshot manifest `{digest_missing}` not found",
+                            "message": f"snapshot {snap_missing} not found",
                         }
                     ),
                 )
@@ -206,78 +203,58 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
 
         with _MockApiServer(handler) as srv:
             with Client(srv.url, keep_alive=False) as client:
-                # Uppercase input normalized to lowercase on the wire.
-                res_a = client.delete_snapshot(digest_a.upper())
-                self.assertEqual(
-                    res_a, ApiDeletedSnapshot(deleted=True, manifest_digest=digest_a)
-                )
-                self.assertEqual(
-                    res_a.to_dict(), {"deleted": True, "manifest_digest": digest_a}
-                )
+                res_a = client.delete_snapshot(snap_a)
+                self.assertEqual(res_a, DeletedResponse(deleted=True, id=snap_a))
+                self.assertEqual(res_a.to_dict(), {"deleted": True, "id": snap_a})
 
-                # Optional tenant_id query parameter.
-                res_b = client.delete_snapshot(digest_b, tenant_id=42)
-                self.assertEqual(
-                    res_b, ApiDeletedSnapshot(deleted=True, manifest_digest=digest_b)
-                )
+                res_b = client.delete_snapshot(snap_b, tenant_id=42)
+                self.assertEqual(res_b, DeletedResponse(deleted=True, id=snap_b))
 
-                # Plain-text fallback `deleted <hex64>\n`.
-                res_c = client.delete_snapshot(digest_c)
-                self.assertEqual(
-                    res_c, ApiDeletedSnapshot(deleted=True, manifest_digest=digest_c)
-                )
-
-                # 404 snapshot_not_found raises NotFoundError with error code.
                 with self.assertRaises(NotFoundError) as ctx:
-                    client.delete_snapshot(digest_missing)
+                    client.delete_snapshot(snap_missing)
                 self.assertEqual(ctx.exception.status, 404)
                 self.assertEqual(ctx.exception.code, "snapshot_not_found")
 
-            self.assertEqual(len(srv.recorded), 4)
+            self.assertEqual(len(srv.recorded), 3)
             self.assertEqual(srv.recorded[0]["method"], "DELETE")
-            self.assertEqual(srv.recorded[0]["path"], f"/v1/snapshots/{digest_a}")
-            self.assertEqual(
-                srv.recorded[1]["path"], f"/v1/snapshots/{digest_b}?tenant_id=42"
-            )
-            self.assertEqual(srv.recorded[2]["path"], f"/v1/snapshots/{digest_c}")
-            self.assertEqual(srv.recorded[3]["path"], f"/v1/snapshots/{digest_missing}")
+            self.assertEqual(srv.recorded[0]["path"], f"/v1/snapshots/{snap_a}")
+            self.assertEqual(srv.recorded[1]["path"], f"/v1/snapshots/{snap_b}?tenant_id=42")
+            self.assertEqual(srv.recorded[2]["path"], f"/v1/snapshots/{snap_missing}")
 
     def test_delete_snapshot_rejects_invalid_inputs_without_hitting_network(self) -> None:
         def handler(_rec: dict[str, Any]) -> tuple[int, str, str]:
             return (500, "application/json", json.dumps({"error": "should_not_be_called"}))
 
-        invalid_digests: list[Any] = [
+        valid_snap = format_opaque_id_u64(ID_PREFIX_SNAP, 1)
+        invalid_ids: list[Any] = [
             "",
-            "not-a-digest",
-            "00" * 32,
-            "aa" * 31,
-            "aa" * 33,
+            "not-a-snap-id",
+            "aa" * 32,
             "../etc/passwd",
             "../../v1/sandboxes",
-            "aa/bb",
-            "aa\\bb",
-            f" {'aa' * 32} ",
-            f"{'aa' * 32}?tenant_id=1",
+            "snap-short",
+            f" {valid_snap} ",
+            f"{valid_snap}?tenant_id=1",
             12345,
         ]
 
         with _MockApiServer(handler) as srv:
             with Client(srv.url, keep_alive=False) as client:
-                for bad in invalid_digests:
+                for bad in invalid_ids:
                     with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
                         client.delete_snapshot(bad)
                 for bad_tid in (-1, True, 1 << 64):
                     with self.assertRaises(ValueError):
-                        client.delete_snapshot("aa" * 32, tenant_id=bad_tid)  # type: ignore[arg-type]
+                        client.delete_snapshot(valid_snap, tenant_id=bad_tid)  # type: ignore[arg-type]
             self.assertEqual(srv.recorded, [])
 
-    def test_resume_without_manifest_digest_defaults_to_last_snapshot(self) -> None:
-        explicit_hex = "ee" * 32
+    def test_resume_without_snapshot_id_defaults_to_last_snapshot(self) -> None:
+        explicit_snap = format_opaque_id_u64(ID_PREFIX_SNAP, 77)
 
         def handler(rec: dict[str, Any]) -> tuple[int, str, str]:
-            if rec["method"] == "POST" and rec["path"] == "/v1/sandboxes":
+            if rec["method"] == "POST" and rec["path"] == "/v1/sandboxes/job-0000000000000007/resume":
                 return (
-                    201,
+                    200,
                     "application/json",
                     json.dumps({"job_id": "job-0000000000000007", "state": "running"}),
                 )
@@ -285,34 +262,27 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
 
         with _MockApiServer(handler) as srv:
             with Client(srv.url, keep_alive=False) as client:
-                # 1. Client.resume_sandbox without manifest_digest.
+                # 1. Client.resume_sandbox without snapshot_id.
                 info1 = client.resume_sandbox("job-0000000000000007")
                 self.assertEqual(info1.job_id, "job-0000000000000007")
                 self.assertEqual(info1.state, "running")
 
-                # 2. Client.create_sandbox(mode="resume", job_id="job-0000000000000007") without manifest_digest.
-                info2 = client.create_sandbox(mode=CreateMode.RESUME, job_id="job-0000000000000007")
-                self.assertEqual(info2.job_id, "job-0000000000000007")
-
-                # 3. High-level Sandbox.resume("job-0000000000000007") without manifest_digest.
+                # 2. High-level Sandbox.resume("job-0000000000000007") without snapshot.
                 sb = Sandbox.resume("job-0000000000000007", client=client)
                 self.assertEqual(sb.id, "job-0000000000000007")
 
-                # 4. Explicit manifest_digest is still forwarded when provided.
-                info4 = client.resume_sandbox("job-0000000000000007", manifest_digest=explicit_hex)
-                self.assertEqual(info4.job_id, "job-0000000000000007")
+                # 3. Explicit snapshot_id is forwarded when provided.
+                info3 = client.resume_sandbox("job-0000000000000007", snapshot_id=explicit_snap)
+                self.assertEqual(info3.job_id, "job-0000000000000007")
 
-            self.assertEqual(len(srv.recorded), 4)
-            for idx in (0, 1, 2):
+            self.assertEqual(len(srv.recorded), 3)
+            for idx in (0, 1):
                 payload = json.loads(srv.recorded[idx]["body"])
-                self.assertEqual(payload["mode"], "resume")
-                self.assertEqual(payload["job_id"], "job-0000000000000007")
-                self.assertNotIn("manifest_digest", payload)
+                self.assertNotIn("snapshot_id", payload)
+                self.assertTrue(srv.recorded[idx]["headers"].get("idempotency-key"))
 
-            payload4 = json.loads(srv.recorded[3]["body"])
-            self.assertEqual(payload4["mode"], "resume")
-            self.assertEqual(payload4["job_id"], "job-0000000000000007")
-            self.assertEqual(payload4["manifest_digest"], explicit_hex)
+            payload3 = json.loads(srv.recorded[2]["body"])
+            self.assertEqual(payload3["snapshot_id"], explicit_snap)
 
 
 if __name__ == "__main__":

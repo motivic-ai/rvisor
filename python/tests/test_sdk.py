@@ -24,7 +24,15 @@ import rvisor
 from rvisor.admin import AdminClient
 from rvisor.client import generate_request_id, resolve_api_key, resolve_api_url
 from rvisor.errors import ConfigurationError, UnsupportedOperationError
-from rvisor.ids import format_job_id, parse_job_id
+from rvisor.ids import (
+    ID_PREFIX_CERT,
+    ID_PREFIX_SNAP,
+    format_job_id,
+    format_opaque_id_u64,
+    format_workspace_id,
+    parse_job_id,
+    validate_opaque_id,
+)
 from rvisor.sdk import reset_default_client
 from rvisor.types import (
     CreateMode,
@@ -87,7 +95,8 @@ class _MockControlPlane:
         self.tenant_keys: dict[int, list[dict[str, Any]]] = {1: []}
         self.ingress_domains: dict[str, dict[str, Any]] = {}
         self.ingress_routes: dict[str, dict[str, Any]] = {}
-        self.ingress_certs: dict[tuple[int, int], dict[str, Any]] = {}
+        self.ingress_certs: dict[tuple[int, str], dict[str, Any]] = {}
+        self._next_cert = 1
         self.acme_challenges: dict[tuple[str, str], str] = {}
         self.service_tokens: dict[tuple[int, str, str], dict[str, Any]] = {}
         self._next_service_token = 1
@@ -210,13 +219,40 @@ class _MockControlPlane:
                 if not self._check_auth():
                     return
 
+                if path == "/internal/v1/version":
+                    self._send_json(
+                        200,
+                        {
+                            "binary": "rvisor-infra-api",
+                            "version": "0.1.0",
+                            "git_sha": "mock",
+                            "protocol_version": 1,
+                        },
+                        force_close=force_close,
+                    )
+                    return
+
                 if path == "/v1/sandboxes":
                     with parent._lock:
                         items = [dict(s) for s in parent.sandboxes.values()]
-                    self._send_json(200, {"sandboxes": items}, force_close=force_close)
+                    counts = {"pending": 0, "placed": 0, "running": 0, "stopped": 0, "exited": 0}
+                    for s in items:
+                        st = str(s.get("state", "exited")).lower()
+                        if st in counts:
+                            counts[st] += 1
+                        else:
+                            counts["exited"] += 1
+                    self._send_json(
+                        200,
+                        {
+                            "sandboxes": items,
+                            "summary": {"total": len(items), **counts},
+                        },
+                        force_close=force_close,
+                    )
                     return
 
-                if path == "/v1/workers":
+                if path == "/internal/v1/workers":
                     with parent._lock:
                         active = sum(1 for s in parent.sandboxes.values() if s["state"] == "running")
                     worker: dict[str, Any] = {
@@ -237,133 +273,7 @@ class _MockControlPlane:
                     self._send_json(200, {"workers": [worker]}, force_close=force_close)
                     return
 
-                if path == "/v1/frontend/sandboxes":
-                    with parent._lock:
-                        sbs = list(parent.sandboxes.values())
-                    items = []
-                    counts = {"pending": 0, "placed": 0, "running": 0, "exited": 0}
-                    for s in sbs:
-                        st = s.get("state", "exited")
-                        if st in counts:
-                            counts[st] += 1
-                        else:
-                            counts["exited"] += 1
-                        item = dict(s)
-                        item["tenant_id"] = 1
-                        items.append(item)
-                    self._send_json(
-                        200,
-                        {
-                            "surface": "frontend_readonly_v1",
-                            "sandboxes": items,
-                            "summary": {
-                                "total": len(sbs),
-                                **counts,
-                                "shard_count": 1,
-                            },
-                        },
-                        force_close=force_close,
-                    )
-                    return
-
-                if path.startswith("/v1/frontend/sandboxes/"):
-                    jid = path.removeprefix("/v1/frontend/sandboxes/")
-                    try:
-                        parse_job_id(jid)
-                        bad_jid = False
-                    except ValueError:
-                        bad_jid = True
-                    if bad_jid:
-                        self._send_json(
-                            400,
-                            {"error": "invalid_job_id", "message": f"invalid job_id {jid!r}"},
-                            force_close=force_close,
-                        )
-                        return
-                    with parent._lock:
-                        sb = parent.sandboxes.get(jid)
-                        cpu_m, mem_m = parent.sandbox_resources.get(jid, (1000, 512))
-                    if sb is None:
-                        self._send_json(
-                            404,
-                            {"error": "not_found", "message": f"sandbox {jid} not found"},
-                            force_close=force_close,
-                        )
-                        return
-                    item = dict(sb)
-                    item["surface"] = "frontend_readonly_v1"
-                    item["tenant_id"] = 1
-                    item["cpu_millis"] = cpu_m
-                    item["memory_mib"] = mem_m
-                    self._send_json(200, item, force_close=force_close)
-                    return
-
-                if path == "/v1/frontend/workers":
-                    with parent._lock:
-                        active = sum(1 for s in parent.sandboxes.values() if s["state"] == "running")
-                    worker = {
-                        "worker_id": "worker-0000000000001",
-                        "state": "ready",
-                        "endpoint": "sim://worker-1",
-                        "arch": "x86_64",
-                        "reclaimable": False,
-                        "draining": False,
-                        "cpu_millis_total": 4000,
-                        "cpu_millis_available": 4000,
-                        "memory_mib_total": 4096,
-                        "memory_mib_available": 4096,
-                        "active_jobs": active,
-                        "capacity": 64,
-                        "lease_term": 1,
-                    }
-                    self._send_json(
-                        200,
-                        {
-                            "surface": "frontend_readonly_v1",
-                            "workers": [worker],
-                            "summary": {
-                                "total": 1,
-                                "ready": 1,
-                                "draining": 0,
-                                "reclaimable": 0,
-                            },
-                        },
-                        force_close=force_close,
-                    )
-                    return
-
-                if path == "/v1/frontend/quotas":
-                    query = self.path.split("?", 1)[1] if "?" in self.path else ""
-                    req_tid: int | None = None
-                    for pair in query.split("&"):
-                        if not pair:
-                            continue
-                        k, sep, v = pair.partition("=")
-                        if k == "tenant_id":
-                            raw_tid = v.strip() if sep else ""
-                            if not raw_tid.isascii() or not raw_tid.isdigit():
-                                self._send_json(
-                                    400,
-                                    {"error": "invalid_request", "message": "invalid tenant_id"},
-                                    force_close=force_close,
-                                )
-                                return
-                            parsed_tid = int(raw_tid)
-                            if parsed_tid > 0xFFFF_FFFF_FFFF_FFFF:
-                                self._send_json(
-                                    400,
-                                    {"error": "invalid_request", "message": "invalid tenant_id"},
-                                    force_close=force_close,
-                                )
-                                return
-                            req_tid = parsed_tid
-                    if req_tid is not None and req_tid != 1:
-                        self._send_json(
-                            404,
-                            {"error": "not_found", "message": f"tenant {req_tid} not found"},
-                            force_close=force_close,
-                        )
-                        return
+                if path == "/v1/quotas":
                     with parent._lock:
                         od_jobs = sum(
                             1
@@ -388,60 +298,42 @@ class _MockControlPlane:
                     self._send_json(
                         200,
                         {
-                            "surface": "frontend_readonly_v1",
-                            "quotas": [
-                                {
-                                    "tenant_id": 1,
-                                    "name": "default",
-                                    "quota_mode": "home_shard",
-                                    "enabled": True,
-                                    "shard_count": 1,
-                                    "home_shard": 0,
-                                    "on_demand": {
-                                        "configured": {
-                                            "max_concurrent_jobs": 1024,
-                                            "max_create_rate_per_sec": 1000,
-                                            "burst": 2000,
-                                            "max_memory_mib": 262144,
-                                        },
-                                        "per_shard_max_concurrent_jobs": 1024,
-                                        "per_shard_max_memory_mib": 262144,
-                                        "active_jobs": od_jobs,
-                                        "active_memory_mib": od_mem,
-                                        "per_shard": {
-                                            "0": {"active_jobs": od_jobs, "active_memory_mib": od_mem}
-                                        },
-                                    },
-                                    "spot": {
-                                        "configured": {
-                                            "max_concurrent_jobs": 2048,
-                                            "max_create_rate_per_sec": 1000,
-                                            "burst": 2000,
-                                            "max_memory_mib": 524288,
-                                        },
-                                        "per_shard_max_concurrent_jobs": 2048,
-                                        "per_shard_max_memory_mib": 524288,
-                                        "active_jobs": sp_jobs,
-                                        "active_memory_mib": sp_mem,
-                                        "per_shard": {
-                                            "0": {"active_jobs": sp_jobs, "active_memory_mib": sp_mem}
-                                        },
-                                    },
-                                }
-                            ],
+                            "workspace_id": format_workspace_id(1),
+                            "name": "default",
+                            "enabled": True,
+                            "on_demand": {
+                                "max_concurrent_jobs": 1024,
+                                "max_create_rate_per_sec": 1000,
+                                "burst": 2000,
+                                "max_memory_mib": 262144,
+                                "active_jobs": od_jobs,
+                                "active_memory_mib": od_mem,
+                            },
+                            "spot": {
+                                "max_concurrent_jobs": 2048,
+                                "max_create_rate_per_sec": 1000,
+                                "burst": 2000,
+                                "max_memory_mib": 524288,
+                                "active_jobs": sp_jobs,
+                                "active_memory_mib": sp_mem,
+                            },
                         },
                         force_close=force_close,
                     )
                     return
 
-                if path == "/v1/aliases":
+                if path in ("/v1/aliases", "/internal/v1/aliases"):
                     with parent._lock:
                         items = list(parent.aliases.values())
                     self._send_json(200, {"tenant_id": 1, "aliases": items}, force_close=force_close)
                     return
 
-                if path.startswith("/v1/aliases/"):
-                    alias = path.removeprefix("/v1/aliases/")
+                if path.startswith("/v1/aliases/") or path.startswith("/internal/v1/aliases/"):
+                    alias = (
+                        path.removeprefix("/internal/v1/aliases/")
+                        if path.startswith("/internal/v1/aliases/")
+                        else path.removeprefix("/v1/aliases/")
+                    )
                     with parent._lock:
                         b = parent.aliases.get(alias)
                     if b is None:
@@ -450,14 +342,14 @@ class _MockControlPlane:
                     self._send_json(200, b, force_close=force_close)
                     return
 
-                if path == "/v1/tenants":
+                if path == "/internal/v1/tenants":
                     with parent._lock:
                         items = list(parent.tenants.values())
                     self._send_json(200, {"tenants": items}, force_close=force_close)
                     return
 
-                if path.startswith("/v1/tenants/"):
-                    rest = path.removeprefix("/v1/tenants/")
+                if path.startswith("/internal/v1/tenants/"):
+                    rest = path.removeprefix("/internal/v1/tenants/")
                     if "/" in rest:
                         tid_s, sub = rest.split("/", 1)
                         try:
@@ -521,7 +413,7 @@ class _MockControlPlane:
                         self._send_json(200, out, force_close=force_close)
                         return
 
-                if path == "/v1/ingress/lookup":
+                if path == "/internal/v1/ingress/lookup":
                     qs = self.path.split("?", 1)[1] if "?" in self.path else ""
                     host = ""
                     for part in qs.split("&"):
@@ -543,8 +435,6 @@ class _MockControlPlane:
                         self._send_json(403, {"error": err_code, "routable": False, "directory_version": dver})
                         return
                     lookup_target = dict(route["target"])
-                    if lookup_target.get("kind") == "single_job":
-                        lookup_target.pop("auth_mode", None)
                     self._send_json(
                         200,
                         {
@@ -555,7 +445,7 @@ class _MockControlPlane:
                             "domain_kind": route["domain_kind"],
                             "exposure_mode": route["exposure_mode"],
                             "target": lookup_target,
-                            "cert_id": route.get("cert_id") or 0,
+                            "cert_id": route.get("cert_id"),
                             "cert_tenant_id": route["tenant_id"],
                             "ownership_state": dom["ownership_state"] if dom else "platform_wildcard",
                         },
@@ -563,8 +453,8 @@ class _MockControlPlane:
                     )
                     return
 
-                if path.startswith("/v1/ingress/acme/"):
-                    rest = path.removeprefix("/v1/ingress/acme/")
+                if path.startswith("/internal/v1/ingress/acme/"):
+                    rest = path.removeprefix("/internal/v1/ingress/acme/")
                     if "/" in rest:
                         host, token = rest.split("/", 1)
                         host_norm = host.lower()
@@ -609,9 +499,9 @@ class _MockControlPlane:
                 if path.startswith("/v1/ingress/certs/"):
                     cid_raw = path.removeprefix("/v1/ingress/certs/")
                     try:
-                        cid = int(cid_raw)
+                        cid = validate_opaque_id(ID_PREFIX_CERT, cid_raw)
                     except ValueError:
-                        self._send_json(400, {"error": "invalid_request", "message": "cert_id must be a u64"})
+                        self._send_json(400, {"error": "invalid_request", "message": "cert_id must be a cert-* id"})
                         return
                     tid = self._query_tenant_id()
                     with parent._lock:
@@ -680,45 +570,111 @@ class _MockControlPlane:
                 if not self._check_auth():
                     return
 
-                if path == "/v1/frontend" or path.startswith("/v1/frontend/"):
-                    self._send_json(
-                        405,
-                        {
-                            "error": "method_not_allowed",
-                            "message": "/v1/frontend/* is read-only; use GET",
-                        },
-                        force_close=force_close,
-                        extra_headers={"Allow": "GET, HEAD"},
-                    )
-                    return
-
                 payload: dict[str, Any] = json.loads(body.decode("utf-8")) if body else {}
 
                 if path == "/v1/sandboxes":
-                    req_id = payload.get("request_id") or self.headers.get("Idempotency-Key") or ""
-                    mode = payload.get("mode", "create")
+                    req_id = self.headers.get("Idempotency-Key") or ""
                     with parent._lock:
                         if req_id and req_id in parent.idempotency:
                             existing = parent.sandboxes[parent.idempotency[req_id]]
                             self._send_json(200, dict(existing), force_close=force_close)
                             return
 
-                        if mode == "clone" and not payload.get("manifest_digest"):
-                            self._send_json(
-                                400,
-                                {
-                                    "error": "invalid_request",
-                                    "message": "manifest_digest is required when mode is `clone`",
-                                },
-                                force_close=force_close,
+                        seq = parent._next_seq
+                        parent._next_seq += 1
+                        jid = format_job_id(0, seq)
+                        vcpus = float(payload.get("vcpus") or 1.0)
+                        ram_mib = int(payload.get("ram_mib") or 512)
+                        sb = {
+                            "job_id": jid,
+                            "state": "running",
+                            "worker_id": "worker-0000000000001",
+                            "attempt": 1,
+                            "epoch": 1,
+                            "control_endpoint": f"sim://worker-1/{jid}",
+                            "tier": payload.get("tier", "on-demand"),
+                            "preemption_outcome": payload.get("preemption_outcome", "move"),
+                            "image": payload.get("image"),
+                            "spec_digest": payload.get("spec_digest"),
+                            "vcpus": vcpus,
+                            "ram_mib": ram_mib,
+                        }
+                        if payload.get("tier") == "batch" and payload.get("within_ms") is not None:
+                            sb["batch_start_deadline_unix_ms"] = int(time.time() * 1000) + int(
+                                payload["within_ms"]
                             )
-                            return
+                        parent.sandboxes[jid] = sb
+                        parent.sandbox_resources[jid] = (int(round(vcpus * 1000)), ram_mib)
+                        if req_id:
+                            parent.idempotency[req_id] = jid
 
-                        if mode == "resume":
-                            jid = payload.get("job_id")
-                            sb = parent.sandboxes.get(jid)
-                            if sb is None:
-                                self._send_json(404, {"error": "not_found", "message": "missing resume target"})
+                    if parent.plaintext_mode:
+                        self._send_text(201, f"job_id={jid}\nstate=running\nworker_id=worker-0000000000001\n", force_close=force_close)
+                    else:
+                        self._send_json(201, dict(sb), force_close=force_close)
+                    return
+
+                if path.startswith("/v1/snapshots/") and path.endswith("/clone"):
+                    snap_id_raw = path.removeprefix("/v1/snapshots/").removesuffix("/clone")
+                    try:
+                        snap_id = validate_opaque_id(ID_PREFIX_SNAP, snap_id_raw)
+                    except ValueError:
+                        self._send_json(
+                            400,
+                            {"error": "invalid_snapshot_id", "message": f"invalid snapshot_id {snap_id_raw!r}"},
+                            force_close=force_close,
+                        )
+                        return
+                    req_id = self.headers.get("Idempotency-Key") or ""
+                    with parent._lock:
+                        if req_id and req_id in parent.idempotency:
+                            existing = parent.sandboxes[parent.idempotency[req_id]]
+                            self._send_json(200, dict(existing), force_close=force_close)
+                            return
+                        seq = parent._next_seq
+                        parent._next_seq += 1
+                        jid = format_job_id(0, seq)
+                        vcpus = float(payload.get("vcpus") or 1.0)
+                        ram_mib = int(payload.get("ram_mib") or 512)
+                        sb = {
+                            "job_id": jid,
+                            "state": "running",
+                            "worker_id": "worker-0000000000001",
+                            "attempt": 1,
+                            "epoch": 1,
+                            "control_endpoint": f"sim://worker-1/{jid}",
+                            "tier": payload.get("tier", "on-demand"),
+                            "preemption_outcome": payload.get("preemption_outcome", "move"),
+                            "last_snapshot": snap_id,
+                            "vcpus": vcpus,
+                            "ram_mib": ram_mib,
+                        }
+                        parent.sandboxes[jid] = sb
+                        parent.sandbox_resources[jid] = (int(round(vcpus * 1000)), ram_mib)
+                        if req_id:
+                            parent.idempotency[req_id] = jid
+                    self._send_json(201, dict(sb), force_close=force_close)
+                    return
+
+                if path.startswith("/v1/sandboxes/"):
+                    rest = path.removeprefix("/v1/sandboxes/")
+                    parts = rest.split("/", 1)
+                    if len(parts) != 2:
+                        self._send_json(404, {"error": "not_found", "message": "unknown sandbox action"})
+                        return
+                    jid, action = parts
+                    with parent._lock:
+                        sb = parent.sandboxes.get(jid)
+                    if sb is None:
+                        self._send_json(404, {"error": "not_found", "message": f"sandbox {jid} not found"})
+                        return
+
+                    if action == "resume":
+                        req_id = self.headers.get("Idempotency-Key") or ""
+                        with parent._lock:
+                            if req_id and req_id in parent.idempotency:
+                                existing = parent.sandboxes[parent.idempotency[req_id]]
+                                self._send_json(200, dict(existing), force_close=force_close)
                                 return
                             if sb["state"] != "stopped":
                                 live = sb["state"] == "running"
@@ -735,57 +691,11 @@ class _MockControlPlane:
                             sb["state"] = "running"
                             sb["attempt"] = sb.get("attempt", 1) + 1
                             sb.pop("exit", None)
+                            if payload.get("snapshot_id"):
+                                sb["last_snapshot"] = payload["snapshot_id"]
                             if req_id:
                                 parent.idempotency[req_id] = jid
-                            self._send_json(201, dict(sb), force_close=force_close)
-                            return
-
-                        seq = parent._next_seq
-                        parent._next_seq += 1
-                        jid = format_job_id(0, seq)
-                        sb = {
-                            "job_id": jid,
-                            "state": "running",
-                            "worker_id": "worker-0000000000001",
-                            "attempt": 1,
-                            "epoch": 1,
-                            "control_endpoint": f"sim://worker-1/{jid}",
-                            "tier": payload.get("tier", "on-demand"),
-                            "preemption_outcome": payload.get("preemption_outcome", "move"),
-                            "image": payload.get("image"),
-                            "spec_digest": payload.get("spec_digest"),
-                            "image_digest": payload.get("image_digest"),
-                            "manifest_digest": payload.get("manifest_digest"),
-                        }
-                        if payload.get("tier") == "batch" and payload.get("within_ms") is not None:
-                            sb["batch_start_deadline_unix_ms"] = int(time.time() * 1000) + int(
-                                payload["within_ms"]
-                            )
-                        parent.sandboxes[jid] = sb
-                        parent.sandbox_resources[jid] = (
-                            int(payload.get("cpu_millis") or 1000),
-                            int(payload.get("memory_mib") or 512),
-                        )
-                        if req_id:
-                            parent.idempotency[req_id] = jid
-
-                    if parent.plaintext_mode:
-                        self._send_text(201, f"job_id={jid}\nstate=running\nworker_id=worker-0000000000001\n", force_close=force_close)
-                    else:
-                        self._send_json(201, dict(sb), force_close=force_close)
-                    return
-
-                if path.startswith("/v1/sandboxes/"):
-                    rest = path.removeprefix("/v1/sandboxes/")
-                    parts = rest.split("/", 1)
-                    if len(parts) != 2:
-                        self._send_json(404, {"error": "not_found", "message": "unknown sandbox action"})
-                        return
-                    jid, action = parts
-                    with parent._lock:
-                        sb = parent.sandboxes.get(jid)
-                    if sb is None:
-                        self._send_json(404, {"error": "not_found", "message": f"sandbox {jid} not found"})
+                        self._send_json(200, dict(sb), force_close=force_close)
                         return
 
                     if action == "terminate":
@@ -812,12 +722,12 @@ class _MockControlPlane:
                         return
 
                     if action == "exec":
-                        cmd = payload.get("cmd", [])
+                        cmd = payload.get("command", [])
                         stdout = (" ".join(cmd[1:]) + "\n") if cmd and cmd[0] == "echo" else ""
                         snap_id = None
                         if payload.get("snapshot"):
                             with parent._lock:
-                                snap_id = f"snap-{parent._next_snap}"
+                                snap_id = format_opaque_id_u64(ID_PREFIX_SNAP, parent._next_snap)
                                 parent._next_snap += 1
                         self._send_json(
                             200,
@@ -834,14 +744,13 @@ class _MockControlPlane:
                         snap_mode = payload.get("mode", "fork")
                         with parent._lock:
                             if sb["state"] == "stopped" and snap_mode == "stop":
-                                digest = sb.get("last_snapshot")
-                                snap_id = parent.snapshots.get(digest)
-                                if snap_id is None:
+                                snap_id = sb.get("last_snapshot")
+                                if not snap_id or snap_id not in parent.snapshots:
                                     self._send_json(
                                         409,
                                         {
                                             "error": "stop_not_recorded",
-                                            "message": f"sandbox {jid} has no recorded stop manifest",
+                                            "message": f"sandbox {jid} has no recorded stop snapshot",
                                         },
                                         force_close=force_close,
                                     )
@@ -849,10 +758,9 @@ class _MockControlPlane:
                             elif sb["state"] == "running":
                                 n = parent._next_snap
                                 parent._next_snap += 1
-                                digest = f"{n:064x}"
-                                snap_id = f"snap-{n}"
-                                sb["last_snapshot"] = digest
-                                parent.snapshots[digest] = snap_id
+                                snap_id = format_opaque_id_u64(ID_PREFIX_SNAP, n)
+                                sb["last_snapshot"] = snap_id
+                                parent.snapshots[snap_id] = jid
                                 if snap_mode == "stop":
                                     sb["state"] = "stopped"
                             else:
@@ -868,14 +776,12 @@ class _MockControlPlane:
                                 "job_id": jid,
                                 "mode": snap_mode,
                                 "snapshot_id": snap_id,
-                                "manifest_digest": digest,
-                                "captured_parts": 3,
                             },
                         )
                         return
 
                     if action == "fork":
-                        req_id = payload.get("request_id") or self.headers.get("Idempotency-Key") or ""
+                        req_id = self.headers.get("Idempotency-Key") or ""
                         with parent._lock:
                             if req_id and req_id in parent.idempotency:
                                 child, status = parent.sandboxes[parent.idempotency[req_id]], 200
@@ -896,7 +802,7 @@ class _MockControlPlane:
                         self._send_json(status, dict(child))
                         return
 
-                if path == "/v1/tenants":
+                if path == "/internal/v1/tenants":
                     tid = payload.get("tenant_id")
                     if not isinstance(tid, int) or tid <= 0:
                         self._send_json(400, {"error": "invalid_request", "message": "bad tenant_id"})
@@ -946,8 +852,8 @@ class _MockControlPlane:
                     self._send_json(201, out, force_close=force_close)
                     return
 
-                if path.startswith("/v1/tenants/") and path.endswith("/keys"):
-                    tid_s = path.removeprefix("/v1/tenants/").removesuffix("/keys")
+                if path.startswith("/internal/v1/tenants/") and path.endswith("/keys"):
+                    tid_s = path.removeprefix("/internal/v1/tenants/").removesuffix("/keys")
                     try:
                         tid = int(tid_s)
                     except ValueError:
@@ -1003,7 +909,7 @@ class _MockControlPlane:
                             "tenant_id": int(target.get("tenant_id") or tid),
                             "network_id": int(target.get("network_id") or tid),
                             "replicas": list(target.get("replicas") or []),
-                            "auth_mode": target.get("auth_mode") or "public",
+                            "auth": target.get("auth") or "public",
                         }
                     else:
                         if not target.get("job_id"):
@@ -1015,7 +921,7 @@ class _MockControlPlane:
                             "network_id": int(target.get("network_id") or tid),
                             "port": int(target.get("port") or 8080),
                             "tls_mode": target.get("tls_mode") or "terminate",
-                            "auth_mode": target.get("auth_mode") or "public",
+                            "auth": target.get("auth") or "public",
                         }
                     with parent._lock:
                         parent._dir_version += 1
@@ -1026,7 +932,6 @@ class _MockControlPlane:
                             "exposure_mode": payload.get("exposure_mode") or "shared_proxy",
                             "target": target_rec,
                             "cert_id": payload.get("cert_id"),
-                            "directory_version": parent._dir_version,
                             "updated_at_unix_ms": int(time.time() * 1000),
                         }
                         parent.ingress_routes[host] = rec
@@ -1034,20 +939,21 @@ class _MockControlPlane:
                     return
 
                 if path == "/v1/ingress/certs":
-                    cid = int(payload.get("cert_id") or 0)
                     pem = payload.get("cert_chain_pem") or ""
                     pkey = payload.get("private_key") or ""
-                    if cid <= 0 or not pem.strip() or not pkey.strip():
+                    if not pem.strip() or not pkey.strip():
                         self._send_json(400, {"error": "invalid_request", "message": "invalid cert fields"})
                         return
                     is_wc = bool(payload.get("is_wildcard", False))
                     tid = 0 if is_wc else int(payload.get("tenant_id") or self._query_tenant_id())
+                    with parent._lock:
+                        cid = format_opaque_id_u64(ID_PREFIX_CERT, parent._next_cert)
+                        parent._next_cert += 1
                     meta: dict[str, Any] = {
                         "tenant_id": tid,
                         "cert_id": cid,
                         "is_wildcard": is_wc,
                         "cert_chain_pem": pem,
-                        "private_key": "<redacted-private-key>",
                         "created_at_unix_ms": int(time.time() * 1000),
                     }
                     if is_wc:
@@ -1122,8 +1028,8 @@ class _MockControlPlane:
                     self._send_json(201, rec, force_close=force_close)
                     return
 
-                if path.startswith("/v1/ingress/domains/") and path.endswith("/verify"):
-                    host = path.removeprefix("/v1/ingress/domains/").removesuffix("/verify")
+                if path.startswith("/internal/v1/ingress/domains/") and path.endswith("/verify"):
+                    host = path.removeprefix("/internal/v1/ingress/domains/").removesuffix("/verify")
                     tok = payload.get("txt_token")
                     with parent._lock:
                         dom = parent.ingress_domains.get(host)
@@ -1177,20 +1083,13 @@ class _MockControlPlane:
                 force_close = self._record("PUT", self.path, body)
                 if not self._check_auth():
                     return
-                if path == "/v1/frontend" or path.startswith("/v1/frontend/"):
-                    self._send_json(
-                        405,
-                        {
-                            "error": "method_not_allowed",
-                            "message": "/v1/frontend/* is read-only; use GET",
-                        },
-                        force_close=force_close,
-                        extra_headers={"Allow": "GET, HEAD"},
-                    )
-                    return
                 payload: dict[str, Any] = json.loads(body.decode("utf-8")) if body else {}
-                if path.startswith("/v1/aliases/"):
-                    alias = path.removeprefix("/v1/aliases/")
+                if path.startswith("/v1/aliases/") or path.startswith("/internal/v1/aliases/"):
+                    alias = (
+                        path.removeprefix("/internal/v1/aliases/")
+                        if path.startswith("/internal/v1/aliases/")
+                        else path.removeprefix("/v1/aliases/")
+                    )
                     jid = payload.get("job_id")
                     if not jid:
                         self._send_json(400, {"error": "invalid_request", "message": "job_id required"})
@@ -1206,8 +1105,8 @@ class _MockControlPlane:
                         parent.aliases[alias] = binding
                     self._send_json(200, binding, force_close=force_close)
                     return
-                if path.startswith("/v1/ingress/acme/"):
-                    rest = path.removeprefix("/v1/ingress/acme/")
+                if path.startswith("/internal/v1/ingress/acme/"):
+                    rest = path.removeprefix("/internal/v1/ingress/acme/")
                     if "/" in rest:
                         host, token = rest.split("/", 1)
                         host_norm = host.lower()
@@ -1239,19 +1138,12 @@ class _MockControlPlane:
                 force_close = self._record("DELETE", self.path, b"")
                 if not self._check_auth():
                     return
-                if path == "/v1/frontend" or path.startswith("/v1/frontend/"):
-                    self._send_json(
-                        405,
-                        {
-                            "error": "method_not_allowed",
-                            "message": "/v1/frontend/* is read-only; use GET",
-                        },
-                        force_close=force_close,
-                        extra_headers={"Allow": "GET, HEAD"},
+                if path.startswith("/v1/aliases/") or path.startswith("/internal/v1/aliases/"):
+                    alias = (
+                        path.removeprefix("/internal/v1/aliases/")
+                        if path.startswith("/internal/v1/aliases/")
+                        else path.removeprefix("/v1/aliases/")
                     )
-                    return
-                if path.startswith("/v1/aliases/"):
-                    alias = path.removeprefix("/v1/aliases/")
                     with parent._lock:
                         removed = parent.aliases.pop(alias, None)
                     if removed is None:
@@ -1277,13 +1169,12 @@ class _MockControlPlane:
                     with parent._lock:
                         removed = parent.ingress_routes.pop(host, None)
                         parent._dir_version += 1
-                        dver = parent._dir_version
                     if removed is None:
                         self._send_json(404, {"error": "not_found", "message": "route not found"})
                         return
                     self._send_json(
                         200,
-                        {"deleted": True, "hostname": host, "directory_version": dver},
+                        {"deleted": True, "hostname": host},
                         force_close=force_close,
                     )
                     return
@@ -1308,36 +1199,47 @@ class _MockControlPlane:
                         return
                     self._send_json(200, {"revoked": True, "token_id": tok_id}, force_close=force_close)
                     return
+                if path.startswith("/v1/sandboxes/"):
+                    jid = path.removeprefix("/v1/sandboxes/")
+                    if "/" not in jid and jid:
+                        with parent._lock:
+                            removed = parent.sandboxes.pop(jid, None)
+                        if removed is None:
+                            self._send_json(404, {"error": "not_found", "message": f"sandbox {jid} not found"})
+                            return
+                        self._send_json(200, {"deleted": True, "id": jid}, force_close=force_close)
+                        return
                 if path.startswith("/v1/snapshots/"):
-                    raw_digest = path.removeprefix("/v1/snapshots/")
-                    if "/" in raw_digest or not raw_digest:
+                    raw_snap_id = path.removeprefix("/v1/snapshots/")
+                    if "/" in raw_snap_id or not raw_snap_id:
                         self._send_json(404, {"error": "not_found", "message": "unknown route"})
                         return
-                    digest = raw_digest.lower()
-                    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest) or digest == "0" * 64:
+                    try:
+                        snap_id = validate_opaque_id(ID_PREFIX_SNAP, raw_snap_id)
+                    except ValueError:
                         self._send_json(
                             400,
                             {
-                                "error": "invalid_manifest_digest",
-                                "message": "manifest_digest must be a non-zero 64-hex digest",
+                                "error": "invalid_snapshot_id",
+                                "message": "snapshot_id must be an opaque snap-* id",
                             },
                         )
                         return
                     with parent._lock:
-                        snapshot_id = parent.snapshots.pop(digest, None)
-                    if snapshot_id is None:
+                        owner_job = parent.snapshots.pop(snap_id, None)
+                    if owner_job is None:
                         self._send_json(
                             404,
                             {
                                 "error": "snapshot_not_found",
-                                "message": f"snapshot manifest `{digest}` not found",
+                                "message": f"snapshot `{snap_id}` not found",
                             },
                             force_close=force_close,
                         )
                         return
                     self._send_json(
                         200,
-                        {"deleted": True, "manifest_digest": digest},
+                        {"deleted": True, "id": snap_id},
                         force_close=force_close,
                     )
                     return
@@ -1468,16 +1370,19 @@ class TestTypesAndConfig(unittest.TestCase):
         img = rvisor.Image.ubuntu_slim()
         self.assertEqual(img.name, "ubuntu-slim:latest")
 
-        cold = rvisor.Image.cold_boot(spec_digest="a" * 64, image_digest="b" * 64)
-        self.assertEqual(cold.spec_digest, "a" * 64)
-        self.assertEqual(cold.image_digest, "b" * 64)
+        named = rvisor.Image.from_name("alpine:3.20")
+        self.assertEqual(named.name, "alpine:3.20")
 
-        snap = rvisor.Snapshot(snapshot_id="snap-1", manifest_digest="c" * 64)
+        cold = rvisor.Image.cold_boot(spec_digest="a" * 64)
+        self.assertEqual(cold.spec_digest, "a" * 64)
+
+        snap_id = format_opaque_id_u64(ID_PREFIX_SNAP, 1)
+        snap = rvisor.Snapshot(snapshot_id=snap_id)
         from_snap = rvisor.Image.from_snapshot(snap)
-        self.assertEqual(from_snap.manifest_digest, "c" * 64)
+        self.assertEqual(from_snap.snapshot_id, snap_id)
 
         with self.assertRaises(ValueError):
-            rvisor.Image.from_digest("not-hex")
+            rvisor.Image.from_snapshot("not-a-snap-id")
 
 
 class TestSdkModalSurfaceAndTransport(unittest.TestCase):
@@ -1521,30 +1426,29 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             self.assertEqual(exited0.exit.exit_count, 1)
             self.assertEqual(sb0.poll(), 0)
 
-            # Explicit create with idempotent retry, cold-boot digest, spot tier.
+            # Explicit create with idempotent retry, vcpus/ram_mib, spot tier.
             req_id = generate_request_id()
             sb1 = rvisor.Sandbox.create(
-                image=rvisor.Image.cold_boot(spec_digest="1" * 64, image_digest="2" * 64),
+                image=rvisor.Image.from_name("ubuntu:24.04"),
                 tier=JobTier.SPOT,
                 preemption_outcome=PreemptionOutcome.STOP,
-                cpu_millis=500,
-                memory_mib=256,
-                request_id=req_id,
+                vcpus=0.5,
+                ram_mib=256,
+                idempotency_key=req_id,
             )
-            sb1_retry = rvisor.Sandbox.create(request_id=req_id)
+            sb1_retry = rvisor.Sandbox.create(idempotency_key=req_id)
             self.assertEqual(sb1.id, sb1_retry.id)
 
             # Exec, snapshot, Sandbox(image=snap), fork, list, from_id, resume.
             res = sb1.exec("echo", "hello", "world", env={"K": "V"}, workdir="/work", snapshot=True)
             self.assertTrue(res.ok)
             self.assertEqual(res.stdout, "hello world\n")
-            self.assertEqual(res.snapshot_id, "snap-1")
+            self.assertEqual(res.snapshot_id, format_opaque_id_u64(ID_PREFIX_SNAP, 1))
 
             snap = sb1.snapshot(mode=SnapshotMode.TEMPLATE)
-            self.assertEqual(snap.snapshot_id, "snap-2")
-            self.assertEqual(snap.captured_parts, 3)
+            self.assertEqual(snap.snapshot_id, format_opaque_id_u64(ID_PREFIX_SNAP, 2))
             self.assertEqual(snap.job_id, sb1.id)
-            self.assertEqual(snap.to_dict()["captured_parts"], 3)
+            self.assertEqual(snap.to_dict()["snapshot_id"], snap.snapshot_id)
 
             fork_snap = sb1.snapshot(mode=SnapshotMode.FORK)
             self.assertEqual(fork_snap.mode, SnapshotMode.FORK)
@@ -1556,12 +1460,12 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             stop_snap = sb1.snapshot(mode=SnapshotMode.STOP)
             self.assertEqual(stop_snap.mode, SnapshotMode.STOP)
             self.assertEqual(sb1.status().state, "stopped")
-            resumed_from_snap = rvisor.Sandbox.resume(sb1.id, manifest_digest=stop_snap)
+            resumed_from_snap = rvisor.Sandbox.resume(sb1.id, snapshot=stop_snap)
             self.assertEqual(resumed_from_snap.id, sb1.id)
             self.assertEqual(resumed_from_snap.state, "running")
 
             from_snap = rvisor.Sandbox(image=snap)
-            self.assertEqual(from_snap.info.manifest_digest, snap.manifest_digest)
+            self.assertEqual(from_snap.info.last_snapshot, snap.snapshot_id)
 
             forked = sb1.fork(tier="spot")
             self.assertNotEqual(forked.id, sb1.id)
@@ -1604,7 +1508,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             sb.terminate()
             final = sb.status()
             self.assertEqual((final.state, final.attempt), ("exited", 1))
-            self.assertEqual(final.last_snapshot, snap.manifest_digest)
+            self.assertEqual(final.last_snapshot, snap.snapshot_id)
             with self.assertRaises(rvisor.ApiError) as pause:
                 sb.pause()
             self.assertEqual((pause.exception.status, pause.exception.code), (409, "not_running"))
@@ -1632,9 +1536,9 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                     self.assertEqual((fork.exception.status, fork.exception.code), (409, "not_running"))
                     sb.status()
                     self.assertEqual(sb.state, "stopped")
-                    self.assertEqual(sb.last_snapshot, snap.manifest_digest)
+                    self.assertEqual(sb.last_snapshot, snap.snapshot_id)
                 self.assertEqual(client.get_sandbox(job_id).state, "stopped")
-                self.assertIs(sb.resume(manifest_digest=snap, wait=True), sb)
+                self.assertIs(sb.resume(snapshot=snap, wait=True), sb)
                 self.assertEqual((sb.id, sb.state), (job_id, "running"))
                 sb.pause()
                 # The bound form resumes with its own client and app, and from the last snapshot when none is named.
@@ -1665,12 +1569,14 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         self.addCleanup(srv.close)
         with rvisor.Client(srv.url) as client, rvisor.Sandbox(client=client) as sb:
             snap = sb.pause()
-            client.delete_snapshot(snap.manifest_digest)
+            deleted = client.delete_snapshot(snap.snapshot_id)
+            self.assertTrue(deleted.deleted)
+            self.assertEqual(deleted.id, snap.snapshot_id)
             with self.assertRaises(rvisor.ApiError) as pause:
                 sb.pause()
             self.assertEqual((pause.exception.status, pause.exception.code), (409, "stop_not_recorded"))
             info = sb.status()
-            self.assertEqual((info.state, info.last_snapshot), ("stopped", snap.manifest_digest))
+            self.assertEqual((info.state, info.last_snapshot), ("stopped", snap.snapshot_id))
             sb.terminate()
 
     def test_batch_tier_within_ms_and_deadline(self) -> None:
@@ -2100,54 +2006,29 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             reset_default_client()
 
             with AdminClient() as adm, rvisor.Sandbox(
-                tier="on-demand", cpu_millis=500, memory_mib=384
+                tier="on-demand", vcpus=0.5, ram_mib=384
             ) as sb:
-                fe_sbs = adm.frontend_sandboxes()
-                self.assertEqual(fe_sbs.surface, "frontend_readonly_v1")
-                self.assertEqual(fe_sbs.summary.total, 1)
-                self.assertEqual(fe_sbs.summary.running, 1)
-                self.assertEqual(fe_sbs.summary.shard_count, 1)
-                self.assertEqual([item.id for item in fe_sbs.sandboxes], [sb.id])
+                sbs = adm.list_sandboxes()
+                self.assertIsNotNone(sbs.summary)
+                assert sbs.summary is not None
+                self.assertEqual(sbs.summary.total, 1)
+                self.assertEqual(sbs.summary.running, 1)
+                self.assertEqual([item.id for item in sbs], [sb.id])
 
-                fe_one = adm.frontend_sandbox(sb.id)
-                self.assertEqual(fe_one.surface, "frontend_readonly_v1")
-                self.assertEqual(fe_one.sandbox.id, sb.id)
-                self.assertEqual(fe_one.sandbox.tenant_id, 1)
-                self.assertEqual(fe_one.sandbox.cpu_millis, 500)
-                self.assertEqual(fe_one.sandbox.memory_mib, 384)
+                workers = adm.list_workers()
+                self.assertEqual(len(workers), 1)
+                self.assertEqual(workers[0].state, "ready")
 
-                fe_workers = adm.frontend_workers()
-                self.assertEqual(fe_workers.surface, "frontend_readonly_v1")
-                self.assertEqual(fe_workers.summary.total, 1)
-                self.assertEqual(fe_workers.summary.ready, 1)
+                quotas = adm.quotas()
+                self.assertEqual(quotas.workspace_id, format_workspace_id(1))
+                self.assertEqual(quotas.on_demand.active_jobs, 1)
+                self.assertEqual(quotas.on_demand.active_memory_mib, 384)
 
-                fe_quotas = adm.frontend_quotas(tenant_id=1)
-                self.assertEqual(fe_quotas.surface, "frontend_readonly_v1")
-                self.assertEqual(len(fe_quotas.quotas), 1)
-                self.assertEqual(fe_quotas.quotas[0].tenant_id, 1)
-                self.assertEqual(fe_quotas.quotas[0].on_demand.active_jobs, 1)
-                self.assertEqual(fe_quotas.quotas[0].on_demand.active_memory_mib, 384)
-
+                # Legacy /v1/frontend/* routes are deleted (404).
                 with self.assertRaises(rvisor.NotFoundError):
-                    adm.frontend_quotas(tenant_id=0)
+                    adm._request("GET", "/v1/frontend/sandboxes")
                 with self.assertRaises(rvisor.NotFoundError):
-                    adm.frontend_quotas(tenant_id=999)
-
-                with self.assertRaises(ValueError):
-                    adm.frontend_quotas(tenant_id=-1)
-                with self.assertRaises(ValueError):
-                    adm.frontend_quotas(tenant_id=1.5)  # type: ignore[arg-type]
-                with self.assertRaises(ValueError):
-                    adm.frontend_quotas(tenant_id=1 << 64)
-
-                # Verify read-only enforcement (POST /v1/frontend/* -> 405) and bare ?tenant_id -> 400.
-                with AdminClient(srv.url) as client:
-                    with self.assertRaises(rvisor.ApiError) as ctx:
-                        client._request("POST", "/v1/frontend/sandboxes", json_body={})
-                    self.assertEqual(ctx.exception.status, 405)
-                    with self.assertRaises(rvisor.ApiError) as bad_ctx:
-                        client._request("GET", "/v1/frontend/quotas?tenant_id")
-                    self.assertEqual(bad_ctx.exception.status, 400)
+                    adm._request("GET", "/v1/frontend/quotas")
         finally:
             srv.close()
 
@@ -2385,18 +2266,21 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             with rvisor.Client(url=url) as client:
                 info = client.create_sandbox(
                     image="ubuntu",
-                    argv=["/bin/bash", "-i"],
+                    command=["/bin/bash", "-i"],
                     env={"TERM": "xterm-256color"},
                     tty=True,
-                    wait_ready=True,
+                    wait=True,
                 )
                 self.assertEqual(info.job_id, "job-0000000000000009")
                 self.assertEqual(info.image, "ubuntu")
                 self.assertEqual(info.spec_digest, "cd" * 32)
                 self.assertEqual(captured[-1]["image"], "ubuntu")
-                self.assertEqual(captured[-1]["argv"], ["/bin/bash", "-i"])
+                self.assertEqual(captured[-1]["command"], ["/bin/bash", "-i"])
                 self.assertEqual(captured[-1]["env"], {"TERM": "xterm-256color"})
                 self.assertIs(captured[-1]["tty"], True)
+                self.assertIs(captured[-1]["wait"], True)
+                self.assertNotIn("wait_ready", captured[-1])
+                self.assertNotIn("argv", captured[-1])
 
                 sb = rvisor.Sandbox.create(client=client, image="ubuntu", tty=False, wait=True)
                 self.assertEqual(sb.id, "job-0000000000000009")
@@ -2407,7 +2291,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     client.create_sandbox(image="ubuntu", spec_digest="ab" * 32, tty=True)
                 with self.assertRaises(ValueError):
-                    client.create_sandbox(image="ubuntu", argv="/bin/bash")
+                    client.create_sandbox(image="ubuntu", command="/bin/bash")  # type: ignore[arg-type]
         finally:
             srv.shutdown()
             srv.server_close()
@@ -2444,20 +2328,21 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         self.assertTrue(issubclass(rvisor.RvisorTimeoutError, TimeoutError))
         self.assertFalse(hasattr(rvisor.errors, "TimeoutError"))
 
-        # 3. Snapshot.id resolves snapshot_id / manifest_digest cleanly.
-        snap = rvisor.Snapshot(snapshot_id="snap-abc", manifest_digest="d" * 64)
-        self.assertEqual(snap.id, "snap-abc")
+        # 3. Snapshot.id resolves snapshot_id cleanly.
+        valid_snap_id = format_opaque_id_u64(ID_PREFIX_SNAP, 42)
+        snap = rvisor.Snapshot(snapshot_id=valid_snap_id)
+        self.assertEqual(snap.id, valid_snap_id)
 
         # 4. Image supports all 5 explicit kwargs and defaults to tier='spot'.
         i_name = rvisor.Image(name="ubuntu:24.04")
         i_oci = rvisor.Image(oci="ghcr.io/org/app:v1")
         i_df = rvisor.Image(dockerfile="FROM python:3.12-slim\nRUN pip install httpx")
-        i_sid = rvisor.Image(snapshot_id="e" * 64)
+        i_sid = rvisor.Image(snapshot_id=valid_snap_id)
         i_sname = rvisor.Image(snapshot_name="warm-base")
         self.assertEqual(i_name.name, "ubuntu:24.04")
         self.assertEqual(i_oci.name, "ghcr.io/org/app:v1")
         self.assertIsNotNone(i_df.build_recipe)
-        self.assertEqual(i_sid.manifest_digest, "e" * 64)
+        self.assertEqual(i_sid.snapshot_id, valid_snap_id)
         self.assertEqual(i_sname.snapshot_name, "warm-base")
         self.assertEqual(i_df.tier, JobTier.SPOT)
 

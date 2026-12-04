@@ -22,7 +22,6 @@ from rvisor.admin import AdminClient
 from rvisor.errors import (
     RevisionConflictError,
     TunnelConflictError,
-    TunnelGenerationConflictError,
     TunnelGoneError,
     TunnelNotTokenAuthError,
     UnsupportedOperationError,
@@ -57,12 +56,11 @@ def run_compute_control_plane_cases(
                 try:
                     created = client.create_function(
                         fn_name,
-                        queue_id,
                         image=f"registry.local/{fn_name}:v1",
                         spec_digest=spec_digest,
                         tier="spot",
-                        cpu_millis=500,
-                        memory_mib=256,
+                        vcpus=0.5,
+                        ram_mib=256,
                         target_concurrency=2,
                         min_replicas=0,
                         max_replicas=4,
@@ -76,8 +74,8 @@ def run_compute_control_plane_cases(
                 created_ok = True
                 if (
                     created.name != fn_name
-                    or created.queue_object_id != queue_id
-                    or created.spec_digest != spec_digest
+                    or created.vcpus != 0.5
+                    or created.ram_mib != 256
                     or created.min_replicas != 0
                     or created.max_replicas != 4
                     or created.target_concurrency != 2
@@ -125,7 +123,7 @@ def run_compute_control_plane_cases(
                         raise
                 else:
                     if fn_name not in {f.name for f in internal.functions}:
-                        raise AssertionError(f"{fn_name} missing from GET /v1/internal/functions")
+                        raise AssertionError(f"{fn_name} missing from GET /internal/v1/functions")
                     internal_note = "internal=ok"
 
                 deleted = client.delete_function(fn_name)
@@ -186,11 +184,10 @@ def run_compute_control_plane_cases(
                     try:
                         created = tenant_client.create_function(
                             fn_name,
-                            queue_id,
                             spec_digest=effective_spec,
                             tier="spot",
-                            cpu_millis=500,
-                            memory_mib=256,
+                            vcpus=0.5,
+                            ram_mib=256,
                             target_concurrency=2,
                             max_concurrency=4,
                             min_replicas=0,
@@ -207,7 +204,6 @@ def run_compute_control_plane_cases(
                         created.tenant_id != tid
                         or created.revision != 1
                         or created.max_concurrency != 4
-                        or created.next_revision != 2
                     ):
                         raise AssertionError(
                             f"unexpected created function revision fields: {created}"
@@ -232,7 +228,7 @@ def run_compute_control_plane_cases(
                         if exc.status in (403, 404, 503):
                             raise UnsupportedOperationError(
                                 501,
-                                f"/v1/internal/functions/scale unavailable (HTTP {exc.status}: {exc.message})",
+                                f"/internal/v1/functions/scale unavailable (HTTP {exc.status}: {exc.message})",
                             ) from exc
                         raise
                     if scaled_up.revision != 1 or scaled_up.desired != 1:
@@ -242,7 +238,7 @@ def run_compute_control_plane_cases(
                     ready_rev = None
                     last_status = None
                     while time.monotonic() < deadline:
-                        last_status = tenant_client.get_function_status(fn_name)
+                        last_status = admin_client.get_function_status(fn_name, tenant_id=created.tenant_id)
                         rev_matches = [r for r in last_status.revisions if r.revision == 1]
                         if rev_matches and rev_matches[0].ready == 1:
                             ready_rev = rev_matches[0]
@@ -261,18 +257,17 @@ def run_compute_control_plane_cases(
                             f"unexpected revision status after scale-up: {ready_rev}"
                         )
 
-                    # Patch with wrong expected_revision must raise RevisionConflictError carrying next_revision=2.
+                    # Patch with wrong expected_revision must raise RevisionConflictError.
                     try:
                         tenant_client.update_function(
                             fn_name,
                             spec_digest=effective_spec,
-                            queue_object_id=alt_queue_id,
                             expected_revision=99,
                         )
                     except RevisionConflictError as exc:
-                        if exc.status != 409 or exc.next_revision != 2:
+                        if exc.status != 409:
                             raise AssertionError(
-                                f"unexpected RevisionConflictError: status={exc.status}, next={exc.next_revision}"
+                                f"unexpected RevisionConflictError: status={exc.status}, current={exc.current_revision}"
                             ) from exc
                     else:
                         raise AssertionError(
@@ -298,7 +293,7 @@ def run_compute_control_plane_cases(
                     deadline = time.monotonic() + 30.0
                     zero_rev = None
                     while time.monotonic() < deadline:
-                        last_status = tenant_client.get_function_status(fn_name)
+                        last_status = admin_client.get_function_status(fn_name, tenant_id=created.tenant_id)
                         rev_matches = [r for r in last_status.revisions if r.revision == 1]
                         if (
                             rev_matches
@@ -402,8 +397,8 @@ def run_compute_control_plane_cases(
                     or created.expr != "*/5 * * * *"
                     or created.target_function != target_fn
                     or not created.enabled
-                    or created.next_firing_unix_sec is None
-                    or created.schedule_id <= 0
+                    or created.next_firing_unix_ms is None
+                    or not created.id.startswith("cron-")
                 ):
                     raise AssertionError(f"unexpected created cron trigger: {created}")
 
@@ -416,7 +411,7 @@ def run_compute_control_plane_cases(
                     raise AssertionError(f"{cron_name} missing from GET /v1/triggers/cron")
 
                 paused = client.update_cron_trigger(cron_name, enabled=False)
-                if paused.enabled is not False or paused.next_firing_unix_sec is not None:
+                if paused.enabled is not False or paused.next_firing_unix_ms is not None:
                     raise AssertionError(f"expected paused cron trigger, got: {paused}")
 
                 resumed = client.update_cron_trigger(
@@ -427,7 +422,7 @@ def run_compute_control_plane_cases(
                 if (
                     resumed.enabled is not True
                     or resumed.expr != "*/10 * * * *"
-                    or resumed.next_firing_unix_sec is None
+                    or resumed.next_firing_unix_ms is None
                 ):
                     raise AssertionError(f"expected resumed cron trigger, got: {resumed}")
 
@@ -440,7 +435,7 @@ def run_compute_control_plane_cases(
                 else:
                     if cron_name not in {t.name for t in internal.triggers}:
                         raise AssertionError(
-                            f"{cron_name} missing from GET /v1/internal/triggers/cron"
+                            f"{cron_name} missing from GET /internal/v1/triggers/cron"
                         )
                     internal_note = "internal=ok"
 
@@ -764,7 +759,7 @@ def run_compute_control_plane_cases(
         public_port = 8081
         with rvisor.Client.from_env() as client:
             try:
-                sb_info = client.create_sandbox(request_id=secrets.token_hex(16))
+                sb_info = client.create_sandbox(idempotency_key=secrets.token_hex(16))
             except (rvisor.NotFoundError, UnsupportedOperationError) as exc:
                 raise UnsupportedOperationError(
                     501,
@@ -836,20 +831,16 @@ def run_compute_control_plane_cases(
                         f"refresh did not pick up rotated token: {t2!r}"
                     )
 
-                # Rotating from a mismatched generation raises TunnelGenerationConflictError with current.
-                try:
-                    client.rotate_tunnel(sb.id, port, t1.tunnel_id, 99)
-                except TunnelGenerationConflictError as exc:
-                    if (
-                        exc.current.tunnel_id != t1.tunnel_id
-                        or exc.current.generation != 2
-                    ):
-                        raise AssertionError(
-                            f"unexpected TunnelGenerationConflictError.current: {exc.current!r}"
-                        ) from exc
-                else:
+                # A second low-level rotate advances generation to 3 with a fresh token.
+                rotated3 = client.rotate_tunnel(sb.id, port)
+                if rotated3.generation != 3 or not rotated3.token or rotated3.token == t1.token:
                     raise AssertionError(
-                        "expected TunnelGenerationConflictError on mismatched generation rotate"
+                        f"second rotate did not advance generation/token: {rotated3!r}"
+                    )
+                t1.refresh()
+                if t1.generation != 3 or t1.token != rotated3.token:
+                    raise AssertionError(
+                        f"t1.refresh() did not pick up generation 3: {t1!r}"
                     )
 
                 # Rotating a public tunnel raises TunnelNotTokenAuthError.

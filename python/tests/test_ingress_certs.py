@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from rvisor import NotFoundError
+from rvisor.ids import ID_PREFIX_CERT, format_opaque_id_u64
 from rvisor.admin import (
     AcmeChallenge,
     AdminClient as Client,
@@ -34,8 +35,9 @@ class _MockIngressCertsServer:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.dir_version = 0
+        self.next_cert_seq = 100
         self.acme: dict[tuple[str, str], str] = {}
-        self.certs: dict[tuple[int, int], dict[str, Any]] = {}
+        self.certs: dict[tuple[int, str], dict[str, Any]] = {}
         self.last_requests: list[tuple[str, str]] = []
         parent = self
 
@@ -69,8 +71,8 @@ class _MockIngressCertsServer:
                 path = parsed.path
                 with parent._lock:
                     parent.last_requests.append(("PUT", self.path))
-                    if path.startswith("/v1/ingress/acme/"):
-                        rest = path.removeprefix("/v1/ingress/acme/")
+                    if path.startswith("/internal/v1/ingress/acme/"):
+                        rest = path.removeprefix("/internal/v1/ingress/acme/")
                         host, token = rest.split("/", 1)
                         body = self._read_json()
                         key_auth = body.get("key_authorization", "")
@@ -95,7 +97,9 @@ class _MockIngressCertsServer:
                     parent.last_requests.append(("POST", self.path))
                     if path == "/v1/ingress/certs":
                         body = self._read_json()
-                        cert_id = int(body["cert_id"])
+                        assert "cert_id" not in body
+                        parent.next_cert_seq += 1
+                        cert_id = format_opaque_id_u64(ID_PREFIX_CERT, parent.next_cert_seq)
                         is_wildcard = bool(body.get("is_wildcard", False))
                         tenant_id = 0 if is_wildcard else int(body.get("tenant_id") or 1)
                         meta: dict[str, Any] = {
@@ -103,7 +107,6 @@ class _MockIngressCertsServer:
                             "cert_id": cert_id,
                             "is_wildcard": is_wildcard,
                             "cert_chain_pem": body["cert_chain_pem"],
-                            "private_key": "<redacted-private-key>",
                             "created_at_unix_ms": 1700000000000,
                         }
                         if is_wildcard:
@@ -122,8 +125,8 @@ class _MockIngressCertsServer:
                 path = parsed.path
                 with parent._lock:
                     parent.last_requests.append(("GET", self.path))
-                    if path.startswith("/v1/ingress/acme/"):
-                        rest = path.removeprefix("/v1/ingress/acme/")
+                    if path.startswith("/internal/v1/ingress/acme/"):
+                        rest = path.removeprefix("/internal/v1/ingress/acme/")
                         host, token = rest.split("/", 1)
                         key_auth = parent.acme.get((host.lower(), token))
                         if key_auth is None:
@@ -152,7 +155,7 @@ class _MockIngressCertsServer:
                         self._send_json(200, {"tenant_id": tid, "certificates": items})
                         return
                     if path.startswith("/v1/ingress/certs/"):
-                        cid = int(path.removeprefix("/v1/ingress/certs/"))
+                        cid = path.removeprefix("/v1/ingress/certs/")
                         tid = self._tenant_id_from_query(parsed)
                         meta = parent.certs.get((tid, cid))
                         if meta is None:
@@ -183,7 +186,6 @@ class _MockIngressCertsServer:
 class IngressCertsSdkTests(unittest.TestCase):
     def test_store_certificate_request_repr_redacts_private_key(self) -> None:
         req = StoreCertificateRequest(
-            cert_id=10,
             cert_chain_pem=SAMPLE_CERT_PEM,
             private_key=SAMPLE_KEY_PEM,
             hostname="app.example.com",
@@ -221,17 +223,13 @@ class IngressCertsSdkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.set_acme_http01("app.example.com", "tok1", "   ")
             with self.assertRaises(ValueError):
-                client.store_cert(0, SAMPLE_CERT_PEM, SAMPLE_KEY_PEM)
+                client.store_cert("   ", SAMPLE_KEY_PEM)
             with self.assertRaises(ValueError):
-                client.store_cert(True, SAMPLE_CERT_PEM, SAMPLE_KEY_PEM)  # type: ignore[arg-type]
+                client.store_cert(SAMPLE_CERT_PEM, "  ")
             with self.assertRaises(ValueError):
-                client.store_cert(1, "   ", SAMPLE_KEY_PEM)
+                client.store_cert(SAMPLE_CERT_PEM, SAMPLE_KEY_PEM, hostname="../evil.com")
             with self.assertRaises(ValueError):
-                client.store_cert(1, SAMPLE_CERT_PEM, "  ")
-            with self.assertRaises(ValueError):
-                client.store_cert(1, SAMPLE_CERT_PEM, SAMPLE_KEY_PEM, hostname="../evil.com")
-            with self.assertRaises(ValueError):
-                client.store_cert(1, SAMPLE_CERT_PEM, SAMPLE_KEY_PEM, tenant_id=0)
+                client.store_cert(SAMPLE_CERT_PEM, SAMPLE_KEY_PEM, tenant_id=0)
             with self.assertRaises(ValueError):
                 client.list_certs(tenant_id=-1)
             with self.assertRaises(ValueError):
@@ -239,13 +237,14 @@ class IngressCertsSdkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.list_certs(tenant_id=False)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
-                client.get_cert(0)
+                client.get_cert("not-a-cert-id")
+            good_cid = format_opaque_id_u64(ID_PREFIX_CERT, 1)
             with self.assertRaises(ValueError):
-                client.get_cert(1, tenant_id=-1)
+                client.get_cert(good_cid, tenant_id=-1)
             with self.assertRaises(ValueError):
-                client.get_cert(1, tenant_id=True)  # type: ignore[arg-type]
+                client.get_cert(good_cid, tenant_id=True)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
-                client.get_cert(1, tenant_id=False)  # type: ignore[arg-type]
+                client.get_cert(good_cid, tenant_id=False)  # type: ignore[arg-type]
         finally:
             client.close()
 
@@ -270,72 +269,69 @@ class IngressCertsSdkTests(unittest.TestCase):
                 with self.assertRaises(NotFoundError):
                     client.lookup_acme_http01("py.example.com", "missing_tok")
 
-                # Store cert via keyword args and via StoreCertificateRequest.
+                # Store cert via keyword args and via StoreCertificateRequest (server-assigned cert-* ID).
                 meta1 = client.store_cert(
-                    101,
                     SAMPLE_CERT_PEM,
                     SAMPLE_KEY_PEM,
                     hostname="py.example.com",
                     expires_at_unix_ms=1900000000000,
                 )
                 self.assertIsInstance(meta1, CertificateMetadata)
-                self.assertEqual(meta1.cert_id, 101)
+                self.assertTrue(meta1.cert_id.startswith("cert-"))
                 self.assertEqual(meta1.tenant_id, 1)
                 self.assertEqual(meta1.hostname, "py.example.com")
                 self.assertFalse(meta1.is_wildcard)
                 self.assertNotIn(SECRET_KEY_SENTINEL, repr(meta1))
 
                 req = StoreCertificateRequest(
-                    cert_id=202,
                     cert_chain_pem=SAMPLE_CERT_PEM,
                     private_key=SAMPLE_KEY_PEM,
                     tenant_id=7,
                 )
                 meta2 = client.store_cert(req)
-                self.assertEqual(meta2.cert_id, 202)
+                self.assertTrue(meta2.cert_id.startswith("cert-"))
                 self.assertEqual(meta2.tenant_id, 7)
 
                 # List and get certs.
                 listed_default = client.list_certs()
                 self.assertIsInstance(listed_default, CertificateList)
                 self.assertEqual(listed_default.tenant_id, 1)
-                self.assertEqual([c.cert_id for c in listed_default.certificates], [101])
+                self.assertEqual([c.cert_id for c in listed_default.certificates], [meta1.cert_id])
 
                 listed_t7 = client.list_certs(tenant_id=7)
                 self.assertEqual(listed_t7.tenant_id, 7)
-                self.assertEqual([c.cert_id for c in listed_t7.certificates], [202])
+                self.assertEqual([c.cert_id for c in listed_t7.certificates], [meta2.cert_id])
 
-                got = client.get_cert(101)
-                self.assertEqual(got.cert_id, 101)
+                got = client.get_cert(meta1.cert_id)
+                self.assertEqual(got.cert_id, meta1.cert_id)
                 self.assertEqual(got.hostname, "py.example.com")
 
-                got_t7 = client.get_cert(202, tenant_id=7)
+                got_t7 = client.get_cert(meta2.cert_id, tenant_id=7)
                 self.assertEqual(got_t7.tenant_id, 7)
 
                 # Store platform wildcard cert (stored under tenant_id=0) and list/get via tenant_id=0.
                 meta_wc = client.store_cert(
-                    303,
                     SAMPLE_CERT_PEM,
                     SAMPLE_KEY_PEM,
                     is_wildcard=True,
                 )
-                self.assertEqual(meta_wc.cert_id, 303)
+                self.assertTrue(meta_wc.cert_id.startswith("cert-"))
                 self.assertEqual(meta_wc.tenant_id, 0)
                 self.assertTrue(meta_wc.is_wildcard)
 
                 listed_wc = client.list_certs(tenant_id=0)
                 self.assertEqual(listed_wc.tenant_id, 0)
-                self.assertEqual([c.cert_id for c in listed_wc.certificates], [303])
+                self.assertEqual([c.cert_id for c in listed_wc.certificates], [meta_wc.cert_id])
                 self.assertIn(("GET", "/v1/ingress/certs?tenant_id=0"), srv.last_requests)
 
-                got_wc = client.get_cert(303, tenant_id=0)
-                self.assertEqual(got_wc.cert_id, 303)
+                got_wc = client.get_cert(meta_wc.cert_id, tenant_id=0)
+                self.assertEqual(got_wc.cert_id, meta_wc.cert_id)
                 self.assertEqual(got_wc.tenant_id, 0)
                 self.assertTrue(got_wc.is_wildcard)
-                self.assertIn(("GET", "/v1/ingress/certs/303?tenant_id=0"), srv.last_requests)
+                self.assertIn(("GET", f"/v1/ingress/certs/{meta_wc.cert_id}?tenant_id=0"), srv.last_requests)
 
                 with self.assertRaises(NotFoundError):
-                    client.get_cert(9999)
+                    client.get_cert(format_opaque_id_u64(ID_PREFIX_CERT, 9999))
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ RVISOR_API_URL=http://127.0.0.1:<port> PYTHONPATH=python/src python3 e2e/run_e2e
 | `m2` | `sb.exec(...)`, `sb.exec(..., snapshot=True)`, guest stdout/stderr/workdir/env & shared state, exec timeout (`408 exec_timeout`) + slot recovery. | Clean `SKIP` on `HTTP 501` unless `--strict` |
 | `m3` | `sb.snapshot(...)`, creating from a snapshot, `sb.fork()`, `Sandbox.resume(...)`, and Ubuntu guest state persistence across fork/restore. | Clean `SKIP` on `HTTP 501` unless `--strict` |
 | `m5` | Aliases CRUD (`bind_alias` / `aliases.get` / rebind / unbind), tenancy/API key flows, quotas, and multi-tenant isolation. | Clean `SKIP` on `HTTP 501` unless `--strict` |
-| `net` | Ingress routes, `auth_mode`, service bearer tokens, TLS certificates, ACME HTTP-01 challenge handling, and tenant isolation. | Clean `SKIP` on `HTTP 501` unless `--strict` |
+| `net` | Ingress routes, `auth` (`token` / `public`), service bearer tokens, TLS certificates, ACME HTTP-01 challenge handling, and tenant isolation. | Clean `SKIP` on `HTTP 501` unless `--strict` |
 | `data` | Distributed data plane primitives (`Dict`, `Queue`, `Lock`, `RLock`, `RWLock`, `Future`, leases/fencing) against `rvisor-infra-data` (`RVISOR_DATA_URL`). | Clean `SKIP` without data service unless `--strict` |
 | `compute` | Functions, server/replica pools, workflows, cron triggers, batch tier, and compute lifecycle flows through the API and SDK. | Clean `SKIP` on `HTTP 501` unless `--strict` |
 | `perf` | Create/terminate latency scoreboard (`p50`/`p95`/`p99`/`cycles/s`), `--save`/`--compare` diffs, optional 3-column `native \| runsc \| rvisor` comparison (`--runtime-bench`). | Must pass |

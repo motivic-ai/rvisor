@@ -19,6 +19,7 @@ import unittest
 import rvisor
 from rvisor import ApiError, Client, DataClient, NotFoundError, replica
 from rvisor.deploy import DeployedFunction, FunctionCallError, FunctionDeadlineError, deploy_function
+from rvisor.ids import format_workspace_id
 from rvisor.transport import RawHttpResponse
 from rvisor.types import FunctionAdmission
 
@@ -73,8 +74,8 @@ class _Api:
         self.refusals: list[ApiError] = []
         self.valid_for_ms = 60_000
 
-    def frontend_quotas(self):
-        return SimpleNamespace(quotas=(SimpleNamespace(tenant_id=TENANT),))
+    def quotas(self):
+        return SimpleNamespace(workspace_id=format_workspace_id(TENANT))
 
     def get_function(self, name, **scope):
         if self.pool is None:
@@ -84,7 +85,8 @@ class _Api:
     def _store(self, kind, name, fields):
         self.requests.append((kind, {"name": name, **fields}))
         revision = len(self.requests)
-        self.pool = SimpleNamespace(name=name, revision=revision, next_revision=revision + 1, **fields)
+        queue_name = f"fn/{name}/rev/{revision}"
+        self.pool = SimpleNamespace(name=name, revision=revision, queue_name=queue_name, **fields)
         return self.pool
 
     def create_function(self, name, **fields):
@@ -97,7 +99,7 @@ class _Api:
         self.admissions += 1
         if self.refusals:
             raise self.refusals.pop(0)
-        return FunctionAdmission(revision=self.pool.revision, queue_object_id=self.pool.queue_object_id,
+        return FunctionAdmission(revision=self.pool.revision, queue_name=self.pool.queue_name,
                                  ready_replicas=1, starting_replicas=0, valid_for_ms=self.valid_for_ms)
 
 
@@ -123,6 +125,7 @@ class DeployedFunctionTests(unittest.TestCase):
     def start_replica(self, job_id: str = "job-replica-one") -> subprocess.Popen:
         env = {k: v for k, v in os.environ.items() if not k.startswith("RVISOR_")}
         env.update(self.api.requests[-1][1]["env"])
+        env[replica.ENV_QUEUE] = self.api.pool.queue_name
         env.update(RVISOR_DATA_URL=self.srv.url, RVISOR_REPLICA_JOB_ID=job_id, PYTHONDONTWRITEBYTECODE="1",
                    PYTHONPATH=str(Path(rvisor.__file__).resolve().parents[1]))
         proc = subprocess.Popen([sys.executable, "-m", "rvisor.replica"], env=env, cwd=self.tmp,
@@ -142,23 +145,23 @@ class DeployedFunctionTests(unittest.TestCase):
     def test_deploy_writes_the_source_the_queue_and_the_pool(self) -> None:
         self.deploy(self.module.add, min_replicas=0, max_replicas=2)
         kind, sent = self.api.requests[-1]
-        self.assertEqual((kind, sent["name"], sent["image"], sent["argv"]), ("create", "add", "python", ["python3", "-m", "rvisor.replica"]))
+        self.assertEqual((kind, sent["name"], sent["image"], sent["command"]), ("create", "add", "python", ["python3", "-m", "rvisor.replica"]))
         self.assertEqual((sent["min_replicas"], sent["max_replicas"]), (0, 2))
+        self.assertNotIn("queue_object_id", sent)
         env = sent["env"]
         self.assertEqual((env["EXTRA"], env[replica.ENV_FUNCTION], env[replica.ENV_NAMESPACE], env[replica.ENV_ENTRY]),
                          ("1", "add", "tenant-7", "add"))
+        self.assertNotIn(replica.ENV_QUEUE, env)
         self.assertNotIn("RVISOR_DATA_URL", env)
         source = rvisor.Dict(env[replica.ENV_SOURCE], namespace="tenant-7", codec="bytes", data_client=self.data).get(replica.SOURCE_KEY)
         self.assertEqual(bytes(source).decode(), MODULE)
-        queue = rvisor.Queue(env[replica.ENV_QUEUE], namespace="tenant-7", codec="bytes", data_client=self.data)
-        self.assertEqual(queue.object_id, sent["queue_object_id"])
 
-        # The next deploy is an update at the pool's next revision, with a queue of its own and
+        # The next deploy is an update checked against the pool's current revision, keeping
         # the same source object.
         self.deploy(self.module.add)
         kind, again = self.api.requests[-1]
-        self.assertEqual((kind, again["expected_revision"]), ("update", 2))
-        self.assertNotEqual(again["queue_object_id"], sent["queue_object_id"])
+        self.assertEqual((kind, again["expected_revision"]), ("update", 1))
+        self.assertNotIn("queue_object_id", again)
         self.assertEqual(again["env"][replica.ENV_SOURCE], env[replica.ENV_SOURCE])
 
     def test_names_and_what_can_be_deployed(self) -> None:

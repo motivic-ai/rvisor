@@ -83,7 +83,7 @@ class _ConsoleStub:
                 return self._reply(conn, 401, b'{"error":"unauthorized","message":"bad key"}')
             if path == "/v1/sandboxes/job-0000000000000001":
                 return self._reply(conn, 200, json.dumps({"job_id": "job-0000000000000001", "state": "running"}).encode())
-            if path == "/v1/sandboxes/job-0000000000000001/output":
+            if path == "/v1/sandboxes/job-0000000000000001/logs":
                 offset = int(dict(kv.split("=") for kv in query.split("&"))["offset"])
                 data = self.output[offset:]
                 extra = f"X-Rvisor-Output-Offset: {offset}\r\nX-Rvisor-Output-Next: {offset + len(data)}\r\n"
@@ -266,7 +266,7 @@ class ConsoleTests(unittest.TestCase):
         sb = Sandbox.from_id("job-0000000000000001", client=self.client)
         out = sb.logs(offset=4)
         self.assertEqual((out.offset, out.next, out.data), (4, 10, b"456789"))
-        self.assertEqual(self.stub.requests[-1][0], "/v1/sandboxes/job-0000000000000001/output?offset=4")
+        self.assertEqual(self.stub.requests[-1][0], "/v1/sandboxes/job-0000000000000001/logs?offset=4")
 
     def test_interact_without_a_terminal_forwards_stdin_and_its_end(self) -> None:
         in_r, in_w = os.pipe()

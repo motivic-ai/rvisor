@@ -63,7 +63,7 @@ class ConsoleExit:
 
 @dataclass(frozen=True)
 class SandboxOutput:
-    """What `GET /v1/sandboxes/<id>/output` returned."""
+    """What `GET /v1/sandboxes/<id>/logs` returned."""
 
     offset: int
     next: int

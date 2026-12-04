@@ -998,15 +998,6 @@ class Dict(_DataObject):
         )
         return res.version
 
-    def delete_key(self, key: bytes | str, *, durable: bool | None = None) -> bool:
-        """Delete a single key. Returns `True` if it existed."""
-        res = self._client.dict_delete(
-            self._object_id,
-            [_encode_key(key)],
-            durable=self._effective_durable(durable),
-        )
-        return res.deleted > 0
-
     def delete_many(
         self,
         keys: Sequence[bytes | str],
@@ -1160,7 +1151,11 @@ class Dict(_DataObject):
             if default:
                 return default[0]
             raise KeyError(key)
-        self.delete_key(key, durable=durable)
+        self._client.dict_delete(
+            self._object_id,
+            [_encode_key(key)],
+            durable=self._effective_durable(durable),
+        )
         return entry.value
 
     @classmethod
@@ -1306,7 +1301,12 @@ class Dict(_DataObject):
         self.put(key, val)
 
     def __delitem__(self, key: bytes | str) -> None:
-        if not self.delete_key(key):
+        res = self._client.dict_delete(
+            self._object_id,
+            [_encode_key(key)],
+            durable=self._effective_durable(None),
+        )
+        if res.deleted == 0:
             raise KeyError(key)
 
     def __contains__(self, key: object) -> bool:

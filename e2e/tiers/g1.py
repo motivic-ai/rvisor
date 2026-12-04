@@ -63,16 +63,16 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
             image=image,
             tier="on-demand",
             preemption_outcome="move",
-            cpu_millis=500,
-            memory_mib=256,
-            request_id=req_id,
-            wait=wait_ready,
+            vcpus=0.5,
+            ram_mib=256,
+            idempotency_key=req_id,
+            wait=True,
         )
         terminated = False
         try:
             sb2 = rvisor.Sandbox.create(
                 image=image,
-                request_id=req_id,
+                idempotency_key=req_id,
             )
             if sb1.id != sb2.id:
                 raise AssertionError(f"idempotent retry returned {sb2.id} != {sb1.id}")
@@ -110,14 +110,14 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
                     pass
 
     def case_cold_boot_and_spot_tier() -> str:
-        img = guest or rvisor.Image.cold_boot(spec_digest="a" * 64, image_digest="b" * 64)
+        img = guest or rvisor.Image.ubuntu_slim()
         with rvisor.Sandbox(
             image=img,
             tier="spot",
             preemption_outcome="stop",
-            cpu_millis=250,
-            memory_mib=128,
-            wait=wait_ready,
+            vcpus=0.25,
+            ram_mib=128,
+            wait=True,
         ) as sb:
             settle()
             info = sb.status()
@@ -148,7 +148,7 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
     def case_app_lifecycle() -> str:
         app = rvisor.App("e2e-g1-app")
         with app.run():
-            sb = rvisor.Sandbox(image=guest, wait=wait_ready)
+            sb = rvisor.Sandbox(image=guest, wait=True)
             settle()
             jid = sb.id
         final = rvisor.Sandbox.from_id(jid)
@@ -163,7 +163,7 @@ def run_g1_tier(*, strict: bool, guest: rvisor.Image | None = None) -> list[Case
         create_to_ready_ms = (time.perf_counter() - t0) * 1000.0
         try:
             if sb.status().state != "running":
-                raise AssertionError(f"expected running after wait_ready create, got {sb.state}")
+                raise AssertionError(f"expected running after wait=True create, got {sb.state}")
             if sb.status().is_exited:
                 raise AssertionError(f"guest {sb.id} exited before SIGTERM: {sb.info}")
             sb, _, final, terminate_to_exit_ms, retried = sigterm_exit(sb)

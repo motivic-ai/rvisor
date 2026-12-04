@@ -9,8 +9,7 @@ import unittest
 from typing import Any
 
 from rvisor import Client, Sandbox
-from rvisor.admin import FrontendSandboxesSummary
-from rvisor.types import SandboxInfo
+from rvisor.types import SandboxesSummary, SandboxInfo
 from rvisor.errors import ApiError
 
 
@@ -130,14 +129,13 @@ class TestBlackoutStates(unittest.TestCase):
         self.assertFalse(exited.is_unavailable)
 
     def test_frontend_summary_defaults_and_counts(self) -> None:
-        legacy = FrontendSandboxesSummary.from_dict(
+        legacy = SandboxesSummary.from_dict(
             {"total": 2, "pending": 0, "placed": 0, "running": 1, "exited": 1}
         )
         self.assertEqual(legacy.region_blackout, 0)
         self.assertEqual(legacy.missing, 0)
-        self.assertEqual(legacy.shard_count, 1)
 
-        populated = FrontendSandboxesSummary.from_dict(
+        populated = SandboxesSummary.from_dict(
             {
                 "total": 5,
                 "pending": 0,
@@ -146,12 +144,10 @@ class TestBlackoutStates(unittest.TestCase):
                 "exited": 1,
                 "region_blackout": 2,
                 "missing": 1,
-                "shard_count": 3,
             }
         )
         self.assertEqual(populated.region_blackout, 2)
         self.assertEqual(populated.missing, 1)
-        self.assertEqual(populated.shard_count, 3)
 
     def test_wait_for_exit_returns_immediately_on_blackout_by_default(self) -> None:
         srv, url, handler = _start_sequence_server(

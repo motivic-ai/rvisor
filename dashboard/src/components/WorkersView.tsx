@@ -12,9 +12,10 @@ export function WorkersView({ visible, data, forbidden }: WorkersViewProps) {
   if (forbidden) {
     content = (
       <div className="notice-box">
-        <div className="notice-title">Not permitted</div>
+        <div className="notice-title">Workers unavailable</div>
         <div className="notice-desc">
-          GET /v1/workers returned 403 Forbidden. Worker listing requires an admin API key.
+          GET /internal/v1/workers returned 403/404. Worker listing is only available on the
+          internal control-plane listener with an admin API key.
         </div>
       </div>
     );

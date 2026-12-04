@@ -329,7 +329,7 @@ class WorkflowsUnitTest(unittest.TestCase):
         ) -> tuple[int, dict[str, Any]]:
             if (method, path) == (
                 "POST",
-                "/v1/workflows/etl/runs/wfr-0000000000000001/runner",
+                "/internal/v1/workflows/etl/runs/wfr-0000000000000001/runner",
             ):
                 if (body or {}).get("attempt") == 1:
                     return (
@@ -353,7 +353,7 @@ class WorkflowsUnitTest(unittest.TestCase):
                 )
             if (method, path) == (
                 "POST",
-                "/v1/workflows/etl/runs/wfr-0000000000000001/steps/extract",
+                "/internal/v1/workflows/etl/runs/wfr-0000000000000001/steps/extract",
             ):
                 return (
                     200,

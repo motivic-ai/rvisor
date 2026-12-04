@@ -149,7 +149,7 @@ def run_compute_tier(
             if r1.get(timeout=5.0) != "tick:a":
                 raise AssertionError("Cron workflow output mismatch")
             spec_d = svc.spec.to_dict()
-            if spec_d["balancing_policy"] != "least_in_flight" or spec_d["auth_mode"] != "bearer_token":
+            if spec_d["balancing_policy"] != "least_in_flight" or spec_d["auth"] != "token":
                 raise AssertionError(f"unexpected ServiceSpec: {spec_d}")
             return f"cron_dedup={r1.run_id}, service_policy={spec_d['balancing_policy']}"
 

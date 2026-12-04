@@ -198,20 +198,16 @@ def deploy_workflow(
         Dict(step_source_name, namespace=namespace, codec="bytes", data_client=data).put(
             SOURCE_KEY, step_src
         )
-        step_queue_name = f"fn/{step_fn_name}/q/{step_digest}-{secrets.token_hex(4)}"
-        step_queue = Queue(step_queue_name, namespace=namespace, codec="bytes", data_client=data)
         step_spec = dict(
             image=image,
-            argv=[python, "-m", "rvisor.replica"],
+            command=[python, "-m", "rvisor.replica"],
             env={
                 **(env or {}),
                 ENV_FUNCTION: step_fn_name,
                 ENV_NAMESPACE: namespace,
-                ENV_QUEUE: step_queue_name,
                 ENV_SOURCE: step_source_name,
                 ENV_ENTRY: step_target.__name__,
             },
-            queue_object_id=step_queue.object_id,
         )
         try:
             existing_step = api.get_function(step_fn_name, **scope)
@@ -219,7 +215,7 @@ def deploy_workflow(
                 step_fn_name,
                 **step_spec,
                 **scope,
-                expected_revision=existing_step.next_revision,
+                expected_revision=existing_step.revision,
                 **(step_pool or {}),
             )
         except NotFoundError:
@@ -230,7 +226,7 @@ def deploy_workflow(
                 **(step_pool or {}),
             )
         step_functions[key] = step_pool_rec
-        steps_map[key] = {"function": step_fn_name, "queue": step_queue_name}
+        steps_map[key] = {"function": step_fn_name}
 
     try:
         api.get_workflow(wf_name, **scope)
@@ -253,20 +249,20 @@ def deploy_workflow(
     digest = hashlib.sha256(source).hexdigest()[:16]
     source_name = f"wf/{wf_name}/src/{digest}"
     Dict(source_name, namespace=namespace, codec="bytes", data_client=data).put(SOURCE_KEY, source)
-    queue_name = f"wf/{wf_name}/q/{digest}-{secrets.token_hex(4)}"
-    queue = Queue(queue_name, namespace=namespace, codec="bytes", data_client=data)
 
     runner_env: dict[str, str] = {
         **(env or {}),
         "RVISOR_API_URL": str(resolved_api_url),
         ENV_WORKFLOW_NAME: wf_name,
         ENV_WORKFLOW_NAMESPACE: namespace,
-        ENV_WORKFLOW_QUEUE: queue_name,
         ENV_WORKFLOW_SOURCE: source_name,
         ENV_WORKFLOW_ENTRY: target.__name__,
         ENV_WORKFLOW_STEPS: json.dumps(steps_map, separators=(",", ":")),
         ENV_WORKFLOW_MAX_RETRIES: str(retries),
     }
+    internal_url_env = getattr(api, "internal_url", None) or os.environ.get("RVISOR_INTERNAL_URL", "").strip()
+    if internal_url_env:
+        runner_env["RVISOR_INTERNAL_URL"] = str(internal_url_env)
     if resolved_api_key:
         runner_env["RVISOR_API_KEY"] = str(resolved_api_key)
     if tenant_id is not None:
@@ -274,9 +270,8 @@ def deploy_workflow(
 
     runner_spec = dict(
         image=image,
-        argv=[python, "-m", "rvisor.workflow_runner"],
+        command=[python, "-m", "rvisor.workflow_runner"],
         env=runner_env,
-        queue_object_id=queue.object_id,
     )
     try:
         existing_runner = api.get_function(runner_name, **scope)
@@ -284,7 +279,7 @@ def deploy_workflow(
             runner_name,
             **runner_spec,
             **scope,
-            expected_revision=existing_runner.next_revision,
+            expected_revision=existing_runner.revision,
             **(runner_pool or {}),
         )
     except NotFoundError:
@@ -491,11 +486,12 @@ class DeployedWorkflow:
             client=self._client,
             data_client=self._data,
         )
+        runner._namespace = self._namespace
         deadline = time.monotonic() + _deadline
         try:
-            queue_object_id = runner._queue_object_id(deadline)
+            queue = runner._queue(deadline)
             self._data.queue_put(
-                queue_object_id,
+                queue.object_id,
                 [
                     encode_run_item(
                         run_id=run_rec.run_id,

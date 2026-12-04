@@ -110,7 +110,7 @@ def run_remote_tier(
         sb: rvisor.Sandbox | None = None
         try:
             t0 = time.perf_counter()
-            sb = rvisor.Sandbox.create(image=guest, request_id=req_id, wait=True)
+            sb = rvisor.Sandbox.create(image=guest, idempotency_key=req_id, wait=True)
             ready = (time.perf_counter() - t0) * 1000.0
             if sb.state != "running":
                 raise AssertionError(f"guest {sb.id} is `{sb.state}` after create, expected `running`")
@@ -127,7 +127,7 @@ def run_remote_tier(
         except BaseException:
             # The request id names the sandbox even when the create call itself failed.
             try:
-                (sb or rvisor.Sandbox.create(image=guest, request_id=req_id, wait=False)).terminate()
+                (sb or rvisor.Sandbox.create(image=guest, idempotency_key=req_id, wait=False)).terminate()
             except rvisor.RvisorError as exc:
                 held = sb.id if sb is not None else f"request_id={req_id}"
                 print(f"[remote] could not terminate sandbox {held}; it may be left behind: {exc}", file=sys.stderr)
@@ -415,11 +415,11 @@ def run_shell_tier(
                 raise AssertionError(
                     f"ephemeral shell sandbox {sb.job_id} expected state=exited, got {sb.state!r}"
                 )
-            out = client.sandbox_output(sb.job_id)
+            out = client.sandbox_logs(sb.job_id)
             text = out.data.decode("utf-8", errors="replace")
             if state["marker"] not in text:
                 raise AssertionError(
-                    f"sandbox_output({sb.job_id}) missing marker {state['marker']!r}; got {text[-300:]!r}"
+                    f"sandbox_logs({sb.job_id}) missing marker {state['marker']!r}; got {text[-300:]!r}"
                 )
             return f"job_id={sb.job_id} state={sb.state} output_bytes={len(out.data)}"
         finally:

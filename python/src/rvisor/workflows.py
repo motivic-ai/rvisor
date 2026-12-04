@@ -1,4 +1,4 @@
-"""Control-plane `/v1/workflows` CRUD, durable step-state runs, and `/v1/internal/workflows`
+"""Control-plane `/v1/workflows` CRUD, durable step-state runs, and `/internal/v1/workflows`
 admin discovery types, validators, and client mixin (stdlib-only)."""
 
 from __future__ import annotations
@@ -261,6 +261,7 @@ class WorkflowDefinition:
     updated_at_unix_ms: int
     description: str | None = None
     entry_function: str | None = None
+    id: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkflowDefinition:
@@ -270,6 +271,7 @@ class WorkflowDefinition:
         if not isinstance(raw_steps, list):
             raise TransportError("WorkflowDefinition.steps must be a list")
         return cls(
+            id=str(data["id"]) if data.get("id") is not None else None,
             tenant_id=int(data["tenant_id"]),
             name=str(data["name"]),
             generation=int(data["generation"]),
@@ -290,7 +292,7 @@ class WorkflowDefinition:
 
 @dataclass(frozen=True)
 class WorkflowListResponse:
-    """Response payload for `GET /v1/workflows` and `GET /v1/internal/workflows`."""
+    """Response payload for `GET /v1/workflows` and `GET /internal/v1/workflows`."""
 
     workflows: tuple[WorkflowDefinition, ...] = field(default_factory=tuple)
     count: int = 0
@@ -532,7 +534,7 @@ def _append_tenant_query(path: str, tenant_id: int | None) -> str:
 
 
 class WorkflowsMixin:
-    """Mixin adding `/v1/workflows` and `/v1/internal/workflows` methods onto :class:`Client`."""
+    """Mixin adding `/v1/workflows` methods onto :class:`Client`."""
 
     def create_workflow(
         self,

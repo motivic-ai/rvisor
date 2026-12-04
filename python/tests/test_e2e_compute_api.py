@@ -180,7 +180,7 @@ class E2EComputeApiTests(unittest.TestCase):
             scale_calls = [
                 (m, p, tok)
                 for (m, p, tok) in srv.auth_log
-                if p == "/v1/internal/functions/scale"
+                if p == "/internal/v1/functions/scale"
             ]
             self.assertTrue(scale_calls, "expected internal scale calls")
             for m, p, tok in scale_calls:

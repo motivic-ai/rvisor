@@ -15,15 +15,22 @@ PreemptionLiteral = Literal["move", "stop", "terminate"]
 TunnelAuthLiteral = Literal["public", "token"]
 GuestOsLiteral = Literal["linux"]
 GuestArchLiteral = Literal["x86_64", "arm64"]
-AuthModeLiteral = Literal["public", "bearer_token"]
+AuthModeLiteral = Literal["public", "token"]
 
-from .ids import parse_job_id, parse_worker_id
+from .ids import (
+    ID_PREFIX_CERT,
+    ID_PREFIX_SNAP,
+    ID_PREFIX_TUNNEL,
+    parse_job_id,
+    parse_worker_id,
+    validate_opaque_id,
+)
 
 
 BINARY_VERSION: int = 1
 BINARY_VERSION_TAG: str = "v1"
 X_RVISOR_BINARY_VERSION_HEADER: str = "X-Rvisor-Binary-Version"
-VERSION_ENDPOINT_PATH: str = "/v1/version"
+VERSION_ENDPOINT_PATH: str = "/internal/v1/version"
 SANDBOXES_PATH_PREFIX: str = "/v1/sandboxes/"
 
 MIN_VCPU_MILLIS: int = 125
@@ -221,26 +228,18 @@ def validate_digest(digest: str, label: str = "digest") -> str:
     return trimmed.lower()
 
 
-def validate_snapshot_manifest_digest(digest: str, label: str = "manifest_digest") -> str:
-    """Validate a non-zero 64-hex-character snapshot manifest digest for path interpolation.
+def validate_snapshot_id(snapshot_id: str, label: str = "snapshot_id") -> str:
+    """Validate an opaque `snap-*` snapshot ID."""
+    if not isinstance(snapshot_id, str):
+        raise ValueError(f"invalid {label} {snapshot_id!r} (expected snap-* string)")
+    return validate_opaque_id(ID_PREFIX_SNAP, snapshot_id)
 
-    Rejects non-strings, empty strings, path separators/traversal (`/` or `..`),
-    whitespace, non-hex characters, wrong lengths, and the all-zero digest.
-    """
-    if not isinstance(digest, str):
-        raise ValueError(f"invalid {label} {digest!r} (expected 64-hex string)")
-    if not digest:
-        raise ValueError(f"{label} must not be empty")
-    if "/" in digest or "\\" in digest or ".." in digest:
-        raise ValueError(
-            f"invalid {label} {digest!r}: path separators and traversal are not allowed"
-        )
-    if not _HEX64_RE.match(digest):
-        raise ValueError(f"invalid {label} {digest!r} (expected 64 hex chars)")
-    lowered = digest.lower()
-    if lowered == "0" * 64:
-        raise ValueError(f"{label} must be non-zero")
-    return lowered
+
+def validate_cert_id(cert_id: str, label: str = "cert_id") -> str:
+    """Validate an opaque `cert-*` certificate ID."""
+    if not isinstance(cert_id, str):
+        raise ValueError(f"invalid {label} {cert_id!r} (expected cert-* string)")
+    return validate_opaque_id(ID_PREFIX_CERT, cert_id)
 
 
 def parse_kv_lines(text: str) -> dict[str, str]:
@@ -782,12 +781,19 @@ class SandboxInfo:
             last_snapshot: str | None = None
         elif not isinstance(raw_last_snapshot, str):
             raise ValueError(
-                f"invalid last_snapshot {raw_last_snapshot!r} (expected 64-hex string)"
+                f"invalid last_snapshot {raw_last_snapshot!r} (expected snap-* string)"
             )
         elif not raw_last_snapshot.strip():
             last_snapshot = None
         else:
-            last_snapshot = validate_digest(raw_last_snapshot, "last_snapshot")
+            trimmed_snap = raw_last_snapshot.strip()
+            if trimmed_snap.startswith(ID_PREFIX_SNAP):
+                last_snapshot = validate_snapshot_id(trimmed_snap, "last_snapshot")
+            elif len(trimmed_snap) == 64:
+                # Bridge for untouched rpc.py::_info_from_record until #3085 merges.
+                last_snapshot = validate_digest(trimmed_snap, "last_snapshot")
+            else:
+                last_snapshot = validate_snapshot_id(trimmed_snap, "last_snapshot")
 
         return cls(
             job_id=job_id,
@@ -985,12 +991,12 @@ class ExecResult:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Snapshot descriptor returned by `POST /v1/sandboxes/<id>/snapshot` or `RVRP` `SnapshotSandbox`."""
+    """Snapshot descriptor returned by `POST /v1/sandboxes/<id>/snapshot`."""
 
     snapshot_id: str
-    manifest_digest: str
     source_job_id: str | None = None
     mode: SnapshotMode | None = None
+    manifest_digest: str | None = None
     captured_parts: int | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -1010,10 +1016,10 @@ class Snapshot:
         source_job_id: str | None = None,
         mode: SnapshotMode | None = None,
     ) -> Snapshot:
-        digest = _opt_str(data, "manifest_digest")
-        snap_id = _opt_str(data, "snapshot_id") or digest
-        if not snap_id or not digest:
-            raise ValueError("snapshot response missing 'snapshot_id' or 'manifest_digest'")
+        raw_snap_id = _opt_str(data, "snapshot_id")
+        if not raw_snap_id:
+            raise ValueError("snapshot response missing 'snapshot_id'")
+        snap_id = validate_snapshot_id(raw_snap_id, "snapshot_id")
         resolved_job_id = source_job_id or _opt_str(data, "job_id", "source_job_id")
         resolved_mode = mode
         if resolved_mode is None:
@@ -1022,212 +1028,119 @@ class Snapshot:
                 resolved_mode = SnapshotMode.coerce(raw_mode)
         return cls(
             snapshot_id=snap_id,
-            manifest_digest=digest,
             source_job_id=resolved_job_id,
             mode=resolved_mode,
-            captured_parts=_opt_int(data, "captured_parts"),
         )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "snapshot_id": self.snapshot_id,
-            "manifest_digest": self.manifest_digest,
         }
         if self.source_job_id is not None:
             out["job_id"] = self.source_job_id
         if self.mode is not None:
             out["mode"] = self.mode.value
-        if self.captured_parts is not None:
-            out["captured_parts"] = self.captured_parts
         return out
 
 
 @dataclass(frozen=True)
-class ApiDeletedSnapshot:
-    """Response from control-plane `DELETE /v1/snapshots/<manifest_hex64>` (Issue #402).
-
-    Distinct from `rvisor.registry.DeleteSnapshotResponse`, which models the registry's
-    `DELETE /v1/snapshots/<id>` response.
-    """
+class DeletedResponse:
+    """Uniform response from `DELETE /v1/sandboxes/<id>` and `DELETE /v1/snapshots/<snap_id>`."""
 
     deleted: bool
-    manifest_digest: str
+    id: str
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ApiDeletedSnapshot:
+    def from_dict(cls, data: Mapping[str, Any]) -> DeletedResponse:
         deleted = data.get("deleted")
         if not isinstance(deleted, bool):
-            raise ValueError("delete snapshot response missing boolean 'deleted'")
-        raw_digest = _opt_str(data, "manifest_digest")
-        if not raw_digest:
-            raise ValueError("delete snapshot response missing 'manifest_digest'")
-        return cls(
-            deleted=deleted,
-            manifest_digest=validate_digest(raw_digest, "manifest_digest"),
-        )
-
-    @classmethod
-    def from_text(cls, text: str) -> ApiDeletedSnapshot:
-        trimmed = text.strip()
-        if not trimmed.startswith("deleted "):
-            raise ValueError(f"unexpected plain-text delete snapshot response: {trimmed!r}")
-        raw_digest = trimmed[len("deleted ") :].strip()
-        return cls(
-            deleted=True,
-            manifest_digest=validate_digest(raw_digest, "manifest_digest"),
-        )
+            raise ValueError("delete response missing boolean 'deleted'")
+        raw_id = _opt_str(data, "id")
+        if not raw_id:
+            raise ValueError("delete response missing 'id'")
+        return cls(deleted=deleted, id=raw_id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "deleted": self.deleted,
-            "manifest_digest": self.manifest_digest,
+            "id": self.id,
         }
 
 
 @dataclass(frozen=True)
-class FrontendSandboxesSummary:
-    """Summary counters from `GET /v1/frontend/sandboxes`."""
+class SandboxesSummary:
+    """Summary counters from `GET /v1/sandboxes`."""
 
     total: int
     pending: int
     placed: int
     running: int
-    exited: int
-    shard_count: int = 1
+    stopped: int = 0
+    exited: int = 0
     region_blackout: int = 0
     missing: int = 0
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxesSummary:
-        sc = _opt_int(data, "shard_count")
+    def from_dict(cls, data: Mapping[str, Any]) -> SandboxesSummary:
         return cls(
             total=_opt_int(data, "total") or 0,
             pending=_opt_int(data, "pending") or 0,
             placed=_opt_int(data, "placed") or 0,
             running=_opt_int(data, "running") or 0,
+            stopped=_opt_int(data, "stopped") or 0,
             exited=_opt_int(data, "exited") or 0,
-            shard_count=1 if sc is None else sc,
             region_blackout=_opt_int(data, "region_blackout") or 0,
             missing=_opt_int(data, "missing") or 0,
         )
 
 
 @dataclass(frozen=True)
-class FrontendSandboxItem:
-    """Sandbox display view returned by `/v1/frontend/sandboxes` and `/v1/frontend/sandboxes/<id>`."""
+class SandboxList:
+    """Paginated/cursor response from `GET /v1/sandboxes`.
 
-    info: SandboxInfo
-    tenant_id: int | None = None
-    cpu_millis: int | None = None
-    memory_mib: int | None = None
+    Behaves as a sequence of `SandboxInfo` (`iter`, `len`, indexing) while exposing
+    `sandboxes`, `next_cursor`, `watermark`, and `summary`.
+    """
 
-    @property
-    def id(self) -> str:
-        return self.info.job_id
+    sandboxes: tuple[SandboxInfo, ...]
+    next_cursor: str | None = None
+    watermark: int | None = None
+    summary: SandboxesSummary | None = None
 
-    @property
-    def job_id(self) -> str:
-        return self.info.job_id
+    def __iter__(self) -> Any:
+        return iter(self.sandboxes)
 
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxItem:
-        return cls(
-            info=SandboxInfo.from_dict(data),
-            tenant_id=_opt_int(data, "tenant_id"),
-            cpu_millis=_opt_int(data, "cpu_millis"),
-            memory_mib=_opt_int(data, "memory_mib"),
-        )
+    def __len__(self) -> int:
+        return len(self.sandboxes)
 
+    def __getitem__(self, index: Any) -> Any:
+        return self.sandboxes[index]
 
-@dataclass(frozen=True)
-class FrontendSandboxesResponse:
-    """Response from `GET /v1/frontend/sandboxes`."""
-
-    surface: str
-    sandboxes: tuple[FrontendSandboxItem, ...]
-    summary: FrontendSandboxesSummary
+    def __bool__(self) -> bool:
+        return bool(self.sandboxes)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxesResponse:
+    def from_dict(cls, data: Mapping[str, Any]) -> SandboxList:
         raw_items = data.get("sandboxes")
         if not isinstance(raw_items, list):
-            raise ValueError("frontend sandboxes response missing 'sandboxes' array")
+            raise ValueError("sandboxes response missing 'sandboxes' array")
         raw_summary = data.get("summary")
         summary = (
-            FrontendSandboxesSummary.from_dict(raw_summary)
+            SandboxesSummary.from_dict(raw_summary)
             if isinstance(raw_summary, Mapping)
-            else FrontendSandboxesSummary(0, 0, 0, 0, 0, 1)
+            else None
         )
         return cls(
-            surface=_opt_str(data, "surface") or "frontend_readonly_v1",
-            sandboxes=tuple(FrontendSandboxItem.from_dict(item) for item in raw_items),
-            summary=summary,
-        )
-
-
-@dataclass(frozen=True)
-class FrontendSandboxResponse:
-    """Response from `GET /v1/frontend/sandboxes/<id>`."""
-
-    surface: str
-    sandbox: FrontendSandboxItem
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FrontendSandboxResponse:
-        return cls(
-            surface=_opt_str(data, "surface") or "frontend_readonly_v1",
-            sandbox=FrontendSandboxItem.from_dict(data),
-        )
-
-
-@dataclass(frozen=True)
-class FrontendWorkersSummary:
-    """Summary counters from `GET /v1/frontend/workers`."""
-
-    total: int
-    ready: int
-    draining: int
-    reclaimable: int
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FrontendWorkersSummary:
-        return cls(
-            total=_opt_int(data, "total") or 0,
-            ready=_opt_int(data, "ready") or 0,
-            draining=_opt_int(data, "draining") or 0,
-            reclaimable=_opt_int(data, "reclaimable") or 0,
-        )
-
-
-@dataclass(frozen=True)
-class FrontendWorkersResponse:
-    """Response from `GET /v1/frontend/workers`."""
-
-    surface: str
-    workers: tuple[WorkerInfo, ...]
-    summary: FrontendWorkersSummary
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FrontendWorkersResponse:
-        raw_items = data.get("workers")
-        if not isinstance(raw_items, list):
-            raise ValueError("frontend workers response missing 'workers' array")
-        raw_summary = data.get("summary")
-        summary = (
-            FrontendWorkersSummary.from_dict(raw_summary)
-            if isinstance(raw_summary, Mapping)
-            else FrontendWorkersSummary(0, 0, 0, 0)
-        )
-        return cls(
-            surface=_opt_str(data, "surface") or "frontend_readonly_v1",
-            workers=tuple(WorkerInfo.from_dict(item) for item in raw_items),
+            sandboxes=tuple(SandboxInfo.from_dict(item) for item in raw_items),
+            next_cursor=_opt_str(data, "next_cursor"),
+            watermark=_opt_int(data, "watermark"),
             summary=summary,
         )
 
 
 @dataclass(frozen=True)
 class TierQuotaConfig:
-    """Configured limits for one job tier (`on-demand` or `spot`)."""
+    """Configured limits for one job tier (`on-demand`, `spot`, or `batch`)."""
 
     max_concurrent_jobs: int
     max_create_rate_per_sec: int
@@ -1299,7 +1212,7 @@ class TierQuotaUsage:
 
 @dataclass(frozen=True)
 class TenantQuotaSnapshot:
-    """Snapshot of one tenant's configured and active quotas."""
+    """Snapshot of one tenant's configured and active quotas (`/internal/v1/tenants/<id>/quotas`)."""
 
     tenant_id: int
     name: str
@@ -1309,6 +1222,8 @@ class TenantQuotaSnapshot:
     home_shard: int | None
     on_demand: TierQuotaUsage
     spot: TierQuotaUsage
+    batch: TierQuotaUsage | None = None
+    workspace_id: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TenantQuotaSnapshot:
@@ -1317,6 +1232,7 @@ class TenantQuotaSnapshot:
             raise ValueError("quota snapshot missing 'tenant_id'")
         raw_od = data.get("on_demand")
         raw_sp = data.get("spot")
+        raw_ba = data.get("batch")
         enabled_opt = _opt_bool(data, "enabled")
         sc = _opt_int(data, "shard_count")
         return cls(
@@ -1336,24 +1252,77 @@ class TenantQuotaSnapshot:
                 if isinstance(raw_sp, Mapping)
                 else TierQuotaUsage(TierQuotaConfig(0, 0, 0, 0), 0, 0, 0, 0)
             ),
+            batch=(
+                TierQuotaUsage.from_dict(raw_ba)
+                if isinstance(raw_ba, Mapping)
+                else None
+            ),
+            workspace_id=_opt_str(data, "workspace_id"),
         )
 
 
 @dataclass(frozen=True)
-class FrontendQuotasResponse:
-    """Response from `GET /v1/frontend/quotas`."""
+class PublicTierQuotaUsage:
+    """Public quota configuration and active usage for one tier (`GET /v1/quotas`)."""
 
-    surface: str
-    quotas: tuple[TenantQuotaSnapshot, ...]
+    configured: TierQuotaConfig
+    active_jobs: int
+    active_memory_mib: int
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FrontendQuotasResponse:
-        raw_items = data.get("quotas")
-        if not isinstance(raw_items, list):
-            raise ValueError("frontend quotas response missing 'quotas' array")
+    def from_dict(cls, data: Mapping[str, Any]) -> PublicTierQuotaUsage:
+        raw_cfg = data.get("configured")
+        cfg = (
+            TierQuotaConfig.from_dict(raw_cfg)
+            if isinstance(raw_cfg, Mapping)
+            else TierQuotaConfig(0, 0, 0, 0)
+        )
         return cls(
-            surface=_opt_str(data, "surface") or "frontend_readonly_v1",
-            quotas=tuple(TenantQuotaSnapshot.from_dict(item) for item in raw_items),
+            configured=cfg,
+            active_jobs=_opt_int(data, "active_jobs") or 0,
+            active_memory_mib=_opt_int(data, "active_memory_mib") or 0,
+        )
+
+
+@dataclass(frozen=True)
+class PublicQuotaSnapshot:
+    """Public workspace quota view returned by `GET /v1/quotas`."""
+
+    workspace_id: str
+    name: str
+    enabled: bool
+    on_demand: PublicTierQuotaUsage
+    spot: PublicTierQuotaUsage
+    batch: PublicTierQuotaUsage
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PublicQuotaSnapshot:
+        ws_id = _opt_str(data, "workspace_id")
+        if not ws_id:
+            raise ValueError("public quota snapshot missing 'workspace_id'")
+        raw_od = data.get("on_demand")
+        raw_sp = data.get("spot")
+        raw_ba = data.get("batch")
+        enabled_opt = _opt_bool(data, "enabled")
+        return cls(
+            workspace_id=ws_id,
+            name=_opt_str(data, "name") or "default",
+            enabled=True if enabled_opt is None else enabled_opt,
+            on_demand=(
+                PublicTierQuotaUsage.from_dict(raw_od)
+                if isinstance(raw_od, Mapping)
+                else PublicTierQuotaUsage(TierQuotaConfig(0, 0, 0, 0), 0, 0)
+            ),
+            spot=(
+                PublicTierQuotaUsage.from_dict(raw_sp)
+                if isinstance(raw_sp, Mapping)
+                else PublicTierQuotaUsage(TierQuotaConfig(0, 0, 0, 0), 0, 0)
+            ),
+            batch=(
+                PublicTierQuotaUsage.from_dict(raw_ba)
+                if isinstance(raw_ba, Mapping)
+                else PublicTierQuotaUsage(TierQuotaConfig(0, 0, 0, 0), 0, 0)
+            ),
         )
 
 
@@ -1544,10 +1513,10 @@ class TenantRecord:
 
 
 class ServiceAuthMode(str, Enum):
-    """Authentication mode for an ingress target (`public` or `bearer_token`)."""
+    """Authentication mode for an ingress target (`public` or `token`)."""
 
     PUBLIC = "public"
-    BEARER_TOKEN = "bearer_token"
+    TOKEN = "token"
 
     @classmethod
     def coerce(cls, value: str | ServiceAuthMode) -> ServiceAuthMode:
@@ -1555,14 +1524,14 @@ class ServiceAuthMode(str, Enum):
             return value
         if not isinstance(value, str):
             raise ValueError(
-                f"invalid ServiceAuthMode {value!r} (expected 'public' or 'bearer_token')"
+                f"invalid ServiceAuthMode {value!r} (expected 'public' or 'token')"
             )
         normalized = value.strip().lower()
         for member in cls:
             if member.value == normalized:
                 return member
         raise ValueError(
-            f"invalid ServiceAuthMode {value!r} (expected 'public' or 'bearer_token')"
+            f"invalid ServiceAuthMode {value!r} (expected 'public' or 'token')"
         )
 
 
@@ -1577,13 +1546,11 @@ class IngressRouteRecord:
     target_kind: str
     job_id: str | None
     service_id: str | None
-    network_id: int
     port: int | None
     tls_mode: str | None
-    cert_id: int | None
-    directory_version: int
+    cert_id: str | None
     updated_at_unix_ms: int = 0
-    auth_mode: ServiceAuthMode | None = None
+    auth: ServiceAuthMode | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> IngressRouteRecord:
@@ -1595,8 +1562,8 @@ class IngressRouteRecord:
         raw_target = data.get("target")
         target = raw_target if isinstance(raw_target, Mapping) else {}
         raw_jid = _opt_str(target, "job_id")
-        nid = _opt_int(target, "network_id")
-        raw_am = _opt_str(target, "auth_mode")
+        raw_auth = _opt_str(target, "auth")
+        raw_cid = _opt_str(data, "cert_id")
         return cls(
             hostname=host,
             tenant_id=tenant_id,
@@ -1605,13 +1572,11 @@ class IngressRouteRecord:
             target_kind=_opt_str(target, "kind") or "single_job",
             job_id=validate_job_id(raw_jid) if raw_jid else None,
             service_id=_opt_str(target, "service_id"),
-            network_id=tenant_id if nid is None else nid,
             port=_opt_int(target, "port"),
             tls_mode=_opt_str(target, "tls_mode"),
-            cert_id=_opt_int(data, "cert_id"),
-            directory_version=_opt_int(data, "directory_version") or 0,
+            cert_id=validate_cert_id(raw_cid) if raw_cid else None,
             updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
-            auth_mode=ServiceAuthMode.coerce(raw_am) if raw_am else None,
+            auth=ServiceAuthMode.coerce(raw_auth) if raw_auth else None,
         )
 
 
@@ -1621,7 +1586,6 @@ class DeleteIngressRouteResponse:
 
     deleted: bool
     hostname: str
-    directory_version: int
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeleteIngressRouteResponse:
@@ -1631,34 +1595,34 @@ class DeleteIngressRouteResponse:
         return cls(
             deleted=bool(_opt_bool(data, "deleted")),
             hostname=host,
-            directory_version=_opt_int(data, "directory_version") or 0,
         )
 
 
 @dataclass(frozen=True)
 class IngressLookupResponse:
-    """Resolution record from `GET /v1/ingress/lookup?host=<hostname>`."""
+    """Resolution record from `GET /internal/v1/ingress/lookup?host=<hostname>`."""
 
     routable: bool
     hostname: str
-    directory_version: int
+    directory_version: int = 0
     tenant_id: int | None = None
     domain_kind: str | None = None
     exposure_mode: str | None = None
     target_kind: str | None = None
     job_id: str | None = None
     port: int | None = None
-    cert_id: int | None = None
+    cert_id: str | None = None
     ownership_state: str | None = None
     service_id: str | None = None
-    auth_mode: ServiceAuthMode | None = None
+    auth: ServiceAuthMode | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> IngressLookupResponse:
         raw_target = data.get("target")
         target = raw_target if isinstance(raw_target, Mapping) else {}
         raw_jid = _opt_str(target, "job_id")
-        raw_am = _opt_str(target, "auth_mode")
+        raw_auth = _opt_str(target, "auth")
+        raw_cid = _opt_str(data, "cert_id")
         return cls(
             routable=bool(_opt_bool(data, "routable")),
             hostname=_opt_str(data, "hostname") or "",
@@ -1669,10 +1633,10 @@ class IngressLookupResponse:
             target_kind=_opt_str(target, "kind"),
             job_id=validate_job_id(raw_jid) if raw_jid else None,
             port=_opt_int(target, "port"),
-            cert_id=_opt_int(data, "cert_id"),
+            cert_id=validate_cert_id(raw_cid) if raw_cid else None,
             ownership_state=_opt_str(data, "ownership_state"),
             service_id=_opt_str(target, "service_id"),
-            auth_mode=ServiceAuthMode.coerce(raw_am) if raw_am else None,
+            auth=ServiceAuthMode.coerce(raw_auth) if raw_auth else None,
         )
 
 
@@ -1685,7 +1649,6 @@ class CustomDomainRecord:
     ownership_state: str
     txt_token: str | None
     owner_since_unix_ms: int | None
-    directory_version: int
     updated_at_unix_ms: int = 0
 
     @classmethod
@@ -1700,7 +1663,6 @@ class CustomDomainRecord:
             ownership_state=_opt_str(data, "ownership_state") or "pending_ownership",
             txt_token=_opt_str(data, "txt_token"),
             owner_since_unix_ms=_opt_int(data, "owner_since_unix_ms"),
-            directory_version=_opt_int(data, "directory_version") or 0,
             updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
         )
 
@@ -1881,7 +1843,6 @@ class AcmeChallenge:
 class StoreCertificateRequest:
     """Request payload for `POST /v1/ingress/certs` with redacted `private_key` in `repr()`."""
 
-    cert_id: int
     cert_chain_pem: str
     private_key: str
     hostname: str | None = None
@@ -1891,8 +1852,7 @@ class StoreCertificateRequest:
 
     def __repr__(self) -> str:
         return (
-            f"StoreCertificateRequest(cert_id={self.cert_id!r}, "
-            f"cert_chain_pem={self.cert_chain_pem!r}, "
+            f"StoreCertificateRequest(cert_chain_pem={self.cert_chain_pem!r}, "
             f"private_key='<redacted>', "
             f"hostname={self.hostname!r}, "
             f"is_wildcard={self.is_wildcard!r}, "
@@ -1903,10 +1863,10 @@ class StoreCertificateRequest:
 
 @dataclass(frozen=True)
 class CertificateMetadata:
-    """Non-secret metadata for a stored ingress TLS certificate."""
+    """Non-secret metadata for a stored ingress TLS certificate (server-assigned `cert-*` ID)."""
 
     tenant_id: int
-    cert_id: int
+    cert_id: str
     hostname: str | None
     is_wildcard: bool
     cert_chain_pem: str
@@ -1916,15 +1876,15 @@ class CertificateMetadata:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CertificateMetadata:
         tid = _opt_int(data, "tenant_id")
-        cid = _opt_int(data, "cert_id")
+        raw_cid = _opt_str(data, "cert_id")
         pem = _opt_str(data, "cert_chain_pem")
-        if tid is None or cid is None or pem is None:
+        if tid is None or not raw_cid or pem is None:
             raise ValueError(
                 "certificate metadata missing 'tenant_id', 'cert_id', or 'cert_chain_pem'"
             )
         return cls(
             tenant_id=tid,
-            cert_id=cid,
+            cert_id=validate_cert_id(raw_cid),
             hostname=_opt_str(data, "hostname"),
             is_wildcard=bool(_opt_bool(data, "is_wildcard")),
             cert_chain_pem=pem,
@@ -1967,7 +1927,7 @@ class CertificateList:
 
 
 # ---------------------------------------------------------------------------
-# Function Pools (`/v1/functions*`, `/v1/internal/functions`)
+# Function Pools (`/v1/functions*`, `/internal/v1/functions`)
 # ---------------------------------------------------------------------------
 
 MAX_FUNCTION_NAME_LEN = 63
@@ -2052,10 +2012,8 @@ class FunctionRevision:
     """Metadata for one retained revision of a function pool."""
 
     revision: int
-    queue_object_id: int
     current: bool
     image: str | None = None
-    spec_digest: str | None = None
     created_at_unix_ms: int = 0
 
     @classmethod
@@ -2064,24 +2022,19 @@ class FunctionRevision:
             raise ValueError("expected JSON object for function revision")
         return cls(
             revision=_strict_u64(data, "revision", non_zero=True),
-            queue_object_id=_strict_u64(data, "queue_object_id"),
             current=_strict_bool(data, "current"),
             image=_strict_opt_str(data, "image"),
-            spec_digest=_strict_opt_str(data, "spec_digest"),
             created_at_unix_ms=_strict_u64(data, "created_at_unix_ms"),
         )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "revision": self.revision,
-            "queue_object_id": self.queue_object_id,
             "created_at_unix_ms": self.created_at_unix_ms,
             "current": self.current,
         }
         if self.image is not None:
             out["image"] = self.image
-        if self.spec_digest is not None:
-            out["spec_digest"] = self.spec_digest
         return out
 
 
@@ -2218,7 +2171,7 @@ class RetireFunctionRevisionResponse:
 
 @dataclass(frozen=True)
 class ScaleFunctionResponse:
-    """Response from `POST /v1/internal/functions/scale`."""
+    """Response from `POST /internal/v1/functions/scale`."""
 
     revision: int
     desired: int
@@ -2250,17 +2203,14 @@ class ScaleFunctionResponse:
 
 @dataclass(frozen=True)
 class FunctionPool:
-    """Function pool record returned by `/v1/functions*` and `/v1/internal/functions`."""
+    """Function pool record returned by `/v1/functions*` and `/internal/v1/functions`."""
 
     name: str
     tenant_id: int
     revision: int
     image: str | None
-    spec_digest: str | None
-    queue_object_id: int
-    shape_class: int
-    cpu_millis: int
-    memory_mib: int
+    vcpus: float
+    ram_mib: int
     tier: JobTier
     runtime: JobRuntime
     target_concurrency: int
@@ -2271,12 +2221,17 @@ class FunctionPool:
     scaleup_window_ms: int
     scaledown_window_ms: int
     stale_after_ms: int
+    id: str | None = None
     queue_age_target_ms: int | None = None
+    max_queued: int | None = None
     created_at_unix_ms: int = 0
     updated_at_unix_ms: int = 0
-    next_revision: int | None = None
     revisions: tuple[FunctionRevision, ...] | None = None
     current: bool | None = None
+    # Internal-only fields populated on `/internal/v1/functions` rows:
+    queue_object_id: int | None = None
+    shape_class: int | None = None
+    spec_digest: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FunctionPool:
@@ -2286,11 +2241,22 @@ class FunctionPool:
         tenant_id = _strict_u64(data, "tenant_id")
         revision = _strict_u64(data, "revision", non_zero=True)
         image = _strict_opt_str(data, "image")
-        spec_digest = _strict_opt_str(data, "spec_digest")
-        queue_object_id = _strict_u64(data, "queue_object_id")
-        shape_class = _strict_u32(data, "shape_class")
-        cpu_millis = _strict_u32(data, "cpu_millis")
-        memory_mib = _strict_u32(data, "memory_mib")
+        fn_id = _strict_opt_str(data, "id")
+        if "vcpus" in data and data["vcpus"] is not None:
+            raw_vcpus = data["vcpus"]
+            if isinstance(raw_vcpus, bool) or not isinstance(raw_vcpus, (int, float)) or not math.isfinite(float(raw_vcpus)) or float(raw_vcpus) <= 0:
+                raise ValueError("function pool 'vcpus' must be a positive number")
+            vcpus = float(raw_vcpus)
+        elif "cpu_millis" in data and data["cpu_millis"] is not None:
+            vcpus = _strict_u32(data, "cpu_millis") / 1000.0
+        else:
+            raise ValueError("function pool missing 'vcpus'")
+        if "ram_mib" in data and data["ram_mib"] is not None:
+            ram_mib = _strict_u32(data, "ram_mib")
+        elif "memory_mib" in data and data["memory_mib"] is not None:
+            ram_mib = _strict_u32(data, "memory_mib")
+        else:
+            raise ValueError("function pool missing 'ram_mib'")
         tier = JobTier.coerce(_strict_str(data, "tier"))
         runtime = JobRuntime.coerce(_strict_str(data, "runtime"))
         if runtime not in (JobRuntime.RVISOR, JobRuntime.BARE):
@@ -2306,9 +2272,9 @@ class FunctionPool:
         scaledown_window_ms = _strict_u64(data, "scaledown_window_ms")
         stale_after_ms = _strict_u64(data, "stale_after_ms")
         queue_age_target_ms = _strict_opt_u64(data, "queue_age_target_ms")
+        max_queued = _strict_opt_u64(data, "max_queued")
         created_at_unix_ms = _strict_u64(data, "created_at_unix_ms")
         updated_at_unix_ms = _strict_u64(data, "updated_at_unix_ms")
-        next_revision = _strict_opt_u64(data, "next_revision", non_zero=True)
         revisions: tuple[FunctionRevision, ...] | None = None
         if data.get("revisions") is not None:
             raw_revs = data["revisions"]
@@ -2316,16 +2282,17 @@ class FunctionPool:
                 raise ValueError("function pool 'revisions' must be an array")
             revisions = tuple(FunctionRevision.from_dict(item) for item in raw_revs)
         current = _strict_opt_bool(data, "current")
+        queue_object_id = _strict_opt_u64(data, "queue_object_id")
+        shape_class = _opt_int(data, "shape_class")
+        spec_digest = _strict_opt_str(data, "spec_digest")
         return cls(
+            id=fn_id,
             name=name,
             tenant_id=tenant_id,
             revision=revision,
             image=image,
-            spec_digest=spec_digest,
-            queue_object_id=queue_object_id,
-            shape_class=shape_class,
-            cpu_millis=cpu_millis,
-            memory_mib=memory_mib,
+            vcpus=vcpus,
+            ram_mib=ram_mib,
             tier=tier,
             runtime=runtime,
             target_concurrency=target_concurrency,
@@ -2337,11 +2304,14 @@ class FunctionPool:
             scaledown_window_ms=scaledown_window_ms,
             stale_after_ms=stale_after_ms,
             queue_age_target_ms=queue_age_target_ms,
+            max_queued=max_queued,
             created_at_unix_ms=created_at_unix_ms,
             updated_at_unix_ms=updated_at_unix_ms,
-            next_revision=next_revision,
             revisions=revisions,
             current=current,
+            queue_object_id=queue_object_id,
+            shape_class=shape_class,
+            spec_digest=spec_digest,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2349,10 +2319,8 @@ class FunctionPool:
             "name": self.name,
             "tenant_id": self.tenant_id,
             "revision": self.revision,
-            "queue_object_id": self.queue_object_id,
-            "shape_class": self.shape_class,
-            "cpu_millis": self.cpu_millis,
-            "memory_mib": self.memory_mib,
+            "vcpus": self.vcpus,
+            "ram_mib": self.ram_mib,
             "tier": self.tier.value,
             "runtime": self.runtime.value,
             "target_concurrency": self.target_concurrency,
@@ -2366,18 +2334,24 @@ class FunctionPool:
             "created_at_unix_ms": self.created_at_unix_ms,
             "updated_at_unix_ms": self.updated_at_unix_ms,
         }
+        if self.id is not None:
+            out["id"] = self.id
         if self.image is not None:
             out["image"] = self.image
-        if self.spec_digest is not None:
-            out["spec_digest"] = self.spec_digest
         if self.queue_age_target_ms is not None:
             out["queue_age_target_ms"] = self.queue_age_target_ms
-        if self.next_revision is not None:
-            out["next_revision"] = self.next_revision
+        if self.max_queued is not None:
+            out["max_queued"] = self.max_queued
         if self.revisions is not None:
             out["revisions"] = [rev.to_dict() for rev in self.revisions]
         if self.current is not None:
             out["current"] = self.current
+        if self.queue_object_id is not None:
+            out["queue_object_id"] = self.queue_object_id
+        if self.shape_class is not None:
+            out["shape_class"] = self.shape_class
+        if self.spec_digest is not None:
+            out["spec_digest"] = self.spec_digest
         return out
 
 
@@ -2386,25 +2360,29 @@ class FunctionAdmission:
     """Response from `POST /v1/functions/<name>/admissions`: where to send the admitted calls."""
 
     revision: int
-    queue_object_id: int
+    queue_name: str
     ready_replicas: int
     starting_replicas: int
     valid_for_ms: int
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FunctionAdmission:
-        fields = {}
-        for key in ("revision", "queue_object_id", "ready_replicas", "starting_replicas", "valid_for_ms"):
+        fields: dict[str, Any] = {}
+        for key in ("revision", "ready_replicas", "starting_replicas", "valid_for_ms"):
             value = data.get(key)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"function admission response: '{key}' must be a non-negative integer")
             fields[key] = value
+        queue_name = data.get("queue_name")
+        if not isinstance(queue_name, str) or not queue_name.strip():
+            raise ValueError("function admission response: 'queue_name' must be a non-empty string")
+        fields["queue_name"] = queue_name
         return cls(**fields)
 
 
 @dataclass(frozen=True)
 class FunctionPoolList:
-    """Response from `GET /v1/functions` and `GET /v1/internal/functions`."""
+    """Response from `GET /v1/functions` and `GET /internal/v1/functions`."""
 
     functions: tuple[FunctionPool, ...]
 
@@ -2442,15 +2420,15 @@ class DeleteFunctionPoolResponse:
 
 
 # ---------------------------------------------------------------------------
-# Cron Triggers (`/v1/triggers/cron*`, `/v1/internal/triggers/cron`)
+# Cron Triggers (`/v1/triggers/cron*`, `/internal/v1/triggers/cron`)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class CronTrigger:
-    """Cron trigger record returned by `/v1/triggers/cron*` and `/v1/internal/triggers/cron`."""
+    """Cron trigger record returned by `/v1/triggers/cron*` and `/internal/v1/triggers/cron`."""
 
-    schedule_id: int
+    id: str
     tenant_id: int
     name: str
     expr: str
@@ -2460,14 +2438,19 @@ class CronTrigger:
     at_least_once: bool
     cancel_existing_run: bool
     enabled: bool
-    next_firing_unix_sec: int | None = None
-    last_fired_unix_sec: int | None = None
+    command: tuple[str, ...] | None = None
+    next_firing_unix_ms: int | None = None
+    last_fired_unix_ms: int | None = None
     created_at_unix_ms: int = 0
     updated_at_unix_ms: int = 0
 
+    @property
+    def schedule_id(self) -> str:
+        return self.id
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CronTrigger:
-        schedule_id = _opt_int(data, "schedule_id")
+        cron_id = _opt_str(data, "id") or _opt_str(data, "schedule_id")
         tenant_id = _opt_int(data, "tenant_id")
         name = _opt_str(data, "name")
         expr = _opt_str(data, "expr")
@@ -2475,7 +2458,7 @@ class CronTrigger:
         cancel_existing_run = _opt_bool(data, "cancel_existing_run")
         enabled = _opt_bool(data, "enabled")
         if (
-            schedule_id is None
+            not cron_id
             or tenant_id is None
             or not name
             or not expr
@@ -2484,8 +2467,10 @@ class CronTrigger:
             or enabled is None
         ):
             raise ValueError("cron trigger response missing required fields")
+        raw_cmd = data.get("command")
+        command = tuple(str(c) for c in raw_cmd) if isinstance(raw_cmd, list) else None
         return cls(
-            schedule_id=schedule_id,
+            id=cron_id,
             tenant_id=tenant_id,
             name=name,
             expr=expr,
@@ -2495,15 +2480,17 @@ class CronTrigger:
             at_least_once=at_least_once,
             cancel_existing_run=cancel_existing_run,
             enabled=enabled,
-            next_firing_unix_sec=_opt_int(data, "next_firing_unix_sec"),
-            last_fired_unix_sec=_opt_int(data, "last_fired_unix_sec"),
+            command=command,
+            next_firing_unix_ms=_opt_int(data, "next_firing_unix_ms"),
+            last_fired_unix_ms=_opt_int(data, "last_fired_unix_ms"),
             created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
             updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "schedule_id": self.schedule_id,
+        out: dict[str, Any] = {
+            "id": self.id,
+            "schedule_id": self.id,
             "tenant_id": self.tenant_id,
             "name": self.name,
             "expr": self.expr,
@@ -2513,16 +2500,19 @@ class CronTrigger:
             "at_least_once": self.at_least_once,
             "cancel_existing_run": self.cancel_existing_run,
             "enabled": self.enabled,
-            "next_firing_unix_sec": self.next_firing_unix_sec,
-            "last_fired_unix_sec": self.last_fired_unix_sec,
+            "next_firing_unix_ms": self.next_firing_unix_ms,
+            "last_fired_unix_ms": self.last_fired_unix_ms,
             "created_at_unix_ms": self.created_at_unix_ms,
             "updated_at_unix_ms": self.updated_at_unix_ms,
         }
+        if self.command is not None:
+            out["command"] = list(self.command)
+        return out
 
 
 @dataclass(frozen=True)
 class CronTriggerList:
-    """Response from `GET /v1/triggers/cron` and `GET /v1/internal/triggers/cron`."""
+    """Response from `GET /v1/triggers/cron` and `GET /internal/v1/triggers/cron`."""
 
     triggers: tuple[CronTrigger, ...]
 
@@ -2571,16 +2561,10 @@ def validate_tunnel_port(port: int, label: str = "port") -> int:
 
 
 def validate_tunnel_id(tunnel_id: str, label: str = "tunnel_id") -> str:
-    """Validate a tunnel ID: strictly 32 lowercase hex characters."""
-    if (
-        not isinstance(tunnel_id, str)
-        or len(tunnel_id) != 32
-        or not all(ch in _TUNNEL_ID_HEX_CHARS for ch in tunnel_id)
-    ):
-        raise ValueError(
-            f"{label} must be 32 lowercase hexadecimal characters, got {tunnel_id!r}"
-        )
-    return tunnel_id
+    """Validate an opaque `tunnel-*` tunnel ID."""
+    if not isinstance(tunnel_id, str):
+        raise ValueError(f"{label} must be a tunnel-* string, got {tunnel_id!r}")
+    return validate_opaque_id(ID_PREFIX_TUNNEL, tunnel_id)
 
 
 def _has_ascii_ctrl_or_ws(value: str) -> bool:

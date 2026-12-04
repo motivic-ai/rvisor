@@ -82,11 +82,11 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
         c = rpc_only()
         req_id = generate_request_id()
         sb = c.create_sandbox(
-            request_id=req_id,
+            idempotency_key=req_id,
             tier="spot",
             preemption_outcome="stop",
-            cpu_millis=250,
-            memory_mib=128,
+            vcpus=0.25,
+            ram_mib=128,
         )
         try:
             return lifecycle(c, sb, req_id)
@@ -94,7 +94,7 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
             reap(c, sb.id)
 
     def lifecycle(c: rvisor.Client, sb: object, req_id: str) -> str:
-        if c.create_sandbox(request_id=req_id).id != sb.id:
+        if c.create_sandbox(idempotency_key=req_id).id != sb.id:
             raise AssertionError("idempotent RVRP create returned a different job_id")
         got = c.get_sandbox(sb.id)
         if got.tier.value != "spot" or got.preemption_outcome.value != "stop":

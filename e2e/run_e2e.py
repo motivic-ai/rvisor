@@ -12,13 +12,13 @@ Tiers:
                 via `RVISOR_RPC_URL`: `PING`, create/idempotent retry/get/list/terminate/wait over an
                 RVRP-only client (no HTTP endpoint), HTTP<->RVRP consistency, `StreamExec`, bearer auth,
                 and 16 threads on one multiplexed connection (clean SKIP without `RVISOR_RPC_URL`).
-  - `frontend`: Read-only `/v1/frontend/*` JSON display surface (`sandboxes`, `sandbox`,
-                `workers`, `quotas`) and `405 Method Not Allowed` write rejection (Issue #98 / M5).
-  - `m5`:       M5 multi-tenant control plane: `/v1/aliases*`, `/v1/tenants*` (with fail-closed
+  - `frontend`: Public `/v1/sandboxes`, `/v1/quotas`, and internal `/internal/v1/workers`
+                read surfaces plus verification that removed `/v1/frontend/*` returns 404.
+  - `m5`:       M5 multi-tenant control plane: `/v1/aliases*`, `/internal/v1/tenants*` (with fail-closed
                 `401` + issued tenant key + `403` admin boundary checks), and `/v1/ingress/*`
                 custom domain verification & routing (clean SKIP on HTTP 501 unless `--strict`).
   - `net`:      M6 ingress & networking security surface (#676, #711): ingress routes with
-                `auth_mode` (`bearer_token` / `public`) & `/v1/ingress/lookup` propagation,
+                `auth` (`token` / `public`) & `/internal/v1/ingress/lookup` propagation,
                 service + workspace bearer token lifecycle (mint/list/redaction/revoke), custom
                 domain + TLS certificate store/list/get + private-key redaction, ACME HTTP-01
                 challenge publish/lookup/revocation fail-closed, and auth/tenant isolation checks.

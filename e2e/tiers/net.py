@@ -12,7 +12,7 @@ from rvisor.admin import AdminClient, IngressRouteRecord
 from rvisor.errors import UnsupportedOperationError
 
 def run_net_tier(*, strict: bool) -> list[CaseResult]:
-    """M6 ingress auth_mode, service bearer tokens, TLS certs, ACME HTTP-01, and tenant isolation."""
+    """M6 ingress auth, service bearer tokens, TLS certs, ACME HTTP-01, and tenant isolation."""
     results: list[CaseResult] = []
     suffix = secrets.token_hex(4)
 
@@ -21,7 +21,7 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
         hostname: str,
         service_id: str,
         *,
-        auth_mode: str,
+        auth: str,
         tenant_id: int = 1,
     ) -> IngressRouteRecord:
         payload: dict[str, Any] = {
@@ -32,9 +32,8 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
                 "kind": "replica_pool",
                 "service_id": service_id,
                 "tenant_id": tenant_id,
-                "network_id": tenant_id,
                 "replicas": [],
-                "auth_mode": auth_mode,
+                "auth": auth,
             },
         }
         resp = client._request("POST", "/v1/ingress/routes", json_body=payload)
@@ -43,79 +42,79 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
             raise AssertionError("expected JSON object from POST /v1/ingress/routes")
         return IngressRouteRecord.from_dict(parsed)
 
-    def case_ingress_route_auth_mode_and_lookup() -> str:
+    def case_ingress_route_auth_and_lookup() -> str:
         pool_host = f"net-svc-{suffix}.apps.rvisor.local"
         job_host = f"net-job-{suffix}.apps.rvisor.local"
         svc_id = f"e2e-svc-{suffix}"
         created_hosts: list[str] = []
         with AdminClient() as client:
             try:
-                # 1. Replica-pool route: auth_mode propagates through /v1/ingress/lookup.
+                # 1. Replica-pool route: auth propagates through /internal/v1/ingress/lookup.
                 route = _upsert_replica_pool_route(
-                    client, pool_host, svc_id, auth_mode="bearer_token"
+                    client, pool_host, svc_id, auth="token"
                 )
                 created_hosts.append(pool_host)
-                if route.auth_mode.value != "bearer_token":
-                    raise AssertionError(f"expected bearer_token on route, got {route.auth_mode!r}")
+                if route.auth.value != "token":
+                    raise AssertionError(f"expected token on route, got {route.auth!r}")
                 if route.service_id != svc_id:
                     raise AssertionError(f"expected service_id={svc_id!r}, got {route.service_id!r}")
 
                 lookup = client.lookup_ingress(pool_host)
                 if not lookup.routable:
                     raise AssertionError(f"expected routable lookup for {pool_host}: {lookup}")
-                if lookup.auth_mode.value != "bearer_token":
-                    raise AssertionError(f"expected bearer_token on lookup, got {lookup.auth_mode!r}")
+                if lookup.auth.value != "token":
+                    raise AssertionError(f"expected token on lookup, got {lookup.auth!r}")
                 if lookup.service_id != svc_id:
                     raise AssertionError(f"expected lookup service_id={svc_id!r}, got {lookup.service_id!r}")
 
-                # Toggle auth_mode -> public -> bearer_token and verify lookup tracks both transitions.
+                # Toggle auth -> public -> token and verify lookup tracks both transitions.
                 route_pub = _upsert_replica_pool_route(
-                    client, pool_host, svc_id, auth_mode="public"
+                    client, pool_host, svc_id, auth="public"
                 )
-                if route_pub.auth_mode.value != "public":
-                    raise AssertionError(f"expected public on updated route, got {route_pub.auth_mode!r}")
+                if route_pub.auth.value != "public":
+                    raise AssertionError(f"expected public on updated route, got {route_pub.auth!r}")
                 lookup_pub = client.lookup_ingress(pool_host)
-                if lookup_pub.auth_mode.value != "public":
-                    raise AssertionError(f"expected public on lookup, got {lookup_pub.auth_mode!r}")
+                if lookup_pub.auth.value != "public":
+                    raise AssertionError(f"expected public on lookup, got {lookup_pub.auth!r}")
 
                 _upsert_replica_pool_route(
-                    client, pool_host, svc_id, auth_mode="bearer_token"
+                    client, pool_host, svc_id, auth="token"
                 )
                 lookup_back = client.lookup_ingress(pool_host)
-                if lookup_back.auth_mode.value != "bearer_token":
+                if lookup_back.auth.value != "token":
                     raise AssertionError(
-                        f"expected bearer_token after toggle back, got {lookup_back.auth_mode!r}"
+                        f"expected token after toggle back, got {lookup_back.auth!r}"
                     )
 
-                # 2. Single-job route via SDK helper with auth_mode toggled.
+                # 2. Single-job route via SDK helper with auth toggled.
                 with rvisor.Sandbox(tier="on-demand") as sb:
                     jroute = client.upsert_ingress_route(
                         job_host,
                         job_id=sb.id,
                         port=8080,
-                        auth_mode="bearer_token",
+                        auth="token",
                     )
                     created_hosts.append(job_host)
-                    if jroute.auth_mode.value != "bearer_token":
+                    if jroute.auth.value != "token":
                         raise AssertionError(
-                            f"expected bearer_token on single_job route, got {jroute.auth_mode!r}"
+                            f"expected token on single_job route, got {jroute.auth!r}"
                         )
                     jroute_pub = client.upsert_ingress_route(
                         job_host,
                         job_id=sb.id,
                         port=8080,
-                        auth_mode="public",
+                        auth="public",
                     )
-                    if jroute_pub.auth_mode.value != "public":
+                    if jroute_pub.auth.value != "public":
                         raise AssertionError(
-                            f"expected public on single_job route, got {jroute_pub.auth_mode!r}"
+                            f"expected public on single_job route, got {jroute_pub.auth!r}"
                         )
                     jlookup = client.lookup_ingress(job_host)
                     if not jlookup.routable or jlookup.job_id != sb.id:
                         raise AssertionError(f"unexpected single_job lookup: {jlookup}")
 
                 return (
-                    f"pool={pool_host} (svc={svc_id}, bearer_token<->public lookup ok), "
+                    f"pool={pool_host} (svc={svc_id}, token<->public lookup ok), "
                     f"single_job={job_host} ok"
                 )
             finally:
@@ -165,7 +164,7 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
                 # 2. Service-scoped bearer token lifecycle.
                 try:
                     _upsert_replica_pool_route(
-                        adm, pool_host, svc_id, auth_mode="bearer_token"
+                        adm, pool_host, svc_id, auth="token"
                     )
                     route_created = True
                 except UnsupportedOperationError:
@@ -220,8 +219,6 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
 
     def case_custom_domain_and_tls_certs_lifecycle() -> str:
         host = f"net-cert-{suffix}.example.com"
-        cert_id = 700_000 + secrets.randbelow(200_000)
-        wc_cert_id = cert_id + 1
         key_sentinel = f"E2E_SYNTHETIC_KEY_SENTINEL_{suffix}"
         cert_pem = f"-----BEGIN CERTIFICATE-----\nE2ESYNTHETICCERT{suffix}\n-----END CERTIFICATE-----\n"
         key_pem = f"-----BEGIN PRIVATE KEY-----\n{key_sentinel}\n-----END PRIVATE KEY-----\n"
@@ -242,13 +239,13 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
                     domain_registered = False
 
                 meta = adm.store_cert(
-                    cert_id,
                     cert_pem,
                     key_pem,
                     hostname=host if domain_registered else None,
                     expires_at_unix_ms=expires_ms,
                 )
-                if meta.cert_id != cert_id or meta.is_wildcard:
+                cert_id = meta.cert_id
+                if not cert_id.startswith("cert-") or meta.is_wildcard:
                     raise AssertionError(f"unexpected stored cert metadata: {meta}")
                 if domain_registered and meta.hostname != host:
                     raise AssertionError(f"expected cert hostname={host!r}, got {meta.hostname!r}")
@@ -273,20 +270,20 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
                     raise AssertionError("private key material leaked in raw GET /v1/ingress/certs JSON")
 
                 wc_meta = adm.store_cert(
-                    wc_cert_id,
                     cert_pem,
                     key_pem,
                     is_wildcard=True,
                     expires_at_unix_ms=expires_ms,
                 )
-                if wc_meta.cert_id != wc_cert_id or wc_meta.tenant_id != 0 or not wc_meta.is_wildcard:
+                wc_cert_id = wc_meta.cert_id
+                if not wc_cert_id.startswith("cert-") or wc_meta.tenant_id != 0 or not wc_meta.is_wildcard:
                     raise AssertionError(f"unexpected wildcard cert metadata: {wc_meta}")
                 wc_got = adm.get_cert(wc_cert_id, tenant_id=0)
                 if wc_got.cert_id != wc_cert_id or not wc_got.is_wildcard:
                     raise AssertionError(f"wildcard get_cert mismatch: {wc_got}")
 
                 try:
-                    adm.get_cert(cert_id + 99_999)
+                    adm.get_cert("cert-000000000000000zzzzz")
                 except rvisor.NotFoundError:
                     pass
                 else:
@@ -403,7 +400,8 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
             AdminClient(api_url, api_key=ta.api_key) as client_a,
             AdminClient(api_url, api_key=tb.api_key) as client_b,
         ):
-            client_a.store_cert(cid_a, cert_pem, key_pem)
+            meta_a = client_a.store_cert(cert_pem, key_pem)
+            cid_a = meta_a.cert_id
             if cid_a in {c.cert_id for c in client_b.list_certs().certificates}:
                 raise AssertionError("tenant B saw tenant A certificate in list_certs")
             try:
@@ -422,7 +420,7 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
 
             # Tenant key cannot store a platform wildcard cert (admin-only -> 403).
             try:
-                client_a.store_cert(cid_a + 1, cert_pem, key_pem, is_wildcard=True)
+                client_a.store_cert(cert_pem, key_pem, is_wildcard=True)
             except rvisor.ApiError as exc:
                 if exc.status != 403:
                     raise AssertionError(
@@ -445,7 +443,7 @@ def run_net_tier(*, strict: bool) -> list[CaseResult]:
         return f"fail_closed_401_ok, tenant_isolation({tid_a}!={tid_b})_404+403_ok"
 
     for name, fn in [
-        ("ingress_route_auth_mode_and_lookup", case_ingress_route_auth_mode_and_lookup),
+        ("ingress_route_auth_and_lookup", case_ingress_route_auth_and_lookup),
         ("service_bearer_tokens_lifecycle", case_service_bearer_tokens_lifecycle),
         ("custom_domain_and_tls_certs_lifecycle", case_custom_domain_and_tls_certs_lifecycle),
         ("acme_http01_challenge_lifecycle", case_acme_http01_challenge_lifecycle),
