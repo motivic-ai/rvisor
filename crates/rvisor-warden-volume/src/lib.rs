@@ -39,12 +39,15 @@ pub mod snapshot;
 pub mod transport;
 pub mod vfs;
 
-pub use cache::{ActiveFileLease, DirtyPage, DirtyRange, InodeCacheEntry, PAGE_SIZE};
+pub use cache::{
+    ActiveFileLease, CommittedExtent, DirtyPage, DirtyRange, InodeCacheEntry, PAGE_SIZE,
+};
 pub use dir_lease::{DirLeaseConfig, DirLeaseManager, MAX_SERVER_DIR_BATCH_OPS, SnapshotDirLease};
 pub use error::{VolumeClientError, wire_code};
 pub use locks::LocalLockTable;
 pub use mount::{
-    DEFAULT_MAX_CONFLICT_REBASE_RETRIES, ExtentConflictPolicy, MountConfig, SharedVolumeMount,
+    DEFAULT_MAX_CONFLICT_REBASE_RETRIES, DEFAULT_RECALL_RETRY_LIMIT, ExtentConflictPolicy,
+    MountConfig, SharedVolumeMount,
 };
 pub use proto::{
     BlobSlice, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,

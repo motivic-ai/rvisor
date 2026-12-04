@@ -7,8 +7,7 @@
 //! 2. Refuses placement if `broker_uid == 0` (root can escape the device cgroup or detach the
 //!    BPF program), if `slots` is empty, or if any requested GPU appears in `inventory.gpu_errors`.
 //! 3. Computes the exact character device allowlist (`DeviceRule::char(major, minor,
-//!    ACCESS_READ | ACCESS_WRITE)`) from `inventory.nvidia.broker_nodes(slots)` (or falls back to
-//!    WSL2's `/dev/dxg` when NVIDIA is absent).
+//!    ACCESS_READ | ACCESS_WRITE)`) from `inventory.nvidia.broker_nodes(slots)`.
 //! 4. Creates a dedicated device cgroup (`gpuio-<shard>-<seq>`) under `cgroup_parent` and refuses
 //!    placement if cgroup creation fails.
 //! 5. Spawns `rvisor-worker --personality gpuio` under the non-root `broker_uid`/`broker_gid`
@@ -218,7 +217,7 @@ pub struct GpuBrokerConfig {
     pub cgroup_parent: PathBuf,
     /// Directory where active broker records and Unix sockets are stored.
     pub state_dir: PathBuf,
-    /// Executable invoked with `--personality gpuio --socket <path> --job-id <shard:seq>`.
+    /// Executable invoked with `--personality gpuio --socket <path> --job-id <job_id>`.
     pub broker_binary: PathBuf,
     /// Non-root UID the broker process runs as. UID `0` is strictly refused.
     pub broker_uid: u32,
@@ -304,13 +303,14 @@ impl WardenGpuFlags {
     }
 }
 
-/// Durable on-disk record of a live confined broker under `state_dir`.
+/// Durable on-disk record of a pending or live confined broker under `state_dir`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PersistedGpuBrokerRecord {
     pub job_id: JobId,
     pub cgroup_path: PathBuf,
     pub socket_path: PathBuf,
-    pub pid: u32,
+    /// Filled after READY. Teardown uses the cgroup in either case.
+    pub pid: Option<u32>,
 }
 
 /// Handle returned after a confined `gpuio` broker starts and reports `READY`.
@@ -366,16 +366,19 @@ pub struct BrokerAdoptionReport {
 
 /// Verify whether the broker described by `rec` is currently alive and reachable.
 ///
-/// Requires `rec.pid > 0` and `rec.socket_path.exists()`. On Linux, also reads
+/// Requires a recorded nonzero PID and `rec.socket_path.exists()`. On Linux, also reads
 /// `/proc/<pid>/stat` and returns `false` if the process is gone or in zombie
 /// (`Z`) / dead (`X`/`x`) state.
 pub fn is_broker_alive(rec: &PersistedGpuBrokerRecord) -> bool {
-    if rec.pid == 0 || !rec.socket_path.exists() {
+    let Some(pid) = rec.pid else {
+        return false;
+    };
+    if pid == 0 || !rec.socket_path.exists() {
         return false;
     }
     #[cfg(target_os = "linux")]
     {
-        let stat_path = format!("/proc/{}/stat", rec.pid);
+        let stat_path = format!("/proc/{pid}/stat");
         let Ok(stat) = fs::read_to_string(&stat_path) else {
             return false;
         };
@@ -452,7 +455,7 @@ impl fmt::Display for GpuBrokerError {
                 "host GPU inventory has neither NVIDIA GPUs nor WSL2 /dev/dxg"
             ),
             Self::GpuInErrorState { detail } => {
-                write!(f, "requested GPU is not assignable (gpu_errors): {detail}")
+                write!(f, "requested GPU is not assignable: {detail}")
             }
             Self::UnsupportedDriverVersion { version, reason } => {
                 write!(
@@ -495,7 +498,7 @@ impl fmt::Display for GpuBrokerError {
                 write!(f, "failed to persist gpuio broker state: {err}")
             }
             Self::CleanupFailed { job_id, detail } => {
-                write!(f, "gpuio broker cleanup failed for {job_id:?}: {detail}")
+                write!(f, "gpuio broker cleanup failed for {job_id}: {detail}")
             }
         }
     }
@@ -642,8 +645,8 @@ fn check_nvidia_gpu_errors(nv: &NvidiaHost, slots: &[GpuSlotKey]) -> Result<(), 
                 {
                     return Err(GpuBrokerError::GpuInErrorState {
                         detail: format!(
-                            "minor {} ({}) listed in gpu_errors: {}",
-                            slot.host_minor, err_entry.bus_location, err_entry.error
+                            "slot {slot:?} ({}) listed in gpu_errors: {}",
+                            err_entry.bus_location, err_entry.error
                         ),
                     });
                 }
@@ -656,8 +659,7 @@ fn check_nvidia_gpu_errors(nv: &NvidiaHost, slots: &[GpuSlotKey]) -> Result<(), 
                     .collect();
                 return Err(GpuBrokerError::GpuInErrorState {
                     detail: format!(
-                        "minor {} unavailable; host gpu_errors: {}",
-                        slot.host_minor,
+                        "slot {slot:?} unavailable; host gpu_errors: {}",
                         summary.join("; ")
                     ),
                 });
@@ -749,68 +751,79 @@ impl GpuBrokerManager {
             return Err(GpuBrokerError::RootUidRefused);
         }
 
-        let mut inventory =
-            host_gpu_inventory(&self.config.sysfs_root).map_err(GpuBrokerError::InventoryRead)?;
+        let mut inventory = host_gpu_inventory(&self.config.sysfs_root).map_err(|e| {
+            GpuBrokerError::InventoryRead(io::Error::new(
+                e.kind(),
+                format!("leased slots {slots:?}: {e}"),
+            ))
+        })?;
 
         let socket_path = self.socket_path(job_id);
-        let (device_nodes, warden_flags, is_checkpointable) =
-            if let Some(ref mut nv) = inventory.nvidia {
-                check_nvidia_gpu_errors(nv, slots)?;
-                // Best-effort RM driver enrichment (silently returns Ok(0) when /dev/nvidiactl is absent).
-                let _ = nv.populate_driver_details();
-
-                let driver_profile = resolve_nvidia_driver_profile(&nv.driver_version)?;
-                let nodes = nv
-                    .broker_nodes(slots)
-                    .map_err(GpuBrokerError::BrokerNodes)?;
-
-                let mut seen_minors = HashSet::new();
-                let mut nvidia_gpus = Vec::new();
-                for slot in slots {
-                    if !seen_minors.insert(slot.host_minor) {
-                        continue;
+        let nv = inventory
+            .nvidia
+            .as_mut()
+            .ok_or_else(|| GpuBrokerError::GpuInErrorState {
+                detail: format!(
+                    "leased NVIDIA slot {:?} missing: current backend is {}",
+                    slots[0],
+                    if inventory.dxg.is_some() {
+                        "DXG"
+                    } else {
+                        "absent"
                     }
-                    let gpu = nv
-                        .gpus
-                        .iter()
-                        .find(|g| g.device.minor == slot.host_minor)
-                        .ok_or_else(|| {
-                            GpuBrokerError::BrokerNodes(io::Error::new(
-                                io::ErrorKind::NotFound,
-                                format!("no GPU with minor {}", slot.host_minor),
-                            ))
-                        })?;
-                    nvidia_gpus.push(format_nvidia_gpu_flag(gpu, slot)?);
-                }
+                ),
+            })?;
+        check_nvidia_gpu_errors(nv, slots)?;
+        // Best-effort RM driver enrichment (silently returns Ok(0) when /dev/nvidiactl is absent).
+        let _ = nv.populate_driver_details();
+        let current = nv.assignable_slots();
+        for slot in slots {
+            if !current.contains(slot) {
+                return Err(GpuBrokerError::GpuInErrorState {
+                    detail: format!(
+                        "leased NVIDIA slot {slot:?} missing from current slots {current:?}"
+                    ),
+                });
+            }
+        }
 
-                let is_checkpointable = slots
-                    .iter()
-                    .all(|s| s.mig_gi_id.is_none() && s.mig_ci_id.is_none());
+        let driver_profile = resolve_nvidia_driver_profile(&nv.driver_version)?;
+        let nodes = nv
+            .broker_nodes(slots)
+            .map_err(GpuBrokerError::BrokerNodes)?;
 
-                let flags = WardenGpuFlags {
-                    broker_socket: socket_path.clone(),
-                    nvidia_driver: Some(driver_profile),
-                    nvidia_gpus,
-                    nvidia_dev_dir: None,
-                    nvidia_driver_layer: self.config.nvidia_driver_layer.clone(),
-                    dxg_adapters: Vec::new(),
-                };
-                (nodes, flags, is_checkpointable)
-            } else if let Some(dxg_node) = inventory.dxg {
-                let flags = WardenGpuFlags {
-                    broker_socket: socket_path.clone(),
-                    nvidia_driver: None,
-                    nvidia_gpus: Vec::new(),
-                    nvidia_dev_dir: None,
-                    nvidia_driver_layer: None,
-                    dxg_adapters: Vec::new(),
-                };
-                (vec![dxg_node], flags, false)
-            } else {
-                return Err(GpuBrokerError::NoGpuBackend);
-            };
+        let mut seen_minors = HashSet::new();
+        let mut nvidia_gpus = Vec::new();
+        for slot in slots {
+            if !seen_minors.insert(slot.host_minor) {
+                continue;
+            }
+            let gpu = nv
+                .gpus
+                .iter()
+                .find(|g| g.device.minor == slot.host_minor)
+                .ok_or_else(|| {
+                    GpuBrokerError::BrokerNodes(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("no GPU with minor {}", slot.host_minor),
+                    ))
+                })?;
+            nvidia_gpus.push(format_nvidia_gpu_flag(gpu, slot)?);
+        }
 
-        let rules = device_rules_for_nodes(&device_nodes);
+        let is_checkpointable = slots
+            .iter()
+            .all(|s| s.mig_gi_id.is_none() && s.mig_ci_id.is_none());
+
+        let warden_flags = WardenGpuFlags {
+            broker_socket: socket_path.clone(),
+            nvidia_driver: Some(driver_profile),
+            nvidia_gpus,
+            nvidia_dev_dir: None,
+            nvidia_driver_layer: self.config.nvidia_driver_layer.clone(),
+            dxg_adapters: Vec::new(),
+        };
+        let rules = device_rules_for_nodes(&nodes);
         let cgroup_name = cgroup_name_for_job(job_id);
         let cg = self
             .cgroup_factory
@@ -821,7 +834,13 @@ impl GpuBrokerManager {
             })?;
         let cgroup_path = cg.path().to_path_buf();
 
-        if let Err(err) = fs::create_dir_all(&self.config.state_dir) {
+        let mut record = PersistedGpuBrokerRecord {
+            job_id,
+            cgroup_path: cgroup_path.clone(),
+            socket_path: socket_path.clone(),
+            pid: None,
+        };
+        if let Err(err) = self.persist_record(&record) {
             let _ = cg.remove();
             return Err(GpuBrokerError::StatePersistence(err));
         }
@@ -834,7 +853,7 @@ impl GpuBrokerManager {
             .arg("--socket")
             .arg(&socket_path)
             .arg("--job-id")
-            .arg(format!("{}:{}", job_id.shard, job_id.sequence))
+            .arg(job_id.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -846,6 +865,8 @@ impl GpuBrokerManager {
         }
 
         if let Err(source) = cg.confine(&mut cmd) {
+            self.remove_record_file(job_id)
+                .map_err(GpuBrokerError::StatePersistence)?;
             let _ = cg.remove();
             return Err(GpuBrokerError::DeviceCgroupConfine {
                 cgroup_path,
@@ -857,38 +878,24 @@ impl GpuBrokerManager {
             Ok(child) => child,
             Err(err) => {
                 let _ = cg.remove();
+                self.remove_record_file(job_id)
+                    .map_err(GpuBrokerError::StatePersistence)?;
                 return Err(GpuBrokerError::SpawnFailed(err));
             }
         };
 
-        if let Err(err) = wait_for_broker_ready(&mut child, self.config.ready_timeout) {
-            let _ = cg.kill();
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = cg.remove();
-            let _ = fs::remove_file(&socket_path);
+        let persisted_cg_path = cg.into_path();
+        let pid = child.id();
+        let ready = wait_for_broker_ready(&mut child, self.config.ready_timeout).and_then(|()| {
+            record.pid = Some(pid);
+            self.persist_record(&record)
+                .map_err(GpuBrokerError::StatePersistence)
+        });
+        if let Err(err) = ready {
+            self.teardown(job_id, persisted_cg_path, socket_path, Some(child))?;
             return Err(err);
         }
 
-        let pid = child.id();
-        let record = PersistedGpuBrokerRecord {
-            job_id,
-            cgroup_path: cgroup_path.clone(),
-            socket_path: socket_path.clone(),
-            pid,
-        };
-        if let Err(err) = self.persist_record(&record) {
-            let _ = cg.kill();
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = cg.remove();
-            let _ = fs::remove_file(&socket_path);
-            return Err(GpuBrokerError::StatePersistence(err));
-        }
-
-        // Release ownership of the DeviceCgroup handle without removing the directory so the
-        // cgroup remains active until explicit `cleanup_job` or `reconcile_orphaned_brokers`.
-        let persisted_cg_path = cg.into_path();
         self.active_children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -912,68 +919,30 @@ impl GpuBrokerManager {
     /// Returns `Ok(true)` if a broker record or active child existed and was cleaned up,
     /// `Ok(false)` if no broker was tracked for `job_id`.
     pub fn cleanup_job(&self, job_id: JobId) -> Result<bool, GpuBrokerError> {
+        let record = self
+            .load_record(job_id)
+            .map_err(GpuBrokerError::StatePersistence)?;
+        let path = self.config.cgroup_parent.join(cgroup_name_for_job(job_id));
+        let group_present = path
+            .try_exists()
+            .map_err(GpuBrokerError::StatePersistence)?;
         let child = self
             .active_children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&job_id);
-        let record = self
-            .load_record(job_id)
-            .map_err(GpuBrokerError::StatePersistence)?;
-
-        if child.is_none() && record.is_none() {
+        if child.is_none() && record.is_none() && !group_present {
             return Ok(false);
         }
-
-        let mut errors = Vec::new();
-        if let Some(ref rec) = record {
-            let cg = self.cgroup_factory.adopt(rec.cgroup_path.clone());
-            if let Err(err) = cg.kill()
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("cgroup.kill {}: {err}", rec.cgroup_path.display()));
-            }
-            if let Some(mut c) = child {
-                let _ = c.kill();
-                if let Err(err) = c.wait() {
-                    errors.push(format!("reap child pid {}: {err}", rec.pid));
-                }
-            }
-            if let Err(err) = cg.remove()
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!(
-                    "cgroup.remove {}: {err}",
-                    rec.cgroup_path.display()
-                ));
-            }
-            if let Err(err) = fs::remove_file(&rec.socket_path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!(
-                    "remove socket {}: {err}",
-                    rec.socket_path.display()
-                ));
-            }
-            if let Err(err) = self.remove_record_file(job_id)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                errors.push(format!("remove broker record: {err}"));
-            }
-        } else if let Some(mut c) = child {
-            let _ = c.kill();
-            if let Err(err) = c.wait() {
-                errors.push(format!("reap child: {err}"));
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(true)
-        } else {
-            let detail = errors.join("; ");
-            eprintln!("rvisor-worker: gpuio broker cleanup errors for {job_id:?}: {detail}");
-            Err(GpuBrokerError::CleanupFailed { job_id, detail })
-        }
+        self.teardown(
+            job_id,
+            record.as_ref().map_or(path, |r| r.cgroup_path.clone()),
+            record
+                .as_ref()
+                .map_or_else(|| self.socket_path(job_id), |r| r.socket_path.clone()),
+            child,
+        )
+        .map(|()| true)
     }
 
     /// Detach tracked [`Child`] handles for `handed_over_jobs` without killing
@@ -1036,10 +1005,12 @@ impl GpuBrokerManager {
         let mut report = BrokerAdoptionReport::default();
         for rec in records {
             if handed_over_jobs.contains(&rec.job_id) {
-                if is_alive(&rec) {
+                if let Some(pid) = rec.pid
+                    && is_alive(&rec)
+                {
                     report.adopted.push(AdoptedGpuBroker {
                         job_id: rec.job_id,
-                        pid: rec.pid,
+                        pid,
                         cgroup_path: rec.cgroup_path,
                         socket_path: rec.socket_path,
                     });
@@ -1058,32 +1029,66 @@ impl GpuBrokerManager {
         report
     }
 
-    /// Scan persisted broker records under `state_dir` after a worker restart and tear down
-    /// every broker whose `JobId` is NOT in `reattached_jobs`.
+    /// Revoke orphan access and return the reattached jobs with broker evidence.
     pub fn reconcile_orphaned_brokers(
         &self,
         reattached_jobs: &HashSet<JobId>,
-    ) -> Vec<OrphanCleanupOutcome> {
-        let records = match self.list_persisted_records() {
-            Ok(records) => records,
-            Err(err) => {
-                eprintln!(
-                    "rvisor-worker: failed to scan persisted gpuio brokers in {}: {err}",
-                    self.config.state_dir.display()
-                );
-                return Vec::new();
-            }
-        };
+    ) -> io::Result<HashSet<JobId>> {
+        let mut recovered = HashSet::new();
+        self.reconcile_into(reattached_jobs, &mut recovered)?;
+        Ok(recovered)
+    }
 
-        let mut outcomes = Vec::new();
-        for rec in records {
-            if reattached_jobs.contains(&rec.job_id) {
-                continue;
+    pub(crate) fn reconcile_into(
+        &self,
+        reattached_jobs: &HashSet<JobId>,
+        recovered: &mut HashSet<JobId>,
+    ) -> io::Result<()> {
+        let mut errors = Vec::new();
+        let mut jobs = HashSet::new();
+        collect_scan_errors(self.record_paths(), &mut errors, |path| {
+            let name = path.file_name().and_then(|n| n.to_str());
+            let job = name
+                .and_then(|n| job_for_name(n.strip_suffix(".state")?, "broker-"))
+                .ok_or_else(|| {
+                    io::Error::other(format!("invalid broker record {}", path.display()))
+                })?;
+            jobs.insert(job);
+            // A canonical filename is still GPU evidence when its record cannot be read.
+            if reattached_jobs.contains(&job) {
+                self.load_record(job)?;
             }
-            outcomes.push(self.cleanup_persisted_record(rec));
+            Ok(())
+        });
+        collect_scan_errors(
+            fs::read_dir(&self.config.cgroup_parent),
+            &mut errors,
+            |entry| {
+                let name = entry.file_name();
+                if name.as_encoded_bytes().starts_with(b"gpuio-") && entry.file_type()?.is_dir() {
+                    let job = name
+                        .to_str()
+                        .and_then(|n| job_for_name(n, "gpuio-"))
+                        .ok_or_else(|| {
+                            io::Error::other(format!("invalid broker cgroup {name:?}"))
+                        })?;
+                    jobs.insert(job);
+                }
+                Ok(())
+            },
+        );
+        for job in jobs {
+            if reattached_jobs.contains(&job) {
+                recovered.insert(job);
+            } else if let Err(err) = self.cleanup_job(job) {
+                errors.push(err.to_string());
+            }
         }
-        outcomes.sort_by_key(|o| o.job_id);
-        outcomes
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")))
+        }
     }
 
     fn cleanup_persisted_record(&self, rec: PersistedGpuBrokerRecord) -> OrphanCleanupOutcome {
@@ -1092,42 +1097,15 @@ impl GpuBrokerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&rec.job_id);
-        let mut errors = Vec::new();
-        let cg = self.cgroup_factory.adopt(rec.cgroup_path.clone());
-        if let Err(err) = cg.kill()
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            errors.push(format!("cgroup.kill: {err}"));
-        }
-        if let Some(mut c) = child {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        if let Err(err) = cg.remove()
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            errors.push(format!("cgroup.remove: {err}"));
-        }
-        if let Err(err) = fs::remove_file(&rec.socket_path)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            errors.push(format!("remove socket: {err}"));
-        }
-        if let Err(err) = self.remove_record_file(rec.job_id)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            errors.push(format!("remove record: {err}"));
-        }
-        let error = if errors.is_empty() {
-            None
-        } else {
-            let msg = errors.join("; ");
-            eprintln!(
-                "rvisor-worker: orphan gpuio broker cleanup error for {:?}: {msg}",
-                rec.job_id
-            );
-            Some(msg)
-        };
+        let error = self
+            .teardown(
+                rec.job_id,
+                rec.cgroup_path.clone(),
+                rec.socket_path.clone(),
+                child,
+            )
+            .err()
+            .map(|e| e.to_string());
         OrphanCleanupOutcome {
             job_id: rec.job_id,
             cgroup_path: rec.cgroup_path,
@@ -1136,40 +1114,119 @@ impl GpuBrokerManager {
         }
     }
 
+    fn teardown(
+        &self,
+        job_id: JobId,
+        path: PathBuf,
+        socket: PathBuf,
+        child: Option<Child>,
+    ) -> Result<(), GpuBrokerError> {
+        let revoke = |path: &Path, child: Option<Child>| -> io::Result<()> {
+            let cg = self.cgroup_factory.adopt(path.to_owned());
+            let kill = cg.kill();
+            if let Some(mut child) = child {
+                let _ = child.kill();
+                child.wait()?;
+            }
+            if let Err(err) = kill
+                && (err.kind() != io::ErrorKind::NotFound || path.try_exists()?)
+            {
+                // Drop can remove the cgroup. Keep its name visible to recovery on failure.
+                cg.into_path();
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("cgroup.kill {}: {err}", path.display()),
+                ));
+            }
+            ignore_missing(cg.remove()).map_err(|e| {
+                io::Error::new(e.kind(), format!("cgroup.remove {}: {e}", path.display()))
+            })
+        };
+        let cleanup = || -> io::Result<()> {
+            revoke(&path, child)?;
+            let named = self.config.cgroup_parent.join(cgroup_name_for_job(job_id));
+            if named != path && named.try_exists()? {
+                revoke(&named, None)?;
+            }
+            ignore_missing(fs::remove_file(socket))?;
+            ignore_missing(self.remove_record_file(job_id))
+        };
+        cleanup().map_err(|e| GpuBrokerError::CleanupFailed {
+            job_id,
+            detail: e.to_string(),
+        })
+    }
+
     /// Read all currently persisted broker records under `state_dir`.
     pub fn list_persisted_records(&self) -> io::Result<Vec<PersistedGpuBrokerRecord>> {
-        let entries = match fs::read_dir(&self.config.state_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err),
-        };
         let mut records = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !name_str.starts_with("broker-") || !name_str.ends_with(".state") {
-                continue;
-            }
-            let text = fs::read_to_string(entry.path())?;
-            if let Some(rec) = parse_broker_record(&text) {
-                records.push(rec);
-            }
+        for path in self.record_paths()? {
+            let path = path?;
+            let text = fs::read_to_string(&path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("read broker record {}: {e}", path.display()),
+                )
+            })?;
+            records.push(self.decode_record(&path, &text)?);
         }
         records.sort_by_key(|r| r.job_id);
         Ok(records)
+    }
+
+    fn record_paths(&self) -> io::Result<impl Iterator<Item = io::Result<PathBuf>>> {
+        let entries = match fs::read_dir(&self.config.state_dir) {
+            Ok(entries) => Some(entries),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && fs::symlink_metadata(&self.config.state_dir)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(entries.into_iter().flatten().filter_map(|entry| {
+            entry
+                .map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.as_encoded_bytes();
+                    (name.starts_with(b"broker-") && name.ends_with(b".state"))
+                        .then(|| entry.path())
+                })
+                .transpose()
+        }))
     }
 
     /// Load a single persisted broker record for `job_id`, if present.
     pub fn load_record(&self, job_id: JobId) -> io::Result<Option<PersistedGpuBrokerRecord>> {
         let path = self.record_path(job_id);
         match fs::read_to_string(&path) {
-            Ok(text) => Ok(parse_broker_record(&text)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(text) => self.decode_record(&path, &text).map(Some),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && fs::symlink_metadata(&path)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
             Err(err) => Err(err),
         }
+    }
+
+    fn decode_record(&self, path: &Path, text: &str) -> io::Result<PersistedGpuBrokerRecord> {
+        parse_broker_record(text)
+            .filter(|r| {
+                self.record_path(r.job_id) == path
+                    && !r.cgroup_path.as_os_str().is_empty()
+                    && !r.socket_path.as_os_str().is_empty()
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid broker record {}", path.display()),
+                )
+            })
     }
 
     fn socket_path(&self, job_id: JobId) -> PathBuf {
@@ -1209,9 +1266,13 @@ impl GpuBrokerManager {
             ));
         }
 
+        let pid = record
+            .pid
+            .map(|pid| format!("pid={pid}\n"))
+            .unwrap_or_default();
         let payload = format!(
-            "{BROKER_RECORD_HEADER}\njob_id={}:{}\npid={}\ncgroup_path={cgroup_str}\nsocket_path={socket_str}\n",
-            record.job_id.shard, record.job_id.sequence, record.pid
+            "{BROKER_RECORD_HEADER}\njob_id={}\n{pid}cgroup_path={cgroup_str}\nsocket_path={socket_str}\n",
+            record.job_id
         );
 
         let final_path = self.record_path(record.job_id);
@@ -1248,8 +1309,38 @@ impl crate::hooks::GpuBrokerCleaner for GpuBrokerManager {
     }
 }
 
+fn collect_scan_errors<T>(
+    entries: io::Result<impl Iterator<Item = io::Result<T>>>,
+    errors: &mut Vec<String>,
+    mut visit: impl FnMut(T) -> io::Result<()>,
+) {
+    match entries {
+        Ok(entries) => {
+            for entry in entries {
+                if let Err(err) = entry.and_then(&mut visit) {
+                    errors.push(err.to_string());
+                }
+            }
+        }
+        Err(err) => errors.push(err.to_string()),
+    }
+}
+
+fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 fn cgroup_name_for_job(job_id: JobId) -> String {
     format!("gpuio-{}-{}", job_id.shard, job_id.sequence)
+}
+
+fn job_for_name(name: &str, prefix: &str) -> Option<JobId> {
+    let (shard, sequence) = name.strip_prefix(prefix)?.split_once('-')?;
+    let job = JobId::new(shard.parse().ok()?, sequence.parse().ok()?);
+    (name == format!("{prefix}{}-{}", job.shard, job.sequence)).then_some(job)
 }
 
 fn parse_broker_record(text: &str) -> Option<PersistedGpuBrokerRecord> {
@@ -1258,10 +1349,15 @@ fn parse_broker_record(text: &str) -> Option<PersistedGpuBrokerRecord> {
         return None;
     }
     let job_raw = lines.next()?.strip_prefix("job_id=")?;
-    let (shard_s, seq_s) = job_raw.split_once(':')?;
-    let job_id = JobId::new(shard_s.parse().ok()?, seq_s.parse().ok()?);
-    let pid = lines.next()?.strip_prefix("pid=")?.parse().ok()?;
-    let cgroup_path = PathBuf::from(lines.next()?.strip_prefix("cgroup_path=")?);
+    let job_id = job_raw.parse::<JobId>().ok()?;
+    let mut line = lines.next()?;
+    let pid = if let Some(raw) = line.strip_prefix("pid=") {
+        line = lines.next()?;
+        Some(raw.parse().ok()?)
+    } else {
+        None
+    };
+    let cgroup_path = PathBuf::from(line.strip_prefix("cgroup_path=")?);
     let socket_path = PathBuf::from(lines.next()?.strip_prefix("socket_path=")?);
     if lines.next().is_some() {
         return None;
@@ -1426,7 +1522,7 @@ mod tests {
         assert!(spec.contains("guest-pci=0000:00:04.0"), "{spec}");
         assert!(spec.contains("mig=2:1"), "{spec}");
 
-        let flags = WardenGpuFlags {
+        let warden_flags = WardenGpuFlags {
             broker_socket: PathBuf::from("/run/rvisor/gpuio.sock"),
             nvidia_driver: Some("580.196.11".into()),
             nvidia_gpus: vec![spec],
@@ -1434,7 +1530,7 @@ mod tests {
             nvidia_driver_layer: Some(PathBuf::from("/var/lib/rvisor/nvidia-580")),
             dxg_adapters: Vec::new(),
         };
-        let args = flags.to_args();
+        let args = warden_flags.to_args();
         assert!(
             args.windows(2)
                 .any(|w| w[0] == "--nvidia-driver-layer" && w[1] == "/var/lib/rvisor/nvidia-580"),

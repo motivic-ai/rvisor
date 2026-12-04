@@ -7,22 +7,29 @@
 
 use std::time::Duration;
 
+use rvisor_protocol::JobId;
+
 use super::error::WardenDataError;
 
 /// Binary IPC magic for worker-local data rings (`"RVDR"`).
 pub const WORKER_DATA_MAGIC: [u8; 4] = *b"RVDR";
 
 /// Current `RVDR` wire protocol version.
-pub const WORKER_DATA_PROTO_VERSION: u16 = 1;
+pub const WORKER_DATA_PROTO_VERSION: u16 = 3;
 
-/// Oldest `RVDR` wire protocol version supported (`N` / `N-1`).
-pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 1;
+/// Oldest `RVDR` wire protocol version supported.
+pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 3;
 
 /// Fixed byte length of the `RVDR` frame header.
 pub const RVDR_HEADER_LEN: usize = 20;
 
-/// Default adaptive busy-spin count on warden-side attached rings.
+/// Default adaptive busy-spin count on warden-side attached rings (legacy count fallback;
+/// Unix-connected clients apply [`DEFAULT_WARDEN_SPIN_BUDGET`]).
 pub const DEFAULT_WARDEN_SPIN_ITERS: u32 = 1024;
+
+/// Default time-bounded pre-sleep spin budget on warden-side attached rings (20 µs, matching the
+/// worker relay and pager client, portable across x86_64/ARM64 `PAUSE`/`YIELD` speeds).
+pub const DEFAULT_WARDEN_SPIN_BUDGET: Duration = Duration::from_micros(20);
 
 /// Hard cap on item count in a single decoded batch (guards against malicious peers).
 pub const MAX_BATCH_ITEMS: usize = 65_536;
@@ -44,6 +51,7 @@ pub const STATUS_UNAUTHORIZED: u16 = 7;
 pub const STATUS_UPSTREAM_UNAVAILABLE: u16 = 8;
 pub const STATUS_MESSAGE_TOO_LARGE: u16 = 9;
 pub const STATUS_INTERNAL: u16 = 10;
+pub const STATUS_OUTCOME_UNKNOWN: u16 = 11;
 
 /// Convert a [`Duration`] to milliseconds, rounding any non-zero sub-millisecond remainder UP so
 /// non-zero durations (`> 0`) never silently truncate to `0 ms`.
@@ -279,6 +287,14 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
+    pub fn get_job_id(&mut self) -> Result<JobId, WardenDataError> {
+        let b = self.take(JobId::WIRE_LEN)?;
+        Ok(JobId::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+        ]))
+    }
+
+    #[inline]
     pub fn get_str(&mut self, max_len: usize) -> Result<&'a str, WardenDataError> {
         let len = self.get_u32()? as usize;
         if len > max_len {
@@ -382,8 +398,13 @@ pub fn encode_hello_into(
     req_id: u64,
     min_version: u16,
     max_version: u16,
-    sandbox_id: u64,
+    job_id: JobId,
 ) -> Result<(), WardenDataError> {
+    if job_id.is_zero() {
+        return Err(WardenDataError::InvalidRequest(
+            "Hello job_id must not be zero".into(),
+        ));
+    }
     begin_frame(
         out,
         WORKER_DATA_PROTO_VERSION,
@@ -393,7 +414,7 @@ pub fn encode_hello_into(
     );
     out.extend_from_slice(&min_version.to_le_bytes());
     out.extend_from_slice(&max_version.to_le_bytes());
-    out.extend_from_slice(&sandbox_id.to_le_bytes());
+    out.extend_from_slice(&job_id.to_le_bytes());
     finish_frame(out)
 }
 
@@ -458,18 +479,21 @@ pub fn encode_ring_append_batch_into<B: AsRef<[u8]>>(
     finish_frame(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_ring_fetch_into(
     out: &mut Vec<u8>,
     version: u16,
     req_id: u64,
     ring_id: u64,
     reader_id: u64,
+    from_seq: u64,
     max_items: u32,
     max_bytes: u32,
 ) -> Result<(), WardenDataError> {
     begin_frame(out, version, MSG_KIND_REQUEST, OP_RING_FETCH, req_id);
     out.extend_from_slice(&ring_id.to_le_bytes());
     out.extend_from_slice(&reader_id.to_le_bytes());
+    out.extend_from_slice(&from_seq.to_le_bytes());
     out.extend_from_slice(&max_items.to_le_bytes());
     out.extend_from_slice(&max_bytes.to_le_bytes());
     finish_frame(out)
@@ -634,7 +658,12 @@ pub fn decode_error_body(body: &[u8]) -> Result<WardenDataError, WardenDataError
     let code = r.get_u16()?;
     let message = r.get_str(MAX_NAME_LEN)?.to_owned();
     r.expect_eof()?;
-    Ok(WardenDataError::from_remote(code, message))
+    match WardenDataError::from_remote(code, message) {
+        WardenDataError::RemoteError { .. } => Err(WardenDataError::Protocol(format!(
+            "undefined RVDR error code {code}"
+        ))),
+        error => Ok(error),
+    }
 }
 
 /// Helper for decoding an `OP_RING_LAGGED` response body into [`WardenDataError::RingLagged`].

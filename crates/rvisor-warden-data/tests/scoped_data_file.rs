@@ -180,7 +180,7 @@ fn encode_create_req(kind: ObjectKind, ns: &str, name: &str, session_id: u64) ->
 fn encode_frame_u16(opcode: u16, stream_id: u64, payload: &[u8]) -> Vec<u8> {
     let hdr = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode,
         status: 0,
@@ -380,7 +380,7 @@ fn scoped_file_isolates_tenants_and_allows_own_namespace_sessions_and_preauthori
     // Allowed: reading the pre-authorized pool queue without CreateOrOpenObject!
     let mut qstats = BinWriter::new();
     qstats.write_u64(pool_queue);
-    let (hdr, _) = env.call_raw(fd, Opcode::QueueStatsV2, 8, qstats.as_slice());
+    let (hdr, _) = env.call_raw(fd, Opcode::QueueStats, 8, qstats.as_slice());
     assert_eq!(hdr.status, StatusCode::Ok as u16);
 
     // Allowed: a second open fd on the same DataFile shares the sandbox's allowed_objects!

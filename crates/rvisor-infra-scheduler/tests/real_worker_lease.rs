@@ -191,6 +191,7 @@ impl Stack {
             argv: vec!["spinloop".into()],
             env: Vec::new(),
             tty: false,
+            options: Default::default(),
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("store spec");
 
@@ -266,6 +267,10 @@ impl Stack {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         let job = self
             .log

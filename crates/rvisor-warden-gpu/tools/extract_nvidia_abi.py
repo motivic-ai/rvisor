@@ -47,6 +47,7 @@ TARGET_TRIPLES = [
 RELEASE_TAGS: List[str] = [
     "550.54.15",  # R550 baseline
     "570.133.07",  # R570 CUDA checkpoint Driver API
+    "580.178.04",  # R580.178 earlier R580 release (pre-BUS_GET_PCI_INFO_V2)
     "580.196.11",  # R580 GPU migration
     "595.112.13",  # R595 ARM64 checkpoint
     "615.78.08",  # R615 Custom Storage
@@ -62,6 +63,7 @@ VERSION_TREE: List[Tuple[str, Optional[str], str, str]] = [
     ("570.133.07", "550.54.15", "Supported", "570.133.07"),
     ("570.172.08", "570.133.07", "Unqualified", "570.133.07"),
     ("580.196.11", "570.133.07", "Supported", "580.196.11"),
+    ("580.178.04", "580.196.11", "Supported", "580.178.04"),
     ("595.112.13", "580.196.11", "Supported", "595.112.13"),
     ("615.78.08", "595.112.13", "Supported", "615.78.08"),
     ("615.71.09", "615.78.08", "Supported", "615.78.08"),
@@ -2773,13 +2775,34 @@ def gen_versions_rs(tags: List[str], extracted: Dict[str, Dict[str, Any]]) -> st
         "pub enum AbiProfile {",
     ]
 
+    # Assign deterministic UpperCamelCase variant names. The highest-version tag
+    # in each major branch keeps `R{maj}`; earlier tags in the same major branch
+    # get `R{maj}Dot{minor}` (or `R{maj}Dot{minor}Dot{patch}` if minor also collides).
+    latest_for_major: Dict[str, str] = {}
+    minor_counts: Dict[Tuple[str, str], int] = {}
+    for t in tags:
+        maj, minor, _ = t.split(".")
+        ver_key = tuple(int(p) for p in t.split("."))
+        prev = latest_for_major.get(maj)
+        if prev is None or ver_key > tuple(int(p) for p in prev.split(".")):
+            latest_for_major[maj] = t
+        minor_counts[(maj, minor)] = minor_counts.get((maj, minor), 0) + 1
+
     profile_names: Dict[str, str] = {}
     for t in tags:
-        maj = t.split(".")[0]
-        pname = f"R{maj}"
+        maj, minor, patch = t.split(".")
+        if latest_for_major[maj] == t:
+            pname = f"R{maj}"
+        elif minor_counts[(maj, minor)] == 1:
+            pname = f"R{maj}Dot{minor}"
+        else:
+            pname = f"R{maj}Dot{minor}Dot{patch}"
         profile_names[t] = pname
         lines.append(f"    /// Profile extracted from NVIDIA open-gpu-kernel-modules tag `{t}`.")
         lines.append(f"    {pname},")
+    assert len(set(profile_names.values())) == len(tags), (
+        f"duplicate AbiProfile variant names: {profile_names}"
+    )
     lines.extend(["}", ""])
 
     # StaticIndex definition (crate-private; DriverAbi is the sole safe public facade)

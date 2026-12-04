@@ -3,13 +3,15 @@
 //! End-to-end HTTP integration tests for canonical `#794` scheduling constraints
 //! (`rvisor_protocol::constraints::JobSchedulingConstraints`) on `POST /v1/sandboxes`.
 
+use rvisor_blob::{BlobStore, ColdBootSpec, MemoryStore};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::Duration;
 
-use rvisor_infra_api::{ApiBackend, ApiConfig, ApiServer};
+use rvisor_infra_api::{ApiBackend, ApiConfig, ApiServer, SpecStore};
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::{JobId, LeaderTerm};
+use rvisor_protocol::{JobId, JobRuntime, LeaderTerm};
 
 fn start_server(log: &SharedShardLog) -> ApiServer {
     let config = ApiConfig::new(
@@ -20,13 +22,17 @@ fn start_server(log: &SharedShardLog) -> ApiServer {
 }
 
 fn post_json(addr: SocketAddr, body: &str) -> (u16, String) {
+    post(addr, "application/json", body)
+}
+
+fn post(addr: SocketAddr, content_type: &str, body: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to API");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set read timeout");
     let req = format!(
         "POST /v1/sandboxes HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).expect("write request");
@@ -47,25 +53,38 @@ fn post_json(addr: SocketAddr, body: &str) -> (u16, String) {
 
 fn job_id_of(body: &str) -> JobId {
     let start = body.find(r#""job_id":""#).expect("job_id in body") + 10;
-    let (shard, seq) = body[start..]
+    body[start..]
         .split_once('"')
         .expect("closing quote")
         .0
-        .split_once(':')
-        .expect("shard:seq");
-    JobId::new(
-        shard.parse().expect("shard"),
-        seq.parse().expect("sequence"),
-    )
+        .parse::<JobId>()
+        .expect("job id text")
 }
 
 #[test]
 fn full_scheduling_constraints_payload_succeeds_and_logs_resources() {
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
-    let api = start_server(&log);
+    let blobs = Arc::new(MemoryStore::new());
+    let (image, _) = blobs.put_data(b"image").unwrap();
+    let specs = SpecStore::new(blobs.clone())
+        .with_image_alias("test", image)
+        .unwrap();
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_spec_store(specs),
+    )
+    .unwrap();
     let addr = api.local_addr();
 
     let payload = r#"{
+        "runtime": "rvisor",
+        "image": "test",
+        "tty": true,
+        "max_pids": 100,
+        "unknown_field": true,
         "arch": "x86_64",
         "os": "linux",
         "cpu_caps": ["avx2", "avx512f"],
@@ -86,6 +105,17 @@ fn full_scheduling_constraints_payload_succeeds_and_logs_resources() {
         .query_job(jid)
         .create_request
         .expect("logged create request");
+    let (spec, _) = blobs
+        .put_cold_boot_spec(&ColdBootSpec {
+            image,
+            argv: vec![],
+            env: vec![],
+            tty: true,
+            options: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(rec.runtime, JobRuntime::Rvisor);
+    assert_eq!(rec.spec_digest, spec.digest);
     assert_eq!(rec.cpu_millis, 250);
     assert_eq!(rec.memory_mib, 256);
     assert!(!rec.flags.is_sensitive());
@@ -173,14 +203,98 @@ fn invalid_constraints_and_legacy_conflicts_return_400() {
 }
 
 #[test]
-fn rustvm_runtime_returns_501_and_unknown_runtime_returns_400() {
+fn vivid_accepts_constraints_while_rustvm_and_unknown_runtimes_are_refused() {
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let api = start_server(&log);
     let addr = api.local_addr();
 
     let (status, body) = post_json(addr, r#"{"runtime":"rustvm"}"#);
     assert_eq!(status, 501, "body={body}");
-    assert!(body.contains("unsupported_runtime"), "body={body}");
+    assert!(
+        body.contains("unsupported_runtime") && body.contains("rustvm"),
+        "{body}"
+    );
+
+    for (cpu, ram) in [
+        ("1.5", "768"),
+        (r#"{"requested":1.5}"#, r#"{"requested":768}"#),
+        (
+            r#"{"requested":1.5,"limit":null}"#,
+            r#"{"requested":768,"unused":null}"#,
+        ),
+    ] {
+        for (ct, payload) in [
+            (
+                "application/json",
+                format!(r#"{{"runtime":"vivid","vcpus":{cpu},"ram_mib":{ram},"sensitive":true}}"#),
+            ),
+            (
+                "text/plain",
+                format!("runtime=vivid\nvcpus={cpu}\nram_mib={ram}\nsensitive=true"),
+            ),
+        ] {
+            let (status, body) = post(addr, ct, &payload);
+            assert_eq!(status, 201, "{payload}: {body}");
+            let record = log.query_job(job_id_of(&body)).create_request.unwrap();
+            assert_eq!(record.runtime, JobRuntime::Vivid);
+            assert_eq!(record.cpu_millis, 1500);
+            assert_eq!(record.memory_mib, 768);
+            assert!(record.flags.is_sensitive());
+        }
+    }
+    let count = log.list_jobs().len();
+    for (field, requested) in [("vcpus", "1.5"), ("ram_mib", "768")] {
+        for (member, value) in [
+            (
+                "limit",
+                format!(r#"{{"requested":{requested},"limit":{requested}}}"#),
+            ),
+            ("limit", format!(r#"{{"limit":{requested}}}"#)),
+            (
+                "unknown",
+                format!(r#"{{"requested":{requested},"unknown":0}}"#),
+            ),
+        ] {
+            for (ct, payload) in [
+                (
+                    "application/json",
+                    format!(r#"{{"runtime":"vivid","{field}":{value}}}"#),
+                ),
+                ("text/plain", format!("runtime=vivid\n{field}={value}")),
+            ] {
+                let (status, body) = post(addr, ct, &payload);
+                assert_eq!(status, 400, "{payload}: {body}");
+                assert!(
+                    body.contains("invalid_request")
+                        && body.contains(&format!("`{field}.{member}`")),
+                    "{body}"
+                );
+            }
+        }
+    }
+    for (field, legacy, value) in [
+        ("vcpus", "cpu_millis", "2"),
+        ("ram_mib", "memory_mib", "768"),
+    ] {
+        for (ct, payload) in [
+            (
+                "application/json",
+                format!(r#"{{"runtime":"vivid","{field}":{value},"{legacy}":512}}"#),
+            ),
+            (
+                "text/plain",
+                format!("runtime=vivid\n{field}={value}\n{legacy}=512"),
+            ),
+        ] {
+            let (status, body) = post(addr, ct, &payload);
+            assert_eq!(status, 400, "{payload}: {body}");
+            assert!(
+                body.contains("invalid_request") && body.contains(legacy) && body.contains(field),
+                "{body}"
+            );
+        }
+    }
+    assert_eq!(log.list_jobs().len(), count);
 
     let (status, body) = post_json(addr, r#"{"runtime":"unknown-rt"}"#);
     assert_eq!(status, 400, "body={body}");

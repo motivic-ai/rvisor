@@ -40,6 +40,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_platform::{BackingRegistry, LinuxHost};
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{TaskHandleSet, TaskTables};
+use rvisor_protocol::JobId;
 use rvisor_warden_data::{
     DATA_FILE_DIR, DATA_FILE_PATH, DataFile, DataScope, DataSessionSnapshot, DeadlineBreachEvent,
     FencingToken, HeldLeaseRecord, LeaseGuardian, LeaseKind, LocalLeaseStatus, RestoreMode,
@@ -296,7 +297,7 @@ impl Drop for VfsEnv {
 fn encode_frame_u16(opcode: u16, stream_id: u64, payload: &[u8]) -> Vec<u8> {
     let hdr = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode,
         status: 0,
@@ -483,7 +484,7 @@ fn clone_strips_fencing_token_and_unacked_queue_claim_while_preserving_ring_curs
 
     // 2. Capture & serialize DataSessionSnapshot.
     let snap = DataSessionSnapshot::capture(
-        100,
+        JobId::new(0, 100),
         vec![SnapshotRingCursor {
             ring_name: "events-ring".into(),
             reader_id: 1,
@@ -501,10 +502,10 @@ fn clone_strips_fencing_token_and_unacked_queue_claim_while_preserving_ring_curs
 
     // 3. Clone restores via restore_clone into a fresh LeaseGuardian.
     let clone_guardian = LeaseGuardian::new();
-    let restored = decoded.restore_clone(200, &clone_guardian);
+    let restored = decoded.restore_clone(JobId::new(0, 200), &clone_guardian);
 
     assert_eq!(restored.mode, RestoreMode::Clone);
-    assert_eq!(restored.sandbox_id, 200);
+    assert_eq!(restored.job_id, JobId::new(0, 200));
     // ZERO leases and ZERO unacked queue claims inherited!
     assert!(restored.leases_requiring_verification.is_empty());
     assert!(restored.in_flight_claims.is_empty());
@@ -893,7 +894,8 @@ fn warden_handover_preserves_active_lock_within_ttl_and_continues_monotonic_guar
         .unwrap();
 
     // 2. Old warden captures snapshot for handover.
-    let snap = DataSessionSnapshot::capture(42, Vec::new(), &parent_guardian, Vec::new());
+    let snap =
+        DataSessionSnapshot::capture(JobId::new(0, 42), Vec::new(), &parent_guardian, Vec::new());
     let wire = snap.encode().unwrap();
     let decoded = DataSessionSnapshot::decode(&wire).unwrap();
 
@@ -1011,7 +1013,8 @@ fn warden_handover_rejects_expired_lock_without_resurrection() {
         ))
         .unwrap();
 
-    let snap = DataSessionSnapshot::capture(99, Vec::new(), &parent_guardian, Vec::new());
+    let snap =
+        DataSessionSnapshot::capture(JobId::new(0, 99), Vec::new(), &parent_guardian, Vec::new());
     let decoded = DataSessionSnapshot::decode(&snap.encode().unwrap()).unwrap();
 
     // --- Subcase B1: Wall-clock handover exceeded wall_deadline_ms - safety_margin_ms ---

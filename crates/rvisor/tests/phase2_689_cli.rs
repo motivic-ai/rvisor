@@ -149,11 +149,11 @@ fn handle_conn(mut stream: TcpStream, requests: &Arc<Mutex<Vec<CapturedRequest>>
         ),
         ("POST", "/v1/sandboxes") => (
             "201 Created",
-            r#"{"job_id":"0:42","state":"running","tier":"on-demand","runtime":"rvisor"}"#.to_owned(),
+            r#"{"job_id":"job-000000000000001a","state":"running","tier":"on-demand","runtime":"rvisor"}"#.to_owned(),
         ),
-        ("POST", "/v1/sandboxes/0:42/attach-ticket") => (
+        ("POST", "/v1/sandboxes/job-000000000000001a/attach-ticket") => (
             "200 OK",
-            r#"{"ticket":"ed25519.mock.ticket","target_addr":"127.0.0.1:7443","target_kind":"worker","session_id":"0123456789abcdef0123456789abcdef","expires_at_unix_ms":1900000000000,"fallback_attach_url":"/v1/sandboxes/0:42/attach"}"#.to_owned(),
+            r#"{"ticket":"ed25519.mock.ticket","target_addr":"127.0.0.1:7443","target_kind":"worker","session_id":"0123456789abcdef0123456789abcdef","expires_at_unix_ms":1900000000000,"fallback_attach_url":"/v1/sandboxes/job-000000000000001a/attach"}"#.to_owned(),
         ),
         _ => (
             "404 Not Found",
@@ -440,7 +440,7 @@ fn cli_sandbox_attach_ticket_json_and_human() {
             &url,
             "sandbox",
             "attach-ticket",
-            "0:42",
+            "job-000000000000001a",
             "--kind",
             "exec",
             "--offset",
@@ -459,7 +459,10 @@ fn cli_sandbox_attach_ticket_json_and_human() {
 
     let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).expect("valid JSON");
     let obj = val.as_object().unwrap();
-    assert_eq!(obj.get("job_id").and_then(JsonValue::as_str), Some("0:42"));
+    assert_eq!(
+        obj.get("job_id").and_then(JsonValue::as_str),
+        Some("job-000000000000001a")
+    );
     assert_eq!(
         obj.get("ticket").and_then(JsonValue::as_str),
         Some("ed25519.mock.ticket")
@@ -482,13 +485,16 @@ fn cli_sandbox_attach_ticket_json_and_human() {
     );
     assert_eq!(
         obj.get("fallback_attach_url").and_then(JsonValue::as_str),
-        Some("/v1/sandboxes/0:42/attach")
+        Some("/v1/sandboxes/job-000000000000001a/attach")
     );
 
     let reqs = srv.take_requests();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].method, "POST");
-    assert_eq!(reqs[0].path, "/v1/sandboxes/0:42/attach-ticket");
+    assert_eq!(
+        reqs[0].path,
+        "/v1/sandboxes/job-000000000000001a/attach-ticket"
+    );
     let req_wire = parse_json(&reqs[0].body).expect("valid request JSON");
     let req_obj = req_wire.as_object().unwrap();
     assert_eq!(
@@ -503,13 +509,21 @@ fn cli_sandbox_attach_ticket_json_and_human() {
 
     // Human-readable output
     let out_human = Command::new(rvisor_bin())
-        .args(["--url", &url, "sandbox", "attach-ticket", "0:42"])
+        .args([
+            "--url",
+            &url,
+            "sandbox",
+            "attach-ticket",
+            "job-000000000000001a",
+        ])
         .output()
         .expect("run attach-ticket human");
     assert!(out_human.status.success());
     let stdout_human = String::from_utf8_lossy(&out_human.stdout);
-    assert!(stdout_human.contains("job_id: 0:42"));
+    assert!(stdout_human.contains("job_id: job-000000000000001a"));
     assert!(stdout_human.contains("target_addr: 127.0.0.1:7443"));
-    assert!(stdout_human.contains("fallback_attach_url: /v1/sandboxes/0:42/attach"));
+    assert!(
+        stdout_human.contains("fallback_attach_url: /v1/sandboxes/job-000000000000001a/attach")
+    );
     assert!(stdout_human.contains("ticket: ed25519.mock.ticket"));
 }

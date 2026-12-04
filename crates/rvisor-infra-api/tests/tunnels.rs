@@ -126,11 +126,7 @@ fn extract_json_u64(body: &str, key: &str) -> Option<u64> {
 }
 
 fn parse_job_id_str(s: &str) -> JobId {
-    let (sh, seq) = s.split_once(':').expect("job_id shard:seq");
-    JobId {
-        shard: sh.parse().unwrap(),
-        sequence: seq.parse().unwrap(),
-    }
+    s.parse::<JobId>().expect("job_id")
 }
 
 struct TestCluster {
@@ -217,7 +213,15 @@ fn create_sandbox(addr: SocketAddr, auth: &str, req_byte: u8) -> (String, JobId)
 fn place_job(log: &SharedShardLog, job_id: JobId, attempt: u32, epoch: u64) {
     log.append_placement(
         LeaderTerm(1),
-        PlacementRecord::assigned(job_id, 7, Attempt(attempt), PlacementEpoch(epoch), 0, 0),
+        PlacementRecord::assigned(
+            job_id,
+            7,
+            Attempt(attempt),
+            PlacementEpoch(epoch),
+            0,
+            0,
+            1_700_000_000_000,
+        ),
     )
     .expect("append placement");
 }
@@ -234,6 +238,8 @@ fn exit_job(log: &SharedShardLog, job_id: JobId, attempt: u32, epoch: u64, reaso
             attempt: Attempt(attempt),
             exit_code: 0,
             exited_at_unix_ms: 1_700_000_000_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         },
     )
     .expect("append exit");
@@ -486,10 +492,11 @@ fn tunnel_get_or_create_lookup_headers_and_multi_key_access() {
     assert_eq!(unknown.status, 400, "{}", unknown.body);
 
     // Missing job is 404.
+    let missing_path = format!("/v1/sandboxes/{}/tunnels/8080", JobId::new(0, 9999));
     let missing = http_send(
         addr,
         "PUT",
-        "/v1/sandboxes/0:9999/tunnels/8080",
+        &missing_path,
         &[
             ("Authorization", &c.auth_a1),
             ("Content-Type", "application/json"),
@@ -1638,7 +1645,7 @@ fn watcher_moved_empties_members_and_resume_restores_member() {
     // Resume and place again (live move to new epoch): member comes back with same tunnel_id and token.
     let manifest_bytes = [0xabu8; 32];
     c.log
-        .record_manifest_owner(job_id, manifest_bytes)
+        .record_manifest_owner(job_id, manifest_bytes, 0)
         .expect("record manifest owner");
     let resume_req_id = "63".repeat(16);
     let manifest_digest = "ab".repeat(32);
@@ -2367,4 +2374,48 @@ fn tunnel_token_key_config_validation_and_redaction() {
     )
     .expect("32-byte tunnel_token_key accepted");
     ok.shutdown();
+}
+
+#[test]
+fn vivid_sandbox_cannot_create_tunnel() {
+    let mut c = start_test_api();
+    let addr = c.api.local_addr();
+
+    let create = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &c.auth_a1),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        &format!(
+            r#"{{"request_id":"{}","runtime":"vivid","cpu_millis":500,"memory_mib":256}}"#,
+            "33".repeat(16)
+        ),
+    );
+    assert_eq!(create.status, 201, "create vivid failed: {}", create.body);
+    let id_str = extract_json_str(&create.body, "job_id").expect("job_id");
+
+    let put = http_send(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{id_str}/tunnels/8080"),
+        &[
+            ("Authorization", &c.auth_a1),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        r#"{"auth":"token"}"#,
+    );
+    assert_eq!(put.status, 400, "{}", put.body);
+    assert!(put.body.contains("invalid_request"), "{}", put.body);
+    assert!(
+        put.body.contains("does not support ports, tunnels"),
+        "{}",
+        put.body
+    );
+
+    c.api.shutdown();
 }

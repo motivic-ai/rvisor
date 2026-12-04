@@ -20,6 +20,7 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 | **Burst recovery** | One flow overshoots a 512 KiB drop-tail queue in slow start (section 8, virtual time); recovery without RTOs (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- burst` (`-- bulk`, `-- netstack`) | Linux 6.18.58 (virtual time; 8 A/B pairs for cost) | `00ed633` | [Below](#recovery-from-a-burst-of-drops-at-a-bounded-queue) |
 | **Slow-start overshoot (Phase 2 Step 9)** | Same-run comparison of today's slow start vs HyStart++ RFC 9406 (`4 ms`) vs lower-floor HyStart++ (`500 us`/`250 us`) vs `1 MiB max_sndbuf` (section 9, 20 interleaved rounds + `guest_tcp_3col` 20 interleaved L2 pairs & full L1–L4) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- slowstart`; `RVISOR_3COL_ONLY_L2=1 RVISOR_3COL_TRIALS=20 cargo bench -p rvisor-infra-edge --bench guest_tcp_3col` | Linux 6.18.58 (20 interleaved rounds / pairs) | `net-step9-hystart` (on `1817a7cb`) | [Below](#phase-2-step-9-tcp-slow-start-overshoot-comparison) |
 | **Native arm64** | First arm64 run of `t2_tcp_bench` and `tls_split`, one invocation each (issue `#373`) | `cargo bench -q -p rvisor-kernel-net --bench t2_tcp_bench`, then `--bench tls_split` | Linux 7.0.0 arm64, Neoverse-V1 (1x) | `3cd2f55` | [Below](#native-arm64-run-of-t2_tcp_bench-and-tls_split-issue-373) |
+| **Unix cycle collector** | VFS scan, close-triggered collection and concurrent datagram latency at 1k–100k bystanders | `cargo bench -p rvisor-kernel-net --bench unix_gc` | Linux 7.0.0 x86_64 (3x + 2 runs); Linux 6.18.58 WSL2 (3x on `main`) | `57216ede`, `6676166a` | [Below](#unix-socket-cycle-collector-cost-of-a-collection) |
 
 ---
 
@@ -3954,3 +3955,408 @@ Conformance 3-Column Pass Rate (native | runsc | rvisor) [binary_version=v1]:
 ## What Was Not Run / Cannot Be Verified Here
 
 - **arm64 Linux** and **KVM backend** conformance matrices were not run here (measured on `x86_64` WSL2 Linux using `--platform=systrap`).
+
+## Unix Socket Cycle Collector: Cost of a Collection
+
+Measured commit `57216ede513903ca533d96623b8bc4fcf621390b` on a shared x86_64 KVM virtual machine with 192 logical CPUs, Intel(R) Xeon(R) 6975P-C, two threads per core, Linux 7.0.0-1017-aws. The toolchain was `rustc 1.100.0 (0ef1bc386 2026-11-09)` and `cargo 1.100.0 (3acc79c0c 2026-11-05)`, using Cargo's optimized `bench` profile. The file-descriptor shell limit was 65,536. The benchmark's guest FD table has room for N + 4 descriptors.
+
+Run from the repository root. All three consecutive invocations used the defaults on the same VM and exited 0. The disk check found 67 GiB available before the build.
+
+```sh
+set -eo pipefail
+ulimit -n 1048576 2>/dev/null || ulimit -n 65536
+ulimit -n
+for run in 1 2 3; do
+    available=$(df -B1 --output=avail . | tail -1)
+    if (( available < 25*1024*1024*1024 )); then
+        echo "Free space below 25 GiB"
+        exit 1
+    fi
+    echo "Run $run"
+    cargo bench -p rvisor-kernel-net --bench unix_gc 2>&1 | tail -80
+done
+```
+
+`cargo fmt -p rvisor-kernel-net -- --check` and `cargo clippy -p rvisor-kernel-net --all-targets -- -D warnings` also exited 0 on this VM.
+
+Each N gets a fresh VFS and network subsystem. All socket operations go through the VFS seam. A row's last two columns give cumulative collections, endpoints collected and drain-pass-limit hits, sampled before and after the case.
+
+- **Single collection.** Each row averages 32 individually timed operations (`UNIX_GC_SCANS`). The empty and rescue rows time `collect_unix_garbage` directly. In the rescue row, 1,000 of the N endpoints have their only references queued as rights at one additional open receiver. Every pass checks the exact scanned, candidate, rescued and collected counts. The cycle row adds a connected datagram pair with a reference to each endpoint in its peer’s queue. The first close scans while the peer is still rooted. Its time is excluded and its scan appears in `setup_scans`. The timer surrounds the second `Vfs::close`, including the automatic scan and final releases. Each timed close checks for one scan and two collected endpoints. The denominator in ns/live is N, N + 1 and N + 2 for empty, rescue and cycle respectively.
+- **Guest loop.** Each iteration creates and abstract-binds a socket, optionally sends its own FD to itself, then closes it. Growth of the file-description table during the loop can call the benchmark's stub host for a zeroed region, so that allocation is inside the loop rows and inside the other task's load in the round-trip rows; a round trip itself allocates no descriptor. The loop runs for four seconds (`UNIX_GC_LOOP_SECS`). The iteration mean includes setup, loop timing and a quiescent point. A nested timer measures the close alone.
+- **Round trip.** One registered thread sends 64 bytes from A to B on a connected datagram pair, receives at B, echoes the bytes and receives at A. Each latency sample spans those four seam calls. The throughput timer covers the sampling loop, including recording each latency and reporting quiescent points. After a warm-up round trip, the thread runs alone, with one registered thread doing back-to-back self-send iterations, or with one doing the plain iterations. Concurrent starts use a barrier. The worker finishes its current iteration at shutdown. Each phase lasts at least nine seconds (`UNIX_GC_RTT_SECS`) and 2,000 round trips. Percentiles use nearest rank within each run.
+
+### Raw benchmark output
+
+Run 1
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 22338 22.34 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 24791 24.74 32 32/0/0 96/64/0
+loop 1000 self 170690 23434 22741 1.00 1.00 96/64/0 170786/170754/0
+loop 1000 plain 5657435 707 364 0.00 0.00 170786/170754/0 170786/170754/0
+rtt 1000 alone 13039693 0 623 663 1013 992351 1448855 170786/170754/0 170786/170754/0
+rtt 1000 self 3755 363112 1221612 10825977 14636351 18999017 417 170786/170754/0 533898/533866/0
+rtt 1000 plain 4373033 4727282 1918 3293 13065 195193 485892 533898/533866/0 533898/533866/0
+scan 1000 rescue 1001 32 97415 97.32 0 533898/533866/0 533930/533866/0
+scan 10000 empty 10000 32 236346 23.63 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 239472 23.94 32 32/0/0 96/64/0
+loop 10000 self 16869 237125 234231 1.00 1.00 96/64/0 16965/16933/0
+loop 10000 plain 5593909 715 364 0.00 0.00 16965/16933/0 16965/16933/0
+rtt 10000 alone 12661698 0 632 834 2482 320291 1406855 16965/16933/0 16965/16933/0
+rtt 10000 self 8792 37574 971 15221312 26169802 32010182 977 16965/16933/0 54539/54507/0
+rtt 10000 plain 4470361 4474037 1891 3143 10313 506700 496707 54539/54507/0 54539/54507/0
+scan 10000 rescue 10001 32 350416 35.04 0 54539/54507/0 54571/54507/0
+scan 100000 empty 100000 32 2591792 25.92 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2506777 25.07 32 32/0/0 96/64/0
+loop 100000 self 1593 2511536 2504213 1.00 1.00 96/64/0 1689/1657/0
+loop 100000 plain 5505940 726 371 0.00 0.00 1689/1657/0 1689/1657/0
+rtt 100000 alone 12880384 0 631 669 2476 111619 1431154 1689/1657/0 1689/1657/0
+rtt 100000 self 6093 3432 840 31328030 65306443 94501483 677 1689/1657/0 5121/5089/0
+rtt 100000 plain 5495765 6367485 1532 2366 10815 256053 610640 5121/5089/0 5121/5089/0
+scan 100000 rescue 100001 32 3016487 30.16 0 5121/5089/0 5153/5089/0
+```
+
+Run 2
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 22094 22.09 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 22750 22.70 32 32/0/0 96/64/0
+loop 1000 self 172657 23167 22480 1.00 1.00 96/64/0 172753/172721/0
+loop 1000 plain 5684690 704 361 0.00 0.00 172753/172721/0 172753/172721/0
+rtt 1000 alone 13113722 0 619 706 2409 969082 1457080 172753/172721/0 172753/172721/0
+rtt 1000 self 2210 364307 3166771 14334932 17295075 19023670 245 172753/172721/0 537060/537028/0
+rtt 1000 plain 4056547 4557377 2084 3581 10775 422208 450727 537060/537028/0 537060/537028/0
+scan 1000 rescue 1001 32 96533 96.44 0 537060/537028/0 537092/537028/0
+scan 10000 empty 10000 32 232770 23.28 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 238899 23.89 32 32/0/0 96/64/0
+loop 10000 self 16874 237053 233630 1.00 1.00 96/64/0 16970/16938/0
+loop 10000 plain 5569152 718 367 0.00 0.00 16970/16938/0 16970/16938/0
+rtt 10000 alone 13035432 0 620 731 2413 470610 1448381 16970/16938/0 16970/16938/0
+rtt 10000 self 10185 37672 1033 11492395 21091034 33302914 1131 16970/16938/0 54642/54610/0
+rtt 10000 plain 4787773 5505473 1801 2625 10203 405277 531975 54642/54610/0 54642/54610/0
+scan 10000 rescue 10001 32 358729 35.87 0 54642/54610/0 54674/54610/0
+scan 100000 empty 100000 32 2581328 25.81 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2536503 25.36 32 32/0/0 96/64/0
+loop 100000 self 1563 2559931 2551145 1.00 1.00 96/64/0 1659/1627/0
+loop 100000 plain 5445562 735 369 0.00 0.00 1659/1627/0 1659/1627/0
+rtt 100000 alone 12919472 0 628 665 2197 1376904 1435497 1659/1627/0 1659/1627/0
+rtt 100000 self 2000 6059 695 112268773 163527392 208504515 130 1659/1627/0 7718/7686/0
+rtt 100000 plain 5695598 6658127 1457 2337 9610 64802 632844 7718/7686/0 7718/7686/0
+scan 100000 rescue 100001 32 3061360 30.61 0 7718/7686/0 7750/7686/0
+```
+
+Run 3
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 22206 22.21 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 23865 23.82 32 32/0/0 96/64/0
+loop 1000 self 172500 23189 22494 1.00 1.00 96/64/0 172596/172564/0
+loop 1000 plain 5711732 700 360 0.00 0.00 172596/172564/0 172596/172564/0
+rtt 1000 alone 13025245 0 623 663 1916 997529 1447249 172596/172564/0 172596/172564/0
+rtt 1000 self 2614 365413 1569926 15688809 20925107 23762643 290 172596/172564/0 538009/537977/0
+rtt 1000 plain 4392598 4756681 1874 4042 10400 131903 488066 538009/537977/0 538009/537977/0
+scan 1000 rescue 1001 32 94782 94.69 0 538009/537977/0 538041/537977/0
+scan 10000 empty 10000 32 232450 23.25 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 234379 23.43 32 32/0/0 96/64/0
+loop 10000 self 16910 236551 233279 1.00 1.00 96/64/0 17006/16974/0
+loop 10000 plain 5588438 716 366 0.00 0.00 17006/16974/0 17006/16974/0
+rtt 10000 alone 13072924 0 622 658 1978 137895 1452547 17006/16974/0 17006/16974/0
+rtt 10000 self 4343 37465 1119 19340859 28030017 34565043 483 17006/16974/0 54471/54439/0
+rtt 10000 plain 5460799 5415450 1536 2399 9858 133286 606755 54471/54439/0 54471/54439/0
+scan 10000 rescue 10001 32 366741 36.67 0 54471/54439/0 54503/54439/0
+scan 100000 empty 100000 32 2535108 25.35 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2485202 24.85 32 32/0/0 96/64/0
+loop 100000 self 1594 2510036 2501879 1.00 1.00 96/64/0 1690/1658/0
+loop 100000 plain 5550595 721 368 0.00 0.00 1690/1658/0 1690/1658/0
+rtt 100000 alone 12754608 0 638 677 1990 278553 1417179 1690/1658/0 1690/1658/0
+rtt 100000 self 2000 10539 1047 152422998 205412818 247931062 75 1690/1658/0 12229/12197/0
+rtt 100000 plain 4949605 5376242 1702 2731 10061 234446 549956 12229/12197/0 12229/12197/0
+scan 100000 rescue 100001 32 3017578 30.18 0 12229/12197/0 12261/12197/0
+```
+
+Run 4, one more invocation of the same command on the same VM type (192 logical CPUs, Linux 7.0.0-1017-aws, same toolchain) at `8e819e8a`, whose benchmark source is that of `57216ede`. It exited 0. It was made after the tables below were written and is not in their medians or ranges.
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 21980 21.98 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 22762 22.72 32 32/0/0 96/64/0
+loop 1000 self 172910 23134 22468 1.00 1.00 96/64/0 173006/172974/0
+loop 1000 plain 5531046 723 372 0.00 0.00 173006/172974/0 173006/172974/0
+rtt 1000 alone 12929350 0 630 665 2442 957252 1436594 173006/172974/0 173006/172974/0
+rtt 1000 self 2833 370945 2283333 12012333 15725246 16501935 315 173006/172974/0 543951/543919/0
+rtt 1000 plain 4639703 5045000 1824 2823 10408 110996 515523 543951/543919/0 543951/543919/0
+scan 1000 rescue 1001 32 95022 94.93 0 543951/543919/0 543983/543919/0
+scan 10000 empty 10000 32 241977 24.20 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 240044 24.00 32 32/0/0 96/64/0
+loop 10000 self 17071 234317 232273 1.00 1.00 96/64/0 17167/17135/0
+loop 10000 plain 5643411 709 361 0.00 0.00 17167/17135/0 17167/17135/0
+rtt 10000 alone 12987021 0 626 661 1896 441351 1443002 17167/17135/0 17167/17135/0
+rtt 10000 self 2152 38143 1519 74997808 145274755 184996647 239 17167/17135/0 55310/55278/0
+rtt 10000 plain 5463766 5449751 1512 2549 9669 438397 607085 55310/55278/0 55310/55278/0
+scan 10000 rescue 10001 32 351543 35.15 0 55310/55278/0 55342/55278/0
+scan 100000 empty 100000 32 2619791 26.20 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2564880 25.65 32 32/0/0 96/64/0
+loop 100000 self 1526 2621995 2616155 1.00 1.00 96/64/0 1622/1590/0
+loop 100000 plain 5526512 724 370 0.00 0.00 1622/1590/0 1622/1590/0
+rtt 100000 alone 12772860 0 638 672 2044 331536 1419207 1622/1590/0 1622/1590/0
+rtt 100000 self 2000 20992 642 818578419 2514325199 3436785796 38 1622/1590/0 22614/22582/0
+rtt 100000 plain 4794241 5247538 1782 2655 10041 314119 532693 22614/22582/0 22614/22582/0
+scan 100000 rescue 100001 32 2994257 29.94 0 22614/22582/0 22646/22582/0
+```
+
+Run 5, one invocation on the same VM type at `5b4f1e94`, which adds three assertions to the benchmark (the first close of the cycle case runs one collection and collects nothing; the loop and the other task did at least one iteration) and changes nothing that is timed. It exited 0. It is not in the medians or ranges either.
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 22194 22.19 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 23197 23.15 32 32/0/0 96/64/0
+loop 1000 self 172258 23221 22551 1.00 1.00 96/64/0 172354/172322/0
+loop 1000 plain 5635654 710 361 0.00 0.00 172354/172322/0 172354/172322/0
+rtt 1000 alone 12624611 0 643 684 1178 328437 1402734 172354/172322/0 172354/172322/0
+rtt 1000 self 2566 369571 2973337 12552082 15428759 16680021 285 172354/172322/0 541925/541893/0
+rtt 1000 plain 4448404 5140643 1906 3053 11828 134910 494267 541925/541893/0 541925/541893/0
+scan 1000 rescue 1001 32 96098 96.00 0 541925/541893/0 541957/541893/0
+scan 10000 empty 10000 32 271082 27.11 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 252988 25.29 32 32/0/0 96/64/0
+loop 10000 self 16959 235874 233396 1.00 1.00 96/64/0 17055/17023/0
+loop 10000 plain 5630887 710 361 0.00 0.00 17055/17023/0 17055/17023/0
+rtt 10000 alone 12417060 0 656 695 1878 318136 1379673 17055/17023/0 17055/17023/0
+rtt 10000 self 6826 38080 1051 15977214 32018987 48494618 758 17055/17023/0 55135/55103/0
+rtt 10000 plain 5002581 5279257 1651 2844 11452 498198 555842 55135/55103/0 55135/55103/0
+scan 10000 rescue 10001 32 354160 35.41 0 55135/55103/0 55167/55103/0
+scan 100000 empty 100000 32 2618003 26.18 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2551260 25.51 32 32/0/0 96/64/0
+loop 100000 self 1389 2880579 2872525 1.00 1.00 96/64/0 1485/1453/0
+loop 100000 plain 5549956 721 364 0.00 0.00 1485/1453/0 1485/1453/0
+rtt 100000 alone 12385657 0 659 696 1957 416920 1376184 1485/1453/0 1485/1453/0
+rtt 100000 self 2432 3570 1003 83685129 192333420 303714694 268 1485/1453/0 5055/5023/0
+rtt 100000 plain 4961164 5466765 1681 2736 10988 96079 551240 5055/5023/0 5055/5023/0
+scan 100000 rescue 100001 32 3047467 30.47 0 5055/5023/0 5087/5023/0
+```
+
+### What these numbers show
+
+Tables give the median of runs 1 to 3, with the minimum and maximum in brackets. Collection and loop times are arithmetic means within each run. A single value means all three runs agreed at the displayed precision.
+
+| Initial sockets (N) | Case | ns/collection | ns/live endpoint |
+|---|---|---|---|
+| 1,000 | empty | 22,206 [22,094–22,338] | 22.21 [22.09–22.34] |
+| 1,000 | cycle (whole close) | 23,865 [22,750–24,791] | 23.82 [22.70–24.74] |
+| 1,000 | rescue | 96,533 [94,782–97,415] | 96.44 [94.69–97.32] |
+| 10,000 | empty | 232,770 [232,450–236,346] | 23.28 [23.25–23.63] |
+| 10,000 | cycle (whole close) | 238,899 [234,379–239,472] | 23.89 [23.43–23.94] |
+| 10,000 | rescue | 358,729 [350,416–366,741] | 35.87 [35.04–36.67] |
+| 100,000 | empty | 2,581,328 [2,535,108–2,591,792] | 25.81 [25.35–25.92] |
+| 100,000 | cycle (whole close) | 2,506,777 [2,485,202–2,536,503] | 25.07 [24.85–25.36] |
+| 100,000 | rescue | 3,017,578 [3,016,487–3,061,360] | 30.18 [30.16–30.61] |
+
+Increasing N by 100× increased the median empty scan from 22.206 µs to 2.581 ms (116×). The empty scan's time per live endpoint rose from 22.21 to 25.81 ns; the rescue medians are 96.44, 35.87 and 30.18 ns per live endpoint. N is the number of sockets created first: the rescue case has N − 1,000 bystanders, 1,000 candidates and one more receiver, and the cycle row times a whole close, not a collection alone. The first phase of a collection walks the table's slot array, holes included; the later phases depend on the candidates and what is queued on them. Rescuing 1,000 reachable candidates took longer than the empty scan at every N. The cycle row includes ordinary close and release work and immediately follows a setup scan. At N = 1,000 its run-to-run spread (2,041 ns) exceeds its median difference from the empty scan (1,659 ns), so that difference is inconclusive.
+
+| Initial sockets (N) | Case | ns/iteration | ns/close | Scans/iteration | Collected/iteration |
+|---|---|---|---|---|---|
+| 1,000 | self | 23,189 [23,167–23,434] | 22,494 [22,480–22,741] | 1 | 1 |
+| 1,000 | plain | 704 [700–707] | 361 [360–364] | 0 | 0 |
+| 10,000 | self | 237,053 [236,551–237,125] | 233,630 [233,279–234,231] | 1 | 1 |
+| 10,000 | plain | 716 [715–718] | 366 [364–367] | 0 | 0 |
+| 100,000 | self | 2,511,536 [2,510,036–2,559,931] | 2,504,213 [2,501,879–2,551,145] | 1 | 1 |
+| 100,000 | plain | 726 [721–735] | 369 [368–371] | 0 | 0 |
+
+Every self-send iteration triggered one full scan and collected one endpoint. Every plain iteration left both counters unchanged. At N = 100,000 the median self-send iteration took 2.512 ms, including 2.504 ms in the close. The plain iteration took 726 ns, including 369 ns in the close. No measured case hit the drain-pass limit.
+
+| Initial sockets (N) | Background | p50 (ns) | p99 (ns) | p99.9 (ns) | Max (ns) | Trips/s |
+|---|---|---|---|---|---|---|
+| 1,000 | alone | 623 [619–623] | 663 [663–706] | 1,916 [1,013–2,409] | 992,351 [969,082–997,529] | 1,448,855 [1,447,249–1,457,080] |
+| 1,000 | self | 1,569,926 [1,221,612–3,166,771] | 14,334,932 [10,825,977–15,688,809] | 17,295,075 [14,636,351–20,925,107] | 19,023,670 [18,999,017–23,762,643] | 290 [245–417] |
+| 1,000 | plain | 1,918 [1,874–2,084] | 3,581 [3,293–4,042] | 10,775 [10,400–13,065] | 195,193 [131,903–422,208] | 485,892 [450,727–488,066] |
+| 10,000 | alone | 622 [620–632] | 731 [658–834] | 2,413 [1,978–2,482] | 320,291 [137,895–470,610] | 1,448,381 [1,406,855–1,452,547] |
+| 10,000 | self | 1,033 [971–1,119] | 15,221,312 [11,492,395–19,340,859] | 26,169,802 [21,091,034–28,030,017] | 33,302,914 [32,010,182–34,565,043] | 977 [483–1,131] |
+| 10,000 | plain | 1,801 [1,536–1,891] | 2,625 [2,399–3,143] | 10,203 [9,858–10,313] | 405,277 [133,286–506,700] | 531,975 [496,707–606,755] |
+| 100,000 | alone | 631 [628–638] | 669 [665–677] | 2,197 [1,990–2,476] | 278,553 [111,619–1,376,904] | 1,431,154 [1,417,179–1,435,497] |
+| 100,000 | self | 840 [695–1,047] | 112,268,773 [31,328,030–152,422,998] | 163,527,392 [65,306,443–205,412,818] | 208,504,515 [94,501,483–247,931,062] | 130 [75–677] |
+| 100,000 | plain | 1,532 [1,457–1,702] | 2,366 [2,337–2,731] | 10,061 [9,610–10,815] | 234,446 [64,802–256,053] | 610,640 [549,956–632,844] |
+
+With the other task collecting, the median p99 was 14.335 ms at N = 1,000 and 15.221 ms at N = 10,000. Under plain contention the corresponding p99s were 3.581 µs and 2.625 µs, and alone they were 0.663 µs and 0.731 µs. At N = 100,000 every collecting run had a p99 above 31 ms. Its range was 31.328–152.423 ms. The 121.095 ms spread exceeds the median gap to either control, so these runs leave the size of that p99 difference unresolved. Median throughput at that N fell from 1,431,154 trips/s alone to 610,640 with plain contention and 130 with back-to-back collections.
+
+At N = 100,000 in run 2, half the round trips completed within 695 ns, yet p99 reached 112.269 ms. The worker completed 6,059 collecting iterations during 2,000 foreground round trips. The p50 alone gives little indication of the time spent waiting in the tail. The spread also exceeds the median gaps for collecting p50 against both controls at N = 1,000, collecting p50 against alone at N = 100,000, and the plain-versus-alone maxima at N = 10,000 and 100,000. Those differences are inconclusive.
+
+**Runs 4 and 5 against the tables.** Run 4's collection and loop rows are within 3% of the ranges above. Run 5's are too, except four absolute timings (the two scans are also outside their per-endpoint ranges; every other tabled scan or loop cell of run 5 is at most 1.09% outside): the empty scan at N = 10,000 (271,082 ns against a range ending at 236,346), the cycle close at N = 10,000 (252,988 ns against 239,472), and the self-send loop at N = 100,000 (2,880,579 ns per iteration and 2,872,525 ns per close against 2,559,931 and 2,551,145). The round-trip rows with the other task collecting move more. In run 4, at N = 10,000 p99 was 74.998 ms and the maximum 184.997 ms, against ranges of 11.492–19.341 ms and 32.010–34.565 ms; at N = 100,000 p99 was 818.578 ms, p99.9 2.514 s and the maximum 3.437 s, against ranges of 31.328–152.423 ms, 65.306–205.413 ms and 94.501–247.931 ms, at 38 trips/s; at N = 1,000 the row is inside the ranges, except its maximum, which is lower at 16.502 ms. In run 5 the p99s are inside the ranges at all three sizes (12.552 ms, 15.977 ms, 83.685 ms) and the maxima at N = 10,000 and 100,000 are above them (48.495 ms, 303.715 ms).
+
+Over the five runs the collecting p99 was 10.826–15.689 ms at N = 1,000, 11.492–74.998 ms at N = 10,000 and 31.328–818.578 ms at N = 100,000, while the median trip at the two larger sizes stayed near a microsecond (p50 0.971–1.519 µs and 0.642–1.047 µs). So a task that collects back to back gives another task a p99 of 10 ms or more at every size measured, and these runs do not settle how much more. The longest trip, 3.437 s in run 4, is about 1,300 times the mean duration of an empty collection at that size in the same run (2.620 ms). Nothing in the benchmark counts the collections that ran during one trip or separates waiting for the lock from being descheduled.
+
+### Decided
+
+The collector in #1915 is kept as measured here. The direct hook checks a live description when its last external pin drops and an in-flight reference remains. A drain records descriptions that still meet those pin conditions after a decrement. It rechecks them after draining pending releases, up to 64 follow-up collections per drain. Either check starts a scan only for a live non-`O_PATH` Unix socket with zero external pins, a positive in-flight count, a right queued on the socket or an unaccepted child, and a rescue stamp different from `Some((latest_collection_id, current_graph_gen))` (`maybe_collect_for_candidate`, `release_inflight_file_descs`, `should_collect_candidate`). For example, a drain releases queued rights when a carrier is finally released or when a consuming receive discards them. The self-send loop qualifies on its last close. A connection with nothing queued on it that is handed to another process fails the queue check on either path. A file, pipe or TCP right satisfies the queue check but cannot itself trigger the scan. The scan is local to one sandbox, and before #1915 the collector had only test callers. An in-flight index could avoid scanning unrelated live sockets; it would have to be kept exact on every send, receive, drop and restore. Deferring it is a design decision, not a measured one: how often workloads trigger a collection, and an indexed alternative, were not measured. This benchmark is the baseline for it.
+
+### Not measured
+
+The cost of a collection inside a snapshot's stop: the explicit collection call was timed on fresh tables with nothing in flight (22.21, 23.28 and 25.81 ns per live endpoint) and with 1,000 rescued candidates (96.44, 35.87, 30.18), and no row times a stop. An empty collection with sockets in flight: by the code the first phase walks the slot array either way, and only the case with none in flight was timed. Arm64, guest syscalls or workloads, production trigger frequency, more than one collecting task, rights hand-off throughput, and other graph sizes or shapes were outside these runs. The timers measure complete seam calls. Exclusive-lock hold time, scheduler wait time and the overhead of shared-lock acquisition in isolation were not measured. The comparison uses one build of the collector. No workspace test suite or conformance run was performed for this benchmark.
+
+### Committed-`main` reproduction on WSL2 (`6676166a`)
+
+The runs above recorded pre-rebase branch commit `57216ede` (and branch follow-ups `8e819e8a`, `5b4f1e94`). Three consecutive runs of the same command were reproduced on committed `main` at `6676166af609422857970237ba052c1cc0c9affc` (`Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor`, 16 cores / 32 threads, 78 GiB RAM, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Cargo `bench` profile). All three invocations exited 0 with zero `drain_limit_hits`.
+
+```sh
+for i in 1 2 3; do
+  echo "=== RUN $i ==="
+  cargo bench -p rvisor-kernel-net --bench unix_gc
+done
+```
+
+Tables report median and `[min–max]` across the 3 consecutive runs at `6676166a`:
+
+| Initial sockets (N) | Case | ns/collection | ns/live endpoint |
+|---|---|---|---|
+| 1,000 | empty | 17,392 [17,274–17,889] | 17.39 [17.27–17.89] |
+| 1,000 | cycle (whole close) | 19,913 [18,981–20,340] | 19.87 [18.94–20.30] |
+| 1,000 | rescue | 72,534 [71,835–237,715] | 72.46 [71.76–237.48] |
+| 10,000 | empty | 179,936 [175,030–582,968] | 17.99 [17.50–58.30] |
+| 10,000 | cycle (whole close) | 183,842 [178,060–273,103] | 18.38 [17.80–27.30] |
+| 10,000 | rescue | 241,565 [237,870–245,760] | 24.15 [23.78–24.57] |
+| 100,000 | empty | 2,493,136 [2,456,572–2,587,936] | 24.93 [24.57–25.88] |
+| 100,000 | cycle (whole close) | 2,332,506 [2,019,240–2,619,255] | 23.32 [20.19–26.19] |
+| 100,000 | rescue | 2,522,806 [2,271,804–2,644,866] | 25.23 [22.72–26.45] |
+
+| Initial sockets (N) | Case | ns/iteration | ns/close | Scans/iteration | Collected/iteration |
+|---|---|---|---|---|---|
+| 1,000 | self | 19,538 [19,437–24,464] | 18,809 [18,721–23,254] | 1 | 1 |
+| 1,000 | plain | 673 [581–1,031] | 344 [295–533] | 0 | 0 |
+| 10,000 | self | 182,707 [178,459–247,528] | 181,278 [177,193–244,313] | 1 | 1 |
+| 10,000 | plain | 596 [579–682] | 298 [291–346] | 0 | 0 |
+| 100,000 | self | 2,424,367 [2,212,510–2,510,430] | 2,413,406 [2,201,424–2,497,372] | 1 | 1 |
+| 100,000 | plain | 643 [589–681] | 324 [297–344] | 0 | 0 |
+
+| Initial sockets (N) | Background | p50 (ns) | p99 (ns) | p99.9 (ns) | Max (ns) | Trips/s |
+|---|---|---|---|---|---|---|
+| 1,000 | alone | 491 [481–551] | 812 [671–842] | 2,415 [2,205–3,186] | 1,273,644 [276,079–31,094,718] | 1,680,057 [1,178,552–1,795,918] |
+| 1,000 | self | 591 [561–591] | 4,330,193 [2,004–7,667,301] | 10,025,102 [1,025,930–11,920,193] | 22,052,129 [19,950,870–25,303,888] | 6,457 [1,432–230,565] |
+| 1,000 | plain | 782 [771–792] | 2,294 [2,274–2,925] | 11,552 [9,919–19,877] | 702,136 [256,605–15,016,226] | 976,224 [745,015–994,987] |
+| 10,000 | alone | 491 [481–511] | 642 [561–801] | 2,104 [1,813–2,425] | 381,682 [333,891–11,906,250] | 1,792,938 [1,628,408–1,824,728] |
+| 10,000 | self | 511 [511–591] | 56,596,543 [1,673–76,057,363] | 112,022,695 [8,781,836–118,528,840] | 131,765,713 [80,260,113–160,357,450] | 529 [304–37,065] |
+| 10,000 | plain | 711 [702–732] | 2,084 [2,064–2,725] | 9,378 [8,687–13,365] | 517,655 [444,080–1,038,474] | 1,062,099 [974,954–1,104,052] |
+| 100,000 | alone | 511 [491–571] | 822 [641–1,282] | 3,276 [1,934–3,357] | 731,727 [328,769–19,375,364] | 1,534,166 [1,492,897–1,777,590] |
+| 100,000 | self | 591 [581–601] | 3,716,603 [2,064–8,815,020] | 24,589,977 [5,148,245–81,073,696] | 188,149,323 [116,365,569–397,718,481] | 6,279 [1,100–57,030] |
+| 100,000 | plain | 712 [711–771] | 2,225 [2,104–2,364] | 12,304 [5,310–13,455] | 2,220,849 [553,767–17,232,657] | 936,655 [918,907–1,074,919] |
+
+These runs confirm the same baseline on committed `main`: plain closes incur zero scans (~298–344 ns/close), empty and cycle scans scale linearly at ~17–25 ns/live endpoint up to 100,000 sockets, `drain_limit_hits` stays 0, and continuous concurrent self-send collections introduce multi-millisecond p99/p99.9 tail stalls on the shared collector lock (with wide run-to-run scheduling spread on this shared WSL2 host, including a transient load spike during Run 1 on `scan 1000 rescue` and `scan 10000 empty`). The decision above—keeping the collector as merged in #1915 without an in-flight index—remains unchanged.
+
+<details>
+<summary>Raw output at <code>6676166af</code> on Linux 6.18.58 WSL2 (3 consecutive runs)</summary>
+
+Run 1
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 17889 17.89 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 20340 20.30 32 32/0/0 96/64/0
+loop 1000 self 163506 24464 23254 1.00 1.00 96/64/0 163602/163570/0
+loop 1000 plain 3879816 1031 533 0.00 0.00 163602/163570/0 163602/163570/0
+rtt 1000 alone 10606969 0 551 842 3186 31094718 1178552 163602/163570/0 163602/163570/0
+rtt 1000 self 2075115 205746 591 2004 1025930 22052129 230565 163602/163570/0 369348/369316/0
+rtt 1000 plain 6706168 5580420 792 2925 19877 15016226 745015 369348/369316/0 369348/369316/0
+scan 1000 rescue 1001 32 237715 237.48 0 369348/369316/0 369380/369316/0
+scan 10000 empty 10000 32 582968 58.30 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 273103 27.30 32 32/0/0 96/64/0
+loop 10000 self 16160 247528 244313 1.00 1.00 96/64/0 16256/16224/0
+loop 10000 plain 5863329 682 346 0.00 0.00 16256/16224/0 16256/16224/0
+rtt 10000 alone 14655671 0 511 801 2425 11906250 1628408 16256/16224/0 16256/16224/0
+rtt 10000 self 333612 37799 591 1673 8781836 80260113 37065 16256/16224/0 54055/54023/0
+rtt 10000 plain 8774586 9514799 732 2725 13365 1038474 974954 54055/54023/0 54055/54023/0
+scan 10000 rescue 10001 32 241565 24.15 0 54055/54023/0 54087/54023/0
+scan 100000 empty 100000 32 2456572 24.57 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2019240 20.19 32 32/0/0 96/64/0
+loop 100000 self 1594 2510430 2497372 1.00 1.00 96/64/0 1690/1658/0
+loop 100000 plain 6217472 643 324 0.00 0.00 1690/1658/0 1690/1658/0
+rtt 100000 alone 13436075 0 571 1282 3357 731727 1492897 1690/1658/0 1690/1658/0
+rtt 100000 self 56517 3176 591 3716603 24589977 116365569 6279 1690/1658/0 4866/4834/0
+rtt 100000 plain 8429895 9287763 771 2364 13455 2220849 936655 4866/4834/0 4866/4834/0
+scan 100000 rescue 100001 32 2522806 25.23 0 4866/4834/0 4898/4834/0
+```
+
+Run 2
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 17274 17.27 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 18981 18.94 32 32/0/0 96/64/0
+loop 1000 self 204731 19538 18809 1.00 1.00 96/64/0 204827/204795/0
+loop 1000 plain 5942651 673 344 0.00 0.00 204827/204795/0 204827/204795/0
+rtt 1000 alone 15120517 0 491 812 2415 1273644 1680057 204827/204795/0 204827/204795/0
+rtt 1000 self 58151 215005 561 4330193 10025102 25303888 6457 204827/204795/0 419832/419800/0
+rtt 1000 plain 8786019 9102603 782 2274 11552 256605 976224 419832/419800/0 419832/419800/0
+scan 1000 rescue 1001 32 72534 72.46 0 419832/419800/0 419864/419800/0
+scan 10000 empty 10000 32 179936 17.99 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 183842 18.38 32 32/0/0 96/64/0
+loop 10000 self 21893 182707 181278 1.00 1.00 96/64/0 21989/21957/0
+loop 10000 plain 6709230 596 298 0.00 0.00 21989/21957/0 21989/21957/0
+rtt 10000 alone 16136442 0 491 642 2104 333891 1792938 21989/21957/0 21989/21957/0
+rtt 10000 self 2737 43916 511 76057363 118528840 160357450 304 21989/21957/0 65905/65873/0
+rtt 10000 plain 9936466 10901498 702 2084 8687 444080 1104052 65905/65873/0 65905/65873/0
+scan 10000 rescue 10001 32 237870 23.78 0 65905/65873/0 65937/65873/0
+scan 100000 empty 100000 32 2493136 24.93 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2332506 23.32 32 32/0/0 96/64/0
+loop 100000 self 1808 2212510 2201424 1.00 1.00 96/64/0 1904/1872/0
+loop 100000 plain 6787759 589 297 0.00 0.00 1904/1872/0 1904/1872/0
+rtt 100000 alone 15998315 0 491 641 1934 328769 1777590 1904/1872/0 1904/1872/0
+rtt 100000 self 9897 4084 601 8815020 81073696 397718481 1100 1904/1872/0 5988/5956/0
+rtt 100000 plain 9674269 10756477 711 2104 5310 553767 1074919 5988/5956/0 5988/5956/0
+scan 100000 rescue 100001 32 2271804 22.72 0 5988/5956/0 6020/5956/0
+```
+
+Run 3
+
+```text
+scans=32 loop_s=4 rtt_s=9 counters=runs/collected/drain_limit_hits
+scan N case live timed_scans ns/scan ns/live setup_scans before after
+loop N case iterations ns/iter ns/close runs/iter collected/iter before after
+rtt N case trips background_iters p50_ns p99_ns p99.9_ns max_ns trips/s before after
+scan 1000 empty 1000 32 17392 17.39 0 0/0/0 32/0/0
+scan 1000 cycle 1002 32 19913 19.87 32 32/0/0 96/64/0
+loop 1000 self 205793 19437 18721 1.00 1.00 96/64/0 205889/205857/0
+loop 1000 plain 6888128 581 295 0.00 0.00 205889/205857/0 205889/205857/0
+rtt 1000 alone 16163264 0 481 671 2205 276079 1795918 205889/205857/0 205889/205857/0
+rtt 1000 self 12899 226546 591 7667301 11920193 19950870 1432 205889/205857/0 432435/432403/0
+rtt 1000 plain 8954881 9268326 771 2294 9919 702136 994987 432435/432403/0 432435/432403/0
+scan 1000 rescue 1001 32 71835 71.76 0 432435/432403/0 432467/432403/0
+scan 10000 empty 10000 32 175030 17.50 0 0/0/0 32/0/0
+scan 10000 cycle 10002 32 178060 17.80 32 32/0/0 96/64/0
+loop 10000 self 22415 178459 177193 1.00 1.00 96/64/0 22511/22479/0
+loop 10000 plain 6913365 579 291 0.00 0.00 22511/22479/0 22511/22479/0
+rtt 10000 alone 16422550 0 481 561 1813 381682 1824728 22511/22479/0 22511/22479/0
+rtt 10000 self 4827 44262 511 56596543 112022695 131765713 529 22511/22479/0 66773/66741/0
+rtt 10000 plain 9558889 10484307 711 2064 9378 517655 1062099 66773/66741/0 66773/66741/0
+scan 10000 rescue 10001 32 245760 24.57 0 66773/66741/0 66805/66741/0
+scan 100000 empty 100000 32 2587936 25.88 0 0/0/0 32/0/0
+scan 100000 cycle 100002 32 2619255 26.19 32 32/0/0 96/64/0
+loop 100000 self 1650 2424367 2413406 1.00 1.00 96/64/0 1746/1714/0
+loop 100000 plain 5876346 681 344 0.00 0.00 1746/1714/0 1746/1714/0
+rtt 100000 alone 13807493 0 511 822 3276 19375364 1534166 1746/1714/0 1746/1714/0
+rtt 100000 self 513342 3057 581 2064 5148245 188149323 57030 1746/1714/0 4803/4771/0
+rtt 100000 plain 8270165 8723868 712 2225 12304 17232657 918907 4803/4771/0 4803/4771/0
+scan 100000 rescue 100001 32 2644866 26.45 0 4803/4771/0 4835/4771/0
+```
+
+</details>

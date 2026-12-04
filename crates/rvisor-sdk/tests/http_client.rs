@@ -248,65 +248,69 @@ fn full_api_v1_contract_and_keep_alive_reuse() {
                     );
                     http_json(
                         "201 Created",
-                        r#"{"job_id":"0:42","state":"running","worker_id":1,"attempt":1,"epoch":1,"control_endpoint":"unix:///tmp/w1","tier":"spot","preemption_outcome":"stop"}"#,
+                        r#"{"job_id":"job-000000000000001a","state":"running","worker_id":"worker-0000000000001","attempt":1,"epoch":1,"control_endpoint":"unix:///tmp/w1","tier":"spot","preemption_outcome":"stop"}"#,
                         true,
                     )
                 }
-                ("GET", "/v1/sandboxes/0:42") => {
+                ("GET", "/v1/sandboxes/job-000000000000001a") => {
                     let n = poll_bg.fetch_add(1, Ordering::SeqCst);
                     if n < 2 {
                         http_json(
                             "200 OK",
-                            r#"{"job_id":"0:42","state":"running","worker_id":1,"attempt":1,"epoch":1}"#,
+                            r#"{"job_id":"job-000000000000001a","state":"running","worker_id":"worker-0000000000001","attempt":1,"epoch":1}"#,
                             true,
                         )
                     } else {
                         http_json(
                             "200 OK",
-                            r#"{"job_id":"0:42","state":"exited","worker_id":1,"attempt":1,"epoch":1,"exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":1700000000000,"exit_count":1}}"#,
+                            r#"{"job_id":"job-000000000000001a","state":"exited","worker_id":"worker-0000000000001","attempt":1,"epoch":1,"exit":{"reason":"exited","exit_code":0,"exited_at_unix_ms":1700000000000,"exit_count":1}}"#,
                             true,
                         )
                     }
                 }
                 ("GET", "/v1/sandboxes") => http_json(
                     "200 OK",
-                    r#"{"sandboxes":[{"job_id":"0:42","state":"running","worker_id":1}]}"#,
+                    r#"{"sandboxes":[{"job_id":"job-000000000000001a","state":"running","worker_id":"worker-0000000000001"}]}"#,
                     true,
                 ),
                 ("GET", "/v1/workers") => http_json(
                     "200 OK",
-                    r#"{"workers":[{"worker_id":1,"state":"ready","endpoint":"127.0.0.1:9000","arch":"x86_64","reclaimable":false,"active_sandboxes":1}]}"#,
+                    r#"{"workers":[{"worker_id":"worker-0000000000001","state":"ready","endpoint":"127.0.0.1:9000","arch":"x86_64","reclaimable":false,"active_jobs":1}]}"#,
                     true,
                 ),
-                ("POST", "/v1/sandboxes/0:42/terminate") => {
+                ("POST", "/v1/sandboxes/job-000000000000001a/terminate") => {
                     let parsed = parse_json(&req.body).unwrap();
                     assert_eq!(
                         parsed.get("grace_ms").and_then(JsonValue::as_u64),
                         Some(5000)
                     );
-                    http_json("200 OK", r#"{"job_id":"0:42","status":"delivered"}"#, true)
+                    http_json(
+                        "200 OK",
+                        r#"{"job_id":"job-000000000000001a","status":"delivered"}"#,
+                        true,
+                    )
                 }
-                ("POST", "/v1/sandboxes/0:42/exec") => http_json(
+                ("POST", "/v1/sandboxes/job-000000000000001a/exec") => http_json(
                     "200 OK",
                     r#"{"exit_code":0,"stdout":"hi 🚀\n","stderr":"","snapshot_id":"snap-1"}"#,
                     true,
                 ),
-                ("POST", "/v1/sandboxes/0:42/snapshot") => http_json(
+                ("POST", "/v1/sandboxes/job-000000000000001a/snapshot") => http_json(
                     "200 OK",
                     r#"{"snapshot_id":"snap-2","manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
                     true,
                 ),
-                ("POST", "/v1/sandboxes/0:42/fork") => http_json(
+                ("POST", "/v1/sandboxes/job-000000000000001a/fork") => http_json(
                     "201 Created",
-                    r#"{"job_id":"0:43","state":"running","worker_id":1,"attempt":1,"epoch":1,"tier":"on-demand","preemption_outcome":"move"}"#,
+                    r#"{"job_id":"job-000000000000001b","state":"running","worker_id":"worker-0000000000001","attempt":1,"epoch":1,"tier":"on-demand","preemption_outcome":"move"}"#,
                     true,
                 ),
-                ("GET", "/v1/sandboxes/0:999") => http_json(
+                ("GET", "/v1/sandboxes/job-00000000000000z7") => http_json(
                     "404 Not Found",
                     r#"{"error":"not_found","message":"sandbox 0:999 does not exist"}"#,
                     true,
                 ),
-                ("POST", "/v1/sandboxes/0:999/exec") => http_json(
+                ("POST", "/v1/sandboxes/job-00000000000000z7/exec") => http_json(
                     "501 Not Implemented",
                     r#"{"error":"not_implemented","message":"exec requires M2"}"#,
                     true,
@@ -419,23 +423,29 @@ fn accepts_bare_json_arrays_and_step0_plaintext_responses() {
             ("GET", "/healthz") => http_text("200 OK", "ok\n", true),
             ("POST", "/v1/sandboxes") => http_text(
                 "201 Created",
-                "job_id=0:7\nstate=running\nworker_id=2\n",
+                "job_id=job-0000000000000007\nstate=running\nworker_id=worker-0000000000002\n",
                 true,
             ),
-            ("GET", "/v1/sandboxes/0:7") => http_text(
+            ("GET", "/v1/sandboxes/job-0000000000000007") => http_text(
                 "200 OK",
-                "job_id=0:7\nstate=exited\nexit_code=0\nexit_count=1\n",
+                "job_id=job-0000000000000007\nstate=exited\nexit_code=0\nexit_count=1\n",
                 true,
             ),
-            ("GET", "/v1/sandboxes") => {
-                http_json("200 OK", r#"[{"job_id":"0:7","state":"exited"}]"#, true)
-            }
-            ("GET", "/v1/workers") => {
-                http_json("200 OK", r#"[{"worker_id":2,"state":"ready"}]"#, true)
-            }
-            ("POST", "/v1/sandboxes/0:7/terminate") => {
-                http_text("200 OK", "job_id=0:7\nstatus=already_exited\n", true)
-            }
+            ("GET", "/v1/sandboxes") => http_json(
+                "200 OK",
+                r#"[{"job_id":"job-0000000000000007","state":"exited"}]"#,
+                true,
+            ),
+            ("GET", "/v1/workers") => http_json(
+                "200 OK",
+                r#"[{"worker_id":"worker-0000000000002","state":"ready"}]"#,
+                true,
+            ),
+            ("POST", "/v1/sandboxes/job-0000000000000007/terminate") => http_text(
+                "200 OK",
+                "job_id=job-0000000000000007\nstatus=already_exited\n",
+                true,
+            ),
             _ => http_text("404 Not Found", "not found\n", true),
         }),
     );
@@ -525,7 +535,11 @@ fn post_is_retried_after_a_reused_socket_drops_only_with_an_idempotency_key() {
                 if seen_creates.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Vec::new();
                 }
-                return http_json("201 Created", r#"{"job_id":"0:1","state":"running"}"#, true);
+                return http_json(
+                    "201 Created",
+                    r#"{"job_id":"job-0000000000000001","state":"running"}"#,
+                    true,
+                );
             }
             http_json("200 OK", r#"{"status":"ok"}"#, true)
         }),
@@ -554,9 +568,11 @@ fn wait_for_exit_times_out_and_malformed_http_is_rejected() {
     let server = MockServer::start(
         true,
         Arc::new(|req, _| match req.target.as_str() {
-            "/v1/sandboxes/0:1" => {
-                http_json("200 OK", r#"{"job_id":"0:1","state":"running"}"#, true)
-            }
+            "/v1/sandboxes/job-0000000000000001" => http_json(
+                "200 OK",
+                r#"{"job_id":"job-0000000000000001","state":"running"}"#,
+                true,
+            ),
             "/healthz" => {
                 // Conflicting Content-Length headers.
                 b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello"
@@ -687,7 +703,7 @@ fn rejects_unsupported_transfer_encodings_leading_plus_and_excessive_1xx() {
                 // Leading '+' in Content-Length must be rejected.
                 b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\nConnection: close\r\n\r\n[]".to_vec()
             }
-            "/v1/sandboxes/0:1" => {
+            "/v1/sandboxes/job-0000000000000001" => {
                 // Leading '+' in chunk length must be rejected.
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n+2\r\n{}\r\n0\r\n\r\n"
                     .to_vec()
@@ -729,7 +745,7 @@ fn handles_204_101_and_te_plus_cl_non_reuse() {
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\nContent-Type: application/json\r\nConnection: keep-alive\r\n\r\nf\r\n{\"status\":\"ok\"}\r\n0\r\n\r\n"
                     .to_vec()
             }
-            "/v1/sandboxes/0:204" => {
+            "/v1/sandboxes/job-000000000000006c" => {
                 // 204 No Content must not hang waiting for Content-Length body.
                 b"HTTP/1.1 204 No Content\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
                     .to_vec()
@@ -765,7 +781,7 @@ fn inline_spec_create_serializes_image_argv_env_tty_and_parses_spec_digest() {
         Arc::new(move |req, _| {
             *seen_body_srv.lock().unwrap() = req.body.clone();
             let resp = format!(
-                r#"{{"job_id":"0:7","state":"running","image":"ubuntu","spec_digest":"{digest_resp}"}}"#
+                r#"{{"job_id":"job-0000000000000007","state":"running","image":"ubuntu","spec_digest":"{digest_resp}"}}"#
             );
             http_json("201 Created", &resp, true)
         }),
@@ -825,7 +841,7 @@ fn batch_tier_within_ms_serialization_validation_and_deadline_parsing() {
             move |req, idx| match (req.method.as_str(), req.target.as_str()) {
                 ("POST", "/v1/sandboxes") if idx == 0 => {
                     let body = format!(
-                        r#"{{"job_id":"0:1","state":"pending","tier":"batch","batch_start_deadline_unix_ms":{deadline},"preemption_outcome":"move"}}"#
+                        r#"{{"job_id":"job-0000000000000001","state":"pending","tier":"batch","batch_start_deadline_unix_ms":{deadline},"preemption_outcome":"move"}}"#
                     );
                     format!(
                     "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
@@ -835,7 +851,7 @@ fn batch_tier_within_ms_serialization_validation_and_deadline_parsing() {
                 }
                 ("POST", "/v1/sandboxes") => {
                     let body = format!(
-                        "job_id=0:2\nstate=pending\ntier=batch\nbatch_start_deadline_unix_ms={deadline}\n"
+                        "job_id=job-0000000000000002\nstate=pending\ntier=batch\nbatch_start_deadline_unix_ms={deadline}\n"
                     );
                     format!(
                     "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",

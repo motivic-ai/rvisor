@@ -53,7 +53,7 @@ impl FakeSandbox {
         self.write_guest("lifetime", "3600\n");
         self.write_guest("snapshot", "");
         self.write_guest("fork", "");
-        self.write_meta("job_id", "3:42\n");
+        self.write_meta("job_id", "job-001g00000000001a\n");
         self.write_meta("template", "ubuntu-slim\n");
         self.write_meta("region", "us-east-1\n");
         self.write_meta("tier", "spot\n");
@@ -139,21 +139,9 @@ fn sandbox_info_reads_meta_events_and_maintenance() {
     assert!(guest.is_inside_sandbox());
 
     let info = guest.sandbox_info().expect("sandbox_info");
-    assert_eq!(info.job_id.as_deref(), Some("3:42"));
+    assert_eq!(info.job_id.as_deref(), Some("job-001g00000000001a"));
     assert_eq!(info.parsed_job_id(), Some(JobId::new(3, 42)));
 
-    // Verify canonical `meta/job_id` takes precedence when legacy `meta/sandbox_id` is also present.
-    sb.write_meta("sandbox_id", "9:999\n");
-    let info_both = guest.sandbox_info().expect("sandbox_info with both keys");
-    assert_eq!(info_both.job_id.as_deref(), Some("3:42"));
-    // Removing `meta/job_id` falls back to legacy `meta/sandbox_id`.
-    fs::remove_file(sb.guest_dir.join("meta").join("job_id")).unwrap();
-    let info_legacy = guest.sandbox_info().expect("sandbox_info legacy fallback");
-    assert_eq!(info_legacy.job_id.as_deref(), Some("9:999"));
-    assert_eq!(info_legacy.parsed_job_id(), Some(JobId::new(9, 999)));
-    // Restore canonical `meta/job_id`.
-    sb.write_meta("job_id", "3:42\n");
-    fs::remove_file(sb.guest_dir.join("meta").join("sandbox_id")).unwrap();
     assert_eq!(info.template.as_deref(), Some("ubuntu-slim"));
     assert_eq!(info.region.as_deref(), Some("us-east-1"));
     assert_eq!(info.tier.as_deref(), Some("spot"));
@@ -538,7 +526,7 @@ fn missing_sandbox_dir_vs_missing_files_and_malformed_inputs() {
     );
     assert!(
         outside
-            .read_meta("sandbox_id")
+            .read_meta("job_id")
             .unwrap_err()
             .is_not_inside_sandbox()
     );

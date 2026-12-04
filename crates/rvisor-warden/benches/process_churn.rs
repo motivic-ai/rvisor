@@ -13,6 +13,7 @@
 //! Options (pass after `--`):
 //! - `--iters <a,b,c>`  Comma-separated iteration counts (default: `0,200,800`).
 //! - `--runs <n>`       Timed runs per (column, N) after 1 warm-up (default: `5`).
+//! - `--pool <modes>`   Comma-separated `RVISOR_TASK_POOL` modes (`off`, `threads`, `default`).
 //! - `--json`           Emit one machine-readable JSON object to stdout.
 
 #[cfg(not(all(
@@ -70,6 +71,7 @@ mod linux {
     struct Config {
         iters: Vec<u64>,
         runs: usize,
+        pools: Vec<String>,
         json: bool,
     }
 
@@ -93,6 +95,12 @@ mod linux {
                 Self::Warden(b) => b,
             }
         }
+    }
+
+    struct BenchColumn {
+        kind: ColumnKind,
+        pool: Option<String>,
+        label: String,
     }
 
     enum ColumnState {
@@ -192,14 +200,42 @@ mod linux {
 
     fn print_usage() {
         eprintln!(
-            "Usage: process_churn [--iters <a,b,c>] [--runs <n>] [--json]\n\
+            "Usage: process_churn [--iters <a,b,c>] [--runs <n>] [--pool <modes>] [--json]\n\
              \n\
              Options:\n\
              \x20 --iters <a,b,c>  Comma-separated iteration counts (default: 0,200,800)\n\
              \x20 --runs <n>       Timed runs per (column, N) after 1 warm-up (default: 5)\n\
+             \x20 --pool <modes>   Comma-separated RVISOR_TASK_POOL modes (off, threads, default)\n\
              \x20 --json           Emit one JSON object to stdout\n\
              \x20 -h, --help       Show this help"
         );
+    }
+
+    fn parse_pool(raw: &str) -> Result<Vec<String>, String> {
+        let mut modes = Vec::new();
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            match trimmed {
+                "off" | "threads" | "default" => {
+                    if modes.iter().any(|m| m == trimmed) {
+                        print_usage();
+                        return Err(format!("duplicate --pool mode {trimmed:?}"));
+                    }
+                    modes.push(trimmed.to_owned());
+                }
+                _ => {
+                    print_usage();
+                    return Err(format!(
+                        "invalid --pool value {trimmed:?} (expected `off`, `threads`, or `default`)"
+                    ));
+                }
+            }
+        }
+        if modes.is_empty() {
+            print_usage();
+            return Err("--pool requires at least one mode".into());
+        }
+        Ok(modes)
     }
 
     fn parse_iters(raw: &str) -> Result<Vec<u64>, String> {
@@ -235,6 +271,7 @@ mod linux {
     fn parse_args() -> Result<Option<Config>, String> {
         let mut iters = DEFAULT_ITERS.to_vec();
         let mut runs = DEFAULT_RUNS;
+        let mut pools = Vec::new();
         let mut json = false;
 
         let mut args = std::env::args().skip(1);
@@ -256,12 +293,25 @@ mod linux {
                 runs = parse_runs(&val)?;
             } else if let Some(val) = arg.strip_prefix("--runs=") {
                 runs = parse_runs(val)?;
+            } else if arg == "--pool" {
+                let val = args.next().ok_or_else(|| {
+                    print_usage();
+                    "--pool requires a value".to_owned()
+                })?;
+                pools = parse_pool(&val)?;
+            } else if let Some(val) = arg.strip_prefix("--pool=") {
+                pools = parse_pool(val)?;
             } else {
                 return Err(format!("unknown option {arg:?} (pass --help for usage)"));
             }
         }
 
-        Ok(Some(Config { iters, runs, json }))
+        Ok(Some(Config {
+            iters,
+            runs,
+            pools,
+            json,
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -435,6 +485,7 @@ mod linux {
         warden_bin: &Path,
         root: &Path,
         script: &str,
+        pool: Option<&str>,
         err_file: fs::File,
     ) -> Command {
         let mut cmd = match col {
@@ -457,9 +508,13 @@ mod linux {
                 cmd
             }
         };
-        cmd.env_clear()
-            .envs(GUEST_ENV)
-            .stdin(Stdio::null())
+        cmd.env_clear().envs(GUEST_ENV);
+        if matches!(col, ColumnKind::Warden(_))
+            && let Some(spec) = pool
+        {
+            cmd.env("RVISOR_TASK_POOL", spec);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(err_file);
         cmd
@@ -645,7 +700,7 @@ mod linux {
     fn print_table(
         cfg: &Config,
         env: &Environment,
-        reports: &[(ColumnKind, ColumnReport)],
+        reports: &[(String, ColumnReport)],
         n_min: u64,
         n_max: u64,
     ) {
@@ -657,12 +712,17 @@ mod linux {
             .join(", ");
         let backends_str = reports
             .iter()
-            .map(|(col, rep)| match rep {
-                ColumnReport::Measured { .. } => col.name().to_owned(),
-                ColumnReport::Skipped { reason } => format!("{} (skipped: {reason})", col.name()),
+            .map(|(name, rep)| match rep {
+                ColumnReport::Measured { .. } => name.clone(),
+                ColumnReport::Skipped { reason } => format!("{name} (skipped: {reason})"),
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let pool_display = if cfg.pools.is_empty() {
+            "default".to_owned()
+        } else {
+            cfg.pools.join(",")
+        };
 
         println!("=== process_churn: BusyBox fork + execve + exit + wait4 ===");
         println!("workload:       {WORKLOAD_DISPLAY}");
@@ -671,6 +731,7 @@ mod linux {
             cfg.runs
         );
         println!("warden_version: {}", env.warden_version);
+        println!("task_pool:      {pool_display}");
         println!("build_profile:  {}", env.build_profile);
         println!("arch:           {}", env.arch);
         println!("kernel:         {}", env.kernel_release);
@@ -686,8 +747,8 @@ mod linux {
 
         // Markdown table header
         print!("| Metric |");
-        for (col, _) in reports {
-            print!(" {} |", col.name());
+        for (name, _) in reports {
+            print!(" {name} |");
         }
         println!();
         print!("|---|");
@@ -760,7 +821,7 @@ mod linux {
     fn format_json(
         cfg: &Config,
         env: &Environment,
-        reports: &[(ColumnKind, ColumnReport)],
+        reports: &[(String, ColumnReport)],
         n_min: u64,
         n_max: u64,
     ) -> String {
@@ -773,11 +834,11 @@ mod linux {
 
         let cols_json = reports
             .iter()
-            .map(|(col, rep)| match rep {
+            .map(|(name, rep)| match rep {
                 ColumnReport::Skipped { reason } => {
                     format!(
                         "\"{}\":{{\"status\":\"skipped\",\"reason\":\"{}\"}}",
-                        col.name(),
+                        escape_json(name),
                         escape_json(reason)
                     )
                 }
@@ -814,16 +875,22 @@ mod linux {
                     };
                     format!(
                         "\"{}\":{{\"status\":\"measured\",\"startup_ms\":{startup_json},\"wall_ms\":{{{wall_json}}},\"slope_us\":{slope_json},\"ratio_vs_native\":{ratio_json}}}",
-                        col.name()
+                        escape_json(name)
                     )
                 }
             })
             .collect::<Vec<_>>()
             .join(",");
 
+        let pool_display = if cfg.pools.is_empty() {
+            "default".to_owned()
+        } else {
+            cfg.pools.join(",")
+        };
         format!(
-            "{{\"benchmark\":\"process_churn\",\"workload\":\"{}\",\"iters\":[{iters_json}],\"warmup\":{WARMUP_RUNS},\"runs\":{},\"slope_range\":[{n_min},{n_max}],\"environment\":{{\"arch\":\"{}\",\"kernel_release\":\"{}\",\"cpu_model\":\"{}\",\"logical_cpus\":{},\"virtualization\":\"{}\",\"loadavg_1m_before\":\"{}\",\"loadavg_1m_after\":\"{}\",\"warden_version\":\"{}\",\"build_profile\":\"{}\"}},\"columns\":{{{cols_json}}}}}",
+            "{{\"benchmark\":\"process_churn\",\"workload\":\"{}\",\"task_pool\":\"{}\",\"iters\":[{iters_json}],\"warmup\":{WARMUP_RUNS},\"runs\":{},\"slope_range\":[{n_min},{n_max}],\"environment\":{{\"arch\":\"{}\",\"kernel_release\":\"{}\",\"cpu_model\":\"{}\",\"logical_cpus\":{},\"virtualization\":\"{}\",\"loadavg_1m_before\":\"{}\",\"loadavg_1m_after\":\"{}\",\"warden_version\":\"{}\",\"build_profile\":\"{}\"}},\"columns\":{{{cols_json}}}}}",
             escape_json(WORKLOAD_DISPLAY),
+            escape_json(&pool_display),
             cfg.runs,
             env.arch,
             escape_json(&env.kernel_release),
@@ -875,7 +942,51 @@ mod linux {
             "bench/release (optimised)"
         };
 
-        let columns = probe_columns(&busybox_path, tmp.path())?;
+        let probed = probe_columns(&busybox_path, tmp.path())?;
+        let multi_pool = cfg.pools.len() > 1;
+        let mut columns: Vec<(BenchColumn, &ColumnState)> = Vec::new();
+        for (kind, state) in &probed {
+            match *kind {
+                ColumnKind::Native => {
+                    columns.push((
+                        BenchColumn {
+                            kind: *kind,
+                            pool: None,
+                            label: kind.name().to_owned(),
+                        },
+                        state,
+                    ));
+                }
+                ColumnKind::Warden(backend) => {
+                    if cfg.pools.is_empty() {
+                        columns.push((
+                            BenchColumn {
+                                kind: *kind,
+                                pool: None,
+                                label: backend.to_owned(),
+                            },
+                            state,
+                        ));
+                    } else {
+                        for mode in &cfg.pools {
+                            let label = if multi_pool {
+                                format!("{backend}/{mode}")
+                            } else {
+                                backend.to_owned()
+                            };
+                            columns.push((
+                                BenchColumn {
+                                    kind: *kind,
+                                    pool: Some(mode.clone()),
+                                    label,
+                                },
+                                state,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let err_path = tmp.path().join("run.err");
 
         let scripts: BTreeMap<u64, String> =
@@ -901,8 +1012,15 @@ mod linux {
             for &n in &cfg.iters {
                 let err_file =
                     fs::File::create(&err_path).map_err(|e| format!("create stderr file: {e}"))?;
-                let cmd = build_command(*col, &warden_bin, root, &scripts[&n], err_file);
-                let ctx = format!("column={} N={n} (warmup)", col.name());
+                let cmd = build_command(
+                    col.kind,
+                    &warden_bin,
+                    root,
+                    &scripts[&n],
+                    col.pool.as_deref(),
+                    err_file,
+                );
+                let ctx = format!("column={} N={n} (warmup)", col.label);
                 let _ = run_guarded(cmd, RUN_TIMEOUT, &err_path, &ctx)?;
             }
         }
@@ -917,10 +1035,17 @@ mod linux {
                     };
                     let err_file = fs::File::create(&err_path)
                         .map_err(|e| format!("create stderr file: {e}"))?;
-                    let cmd = build_command(*col, &warden_bin, root, &scripts[&n], err_file);
+                    let cmd = build_command(
+                        col.kind,
+                        &warden_bin,
+                        root,
+                        &scripts[&n],
+                        col.pool.as_deref(),
+                        err_file,
+                    );
                     let ctx = format!(
                         "column={} N={n} (run {}/{})",
-                        col.name(),
+                        col.label,
                         run_idx + 1,
                         cfg.runs
                     );
@@ -939,14 +1064,14 @@ mod linux {
         let n_max = *cfg.iters.last().expect("iters non-empty");
         let n_span = (n_max - n_min) as f64;
 
-        let mut reports: Vec<(ColumnKind, ColumnReport)> = Vec::with_capacity(columns.len());
+        let mut reports: Vec<(String, ColumnReport)> = Vec::with_capacity(columns.len());
         let mut native_slope_us: Option<f64> = None;
 
         for (col_idx, (col, state)) in columns.iter().enumerate() {
             match state {
                 ColumnState::Skipped { reason } => {
                     reports.push((
-                        *col,
+                        col.label.clone(),
                         ColumnReport::Skipped {
                             reason: reason.clone(),
                         },
@@ -958,11 +1083,11 @@ mod linux {
                         by_iter.insert(n, summarize(&samples[col_idx][&n]));
                     }
                     let slope_us = (by_iter[&n_max].median_us - by_iter[&n_min].median_us) / n_span;
-                    if *col == ColumnKind::Native && slope_us > 0.0 {
+                    if col.kind == ColumnKind::Native && slope_us > 0.0 {
                         native_slope_us = Some(slope_us);
                     }
                     reports.push((
-                        *col,
+                        col.label.clone(),
                         ColumnReport::Measured {
                             by_iter,
                             slope_us,

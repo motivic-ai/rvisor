@@ -36,7 +36,14 @@ fn authenticated_terminate_roundtrip_and_strict_length() {
         auth,
     });
 
-    for version in [1, DEFAULT_FRAME_VERSION, PROTOCOL_VERSION] {
+    for old_ver in 1u16..PROTOCOL_VERSION {
+        assert_eq!(
+            msg.encode_frame_with_version(old_ver, 42),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+    }
+
+    for version in [DEFAULT_FRAME_VERSION, PROTOCOL_VERSION] {
         let frame = msg.encode_frame_with_version(version, 42).unwrap();
         assert_eq!(&frame[frame.len() - PEER_AUTH_LEN..], &auth);
         let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
@@ -66,10 +73,12 @@ fn authenticated_snapshot_roundtrip_version_gate_and_strict_length() {
         auth,
     });
 
-    assert_eq!(
-        msg.encode_frame_with_version(1, 1),
-        Err(WireError::UnsupportedVersion(1))
-    );
+    for old_ver in 1u16..PROTOCOL_VERSION {
+        assert_eq!(
+            msg.encode_frame_with_version(old_ver, 1),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+    }
 
     for version in [DEFAULT_FRAME_VERSION, PROTOCOL_VERSION] {
         let frame = msg.encode_frame_with_version(version, 99).unwrap();
@@ -79,12 +88,14 @@ fn authenticated_snapshot_roundtrip_version_gate_and_strict_length() {
         assert_eq!(hdr.correlation_id, 99);
         assert_eq!(decoded, msg);
 
-        // Decoding under v1 must be rejected.
+        // Decoding under any version below 5 must be rejected.
         let payload = &frame[rvisor_protocol::FrameHeader::WIRE_LEN..];
-        assert_eq!(
-            WorkerMessage::decode_payload(1, hdr.msg_type, payload),
-            Err(WireError::UnsupportedVersion(1))
-        );
+        for old_ver in 1u16..PROTOCOL_VERSION {
+            assert_eq!(
+                WorkerMessage::decode_payload(old_ver, hdr.msg_type, payload),
+                Err(WireError::UnsupportedVersion(old_ver))
+            );
+        }
 
         // Truncated payload must fail with BufferTooShort.
         let truncated =

@@ -21,7 +21,7 @@ use rvisor_rpc::{
 };
 
 use crate::error::{Error, Result};
-use crate::types::{SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome};
+use crate::types::{SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, encode_hex};
 
 const MAX_POOL_SIZE: usize = 16;
 
@@ -336,6 +336,7 @@ const fn state_str(s: SandboxState) -> &'static str {
         SandboxState::Pending => "pending",
         SandboxState::Running => "running",
         SandboxState::Exited => "exited",
+        SandboxState::Stopped => "stopped",
     }
 }
 
@@ -383,10 +384,21 @@ pub(crate) fn info_from_create(
     }
 }
 
-/// `RVRP` records carry `exit_code` and `exit_count` but not the exit reason or timestamp.
+/// `RVRP` records carry no exit timestamp.
 pub(crate) fn info_from_record(r: &SandboxRecord) -> SandboxInfo {
-    let exit = (r.state == SandboxState::Exited || r.exit_count > 0).then(|| SandboxExit {
-        reason: ExitReason::Exited,
+    let stopped = r.state == SandboxState::Stopped;
+    let exited = stopped
+        || r.state == SandboxState::Exited
+        || r.exit_reason != edge::SandboxExitReason::None;
+    let exit = exited.then(|| SandboxExit {
+        reason: match r.exit_reason {
+            edge::SandboxExitReason::None if stopped => ExitReason::Moved,
+            edge::SandboxExitReason::None | edge::SandboxExitReason::Exited => ExitReason::Exited,
+            edge::SandboxExitReason::Signaled => ExitReason::Signaled,
+            edge::SandboxExitReason::Moved => ExitReason::Moved,
+            edge::SandboxExitReason::Killed => ExitReason::Killed,
+            edge::SandboxExitReason::Failed => ExitReason::Failed,
+        },
         exit_code: r.exit_code,
         exited_at_unix_ms: 0,
         exit_count: r.exit_count.max(1),
@@ -397,6 +409,7 @@ pub(crate) fn info_from_record(r: &SandboxRecord) -> SandboxInfo {
         tier: Some(from_rpc_tier(r.tier)),
         preemption_outcome: Some(from_rpc_preemption(r.preemption)),
         exit,
+        last_snapshot: (r.last_snapshot != [0; 32]).then(|| encode_hex(&r.last_snapshot)),
         ..placement(r.worker_id, r.attempt, r.epoch)
     }
 }
@@ -469,6 +482,8 @@ mod tests {
             exit_code: 0,
             exit_count: 0,
             name: String::new(),
+            last_snapshot: [0; 32],
+            exit_reason: edge::SandboxExitReason::None,
         };
         let info = info_from_record(&r);
         assert_eq!(info.job_id, JobId::new(1, 7));
@@ -484,7 +499,29 @@ mod tests {
         let info = info_from_record(&r);
         assert_eq!(info.worker_id, Some(9));
         assert_eq!(info.attempt, Some(Attempt(1)));
+        assert!(info.last_snapshot.is_none() && !info.is_stopped());
         let exit = info.exit.unwrap();
         assert_eq!((exit.exit_code, exit.exit_count), (3, 1));
+        assert_eq!(exit.reason, ExitReason::Exited);
+
+        for (reason, expected) in [
+            (edge::SandboxExitReason::Killed, ExitReason::Killed),
+            (edge::SandboxExitReason::Signaled, ExitReason::Signaled),
+            (edge::SandboxExitReason::Failed, ExitReason::Failed),
+            (edge::SandboxExitReason::Moved, ExitReason::Moved),
+            (edge::SandboxExitReason::Exited, ExitReason::Exited),
+        ] {
+            r.exit_reason = reason;
+            assert_eq!(info_from_record(&r).exit.unwrap().reason, expected);
+        }
+        r.exit_reason = edge::SandboxExitReason::None;
+        r.state = SandboxState::Running;
+        assert!(info_from_record(&r).exit.is_none());
+        r.state = SandboxState::Stopped;
+        r.last_snapshot = [0xab; 32];
+        let info = info_from_record(&r);
+        assert!(info.is_stopped());
+        assert_eq!(info.exit.unwrap().reason, ExitReason::Moved);
+        assert_eq!(info.last_snapshot, Some("ab".repeat(32)));
     }
 }

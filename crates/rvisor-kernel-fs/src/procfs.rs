@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{AddressSpace, FileDescription, Task, ThreadGroup};
 use rvisor_kernel_frames::PAGE_SIZE;
-use rvisor_kernel_mm::VmaInfo;
+use rvisor_kernel_mm::{MappingKind, NamedVmaInfo, VmaInfo};
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{ClockId, TaskTables};
 
@@ -37,7 +37,7 @@ use crate::attr::{AttrContext, AttrFileStore, AttrOps, AttrReadMode, ReadOnlyAtt
 use crate::fd_table::FdTable;
 use crate::fs::{
     BackingEntry, BackingMetaExtra, CreateInodeSpec, DENTRY_FLAG_DEAD, DENTRY_FLAG_UNLINKED,
-    Filesystem, FilesystemConfig, FsBacking, FsBudget, MagicLink, TableMemoryTracker,
+    Filesystem, FilesystemConfig, FsBacking, FsBudget, MagicLink, Revalidated, TableMemoryTracker,
 };
 use crate::mount::MountInfo;
 use crate::name::host_to_errno;
@@ -433,6 +433,86 @@ impl ProcVmaInfo {
             pathname,
         }
     }
+
+    /// Convert a live [`NamedVmaInfo`] (plus live unlink status) into a [`ProcVmaInfo`] line.
+    pub fn from_named_vma_info(named: &NamedVmaInfo, deleted: bool) -> Self {
+        Self::from_named_vma_info_with_path(named, deleted, None)
+    }
+
+    /// Convert a live [`NamedVmaInfo`] into a [`ProcVmaInfo`] line, optionally using a
+    /// freshly reconstructed `live_path` (e.g. after a `rename(2)`).
+    pub fn from_named_vma_info_with_path(
+        named: &NamedVmaInfo,
+        deleted: bool,
+        live_path: Option<&str>,
+    ) -> Self {
+        let vma = &named.vma;
+        if let Some(orig) = named.origin.as_deref() {
+            let base_path = live_path.unwrap_or(orig.path.as_ref());
+            let pathname = if (orig.deleted || deleted) && !base_path.ends_with(" (deleted)") {
+                format!("{base_path} (deleted)")
+            } else {
+                base_path.to_string()
+            };
+            let mut info = Self::from_vma_info(
+                vma,
+                major(orig.dev),
+                minor(orig.dev),
+                orig.ino,
+                Some(pathname),
+            );
+            info.offset = vma.file_offset.saturating_add(orig.offset_bias);
+            return info;
+        }
+        let pseudo = match vma.kind {
+            MappingKind::Brk => Some("[heap]".to_string()),
+            MappingKind::Vdso => Some("[vdso]".to_string()),
+            MappingKind::Vvar => Some("[vvar]".to_string()),
+            MappingKind::Trampoline
+            | MappingKind::Anonymous
+            | MappingKind::File
+            | MappingKind::Device
+            | MappingKind::ElfLoad
+            | MappingKind::PrivateExtent => None,
+        };
+        Self::from_vma_info(vma, 0, 0, 0, pseudo)
+    }
+}
+
+/// Format a single `/proc/<pid>/maps` line, escaping newlines in pathnames as `\012`.
+pub fn format_maps_line(v: &ProcVmaInfo, out: &mut Vec<u8>) {
+    let r = if v.read { 'r' } else { '-' };
+    let w = if v.write { 'w' } else { '-' };
+    let x = if v.exec { 'x' } else { '-' };
+    let s = if v.shared { 's' } else { 'p' };
+    match &v.pathname {
+        Some(path) if !path.is_empty() => {
+            let prefix = format!(
+                "{:08x}-{:08x} {r}{w}{x}{s} {:08x} {:02x}:{:02x} {}",
+                v.start, v.end, v.offset, v.dev_major, v.dev_minor, v.ino
+            );
+            let pad = 73usize.saturating_sub(prefix.len()).max(1);
+            out.extend_from_slice(prefix.as_bytes());
+            for _ in 0..pad {
+                out.push(b' ');
+            }
+            for &b in path.as_bytes() {
+                if b == b'\n' {
+                    out.extend_from_slice(b"\\012");
+                } else {
+                    out.push(b);
+                }
+            }
+            out.push(b'\n');
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "{:08x}-{:08x} {r}{w}{x}{s} {:08x} {:02x}:{:02x} {}",
+                v.start, v.end, v.offset, v.dev_major, v.dev_minor, v.ino
+            );
+        }
+    }
 }
 
 /// Live view of guest address spaces, installed with [`Vfs::set_proc_memory`] by the
@@ -440,6 +520,14 @@ impl ProcVmaInfo {
 pub trait ProcMemory: Send + Sync {
     /// Current mappings of `space`, in address order.
     fn vmas(&self, space: Handle<AddressSpace>) -> Vec<VmaInfo>;
+
+    /// Current mappings of `space` paired with their [`rvisor_kernel_mm::VmaOrigin`] metadata.
+    fn named_vmas(&self, space: Handle<AddressSpace>) -> Vec<NamedVmaInfo> {
+        self.vmas(space)
+            .into_iter()
+            .map(|vma| NamedVmaInfo { vma, origin: None })
+            .collect()
+    }
 }
 
 /// Soft/hard resource limit pair (`None` represents `unlimited` / `RLIM_INFINITY`).
@@ -1076,6 +1164,51 @@ impl ProcContext {
         space.is_valid().then(|| memory.vmas(space))
     }
 
+    /// Live named mappings of process `pid`, if a [`ProcMemory`] is installed.
+    fn live_named_vmas(&self, thread: &RegisteredThread, pid: u32) -> Option<Vec<NamedVmaInfo>> {
+        let memory = self.vfs.as_ref()?.upgrade()?.proc_memory()?;
+        let leader = self.leader(thread, pid)?;
+        let space = self.tasks.task_handles(thread, leader)?.address_space;
+        space.is_valid().then(|| memory.named_vmas(space))
+    }
+
+    fn resolve_proc_vma<'a>(
+        &self,
+        thread: &RegisteredThread,
+        named: &'a NamedVmaInfo,
+        cache: &mut HashMap<(u64, u64, &'a str), (bool, Option<String>)>,
+    ) -> ProcVmaInfo {
+        let (deleted, live_path) = match named.origin.as_deref() {
+            Some(orig) if orig.mount.is_valid() && orig.dentry.is_valid() => {
+                let key = (orig.dev, orig.ino, orig.path.as_ref());
+                let (del, path) = cache.entry(key).or_insert_with(|| {
+                    let Some(vfs) = self.vfs.as_ref().and_then(Weak::upgrade) else {
+                        return (orig.deleted, None);
+                    };
+                    let deleted = if orig.deleted {
+                        true
+                    } else {
+                        vfs.is_dentry_unlinked(
+                            thread,
+                            orig.mount,
+                            orig.dentry,
+                            &orig.path,
+                            orig.dev,
+                            orig.ino,
+                        )
+                    };
+                    let live_path =
+                        vfs.mounts()
+                            .resolve_dentry_path(thread, orig.mount, orig.dentry);
+                    (deleted, live_path)
+                });
+                (*del, path.as_deref())
+            }
+            _ => (false, None),
+        };
+        ProcVmaInfo::from_named_vma_info_with_path(named, deleted, live_path)
+    }
+
     fn vm_size_bytes(&self, thread: &RegisteredThread, pid: u32, info: &ProcProcessInfo) -> u64 {
         match self.live_vmas(thread, pid) {
             Some(vmas) => vmas.iter().map(|v| v.end - v.start).sum(),
@@ -1083,11 +1216,12 @@ impl ProcContext {
         }
     }
 
-    /// File table of process `pid`: the provider's, else the one its leader runs with.
     fn fd_table(&self, pid: u32) -> Option<Arc<FdTable>> {
-        self.proc_info(pid)
-            .fd_table
-            .or_else(|| self.vfs.as_ref()?.upgrade()?.proc_files(pid))
+        self.vfs
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|vfs| vfs.proc_files(pid))
+            .or_else(|| self.proc_info(pid).fd_table)
     }
 
     /// Open file description behind `fd` of process `pid`.
@@ -1161,11 +1295,12 @@ impl ProcContext {
                     continue;
                 }
                 let target = match &vfs_opt {
-                    Some(vfs) => describe_file_description(vfs, thread, file_h)
-                        .unwrap_or_else(|| format!("anon_inode:[fd-{fd}]")),
-                    None => format!("anon_inode:[fd-{fd}]"),
+                    Some(vfs) => describe_file_description(vfs, thread, file_h),
+                    None => Some(format!("anon_inode:[fd-{fd}]")),
                 };
-                map.insert(fd, target);
+                if let Some(target) = target {
+                    map.insert(fd, target);
+                }
             }
         }
         for (fd, target) in info.custom_fds {
@@ -1188,11 +1323,10 @@ impl ProcContext {
             for (open_fd, file_h) in fd_table.list_open_fds() {
                 if open_fd == fd {
                     let vfs_opt = self.vfs.as_ref().and_then(Weak::upgrade);
-                    return Some(match &vfs_opt {
-                        Some(vfs) => describe_file_description(vfs, thread, file_h)
-                            .unwrap_or_else(|| format!("anon_inode:[fd-{fd}]")),
-                        None => format!("anon_inode:[fd-{fd}]"),
-                    });
+                    return match &vfs_opt {
+                        Some(vfs) => describe_file_description(vfs, thread, file_h),
+                        None => Some(format!("anon_inode:[fd-{fd}]")),
+                    };
                 }
             }
         }
@@ -1593,39 +1727,17 @@ impl ProcContext {
         if !self.is_pid_live(pid) {
             return Err(Errno::ESRCH);
         }
-        let vmas = match self.live_vmas(thread, pid) {
-            Some(live) => live
-                .iter()
-                .map(|v| ProcVmaInfo::from_vma_info(v, 0, 0, 0, None))
-                .collect(),
+        let vmas = match self.live_named_vmas(thread, pid) {
+            Some(live) => {
+                let mut cache: HashMap<(u64, u64, &str), (bool, Option<String>)> = HashMap::new();
+                live.iter()
+                    .map(|named| self.resolve_proc_vma(thread, named, &mut cache))
+                    .collect()
+            }
             None => self.proc_info(pid).vmas,
         };
         for v in &vmas {
-            let r = if v.read { 'r' } else { '-' };
-            let w = if v.write { 'w' } else { '-' };
-            let x = if v.exec { 'x' } else { '-' };
-            let s = if v.shared { 's' } else { 'p' };
-            match &v.pathname {
-                Some(path) if !path.is_empty() => {
-                    let prefix = format!(
-                        "{:08x}-{:08x} {r}{w}{x}{s} {:08x} {:02x}:{:02x} {}",
-                        v.start, v.end, v.offset, v.dev_major, v.dev_minor, v.ino
-                    );
-                    let pad = 73usize.saturating_sub(prefix.len()).max(1);
-                    let _ = write!(out, "{prefix}");
-                    for _ in 0..pad {
-                        out.push(b' ');
-                    }
-                    let _ = writeln!(out, "{path}");
-                }
-                _ => {
-                    let _ = writeln!(
-                        out,
-                        "{:08x}-{:08x} {r}{w}{x}{s} {:08x} {:02x}:{:02x} {}",
-                        v.start, v.end, v.offset, v.dev_major, v.dev_minor, v.ino
-                    );
-                }
-            }
+            format_maps_line(v, out);
         }
         Ok(())
     }
@@ -2093,8 +2205,8 @@ impl FsBacking for ProcFsBacking {
         true
     }
 
-    fn revalidate(&self, thread: &RegisteredThread, ino: u64) -> bool {
-        match decode_proc_ino(ino) {
+    fn revalidate(&self, thread: &RegisteredThread, ino: u64) -> Revalidated {
+        let live = match decode_proc_ino(ino) {
             DecodedProcIno::Static => true,
             DecodedProcIno::PidDir(pid) | DecodedProcIno::PidFile(pid, _) => {
                 self.ctx.is_pid_live(pid)
@@ -2108,7 +2220,8 @@ impl FsBacking for ProcFsBacking {
             DecodedProcIno::TaskDir(pid, tid) | DecodedProcIno::TaskFile(pid, tid, _) => {
                 self.ctx.find_task_in_group(thread, pid, tid).is_some()
             }
-        }
+        };
+        live.into()
     }
 
     fn has_dynamic_symlinks(&self) -> bool {
@@ -2886,5 +2999,361 @@ impl ProcFs {
     /// Explicitly run dentry eviction and memory reclamation on `procfs`.
     pub fn reclaim_stale(&self, thread: &mut RegisteredThread) {
         let _ = self.fs.evict_to_budget(thread);
+    }
+}
+
+#[cfg(test)]
+mod maps_format_tests {
+    use super::*;
+    use crate::abi::makedev;
+    use rvisor_kernel_core::Prot;
+    use rvisor_kernel_mm::{MappingFlags, VmaOrigin};
+
+    fn vma(
+        start: u64,
+        end: u64,
+        prot: Prot,
+        flags: MappingFlags,
+        kind: MappingKind,
+        file_offset: u64,
+    ) -> VmaInfo {
+        VmaInfo {
+            start,
+            end,
+            prot,
+            flags,
+            kind,
+            file_offset,
+            file_content: Handle::INVALID,
+        }
+    }
+
+    fn format_one(named: &NamedVmaInfo, deleted: bool) -> String {
+        let info = ProcVmaInfo::from_named_vma_info(named, deleted);
+        let mut out = Vec::new();
+        format_maps_line(&info, &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn maps_line_shapes_match_linux() {
+        let ro_priv = Prot::READ;
+        let rx_priv = Prot::READ.union(Prot::EXEC);
+        let rw_priv = Prot::READ.union(Prot::WRITE);
+        let rw_shared = MappingFlags::SHARED;
+        let priv_flags = MappingFlags::PRIVATE;
+
+        // Regular file with non-zero offset, major:minor, inode.
+        let file_orig = Arc::new(VmaOrigin::new(
+            "/usr/lib/libfoo.so.1",
+            makedev(0x103, 1),
+            67965,
+            Handle::INVALID,
+            Handle::INVALID,
+            false,
+        ));
+        let line = format_one(
+            &NamedVmaInfo {
+                vma: vma(
+                    0x7aa926935000,
+                    0x7aa926936000,
+                    rx_priv,
+                    priv_flags,
+                    MappingKind::File,
+                    0x1000,
+                ),
+                origin: Some(Arc::clone(&file_orig)),
+            },
+            false,
+        );
+        assert_eq!(
+            line,
+            "7aa926935000-7aa926936000 r-xp 00001000 103:01 67965                     /usr/lib/libfoo.so.1\n"
+        );
+        assert_eq!(line.find("/usr/lib/libfoo.so.1"), Some(73));
+
+        // Same file after unlink: appends " (deleted)" without duplicating it.
+        let del_line = format_one(
+            &NamedVmaInfo {
+                vma: vma(
+                    0x7aa926935000,
+                    0x7aa926936000,
+                    ro_priv,
+                    priv_flags,
+                    MappingKind::File,
+                    0,
+                ),
+                origin: Some(file_orig),
+            },
+            true,
+        );
+        assert_eq!(
+            del_line,
+            "7aa926935000-7aa926936000 r--p 00000000 103:01 67965                     /usr/lib/libfoo.so.1 (deleted)\n"
+        );
+
+        // Device node mapping (e.g. /dev/nvidia-uvm) with offset.
+        let dev_orig = Arc::new(VmaOrigin::new(
+            "/dev/nvidia-uvm",
+            makedev(0, 5),
+            42,
+            Handle::INVALID,
+            Handle::INVALID,
+            false,
+        ));
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x7f0000000000,
+                        0x7f0000200000,
+                        rw_priv,
+                        rw_shared,
+                        MappingKind::Device,
+                        0x20000
+                    ),
+                    origin: Some(dev_orig),
+                },
+                false,
+            ),
+            "7f0000000000-7f0000200000 rw-s 00020000 00:05 42                         /dev/nvidia-uvm\n"
+        );
+
+        // /dev/zero private vs shared.
+        let dz_priv = Arc::new(VmaOrigin::new(
+            "/dev/zero",
+            makedev(0, 5),
+            6,
+            Handle::INVALID,
+            Handle::INVALID,
+            false,
+        ));
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x10000000,
+                        0x10002000,
+                        rw_priv,
+                        priv_flags,
+                        MappingKind::Anonymous,
+                        0
+                    ),
+                    origin: Some(dz_priv),
+                },
+                false,
+            ),
+            "10000000-10002000 rw-p 00000000 00:05 6                                  /dev/zero\n"
+        );
+        let dz_shared = Arc::new(VmaOrigin::new(
+            "/dev/zero",
+            makedev(0, 5),
+            6,
+            Handle::INVALID,
+            Handle::INVALID,
+            true,
+        ));
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x10002000,
+                        0x10004000,
+                        rw_priv,
+                        rw_shared,
+                        MappingKind::Anonymous,
+                        0
+                    ),
+                    origin: Some(dz_shared),
+                },
+                false,
+            ),
+            "10002000-10004000 rw-s 00000000 00:05 6                                  /dev/zero (deleted)\n"
+        );
+
+        // /dev/shm and memfd.
+        let shm = Arc::new(VmaOrigin::new(
+            "/dev/shm/ring",
+            makedev(0, 26),
+            11,
+            Handle::INVALID,
+            Handle::INVALID,
+            false,
+        ));
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x20000000,
+                        0x20001000,
+                        rw_priv,
+                        rw_shared,
+                        MappingKind::File,
+                        0
+                    ),
+                    origin: Some(shm),
+                },
+                false,
+            ),
+            "20000000-20001000 rw-s 00000000 00:1a 11                                 /dev/shm/ring\n"
+        );
+        let memfd = Arc::new(VmaOrigin::new(
+            "/memfd:jit",
+            makedev(0, 1),
+            99,
+            Handle::INVALID,
+            Handle::INVALID,
+            true,
+        ));
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x20001000,
+                        0x20002000,
+                        rw_priv,
+                        rw_shared,
+                        MappingKind::File,
+                        0
+                    ),
+                    origin: Some(memfd),
+                },
+                true,
+            ),
+            "20001000-20002000 rw-s 00000000 00:01 99                                 /memfd:jit (deleted)\n"
+        );
+
+        // Pseudo-names: [heap], [stack], [vvar], [vdso].
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x00600000,
+                        0x00621000,
+                        rw_priv,
+                        priv_flags,
+                        MappingKind::Brk,
+                        0
+                    ),
+                    origin: None,
+                },
+                false,
+            ),
+            "00600000-00621000 rw-p 00000000 00:00 0                                  [heap]\n"
+        );
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x7ffffffde000,
+                        0x7ffffffff000,
+                        rw_priv,
+                        priv_flags,
+                        MappingKind::Anonymous,
+                        0
+                    ),
+                    origin: Some(VmaOrigin::stack()),
+                },
+                false,
+            ),
+            "7ffffffde000-7ffffffff000 rw-p 00000000 00:00 0                          [stack]\n"
+        );
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x7ffff7fc0000,
+                        0x7ffff7fc4000,
+                        ro_priv,
+                        priv_flags,
+                        MappingKind::Vvar,
+                        0
+                    ),
+                    origin: None,
+                },
+                false,
+            ),
+            "7ffff7fc0000-7ffff7fc4000 r--p 00000000 00:00 0                          [vvar]\n"
+        );
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x7ffff7fc4000,
+                        0x7ffff7fc6000,
+                        rx_priv,
+                        priv_flags,
+                        MappingKind::Vdso,
+                        0
+                    ),
+                    origin: None,
+                },
+                false,
+            ),
+            "7ffff7fc4000-7ffff7fc6000 r-xp 00000000 00:00 0                          [vdso]\n"
+        );
+
+        // Trampoline and anonymous mappings have empty names and no trailing spaces.
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x7fffff000000,
+                        0x7fffff001000,
+                        rx_priv,
+                        priv_flags,
+                        MappingKind::Trampoline,
+                        0
+                    ),
+                    origin: None,
+                },
+                false,
+            ),
+            "7fffff000000-7fffff001000 r-xp 00000000 00:00 0\n"
+        );
+        assert_eq!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x7f1234000000,
+                        0x7f1234010000,
+                        rw_priv,
+                        priv_flags,
+                        MappingKind::Anonymous,
+                        0
+                    ),
+                    origin: None,
+                },
+                false,
+            ),
+            "7f1234000000-7f1234010000 rw-p 00000000 00:00 0\n"
+        );
+
+        // Newline in filename is escaped as \012.
+        let nl = Arc::new(VmaOrigin::new(
+            "/tmp/a\nb",
+            makedev(0, 2),
+            7,
+            Handle::INVALID,
+            Handle::INVALID,
+            false,
+        ));
+        assert!(
+            format_one(
+                &NamedVmaInfo {
+                    vma: vma(
+                        0x30000000,
+                        0x30001000,
+                        ro_priv,
+                        priv_flags,
+                        MappingKind::File,
+                        0
+                    ),
+                    origin: Some(nl),
+                },
+                false,
+            )
+            .ends_with(" /tmp/a\\012b\n")
+        );
     }
 }

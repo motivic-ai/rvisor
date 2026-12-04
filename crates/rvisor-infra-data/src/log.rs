@@ -30,10 +30,10 @@ const STACK_WAL_WRITE_MAX: usize = 4096;
 /// Binary magic bytes at the start of a local data WAL file (`"RVDW"`).
 pub const DATA_WAL_MAGIC: [u8; 4] = *b"RVDW";
 
-/// Current binary WAL file format version. v2 adds the session commands and the optional
-/// standalone expiry on object creation; a v1 file is upgraded in place when opened, so older
-/// binaries reject it cleanly instead of misreading the new records.
-pub const DATA_WAL_VERSION: u16 = 2;
+/// Current binary WAL file format version. v3 accompanies the v2 queue put layout with per-message
+/// expiry (`WAL_CMD_QUEUE_PUT_V2`) and expiry drop records (`WAL_CMD_QUEUE_EXPIRE_SEQS`); older
+/// WAL files are rejected cleanly on open.
+pub const DATA_WAL_VERSION: u16 = 3;
 
 const WAL_FILE_HEADER_LEN: usize = 12;
 const WAL_RECORD_HEADER_LEN: usize = 25;
@@ -97,19 +97,90 @@ pub struct DataLogEntry {
     pub payload: Vec<u8>,
 }
 
+/// The outcome of a write that was answered `Timeout` while its log entry was still in flight.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum UnresolvedSync {
+    /// Not committed and not given up: ask again.
+    Pending,
+    /// Committed, at this log index.
+    Committed(u64),
+    /// It will not be applied by this node: refused, or leadership went before it committed.
+    Lost,
+}
+
+/// Default object-gate wait budget, matching the Raft node's default proposal wait.
+pub(crate) const DEFAULT_PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Abstract append-only replicated log mirroring `rvisor-infra-log::raft::ReplicatedLog`.
 pub trait DataLog: Send + Sync {
+    /// Check whether this member's state machine can still serve requests.
+    /// After open, direct ring responders also use this check on the connection thread.
+    fn check_state(&self) -> Result<(), DataError> {
+        Ok(())
+    }
+
     /// Append a single serialized state-machine command and return its 1-based index.
     fn append(&self, payload: &[u8]) -> Result<u64, DataError>;
 
+    /// Upper bound for an object gate waiting for outstanding writes.
+    fn proposal_timeout(&self) -> Duration {
+        DEFAULT_PROPOSAL_TIMEOUT
+    }
+
+    /// Order a read with the actor's delivery of proposal receipts.
+    fn actor_read_index(&self) -> Result<u64, DataError> {
+        if self.is_replicated() {
+            return Err(DataError::Timeout(
+                "log cannot order a read with a parked receipt".into(),
+            ));
+        }
+        self.linearize_barrier()
+    }
+
+    /// Number of proposals refused before append by the replicated log.
+    fn refusal_generation(&self) -> u64 {
+        0
+    }
+
+    /// Append in the admitted term. Queue-backed replicated logs fence at the actor.
+    fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
+        if term != self.leader_term() {
+            return Err(DataError::NotLeader {
+                leader_addr: String::new(),
+                msg: "admitted term has ended".into(),
+            });
+        }
+        self.append(payload)
+    }
+
     /// Enqueue a single serialized state-machine command into the WAL without blocking on disk
     /// sync yet, returning `(log_index, sync_token)` for [`Self::wait_synced`].
+    /// A replicated enqueue returns zero for an index assigned later. Its opaque token
+    /// yields the committed index through [`Self::wait_synced_index`]. A replicated log that
+    /// commits inside the enqueue returns the index here with token 0.
+    ///
+    /// On error, only `DataError::Timeout` may have appended. Every other error
+    /// guarantees this command was refused. A log that hands a command off must return a token
+    /// and report an unknown outcome through it: a timeout without a token has nothing to poll,
+    /// and a later write can move the applied index past the record (#1991), as with a
+    /// synchronous append that timed out.
     ///
     /// Allows callers to coalesce concurrent durable writers onto a single group-commit `fdatasync`
     /// while preserving strict WAL ordering.
     fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
         let idx = self.append(payload)?;
         Ok((idx, 0))
+    }
+
+    /// Like [`Self::append_enqueue`], optionally fencing the term and refusal generation
+    /// before the replicated log appends the proposal.
+    fn append_enqueue_for_term(
+        &self,
+        payload: &[u8],
+        _expected_term: Option<LeaderTerm>,
+        _unless_refused_since: Option<u64>,
+    ) -> Result<(u64, u64), DataError> {
+        self.append_enqueue(payload)
     }
 
     /// Enqueue a single serialized state-machine command formed by concatenating `prefix` and
@@ -125,8 +196,21 @@ pub trait DataLog: Send + Sync {
         self.append_enqueue(&combined)
     }
 
+    /// Like [`Self::append_enqueue_prefixed`], with the same optional term and refusal
+    /// generation fences as [`Self::append_enqueue_for_term`].
+    fn append_enqueue_prefixed_for_term(
+        &self,
+        prefix: &[u8],
+        payload: &[u8],
+        _expected_term: Option<LeaderTerm>,
+        _unless_refused_since: Option<u64>,
+    ) -> Result<(u64, u64), DataError> {
+        self.append_enqueue_prefixed(prefix, payload)
+    }
+
     /// Enqueue a batch of serialized state-machine commands into the WAL without blocking on disk
-    /// sync yet, returning `(log_indices, sync_token)` for [`Self::wait_synced`].
+    /// sync yet, returning `(log_indices, sync_token)` for [`Self::wait_synced`]. Replicated
+    /// enqueues return zero for each index until the batch commits.
     fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
         let mut indices = Vec::with_capacity(payloads.len());
         let mut max_tok = 0u64;
@@ -138,10 +222,44 @@ pub trait DataLog: Send + Sync {
         Ok((indices, max_tok))
     }
 
+    /// Like [`Self::append_batch_enqueue`], with the same optional term and refusal
+    /// generation fences as [`Self::append_enqueue_for_term`].
+    fn append_batch_enqueue_for_term(
+        &self,
+        payloads: &[Vec<u8>],
+        _expected_term: Option<LeaderTerm>,
+        _unless_refused_since: Option<u64>,
+    ) -> Result<(Vec<u64>, u64), DataError> {
+        self.append_batch_enqueue(payloads)
+    }
+
     /// Block until the `sync_token` returned by [`Self::append_enqueue`] is durably persisted.
     fn wait_synced(&self, _sync_token: u64) -> Result<(), DataError> {
         Ok(())
     }
+
+    /// Like [`Self::wait_synced`], also returning the committed log index when known (used by
+    /// replicated logs whose index is assigned asynchronously by the consensus actor).
+    fn wait_synced_index(&self, sync_token: u64) -> Result<u64, DataError> {
+        self.wait_synced(sync_token)?;
+        Ok(0)
+    }
+
+    /// Whether `sync_token` is a write whose wait ran out (`wait_synced*` answered `Timeout`)
+    /// while the log still tracks it, so that [`Self::poll_unresolved`] will say what became of
+    /// it. `false` for a log whose `Timeout` is final.
+    fn is_unresolved(&self, _sync_token: u64) -> bool {
+        false
+    }
+
+    /// What became of a write for which [`Self::is_unresolved`] was true. A resolved outcome is
+    /// reported once; after it the token is forgotten.
+    fn poll_unresolved(&self, _sync_token: u64) -> UnresolvedSync {
+        UnresolvedSync::Lost
+    }
+
+    /// Stop tracking an unresolved write whose outcome nobody will ask for.
+    fn forget_unresolved(&self, _sync_token: u64) {}
 
     /// Return the highest `sync_token` known to be durably persisted on disk if this log
     /// guarantees monotonic `sync_token` durability (all tokens `<= returned` are durable).
@@ -202,6 +320,13 @@ pub trait DataLog: Send + Sync {
     /// [`crate::DataRaftStateMachine`]).
     fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
         Ok(None)
+    }
+
+    /// Whether [`Self::state_snapshot`] returns one, without building it. A service on such a
+    /// log replaces every catalog entry when it takes leadership; on any other log the entries
+    /// stay across terms.
+    fn has_state_snapshot(&self) -> bool {
+        false
     }
 
     /// Return `(applied_index, snapshot_index, applied_bytes)` for replicated logs that support
@@ -867,6 +992,8 @@ impl Drop for GroupCommitHandle {
 /// Durable local CRC32C WAL implementing [`DataLog`] with in-memory, buffered, and group-commit
 /// `fdatasync` modes.
 pub struct LocalWalDataLog {
+    #[cfg(test)]
+    pub(crate) before_append: std::sync::OnceLock<Box<dyn Fn(u8) + Send + Sync>>,
     mode: DurabilityMode,
     state_dir: Option<PathBuf>,
     wal_path: Option<PathBuf>,
@@ -895,6 +1022,8 @@ impl LocalWalDataLog {
     /// Create a pure in-memory [`LocalWalDataLog`].
     pub fn in_memory() -> Self {
         Self {
+            #[cfg(test)]
+            before_append: Default::default(),
             mode: DurabilityMode::InMemory,
             state_dir: None,
             wal_path: None,
@@ -957,12 +1086,7 @@ impl LocalWalDataLog {
                 )));
             }
             let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
-            if ver == 1 {
-                file.seek(SeekFrom::Start(0))?;
-                file.write_all(&encode_wal_file_header())?;
-                file.sync_data()?;
-                file.seek(SeekFrom::Start(WAL_FILE_HEADER_LEN as u64))?;
-            } else if ver != DATA_WAL_VERSION {
+            if ver != DATA_WAL_VERSION {
                 return Err(DataError::InternalError(format!(
                     "unsupported WAL version {ver} in {}",
                     wal_path.display()
@@ -1048,6 +1172,8 @@ impl LocalWalDataLog {
         };
 
         Ok(Self {
+            #[cfg(test)]
+            before_append: Default::default(),
             mode,
             state_dir: Some(dir),
             wal_path: Some(wal_path),
@@ -1262,6 +1388,10 @@ impl DataLog for LocalWalDataLog {
     }
 
     fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        #[cfg(test)]
+        if let (Some(hook), Some(&opcode)) = (self.before_append.get(), payload.first()) {
+            hook(opcode);
+        }
         self.append_enqueue_prefixed(&[], payload)
     }
 
@@ -1717,7 +1847,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_wal_is_upgraded_in_place_and_unknown_versions_are_rejected() {
+    fn unsupported_wal_versions_are_rejected() {
         let dir = fresh_dir("version");
         let wal = dir.join("data.wal");
         {
@@ -1726,21 +1856,18 @@ mod tests {
             log.append(b"record").unwrap();
         }
         let mut bytes = fs::read(&wal).unwrap();
-        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
-        fs::write(&wal, &bytes).unwrap();
-        {
-            let log =
-                LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
-            assert_eq!(log.replay_from(1).unwrap().len(), 1);
-        }
-        let mut bytes = fs::read(&wal).unwrap();
         assert_eq!(bytes[4..6], DATA_WAL_VERSION.to_le_bytes());
 
-        bytes[4..6].copy_from_slice(&(DATA_WAL_VERSION + 1).to_le_bytes());
-        fs::write(&wal, &bytes).unwrap();
-        let err =
-            LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap_err();
-        assert!(err.to_string().contains("unsupported WAL version"), "{err}");
+        for bad_ver in [1u16, 2u16, DATA_WAL_VERSION + 1] {
+            bytes[4..6].copy_from_slice(&bad_ver.to_le_bytes());
+            fs::write(&wal, &bytes).unwrap();
+            let err =
+                LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported WAL version"),
+                "ver {bad_ver}: {err}"
+            );
+        }
     }
 
     fn rw_file(path: &Path) -> File {
@@ -1908,7 +2035,7 @@ mod tests {
             fs::read(dir.join("data.wal")).unwrap()
         };
         let buffered = wal_bytes(DurabilityMode::WalBuffered);
-        assert_eq!(&buffered[..6], b"RVDW\x02\x00");
+        assert_eq!(&buffered[..6], b"RVDW\x03\x00");
         assert_eq!(wal_bytes(DurabilityMode::WalFdatasyncGroupCommit), buffered);
     }
 

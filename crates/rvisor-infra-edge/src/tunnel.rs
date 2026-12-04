@@ -1,25 +1,17 @@
-//! Canonical fixed-layout binary UDP tunnel wire protocol (`"RVTN"`) shared
-//! bit-for-bit between `rvisor-infra-edge`, `rvisor-worker-switch`, and
-//! cross-region peer edges (L10).
+//! The edge shares the 48-byte RVTN [`TunnelHeader`] (versions 1 and 2), 40-byte
+//! [`MovedPayload`], empty `UnknownSandbox` payload and 32-byte intra-region
+//! HMAC-SHA256 trailer with the worker switch.
 //!
-//! Wire layout (`N = 2` current, `N - 1 = 1` accepted, little-endian,
-//! naturally aligned, zero implicit padding):
-//! - Fixed 48-byte [`TunnelHeader`] (`0..48`)
-//! - Optional 40-byte [`MovedPayload`] for [`TunnelMessageType::Moved`]
-//! - Empty payload for [`TunnelMessageType::UnknownSandbox`]
-//! - Optional 32-byte intra-region HMAC-SHA256 trailer when [`TunnelFlags::AUTHENTICATED`] is set
-//! - Optional 16-byte [`AeadEnvelopePrefix`] (`48..64`) + ciphertext + 16-byte Poly1305 tag
-//!   when [`TunnelFlags::ENCRYPTED`] / [`TunnelMessageType::HairpinEncap`] is set, using
-//!   the 64-byte `TunnelHeader || AeadEnvelopePrefix` prefix as RFC 8439 AAD and bytes
-//!   `52..64` (`nonce_salt || seq`) as the 96-bit nonce.
+//! Between regional edges, a `HairpinEncap` datagram carries the header, a
+//! 26-byte [`RelayEnvelopePrefix`], the ciphertext and a 16-byte Poly1305 tag.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use rvisor_protocol::{JobId, PlacementEpoch, WireError, WorkerId};
 
 use crate::crypto::{
-    CryptoError, aead_open_in_place, aead_seal_in_place, hmac_sha256_parts,
-    verify_hmac_sha256_parts,
+    CryptoError, RelaySubkey, aead_seal_in_place, chacha20_xor_in_place, hmac_sha256,
+    hmac_sha256_parts, verify_aead_tag, verify_hmac_sha256_parts,
 };
 
 /// Magic bytes identifying an rvisor dataplane UDP tunnel frame (`"RVTN"`).
@@ -37,14 +29,14 @@ pub const TUNNEL_VERSION: u8 = TUNNEL_PROTOCOL_VERSION;
 /// Maximum inner payload bytes carried in a single tunnel UDP datagram.
 pub const MAX_TUNNEL_PAYLOAD_LEN: usize = 65_000;
 
-/// Fixed wire size of [`AeadEnvelopePrefix`] (`key_id: 2 + reserved: 2 + nonce_salt: 4 + seq: 8`).
-pub const AEAD_ENVELOPE_PREFIX_LEN: usize = 16;
+/// Fixed wire size of [`RelayEnvelopePrefix`] (`key_id: 2 + sender: 16 + seq: 8`).
+pub const AEAD_ENVELOPE_PREFIX_LEN: usize = 26;
 
 /// Size of an RFC 8439 Poly1305 authentication tag in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
 
 /// Total wire overhead of an encrypted AEAD envelope beyond the 48-byte `TunnelHeader`:
-/// `AeadEnvelopePrefix (16 B) + Poly1305 tag (16 B) = 32 B`.
+/// `RelayEnvelopePrefix (26 B) + Poly1305 tag (16 B) = 42 B`.
 pub const AEAD_ENVELOPE_OVERHEAD: usize = AEAD_ENVELOPE_PREFIX_LEN + AEAD_TAG_LEN;
 
 /// Convenience alias for [`AEAD_ENVELOPE_OVERHEAD`].
@@ -52,6 +44,14 @@ pub const HAIRPIN_AEAD_OVERHEAD: usize = AEAD_ENVELOPE_OVERHEAD;
 
 /// Wire size of the intra-region HMAC-SHA256 authentication trailer.
 pub const HMAC_TRAILER_LEN: usize = 32;
+
+/// Domain label for the same-region tunnel MAC key.
+pub const INTRA_REGION_MAC_LABEL: &[u8] = b"rvisor intra-region tunnel mac";
+
+/// Derive the HMAC-SHA256 key for authenticating same-region tunnel frames.
+pub fn intra_region_mac_key(tunnel_key: &[u8; 32]) -> [u8; 32] {
+    hmac_sha256(tunnel_key, INTRA_REGION_MAC_LABEL)
+}
 
 /// Returns `true` if `version` is within `[N - 1, N]` (`1..=2`).
 #[inline]
@@ -106,6 +106,8 @@ impl TunnelFlags {
     pub const ENCRYPTED: Self = Self(1 << 6);
     /// Header + payload are authenticated with a 32-byte intra-region HMAC-SHA256 trailer.
     pub const AUTHENTICATED: Self = Self(1 << 7);
+    /// Edge-initiated ingress packet (edge -> switch) or its reply (switch -> edge).
+    pub const EDGE_INGRESS: Self = Self(1 << 8);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -139,6 +141,8 @@ pub const TUNNEL_FLAG_EGRESS_OUTBOUND: u16 = TunnelFlags::EGRESS_OUTBOUND.0;
 pub const TUNNEL_FLAG_ENCRYPTED: u16 = TunnelFlags::ENCRYPTED.0;
 /// Header + payload carry a 32-byte intra-region HMAC-SHA256 trailer (`1 << 7`).
 pub const TUNNEL_FLAG_AUTHENTICATED: u16 = TunnelFlags::AUTHENTICATED.0;
+/// Edge-initiated ingress packet or its reply (`1 << 8`).
+pub const TUNNEL_FLAG_EDGE_INGRESS: u16 = TunnelFlags::EDGE_INGRESS.0;
 
 /// Discriminant for canonical UDP tunnel frames (`TunnelHeader` byte 5).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -360,64 +364,37 @@ impl TunnelHeader {
     }
 }
 
-/// Fixed 16-byte AEAD envelope prefix immediately following [`TunnelHeader`]
-/// whenever [`TunnelFlags::ENCRYPTED`] or [`TunnelMessageType::HairpinEncap`] is set.
-///
-/// Wire layout (datagram bytes `48..64`, naturally aligned, zero implicit padding):
-/// - `0..2` (`48..50`): `key_id: u16` (LE)
-/// - `2..4` (`50..52`): `reserved: u16` (LE, `0` in version >= 2)
-/// - `4..8` (`52..56`): `nonce_salt: u32` (LE)
-/// - `8..16` (`56..64`): `seq: u64` (LE)
+/// Edge relay prefix at datagram bytes 48..74 (little-endian key ID and sequence).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct AeadEnvelopePrefix {
+pub struct RelayEnvelopePrefix {
     pub key_id: u16,
-    pub nonce_salt: u32,
+    pub sender: [u8; 16],
     pub seq: u64,
 }
 
-impl AeadEnvelopePrefix {
-    /// Fixed wire size in bytes.
+impl RelayEnvelopePrefix {
     pub const WIRE_LEN: usize = AEAD_ENVELOPE_PREFIX_LEN;
 
-    /// Derive the 12-byte RFC 8439 ChaCha20-Poly1305 nonce (`nonce_salt LE || seq LE`).
-    #[inline]
-    pub const fn nonce(&self) -> [u8; 12] {
-        let s = self.nonce_salt.to_le_bytes();
-        let q = self.seq.to_le_bytes();
-        [
-            s[0], s[1], s[2], s[3], q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
-        ]
+    pub fn nonce(&self) -> [u8; 12] {
+        let mut nonce = [0; 12];
+        nonce[4..].copy_from_slice(&self.seq.to_le_bytes());
+        nonce
     }
 
-    /// Encode into 16 little-endian bytes.
     pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
-        let mut out = [0u8; Self::WIRE_LEN];
-        out[0..2].copy_from_slice(&self.key_id.to_le_bytes());
-        // 2..4 reserved = 0
-        out[4..8].copy_from_slice(&self.nonce_salt.to_le_bytes());
-        out[8..16].copy_from_slice(&self.seq.to_le_bytes());
+        let mut out = [0; Self::WIRE_LEN];
+        out[..2].copy_from_slice(&self.key_id.to_le_bytes());
+        out[2..18].copy_from_slice(&self.sender);
+        out[18..].copy_from_slice(&self.seq.to_le_bytes());
         out
     }
 
-    /// Decode from 16 little-endian bytes, enforcing zero reserved bytes for `version >= 2`.
-    pub fn decode(bytes: &[u8], version: u8) -> Result<Self, WireError> {
-        if bytes.len() < Self::WIRE_LEN {
-            return Err(WireError::BufferTooShort {
-                expected: Self::WIRE_LEN,
-                actual: bytes.len(),
-            });
+    fn decode(bytes: &[u8]) -> Self {
+        Self {
+            key_id: u16::from_le_bytes(bytes[..2].try_into().unwrap()),
+            sender: bytes[2..18].try_into().unwrap(),
+            seq: u64::from_le_bytes(bytes[18..26].try_into().unwrap()),
         }
-        if version >= 2 && bytes[2..4] != [0, 0] {
-            return Err(WireError::NonZeroReserved("aead_envelope.reserved"));
-        }
-        let key_id = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
-        let nonce_salt = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        Ok(Self {
-            key_id,
-            nonce_salt,
-            seq,
-        })
     }
 }
 
@@ -688,14 +665,12 @@ impl From<CryptoError> for HairpinError {
 
 /// Seal an inner IP packet into a canonical L10 authenticated & encrypted `HairpinEncap` UDP frame.
 ///
-/// Layout: `TunnelHeader (48B) || AeadEnvelopePrefix (16B) || ciphertext (N) || Poly1305 tag (16B)`.
-/// The 64-byte prefix (`TunnelHeader || AeadEnvelopePrefix`) is authenticated as RFC 8439 AEAD AAD,
-/// and bytes `52..64` (`nonce_salt || seq`) form the 96-bit nonce. The caller owns nonce
-/// uniqueness: `prefix` must never repeat under `key`.
+/// The header and relay prefix (74 bytes) are the AAD. Each sequence must be unique
+/// under the sender subkey. The nonce is four zero bytes followed by the sequence in LE.
 pub fn seal_hairpin_frame(
     header: &TunnelHeader,
-    key: &[u8; 32],
-    prefix: AeadEnvelopePrefix,
+    key: &RelaySubkey,
+    prefix: RelayEnvelopePrefix,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, HairpinError> {
     if plaintext.len() > MAX_TUNNEL_PAYLOAD_LEN {
@@ -716,14 +691,14 @@ pub fn seal_hairpin_frame(
     let raw_prefix = prefix.encode();
     let nonce = prefix.nonce();
 
-    let aad_len = TunnelHeader::WIRE_LEN + AeadEnvelopePrefix::WIRE_LEN;
+    let aad_len = TunnelHeader::WIRE_LEN + RelayEnvelopePrefix::WIRE_LEN;
     let mut out = Vec::with_capacity(aad_len + plaintext.len() + AEAD_TAG_LEN);
     out.extend_from_slice(&raw_hdr);
     out.extend_from_slice(&raw_prefix);
     out.extend_from_slice(plaintext);
 
     let (aad, ct) = out.split_at_mut(aad_len);
-    let tag = aead_seal_in_place(key, &nonce, aad, ct);
+    let tag = aead_seal_in_place(&key.0, &nonce, aad, ct);
     out.extend_from_slice(&tag);
     Ok(out)
 }
@@ -733,23 +708,23 @@ pub fn seal_hairpin_frame(
 pub struct HairpinEnvelopeMeta {
     pub header: TunnelHeader,
     pub key_id: u16,
-    pub nonce_salt: u32,
+    pub sender: [u8; 16],
     pub seq: u64,
 }
 
 impl HairpinEnvelopeMeta {
-    /// Return the decoded [`AeadEnvelopePrefix`].
+    /// Return the decoded [`RelayEnvelopePrefix`].
     #[inline]
-    pub const fn prefix(&self) -> AeadEnvelopePrefix {
-        AeadEnvelopePrefix {
+    pub const fn prefix(&self) -> RelayEnvelopePrefix {
+        RelayEnvelopePrefix {
             key_id: self.key_id,
-            nonce_salt: self.nonce_salt,
+            sender: self.sender,
             seq: self.seq,
         }
     }
 }
 
-/// Inspect the unencrypted 64-byte AAD prefix of a `HairpinEncap` frame so the receiver can
+/// Inspect the unencrypted 74-byte AAD prefix of a `HairpinEncap` frame so the receiver can
 /// select the peer region's key and check the replay window before decrypting.
 pub fn peek_hairpin_meta(frame: &[u8]) -> Result<HairpinEnvelopeMeta, HairpinError> {
     let header = TunnelHeader::decode(frame)?;
@@ -762,8 +737,8 @@ pub fn peek_hairpin_meta(frame: &[u8]) -> Result<HairpinEnvelopeMeta, HairpinErr
     if !header.flags.contains(TunnelFlags::ENCRYPTED) {
         return Err(HairpinError::MissingEncryptedFlag);
     }
-    let aad_len = TunnelHeader::WIRE_LEN + AeadEnvelopePrefix::WIRE_LEN;
-    let expected_total = aad_len + (header.payload_len as usize) + AEAD_TAG_LEN;
+    let aad_len = TunnelHeader::WIRE_LEN + RelayEnvelopePrefix::WIRE_LEN;
+    let expected_total = header.encoded_datagram_len();
     if frame.len() < expected_total {
         return Err(HairpinError::Wire(WireError::BufferTooShort {
             expected: expected_total,
@@ -775,12 +750,11 @@ pub fn peek_hairpin_meta(frame: &[u8]) -> Result<HairpinEnvelopeMeta, HairpinErr
             frame.len() - expected_total,
         )));
     }
-    let prefix =
-        AeadEnvelopePrefix::decode(&frame[TunnelHeader::WIRE_LEN..aad_len], header.version)?;
+    let prefix = RelayEnvelopePrefix::decode(&frame[TunnelHeader::WIRE_LEN..aad_len]);
     Ok(HairpinEnvelopeMeta {
         header,
         key_id: prefix.key_id,
-        nonce_salt: prefix.nonce_salt,
+        sender: prefix.sender,
         seq: prefix.seq,
     })
 }
@@ -788,26 +762,62 @@ pub fn peek_hairpin_meta(frame: &[u8]) -> Result<HairpinEnvelopeMeta, HairpinErr
 /// Authenticate and decrypt an L10 `HairpinEncap` frame, returning `(meta, plaintext)`.
 pub fn open_hairpin_frame(
     frame: &[u8],
-    key: &[u8; 32],
+    key: &RelaySubkey,
 ) -> Result<(HairpinEnvelopeMeta, Vec<u8>), HairpinError> {
     let meta = peek_hairpin_meta(frame)?;
-    let aad_len = TunnelHeader::WIRE_LEN + AeadEnvelopePrefix::WIRE_LEN;
-    let plaintext_len = meta.header.payload_len as usize;
-    let tag_start = aad_len + plaintext_len;
-    let total_len = tag_start + AEAD_TAG_LEN;
+    Ok((meta, open_relay_payload(frame, &meta, key)?))
+}
 
-    let aad = &frame[..aad_len];
-    let mut plaintext = frame[aad_len..tag_start].to_vec();
-    let tag: [u8; AEAD_TAG_LEN] = frame[tag_start..total_len].try_into().unwrap();
+// The caller has validated the frame length and header with peek_hairpin_meta.
+pub(crate) fn open_relay_payload(
+    frame: &[u8],
+    meta: &HairpinEnvelopeMeta,
+    key: &RelaySubkey,
+) -> Result<Vec<u8>, CryptoError> {
+    let (aad, body) = frame.split_at(TunnelHeader::WIRE_LEN + RelayEnvelopePrefix::WIRE_LEN);
+    let (ciphertext, tag) = body.split_at(meta.header.payload_len as usize);
     let nonce = meta.prefix().nonce();
-
-    aead_open_in_place(key, &nonce, aad, &mut plaintext, &tag)?;
-    Ok((meta, plaintext))
+    verify_aead_tag(&key.0, &nonce, aad, ciphertext, tag.try_into().unwrap())?;
+    let mut plaintext = ciphertext.to_vec();
+    chacha20_xor_in_place(&key.0, 1, &nonce, &mut plaintext);
+    Ok(plaintext)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intra_region_mac_key_fixed_vector() {
+        let tunnel_key = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            intra_region_mac_key(&tunnel_key),
+            [
+                0xbe, 0x8c, 0x3c, 0xbf, 0x86, 0x30, 0x33, 0xdb, 0x51, 0x64, 0x9b, 0x1f, 0xc8, 0x91,
+                0xa1, 0x36, 0x4b, 0x13, 0x57, 0x52, 0x27, 0x81, 0xd5, 0xf1, 0x67, 0xfb, 0x63, 0xf1,
+                0x9f, 0x45, 0xac, 0xfb
+            ]
+        );
+    }
+
+    #[test]
+    fn intra_region_mac_key_matches_switch_and_separates_primitives() {
+        for tunnel_key in [[0; 32], [0x42; 32], [0xff; 32]] {
+            let mac_key = intra_region_mac_key(&tunnel_key);
+            assert_eq!(
+                mac_key,
+                rvisor_worker_switch::intra_region_mac_key(&tunnel_key)
+            );
+            assert_ne!(mac_key, tunnel_key);
+            assert_ne!(
+                mac_key,
+                rvisor_worker_switch::derive_subkey(
+                    &tunnel_key,
+                    b"rvisor-worker switch policy tokens"
+                )
+            );
+        }
+    }
 
     #[test]
     fn tunnel_header_v1_v2_and_moved_roundtrip() {
@@ -882,7 +892,7 @@ mod tests {
 
     #[test]
     fn hairpin_aead_roundtrip_and_tamper_rejection() {
-        let key = [0x42u8; 32];
+        let key = crate::crypto::derive_relay_subkey(&[0x42; 32], 1, 2, 9, &[23; 16]);
         let hdr = TunnelHeader::data(
             JobId::new(3, 1001),
             77,
@@ -896,9 +906,9 @@ mod tests {
         let mut sealed = seal_hairpin_frame(
             &hdr,
             &key,
-            AeadEnvelopePrefix {
+            RelayEnvelopePrefix {
                 key_id: 9,
-                nonce_salt: 0xA1B2_C3D4,
+                sender: [23; 16],
                 seq: 12345,
             },
             payload,
@@ -909,7 +919,14 @@ mod tests {
             TunnelHeader::WIRE_LEN + AEAD_ENVELOPE_OVERHEAD + payload.len()
         );
 
+        assert_eq!(&sealed[48..50], &9u16.to_le_bytes());
+        assert_eq!(&sealed[50..66], &[23; 16]);
+        assert_eq!(&sealed[66..74], &12345u64.to_le_bytes());
         let (meta, opened) = open_hairpin_frame(&sealed, &key).unwrap();
+        assert_eq!(
+            meta.prefix().nonce(),
+            [0, 0, 0, 0, 0x39, 0x30, 0, 0, 0, 0, 0, 0]
+        );
         assert_eq!(meta.header.job_id, JobId::new(3, 1001));
         assert!(meta.header.flags.contains(TunnelFlags::ENCRYPTED));
         assert_eq!(meta.key_id, 9);

@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+#[cfg(target_os = "linux")]
+use rvisor_kernel_core::PlatformError;
 use rvisor_kernel_core::RegionId;
 
 /// Configurable console output sink used by [`LinuxHost`] and [`PortableHost`].
@@ -245,19 +247,20 @@ impl BackingRegistry {
     pub(crate) fn dup_shared_memfd(
         &self,
         region: RegionId,
-    ) -> Option<(std::os::fd::OwnedFd, usize, u64)> {
+    ) -> Result<(std::os::fd::OwnedFd, usize, u64), PlatformError> {
         use std::os::fd::FromRawFd;
 
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        let stored = guard.get(&region)?;
-        if stored.entry.kind != RegionKind::SharedMemfd || stored.entry.fd < 0 {
-            return None;
-        }
-        let dup = crate::sys::fcntl_dupfd_cloexec(stored.entry.fd).ok()?;
+        let stored = guard
+            .get(&region)
+            .filter(|s| s.entry.kind == RegionKind::SharedMemfd && s.entry.fd >= 0)
+            .ok_or(PlatformError::InvalidArgument)?;
+        let dup =
+            crate::sys::fcntl_dupfd_cloexec(stored.entry.fd).map_err(PlatformError::Backend)?;
         // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returned a fresh, valid, owned file descriptor
         // while `guard` kept `stored.fd_guard` alive across the duplication.
         let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
-        Some((owned, stored.entry.len, stored.entry.fd_offset))
+        Ok((owned, stored.entry.len, stored.entry.fd_offset))
     }
 
     /// Take ownership of a host character-device descriptor and return the
@@ -590,6 +593,10 @@ mod tests {
         }
     }
 
+    fn not_shareable<T>(dup: Result<T, PlatformError>) -> bool {
+        matches!(dup, Err(PlatformError::InvalidArgument))
+    }
+
     #[test]
     fn dup_shared_memfd_checks_kind_and_returns_len_and_offset() {
         let registry = Arc::new(BackingRegistry::new());
@@ -633,7 +640,7 @@ mod tests {
             std::ptr::copy_nonoverlapping(payload.as_ptr(), shared.base as *mut u8, payload.len());
         }
         host.release_region(shared.id).expect("release_region");
-        assert!(registry.dup_shared_memfd(shared.id).is_none());
+        assert!(not_shareable(registry.dup_shared_memfd(shared.id)));
 
         let file = File::from(dup_fd);
         let mut buf = vec![0u8; payload.len()];
@@ -642,7 +649,7 @@ mod tests {
         assert_eq!(&buf, payload);
 
         let priv_anon = host.alloc_region(ps).expect("alloc_region");
-        assert!(registry.dup_shared_memfd(priv_anon.id).is_none());
+        assert!(not_shareable(registry.dup_shared_memfd(priv_anon.id)));
         host.release_region(priv_anon.id).expect("release_region");
 
         let tmp = TempDir::new("dup-shared-memfd-private-file");
@@ -654,11 +661,11 @@ mod tests {
         let priv_file = host
             .map_readonly_private(src, 0, ps)
             .expect("map_readonly_private");
-        assert!(registry.dup_shared_memfd(priv_file.id).is_none());
+        assert!(not_shareable(registry.dup_shared_memfd(priv_file.id)));
         host.release_region(priv_file.id).expect("release_region");
         host.unregister_source(src).expect("unregister_source");
 
-        assert!(registry.dup_shared_memfd(RegionId(u64::MAX)).is_none());
+        assert!(not_shareable(registry.dup_shared_memfd(RegionId(u64::MAX))));
         let neg_id = RegionId(BackingRegistry::next_id());
         registry.register(
             neg_id,
@@ -670,7 +677,7 @@ mod tests {
                 kind: RegionKind::SharedMemfd,
             },
         );
-        assert!(registry.dup_shared_memfd(neg_id).is_none());
+        assert!(not_shareable(registry.dup_shared_memfd(neg_id)));
         registry.unregister(neg_id);
     }
 }

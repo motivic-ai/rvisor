@@ -3,7 +3,7 @@
 //! ELF64 loading, live STW snapshot & lazy restore, `run_task_loop` execution,
 //! and guaranteed leak-free teardown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak, mpsc};
@@ -16,8 +16,10 @@ use rvisor_kernel_abi::signal::SigInfo;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
-use rvisor_kernel_fs::{CgroupController, VfsSnapshot};
-use rvisor_kernel_mm::MmManager;
+use rvisor_kernel_fs::{CgroupController, FdTable, Vfs, VfsSnapshot};
+use rvisor_kernel_mm::{MmManager, VmaOrigin};
+use rvisor_kernel_net::addr::JobId as NetJobId;
+use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
     ElfLoadSpec, Executable, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats,
@@ -44,8 +46,9 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::error::WardenError;
 use crate::fs_mount::{
-    CONSOLE_FDS_KIND, ConsoleFdSnapshot, PROC_META_KIND, ProcMetaSnapshot, RVFS_FS_KIND,
-    RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig, WardenDataFile, WeakMmHost,
+    CONSOLE_FDS_KIND, ConsoleFdSnapshot, ConsoleOutputPump, ConsoleTtyState, PROC_META_KIND,
+    ProcMetaSnapshot, RVFS_FS_KIND, RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig,
+    WardenDataFile, WeakMmHost,
 };
 use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
@@ -135,6 +138,8 @@ pub struct SandboxCompletion {
     pub live_frames_after_teardown: usize,
     /// Exported `RVIM` root image id on guest exit 0 when `export_root_at_exit` was set.
     pub root_export: Option<Result<BlobId, String>>,
+    /// Summary of any shared volume final publish failure during teardown.
+    pub volume_sync_error: Option<String>,
 }
 
 /// Allocate a process-wide unique [`VcpuId`] so multiple sandboxes or in-process
@@ -276,18 +281,22 @@ const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
 /// and guaranteed leak-free kernel + platform stub teardown on normal exit, signal
 /// exit, termination, lease fence expiry, or unexpected drop.
 pub struct RunningSandbox {
+    pub(crate) executor: crate::exec::GuestExecutor,
     quiescence: Arc<QuiescenceDomain>,
     guestfs: Arc<GuestFs>,
     cgroup_controller: Option<Arc<CgroupController>>,
     host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
     data_file: Option<WardenDataFile>,
     exited: Arc<AtomicBool>,
+    fatal_error: Arc<Mutex<Option<String>>>,
     control: TaskControl,
+    signal_delivery_lock: Arc<Mutex<()>>,
     done_rx: Option<mpsc::Receiver<SandboxCompletion>>,
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
     live_snapshot: Arc<dyn LiveSnapshotOps>,
     tty: Option<TtyHandle>,
+    console_output: Arc<ConsoleOutputPump>,
     installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     guest_tx: Option<WardenGuestTxHandle>,
     pass_driver: Option<BackgroundPassHandle>,
@@ -737,6 +746,11 @@ impl RunningSandbox {
             let envp_slices: Vec<&[u8]> = boot.envp.iter().map(Vec::as_slice).collect();
             let mut elf_spec = ElfLoadSpec::new(&argv_slices, &envp_slices);
             elf_spec.execfn = Some(&boot.execfn);
+            if exe.is_none() {
+                elf_spec.exe_origin = vfs
+                    .vma_origin_for_path(&setup_thread, fs.fs_ctx(), &boot.execfn)
+                    .map(Arc::new);
+            }
             elf_spec.vdso_base = mm.vdso_base();
             (elf_spec.hwcap, elf_spec.hwcap2) = (hwcap, hwcap2);
             if let Some(h) = try_host() {
@@ -788,6 +802,8 @@ impl RunningSandbox {
         tasks.set_comm_from_exec_path(owner.handle(), &boot.execfn);
         fs.register_init_process(tgid, Some(&boot), loaded.auxv_bytes());
 
+        let extra_tasks =
+            UnadoptedExtraTasks::empty(Arc::clone(fs.vfs()), Arc::clone(fs.fd_table()));
         Self::spawn_runner(
             platform,
             quiescence,
@@ -797,12 +813,13 @@ impl RunningSandbox {
             fs,
             guest_cpu,
             recorded_guest_cpu,
+            boot.envp,
             setup_thread,
             as_handle,
             1,
             thread_group,
             owner,
-            Vec::new(),
+            extra_tasks,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -811,7 +828,7 @@ impl RunningSandbox {
             Vec::new(),
             vdso_fast_path,
             None,
-            net_config,
+            (net_config.0, net_config.1, None),
         )
     }
 
@@ -893,6 +910,47 @@ impl RunningSandbox {
 
         let is_clone = matches!(options.mode, RestoreMode::Clone { .. });
         let manifest = rvisor_warden_snapshot::SnapshotManifest::load(store.as_ref(), manifest_id)?;
+        if manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "proc_meta_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported proc_meta_v1 blob (expected proc_meta_v2)".into(),
+            )));
+        }
+        if manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "console_fds_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported console_fds_v1 blob (expected console_fds_v2)".into(),
+            )));
+        }
+        if is_clone && (!manifest.volume_mounts.is_empty() || !fs_override.volume_mounts.is_empty())
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+                "cloning a sandbox with mounted shared volumes is not supported".into(),
+            )));
+        }
+        crate::volume::check_volume_mounts_match(
+            &manifest.volume_mounts,
+            &fs_override.volume_mounts,
+        )
+        .map_err(|msg| WardenError::Snapshot(SnapshotError::InvalidArgument(msg)))?;
+        if !manifest.volume_mounts.is_empty() {
+            if !manifest.fs_roots.iter().any(|r| r.fs_kind == RVFS_FS_KIND) {
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "manifest with volume_mounts requires RVFS0001 VFS state".into(),
+                )));
+            }
+            if fs_override.volume_pager.is_none() {
+                return Err(WardenError::Volume(
+                    "--volume requires --pager-socket".into(),
+                ));
+            }
+        }
         let mut image_roots = manifest
             .fs_roots
             .iter()
@@ -1013,6 +1071,10 @@ impl RunningSandbox {
             data_lease_safety_margin: fs_override.data_lease_safety_margin,
             guest_cgroup_dir: fs_override.guest_cgroup_dir,
             export_root_at_exit: fs_override.export_root_at_exit,
+            gpus: fs_override.gpus,
+            volume_mounts: fs_override.volume_mounts,
+            volume_pager: fs_override.volume_pager,
+            volume_placement_epoch: fs_override.volume_placement_epoch,
             ..SandboxFsConfig::default()
         };
 
@@ -1022,7 +1084,7 @@ impl RunningSandbox {
             .map(|&(oid, h)| ((oid & OBJECT_ID_RAW_MASK) as u32, h))
             .collect();
 
-        // 1. Restore task/process tree: prefer `RVPT0001` in `manifest.table_entries`,
+        // 1. Restore task/process tree: prefer `RVPT0002` in `manifest.table_entries`,
         //    falling back to legacy single-task `manifest.live_tasks` for backwards compatibility.
         struct ExtraTaskSpec {
             tid: u32,
@@ -1060,7 +1122,7 @@ impl RunningSandbox {
                     cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                     drop(mm);
                     return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                        format!("invalid RVPT0001 task tree snapshot: {err}"),
+                        format!("invalid RVPT0002 task tree snapshot: {err}"),
                     )));
                 }
             };
@@ -1082,7 +1144,7 @@ impl RunningSandbox {
                     cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                     drop(mm);
                     return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                        format!("RVPT0001 task tree restore failed: {err}"),
+                        format!("RVPT0002 task tree restore failed: {err}"),
                     )));
                 }
             };
@@ -1117,7 +1179,7 @@ impl RunningSandbox {
                 cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                 drop(mm);
                 return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                    "RVPT0001 snapshot missing init thread group".into(),
+                    "RVPT0002 snapshot missing init thread group".into(),
                 )));
             };
             let init_tg_snap = task_tree
@@ -1136,7 +1198,7 @@ impl RunningSandbox {
                 cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                 drop(mm);
                 return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                    "RVPT0001 snapshot missing init task".into(),
+                    "RVPT0002 snapshot missing init task".into(),
                 )));
             };
             let init_task_snap = task_tree.tasks.iter().find(|t| t.tid == init_tid).unwrap();
@@ -1208,7 +1270,7 @@ impl RunningSandbox {
                 cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                 drop(mm);
                 return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                    "snapshot manifest must hold RVPT0001 or exactly one live task".into(),
+                    "snapshot manifest must hold RVPT0002 or exactly one live task".into(),
                 )));
             };
 
@@ -1295,7 +1357,20 @@ impl RunningSandbox {
             )
         };
 
-        // 2. Load optional `/proc` metadata and `console_fds_v1` blobs from `manifest.fs_roots`.
+        let exec_env = if let Some(root) = restored
+            .manifest
+            .fs_roots
+            .iter()
+            .find(|r| r.fs_kind == crate::exec::EXEC_ENV_KIND)
+        {
+            let bytes = store
+                .get_verified(&root.root_blob)
+                .map_err(SnapshotError::from)?;
+            bytes.split(|c| *c == 0).map(<[u8]>::to_vec).collect()
+        } else {
+            Vec::new()
+        };
+        // 2. Load optional `/proc` metadata and `console_fds_v2` blobs from `manifest.fs_roots`.
         let proc_meta = match restored
             .manifest
             .fs_roots
@@ -1327,7 +1402,7 @@ impl RunningSandbox {
 
         // 3. Build SandboxFs: restore `RVFS0001` if present in `manifest.fs_roots`,
         //    otherwise fall back to a clean empty SandboxFs (legacy manifests).
-        let (fs, extra_tasks) = if let Some(rvfs_ref) = restored
+        let (fs, mut extra_tasks, prebuilt_net) = if let Some(rvfs_ref) = restored
             .manifest
             .fs_roots
             .iter()
@@ -1341,7 +1416,12 @@ impl RunningSandbox {
                     "invalid RVFS0001 VFS snapshot: {err}"
                 )))
             })?;
-            let (fs, restored_vfs) = SandboxFs::restore_with_image_root(
+            let net = NetSubsystem::new_default(NetJobId::new(
+                restored.effective_job_id.shard,
+                restored.effective_job_id.sequence,
+            ));
+            let init_table_id = init_resources.fd_table_id.max(1);
+            let (fs, restored_vfs) = match SandboxFs::restore_with_image_root(
                 &setup_thread,
                 &tasks,
                 content_host,
@@ -1349,14 +1429,26 @@ impl RunningSandbox {
                 fs_cfg,
                 &vfs_snap,
                 init_resources.fs_context_id.max(1),
-                init_resources.fd_table_id.max(1),
+                init_table_id,
                 console_fds.as_ref(),
-            )?;
+                |vfs| net.register_with_vfs(vfs),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                    drop(mm);
+                    return Err(err);
+                }
+            };
+            #[cfg(test)]
+            test_hooks::observe_restored_vfs(fs.vfs());
 
+            let mut used_tables = HashSet::from([init_table_id]);
             // Wire each extra live task's restored FdTable and FsContext (sharing pins).
             let mut extra_tasks = Vec::with_capacity(extra_task_specs.len());
             for spec in extra_task_specs {
                 let _ = spec.tid;
+                used_tables.insert(spec.resources.fd_table_id);
                 let files = restored_vfs
                     .fd_tables
                     .get(&spec.resources.fd_table_id)
@@ -1382,18 +1474,39 @@ impl RunningSandbox {
                 });
             }
 
+            for (id, table) in restored_vfs.fd_tables {
+                if !used_tables.contains(&id) {
+                    fs.vfs().close_all_fds(&setup_thread, &table);
+                }
+            }
             // Release the builder's initial refcount on every restored FsContext now that
             // `SandboxFs` and every live task hold their own pins.
             for (_, ctx_h) in restored_vfs.fs_contexts {
                 fs.vfs().unpin_fs_context(&setup_thread, ctx_h);
             }
-            (fs, extra_tasks)
+            let extra_tasks = UnadoptedExtraTasks::new(
+                Arc::clone(fs.vfs()),
+                Arc::clone(fs.fd_table()),
+                extra_tasks,
+            );
+            (fs, extra_tasks, Some(net))
         } else {
+            if let Some(cfds) = console_fds.as_ref()
+                && !matches!(cfds.console_tty, ConsoleTtyState::None)
+            {
+                cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                drop(mm);
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "console_fds_v2 requires RVFS0001 when console_tty is Live or Closed".into(),
+                )));
+            }
+            let mut legacy_fs_cfg = fs_cfg;
+            legacy_fs_cfg.tty = None;
             let fs = match SandboxFs::build(
                 &setup_thread,
                 &tasks,
                 Arc::new(WeakMmHost(Arc::downgrade(&mm))),
-                fs_cfg,
+                legacy_fs_cfg,
             ) {
                 Ok(fs) => fs,
                 Err(err) => {
@@ -1413,7 +1526,12 @@ impl RunningSandbox {
                     fs_ctx,
                 });
             }
-            (fs, extra_tasks)
+            let extra_tasks = UnadoptedExtraTasks::new(
+                Arc::clone(fs.vfs()),
+                Arc::clone(fs.fd_table()),
+                extra_tasks,
+            );
+            (fs, extra_tasks, None)
         };
 
         let manifest_hex = format_blob_id_hex(&restored.manifest_id);
@@ -1440,6 +1558,7 @@ impl RunningSandbox {
             if let Err(err) =
                 fs.restore_guestfs_state(&setup_thread, thread_group, tgid, guestfs_bytes)
             {
+                extra_tasks.release(&setup_thread);
                 teardown_task_and_mm(
                     &tasks,
                     mm.as_ref(),
@@ -1468,6 +1587,69 @@ impl RunningSandbox {
             preload_report: restored.preload_report,
         };
         fs.register_restored_processes(tgid, &live_tgs, proc_meta.as_ref());
+        if let Some(ref meta) = proc_meta {
+            let vfs = fs.vfs();
+            for entry in &meta.entries {
+                if entry.vmas.is_empty() {
+                    continue;
+                }
+                let Some(&(_, tg_h)) = live_tgs.iter().find(|&&(id, _)| id == entry.tgid) else {
+                    continue;
+                };
+                let space = tasks
+                    .thread_group_meta(&setup_thread, tg_h)
+                    .and_then(|m| tasks.task_handles(&setup_thread, m.leader))
+                    .map(|h| h.address_space)
+                    .filter(|s| s.is_valid())
+                    .or_else(|| {
+                        tasks.thread_group_tasks(tg_h).and_then(|list| {
+                            list.into_iter().find_map(|th| {
+                                tasks
+                                    .task_handles(&setup_thread, th)
+                                    .map(|h| h.address_space)
+                                    .filter(|s| s.is_valid())
+                            })
+                        })
+                    });
+                let Some(space) = space else {
+                    continue;
+                };
+                let origins: Vec<(u64, u64, u64, Arc<VmaOrigin>)> = entry
+                    .vmas
+                    .iter()
+                    .map(|v| {
+                        let orig = if v.dev == 0 && v.ino == 0 && v.path == "[stack]" {
+                            VmaOrigin::stack()
+                        } else if v.dev == 0 && v.ino == 0 && v.path == "[heap]" {
+                            VmaOrigin::heap()
+                        } else if !v.deleted
+                            && v.path.starts_with('/')
+                            && !v.path.starts_with("/memfd:")
+                            && let Some(live) = vfs.vma_origin_for_path(
+                                &setup_thread,
+                                fs.fs_ctx(),
+                                v.path.as_bytes(),
+                            )
+                            && live.dev == v.dev
+                            && live.ino == v.ino
+                        {
+                            Arc::new(live)
+                        } else {
+                            Arc::new(VmaOrigin::new(
+                                v.path.clone(),
+                                v.dev,
+                                v.ino,
+                                Handle::INVALID,
+                                Handle::INVALID,
+                                v.deleted,
+                            ))
+                        };
+                        (v.start, v.end, v.file_offset, orig)
+                    })
+                    .collect();
+                let _ = mm.restore_vma_origins(space, &origins);
+            }
+        }
         let extra_tgs: Vec<Handle<ThreadGroup>> = live_tgs
             .iter()
             .filter_map(|&(id, tg)| (id != tgid).then_some(tg))
@@ -1482,6 +1664,7 @@ impl RunningSandbox {
             fs,
             guest_cpu,
             sandbox_guest_cpu,
+            exec_env,
             setup_thread,
             as_handle,
             as_raw_id,
@@ -1496,7 +1679,7 @@ impl RunningSandbox {
             restored.backings,
             vdso_fast_path,
             Some(restore_event),
-            (info.effective_job_id, nic),
+            (info.effective_job_id, nic, prebuilt_net),
         )?;
 
         Ok((sandbox, info))
@@ -1512,12 +1695,13 @@ impl RunningSandbox {
         fs: SandboxFs,
         guest_cpu: rvisor_kernel_arch::CpuFeatures,
         recorded_guest_cpu: Option<GuestCpuFeatures>,
+        exec_env: Vec<Vec<u8>>,
         mut setup_thread: RegisteredThread,
         as_handle: Handle<AddressSpace>,
         as_raw_id: u64,
         thread_group: Handle<ThreadGroup>,
         owner: PrivateOwner<Task>,
-        extra_tasks: Vec<NewTask>,
+        mut extra_tasks: UnadoptedExtraTasks,
         extra_tgs: Vec<Handle<ThreadGroup>>,
         lazy_backing_files: Vec<Handle<FileContent>>,
         restored_files: Vec<(u64, Handle<FileContent>)>,
@@ -1526,14 +1710,24 @@ impl RunningSandbox {
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
         vdso_fast_path: bool,
         restore_event: Option<RestoreGuestfsEvent>,
-        (job_id, nic): (rvisor_protocol::JobId, Option<NicSource>),
+        (job_id, nic, prebuilt_net): (
+            rvisor_protocol::JobId,
+            Option<NicSource>,
+            Option<Arc<NetSubsystem>>,
+        ),
     ) -> Result<Self, WardenError> {
         let (vdso, net) = match mm
             .platform_space(as_handle)
             .map_err(WardenError::Mm)
             .and_then(|_| {
                 let vdso = GuestVdso::start(mm.as_ref(), Arc::clone(&tasks), vdso_fast_path)?;
-                let net = match NetServices::attach(&fs, &mut setup_thread, job_id, nic.as_ref()) {
+                let net_res = match prebuilt_net {
+                    Some(net) => {
+                        NetServices::attach_registered(net, &fs, &mut setup_thread, nic.as_ref())
+                    }
+                    None => NetServices::attach(&fs, &mut setup_thread, job_id, nic.as_ref()),
+                };
+                let net = match net_res {
                     Ok(net) => net,
                     Err(err) => {
                         if let Some(v) = vdso {
@@ -1546,6 +1740,7 @@ impl RunningSandbox {
             }) {
             Ok(pair) => pair,
             Err(err) => {
+                extra_tasks.release(&setup_thread);
                 teardown_task_and_mm(
                     &tasks,
                     mm.as_ref(),
@@ -1565,8 +1760,12 @@ impl RunningSandbox {
         let runner_vdso = VdsoOwner(vdso.clone());
 
         let (init_files, init_fs_ctx) = fs.init_task_files(&setup_thread);
-        let fs_guard = fs.snapshot_guard();
+        if let Some(ctx) = init_fs_ctx {
+            let _ = tasks.swap_fs_context(owner.handle(), ctx);
+        }
+        let mut fs_guard = fs.snapshot_guard();
         let tty = fs.tty_handle();
+        let console_output = fs.console_output();
         let installed_gpus = fs.installed_gpus().map(Arc::downgrade);
         let guestfs = Arc::clone(fs.guestfs());
         let cgroup_controller = fs.cgroup_controller().cloned();
@@ -1589,6 +1788,14 @@ impl RunningSandbox {
             spawner: Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
             guest_cpu,
         });
+        fs_guard.kernel = Arc::downgrade(&kernel);
+        kernel.adopt_task_files(owner.handle(), &init_files);
+        let extra_tasks = extra_tasks.into_tasks();
+        for task in &extra_tasks {
+            if let Some(files) = &task.files {
+                kernel.adopt_task_files(task.owner.handle(), files);
+            }
+        }
         kernel.watch_itimers(thread_group);
         for tg in extra_tgs {
             kernel.watch_itimers(tg);
@@ -1598,11 +1805,13 @@ impl RunningSandbox {
             kernel.set_syscall_trace(trace);
         }
         let vcpus = Arc::clone(kernel.vcpus());
-        guestfs.set_signal_sink(Some(WardenGuestSignalSink::new(
+        let signal_sink = WardenGuestSignalSink::new(
             Arc::downgrade(&tasks),
             Arc::clone(&quiescence),
             Arc::clone(&vcpus),
-        )));
+        );
+        let signal_delivery_lock = Arc::clone(&signal_sink.delivery_lock);
+        guestfs.set_signal_sink(Some(signal_sink));
         // Fire restore/clone event transitions AFTER installing `WardenGuestSignalSink`
         // and restoring `GuestFsSnapshotState` (and before spawning the vCPU runner
         // thread), so restored pending transactions resolve with `resumed`/`cloned`
@@ -1647,6 +1856,8 @@ impl RunningSandbox {
         let runner_quiescence = Arc::clone(&quiescence);
         let runner_tasks = Arc::clone(&tasks);
         let runner_exited = Arc::clone(&exited);
+        let fatal_error = Arc::new(Mutex::new(None));
+        let runner_fatal_error = Arc::clone(&fatal_error);
         let runner_gate = Arc::clone(&teardown_gate);
         let runner_commit_gate = Arc::clone(&commit_gate);
         let runner_mm_weak = Arc::downgrade(&mm);
@@ -1710,6 +1921,7 @@ impl RunningSandbox {
                             for extra in extra_tasks {
                                 kernel.discard_task(extra, &thread);
                             }
+                            kernel.release_task_files(owner.handle(), &thread);
                             drop(kernel);
                             drop(runner_vdso);
                             thread.while_offline(|| net.shutdown());
@@ -1751,7 +1963,7 @@ impl RunningSandbox {
                         files: Some(init_files),
                         fs_ctx: init_fs_ctx,
                     };
-                    // Spawn all additional restored threads/processes (from `RVPT0001`)
+                    // Spawn all additional restored threads/processes (from `RVPT0002`)
                     // right before entering init's run loop.
                     for extra in extra_tasks {
                         if let Err(t) = kernel.spawn(extra) {
@@ -1769,7 +1981,14 @@ impl RunningSandbox {
                     let leaked_tasks = join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
                     thread.while_offline(|| net.shutdown());
 
-                    let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
+                    let result = run_res.and_then(|exit| match kernel.fatal_error() {
+                        Some(err) => Err(err),
+                        None => Ok(kernel.init_exit().unwrap_or(exit)),
+                    });
+                    if let Err(ref err) = result {
+                        *runner_fatal_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("{err:?}"));
+                    }
                     let stats = result.is_ok().then(|| kernel.stats());
                     if let Ok(exit) = result {
                         runner_control.notify_exited(exit);
@@ -1801,7 +2020,7 @@ impl RunningSandbox {
                     drop(kernel);
                     drop(spawner);
 
-                    fs.teardown(&thread);
+                    let volume_sync_error = fs.teardown(&thread);
                     // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
                     // shared trampoline extent is released as well. Because `teardown_gate` is
                     // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
@@ -1828,6 +2047,7 @@ impl RunningSandbox {
                         stats,
                         live_frames_after_teardown,
                         root_export,
+                        volume_sync_error,
                     });
                 }) {
                 Ok(handle) => handle,
@@ -1851,6 +2071,14 @@ impl RunningSandbox {
         };
 
         drop(platform);
+        let saved_exec_env = exec_env.join(&0u8);
+        let executor = crate::exec::GuestExecutor::new(
+            runner_kernel_weak.clone(),
+            Arc::clone(&quiescence),
+            Arc::clone(&teardown_gate),
+            exec_env,
+            Arc::clone(&exited),
+        );
         let live_snapshot: Arc<dyn LiveSnapshotOps> = Arc::new(LiveSnapshotState {
             tasks: Arc::clone(&tasks),
             quiescence: Arc::clone(&quiescence),
@@ -1867,21 +2095,31 @@ impl RunningSandbox {
             profile_recorder,
             backings,
             fs_guard,
+            signal_delivery_lock: Arc::clone(&signal_delivery_lock),
+            exec_env: saved_exec_env,
             guest_cpu: recorded_guest_cpu,
+            #[cfg(test)]
+            test_on_task_capture: None,
+            #[cfg(test)]
+            test_after_vfs_capture: None,
         });
         let mut sandbox = Self {
+            executor,
             quiescence,
             guestfs,
             cgroup_controller,
             host_cgroup_bridge,
             data_file,
             exited,
+            fatal_error,
             control,
+            signal_delivery_lock,
             done_rx: Some(done_rx),
             runner_thread: Some(runner_thread),
             completed: false,
             live_snapshot,
             tty,
+            console_output,
             installed_gpus,
             guest_tx: None,
             pass_driver: None,
@@ -1895,6 +2133,15 @@ impl RunningSandbox {
         Ok(sandbox)
     }
 
+    /// Execute a separate guest process in this sandbox and collect both output streams.
+    pub fn exec(&self, request: rvisor_protocol::WardenExec) -> rvisor_protocol::WardenExecResult {
+        self.executor.exec(request)
+    }
+
+    /// Whether this sandbox has a warden-managed console terminal (`--tty`).
+    pub fn has_tty(&self) -> bool {
+        self.tty.is_some()
+    }
     /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its
     /// foreground process group gets `SIGWINCH`. Does nothing without a terminal.
     pub fn resize_tty(&self, size: TtySize) {
@@ -1942,6 +2189,17 @@ impl RunningSandbox {
         self.live_snapshot.backing_stats()
     }
 
+    /// Return the formatted kernel fatal error (e.g. `Fault(OutOfMemory)`) if any guest
+    /// task terminated the sandbox with an unrecoverable kernel/fault error.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.live_snapshot.fatal_error().or_else(|| {
+            self.fatal_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+    }
+
     /// Finalize and return the [`BlobProfile`] recorded during this restored sandbox's
     /// execution (returns `None` unless `RestoreOptions::record_profile_key` was set).
     pub fn finish_blob_profile(&self) -> Option<BlobProfile> {
@@ -1967,6 +2225,10 @@ impl RunningSandbox {
 
     /// Queue a signal to the guest thread group and kick the running vCPU.
     pub fn send_signal(&self, signo: i32) -> Result<bool, Errno> {
+        let _delivery = self
+            .signal_delivery_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ctrl_thread = self.quiescence.register();
         self.control
             .send_group_signal(signo, SigInfo::default(), &ctrl_thread)
@@ -1978,13 +2240,24 @@ impl RunningSandbox {
         self.control.send_sigterm(&ctrl_thread)
     }
 
-    /// Queue `SIGKILL` to the guest thread group and kick the running vCPU.
+    /// Kill all guest groups before waking tasks blocked in the GPU broker.
     pub fn send_sigkill(&self) -> Result<bool, Errno> {
-        let ctrl_thread = self.quiescence.register();
-        self.control.send_sigkill(&ctrl_thread)
+        let result = self.control.send_sigkill(&self.quiescence.register());
+        self.executor.kill_all();
+        abandon_gpu_broker(&self.installed_gpus);
+        result
+    }
+
+    pub fn discard_console_output(&self) {
+        self.console_output.discard();
+    }
+
+    pub(crate) fn console_output(&self) -> Arc<ConsoleOutputPump> {
+        Arc::clone(&self.console_output)
     }
 
     /// Return a cloneable [`TaskControl`] handle to this running sandbox.
+    /// Use [`Self::send_signal`] for job-control delivery concurrent with live snapshots.
     pub fn task_control(&self) -> TaskControl {
         self.control.clone()
     }
@@ -2089,13 +2362,18 @@ impl RunningSandbox {
         let control = self.control.clone();
         let quiescence = Arc::clone(&self.quiescence);
         let breaches = Arc::clone(&self.lease_breaches);
+        let console_output = Arc::clone(&self.console_output);
+        let installed_gpus = self.installed_gpus.clone();
+        let executor = self.executor.clone();
         guardian.set_breach_callback(Arc::new(move |ev: &DeadlineBreachEvent| {
             breaches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(ev.clone());
-            let ctrl_thread = quiescence.register();
-            let _ = control.send_sigkill(&ctrl_thread);
+            console_output.discard();
+            let _ = control.send_sigkill(&quiescence.register());
+            executor.kill_all();
+            abandon_gpu_broker(&installed_gpus);
         }));
         let watchdog = guardian.spawn_watchdog(max_poll_interval).map_err(|err| {
             WardenError::Internal(format!("failed to spawn LeaseGuardian watchdog: {err}"))
@@ -2271,6 +2549,7 @@ impl RunningSandbox {
                     stats: None,
                     live_frames_after_teardown: 0,
                     root_export: None,
+                    volume_sync_error: None,
                 })
             }
         }
@@ -2300,7 +2579,9 @@ impl Drop for RunningSandbox {
             tx.signal_stop();
         }
         self.guestfs.set_signal_sink(None);
+        self.guestfs.set_ready_sink(None);
         if !self.completed {
+            self.console_output.discard();
             let _ = self.send_sigkill();
         }
         self.join_runner();
@@ -2416,6 +2697,64 @@ fn teardown_mm_and_files<P: Platform>(
     destroy_file_contents(mm, lazy_backing_files, restored_files, thread);
 }
 
+/// RAII guard for restored non-init tasks before [`Kernel`] adopts them.
+///
+/// On restore or runner-setup failure prior to `Kernel::adopt_task_files`,
+/// closes every distinct non-init [`FdTable`] (leaving `init_fd_table` for
+/// `SandboxFs::teardown` / `Drop` and never double-closing shared tables) and
+/// releases every extra task's [`FsContext`] pin.
+struct UnadoptedExtraTasks {
+    vfs: Arc<Vfs>,
+    init_fd_table: Arc<FdTable>,
+    tasks: Vec<NewTask>,
+}
+
+impl UnadoptedExtraTasks {
+    fn new(vfs: Arc<Vfs>, init_fd_table: Arc<FdTable>, tasks: Vec<NewTask>) -> Self {
+        Self {
+            vfs,
+            init_fd_table,
+            tasks,
+        }
+    }
+
+    fn empty(vfs: Arc<Vfs>, init_fd_table: Arc<FdTable>) -> Self {
+        Self::new(vfs, init_fd_table, Vec::new())
+    }
+
+    fn release(&mut self, thread: &RegisteredThread) {
+        let tasks = std::mem::take(&mut self.tasks);
+        if tasks.is_empty() {
+            return;
+        }
+        let mut closed_tables = HashSet::from([Arc::as_ptr(&self.init_fd_table) as usize]);
+        for task in tasks {
+            if let Some(files) = task.files
+                && closed_tables.insert(Arc::as_ptr(&files) as usize)
+            {
+                self.vfs.close_all_fds(thread, &files);
+            }
+            if let Some(ctx) = task.fs_ctx {
+                self.vfs.unpin_fs_context(thread, ctx);
+            }
+        }
+    }
+
+    fn into_tasks(mut self) -> Vec<NewTask> {
+        std::mem::take(&mut self.tasks)
+    }
+}
+
+impl Drop for UnadoptedExtraTasks {
+    fn drop(&mut self) {
+        if self.tasks.is_empty() {
+            return;
+        }
+        let thread = self.vfs.quiescence().register();
+        self.release(&thread);
+    }
+}
+
 struct PreSpawnState<P: Platform + 'static> {
     kernel: Arc<Kernel>,
     spawner: Arc<WardenSpawner<P>>,
@@ -2449,6 +2788,9 @@ impl<P: Platform + 'static> Drop for PreSpawnCleanupGuard<P> {
             for extra in state.extra_tasks {
                 state.kernel.discard_task(extra, &thread);
             }
+            state
+                .kernel
+                .release_task_files(state.owner.handle(), &thread);
             drop(state.kernel);
             drop(state.spawner);
             state.net.shutdown();
@@ -2480,6 +2822,15 @@ impl Drop for VdsoOwner {
         }
     }
 }
+
+pub(crate) fn abandon_gpu_broker(installed_gpus: &Option<Weak<InstalledSandboxGpus>>) {
+    if let Some(gpus) = installed_gpus.as_ref().and_then(Weak::upgrade) {
+        gpus.abandon_broker();
+    }
+}
+
+/// Allow five seconds for snapshot teardown to reap guest tasks on a busy host.
+pub(crate) const SNAPSHOT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long tasks may outlive init (after its `SIGKILL` to them) before the
 /// warden kills them again, and then gives up on them.
@@ -2629,4 +2980,502 @@ const fn guest_hwcap_pair(cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
 #[cfg(target_arch = "x86_64")]
 const fn guest_hwcap_pair(_cpu: &rvisor_kernel_arch::CpuFeatures) -> (u64, u64) {
     (0, 0)
+}
+
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use rvisor_kernel_fs::Vfs;
+
+    type VfsObserver = Box<dyn FnMut(&Arc<Vfs>)>;
+
+    thread_local! {
+        static RESTORED_VFS_OBSERVER: RefCell<Option<VfsObserver>> = RefCell::new(None);
+    }
+
+    pub(super) struct RestoredVfsObserverGuard;
+
+    impl RestoredVfsObserverGuard {
+        pub(super) fn install(f: impl FnMut(&Arc<Vfs>) + 'static) -> Self {
+            RESTORED_VFS_OBSERVER.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(f));
+            });
+            Self
+        }
+    }
+
+    impl Drop for RestoredVfsObserverGuard {
+        fn drop(&mut self) {
+            RESTORED_VFS_OBSERVER.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    pub(super) fn observe_restored_vfs(vfs: &Arc<Vfs>) {
+        RESTORED_VFS_OBSERVER.with(|slot| {
+            if let Some(ref mut hook) = *slot.borrow_mut() {
+                hook(vfs);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use rvisor_blob::{BlobId, BlobStore, MemoryStore};
+    use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, Regs};
+    use rvisor_kernel_core::kind::FileDescription;
+    use rvisor_kernel_core::{
+        DirtyFrames, Exit, GuestRange, MapSource, Platform, PlatformCaps, PlatformError, Prot,
+        SpaceId, VcpuConfig, VcpuId,
+    };
+    use rvisor_kernel_frames::ExtentPool;
+    use rvisor_kernel_fs::{FdTable, FileReleaseHook, OpenFlags, Vfs, VfsSnapshot};
+    use rvisor_kernel_mm::MmManager;
+    use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
+    use rvisor_kernel_task::{
+        ForkOptions, StopTheWorldCoordinator, TaskHandleSet, TaskResourceIds, TaskTables,
+        ThreadCloneOptions,
+    };
+    use rvisor_protocol::{HostArch, JobId};
+    use rvisor_warden_snapshot::{
+        CaptureInput, CaptureOptions, RestoreOptions, SnapshotEngine, SnapshotError,
+        SnapshotLineage,
+    };
+
+    use super::{RunningSandbox, test_hooks};
+    use crate::error::WardenError;
+    use crate::fs_mount::{
+        RVFS_FS_KIND, RVFS_MOUNT_PATH, RVPT_TABLE_NAME, SandboxFs, SandboxFsConfig, WeakMmHost,
+    };
+    use crate::services::NicSource;
+
+    struct CountingReleaseHook(Arc<AtomicUsize>);
+
+    impl FileReleaseHook for CountingReleaseHook {
+        fn on_file_release(&self, _thread: &RegisteredThread, _file: Handle<FileDescription>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    struct RollbackMockPlatform;
+
+    impl Platform for RollbackMockPlatform {
+        fn caps(&self) -> PlatformCaps {
+            #[cfg(target_arch = "x86_64")]
+            let (arch, fp_state) = (
+                ArchKind::X86_64,
+                rvisor_kernel_arch::x86_64::FXSAVE_FP_LAYOUT,
+            );
+            #[cfg(not(target_arch = "x86_64"))]
+            let (arch, fp_state) = (
+                ArchKind::Arm64,
+                rvisor_kernel_arch::arm64::DEFAULT_FP_LAYOUT,
+            );
+            PlatformCaps {
+                arch,
+                cpu_feature_masking: false,
+                native_dirty_tracking: false,
+                precise_fault_access: false,
+                device_mapping: false,
+                vcpu_thread_movable: false,
+                fp_state,
+            }
+        }
+
+        fn layout(&self) -> AddressSpaceLayout {
+            #[cfg(target_arch = "x86_64")]
+            {
+                rvisor_kernel_arch::x86_64::X86_64_LAYOUT
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                rvisor_kernel_arch::arm64::ARM64_LAYOUT
+            }
+        }
+
+        fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            Ok(SpaceId(NEXT.fetch_add(1, Ordering::Relaxed)))
+        }
+
+        fn destroy_address_space(&self, _space: SpaceId) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn new_vcpu(&self, cfg: &VcpuConfig) -> Result<VcpuId, PlatformError> {
+            Ok(cfg.id)
+        }
+
+        fn destroy_vcpu(&self, _vcpu: VcpuId) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn map(
+            &self,
+            _space: SpaceId,
+            _range: GuestRange,
+            _source: MapSource,
+            _prot: Prot,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn protect(
+            &self,
+            _space: SpaceId,
+            _range: GuestRange,
+            _prot: Prot,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn unmap(&self, _space: SpaceId, _range: GuestRange) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn run(
+            &self,
+            _vcpu: VcpuId,
+            _space: SpaceId,
+            _regs: &mut Regs,
+        ) -> Result<Exit, PlatformError> {
+            Ok(Exit::Syscall)
+        }
+
+        fn get_fp_state(&self, _vcpu: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
+            out.fill(0);
+            Ok(())
+        }
+
+        fn set_fp_state(&self, _vcpu: VcpuId, _data: &[u8]) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn kick(&self, _vcpu: VcpuId) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn set_dirty_tracking(&self, _enabled: bool) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn take_dirty(&self) -> Option<DirtyFrames> {
+            None
+        }
+    }
+
+    fn build_multi_task_snapshot(guestfs_state: Option<Vec<u8>>) -> (Arc<dyn BlobStore>, BlobId) {
+        let _ = super::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let pool = Arc::new(ExtentPool::with_min_slab_pages(16));
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let platform = Arc::new(RollbackMockPlatform);
+        let mm = Arc::new(
+            MmManager::new(
+                tasks.table_set(),
+                Arc::clone(&pool),
+                Arc::clone(&platform),
+                crate::vdso::mm_config(),
+            )
+            .unwrap(),
+        );
+        let thread = quiescence.register();
+        let as_handle = mm.create_address_space(&thread).unwrap();
+
+        let init = tasks
+            .spawn_init_process(
+                &thread,
+                TaskHandleSet {
+                    address_space: as_handle,
+                    ..TaskHandleSet::default()
+                },
+            )
+            .unwrap();
+        // Extra thread in init's process sharing table 1 & ctx 1.
+        let init_peer = tasks
+            .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        // Child process leader owning distinct table 2 & ctx 2.
+        let child = tasks
+            .fork_process(&init.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        // Second thread in child process sharing table 2 & ctx 2.
+        let child_peer = tasks
+            .clone_thread_with_options(&child.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+
+        let fs = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(WeakMmHost(Arc::downgrade(&mm))),
+            SandboxFsConfig::default(),
+        )
+        .unwrap();
+        let vfs = fs.vfs();
+
+        // Open 1 regular file in init's table (table 1).
+        let _init_file = vfs
+            .open(
+                &thread,
+                fs.fs_ctx(),
+                fs.fd_table(),
+                b"/tmp/init.txt",
+                OpenFlags::RDWR | OpenFlags::CREAT,
+                0o644,
+            )
+            .unwrap();
+
+        // Distinct FsContext (cwd = /tmp) + distinct FdTable (table 2) for the child process,
+        // holding 1 regular file + 2 pipe FDs (3 open file descriptions).
+        let child_ctx = vfs
+            .fs_contexts()
+            .clone_context(&thread, vfs.mounts(), fs.fs_ctx())
+            .unwrap();
+        vfs.chdir(&thread, child_ctx, b"/tmp").unwrap();
+        let child_fds = FdTable::with_default_limit();
+        let _child_file = vfs
+            .open(
+                &thread,
+                child_ctx,
+                &child_fds,
+                b"/tmp/child.txt",
+                OpenFlags::RDWR | OpenFlags::CREAT,
+                0o644,
+            )
+            .unwrap();
+        let (_pipe_r, _pipe_w) = vfs.create_pipe(&thread, &child_fds, 0).unwrap();
+
+        let console_handles: HashSet<Handle<FileDescription>> = fs
+            .fd_table()
+            .list_open_fds()
+            .into_iter()
+            .filter_map(|(fd, h)| (fd <= 2).then_some(h))
+            .collect();
+        let vfs_snap = VfsSnapshot::capture_filtered(
+            vfs,
+            &thread,
+            &[(1, fs.fs_ctx()), (2, child_ctx)],
+            &[(1, fs.fd_table().as_ref()), (2, child_fds.as_ref())],
+            |_, _, h| console_handles.contains(&h),
+        )
+        .unwrap();
+
+        let init_h = init.owner.handle();
+        let init_peer_h = init_peer.owner.handle();
+        let child_h = child.owner.handle();
+        let child_peer_h = child_peer.owner.handle();
+        let live_owners = [
+            (init_h, &init.owner),
+            (init_peer_h, &init_peer.owner),
+            (child_h, &child.owner),
+            (child_peer_h, &child_peer.owner),
+        ];
+        let task_tree = tasks
+            .capture_task_tree_snapshot(&thread, &live_owners, |task_h, _| {
+                if task_h == child_h || task_h == child_peer_h {
+                    TaskResourceIds {
+                        address_space_id: 1,
+                        fs_context_id: 2,
+                        fd_table_id: 2,
+                    }
+                } else {
+                    TaskResourceIds {
+                        address_space_id: 1,
+                        fs_context_id: 1,
+                        fd_table_id: 1,
+                    }
+                }
+            })
+            .unwrap();
+
+        // Exit the 4 captured tasks and drop the setup quiescence registration so
+        // `prepare_snapshot_stopped` has no unparked tasks or extra online threads to wait on.
+        tasks.exit_task(child_peer.owner, 0, &thread);
+        tasks.exit_task(child.owner, 0, &thread);
+        tasks.exit_task(init_peer.owner, 0, &thread);
+        tasks.exit_task(init.owner, 0, &thread);
+        vfs.close_all_fds(&thread, &child_fds);
+        vfs.unpin_fs_context(&thread, child_ctx);
+        drop(thread);
+
+        let arch = if cfg!(target_arch = "x86_64") {
+            HostArch::X86_64
+        } else {
+            HostArch::Arm64
+        };
+        let stw = StopTheWorldCoordinator::new();
+        let input = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &quiescence,
+            clock_rebase: Some(tasks.clock_rebase()),
+            mm: Some(mm.as_ref()),
+            address_spaces: &[(1, as_handle)],
+            file_contents: &[],
+            tables: &[],
+            secrets_provider: None,
+        };
+        let lineage = SnapshotLineage::new();
+        let (mut frozen, stopped) = SnapshotEngine::prepare_snapshot_stopped(
+            &input,
+            CaptureOptions::durable_full(JobId::new(1, 1), arch),
+            &lineage,
+            |_| {},
+            || Ok(()),
+        )
+        .unwrap();
+        frozen.push_raw_table_blob(RVPT_TABLE_NAME, 0, 1, 0, task_tree.encode());
+        frozen.push_fs_root_blob(RVFS_MOUNT_PATH, RVFS_FS_KIND, 0, vfs_snap.encode());
+        frozen.set_guestfs_state(guestfs_state);
+        drop(stopped);
+
+        let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+        let committed = frozen.commit_to_store(&store).unwrap();
+
+        let thread = quiescence.register();
+        let _ = mm.destroy_address_space(&thread, as_handle);
+        fs.teardown(&thread);
+        drop(mm);
+        (store, committed.manifest_id)
+    }
+
+    #[test]
+    fn restore_rolls_back_extra_task_tables_and_contexts_on_guestfs_error() {
+        let (store, manifest_id) =
+            build_multi_task_snapshot(Some(b"corrupt-guestfs-state".to_vec()));
+
+        let released = Arc::new(AtomicUsize::new(0));
+        let observed_vfs: Arc<Mutex<Option<Arc<Vfs>>>> = Arc::new(Mutex::new(None));
+        let _guard = {
+            let released = Arc::clone(&released);
+            let observed_vfs = Arc::clone(&observed_vfs);
+            test_hooks::RestoredVfsObserverGuard::install(move |vfs| {
+                vfs.file_table()
+                    .register_release_hook(Arc::new(CountingReleaseHook(Arc::clone(&released))));
+                *observed_vfs.lock().unwrap() = Some(Arc::clone(vfs));
+            })
+        };
+
+        let platform = Arc::new(RollbackMockPlatform);
+        let res = RunningSandbox::restore_with_platform_and_fs(
+            platform,
+            &store,
+            &manifest_id,
+            RestoreOptions::resume(1),
+            SandboxFsConfig::default(),
+        );
+        let err = match res {
+            Ok(_) => panic!("expected corrupt guestfs_state restore failure"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                WardenError::Snapshot(SnapshotError::InvalidManifest(_))
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let vfs = observed_vfs
+            .lock()
+            .unwrap()
+            .take()
+            .expect("restore must observe Vfs before guestfs failure");
+        assert_eq!(
+            vfs.file_table().stats().live_rows,
+            0,
+            "extra task FdTable and init FdTable must have zero live FileDescriptions after guestfs rollback"
+        );
+        assert_eq!(
+            vfs.fs_contexts().stats().live_rows,
+            0,
+            "all extra task FsContext pins and init FsContext must be released after guestfs rollback"
+        );
+        assert!(
+            released.load(Ordering::Acquire) >= 4,
+            "expected FileReleaseHook for init + child regular file + pipe pair, got {}",
+            released.load(Ordering::Acquire)
+        );
+        assert_eq!(held_lock_count(), 0);
+    }
+
+    #[test]
+    fn restore_rolls_back_extra_task_tables_and_contexts_on_runner_setup_error() {
+        let (store, manifest_id) = build_multi_task_snapshot(None);
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rvisor-restore-rollback-runner-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _dir_guard = DirGuard(tmp_dir.clone());
+        let missing_nic = tmp_dir.join("missing-nic.sock");
+
+        let released = Arc::new(AtomicUsize::new(0));
+        let observed_vfs: Arc<Mutex<Option<Arc<Vfs>>>> = Arc::new(Mutex::new(None));
+        let _guard = {
+            let released = Arc::clone(&released);
+            let observed_vfs = Arc::clone(&observed_vfs);
+            test_hooks::RestoredVfsObserverGuard::install(move |vfs| {
+                vfs.file_table()
+                    .register_release_hook(Arc::new(CountingReleaseHook(Arc::clone(&released))));
+                *observed_vfs.lock().unwrap() = Some(Arc::clone(vfs));
+            })
+        };
+
+        let platform = Arc::new(RollbackMockPlatform);
+        let res = RunningSandbox::restore_with_platform_and_fs(
+            platform,
+            &store,
+            &manifest_id,
+            RestoreOptions::resume(1),
+            SandboxFsConfig {
+                nic: Some(NicSource::Connect(missing_nic)),
+                ..SandboxFsConfig::default()
+            },
+        );
+        assert!(
+            res.is_err(),
+            "expected runner setup failure when NIC socket does not exist"
+        );
+
+        let vfs = observed_vfs
+            .lock()
+            .unwrap()
+            .take()
+            .expect("restore must observe Vfs before runner setup failure");
+        assert_eq!(
+            vfs.file_table().stats().live_rows,
+            0,
+            "extra task FdTable and init FdTable must have zero live FileDescriptions after runner setup rollback"
+        );
+        assert_eq!(
+            vfs.fs_contexts().stats().live_rows,
+            0,
+            "all extra task FsContext pins and init FsContext must be released after runner setup rollback"
+        );
+        assert!(
+            released.load(Ordering::Acquire) >= 4,
+            "expected FileReleaseHook for init + child regular file + pipe pair, got {}",
+            released.load(Ordering::Acquire)
+        );
+        assert_eq!(held_lock_count(), 0);
+    }
 }

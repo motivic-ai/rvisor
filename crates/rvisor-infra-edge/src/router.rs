@@ -32,15 +32,16 @@ use socket2::SockRef;
 use crate::blackout::{
     BlackoutAction, BlackoutCounters, BlackoutCountersSnapshot, BlackoutError,
     DEFAULT_DATA_PREFIX_48, JobIdRegionPartition, PeerRegistrationError, RegionHealthRecord,
-    RegionHealthTracker, RegionStatusEvent, RegionTransition, extract_home_region_from_any_prefix,
+    RegionHealthTracker, RegionStatusEvent, RegionTransition, derive_sandbox_ipv6,
+    extract_home_region_from_any_prefix, extract_job_id_from_ipv6,
 };
 use crate::control_stream::{DEFAULT_CONTROL_PREFIX_48, extract_sandbox_from_control_ipv6};
-use crate::crypto::ReplayWindow;
+use crate::crypto::{RelaySubkey, ReplayWindow, derive_relay_subkey};
 use crate::packet::{Ipv4TransportInfo, ParsedPacket, parse_ip_packet};
 use crate::tunnel::{
-    AeadEnvelopePrefix, IntraRegionFrameError, MovedPayload, TunnelFlags, TunnelHeader,
-    TunnelMessageType, decode_intra_region_frame, encode_intra_region_frame_into,
-    open_hairpin_frame, peek_hairpin_meta, seal_hairpin_frame,
+    HairpinEnvelopeMeta, IntraRegionFrameError, MovedPayload, RelayEnvelopePrefix, TunnelFlags,
+    TunnelHeader, TunnelMessageType, decode_intra_region_frame, encode_intra_region_frame_into,
+    open_relay_payload, peek_hairpin_meta, seal_hairpin_frame,
 };
 
 /// Authoritative location of a running sandbox.
@@ -144,6 +145,9 @@ fn apply_udp_buf_best_effort(target: usize, mut apply: impl FnMut(usize) -> io::
     }
 }
 
+/// Default `/48` ULA prefix for regional edge ingress addresses (`fd00:7276:0003::/48`).
+pub const DEFAULT_EDGE_INGRESS_PREFIX_48: [u8; 6] = [0xfd, 0x00, 0x72, 0x76, 0x00, 0x03];
+
 /// Configuration knobs for [`EdgeRouter`].
 #[derive(Clone, Debug)]
 pub struct EdgeRouterConfig {
@@ -171,10 +175,15 @@ pub struct EdgeRouterConfig {
     pub data_prefix_48: [u8; 6],
     /// Dedicated `/48` IPv6 prefix for control-endpoint packets (`fd00:7276:0001::/48`).
     pub control_prefix_48: [u8; 6],
+    /// Dedicated `/48` IPv6 prefix for edge-initiated ingress connections (`fd00:7276:0003::/48`).
+    pub edge_ingress_prefix_48: [u8; 6],
+    /// This edge instance's own IPv6 address inside `edge_ingress_prefix_48` for opening
+    /// connections to sandboxes via TUN; `None` disables edge-ingress routing.
+    pub edge_ingress_addr: Option<Ipv6Addr>,
     /// Bit partition of the 16-bit `JobId::shard` into `(region_id, local_shard)` for `O(1)` home-region hints.
     pub job_id_region_partition: JobIdRegionPartition,
-    /// Optional 32-byte HMAC-SHA256 key (`JoinResponse.tunnel_key`) for intra-region
-    /// edge <-> worker switch authentication.
+    /// Optional HMAC-SHA256 key derived by [`crate::tunnel::intra_region_mac_key`]
+    /// for same-region authentication between the edge and worker switches.
     pub intra_region_key: Option<[u8; 32]>,
     /// Requested `SO_RCVBUF` size in bytes for [`EdgeUdpNode`] UDP sockets
     /// (default [`DEFAULT_UDP_SOCKET_BUF_BYTES`], `4 MiB`; `0` preserves the OS default).
@@ -220,6 +229,8 @@ impl Default for EdgeRouterConfig {
             hold_ttl: Duration::from_millis(50),
             data_prefix_48: DEFAULT_DATA_PREFIX_48,
             control_prefix_48: DEFAULT_CONTROL_PREFIX_48,
+            edge_ingress_prefix_48: DEFAULT_EDGE_INGRESS_PREFIX_48,
+            edge_ingress_addr: None,
             job_id_region_partition: JobIdRegionPartition::DEFAULT,
             intra_region_key: None,
             udp_recv_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
@@ -229,6 +240,30 @@ impl Default for EdgeRouterConfig {
             tunnel_rx_gro: true,
             internet_tx_gso: true,
         }
+    }
+}
+
+impl EdgeRouterConfig {
+    /// Validate that data, control, and edge-ingress prefixes are pairwise distinct, and that
+    /// `edge_ingress_addr` (when set) falls inside `edge_ingress_prefix_48`.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.data_prefix_48 == self.control_prefix_48 {
+            return Err("data_prefix_48 and control_prefix_48 must be distinct /48 prefixes");
+        }
+        if self.data_prefix_48 == self.edge_ingress_prefix_48 {
+            return Err("data_prefix_48 and edge_ingress_prefix_48 must be distinct /48 prefixes");
+        }
+        if self.control_prefix_48 == self.edge_ingress_prefix_48 {
+            return Err(
+                "control_prefix_48 and edge_ingress_prefix_48 must be distinct /48 prefixes",
+            );
+        }
+        if let Some(addr) = self.edge_ingress_addr
+            && addr.octets()[..6] != self.edge_ingress_prefix_48
+        {
+            return Err("edge_ingress_addr must belong to edge_ingress_prefix_48");
+        }
+        Ok(())
     }
 }
 
@@ -250,6 +285,9 @@ pub enum DropReason {
     HairpinSourceNotOwned,
     IntraRegionAuthFailed,
     InvalidControlAddress,
+    InvalidEdgeIngressSource,
+    InvalidEdgeIngressReply,
+    EdgeIngressRemoteRegion,
     StaleEpoch,
     InvalidTunnelFrame,
     RegionBlackedOut,
@@ -323,6 +361,8 @@ pub enum WorkerControlAction {
     IgnoredStaleEpoch,
     /// Outbound packet from a local worker whose source IP belongs to this region: emit to internet.
     EmitToInternet { payload: Vec<u8> },
+    /// Verified reply from a local worker for an edge-initiated ingress connection: write to TUN.
+    EmitEdgeIngressReply { payload: Vec<u8> },
     /// Outbound packet from a local worker stamped with another region's public IP: hairpin via L10.
     HairpinToOriginRegion {
         origin_region_id: u16,
@@ -381,6 +421,11 @@ pub struct EdgeRouterMetrics {
     pub blackout_fenced_packets: u64,
     pub blackout_evicted_routes: u64,
     pub blackout_relay_drops: u64,
+    pub edge_ingress_routed: u64,
+    pub edge_ingress_source_drops: u64,
+    pub edge_ingress_remote_region_drops: u64,
+    pub edge_ingress_replies_accepted: u64,
+    pub edge_ingress_reply_drops: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -406,82 +451,132 @@ struct HeldPacket {
 
 struct PeerState {
     peer: RemoteRegionPeer,
-    tx_salt: u32,
-    tx_seq: u64,
+    tx: RelaySender,
     rx: RxWindows,
 }
 
-/// Most sender salts (edge instances) one region keeps a live replay window for.
-pub const MAX_RX_SALTS_PER_REGION: usize = 64;
+const RELAY_SEQ_LIMIT: u64 = u64::MAX - (1 << 32);
 
-/// Most evicted salts one region remembers the highest delivered `seq` of.
-pub const MAX_RETIRED_SALTS_PER_REGION: usize = 4096;
+fn relay_sequence_seed(clock_ns: u128) -> u64 {
+    clock_ns.clamp(1, u128::from(RELAY_SEQ_LIMIT / 2)) as u64
+}
 
-struct SaltWindow {
+struct RelaySender {
+    sender: [u8; 16],
+    subkey: RelaySubkey,
+    seq: u64,
+}
+
+impl RelaySender {
+    fn new(local_region_id: u16, peer: &RemoteRegionPeer) -> Self {
+        let mut sender = [0; 16];
+        SystemRandom::new()
+            .fill(&mut sender)
+            .expect("system CSPRNG unavailable");
+        let clock_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self {
+            sender,
+            subkey: derive_relay_subkey(
+                &peer.tx_key,
+                local_region_id,
+                peer.region_id,
+                peer.key_id,
+                &sender,
+            ),
+            seq: relay_sequence_seed(clock_ns),
+        }
+    }
+}
+
+/// Maximum live replay windows for one source region.
+pub const MAX_RX_SENDERS_PER_REGION: usize = 64;
+
+/// Maximum retired sender identities for one source region.
+pub const MAX_RETIRED_SENDERS_PER_REGION: usize = 4096;
+
+#[cfg_attr(test, derive(Clone, PartialEq))]
+struct SenderWindow {
+    subkey: RelaySubkey,
     window: ReplayWindow,
     floor: u64,
     top: u64,
     last_accept: u64,
 }
 
-/// Receive replay state for one source region, one window per sender salt so several edges in a
-/// region each keep their own `seq` stream. The least recently accepted salt is evicted into
-/// `retired` (salt -> highest delivered `seq`), and a returning salt only gets `seq` above that.
-/// A brand-new salt is a new sender instance with nothing delivered, so it needs no bound, except
-/// `floor`: the highest `seq` of entries dropped from a full `retired`, applied only to salts in
-/// neither map.
+/// Replay state for one source region and receive key. The 64 live senders each have a
+/// subkey and window. The least recently accepted sender retires with its highest delivered
+/// sequence and can return only above it. Once 4,096 retired identities are remembered,
+/// dropping one raises the floor for unknown senders to at least its top. Each live window
+/// retains its admission floor, so eviction cannot admit a duplicate during the key's lifetime.
+/// A restarted sender has a fresh identity, subkey and window. Old frames still face the old
+/// identity's bounds. Rotating the key ID or receive key clears this state and retires the
+/// previous key pair permanently for this router instance.
+/// A receiver restart loses the windows, so a captured frame under a key still in use can be delivered again.
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, PartialEq))]
 struct RxWindows {
-    live: HashMap<u32, SaltWindow>,
-    retired: HashMap<u32, u64>,
+    live: HashMap<[u8; 16], SenderWindow>,
+    retired: HashMap<[u8; 16], u64>,
     floor: u64,
     clock: u64,
 }
 
 impl RxWindows {
-    fn absent_floor(&self, salt: u32) -> u64 {
-        self.retired.get(&salt).copied().unwrap_or(self.floor)
-    }
-
-    fn check(&self, salt: u32, seq: u64) -> bool {
-        match self.live.get(&salt) {
-            Some(s) => seq > s.floor && s.window.check(seq),
-            None => seq > self.absent_floor(salt),
-        }
-    }
-
-    fn accept(&mut self, salt: u32, seq: u64) -> bool {
-        if !self.live.contains_key(&salt) {
-            let floor = self.absent_floor(salt);
-            if seq <= floor {
-                return false;
+    fn open(
+        &mut self,
+        frame: &[u8],
+        meta: &HairpinEnvelopeMeta,
+        regional_key: &[u8; 32],
+    ) -> Result<Vec<u8>, DropReason> {
+        let sender = meta.sender;
+        let seq = meta.seq;
+        let (live, plaintext) = if let Some(live) = self.live.get_mut(&sender) {
+            if seq <= live.floor || !live.window.check(seq) {
+                return Err(DropReason::HairpinReplayRejected);
             }
-            if self.live.len() >= MAX_RX_SALTS_PER_REGION {
+            let plaintext = open_relay_payload(frame, meta, &live.subkey)
+                .map_err(|_| DropReason::HairpinAuthFailed)?;
+            (live, plaintext)
+        } else {
+            let floor = self.retired.get(&sender).copied().unwrap_or(self.floor);
+            if seq <= floor {
+                return Err(DropReason::HairpinReplayRejected);
+            }
+            let subkey = derive_relay_subkey(
+                regional_key,
+                meta.header.src_region_id,
+                meta.header.dst_region_id,
+                meta.key_id,
+                &sender,
+            );
+            let plaintext = open_relay_payload(frame, meta, &subkey)
+                .map_err(|_| DropReason::HairpinAuthFailed)?;
+            self.retired.remove(&sender);
+            if self.live.len() >= MAX_RX_SENDERS_PER_REGION {
                 self.retire_least_recent();
             }
-            self.retired.remove(&salt);
-            self.live.insert(
-                salt,
-                SaltWindow {
-                    window: ReplayWindow::new(),
-                    floor,
-                    top: floor,
-                    last_accept: 0,
-                },
-            );
-        }
+            let live = self.live.entry(sender).or_insert(SenderWindow {
+                subkey,
+                window: ReplayWindow::new(),
+                floor,
+                top: floor,
+                last_accept: 0,
+            });
+            (live, plaintext)
+        };
+        let accepted = live.window.accept(seq);
+        debug_assert!(accepted);
         self.clock += 1;
-        let s = self.live.get_mut(&salt).unwrap();
-        if seq <= s.floor || !s.window.accept(seq) {
-            return false;
-        }
-        s.top = s.top.max(seq);
-        s.last_accept = self.clock;
-        true
+        live.top = live.top.max(seq);
+        live.last_accept = self.clock;
+        Ok(plaintext)
     }
 
     fn retire_least_recent(&mut self) {
-        let Some(&salt) = self
+        let Some(&sender) = self
             .live
             .iter()
             .min_by_key(|(_, s)| s.last_accept)
@@ -489,9 +584,9 @@ impl RxWindows {
         else {
             return;
         };
-        let top = self.live.remove(&salt).unwrap().top;
-        self.retired.insert(salt, top);
-        if self.retired.len() > MAX_RETIRED_SALTS_PER_REGION
+        let top = self.live.remove(&sender).unwrap().top;
+        self.retired.insert(sender, top);
+        if self.retired.len() > MAX_RETIRED_SENDERS_PER_REGION
             && let Some((&old, &old_top)) = self.retired.iter().min_by_key(|(_, t)| **t)
         {
             self.retired.remove(&old);
@@ -501,32 +596,23 @@ impl RxWindows {
 }
 
 impl PeerState {
-    /// A random salt keeps this sender's nonces apart from other senders under the same key,
-    /// and starting `seq` at the wall clock in nanoseconds puts a restarted sender above every
-    /// `seq` its previous run sent, so the receiver's window moves forward instead of rejecting it.
-    fn new(peer: RemoteRegionPeer) -> Self {
-        let mut salt = [0u8; 4];
-        SystemRandom::new()
-            .fill(&mut salt)
-            .expect("system CSPRNG unavailable");
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
+    fn new(local_region_id: u16, peer: RemoteRegionPeer) -> Self {
         Self {
+            tx: RelaySender::new(local_region_id, &peer),
             peer,
-            tx_salt: u32::from_le_bytes(salt),
-            tx_seq: now_ns,
             rx: RxWindows::default(),
         }
     }
 
-    fn next_tx_prefix(&mut self) -> AeadEnvelopePrefix {
-        let seq = self.tx_seq;
-        self.tx_seq += 1;
-        AeadEnvelopePrefix {
+    fn next_tx_prefix(&mut self, local_region_id: u16) -> RelayEnvelopePrefix {
+        if self.tx.seq >= RELAY_SEQ_LIMIT {
+            self.tx = RelaySender::new(local_region_id, &self.peer);
+        }
+        let seq = self.tx.seq;
+        self.tx.seq += 1;
+        RelayEnvelopePrefix {
             key_id: self.peer.key_id,
-            nonce_salt: self.tx_salt,
+            sender: self.tx.sender,
             seq,
         }
     }
@@ -589,9 +675,9 @@ impl EdgeRouter {
     /// Register or update a remote regional peer edge for L10 hairpin relay, enforcing
     /// blackout fencing and Pitfall #11 (a retired `(key_id, rx_key)` can never be re-registered).
     ///
-    /// An update with the same `(key_id, rx_key)` keeps the nonce sequence and receive replay
-    /// state. Rotating to a new `(key_id, rx_key)` retires the previous `(key_id, rx_key)`
-    /// permanently and resets the receive replay window for the fresh key.
+    /// An unchanged transmit key and ID keep the sender identity and sequence. An unchanged
+    /// receive key and ID keep the replay state. Rotating either retires the previous
+    /// `(key_id, rx_key)` permanently and clears the receive replay windows.
     pub fn try_add_remote_region_peer(
         &mut self,
         peer: RemoteRegionPeer,
@@ -627,18 +713,23 @@ impl EdgeRouter {
                     }
                     state.rx = RxWindows::default();
                 }
+                if state.peer.tx_key != peer.tx_key || state.peer.key_id != peer.key_id {
+                    state.tx = RelaySender::new(self.config.local_region_id, &peer);
+                }
                 state.peer = peer;
             }
             None => {
-                self.region_peers
-                    .insert(peer.region_id, PeerState::new(peer));
+                self.region_peers.insert(
+                    peer.region_id,
+                    PeerState::new(self.config.local_region_id, peer),
+                );
             }
         }
         Ok(())
     }
 
     /// Register or update a remote regional peer edge for L10 hairpin relay. An update keeps
-    /// the nonce sequence, and keeps the receive replay state unless `rx_key` or `key_id`
+    /// the sender identity and sequence unless `tx_key` or `key_id` changed, and keeps the receive replay state unless `rx_key` or `key_id`
     /// changed (frames sealed under the old key no longer authenticate, so resetting is safe).
     /// A retired `(key_id, rx_key)` must never be registered again: its replay state is gone,
     /// so every frame captured under it would be accepted once more.
@@ -812,6 +903,10 @@ impl EdgeRouter {
         self.config.intra_region_key
     }
 
+    pub(crate) fn validate_config(&self) -> Result<(), &'static str> {
+        self.config.validate()
+    }
+
     /// Return the number of currently held packets waiting for cold lookups.
     pub fn held_packet_count(&self) -> usize {
         self.total_held
@@ -979,6 +1074,53 @@ impl EdgeRouter {
             FastRouteOutcome::Held(key) => RouteAction::Held { key },
             FastRouteOutcome::Dropped(reason) => RouteAction::Dropped(reason),
         }
+    }
+
+    /// Zero-allocation TUN-side routing for edge-initiated connections to sandboxes.
+    ///
+    /// Returns `Some(outcome)` when `config.edge_ingress_addr` is configured and `raw_packet`
+    /// is an IPv6 packet destined to `config.data_prefix_48`: forwards with
+    /// [`TunnelFlags::EDGE_INGRESS`] if `src_ip == edge_ingress_addr`, or drops with
+    /// [`DropReason::InvalidEdgeIngressSource`] otherwise. Returns `None` for all other packets
+    /// (or when `edge_ingress_addr` is `None`) so the caller falls through to
+    /// [`Self::route_internet_packet_fast`] unchanged.
+    pub fn route_edge_ingress_packet_fast(
+        &mut self,
+        raw_packet: &[u8],
+        now: Instant,
+        out_frame: &mut Vec<u8>,
+    ) -> Option<FastRouteOutcome> {
+        let ingress_addr = self.config.edge_ingress_addr?;
+        if ingress_addr.octets()[..6] != self.config.edge_ingress_prefix_48 {
+            return None;
+        }
+        if raw_packet.len() < 40
+            || (raw_packet[0] >> 4) != 6
+            || raw_packet[24..30] != self.config.data_prefix_48
+        {
+            return None;
+        }
+        let Ok(ParsedPacket::Ipv6 { src_ip, dst_ip, .. }) = parse_ip_packet(raw_packet) else {
+            return None;
+        };
+        let job_id = extract_job_id_from_ipv6(self.config.data_prefix_48, dst_ip)?;
+        if src_ip != ingress_addr {
+            self.metrics.edge_ingress_source_drops += 1;
+            return Some(FastRouteOutcome::Dropped(
+                DropReason::InvalidEdgeIngressSource,
+            ));
+        }
+        let outcome = self.forward_to_sandbox_fast(
+            job_id,
+            raw_packet,
+            TunnelFlags::EDGE_INGRESS,
+            now,
+            out_frame,
+        );
+        if matches!(outcome, FastRouteOutcome::ForwardToWorker { .. }) {
+            self.metrics.edge_ingress_routed += 1;
+        }
+        Some(outcome)
     }
 
     /// Zero-allocation hot path for routing an inbound internet packet into a reusable `out_frame` buffer.
@@ -1213,6 +1355,10 @@ impl EdgeRouter {
                 epoch: loc.epoch,
             }
         } else {
+            if flags.contains(TunnelFlags::EDGE_INGRESS) {
+                self.metrics.edge_ingress_remote_region_drops += 1;
+                return FastRouteOutcome::Dropped(DropReason::EdgeIngressRemoteRegion);
+            }
             if self.region_health.is_blacked_out(loc.region_id) {
                 self.metrics.blackout_relay_drops += 1;
                 self.blackout_counters.inc_relay_drops();
@@ -1222,7 +1368,7 @@ impl EdgeRouter {
             let Some(peer_state) = self.region_peers.get_mut(&loc.region_id) else {
                 return FastRouteOutcome::Dropped(DropReason::UnknownRemoteRegion);
             };
-            let prefix = peer_state.next_tx_prefix();
+            let prefix = peer_state.next_tx_prefix(self.config.local_region_id);
             let hdr = TunnelHeader::data(
                 loc.job_id,
                 loc.network_id,
@@ -1232,7 +1378,7 @@ impl EdgeRouter {
                 flags.union(TunnelFlags::HAIRPIN_RETURN),
                 0,
             );
-            match seal_hairpin_frame(&hdr, &peer_state.peer.tx_key, prefix, raw_packet) {
+            match seal_hairpin_frame(&hdr, &peer_state.tx.subkey, prefix, raw_packet) {
                 Ok(sealed) => {
                     *out_frame = sealed;
                     self.metrics.hairpin_return_sent += 1;
@@ -1569,8 +1715,42 @@ impl EdgeRouter {
             TunnelMessageType::Data => {
                 let Ok(parsed) = parse_ip_packet(payload) else {
                     self.metrics.malformed_packets_dropped += 1;
+                    if hdr.flags.contains(TunnelFlags::EDGE_INGRESS) {
+                        self.metrics.edge_ingress_reply_drops += 1;
+                    }
                     return WorkerControlAction::Dropped(DropReason::MalformedPacket);
                 };
+                if hdr.flags.contains(TunnelFlags::EDGE_INGRESS) {
+                    let Some(ingress_addr) = self.config.edge_ingress_addr else {
+                        self.metrics.edge_ingress_reply_drops += 1;
+                        return WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply);
+                    };
+                    if ingress_addr.octets()[..6] != self.config.edge_ingress_prefix_48 {
+                        self.metrics.edge_ingress_reply_drops += 1;
+                        return WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply);
+                    }
+                    let expected_src = derive_sandbox_ipv6(self.config.data_prefix_48, hdr.job_id);
+                    return match parsed {
+                        ParsedPacket::Ipv6 {
+                            src_ip,
+                            dst_ip,
+                            transport,
+                            ..
+                        } if src_ip == expected_src
+                            && dst_ip == ingress_addr
+                            && transport.is_edge_ingress_reply() =>
+                        {
+                            self.metrics.edge_ingress_replies_accepted += 1;
+                            WorkerControlAction::EmitEdgeIngressReply {
+                                payload: payload.to_vec(),
+                            }
+                        }
+                        _ => {
+                            self.metrics.edge_ingress_reply_drops += 1;
+                            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+                        }
+                    };
+                }
                 let src_ip = parsed.src_ip();
                 let explicit_remote =
                     hdr.dst_region_id != 0 && hdr.dst_region_id != self.config.local_region_id;
@@ -1591,7 +1771,7 @@ impl EdgeRouter {
                     let Some(peer_state) = self.region_peers.get_mut(&origin_region_id) else {
                         return WorkerControlAction::Dropped(DropReason::UnknownRemoteRegion);
                     };
-                    let prefix = peer_state.next_tx_prefix();
+                    let prefix = peer_state.next_tx_prefix(self.config.local_region_id);
                     let hairpin_hdr = TunnelHeader::data(
                         hdr.job_id,
                         hdr.network_id,
@@ -1603,8 +1783,7 @@ impl EdgeRouter {
                             .union(TunnelFlags::HAIRPIN_OUTBOUND),
                         0,
                     );
-                    match seal_hairpin_frame(&hairpin_hdr, &peer_state.peer.tx_key, prefix, payload)
-                    {
+                    match seal_hairpin_frame(&hairpin_hdr, &peer_state.tx.subkey, prefix, payload) {
                         Ok(sealed) => {
                             self.metrics.hairpin_outbound_sent += 1;
                             WorkerControlAction::HairpinToOriginRegion {
@@ -1651,56 +1830,41 @@ impl EdgeRouter {
             .get(&src_region_id)
             .is_some_and(|retired| retired.contains(&meta.key_id));
 
-        let (rx_key, expected_key_id) = {
-            let Some(peer_state) = self.region_peers.get(&src_region_id) else {
-                if is_retired_key_id {
-                    self.metrics.blackout_fenced_packets += 1;
-                    self.blackout_counters.inc_fenced_packets();
-                    return InterRegionAction::Dropped(DropReason::RegionBlackedOut);
-                }
-                self.metrics.hairpin_auth_failures += 1;
-                return InterRegionAction::Dropped(DropReason::UnknownRemoteRegion);
-            };
-            if peer_state.peer.key_id != meta.key_id {
-                if is_retired_key_id {
-                    self.metrics.blackout_fenced_packets += 1;
-                    self.blackout_counters.inc_fenced_packets();
-                    return InterRegionAction::Dropped(DropReason::RegionBlackedOut);
-                }
-                self.metrics.hairpin_auth_failures += 1;
-                return InterRegionAction::Dropped(DropReason::HairpinAuthFailed);
+        let Some(peer_state) = self.region_peers.get_mut(&src_region_id) else {
+            if is_retired_key_id {
+                self.metrics.blackout_fenced_packets += 1;
+                self.blackout_counters.inc_fenced_packets();
+                return InterRegionAction::Dropped(DropReason::RegionBlackedOut);
             }
-            if !peer_state.rx.check(meta.nonce_salt, meta.seq) {
-                self.metrics.hairpin_replay_rejects += 1;
-                return InterRegionAction::Dropped(DropReason::HairpinReplayRejected);
-            }
-            (peer_state.peer.rx_key, peer_state.peer.key_id)
+            self.metrics.hairpin_auth_failures += 1;
+            return InterRegionAction::Dropped(DropReason::UnknownRemoteRegion);
         };
-        debug_assert_eq!(expected_key_id, meta.key_id);
-
-        let Ok((verified_meta, plaintext)) = open_hairpin_frame(frame, &rx_key) else {
+        if peer_state.peer.key_id != meta.key_id {
+            if is_retired_key_id {
+                self.metrics.blackout_fenced_packets += 1;
+                self.blackout_counters.inc_fenced_packets();
+                return InterRegionAction::Dropped(DropReason::RegionBlackedOut);
+            }
             self.metrics.hairpin_auth_failures += 1;
             return InterRegionAction::Dropped(DropReason::HairpinAuthFailed);
-        };
-
-        // Commit sequence number into replay window only after AEAD tag passes!
-        if let Some(peer_state) = self
-            .region_peers
-            .get_mut(&verified_meta.header.src_region_id)
-            && !peer_state
-                .rx
-                .accept(verified_meta.nonce_salt, verified_meta.seq)
-        {
-            self.metrics.hairpin_replay_rejects += 1;
-            return InterRegionAction::Dropped(DropReason::HairpinReplayRejected);
         }
-
-        let flags = verified_meta.header.flags;
+        let plaintext = match peer_state.rx.open(frame, &meta, &peer_state.peer.rx_key) {
+            Ok(plaintext) => plaintext,
+            Err(reason) => {
+                if reason == DropReason::HairpinReplayRejected {
+                    self.metrics.hairpin_replay_rejects += 1;
+                } else {
+                    self.metrics.hairpin_auth_failures += 1;
+                }
+                return InterRegionAction::Dropped(reason);
+            }
+        };
+        let flags = meta.header.flags;
         if flags.contains(TunnelFlags::HAIRPIN_RETURN) {
             // Return traffic arriving from origin region -> forward to local worker hosting sandbox.
-            let sid = verified_meta.header.job_id;
+            let sid = meta.header.job_id;
             if let Some(&highest) = self.highest_seen_epoch.get(&sid)
-                && verified_meta.header.epoch < highest
+                && meta.header.epoch < highest
             {
                 self.metrics.stale_epochs_rejected += 1;
                 return InterRegionAction::Dropped(DropReason::StaleEpoch);
@@ -2048,6 +2212,7 @@ impl EdgeUdpNode {
                                 }
                                 WorkerControlAction::UnknownSandboxEvicted { .. }
                                 | WorkerControlAction::IgnoredStaleEpoch
+                                | WorkerControlAction::EmitEdgeIngressReply { .. }
                                 | WorkerControlAction::Dropped(_) => {}
                             }
                         }
@@ -2779,12 +2944,23 @@ mod tests {
         frame
     }
 
-    fn relay_salt(frame: &[u8]) -> u32 {
-        peek_hairpin_meta(frame).unwrap().nonce_salt
+    fn relay_sender(frame: &[u8]) -> [u8; 16] {
+        peek_hairpin_meta(frame).unwrap().sender
     }
 
-    fn relay_nonce(frame: &[u8]) -> [u8; 12] {
-        peek_hairpin_meta(frame).unwrap().prefix().nonce()
+    fn relay_key_nonce(frame: &[u8]) -> ([u8; 32], [u8; 12]) {
+        let prefix = peek_hairpin_meta(frame).unwrap().prefix();
+        let key = derive_relay_subkey(&KEY_1_TO_2, 1, 2, prefix.key_id, &prefix.sender);
+        (key.0, prefix.nonce())
+    }
+
+    fn set_relay_sender(router: &mut EdgeRouter, sender: [u8; 16], seq: u64) {
+        let state = router.region_peers.get_mut(&2).unwrap();
+        state.tx = RelaySender {
+            subkey: derive_relay_subkey(&state.peer.tx_key, 1, 2, state.peer.key_id, &sender),
+            sender,
+            seq,
+        };
     }
 
     fn relayed(rx: &mut EdgeRouter, frame: &[u8]) -> bool {
@@ -2795,17 +2971,25 @@ mod tests {
     }
 
     #[test]
-    fn restarted_edge_sender_is_accepted_and_never_reuses_a_nonce() {
+    fn relay_restarted_sender_with_equal_low_bits_and_earlier_clock() {
         let mut rx = relay_router(2);
         let mut tx = relay_router(1);
+        set_relay_sender(&mut tx, [7; 16], 100);
         let old: Vec<Vec<u8>> = (0..3).map(|_| relay_frame(&mut tx)).collect();
         for f in &old {
             assert!(relayed(&mut rx, f));
         }
         let mut restarted = relay_router(1);
+        let mut sender = [7; 16];
+        sender[6] ^= 1;
+        set_relay_sender(&mut restarted, sender, 100);
         let new = relay_frame(&mut restarted);
-        assert!(old.iter().all(|f| relay_nonce(f) != relay_nonce(&new)));
+        assert!(
+            old.iter()
+                .all(|f| relay_key_nonce(f) != relay_key_nonce(&new))
+        );
         assert!(relayed(&mut rx, &new));
+        assert!(relayed(&mut rx, &relay_frame(&mut restarted)));
         for f in &old {
             assert!(!relayed(&mut rx, f));
         }
@@ -2817,7 +3001,11 @@ mod tests {
         let first = relay_frame(&mut tx);
         tx.add_remote_region_peer(relay_peer(1));
         let second = relay_frame(&mut tx);
-        assert_ne!(relay_nonce(&first), relay_nonce(&second));
+        let a = peek_hairpin_meta(&first).unwrap();
+        let b = peek_hairpin_meta(&second).unwrap();
+        assert_eq!(a.sender, b.sender);
+        assert_eq!(a.seq + 1, b.seq);
+        assert_ne!(a.prefix().nonce(), b.prefix().nonce());
     }
 
     #[test]
@@ -2837,9 +3025,9 @@ mod tests {
         let mut rx = relay_router(2);
         let year_ns = 365 * 24 * 3600 * 1_000_000_000u64;
         let state = tx.region_peers.get_mut(&2).unwrap();
-        state.tx_seq += year_ns;
+        state.tx.seq += year_ns;
         assert!(relayed(&mut rx, &relay_frame(&mut tx)));
-        tx.region_peers.get_mut(&2).unwrap().tx_seq -= year_ns;
+        tx.region_peers.get_mut(&2).unwrap().tx.seq -= year_ns;
         assert!(!relayed(&mut rx, &relay_frame(&mut tx)));
 
         let rotate = |mut peer: RemoteRegionPeer| {
@@ -2854,34 +3042,121 @@ mod tests {
     }
 
     #[test]
-    fn two_edges_in_one_region_both_get_through_and_replays_are_rejected() {
-        let mut older = relay_router(1);
-        let mut newer = relay_router(1);
+    fn relay_receive_key_rotation_forgets_the_cached_subkey_and_window() {
+        let mut tx = relay_router(1);
         let mut rx = relay_router(2);
-        let mut sent = Vec::new();
-        for _ in 0..200 {
-            for tx in [&mut older, &mut newer] {
-                let f = relay_frame(tx);
-                assert!(relayed(&mut rx, &f));
-                sent.push(f);
-            }
-        }
-        for f in &sent {
-            assert!(!relayed(&mut rx, f));
-        }
+        let sender = [7; 16];
+        set_relay_sender(&mut tx, sender, 500);
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+        let held_back = relay_frame(&mut tx);
+
+        let new_key = [0x33; 32];
+        rx.try_add_remote_region_peer(RemoteRegionPeer {
+            rx_key: new_key,
+            ..relay_peer(2)
+        })
+        .unwrap();
+        assert_eq!(
+            rx.handle_inter_region_frame(&held_back, Instant::now()),
+            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+        );
+
+        tx.try_add_remote_region_peer(RemoteRegionPeer {
+            tx_key: new_key,
+            ..relay_peer(1)
+        })
+        .unwrap();
+        set_relay_sender(&mut tx, sender, 1);
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
     }
 
     #[test]
-    fn evicted_sender_salts_cannot_replay_delivered_frames() {
+    fn relay_receive_key_rotation_clears_retired_senders_and_the_floor() {
         let mut rx = relay_router(2);
-        let mut first = relay_router(1);
-        let delivered = relay_frame(&mut first);
-        let held_back = relay_frame(&mut first);
-        assert!(relayed(&mut rx, &delivered));
-        for _ in 0..MAX_RX_SALTS_PER_REGION {
-            assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
+        retire_delivered_sender(&mut rx);
+        rx.region_peers.get_mut(&1).unwrap().rx.floor = 77;
+        let new_key = [0x33; 32];
+        rx.try_add_remote_region_peer(RemoteRegionPeer {
+            rx_key: new_key,
+            ..relay_peer(2)
+        })
+        .unwrap();
+        assert!(rx.region_peers[&1].rx == RxWindows::default());
+
+        let mut tx = relay_router(1);
+        tx.try_add_remote_region_peer(RemoteRegionPeer {
+            tx_key: new_key,
+            ..relay_peer(1)
+        })
+        .unwrap();
+        set_relay_sender(&mut tx, [7; 16], 1);
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+    }
+
+    #[test]
+    fn relay_concurrent_senders_with_matching_outer_bytes() {
+        let send = |middle| {
+            std::thread::spawn(move || {
+                let mut router = relay_router(1);
+                let mut sender = [5; 16];
+                sender[8] = middle;
+                set_relay_sender(&mut router, sender, 100);
+                (0..200)
+                    .map(|_| relay_frame(&mut router))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let first = send(1);
+        let second = send(2);
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        let mut rx = relay_router(2);
+        for (a, b) in first.iter().zip(&second) {
+            let a_meta = peek_hairpin_meta(a).unwrap();
+            let b_meta = peek_hairpin_meta(b).unwrap();
+            assert_eq!(a_meta.seq, b_meta.seq);
+            let start = TunnelHeader::WIRE_LEN + RelayEnvelopePrefix::WIRE_LEN;
+            let end = start + a_meta.header.payload_len as usize;
+            assert_ne!(a[start..end], b[start..end]);
+            for frame in [a, b] {
+                assert!(relayed(&mut rx, frame));
+                assert!(!relayed(&mut rx, frame));
+            }
         }
-        assert_eq!(rx.region_peers[&1].rx.live.len(), MAX_RX_SALTS_PER_REGION);
+        for frame in first.iter().chain(&second) {
+            assert!(!relayed(&mut rx, frame));
+        }
+    }
+
+    fn retire_delivered_sender(rx: &mut EdgeRouter) -> (Vec<u8>, Vec<u8>) {
+        let mut refreshed = relay_router(1);
+        assert!(relayed(rx, &relay_frame(&mut refreshed)));
+
+        let mut tx = relay_router(1);
+        set_relay_sender(&mut tx, [7; 16], 100);
+        let delivered = relay_frame(&mut tx);
+        let held_back = relay_frame(&mut tx);
+        assert!(relayed(rx, &delivered));
+        for _ in 2..MAX_RX_SENDERS_PER_REGION {
+            assert!(relayed(rx, &relay_frame(&mut relay_router(1))));
+        }
+        assert!(relayed(rx, &relay_frame(&mut refreshed)));
+        assert!(rx.region_peers[&1].rx.retired.is_empty());
+        assert!(relayed(rx, &relay_frame(&mut relay_router(1))));
+
+        let state = &rx.region_peers[&1].rx;
+        let meta = peek_hairpin_meta(&delivered).unwrap();
+        assert_eq!(state.live.len(), MAX_RX_SENDERS_PER_REGION);
+        assert!(!state.live.contains_key(&meta.sender));
+        assert_eq!(state.retired.len(), 1);
+        assert_eq!(state.retired.get(&meta.sender), Some(&meta.seq));
+        (delivered, held_back)
+    }
+
+    #[test]
+    fn evicted_senders_cannot_replay_delivered_frames() {
+        let mut rx = relay_router(2);
+        let (delivered, held_back) = retire_delivered_sender(&mut rx);
         assert!(!relayed(&mut rx, &delivered));
         assert!(relayed(&mut rx, &held_back));
         assert!(!relayed(&mut rx, &held_back));
@@ -2889,11 +3164,27 @@ mod tests {
     }
 
     #[test]
-    fn long_lived_edge_keeps_getting_through_after_salt_churn() {
+    fn relay_bad_tag_from_a_retired_sender_keeps_its_bound() {
+        let mut rx = relay_router(2);
+        let (delivered, held_back) = retire_delivered_sender(&mut rx);
+        let before = rx.region_peers[&1].rx.clone();
+        let mut forged = held_back.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            rx.handle_inter_region_frame(&forged, Instant::now()),
+            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+        );
+        assert!(rx.region_peers[&1].rx == before);
+        assert!(!relayed(&mut rx, &delivered));
+        assert!(relayed(&mut rx, &held_back));
+    }
+
+    #[test]
+    fn long_lived_edge_keeps_getting_through_after_sender_churn() {
         let mut rx = relay_router(2);
         let mut long_lived = relay_router(1);
         assert!(relayed(&mut rx, &relay_frame(&mut long_lived)));
-        for _ in 0..2 * MAX_RX_SALTS_PER_REGION {
+        for _ in 0..2 * MAX_RX_SENDERS_PER_REGION {
             assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
         }
         for i in 0..1000 {
@@ -2905,18 +3196,17 @@ mod tests {
     }
 
     #[test]
-    fn overflowing_retired_salts_still_cannot_replay_delivered_frames() {
+    fn overflowing_retired_senders_still_cannot_replay_delivered_frames() {
         let mut rx = relay_router(2);
-        let mut first = relay_router(1);
-        let delivered = relay_frame(&mut first);
-        let held_back = relay_frame(&mut first);
-        assert!(relayed(&mut rx, &delivered));
-        for _ in 0..MAX_RX_SALTS_PER_REGION + MAX_RETIRED_SALTS_PER_REGION {
+        let (delivered, held_back) = retire_delivered_sender(&mut rx);
+        for _ in 0..MAX_RETIRED_SENDERS_PER_REGION {
             assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
         }
         let state = &rx.region_peers[&1].rx;
-        assert_eq!(state.retired.len(), MAX_RETIRED_SALTS_PER_REGION);
-        assert!(!state.retired.contains_key(&relay_salt(&delivered)));
+        let sender = relay_sender(&delivered);
+        assert_eq!(state.retired.len(), MAX_RETIRED_SENDERS_PER_REGION);
+        assert!(!state.live.contains_key(&sender));
+        assert!(!state.retired.contains_key(&sender));
         assert!(!relayed(&mut rx, &delivered));
         assert!(relayed(&mut rx, &held_back));
         assert!(!relayed(&mut rx, &held_back));
@@ -2925,16 +3215,240 @@ mod tests {
     }
 
     #[test]
-    fn edges_sharing_a_region_and_key_never_reuse_a_nonce() {
+    fn edges_sharing_a_region_never_repeat_a_subkey_and_nonce() {
         let mut a = relay_router(1);
         let mut b = relay_router(1);
-        let a: HashSet<[u8; 12]> = (0..100)
-            .map(|_| relay_nonce(&relay_frame(&mut a)))
+        assert_ne!(a.region_peers[&2].tx.sender, b.region_peers[&2].tx.sender);
+        let a: HashSet<_> = (0..100)
+            .map(|_| relay_key_nonce(&relay_frame(&mut a)))
             .collect();
-        let b: HashSet<[u8; 12]> = (0..100)
-            .map(|_| relay_nonce(&relay_frame(&mut b)))
+        let b: HashSet<_> = (0..100)
+            .map(|_| relay_key_nonce(&relay_frame(&mut b)))
             .collect();
+        assert_eq!(a.len(), 100);
+        assert_eq!(b.len(), 100);
         assert!(a.is_disjoint(&b));
+    }
+
+    #[test]
+    fn relay_rejects_immediate_and_aged_duplicate_until_receiver_restart() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        let first = relay_frame(&mut tx);
+        assert!(relayed(&mut rx, &first));
+        assert!(!relayed(&mut rx, &first));
+        for _ in 0..200 {
+            assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+        }
+        assert!(!relayed(&mut rx, &first));
+        assert_eq!(rx.metrics.hairpin_replay_rejects, 2);
+        let mut restarted = relay_router(2);
+        assert!(relayed(&mut restarted, &first));
+        assert!(!relayed(&mut restarted, &first));
+    }
+
+    #[test]
+    fn relay_tampering_is_counted_without_admitting_sender() {
+        let mut rx = relay_router(2);
+        let mut tx = relay_router(1);
+        set_relay_sender(&mut tx, [7; 16], 100);
+        let good = relay_frame(&mut tx);
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 1;
+            assert!(!relayed(&mut rx, &bad), "offset {i}");
+            assert_eq!(
+                rx.metrics.hairpin_auth_failures,
+                (i + 1) as u64,
+                "offset {i}"
+            );
+            let state = &rx.region_peers[&1].rx;
+            assert!(state.live.is_empty() && state.retired.is_empty());
+            assert_eq!((state.floor, state.clock), (0, 0));
+        }
+        let mut downgraded = good.clone();
+        assert_eq!(downgraded[4], 2);
+        downgraded[4] = 1;
+        assert_eq!(peek_hairpin_meta(&downgraded).unwrap().header.version, 1);
+        assert_eq!(
+            rx.handle_inter_region_frame(&downgraded, Instant::now()),
+            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+        );
+        assert!(relayed(&mut rx, &good));
+    }
+
+    #[test]
+    fn relay_garbage_tag_flood_preserves_live_and_retired_state() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        let first = relay_frame(&mut tx);
+        assert!(relayed(&mut rx, &first));
+        let retired_frame = relay_frame(&mut relay_router(1));
+        assert!(relayed(&mut rx, &retired_frame));
+        for _ in 0..MAX_RX_SENDERS_PER_REGION {
+            assert!(relayed(&mut rx, &relay_frame(&mut relay_router(1))));
+        }
+        let live_frame = relay_frame(&mut tx);
+        assert!(relayed(&mut rx, &live_frame));
+        let before = &rx.region_peers[&1].rx;
+        let retired = before.retired.clone();
+        let floor = before.floor;
+        let clock = before.clock;
+        let mut bad = live_frame.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        for _ in 0..512 {
+            SystemRandom::new().fill(&mut bad[50..66]).unwrap();
+            assert_eq!(
+                rx.handle_inter_region_frame(&bad, Instant::now()),
+                InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+            );
+        }
+        let after = &rx.region_peers[&1].rx;
+        assert_eq!(after.live.len(), MAX_RX_SENDERS_PER_REGION);
+        assert!(after.live.contains_key(&relay_sender(&live_frame)));
+        assert_eq!((after.floor, after.clock), (floor, clock));
+        assert_eq!(after.retired, retired);
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+        assert!(!relayed(&mut rx, &first));
+    }
+
+    #[test]
+    fn relay_tampered_frame_from_a_known_sender_leaves_its_window() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+        let held_back = relay_frame(&mut tx);
+        let ahead = (0..300).map(|_| relay_frame(&mut tx)).last().unwrap();
+        let mut bad = ahead.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            rx.handle_inter_region_frame(&bad, Instant::now()),
+            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+        );
+        assert!(relayed(&mut rx, &held_back));
+        assert!(relayed(&mut rx, &ahead));
+    }
+
+    #[test]
+    fn relay_sequence_seed_clamps_the_clock() {
+        let max = RELAY_SEQ_LIMIT / 2;
+        for (clock, expected) in [
+            (0, 1),
+            (1, 1),
+            (12345, 12345),
+            (max, max),
+            (RELAY_SEQ_LIMIT, max),
+            (u64::MAX, max),
+        ] {
+            assert_eq!(relay_sequence_seed(u128::from(clock)), expected);
+        }
+        assert_eq!(relay_sequence_seed(u128::MAX), max);
+    }
+
+    #[test]
+    fn relay_sequence_limit_rotates_identity_and_subkey() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        tx.region_peers.get_mut(&2).unwrap().tx.seq = RELAY_SEQ_LIMIT - 1;
+        let old_key = tx.region_peers[&2].tx.subkey;
+        let last = relay_frame(&mut tx);
+        let rotated = relay_frame(&mut tx);
+        let next = relay_frame(&mut tx);
+        let a = peek_hairpin_meta(&last).unwrap();
+        let b = peek_hairpin_meta(&rotated).unwrap();
+        let c = peek_hairpin_meta(&next).unwrap();
+        assert_eq!(a.seq, RELAY_SEQ_LIMIT - 1);
+        assert!(b.seq < RELAY_SEQ_LIMIT);
+        assert_ne!(a.sender, b.sender);
+        assert!(tx.region_peers[&2].tx.subkey != old_key);
+        assert_eq!(b.sender, c.sender);
+        assert_eq!(b.seq + 1, c.seq);
+        for f in [&last, &rotated, &next] {
+            assert!(relayed(&mut rx, f));
+            assert!(!relayed(&mut rx, f));
+        }
+    }
+
+    #[test]
+    fn relay_changes_sender_only_on_transmit_key_or_id_update() {
+        let mut tx = relay_router(1);
+        let first = relay_frame(&mut tx);
+        let mut peer = relay_peer(1);
+        peer.rx_key[1] ^= 1;
+        tx.try_add_remote_region_peer(peer.clone()).unwrap();
+        let second = relay_frame(&mut tx);
+        assert_eq!(relay_sender(&first), relay_sender(&second));
+        assert_eq!(
+            peek_hairpin_meta(&first).unwrap().seq + 1,
+            peek_hairpin_meta(&second).unwrap().seq
+        );
+        peer.tx_key[1] ^= 1;
+        tx.try_add_remote_region_peer(peer.clone()).unwrap();
+        let third = relay_frame(&mut tx);
+        assert_ne!(relay_sender(&second), relay_sender(&third));
+        peer.key_id += 1;
+        tx.try_add_remote_region_peer(peer).unwrap();
+        assert_ne!(relay_sender(&third), relay_sender(&relay_frame(&mut tx)));
+        assert!(matches!(
+            tx.try_add_remote_region_peer(relay_peer(1)),
+            Err(PeerRegistrationError::RetiredKeyReused { .. })
+        ));
+    }
+
+    #[test]
+    fn relay_refuses_flat_regional_key_envelope() {
+        let good = relay_frame(&mut relay_router(1));
+        let meta = peek_hairpin_meta(&good).unwrap();
+        let subkey = derive_relay_subkey(&KEY_1_TO_2, 1, 2, meta.key_id, &meta.sender);
+        let mut plaintext = open_relay_payload(&good, &meta, &subkey).unwrap();
+        let mut old = meta.header.encode().unwrap().to_vec();
+        let nonce = [7; 12];
+        old.extend_from_slice(&meta.key_id.to_le_bytes());
+        old.extend_from_slice(&[0; 2]);
+        old.extend_from_slice(&nonce);
+        let tag = crate::crypto::aead_seal_in_place(&KEY_1_TO_2, &nonce, &old, &mut plaintext);
+        old.extend(plaintext);
+        old.extend(tag);
+        let mut rx = relay_router(2);
+        assert_eq!(
+            rx.handle_inter_region_frame(&old, Instant::now()),
+            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+        );
+    }
+
+    #[test]
+    fn relay_refuses_regional_key_tag_for_unknown_and_live_senders() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        let first = relay_frame(&mut tx);
+        let next = relay_frame(&mut tx);
+        let meta = peek_hairpin_meta(&next).unwrap();
+        let mut payload = open_relay_payload(&next, &meta, &tx.region_peers[&2].tx.subkey).unwrap();
+        let aad_len = TunnelHeader::WIRE_LEN + RelayEnvelopePrefix::WIRE_LEN;
+        let mut forged = next[..aad_len].to_vec();
+        let tag = crate::crypto::aead_seal_in_place(
+            &KEY_1_TO_2,
+            &meta.prefix().nonce(),
+            &forged,
+            &mut payload,
+        );
+        forged.extend(payload);
+        forged.extend(tag);
+        assert_eq!(peek_hairpin_meta(&forged).unwrap(), meta);
+
+        for known in [false, true] {
+            if known {
+                assert!(relayed(&mut rx, &first));
+            }
+            let before = rx.region_peers[&1].rx.clone();
+            assert_eq!(before.live.contains_key(&meta.sender), known);
+            assert_eq!(
+                rx.handle_inter_region_frame(&forged, Instant::now()),
+                InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+            );
+            assert!(rx.region_peers[&1].rx == before);
+        }
+        assert!(relayed(&mut rx, &next));
     }
 
     #[test]
@@ -3414,5 +3928,741 @@ mod tests {
         assert_eq!(extra.local_addr().unwrap(), first.local_addr().unwrap());
         let flags = rustix::io::fcntl_getfd(&extra).unwrap();
         assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    }
+
+    #[test]
+    fn edge_ingress_config_validate_rejects_overlapping_prefixes_and_mismatched_addr() {
+        let mut cfg = EdgeRouterConfig::default();
+        assert!(cfg.validate().is_ok());
+
+        cfg.edge_ingress_addr = Some(Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 1));
+        assert!(cfg.validate().is_ok());
+
+        let mut bad_addr = cfg.clone();
+        bad_addr.edge_ingress_addr = Some(Ipv6Addr::new(0xfd00, 0x7276, 0x0009, 0, 0, 0, 0, 1));
+        assert!(bad_addr.validate().is_err());
+
+        let mut dup_data = cfg.clone();
+        dup_data.edge_ingress_prefix_48 = dup_data.data_prefix_48;
+        assert!(dup_data.validate().is_err());
+
+        let mut dup_ctrl = cfg.clone();
+        dup_ctrl.edge_ingress_prefix_48 = dup_ctrl.control_prefix_48;
+        assert!(dup_ctrl.validate().is_err());
+    }
+
+    #[test]
+    fn route_edge_ingress_packet_routes_to_located_worker_and_internet_path_drops_data_prefix() {
+        let job_id = JobId::new(3, 77);
+        let sandbox_ip = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_id);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 1);
+        let other_src = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 2);
+        let worker_addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let key = [0x44u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        dir.set_location(
+            job_id,
+            LookupResult::Found(SandboxLocation {
+                job_id,
+                worker_id: 9,
+                worker_addr,
+                epoch: PlacementEpoch(5),
+                network_id: 555,
+                region_id: 1,
+            }),
+        );
+
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        let now = Instant::now();
+
+        // 1. Valid packet from ingress_addr -> sandbox data IP routes with EDGE_INGRESS.
+        let pkt = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            sandbox_ip,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let mut frame = Vec::new();
+        let outcome = router
+            .route_edge_ingress_packet_fast(&pkt, now, &mut frame)
+            .expect("edge ingress should claim data_prefix_48 destination");
+        assert_eq!(
+            outcome,
+            FastRouteOutcome::ForwardToWorker {
+                worker_id: 9,
+                worker_addr,
+                job_id,
+                epoch: PlacementEpoch(5),
+            }
+        );
+        let (hdr, inner) = decode_intra_region_frame(&frame, Some(&key)).unwrap();
+        assert_eq!(hdr.msg_type, TunnelMessageType::Data);
+        assert!(hdr.flags.contains(TunnelFlags::EDGE_INGRESS));
+        assert!(hdr.flags.contains(TunnelFlags::AUTHENTICATED));
+        assert_eq!(hdr.job_id, job_id);
+        assert_eq!(hdr.network_id, 555);
+        assert_eq!(hdr.epoch, PlacementEpoch(5));
+        assert_eq!(inner, pkt.as_slice());
+        assert_eq!(router.metrics().edge_ingress_routed, 1);
+
+        // 2. Packet to data_prefix_48 from any other source is dropped with its own drop reason.
+        let wrong_src_pkt = crate::packet::build_ipv6_packet(
+            other_src,
+            sandbox_ip,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let drop_outcome = router
+            .route_edge_ingress_packet_fast(&wrong_src_pkt, now, &mut frame)
+            .expect("edge ingress must handle data_prefix_48 destination");
+        assert_eq!(
+            drop_outcome,
+            FastRouteOutcome::Dropped(DropReason::InvalidEdgeIngressSource)
+        );
+        assert_eq!(router.metrics().edge_ingress_source_drops, 1);
+
+        // 3. IPv4 packets, short packets, and IPv6 packets to non-data-prefix destinations
+        // return None so existing routing handles them without a second parse.
+        let v4_pkt = crate::packet::build_ipv4_tcp_packet(
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(203, 0, 113, 10),
+            40000,
+            443,
+            1,
+            0,
+            0x02,
+            &DEFAULT_DATA_PREFIX_48,
+        );
+        assert!(
+            router
+                .route_edge_ingress_packet_fast(&v4_pkt, now, &mut frame)
+                .is_none()
+        );
+        assert!(
+            router
+                .route_edge_ingress_packet_fast(&pkt[..39], now, &mut frame)
+                .is_none()
+        );
+        let external_v6: Ipv6Addr = "2001:db8::99".parse().unwrap();
+        let ext_pkt = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            external_v6,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        assert!(
+            router
+                .route_edge_ingress_packet_fast(&ext_pkt, now, &mut frame)
+                .is_none()
+        );
+
+        // 4. Internet-facing path MUST STILL drop a data-prefix destination.
+        assert_eq!(
+            router.route_internet_packet(&pkt, now),
+            RouteAction::Dropped(DropReason::DedicatedIpNotFound)
+        );
+        assert_eq!(
+            router.route_internet_packet_fast(&pkt, now, &mut frame),
+            FastRouteOutcome::Dropped(DropReason::DedicatedIpNotFound)
+        );
+
+        // 5. EdgeUdpNode internet socket also drops a data-prefix destination.
+        let worker_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        worker_sink
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        dir.set_location(
+            job_id,
+            LookupResult::Found(SandboxLocation {
+                job_id,
+                worker_id: 9,
+                worker_addr: worker_sink.local_addr().unwrap(),
+                epoch: PlacementEpoch(5),
+                network_id: 555,
+                region_id: 1,
+            }),
+        );
+        let udp_router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        let mut udp_node = EdgeUdpNode::spawn(
+            udp_router,
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+        )
+        .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(&pkt, udp_node.internet_addr()).unwrap();
+        let mut sink_buf = [0u8; 256];
+        assert!(
+            worker_sink.recv_from(&mut sink_buf).is_err(),
+            "EdgeUdpNode internet path must not forward data-prefix packets"
+        );
+        udp_node.shutdown();
+
+        // 6. edge_ingress_addr: None disables edge-ingress routing completely.
+        let mut disabled_router =
+            EdgeRouter::new(EdgeRouterConfig::default(), dir.clone(), dir.clone(), dir);
+        assert!(
+            disabled_router
+                .route_edge_ingress_packet_fast(&pkt, now, &mut frame)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn worker_edge_ingress_reply_validation() {
+        let job_a = JobId::new(1, 10);
+        let job_b = JobId::new(1, 20);
+        let ip_a = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_a);
+        let ip_b = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_b);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 7);
+        let other_edge = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 8);
+        let key = [0x66u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        let now = Instant::now();
+
+        let encode_reply = |job_id: JobId, flags: TunnelFlags, inner: &[u8]| {
+            let hdr = TunnelHeader::data(
+                job_id,
+                100,
+                PlacementEpoch(1),
+                1,
+                1,
+                flags,
+                inner.len() as u32,
+            );
+            let mut out = Vec::new();
+            encode_intra_region_frame_into(&hdr, inner, Some(&key), &mut out).unwrap();
+            out
+        };
+
+        // 1. Right job_id, right inner source, right inner destination, EDGE_INGRESS set -> accepted.
+        use rvisor_worker_switch::{build_ipv6_tcp_packet, tcp_flags};
+        let tcp = |src, dst, flags, data: &[u8]| {
+            build_ipv6_tcp_packet(src, dst, 80, 40000, 1, 2, flags, 1024, data)
+        };
+        let good_inner = tcp(ip_a, ingress_addr, tcp_flags::ACK, b"reply");
+        let good_frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &good_inner);
+        assert_eq!(
+            router.handle_worker_frame(&good_frame, now),
+            WorkerControlAction::EmitEdgeIngressReply {
+                payload: good_inner.clone(),
+            }
+        );
+        assert_eq!(router.metrics().edge_ingress_replies_accepted, 1);
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 0);
+
+        // 2. Wrong job_id (header claims job_b, inner source is job_a) -> dropped.
+        let wrong_job = encode_reply(job_b, TunnelFlags::EDGE_INGRESS, &good_inner);
+        assert_eq!(
+            router.handle_worker_frame(&wrong_job, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 1);
+
+        // 3. Wrong inner source (ip_b under job_a) -> dropped.
+        let wrong_src_inner = tcp(ip_b, ingress_addr, tcp_flags::ACK, b"reply");
+        let wrong_src = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &wrong_src_inner);
+        assert_eq!(
+            router.handle_worker_frame(&wrong_src, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 2);
+
+        // 4. Wrong inner destination (another edge's address) -> dropped.
+        let wrong_dst_inner = tcp(ip_a, other_edge, tcp_flags::ACK, b"reply");
+        let wrong_dst = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &wrong_dst_inner);
+        assert_eq!(
+            router.handle_worker_frame(&wrong_dst, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 3);
+
+        // 5. IPv4 inner packet carrying EDGE_INGRESS -> dropped.
+        let ipv4_inner = crate::packet::build_ipv4_tcp_packet(
+            Ipv4Addr::new(198, 51, 100, 10),
+            Ipv4Addr::new(203, 0, 113, 1),
+            80,
+            40000,
+            1,
+            2,
+            0x10,
+            &[],
+        );
+        let v4_frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &ipv4_inner);
+        assert_eq!(
+            router.handle_worker_frame(&v4_frame, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 4);
+
+        // 6. Flag missing -> handled as today (EmitToInternet; outbound ownership still rejects it).
+        let unflagged = encode_reply(job_a, TunnelFlags::EGRESS_OUTBOUND, &good_inner);
+        assert_eq!(
+            router.handle_worker_frame(&unflagged, now),
+            WorkerControlAction::EmitToInternet {
+                payload: good_inner.clone(),
+            }
+        );
+        assert!(
+            !crate::tun_uplink::validate_outbound_egress_ownership(
+                job_a,
+                &good_inner,
+                dir.as_ref(),
+                Some(dir.as_ref()),
+            ),
+            "unflagged private-IPv6 reply must still be rejected by outbound ownership check"
+        );
+
+        let invoking_packet = tcp(ingress_addr, ip_a, tcp_flags::ACK, b"request");
+        let mut wrong_version = invoking_packet.clone();
+        wrong_version[0] = 0x40;
+        let unrelated = tcp(other_edge, ip_b, tcp_flags::ACK, b"request");
+        let quoted_icmp = |kind| {
+            crate::packet::build_ipv6_packet(
+                ingress_addr,
+                ip_a,
+                crate::packet::IPPROTO_ICMPV6,
+                &[kind, 0, 0, 0, 0, 0, 0, 0],
+            )
+        };
+        let icmp = |kind, quote: &[u8], len| {
+            use rvisor_kernel_net::wire::{icmpv6_checksum, ip::IpAddrBytes};
+
+            let mut msg = vec![kind, 0, 0, 0, 0, 0, 0, 0];
+            if kind == 2 {
+                msg[4..8].copy_from_slice(&1280u32.to_be_bytes());
+            }
+            msg.extend_from_slice(quote);
+            msg.truncate(len);
+            let sum = icmpv6_checksum(
+                &IpAddrBytes::from_v6(ip_a),
+                &IpAddrBytes::from_v6(ingress_addr),
+                &msg,
+            );
+            msg[2..4].copy_from_slice(&sum.to_be_bytes());
+            crate::packet::build_ipv6_packet(
+                ip_a,
+                ingress_addr,
+                crate::packet::IPPROTO_ICMPV6,
+                &msg,
+            )
+        };
+        for inner in [
+            tcp(ip_a, ingress_addr, tcp_flags::SYN, &[]),
+            rvisor_worker_switch::build_ipv6_udp_packet(ip_a, ingress_addr, 80, 40000, b"udp"),
+            icmp(128, &[], 8),
+            icmp(129, &[], 8),
+            icmp(2, &[], 4),
+            icmp(2, &[], 5),
+            icmp(2, &[], 6),
+            icmp(2, &[], 7),
+            icmp(2, &[], 8),
+            icmp(2, &invoking_packet, 8 + 39),
+            icmp(2, &wrong_version, 8 + 40),
+            icmp(2, &unrelated, 8 + 60),
+            icmp(2, &tcp(other_edge, ip_a, tcp_flags::ACK, &[]), 8 + 40),
+            icmp(2, &tcp(ingress_addr, ip_b, tcp_flags::ACK, &[]), 8 + 40),
+            icmp(2, &quoted_icmp(1), 8 + 41),
+            icmp(2, &quoted_icmp(137), 8 + 41),
+        ] {
+            let before = router.metrics().edge_ingress_reply_drops;
+            let frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &inner);
+            assert_eq!(
+                router.handle_worker_frame(&frame, now),
+                WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+            );
+            assert_eq!(router.metrics().edge_ingress_reply_drops, before + 1);
+        }
+        for inner in [
+            tcp(ip_a, ingress_addr, tcp_flags::SYN | tcp_flags::ACK, &[]),
+            tcp(ip_a, ingress_addr, tcp_flags::FIN, &[]),
+            tcp(ip_a, ingress_addr, tcp_flags::RST, &[]),
+            icmp(1, &invoking_packet, 8 + 40),
+            icmp(2, &invoking_packet, 8 + 40),
+            icmp(2, &invoking_packet, 8 + invoking_packet.len()),
+            icmp(2, &quoted_icmp(1), 8 + 40),
+            icmp(2, &quoted_icmp(128), 8 + 41),
+            icmp(3, &invoking_packet, 8 + 40),
+            icmp(4, &invoking_packet, 8 + 40),
+        ] {
+            let frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &inner);
+            assert_eq!(
+                router.handle_worker_frame(&frame, now),
+                WorkerControlAction::EmitEdgeIngressReply { payload: inner }
+            );
+        }
+
+        // 7. edge_ingress_addr: None -> EDGE_INGRESS reply is dropped and counted.
+        let mut disabled = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: None,
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir,
+        );
+        assert_eq!(
+            disabled.handle_worker_frame(&good_frame, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(disabled.metrics().edge_ingress_reply_drops, 1);
+    }
+
+    #[test]
+    fn edge_ingress_remote_region_dropped_without_hairpin() {
+        let job_id = JobId::new(2, 101);
+        let sandbox_ip = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_id);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 1);
+        let key = [0x44u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        dir.set_location(
+            job_id,
+            LookupResult::Found(SandboxLocation {
+                job_id,
+                worker_id: 22,
+                worker_addr: "127.0.0.1:42000".parse().unwrap(),
+                epoch: PlacementEpoch(3),
+                network_id: 777,
+                region_id: 2,
+            }),
+        );
+
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir,
+        );
+        // Configure a valid remote hairpin peer for region 2 so hairpin would succeed if allowed.
+        router
+            .try_add_remote_region_peer(RemoteRegionPeer {
+                region_id: 2,
+                peer_edge_addr: "127.0.0.1:49000".parse().unwrap(),
+                key_id: 1,
+                tx_key: [0x11u8; 32],
+                rx_key: [0x22u8; 32],
+            })
+            .unwrap();
+
+        let pkt = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            sandbox_ip,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let now = Instant::now();
+        let mut frame = Vec::new();
+        let outcome = router
+            .route_edge_ingress_packet_fast(&pkt, now, &mut frame)
+            .expect("edge ingress should handle data_prefix_48 destination");
+        assert_eq!(
+            outcome,
+            FastRouteOutcome::Dropped(DropReason::EdgeIngressRemoteRegion)
+        );
+        assert!(frame.is_empty(), "remote edge ingress must not be sealed");
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 1);
+        assert_eq!(router.metrics().hairpin_return_sent, 0);
+        assert_eq!(router.metrics().edge_ingress_routed, 0);
+    }
+
+    #[test]
+    fn edge_ingress_held_then_resolved_local_preserves_flag() {
+        let job_poll = JobId::new(1, 201);
+        let job_moved = JobId::new(1, 202);
+        let ip_poll = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_poll);
+        let ip_moved = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_moved);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 3);
+        let worker_addr: SocketAddr = "127.0.0.1:41050".parse().unwrap();
+        let key = [0x55u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        dir.set_location(job_poll, LookupResult::Pending);
+        dir.set_location(job_moved, LookupResult::Pending);
+
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        let now = Instant::now();
+
+        // 1. Hold via pending lookup, then resolve locally via poll_pending_holds.
+        let pkt_poll = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            ip_poll,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let mut scratch = Vec::new();
+        assert_eq!(
+            router.route_edge_ingress_packet_fast(&pkt_poll, now, &mut scratch),
+            Some(FastRouteOutcome::Held(HoldKey::SandboxLocation(job_poll)))
+        );
+        assert_eq!(router.metrics().packets_held, 1);
+        assert_eq!(router.metrics().edge_ingress_routed, 0);
+
+        dir.set_location(
+            job_poll,
+            LookupResult::Found(SandboxLocation {
+                job_id: job_poll,
+                worker_id: 11,
+                worker_addr,
+                epoch: PlacementEpoch(2),
+                network_id: 300,
+                region_id: 1,
+            }),
+        );
+        let released = router.poll_pending_holds(now + Duration::from_millis(1));
+        assert_eq!(released.len(), 1);
+        match &released[0] {
+            RouteAction::ForwardToWorker {
+                worker_id,
+                worker_addr: dst,
+                job_id,
+                epoch,
+                frame,
+            } => {
+                assert_eq!(*worker_id, 11);
+                assert_eq!(*dst, worker_addr);
+                assert_eq!(*job_id, job_poll);
+                assert_eq!(*epoch, PlacementEpoch(2));
+                let (hdr, inner) = decode_intra_region_frame(frame, Some(&key)).unwrap();
+                assert_eq!(hdr.msg_type, TunnelMessageType::Data);
+                assert!(hdr.flags.contains(TunnelFlags::EDGE_INGRESS));
+                assert!(hdr.flags.contains(TunnelFlags::AUTHENTICATED));
+                assert_eq!(hdr.job_id, job_poll);
+                assert_eq!(hdr.network_id, 300);
+                assert_eq!(hdr.epoch, PlacementEpoch(2));
+                assert_eq!(inner, pkt_poll.as_slice());
+            }
+            other => panic!("expected ForwardToWorker, got {other:?}"),
+        }
+        assert_eq!(router.metrics().held_packets_delivered, 1);
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 0);
+
+        // 2. Hold via pending lookup, then resolve locally via Moved -> release_held_for_sandbox.
+        let pkt_moved = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            ip_moved,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        assert_eq!(
+            router.route_edge_ingress_packet_fast(&pkt_moved, now, &mut scratch),
+            Some(FastRouteOutcome::Held(HoldKey::SandboxLocation(job_moved)))
+        );
+        let moved_payload = MovedPayload {
+            new_worker_id: 12,
+            new_epoch: PlacementEpoch(4),
+            new_region_id: 1,
+            new_worker_addr: worker_addr,
+        }
+        .encode();
+        let moved_hdr = TunnelHeader {
+            version: crate::tunnel::TUNNEL_PROTOCOL_VERSION,
+            msg_type: TunnelMessageType::Moved,
+            flags: TunnelFlags::NONE,
+            job_id: job_moved,
+            src_region_id: 1,
+            dst_region_id: 1,
+            network_id: 301,
+            epoch: PlacementEpoch(4),
+            payload_len: moved_payload.len() as u32,
+        };
+        let mut moved_wire = Vec::new();
+        encode_intra_region_frame_into(&moved_hdr, &moved_payload, Some(&key), &mut moved_wire)
+            .unwrap();
+        match router.handle_worker_frame(&moved_wire, now + Duration::from_millis(1)) {
+            WorkerControlAction::MovedApplied {
+                job_id,
+                new_worker_id,
+                new_epoch,
+                released_actions,
+            } => {
+                assert_eq!(job_id, job_moved);
+                assert_eq!(new_worker_id, 12);
+                assert_eq!(new_epoch, PlacementEpoch(4));
+                assert_eq!(released_actions.len(), 1);
+                match &released_actions[0] {
+                    RouteAction::ForwardToWorker { frame, .. } => {
+                        let (hdr, inner) = decode_intra_region_frame(frame, Some(&key)).unwrap();
+                        assert!(hdr.flags.contains(TunnelFlags::EDGE_INGRESS));
+                        assert_eq!(hdr.job_id, job_moved);
+                        assert_eq!(hdr.epoch, PlacementEpoch(4));
+                        assert_eq!(inner, pkt_moved.as_slice());
+                    }
+                    other => panic!("expected ForwardToWorker, got {other:?}"),
+                }
+            }
+            other => panic!("expected MovedApplied, got {other:?}"),
+        }
+        assert_eq!(router.metrics().held_packets_delivered, 2);
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 0);
+    }
+
+    #[test]
+    fn edge_ingress_held_then_resolved_remote_dropped() {
+        let job_poll = JobId::new(2, 301);
+        let job_moved = JobId::new(2, 302);
+        let ip_poll = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_poll);
+        let ip_moved = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_moved);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 4);
+        let key = [0x66u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        dir.set_location(job_poll, LookupResult::Pending);
+        dir.set_location(job_moved, LookupResult::Pending);
+
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        router
+            .try_add_remote_region_peer(RemoteRegionPeer {
+                region_id: 2,
+                peer_edge_addr: "127.0.0.1:49001".parse().unwrap(),
+                key_id: 1,
+                tx_key: [0x33u8; 32],
+                rx_key: [0x44u8; 32],
+            })
+            .unwrap();
+        let now = Instant::now();
+
+        // 1. Hold via pending lookup, then resolve to remote region via poll_pending_holds.
+        let pkt_poll = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            ip_poll,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let mut scratch = Vec::new();
+        assert_eq!(
+            router.route_edge_ingress_packet_fast(&pkt_poll, now, &mut scratch),
+            Some(FastRouteOutcome::Held(HoldKey::SandboxLocation(job_poll)))
+        );
+        dir.set_location(
+            job_poll,
+            LookupResult::Found(SandboxLocation {
+                job_id: job_poll,
+                worker_id: 31,
+                worker_addr: "127.0.0.1:42050".parse().unwrap(),
+                epoch: PlacementEpoch(2),
+                network_id: 400,
+                region_id: 2,
+            }),
+        );
+        let released = router.poll_pending_holds(now + Duration::from_millis(1));
+        assert!(
+            released.is_empty(),
+            "held remote edge ingress must not be emitted or hairpinned"
+        );
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 1);
+        assert_eq!(router.metrics().hairpin_return_sent, 0);
+        assert_eq!(router.metrics().edge_ingress_routed, 0);
+        assert_eq!(router.metrics().held_packets_delivered, 0);
+
+        // 2. Hold via pending lookup, then resolve to remote region via Moved -> release_held_for_sandbox.
+        let pkt_moved = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            ip_moved,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        assert_eq!(
+            router.route_edge_ingress_packet_fast(&pkt_moved, now, &mut scratch),
+            Some(FastRouteOutcome::Held(HoldKey::SandboxLocation(job_moved)))
+        );
+        let moved_payload = MovedPayload {
+            new_worker_id: 32,
+            new_epoch: PlacementEpoch(5),
+            new_region_id: 2,
+            new_worker_addr: "127.0.0.1:42051".parse().unwrap(),
+        }
+        .encode();
+        let moved_hdr = TunnelHeader {
+            version: crate::tunnel::TUNNEL_PROTOCOL_VERSION,
+            msg_type: TunnelMessageType::Moved,
+            flags: TunnelFlags::NONE,
+            job_id: job_moved,
+            src_region_id: 1,
+            dst_region_id: 1,
+            network_id: 401,
+            epoch: PlacementEpoch(5),
+            payload_len: moved_payload.len() as u32,
+        };
+        let mut moved_wire = Vec::new();
+        encode_intra_region_frame_into(&moved_hdr, &moved_payload, Some(&key), &mut moved_wire)
+            .unwrap();
+        match router.handle_worker_frame(&moved_wire, now + Duration::from_millis(1)) {
+            WorkerControlAction::MovedApplied {
+                released_actions, ..
+            } => {
+                assert!(
+                    released_actions.is_empty(),
+                    "held remote edge ingress released by Moved must be dropped"
+                );
+            }
+            other => panic!("expected MovedApplied, got {other:?}"),
+        }
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 2);
+        assert_eq!(router.metrics().hairpin_return_sent, 0);
+        assert_eq!(router.metrics().edge_ingress_routed, 0);
+        assert_eq!(router.metrics().held_packets_delivered, 0);
     }
 }

@@ -98,6 +98,7 @@ impl TunnelMessageType {
 /// - bit 5 (`0x0020`): `EGRESS_OUTBOUND`
 /// - bit 6 (`0x0040`): `ENCRYPTED`
 /// - bit 7 (`0x0080`): `AUTHENTICATED`
+/// - bit 8 (`0x0100`): `EDGE_INGRESS`
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(transparent)]
 pub struct TunnelFlags(pub u16);
@@ -123,6 +124,8 @@ impl TunnelFlags {
     /// Header + payload are authenticated with an appended 32-byte HMAC-SHA256 tag
     /// using the intra-region `tunnel_key`.
     pub const AUTHENTICATED: Self = Self(1 << 7);
+    /// Edge-initiated ingress packet (edge -> switch) or its reply (switch -> edge).
+    pub const EDGE_INGRESS: Self = Self(1 << 8);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -482,14 +485,15 @@ impl AeadEnvelopePrefix {
     }
 }
 
-/// Cryptographic keys used to protect UDP tunnel datagrams.
+/// Inter-region AEAD uses the region tunnel key directly. Same-region MACs and worker
+/// policy tokens use subkeys derived from that key under separate labels.
 #[derive(Clone, Debug)]
 pub struct TunnelCrypto {
     /// 32-byte ChaCha20-Poly1305 key for authenticated & encrypted inter-region tunnels.
     pub inter_region_key: [u8; AEAD_KEY_LEN],
     /// Key rotation identifier stamped in [`AeadEnvelopePrefix::key_id`] (default `0`).
     pub inter_region_key_id: u16,
-    /// Optional 32-byte HMAC-SHA256 key (`JoinResponse.tunnel_key`) for intra-region MAC.
+    /// Optional same-region HMAC-SHA256 key derived by [`crate::intra_region_mac_key`].
     pub intra_region_key: Option<[u8; AEAD_KEY_LEN]>,
 }
 

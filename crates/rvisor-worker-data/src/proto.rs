@@ -16,6 +16,9 @@
 //! directly on caller-owned reusable `Vec<u8>` scratch buffers so steady-state RPCs perform zero
 //! per-frame heap allocations on the transport path.
 
+use std::time::Duration;
+
+use rvisor_protocol::JobId;
 use rvisor_ring::{RingConfig, RingPairConfig};
 
 use crate::error::{StatusCode, WorkerDataError};
@@ -24,10 +27,10 @@ use crate::error::{StatusCode, WorkerDataError};
 pub const WORKER_DATA_MAGIC: [u8; 4] = *b"RVDR";
 
 /// Current `RVDR` wire protocol version.
-pub const WORKER_DATA_PROTO_VERSION: u16 = 1;
+pub const WORKER_DATA_PROTO_VERSION: u16 = 3;
 
-/// Oldest `RVDR` wire protocol version supported (`N` / `N-1`).
-pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 1;
+/// Oldest `RVDR` wire protocol version supported.
+pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 3;
 
 /// Fixed byte length of the `RVDR` frame header.
 pub const RVDR_HEADER_LEN: usize = 20;
@@ -38,8 +41,13 @@ pub const DEFAULT_DATA_RING_CAPACITY: u32 = 1024 * 1024;
 /// Default maximum message length per `rvisor-ring` frame (512 KiB).
 pub const DEFAULT_DATA_MAX_MSG_LEN: u32 = 512 * 1024;
 
-/// Default adaptive busy-spin iterations on worker-data rings.
+/// Default adaptive busy-spin iterations on worker-data rings (used as `RingConfig` fallback;
+/// accepted sessions apply [`DEFAULT_DATA_SPIN_BUDGET`]).
 pub const DEFAULT_DATA_SPIN_ITERS: u32 = 1024;
+
+/// Default time-bounded pre-sleep spin budget on worker-data rings (20 µs, matching the pager
+/// client's budget and portable across x86_64/ARM64 `PAUSE`/`YIELD` speeds).
+pub const DEFAULT_DATA_SPIN_BUDGET: Duration = Duration::from_micros(20);
 
 /// Hard upper bound on item count in a single batch frame (defends against untrusted peers).
 pub const MAX_BATCH_ITEMS: usize = 65_536;
@@ -249,7 +257,7 @@ pub enum RequestView<'a> {
     Hello {
         min_version: u16,
         max_version: u16,
-        sandbox_id: u64,
+        job_id: JobId,
     },
     Ping,
     RingCreateOrOpen {
@@ -263,6 +271,7 @@ pub enum RequestView<'a> {
     RingFetch {
         ring_id: u64,
         reader_id: u64,
+        from_seq: u64,
         max_items: u32,
         max_bytes: u32,
     },
@@ -436,6 +445,14 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
+    pub fn get_job_id(&mut self) -> Result<JobId, WorkerDataError> {
+        let b = self.take(JobId::WIRE_LEN)?;
+        Ok(JobId::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+        ]))
+    }
+
+    #[inline]
     pub fn get_str(&mut self, max_len: usize) -> Result<&'a str, WorkerDataError> {
         let len = self.get_u32()? as usize;
         if len > max_len {
@@ -554,12 +571,20 @@ pub fn decode_request_view(frame: &[u8]) -> Result<RequestFrameView<'_>, WorkerD
         OP_HELLO => {
             let min_version = r.get_u16()?;
             let max_version = r.get_u16()?;
-            let sandbox_id = r.get_u64()?;
+            // Reject unsupported version ranges before decoding the v2 10-byte JobId so an older
+            // v1 peer (12-byte Hello body) gets UnsupportedVersion rather than a truncation error.
+            let _ = negotiate_version(min_version, max_version)?;
+            let job_id = r.get_job_id()?;
             r.expect_eof()?;
+            if job_id.is_zero() {
+                return Err(WorkerDataError::InvalidRequest(
+                    "Hello job_id must not be zero".into(),
+                ));
+            }
             RequestView::Hello {
                 min_version,
                 max_version,
-                sandbox_id,
+                job_id,
             }
         }
         OP_PING => {
@@ -581,12 +606,14 @@ pub fn decode_request_view(frame: &[u8]) -> Result<RequestFrameView<'_>, WorkerD
         OP_RING_FETCH => {
             let ring_id = r.get_u64()?;
             let reader_id = r.get_u64()?;
+            let from_seq = r.get_u64()?;
             let max_items = r.get_u32()?;
             let max_bytes = r.get_u32()?;
             r.expect_eof()?;
             RequestView::RingFetch {
                 ring_id,
                 reader_id,
+                from_seq,
                 max_items,
                 max_bytes,
             }

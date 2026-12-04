@@ -751,6 +751,14 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
     let mut bad_ver = wire.clone();
     bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
     assert!(NvidiaUpgradeState::decode(&bad_ver).is_err());
+    let mut old_ver = wire.clone();
+    old_ver[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert!(
+        NvidiaUpgradeState::decode(&old_ver)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported upgrade state wire version 1")
+    );
     assert!(NvidiaUpgradeState::decode(&wire[..wire.len() - 1]).is_err());
     let mut trailing = wire.clone();
     trailing.push(0);
@@ -762,7 +770,7 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
         // Header + 0 GPUs + caps(0) + driver_abi(None) + open_fds_count = 65_536.
         let mut oom_fds = Vec::new();
         oom_fds.extend_from_slice(b"RVNVUPG\0");
-        oom_fds.extend_from_slice(&1u32.to_le_bytes());
+        oom_fds.extend_from_slice(&2u32.to_le_bytes());
         oom_fds.extend_from_slice(&0u32.to_le_bytes()); // assigned_gpus
         oom_fds.extend_from_slice(&0u32.to_le_bytes()); // capabilities
         oom_fds.push(0u8); // driver_abi = None
@@ -777,7 +785,7 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
         // + object_tree totals(0,0) + object_tree count = 1_048_576.
         let mut oom_objs = Vec::new();
         oom_objs.extend_from_slice(b"RVNVUPG\0");
-        oom_objs.extend_from_slice(&1u32.to_le_bytes());
+        oom_objs.extend_from_slice(&2u32.to_le_bytes());
         oom_objs.extend_from_slice(&0u32.to_le_bytes()); // assigned_gpus
         oom_objs.extend_from_slice(&0u32.to_le_bytes()); // capabilities
         oom_objs.push(0u8); // driver_abi = None
@@ -850,8 +858,13 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
         capabilities: CapabilityMask::DEFAULT_COMPUTE,
         open_flags: 0,
         non_savable: false,
+        uvm_mappings_untracked: false,
     });
     expect_reject("guest_fd == u32::MAX", s);
+
+    let mut s = base.clone();
+    s.open_fds[0].uvm_mappings_untracked = true;
+    expect_reject("uvm_mappings_untracked on non-UVM fd", s);
 
     // 6. Tampered RM object tree VRAM total / RootClient invariants.
     let mut s = base.clone();
@@ -884,6 +897,7 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
         capabilities: CapabilityMask::DEFAULT_COMPUTE,
         open_flags: 0,
         non_savable: false,
+        uvm_mappings_untracked: false,
     });
     expect_reject("open_fd NvidiaGpu virtual_minor out of range", s);
 
@@ -896,6 +910,7 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
         capabilities: CapabilityMask::DEFAULT_COMPUTE,
         open_flags: 0,
         non_savable: false,
+        uvm_mappings_untracked: false,
     });
     expect_reject("open_fd NvidiaGpu virtual_minor mismatch", s);
 
@@ -1206,6 +1221,40 @@ mod linux_broker {
                 len,
             };
             Ok(GuestPin::new(extent, AddressSpaceId(1), || {}))
+        }
+    }
+
+    #[test]
+    fn abandon_broker_fences_proxy_and_permanently_closes_transport() {
+        use rvisor_warden_gpu::nvidia::GateState;
+        use rvisor_warden_gpuio::BrokerError;
+
+        let dir = TempDir::new("abandon");
+        let broker = InProcessBroker::start(&dir, "/dev");
+        let transport = GpuioBrokerTransport::attach_active(&broker.socket_path).unwrap();
+        let proxy = NvidiaProxy::new(transport, vec![], CapabilityMask::DEFAULT_COMPUTE);
+        let client = proxy.passthrough().broker().client();
+        assert_eq!(client.ping(1), Ok(1));
+
+        proxy.abandon_broker();
+        assert_eq!(proxy.gate().state(), GateState::Fenced);
+        let tracker = proxy.passthrough().in_flight_tracker();
+        assert!(tracker.is_lease_fenced());
+        proxy.clear_lease_fence();
+        tracker.clear_upgrade_fence();
+        proxy.open_gate();
+        assert_eq!(proxy.gate().state(), GateState::Fenced);
+        assert!(tracker.is_lease_fenced());
+        assert!(tracker.is_fenced());
+        assert_eq!(client.ping(2), Err(BrokerError::Closed));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !broker.thread.as_ref().unwrap().is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "broker never observed disconnect"
+            );
+            thread::sleep(Duration::from_millis(5));
         }
     }
 

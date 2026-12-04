@@ -10,7 +10,8 @@ use std::io::{Read, Write};
 
 use rvisor_protocol::{
     Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, JobRuntime,
-    LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
+    JobTier, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome, ShardId,
+    TenantId, WireError, WorkerId,
 };
 
 use crate::log::{
@@ -21,10 +22,13 @@ use crate::log::{
 pub const CONTROL_FRAME_MAGIC: [u8; 4] = *b"RVSC";
 
 /// Current internal log RPC protocol version.
-pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
+///
+/// Version 2 carries v2 fixed-layout log records (256-byte `JobCreateRequest`) and
+/// `WorkerSummary::tunnel_addr`; version 1 is refused.
+pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 
 /// Oldest internal log RPC protocol version accepted by this build.
-pub const MIN_SUPPORTED_CONTROL_PROTOCOL_VERSION: u16 = 1;
+pub const MIN_SUPPORTED_CONTROL_PROTOCOL_VERSION: u16 = 2;
 
 /// Maximum permitted frame payload size (16 MiB) on both encode and decode.
 pub const MAX_CONTROL_FRAME_PAYLOAD: u32 = 16 * 1024 * 1024;
@@ -159,6 +163,10 @@ pub struct JobSummary {
     pub job_id: JobId,
     pub tenant_id: TenantId,
     pub runtime: JobRuntime,
+    pub tier: JobTier,
+    pub preemption_outcome: PreemptionOutcome,
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
     pub state: JobState,
     pub worker_id: WorkerId,
     pub attempt: Attempt,
@@ -175,6 +183,7 @@ pub struct WorkerSummary {
     pub worker_id: WorkerId,
     pub identity: String,
     pub listen_addr: String,
+    pub tunnel_addr: String,
     pub arch: HostArch,
     pub lease_term: LeaseTerm,
     pub total_cpu_millis: u32,
@@ -273,6 +282,7 @@ pub enum ControlMessage {
         exit: Option<ExitRecord>,
         exit_count: u64,
         last_snapshot: Option<Digest>,
+        last_snapshot_incarnation: u64,
         incarnation: u64,
         result: Option<BlobId>,
     },
@@ -300,6 +310,7 @@ pub enum ControlMessage {
     RecordManifestOwner {
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     },
     RecordManifestOwnerReply {
         error: Option<String>,
@@ -328,6 +339,12 @@ pub enum ControlMessage {
     RemoveManifestOwnerReply {
         removed: bool,
         error: Option<String>,
+    },
+    /// Server-side error reply (for example `NotLeader` with a `leader_rpc=<addr>` hint,
+    /// `NodeStopped`, or linearizable-read timeout) for RPCs whose normal reply variant has
+    /// no inline error field.
+    Error {
+        message: String,
     },
 }
 
@@ -364,6 +381,7 @@ impl ControlMessage {
     const MSG_SHARD_CAPABILITIES_REPLY: u16 = 30;
     const MSG_REMOVE_MANIFEST_OWNER: u16 = 31;
     const MSG_REMOVE_MANIFEST_OWNER_REPLY: u16 = 32;
+    const MSG_ERROR: u16 = 33;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
@@ -583,6 +601,7 @@ impl ControlMessage {
                 exit,
                 exit_count,
                 last_snapshot,
+                last_snapshot_incarnation,
                 incarnation,
                 result,
             } => {
@@ -616,10 +635,25 @@ impl ControlMessage {
                 }
                 put_u64(&mut payload, *exit_count);
                 match last_snapshot {
-                    None => payload.push(0),
+                    None => {
+                        if *last_snapshot_incarnation != 0 {
+                            return Err(WireError::InvalidField(
+                                "query_job_reply.last_snapshot_incarnation",
+                            ));
+                        }
+                        payload.push(0);
+                    }
                     Some(digest) => {
+                        if *last_snapshot_incarnation == 0
+                            || *last_snapshot_incarnation > *incarnation
+                        {
+                            return Err(WireError::InvalidField(
+                                "query_job_reply.last_snapshot_incarnation",
+                            ));
+                        }
                         payload.push(1);
                         payload.extend_from_slice(digest);
+                        put_u64(&mut payload, *last_snapshot_incarnation);
                     }
                 }
                 put_u64(&mut payload, *incarnation);
@@ -635,6 +669,10 @@ impl ControlMessage {
                     payload.extend_from_slice(&s.job_id.to_le_bytes());
                     put_u64(&mut payload, s.tenant_id);
                     payload.push(s.runtime as u8);
+                    payload.push(s.tier as u8);
+                    payload.push(s.preemption_outcome as u8);
+                    put_u32(&mut payload, s.cpu_millis);
+                    put_u32(&mut payload, s.memory_mib);
                     payload.push(s.state as u8);
                     put_u64(&mut payload, s.worker_id);
                     put_u32(&mut payload, s.attempt.0);
@@ -691,9 +729,14 @@ impl ControlMessage {
                 }
                 Self::MSG_LIVE_JOB_ROOTS_REPLY
             }
-            Self::RecordManifestOwner { job_id, manifest } => {
+            Self::RecordManifestOwner {
+                job_id,
+                manifest,
+                capture_incarnation,
+            } => {
                 payload.extend_from_slice(&job_id.to_le_bytes());
                 payload.extend_from_slice(manifest);
+                payload.extend_from_slice(&capture_incarnation.to_le_bytes());
                 Self::MSG_RECORD_MANIFEST_OWNER
             }
             Self::RecordManifestOwnerReply { error } => {
@@ -733,6 +776,10 @@ impl ControlMessage {
                 payload.push(u8::from(*removed));
                 put_opt_str(&mut payload, error.as_deref())?;
                 Self::MSG_REMOVE_MANIFEST_OWNER_REPLY
+            }
+            Self::Error { message } => {
+                put_str(&mut payload, message)?;
+                Self::MSG_ERROR
             }
         };
 
@@ -1061,9 +1108,9 @@ impl ControlMessage {
                     }
                 };
                 let exit_count = cur.get_u64()?;
-                let last_snapshot = match cur.get_u8()? {
-                    0 => None,
-                    1 => Some(cur.get_array::<32>()?),
+                let (last_snapshot, last_snapshot_incarnation) = match cur.get_u8()? {
+                    0 => (None, 0),
+                    1 => (Some(cur.get_array::<32>()?), cur.get_u64()?),
                     v => {
                         return Err(WireError::InvalidDiscriminant {
                             field: "query_job_reply.last_snapshot_present",
@@ -1072,6 +1119,13 @@ impl ControlMessage {
                     }
                 };
                 let incarnation = cur.get_u64()?;
+                if last_snapshot.is_some()
+                    && (last_snapshot_incarnation == 0 || last_snapshot_incarnation > incarnation)
+                {
+                    return Err(WireError::InvalidField(
+                        "query_job_reply.last_snapshot_incarnation",
+                    ));
+                }
                 let result = cur.get_opt_blob_id("query_job_reply.result_present")?;
                 Self::QueryJobReply {
                     found,
@@ -1086,6 +1140,7 @@ impl ControlMessage {
                     exit,
                     exit_count,
                     last_snapshot,
+                    last_snapshot_incarnation,
                     incarnation,
                     result,
                 }
@@ -1098,6 +1153,10 @@ impl ControlMessage {
                     let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
                     let tenant_id = cur.get_u64()?;
                     let runtime = JobRuntime::from_u8(cur.get_u8()?)?;
+                    let tier = decode_job_tier(cur.get_u8()?)?;
+                    let preemption_outcome = decode_preemption_outcome(cur.get_u8()?)?;
+                    let cpu_millis = cur.get_u32()?;
+                    let memory_mib = cur.get_u32()?;
                     let state = JobState::from_u8(cur.get_u8()?)?;
                     let worker_id = cur.get_u64()?;
                     let attempt = Attempt(cur.get_u32()?);
@@ -1127,6 +1186,10 @@ impl ControlMessage {
                         job_id,
                         tenant_id,
                         runtime,
+                        tier,
+                        preemption_outcome,
+                        cpu_millis,
+                        memory_mib,
                         state,
                         worker_id,
                         attempt,
@@ -1175,6 +1238,7 @@ impl ControlMessage {
             Self::MSG_RECORD_MANIFEST_OWNER => Self::RecordManifestOwner {
                 job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
                 manifest: cur.get_array::<32>()?,
+                capture_incarnation: cur.get_u64()?,
             },
             Self::MSG_RECORD_MANIFEST_OWNER_REPLY => Self::RecordManifestOwnerReply {
                 error: cur.get_opt_str(
@@ -1204,6 +1268,9 @@ impl ControlMessage {
                     "remove_manifest_owner_reply.error_present",
                     "remove_manifest_owner_reply.error",
                 )?,
+            },
+            Self::MSG_ERROR => Self::Error {
+                message: cur.get_str("error.message")?,
             },
             v => {
                 return Err(WireError::InvalidDiscriminant {
@@ -1279,6 +1346,7 @@ fn encode_worker_summary(payload: &mut Vec<u8>, w: &WorkerSummary) -> Result<(),
     put_u64(payload, w.worker_id);
     put_str(payload, &w.identity)?;
     put_str(payload, &w.listen_addr)?;
+    put_str(payload, &w.tunnel_addr)?;
     payload.push(w.arch as u8);
     put_u64(payload, w.lease_term.0);
     put_u32(payload, w.total_cpu_millis);
@@ -1295,6 +1363,7 @@ fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireErro
     let worker_id = cur.get_u64()?;
     let identity = cur.get_str("worker_summary.identity")?;
     let listen_addr = cur.get_str("worker_summary.listen_addr")?;
+    let tunnel_addr = cur.get_str("worker_summary.tunnel_addr")?;
     let arch = match cur.get_u8()? {
         1 => HostArch::Arm64,
         2 => HostArch::X86_64,
@@ -1317,6 +1386,7 @@ fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireErro
         worker_id,
         identity,
         listen_addr,
+        tunnel_addr,
         arch,
         lease_term,
         total_cpu_millis,
@@ -1327,6 +1397,30 @@ fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireErro
         draining,
         active_jobs,
     })
+}
+
+fn decode_job_tier(v: u8) -> Result<JobTier, WireError> {
+    match v {
+        0 => Ok(JobTier::OnDemand),
+        1 => Ok(JobTier::Spot),
+        2 => Ok(JobTier::Batch),
+        _ => Err(WireError::InvalidDiscriminant {
+            field: "job_summary.tier",
+            value: v as u64,
+        }),
+    }
+}
+
+fn decode_preemption_outcome(v: u8) -> Result<PreemptionOutcome, WireError> {
+    match v {
+        0 => Ok(PreemptionOutcome::Move),
+        1 => Ok(PreemptionOutcome::Stop),
+        2 => Ok(PreemptionOutcome::Terminate),
+        _ => Err(WireError::InvalidDiscriminant {
+            field: "job_summary.preemption_outcome",
+            value: v as u64,
+        }),
+    }
 }
 
 fn decode_exit_reason(v: u8) -> Result<ExitReason, WireError> {

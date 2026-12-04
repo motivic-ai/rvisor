@@ -9,8 +9,9 @@ use std::thread;
 use std::time::Instant;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_net::stack::{PeerConnState, TestNet};
-use rvisor_kernel_net::tcp::TcpConfig;
+use rvisor_kernel_net::abi::IPPROTO_TCP;
+use rvisor_kernel_net::stack::{NetStack, PeerConnState, TestNet};
+use rvisor_kernel_net::tcp::{TcpConfig, TcpSocketId};
 use rvisor_kernel_net::wire::nic::{
     CapturedFrame, ChecksumMode, NicFrameMeta, TxFrameSink, VecTxSink,
 };
@@ -73,6 +74,8 @@ fn run_flow() -> Result<(), String> {
             let mut received = 0usize;
             let mut sink = VecTxSink::new();
             while received < FLOW_BYTES {
+                // Read before the drain, so everything a finished sender queued is in it.
+                let sender_done = sender.is_finished();
                 sink.clear();
                 stack.drain_tx_batch(&mut sink, now());
                 for f in &sink.frames {
@@ -96,10 +99,14 @@ fn run_flow() -> Result<(), String> {
                     let ack = build_ack(&peer, acked, csum);
                     let meta = NicFrameMeta::new(0, 0, ack.len() as u32);
                     stack.process_rx_batch(&[(meta, &ack)], now());
-                } else if stack.has_pending_tx() || !sender.is_finished() {
+                } else if !sender_done {
                     thread::yield_now();
                 } else {
-                    return Err(format!("stalled after {received} of {FLOW_BYTES} B"));
+                    return Err(format!(
+                        "stalled after {received} of {FLOW_BYTES} B with the sender finished, \
+                         everything received acknowledged and nothing left to drain; {}",
+                        stall_report(stack, sock, now())
+                    ));
                 }
             }
             Ok(())
@@ -107,6 +114,37 @@ fn run_flow() -> Result<(), String> {
         done.store(true, Ordering::Release);
         result
     })
+}
+
+/// What the stack thinks it still owes: segments in flight that never reached the queue
+/// (dropped at its cap, or lost before it), or data it holds with nothing in flight.
+fn stall_report(stack: &NetStack, sock: TcpSocketId, now_us: u64) -> String {
+    const TCP_INFO: i32 = 11;
+    let mut info = [0u8; 104];
+    let read = stack.tcp_getsockopt(sock, IPPROTO_TCP, TCP_INFO, &mut info, now_us);
+    let word = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
+    let tcp = match read {
+        Ok(len) if len >= 84 => format!(
+            "tcp_info unacked {} segments, cwnd {}, ca_state {}, retransmits {}",
+            word(24),
+            word(80),
+            info[1],
+            info[2]
+        ),
+        other => format!("TCP_INFO unavailable ({other:?})"),
+    };
+    let dev = stack.proc_net_dev();
+    let eth0: Vec<&str> = dev
+        .lines()
+        .find(|l| l.contains("eth0"))
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    format!(
+        "{tcp}; eth0 sent {} frames, dropped {}",
+        eth0.get(10).unwrap_or(&"?"),
+        eth0.get(12).unwrap_or(&"?"),
+    )
 }
 
 fn build_ack(peer: &PeerConnState, ack: u32, csum: ChecksumMode) -> Vec<u8> {

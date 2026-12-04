@@ -1,4 +1,4 @@
-//! Per-sandbox `RVDT` v1 request/response filter for [`crate::DataFile`].
+//! Per-sandbox `RVDT` v2 request/response filter for [`crate::DataFile`].
 //!
 //! Enforces namespace pinning, a guest opcode allowlist, and per-sandbox `object_id` /
 //! `session_id` isolation before bytes ever reach the upstream `rvisor-infra-data` socket.
@@ -18,10 +18,10 @@ use rvisor_lease::FencingToken;
 
 use super::guardian::{DEFAULT_SAFETY_MARGIN, HeldLeaseRecord, LeaseGuardian, LeaseKind};
 
-/// Fixed `RVDT` v1 frame header size in bytes.
+/// Fixed `RVDT` v2 frame header size in bytes.
 const FRAME_HEADER_LEN: usize = 24;
 const DATA_FRAME_MAGIC: [u8; 4] = *b"RVDT";
-const DATA_PROTO_VERSION: u16 = 1;
+const DATA_PROTO_VERSION: u16 = 2;
 const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 /// Maximum `CreateOrOpenObject` payload buffered for inspection.
 const MAX_CREATE_PAYLOAD: usize = 64 * 1024;
@@ -79,7 +79,7 @@ const LOCK_MODE_SHARED: u8 = 3;
 
 /// Per-sandbox isolation policy for [`crate::DataFile`].
 ///
-/// When configured on a [`crate::DataFile`], only guest-permitted `RVDT` v1 opcodes pass to the
+/// When configured on a [`crate::DataFile`], only guest-permitted `RVDT` v2 opcodes pass to the
 /// upstream socket:
 /// - `CreateOrOpenObject` must name [`Self::namespace`] exactly and use `session_id == 0` or a
 ///   session opened by this sandbox.
@@ -306,8 +306,9 @@ const fn classify_opcode(op: u16) -> OpcodeClass {
         OP_CREATE_OR_OPEN => OpcodeClass::CreateOrOpen,
         // Ring (0x0101..=0x0104)
         0x0101..=0x0104
-        // Queue (0x0201..=0x0206, including QueueStatsV2)
-        | 0x0201..=0x0206
+        // Queue (0x0201..=0x0204, QueueStats = 0x0206)
+        | 0x0201..=0x0204
+        | 0x0206
         // Dict (0x0301..=0x0308)
         | 0x0301..=0x0308
         // Counter (0x0401..=0x0404)
@@ -1455,7 +1456,7 @@ fn read_slice<'a>(buf: &'a [u8], off: &mut usize, len: usize) -> Option<&'a [u8]
     Some(slice)
 }
 
-/// Encode a standard `RVDT` v1 error response frame (`msg: str` payload).
+/// Encode a standard `RVDT` v2 error response frame (`msg: str` payload).
 fn make_error_frame(opcode: u16, stream_id: u64, status: u16, msg: &str) -> Vec<u8> {
     let msg_bytes = msg.as_bytes();
     let payload_len = 4 + msg_bytes.len();
@@ -1492,7 +1493,7 @@ pub(crate) fn read_and_observe(
 }
 
 /// Action returned by [`UpstreamFrameFilter::check_upstream_request`] for one validated
-/// synchronous `RVDT` v1 request frame.
+/// synchronous `RVDT` v2 request frame.
 pub(crate) struct UpstreamRequestAction {
     /// Target `object_id` hint for `WardenDataClient::upstream_relay` (`0` when not object-scoped).
     pub(crate) target_object_id: u64,
@@ -1513,11 +1514,11 @@ enum PendingUpstreamCapture {
 pub(crate) struct UpstreamFrameFilter;
 
 impl UpstreamFrameFilter {
-    /// Validate one complete `RVDT` v1 request frame against `scope`.
+    /// Validate one complete `RVDT` v2 request frame against `scope`.
     ///
     /// On success, returns [`UpstreamRequestAction`] carrying the target `object_id` (if any) and
     /// any pending response capture (including a conservatively anchored `send_instant` for lock
-    /// requests). On rejection, returns an encoded `RVDT` v1 error response frame ready to push
+    /// requests). On rejection, returns an encoded `RVDT` v2 error response frame ready to push
     /// directly back to the guest.
     pub(crate) fn check_upstream_request(
         scope: &ScopeState,
@@ -1760,7 +1761,7 @@ impl UpstreamFrameFilter {
         }
     }
 
-    /// Observe a validated upstream `RVDT` v1 reply frame, applying any pending object/session
+    /// Observe a validated upstream `RVDT` v2 reply frame, applying any pending object/session
     /// grant or [`LeaseGuardian`] transition via [`apply_capture`].
     pub(crate) fn observe_upstream_reply(
         scope: &ScopeState,

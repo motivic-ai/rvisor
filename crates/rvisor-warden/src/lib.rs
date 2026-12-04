@@ -9,6 +9,7 @@ pub mod control;
 pub mod cpu_snapshot;
 pub mod direct;
 pub mod error;
+mod exec;
 pub mod fs_mount;
 pub mod gpu_handover;
 pub mod gpu_migration;
@@ -32,6 +33,7 @@ pub mod snapshot;
 mod tasks;
 pub mod tty;
 mod vdso;
+mod volume;
 
 use crate::cli::{WardenCommand, parse_args, usage_text, version_text, wire_version_text};
 
@@ -40,10 +42,36 @@ pub const DIRECT_WARDEN_FAILURE_EXIT_CODE: i32 = 125;
 
 /// Entry point invoked by `src/main.rs`. Returns the process exit status code.
 pub fn main_entry() -> i32 {
+    raise_nofile_soft_limit_to_hard();
     let code = run();
     tty::restore_host_terminal();
     code
 }
+
+/// Guest memory is backed by one host descriptor per extent slab, so the soft
+/// `RLIMIT_NOFILE` a shell hands down (1024) would cap a sandbox near 2 GiB.
+#[cfg(target_os = "linux")]
+fn raise_nofile_soft_limit_to_hard() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let current = getrlimit(Resource::Nofile);
+    if current.current == current.maximum {
+        return;
+    }
+    let desired = Rlimit {
+        current: current.maximum,
+        maximum: current.maximum,
+    };
+    if let Err(err) = setrlimit(Resource::Nofile, desired) {
+        eprintln!(
+            "rvisor-warden: warning: failed to raise RLIMIT_NOFILE soft limit from {:?} to {:?}: {err}",
+            current.current, current.maximum
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_nofile_soft_limit_to_hard() {}
 
 fn run() -> i32 {
     let cmd = match parse_args(std::env::args_os().skip(1)) {
@@ -88,5 +116,74 @@ fn run() -> i32 {
                 DIRECT_WARDEN_FAILURE_EXIT_CODE
             }
         },
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::raise_nofile_soft_limit_to_hard;
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    #[test]
+    fn raise_nofile_soft_limit_restores_lowered_soft_to_hard() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::raise_nofile_soft_limit_child",
+                "--nocapture",
+            ])
+            .env("RVISOR_TEST_NOFILE_CHILD", "1")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child failed ({}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child test did not run"
+        );
+    }
+
+    #[test]
+    fn raise_nofile_soft_limit_child() {
+        if std::env::var_os("RVISOR_TEST_NOFILE_CHILD").is_none() {
+            return;
+        }
+        let initial = getrlimit(Resource::Nofile);
+        let lowered = match initial.maximum {
+            Some(hard) if hard <= 64 => {
+                raise_nofile_soft_limit_to_hard();
+                assert_eq!(getrlimit(Resource::Nofile).current, initial.maximum);
+                return;
+            }
+            Some(hard) => (hard - 1).max(64),
+            None => 4096,
+        };
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(lowered),
+                maximum: initial.maximum,
+            },
+        )
+        .expect("lower soft RLIMIT_NOFILE in child");
+        assert_eq!(getrlimit(Resource::Nofile).current, Some(lowered));
+
+        raise_nofile_soft_limit_to_hard();
+        assert_eq!(
+            getrlimit(Resource::Nofile),
+            initial_with_soft_at_hard(initial)
+        );
+    }
+
+    fn initial_with_soft_at_hard(initial: Rlimit) -> Rlimit {
+        Rlimit {
+            current: initial.maximum,
+            maximum: initial.maximum,
+        }
     }
 }

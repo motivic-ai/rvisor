@@ -1,11 +1,11 @@
 use std::fmt;
 use std::str::FromStr;
 
-use rvisor_protocol::{JobRuntime, JobTier};
+use rvisor_protocol::{JobId, JobRuntime, JobTier};
 
 use crate::error::{Error, Result};
 use crate::json::{JsonObject, JsonValue};
-use crate::types::{job_tier_str, parse_job_tier};
+use crate::types::{job_tier_str, parse_job_id, parse_job_tier};
 
 /// Maximum length of a workflow name (`1..=63`, `[a-z0-9-]`, no leading/trailing `-`).
 pub const MAX_WORKFLOW_NAME_LEN: usize = 63;
@@ -236,19 +236,25 @@ fn validate_optional_tenant_id(tenant_id: Option<u64>) -> Result<()> {
 // Enums & Wire Helpers
 // ============================================================================
 
-/// Convert [`JobRuntime`] to its wire string (`"rvisor"` or `"bare"`).
+/// Convert [`JobRuntime`] to its wire string (`"rvisor"`, `"bare"` or `"vivid"`).
 pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
         JobRuntime::Bare => "bare",
+        JobRuntime::Vivid => "vivid",
     }
 }
 
-/// Parse [`JobRuntime`] from its wire string (`"rvisor"` or `"bare"`).
+/// Parse [`JobRuntime`] from its wire string (`"rvisor"` or `"bare"`; `"vivid"` is sandboxes-only
+/// and refused by name).
 pub fn parse_job_runtime(raw: &str) -> Result<JobRuntime> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
+        "vivid" => Err(Error::InvalidInput(
+            "runtime `vivid` is not supported for workflows: expected `rvisor` or `bare`"
+                .to_owned(),
+        )),
         other => Err(Error::InvalidInput(format!(
             "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
         ))),
@@ -840,6 +846,7 @@ pub struct WorkflowStepRecord {
     pub status: WorkflowStepStatus,
     pub output_digest: Option<String>,
     pub error: Option<String>,
+    pub job_id: Option<JobId>,
     pub updated_at_unix_ms: u64,
 }
 
@@ -854,6 +861,9 @@ impl WorkflowStepRecord {
         }
         if let Some(ref e) = self.error {
             obj.insert("error".into(), JsonValue::from(e.as_str()));
+        }
+        if let Some(job_id) = self.job_id {
+            obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
         }
         obj.insert(
             "updated_at_unix_ms".into(),
@@ -873,6 +883,7 @@ impl WorkflowStepRecord {
             .map_err(|e| Error::Protocol(format!("invalid WorkflowStepRecord.status: {e}")))?;
         let output_digest = opt_str(obj, "output_digest");
         let error = opt_str(obj, "error");
+        let job_id = opt_job_id(obj, "job_id", "WorkflowStepRecord")?;
         let updated_at_unix_ms = req_u64(obj, "updated_at_unix_ms", "WorkflowStepRecord")?;
         Ok(Self {
             step_key,
@@ -880,6 +891,7 @@ impl WorkflowStepRecord {
             status,
             output_digest,
             error,
+            job_id,
             updated_at_unix_ms,
         })
     }
@@ -897,6 +909,8 @@ pub struct WorkflowRun {
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
     pub completed_at_unix_ms: Option<u64>,
+    pub runner_job_id: Option<JobId>,
+    pub runner_attempt: u32,
     pub steps: Vec<WorkflowStepRecord>,
 }
 
@@ -928,6 +942,13 @@ impl WorkflowRun {
         if let Some(ts) = self.completed_at_unix_ms {
             obj.insert("completed_at_unix_ms".into(), JsonValue::from(ts));
         }
+        if let Some(job_id) = self.runner_job_id {
+            obj.insert("runner_job_id".into(), JsonValue::from(job_id.to_string()));
+            obj.insert(
+                "runner_attempt".into(),
+                JsonValue::from(self.runner_attempt),
+            );
+        }
         obj.insert(
             "steps".into(),
             JsonValue::Array(
@@ -955,6 +976,8 @@ impl WorkflowRun {
         let created_at_unix_ms = req_u64(obj, "created_at_unix_ms", "WorkflowRun")?;
         let updated_at_unix_ms = req_u64(obj, "updated_at_unix_ms", "WorkflowRun")?;
         let completed_at_unix_ms = obj.get("completed_at_unix_ms").and_then(JsonValue::as_u64);
+        let runner_job_id = opt_job_id(obj, "runner_job_id", "WorkflowRun")?;
+        let runner_attempt = opt_u32_or_zero(obj, "runner_attempt", "WorkflowRun")?;
         let steps = match obj.get("steps") {
             Some(JsonValue::Array(items)) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -980,6 +1003,8 @@ impl WorkflowRun {
             created_at_unix_ms,
             updated_at_unix_ms,
             completed_at_unix_ms,
+            runner_job_id,
+            runner_attempt,
             steps,
         })
     }
@@ -1063,6 +1088,43 @@ impl StartWorkflowRunRequest {
     }
 }
 
+/// Request payload for `POST /v1/workflows/<name>/runs/<run_id>/runner`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimWorkflowRunnerRequest {
+    pub job_id: JobId,
+    pub attempt: u32,
+    pub tenant_id: Option<u64>,
+}
+
+impl ClaimWorkflowRunnerRequest {
+    pub fn new(job_id: JobId, attempt: u32) -> Self {
+        Self {
+            job_id,
+            attempt,
+            tenant_id: None,
+        }
+    }
+
+    pub fn tenant_id(mut self, tenant_id: u64) -> Self {
+        self.tenant_id = Some(tenant_id);
+        self
+    }
+
+    pub fn to_json_value(&self) -> Result<JsonValue> {
+        validate_optional_tenant_id(self.tenant_id)?;
+        if self.attempt == 0 {
+            return Err(Error::InvalidInput("`attempt` must be >= 1".to_owned()));
+        }
+        let mut obj = JsonObject::new();
+        obj.insert("job_id".into(), JsonValue::from(self.job_id.to_string()));
+        obj.insert("attempt".into(), JsonValue::from(self.attempt));
+        if let Some(tid) = self.tenant_id {
+            obj.insert("tenant_id".into(), JsonValue::from(tid));
+        }
+        Ok(JsonValue::Object(obj))
+    }
+}
+
 /// Request payload for `POST /v1/workflows/<name>/runs/<run_id>/steps/<step_key>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordWorkflowStepRequest {
@@ -1072,6 +1134,7 @@ pub struct RecordWorkflowStepRequest {
     pub error: Option<String>,
     pub attempt: Option<u32>,
     pub complete_run: Option<WorkflowRunStatus>,
+    pub job_id: Option<JobId>,
 }
 
 impl RecordWorkflowStepRequest {
@@ -1083,6 +1146,7 @@ impl RecordWorkflowStepRequest {
             error: None,
             attempt: None,
             complete_run: None,
+            job_id: None,
         }
     }
 
@@ -1108,6 +1172,11 @@ impl RecordWorkflowStepRequest {
 
     pub fn complete_run(mut self, status: WorkflowRunStatus) -> Self {
         self.complete_run = Some(status);
+        self
+    }
+
+    pub fn job_id(mut self, job_id: JobId) -> Self {
+        self.job_id = Some(job_id);
         self
     }
 
@@ -1149,6 +1218,9 @@ impl RecordWorkflowStepRequest {
         }
         if let Some(target) = self.complete_run {
             obj.insert("complete_run".into(), JsonValue::from(target.as_str()));
+        }
+        if let Some(job_id) = self.job_id {
+            obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
         }
         Ok(JsonValue::Object(obj))
     }
@@ -1240,4 +1312,27 @@ fn req_u64(obj: &JsonObject, key: &str, ctx: &str) -> Result<u64> {
 fn req_u32(obj: &JsonObject, key: &str, ctx: &str) -> Result<u32> {
     let v = req_u64(obj, key, ctx)?;
     u32::try_from(v).map_err(|_| Error::Protocol(format!("`{key}` out of u32 range in {ctx}")))
+}
+
+fn opt_u32_or_zero(obj: &JsonObject, key: &str, ctx: &str) -> Result<u32> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(0),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| Error::Protocol(format!("invalid `{key}` in {ctx}")))?;
+            u32::try_from(n)
+                .map_err(|_| Error::Protocol(format!("`{key}` out of u32 range in {ctx}")))
+        }
+    }
+}
+
+fn opt_job_id(obj: &JsonObject, key: &str, ctx: &str) -> Result<Option<JobId>> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(raw)) => parse_job_id(raw)
+            .map(Some)
+            .map_err(|e| Error::Protocol(format!("invalid {ctx}.{key}: {e}"))),
+        Some(_) => Err(Error::Protocol(format!("{ctx}.{key} must be a string"))),
+    }
 }

@@ -21,10 +21,15 @@ pub mod constraints;
 pub mod cron;
 mod cursor;
 pub mod directory;
+mod exec;
+mod function_store;
 pub mod functions;
 mod http;
+pub mod image_build_contexts;
+pub mod image_builds;
 pub mod internal_ingress;
 mod json;
+mod locations;
 pub mod membership_bridge;
 pub mod mtls;
 pub mod router;
@@ -47,7 +52,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub use backend::{ApiBackend, BackendError, probe_remote_log};
+pub use backend::{ApiBackend, BackendError, probe_remote_log, probe_remote_log_with_mtls};
 pub use cron::{
     CronError, CronExpr, CronTriggerPatch, CronTriggerRecord, CronTriggerSpec, CronTriggerStore,
     MAX_CATCHUP_FIRINGS, MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_CRON_TRIGGERS_PER_TENANT,
@@ -62,10 +67,25 @@ pub use directory::{
     PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, RELEASED_LABEL_HOLD,
     ReplicaAddress, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
 };
+pub use function_store::{
+    FUNCTION_CACHE_AGE_HEADER, FUNCTION_STORE_DICT, FUNCTION_STORE_NAMESPACE,
+    FUNCTION_STORE_POLL_INTERVAL,
+};
 pub use functions::{
-    FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,
-    MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, QueueSample,
-    validate_function_name,
+    ADMISSION_HOLD, ADMISSION_SAMPLE_STALE, ADMISSION_VALID, FunctionPoolError, FunctionPoolRecord,
+    FunctionPoolStore, FunctionPoolUpdate, FunctionRevision, MAX_ADMISSION_COUNT,
+    MAX_FUNCTION_MAX_QUEUED, MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS,
+    QueueSample, validate_function_name,
+};
+pub use image_build_contexts::{
+    CONTEXT_UPLOAD_DEADLINE, ContextUploadLimits, DEFAULT_MAX_CONTEXT_BYTES,
+    DEFAULT_MAX_CONTEXT_ENTRIES, MAX_CONCURRENT_CONTEXT_UPLOADS,
+};
+pub use image_builds::{
+    DEFAULT_BUILD_CPU_MILLIS, DEFAULT_BUILD_DEADLINE_OFFSET_MS, DEFAULT_BUILD_MEMORY_MIB,
+    DEFAULT_BUILD_TIER, DEFAULT_CONTEXT_GRACE, ImageBuildStore, ImageBuildStoreError,
+    MAX_BUILD_NAME_LEN, MAX_BUILD_NAMES_PER_TENANT, MAX_BUILT_IMAGES_PER_TENANT,
+    MAX_CONTEXTS_PER_TENANT, MAX_TRACKED_NAMED_JOBS_PER_TENANT,
 };
 pub use internal_ingress::{
     DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_MAX_VERSION_WAITERS,
@@ -101,7 +121,7 @@ pub use service_auth::{
 };
 pub use spec::{
     MAX_IMAGE_ALIAS_LEN, MAX_INLINE_SPEC_BYTES, MAX_INLINE_SPEC_STRINGS, SpecStore,
-    parse_blob_id_hex, parse_image_alias,
+    format_blob_id_hex, parse_blob_id_hex, parse_image_alias,
 };
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
@@ -173,6 +193,15 @@ pub struct ApiConfig {
     pub cron_triggers: CronTriggerStore,
     /// Tenant-isolated workflow definitions and durable step-state run store (Step 4).
     pub workflows: WorkflowStore,
+    /// In-memory tenant-scoped image build context ownership, named cache, and built image store.
+    pub image_builds: ImageBuildStore,
+    /// Streaming byte and entry budgets enforced on `POST /v1/image-builds/contexts`.
+    pub context_upload_limits: ContextUploadLimits,
+    /// Overall deadline for a single streaming context upload (default [`CONTEXT_UPLOAD_DEADLINE`]).
+    pub context_upload_deadline: Duration,
+    /// Maximum concurrently streaming `POST /v1/image-builds/contexts` uploads
+    /// (default [`MAX_CONCURRENT_CONTEXT_UPLOADS`], 8).
+    pub max_concurrent_context_uploads: usize,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -192,6 +221,9 @@ pub struct ApiConfig {
     pub log_rpc_timeout: Duration,
     /// Connect/read/write timeout when delivering direct `TerminateRequest` frames to workers.
     pub worker_rpc_timeout: Duration,
+    /// Optional SPIFFE X.509-SVID mTLS 1.3 connector for outbound worker RPCs
+    /// (`terminate`, `snapshot`, `exec`, and console `/output` & `/attach`).
+    pub worker_mtls: Option<Arc<mtls::ApiMtlsConnector>>,
     /// Maximum time `POST /v1/sandboxes/<id>/terminate` waits for a `Pending` job to be placed.
     pub terminate_wait_timeout: Duration,
     /// Default wait timeout (ms) for `POST /v1/sandboxes?wait=true` when caller omits `wait_timeout_ms`.
@@ -231,6 +263,17 @@ pub struct ApiConfig {
     /// Optional HMAC-SHA256 key bytes deriving sandbox tunnel tokens (`--tunnel-token-key-file`);
     /// must be at least [`MIN_TUNNEL_TOKEN_KEY_LEN`] bytes when set. Drawn randomly at start if `None`.
     pub tunnel_token_key: Option<Vec<u8>>,
+    /// Optional `rvisor-infra-data` endpoints for durable, shared function pool persistence.
+    /// When empty, function pools use the default in-memory backing.
+    pub data_addrs: Vec<String>,
+    /// Hold duration keeping a function revision's desired count at least 1 after an admission.
+    pub admission_hold: Duration,
+    /// Warm admission validity window (ms) returned when at least one replica is ready.
+    pub admission_valid_ms: u64,
+    /// Maximum age of an autoscaler queue sample before depth checks stop refusing admissions.
+    pub admission_sample_stale: Duration,
+    /// Optional wall-clock override (Unix ms) for admission hold and sample staleness checks.
+    pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -266,6 +309,13 @@ impl fmt::Debug for ApiConfig {
             )
             .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
             .field("membership", &self.membership)
+            .field("image_builds", &self.image_builds)
+            .field("context_upload_limits", &self.context_upload_limits)
+            .field("context_upload_deadline", &self.context_upload_deadline)
+            .field(
+                "max_concurrent_context_uploads",
+                &self.max_concurrent_context_uploads,
+            )
             .field(
                 "spec_store",
                 &self.spec_store.as_ref().map(SpecStore::image_alias_count),
@@ -274,6 +324,7 @@ impl fmt::Debug for ApiConfig {
             .field("request_read_timeout", &self.request_read_timeout)
             .field("log_rpc_timeout", &self.log_rpc_timeout)
             .field("worker_rpc_timeout", &self.worker_rpc_timeout)
+            .field("worker_mtls", &self.worker_mtls)
             .field("terminate_wait_timeout", &self.terminate_wait_timeout)
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
             .field("peer_key", &self.peer_key.as_ref().map(|_| "<redacted>"))
@@ -291,6 +342,11 @@ impl fmt::Debug for ApiConfig {
                 "tunnel_token_key",
                 &self.tunnel_token_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("data_addrs", &self.data_addrs)
+            .field("admission_hold", &self.admission_hold)
+            .field("admission_valid_ms", &self.admission_valid_ms)
+            .field("admission_sample_stale", &self.admission_sample_stale)
+            .field("clock", &self.clock.as_ref().map(|_| "<custom>"))
             .finish()
     }
 }
@@ -313,6 +369,10 @@ impl ApiConfig {
             router_tokens: RouterTokenStore::new(),
             cron_triggers: CronTriggerStore::new(),
             workflows: WorkflowStore::new(),
+            image_builds: ImageBuildStore::new(),
+            context_upload_limits: ContextUploadLimits::default(),
+            context_upload_deadline: CONTEXT_UPLOAD_DEADLINE,
+            max_concurrent_context_uploads: MAX_CONCURRENT_CONTEXT_UPLOADS,
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -323,6 +383,7 @@ impl ApiConfig {
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
+            worker_mtls: None,
             terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
             peer_key: None,
@@ -333,6 +394,11 @@ impl ApiConfig {
             tunnel_watch_interval: TUNNEL_WATCH_INTERVAL,
             tunnel_watch_budget: DEFAULT_TUNNEL_WATCH_BUDGET,
             tunnel_token_key: None,
+            data_addrs: Vec::new(),
+            admission_hold: ADMISSION_HOLD,
+            admission_valid_ms: ADMISSION_VALID,
+            admission_sample_stale: ADMISSION_SAMPLE_STALE,
+            clock: None,
         }
     }
 
@@ -351,6 +417,37 @@ impl ApiConfig {
     /// Configure the HMAC-SHA256 key used to derive sandbox tunnel tokens.
     pub fn with_tunnel_token_key(mut self, key: Option<Vec<u8>>) -> Self {
         self.tunnel_token_key = key;
+        self
+    }
+
+    /// Configure one or more `rvisor-infra-data` endpoints for durable function pool persistence.
+    pub fn with_data_addrs(mut self, addrs: Vec<String>) -> Self {
+        self.data_addrs = addrs;
+        self
+    }
+
+    /// Override the hold duration after a function admission (defaults to [`ADMISSION_HOLD`]).
+    pub fn with_admission_hold(mut self, hold: Duration) -> Self {
+        self.admission_hold = hold;
+        self
+    }
+
+    /// Override the warm admission validity window in milliseconds (defaults to [`ADMISSION_VALID`]).
+    pub fn with_admission_valid_ms(mut self, valid_ms: u64) -> Self {
+        self.admission_valid_ms = valid_ms;
+        self
+    }
+
+    /// Override the sample staleness bound for `max_queued` checks (defaults to
+    /// [`ADMISSION_SAMPLE_STALE`]).
+    pub fn with_admission_sample_stale(mut self, stale: Duration) -> Self {
+        self.admission_sample_stale = stale;
+        self
+    }
+
+    /// Override the wall clock (Unix milliseconds) used for admission hold and staleness checks.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = Some(clock);
         self
     }
 
@@ -458,6 +555,43 @@ impl ApiConfig {
         self
     }
 
+    /// Supply a pre-populated [`ImageBuildStore`].
+    pub fn with_image_builds(mut self, image_builds: ImageBuildStore) -> Self {
+        self.image_builds = image_builds;
+        self
+    }
+
+    /// Override the unreferenced context expiry grace on [`Self::image_builds`].
+    pub fn with_image_build_context_grace(mut self, grace: Duration) -> Self {
+        self.image_builds = self.image_builds.with_context_grace(grace);
+        self
+    }
+
+    /// Override the streaming byte and entry budgets on `POST /v1/image-builds/contexts`.
+    pub fn with_context_upload_limits(
+        mut self,
+        max_uncompressed_bytes: u64,
+        max_entries: usize,
+    ) -> Self {
+        self.context_upload_limits = ContextUploadLimits {
+            max_uncompressed_bytes,
+            max_entries,
+        };
+        self
+    }
+
+    /// Override the overall deadline for a single streaming context upload.
+    pub fn with_context_upload_deadline(mut self, deadline: Duration) -> Self {
+        self.context_upload_deadline = deadline;
+        self
+    }
+
+    /// Override the maximum number of concurrently streaming context uploads.
+    pub fn with_max_concurrent_context_uploads(mut self, max_uploads: usize) -> Self {
+        self.max_concurrent_context_uploads = max_uploads;
+        self
+    }
+
     /// Override the maximum concurrent HTTP client connections.
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
@@ -485,6 +619,12 @@ impl ApiConfig {
     /// Override the timeout for direct worker `TerminateRequest` TCP calls.
     pub fn with_worker_rpc_timeout(mut self, timeout: Duration) -> Self {
         self.worker_rpc_timeout = timeout;
+        self
+    }
+
+    /// Enable SPIFFE X.509-SVID mTLS 1.3 on all outbound worker RPCs.
+    pub fn with_worker_mtls(mut self, connector: Arc<mtls::ApiMtlsConnector>) -> Self {
+        self.worker_mtls = Some(connector);
         self
     }
 
@@ -605,6 +745,7 @@ impl ApiServer {
         let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
         let max_connections = config.max_connections.max(1);
         let request_read_timeout = config.request_read_timeout;
+        let context_upload_deadline = config.context_upload_deadline;
         let admin_key = match normalize_api_key(config.api_key)
             .map(|k| AdminKeyHash::from_plaintext(&k))
             .transpose()
@@ -649,6 +790,20 @@ impl ApiServer {
             }
         };
 
+        let start_function_poll = !config.data_addrs.is_empty();
+        let functions = if config.data_addrs.is_empty() {
+            Arc::new(FunctionPoolStore::default())
+        } else {
+            let backing = Arc::new(function_store::DataFunctionBacking::new(config.data_addrs));
+            match FunctionPoolStore::try_with_backing(backing, None) {
+                Ok(store) => Arc::new(store),
+                Err(msg) => {
+                    backend.shutdown();
+                    return Err(io::Error::new(ErrorKind::InvalidData, msg));
+                }
+            }
+        };
+
         let state = Arc::new(ApiState {
             backend,
             admin_key,
@@ -659,8 +814,13 @@ impl ApiServer {
             certs: config.certs,
             service_tokens: config.service_tokens,
             router_tokens: config.router_tokens,
-            functions: Arc::new(FunctionPoolStore::default()),
+            functions,
             workflows: config.workflows,
+            image_builds: config.image_builds,
+            context_upload_limits: config.context_upload_limits,
+            context_upload_slots: image_build_contexts::ContextUploadSlots::new(
+                config.max_concurrent_context_uploads,
+            ),
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             wake_demand: WakeDemandTracker::new(),
             version_waiters: VersionWaiterSlots::new(effective_max_version_waiters(
@@ -673,11 +833,13 @@ impl ApiServer {
             membership: config.membership,
             spec_store: config.spec_store,
             worker_rpc_timeout: config.worker_rpc_timeout,
+            worker_mtls: config.worker_mtls,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
             enable_batch_tier: config.enable_batch_tier,
             stop: Arc::clone(&stop),
             attaches: console::AttachSlots::new((max_connections / 2).max(1)),
+            execs: exec::ExecSlots::new((max_connections / 2).max(1)),
             peer_key: config
                 .peer_key
                 .as_deref()
@@ -687,7 +849,17 @@ impl ApiServer {
             attach_ticket_issuer: config.attach_ticket_issuer,
             attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
             attach_ticket_edge_addr: config.attach_ticket_edge_addr,
+            admission_hold: config.admission_hold,
+            admission_valid_ms: config.admission_valid_ms,
+            admission_sample_stale: config.admission_sample_stale,
+            clock: config.clock,
         });
+
+        if start_function_poll {
+            state
+                .functions
+                .start_poll_loop(Some(Arc::downgrade(&state)), FUNCTION_STORE_POLL_INTERVAL);
+        }
 
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {
             let tls = match config.rpc_tls_pem {
@@ -695,6 +867,7 @@ impl ApiServer {
                     match rvisor_rpc::build_server_tls_config(&cert_pem, &key_pem) {
                         Ok(cfg) => Some(cfg),
                         Err(err) => {
+                            state.functions.shutdown();
                             state.backend.shutdown();
                             return Err(io::Error::new(
                                 ErrorKind::InvalidInput,
@@ -714,6 +887,7 @@ impl ApiServer {
             match rvisor_rpc::RvrpServer::start(rpc_cfg, handler) {
                 Ok(srv) => Some(srv),
                 Err(msg) => {
+                    state.functions.shutdown();
                     state.backend.shutdown();
                     return Err(io::Error::other(msg));
                 }
@@ -732,6 +906,7 @@ impl ApiServer {
             Ok(h) => h,
             Err(err) => {
                 drop(rpc_server);
+                state.functions.shutdown();
                 state.backend.shutdown();
                 return Err(err);
             }
@@ -772,7 +947,16 @@ impl ApiServer {
                                             stream,
                                             &client_stop,
                                             request_read_timeout,
+                                            context_upload_deadline,
                                             |req| dispatch_request(req, &client_state),
+                                            image_build_contexts::is_context_upload_route,
+                                            |req, body| {
+                                                image_build_contexts::handle_upload_context(
+                                                    req,
+                                                    body,
+                                                    &client_state,
+                                                )
+                                            },
                                         )
                                     {
                                         console::relay(*upgrade, stream, buffered, &client_state);
@@ -806,6 +990,7 @@ impl ApiServer {
                 }
                 let _ = tunnel_watch_thread.join();
                 drop(rpc_server);
+                state.functions.shutdown();
                 state.backend.shutdown();
                 return Err(err);
             }
@@ -846,6 +1031,11 @@ impl ApiServer {
     /// Access the server's live [`TenantRegistry`].
     pub fn tenants(&self) -> &TenantRegistry {
         &self.state.tenants
+    }
+
+    /// Access the server's live [`ImageBuildStore`].
+    pub fn image_builds(&self) -> &ImageBuildStore {
+        &self.state.image_builds
     }
 
     /// Access the server's live [`TenantAliasDirectory`].
@@ -903,6 +1093,11 @@ impl ApiServer {
         self.state.tunnel_watch_rounds.load(Ordering::Acquire)
     }
 
+    /// Return the number of currently active streaming `POST /v1/image-builds/contexts` uploads.
+    pub fn active_context_uploads(&self) -> usize {
+        self.state.context_upload_slots.active()
+    }
+
     /// Block until the accept loop terminates (used by the standalone CLI binary).
     pub fn wait(&mut self) {
         if let Some(handle) = self.accept_thread.take() {
@@ -948,7 +1143,13 @@ impl ApiServer {
                 break;
             }
         }
+        self.state.functions.shutdown();
         self.state.backend.shutdown();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_state(&self) -> &Arc<ApiState> {
+        &self.state
     }
 }
 

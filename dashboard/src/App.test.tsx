@@ -110,7 +110,7 @@ describe('App polling and detail fetch hardening', () => {
         jsonResponse(
           JSON.stringify({
             surface: 'frontend_readonly_v1',
-            sandboxes: [{ job_id: '0:1', state: 'running', runtime: 'rvisor', tenant_id: 1 }],
+            sandboxes: [{ job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1 }],
             summary: { total: 1, pending: 0, placed: 0, running: 1, exited: 0, shard_count: 1 },
           }),
           200,
@@ -166,7 +166,7 @@ describe('App polling and detail fetch hardening', () => {
         jsonResponse(
           JSON.stringify({
             surface: 'frontend_readonly_v1',
-            workers: [{ worker_id: 1, state: 'ready' }],
+            workers: [{ worker_id: 'worker-0000000000001', state: 'ready' }],
             summary: { total: 1, ready: 1, draining: 0, reclaimable: 0 },
           }),
           200,
@@ -197,7 +197,7 @@ describe('App polling and detail fetch hardening', () => {
         jsonResponse(
           JSON.stringify({
             surface: 'frontend_readonly_v1',
-            sandboxes: [{ job_id: '0:1', state: 'running', runtime: 'rvisor', tenant_id: 1 }],
+            sandboxes: [{ job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1 }],
             summary: { total: 1, pending: 0, placed: 0, running: 1, exited: 0, shard_count: 1 },
           }),
           200,

@@ -11,14 +11,16 @@ use std::time::Duration;
 
 use ring::hmac;
 use rvisor_infra_log::{JobQueryStatus, JobState};
-use rvisor_protocol::{ExitReason, JobId, ShardId};
+use rvisor_protocol::{ExitReason, JobId, JobRuntime, ShardId};
 
 use crate::directory::{
     JobTunnelCreateOutcome, JobTunnelError, JobTunnelRecord, JobTunnelRotateError,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
-use crate::routes::{ApiState, DEFAULT_TENANT_ID, backend_unavailable_response, parse_job_id};
+use crate::routes::{
+    ApiState, DEFAULT_TENANT_ID, VIVID_NO_PORTS, backend_unavailable_response, parse_job_id,
+};
 use crate::routes_m5::parse_json_body_object;
 use crate::service_auth::{ServiceAuthError, ServiceAuthMode, format_service_token};
 use crate::tenancy::{AuthIdentity, encode_hex};
@@ -247,7 +249,7 @@ fn load_authorized_job(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {}:{} not found", job_id.shard, job_id.sequence),
+            &format!("sandbox {job_id} not found"),
         ));
     }
     if let AuthIdentity::Tenant(auth_tid) = auth
@@ -260,7 +262,7 @@ fn load_authorized_job(
             404,
             "Not Found",
             "not_found",
-            &format!("sandbox {}:{} not found", job_id.shard, job_id.sequence),
+            &format!("sandbox {job_id} not found"),
         ));
     }
     Ok((job_id, status))
@@ -433,13 +435,26 @@ fn handle_put_tunnel(
         }
     };
 
+    if status
+        .create_request
+        .is_some_and(|r| r.runtime == JobRuntime::Vivid)
+    {
+        return HttpResponse::error(
+            wants_json,
+            400,
+            "Bad Request",
+            "invalid_request",
+            VIVID_NO_PORTS,
+        );
+    }
+
     if is_terminal_exit(&status) {
         return HttpResponse::error(
             wants_json,
             409,
             "Conflict",
             "not_running",
-            &format!("sandbox {}:{} has exited", job_id.shard, job_id.sequence),
+            &format!("sandbox {job_id} has exited"),
         );
     }
 
@@ -500,9 +515,7 @@ fn handle_put_tunnel(
             "Conflict",
             "too_many_tunnels",
             &format!(
-                "sandbox {}:{} already has the maximum of {} tunnels",
-                job_id.shard,
-                job_id.sequence,
+                "sandbox {job_id} already has the maximum of {} tunnels",
                 crate::directory::MAX_TUNNELS_PER_JOB
             ),
         ),
@@ -678,7 +691,7 @@ fn handle_rotate_tunnel(
             409,
             "Conflict",
             "not_running",
-            &format!("sandbox {}:{} has exited", job_id.shard, job_id.sequence),
+            &format!("sandbox {job_id} has exited"),
         );
     }
 

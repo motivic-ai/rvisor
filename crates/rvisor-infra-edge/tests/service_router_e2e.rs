@@ -680,7 +680,6 @@ fn service_router_e2e_passthrough_chain_h2_multiplex_balance_and_client_ip() {
         let svc_pool = Arc::new(ServicePool::new(
             "svc-infer".into(),
             42,
-            100,
             BalancingPolicy::LeastInFlight,
             false,
         ));
@@ -714,7 +713,6 @@ fn service_router_e2e_passthrough_chain_h2_multiplex_balance_and_client_ip() {
             .register_service(ServiceSpec {
                 service_id: "svc-infer".into(),
                 tenant_id: 42,
-                network_id: 100,
                 exposure: ExposureMode::SharedProxy,
                 wildcard_hostname: Some(TEST_HOST.into()),
                 public_ipv6: None,
@@ -857,7 +855,6 @@ fn service_router_e2e_bounded_consistent_hash_and_least_loaded_reported() {
         let pool = Arc::new(ServicePool::new(
             "svc-policies".into(),
             7,
-            10,
             BalancingPolicy::BoundedConsistentHash {
                 key_source: HashKeySource::Header("x-session-id".into()),
                 load_bound_pct: 125,
@@ -1122,7 +1119,6 @@ fn service_router_e2e_bearer_auth_blocks_unauthenticated_scale_from_zero() {
         let pool = Arc::new(ServicePool::new(
             "svc-auth".into(),
             11,
-            20,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -1224,7 +1220,6 @@ fn service_router_e2e_scale_from_zero_h2_and_h1_coalesced_hold_and_timeout() {
         let pool = Arc::new(ServicePool::new(
             "svc-s0".into(),
             12,
-            30,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -1305,7 +1300,6 @@ fn service_router_e2e_scale_from_zero_h2_and_h1_coalesced_hold_and_timeout() {
         let pool_h1 = Arc::new(ServicePool::new(
             "svc-s0-h1".into(),
             12,
-            30,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -1375,7 +1369,6 @@ fn service_router_e2e_scale_from_zero_h2_and_h1_coalesced_hold_and_timeout() {
         let pool_to = Arc::new(ServicePool::new(
             "svc-s0-timeout".into(),
             12,
-            30,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -1456,7 +1449,6 @@ fn service_router_e2e_websocket_sse_h2_stream_graceful_replica_and_router_drain(
         let pool = Arc::new(ServicePool::new(
             "svc-drain".into(),
             20,
-            40,
             BalancingPolicy::LeastInFlight,
             false,
         ));
@@ -1663,7 +1655,6 @@ fn service_router_e2e_websocket_sse_h2_stream_graceful_replica_and_router_drain(
         let pool_tls = Arc::new(ServicePool::new(
             "svc-goaway".into(),
             20,
-            40,
             BalancingPolicy::LeastInFlight,
             false,
         ));
@@ -1837,7 +1828,6 @@ fn service_router_e2e_remote_tls13_signer_zero_local_private_key() {
             let pool = Arc::new(ServicePool::new(
                 "svc-remote-tls".into(),
                 99,
-                55,
                 BalancingPolicy::LeastInFlight,
                 false,
             ));
@@ -1995,7 +1985,6 @@ fn service_router_e2e_issue210_service_urls_multi_cert_sni_and_custom_domain_lif
         let spec = |service_id: &str, tenant_id, host: &str| ServiceSpec {
             service_id: service_id.into(),
             tenant_id,
-            network_id: 10,
             exposure: ExposureMode::SharedProxy,
             wildcard_hostname: Some(host.into()),
             public_ipv6: None,
@@ -2376,7 +2365,6 @@ fn service_router_e2e_issue210_default_service_auth_constant_and_fail_closed_emp
         let pool_empty = Arc::new(ServicePool::new(
             "svc-default-auth-empty".into(),
             51,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -2452,7 +2440,6 @@ fn service_router_e2e_issue210_default_service_auth_constant_and_fail_closed_emp
         let pool_tok = Arc::new(ServicePool::new(
             "svc-default-auth-tok".into(),
             52,
-            2,
             BalancingPolicy::LeastInFlight,
             false,
         ));
@@ -2517,7 +2504,6 @@ fn service_router_e2e_issue210_default_service_auth_constant_and_fail_closed_emp
         let pool_pub = Arc::new(ServicePool::new(
             "svc-public-override".into(),
             53,
-            3,
             BalancingPolicy::LeastInFlight,
             false,
         ));

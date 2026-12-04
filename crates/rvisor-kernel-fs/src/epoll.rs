@@ -30,11 +30,13 @@ use rvisor_kernel_core::kind::{FileDescription, Task, ThreadGroup, WaitEntry, Wa
 use rvisor_kernel_table::{
     DeferredList, GlobalLock, Handle, PrivateOwner, RegisteredThread, held_lock_count,
 };
-use rvisor_kernel_task::{Deadline, DeferredAction, TaskTables, WaitKind, WaitResult, WakeKind};
+use rvisor_kernel_task::{
+    Deadline, DeferredAction, EpollWakeDrainer, TaskTables, WaitKind, WaitResult, WakeKind,
+};
 
 use crate::abi::{PollEvents, Stat};
 use crate::fd_table::FdTable;
-use crate::file::{FileReleaseHook, PinnedFile};
+use crate::file::{FileReleaseHook, PinnedFile, PollPin};
 use crate::name::host_to_errno;
 use crate::ops::{FileKind, FileOpContext, FileOps, ReadinessListener};
 use crate::pipe::TaskWaitGuard;
@@ -272,11 +274,12 @@ pub fn poll_fds(
                     initial_ready += 1;
                 }
             }
-            Err(_) => {
+            Err(Errno::EBADF) => {
                 slot_files.push(None);
                 entry.revents = PollEvents::NVAL.bits() as u16;
                 initial_ready += 1;
             }
+            Err(e) => return Err(e),
         }
     }
 
@@ -295,10 +298,25 @@ pub fn poll_fds(
     let mut seen_listener_files: HashSet<Handle<FileDescription>> = HashSet::new();
     for fh in slot_files.iter().flatten().copied() {
         let mut wqs = Vec::new();
+        let mut wq_err = None;
         let _ = vfs.with_pinned_file_ops(thread, fh, |ops, ctx| {
-            wqs = ops.wait_queues(ctx);
+            if ctx.kind == FileKind::SIGNALFD {
+                match vfs
+                    .signalfd_store()
+                    .wait_queue_for(ctx.backend_id, caller, thread)
+                {
+                    Ok(Some(wq)) => wqs.push(wq),
+                    Ok(None) => {}
+                    Err(e) => wq_err = Some(e),
+                }
+            } else {
+                wqs = ops.wait_queues(ctx);
+            }
             Ok(())
         });
+        if let Some(e) = wq_err {
+            return Err(e);
+        }
         if !wqs.is_empty() {
             for q in wqs {
                 if seen_queues.insert(q) {
@@ -337,6 +355,7 @@ pub fn poll_fds(
         }
     }
 
+    let mut expired = false;
     let outcome = loop {
         let ticket = tasks.prepare_wait(task);
         let mut ready_count = 0usize;
@@ -362,30 +381,20 @@ pub fn poll_fds(
         if ready_count > 0 {
             break PollOutcome::Ready(ready_count);
         }
-
-        match tasks.wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, deadline) {
-            WaitResult::Woken => continue,
-            WaitResult::TimedOut => {
-                // Final readiness pass in case wakeup raced with expiry.
-                let mut final_ready = 0usize;
-                for (entry, fh_opt) in entries.iter_mut().zip(slot_files.iter()) {
-                    entry.revents = 0;
-                    if let Some(fh) = *fh_opt {
-                        let raw = vfs
-                            .epoll_registry()
-                            .poll_file_readiness(vfs, thread, fh, 0, caller);
-                        let rev = (raw.bits() as u16) & (entry.events | always_mask);
-                        entry.revents = rev;
-                        if rev != 0 {
-                            final_ready += 1;
-                        }
-                    }
-                }
-                break if final_ready > 0 {
-                    PollOutcome::Ready(final_ready)
-                } else {
-                    PollOutcome::TimedOut
-                };
+        // One scan runs after the deadline, so readiness that raced with expiry is reported.
+        // After it only the signal and stop check is left, made by a wait that no wake-up
+        // ends: wake-ups that change nothing cannot carry the call further.
+        let waited = match deadline {
+            Some(dl) if expired => {
+                tasks.wait_for_deadline(owner, thread, WaitKind::Interruptible, dl)
+            }
+            _ => tasks.wait_with_ticket(owner, thread, ticket, WaitKind::Interruptible, deadline),
+        };
+        match waited {
+            WaitResult::TimedOut if expired => break PollOutcome::TimedOut,
+            WaitResult::TimedOut => expired = true,
+            WaitResult::Woken => {
+                expired = deadline.is_some_and(|dl| tasks.clock_rebase().is_expired(dl));
             }
             WaitResult::InterruptedBySignal => break PollOutcome::InterruptedBySignal,
             WaitResult::InterruptedByStop => break PollOutcome::InterruptedByStop,
@@ -488,6 +497,23 @@ struct EpollGraph {
     children: HashMap<u64, HashMap<u64, usize>>,
     /// `child_ep -> (parent_ep -> reference count)`.
     parents: HashMap<u64, HashMap<u64, usize>>,
+}
+
+/// Pin `fh` for one readiness check through a registration, which holds a handle and no
+/// pin. `false` when the registration is stale (the description is dead or gone). A full
+/// poll pin field is momentary and is waited out; it never drops an event.
+fn pin_for_poll(vfs: &Vfs, thread: &RegisteredThread, fh: Handle<FileDescription>) -> bool {
+    loop {
+        let outcome = {
+            let pin = thread.pin();
+            vfs.file_table().try_pin_poll(&pin, fh)
+        };
+        match outcome {
+            PollPin::Pinned => return true,
+            PollPin::Gone => return false,
+            PollPin::Full => core::hint::spin_loop(),
+        }
+    }
 }
 
 impl EpollGraph {
@@ -942,16 +968,12 @@ impl EpollRegistry {
         // Verify outside ALL locks whether any candidate is actually ready right now.
         let mut stale_keys: Vec<(u64, u64)> = Vec::new();
         for (key, fh, mask, snapped_gen) in candidates {
-            let pinned = {
-                let pin = thread.pin();
-                vfs.file_table().try_pin_external(&pin, fh)
-            };
-            if !pinned {
+            if !pin_for_poll(vfs, thread, fh) {
                 stale_keys.push((key, snapped_gen));
                 continue;
             }
             let rev = self.poll_file_readiness(vfs, thread, fh, depth + 1, caller);
-            vfs.unpin_file(thread, PinnedFile(fh));
+            vfs.unpin_file_poll(thread, fh);
             if (rev.bits() & (mask | EPOLLERR | EPOLLHUP)) != 0 {
                 return PollEvents::IN | PollEvents::RDNORM;
             }
@@ -1145,10 +1167,26 @@ impl EpollRegistry {
 
         // 3. Attach to target's wait queues (or `ReadinessListener`) strictly OUTSIDE `EpollReady`!
         let mut wqs = Vec::new();
+        let mut wq_err = None;
         let _ = vfs.with_pinned_file_ops(thread, target_file, |ops, ctx| {
-            wqs = ops.wait_queues(ctx);
+            if ctx.kind == FileKind::SIGNALFD {
+                match vfs
+                    .signalfd_store()
+                    .wait_queue_for(ctx.backend_id, caller, thread)
+                {
+                    Ok(Some(wq)) => wqs.push(wq),
+                    Ok(None) => {}
+                    Err(e) => wq_err = Some(e),
+                }
+            } else {
+                wqs = ops.wait_queues(ctx);
+            }
             Ok(())
         });
+        if let Some(e) = wq_err {
+            self.rollback_interest(ep, fd, target_file, key, target_epoll_id);
+            return Err(e);
+        }
 
         let mut attached_wq: Vec<(Handle<WaitQueue>, Handle<WaitEntry>)> = Vec::new();
         let mut attached_listener: Option<ListenerCleanup> = None;
@@ -1522,15 +1560,11 @@ impl EpollRegistry {
 
         let mut ready_keys = Vec::new();
         for (key, fh, events) in items {
-            let pinned = {
-                let pin = thread.pin();
-                vfs.file_table().try_pin_external(&pin, fh)
-            };
-            if !pinned {
+            if !pin_for_poll(vfs, thread, fh) {
                 continue;
             }
             let rev = self.poll_file_readiness(vfs, thread, fh, depth, caller);
-            vfs.unpin_file(thread, PinnedFile(fh));
+            vfs.unpin_file_poll(thread, fh);
             if (rev.bits() & (events | EPOLLERR | EPOLLHUP)) != 0 {
                 ready_keys.push(key);
             }
@@ -1590,16 +1624,12 @@ impl EpollRegistry {
         // Phase 2 (ZERO locks held): poll current readiness on every candidate!
         let mut polled: Vec<(u64, u64, Option<PollEvents>)> = Vec::with_capacity(candidates.len());
         for (key, fh, snapped_gen) in candidates {
-            let pinned = {
-                let pin = thread.pin();
-                vfs.file_table().try_pin_external(&pin, fh)
-            };
-            if !pinned {
+            if !pin_for_poll(vfs, thread, fh) {
                 polled.push((key, snapped_gen, None));
                 continue;
             }
             let rev = self.poll_file_readiness(vfs, thread, fh, 0, caller);
-            vfs.unpin_file(thread, PinnedFile(fh));
+            vfs.unpin_file_poll(thread, fh);
             polled.push((key, snapped_gen, Some(rev)));
         }
 
@@ -1724,6 +1754,12 @@ impl EpollRegistry {
         }
 
         self.tasks.wait_table().destroy_queue(ep.wq, thread);
+    }
+}
+
+impl EpollWakeDrainer for EpollRegistry {
+    fn drain_deferred(&self, thread: &RegisteredThread, deferred: &mut DeferredList) {
+        EpollRegistry::drain_deferred(self, thread, deferred);
     }
 }
 

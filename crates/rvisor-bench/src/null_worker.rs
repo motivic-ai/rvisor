@@ -10,10 +10,11 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,7 +25,8 @@ use rvisor_protocol::{
     JobLimits, JoinRequest, JoinResponse, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
     LeaseTerm, MAX_FRAME_PAYLOAD_LEN, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason,
     RequestId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, TerminateRequest,
-    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
+    TerminateResponse, TerminateStatus, WardenExecResult, WorkerExecResponse, WorkerId,
+    WorkerMessage, is_supported_version,
 };
 
 /// Initial tombstone count threshold before running an expiration scan.
@@ -103,6 +105,8 @@ impl NullWorkerConfig {
             total_memory_mib,
             total_cpu_millis,
             has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable: self.reclaimable,
             reclaim_notice_ms: self.reclaim_notice_ms,
             gpu_count: 0,
@@ -176,6 +180,138 @@ impl TombstoneExpiry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StaleReason {
+    SelfFenced,
+    LeaseTerm,
+    LeaseExpired,
+    LeaderTerm,
+    PlacementEpoch,
+}
+
+impl StaleReason {
+    const ALL: [Self; 5] = [
+        Self::SelfFenced,
+        Self::LeaseTerm,
+        Self::LeaseExpired,
+        Self::LeaderTerm,
+        Self::PlacementEpoch,
+    ];
+}
+
+const SAMPLES_PER_REASON: u64 = 5;
+const MAX_DIAGNOSTIC_LINES: usize = 64;
+
+#[derive(Debug, Default)]
+struct Diagnostics {
+    lines: Vec<String>,
+    dropped_lines: u64,
+    refusals: [u64; StaleReason::ALL.len()],
+    renewals: [u64; RenewalReason::ALL.len()],
+}
+
+#[derive(Clone, Copy)]
+enum RenewalReason {
+    WrongWorker,
+    SelfFenced,
+    UnknownCorrelation,
+    Refused,
+    StaleTerm,
+    InvalidWindow,
+}
+
+impl RenewalReason {
+    const ALL: [Self; 6] = [
+        Self::WrongWorker,
+        Self::SelfFenced,
+        Self::UnknownCorrelation,
+        Self::Refused,
+        Self::StaleTerm,
+        Self::InvalidWindow,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::WrongWorker => "wrong_worker",
+            Self::SelfFenced => "self_fenced",
+            Self::UnknownCorrelation => "unknown_correlation",
+            Self::Refused => "refused",
+            Self::StaleTerm => "stale_term",
+            Self::InvalidWindow => "invalid_window",
+        }
+    }
+}
+
+impl Diagnostics {
+    fn record(&mut self, line: fmt::Arguments<'_>) {
+        if self.lines.len() < MAX_DIAGNOSTIC_LINES {
+            self.lines.push(line.to_string());
+        } else {
+            self.dropped_lines = self.dropped_lines.saturating_add(1);
+        }
+    }
+
+    fn log_totals(&self, stderr: &mut impl Write, worker: impl fmt::Display, elapsed: Duration) {
+        use fmt::Write;
+        let mut line = String::from("refusals");
+        for reason in StaleReason::ALL {
+            let _ = write!(line, " {reason:?}={}", self.refusals[reason as usize]);
+        }
+        log_line(stderr, &worker, elapsed, &line);
+        line.clear();
+        line.push_str("diagnostics");
+        for reason in RenewalReason::ALL {
+            let _ = write!(
+                line,
+                " renewal_{}={}",
+                reason.label(),
+                self.renewals[reason as usize]
+            );
+        }
+        let _ = write!(line, " dropped_lines={}", self.dropped_lines);
+        log_line(stderr, worker, elapsed, line);
+    }
+}
+
+fn optional(value: Option<impl fmt::Display>) -> String {
+    value.map_or_else(|| "-".to_owned(), |v| v.to_string())
+}
+
+/// Post-join frames handed to control-plane flushes, grouped by wire message.
+#[derive(Debug, Default)]
+struct FrameTotals {
+    /// LeaseRenewRequest frames.
+    renewals: u64,
+    /// SpawnAdmitReply frames, including refusals and duplicate replies.
+    admits: u64,
+    /// SpawnReadyEvent frames.
+    readies: u64,
+    /// ExitReport frames queued when a job exits.
+    exits_first: u64,
+    /// ExitReport frames queued again while awaiting an ack, by the retry timer or a drain.
+    exits_resent: u64,
+    /// All remaining outbound control-plane frames.
+    other: u64,
+    /// Inbound ExitAck frames handled, including duplicates and unmatched acks.
+    exit_acks: u64,
+}
+
+impl fmt::Display for FrameTotals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "frames renewals={} admits={} readies={} exits_first={} exits_resent={} other={} exit_acks={}",
+            self.renewals,
+            self.admits,
+            self.readies,
+            self.exits_first,
+            self.exits_resent,
+            self.other,
+            self.exit_acks,
+        )
+    }
+}
+
 /// In-memory protocol state machine for the null worker.
 ///
 /// Exposed publicly so unit tests can drive fencing, tombstone expiry, capacity
@@ -194,6 +330,16 @@ pub struct NullWorkerState {
     self_fenced: bool,
     pending_lease_renews: VecDeque<(u64, Instant)>,
     last_renew_sent_at: Option<Instant>,
+    // Unlike the retry timer, retain this timestamp across successful grants.
+    last_renewal: Option<Instant>,
+    /// Time from decoding the last post-join control-plane frame to handling it.
+    inbound_wait: Duration,
+    /// Frames counted behind that frame, including one the reader may still be enqueueing.
+    inbound_backlog: usize,
+    /// Cumulative post-join frames handed to control-plane flushes.
+    sent_frames: u64,
+    frames: FrameTotals,
+    diagnostics: Diagnostics,
     highest_leader_term: LeaderTerm,
     draining: bool,
     drain_deadline: Option<Instant>,
@@ -253,6 +399,12 @@ impl NullWorkerState {
             self_fenced: initially_expired,
             pending_lease_renews: VecDeque::new(),
             last_renew_sent_at: None,
+            last_renewal: None,
+            inbound_wait: Duration::ZERO,
+            inbound_backlog: 0,
+            sent_frames: 0,
+            frames: FrameTotals::default(),
+            diagnostics: Diagnostics::default(),
             highest_leader_term: LeaderTerm(0),
             draining: false,
             drain_deadline: None,
@@ -344,7 +496,43 @@ impl NullWorkerState {
             .push_back((correlation_id, sent_at));
     }
 
-    fn trigger_self_fence(&mut self) {
+    fn record_self_fence(&mut self, cause: &str, now: Instant) {
+        self.diagnostics.record(format_args!(
+            "self_fence cause={cause} grant_age_ms={} pending_renewals={} last_renew_ago_ms={} dropped_jobs={} inbound_wait_ms={} inbound_backlog={} sent_frames={}",
+            now.saturating_duration_since(self.lease_granted_at).as_millis(),
+            self.pending_lease_renews.len(),
+            optional(self.last_renewal.map(|t| now.saturating_duration_since(t).as_millis())),
+            self.active.len(),
+            self.inbound_wait.as_millis(),
+            self.inbound_backlog,
+            self.sent_frames,
+        ));
+    }
+
+    /// Cache this control-plane frame's wait and backlog before dispatch, so a response-handler
+    /// fence reports this frame. A timer fence uses the last sample, or the initial zeros.
+    pub fn note_inbound(&mut self, waited: Duration, backlog: usize) {
+        self.inbound_wait = waited;
+        self.inbound_backlog = backlog;
+    }
+
+    /// Count the whole batch before encoding and writing it. Each renewal or fence line
+    /// records the count before the flush that follows it.
+    fn note_sent(&mut self, frames: &[OutboundFrame]) {
+        self.sent_frames += frames.len() as u64;
+        for frame in frames {
+            match frame.message {
+                WorkerMessage::LeaseRenewRequest(_) => self.frames.renewals += 1,
+                WorkerMessage::SpawnAdmitReply(_) => self.frames.admits += 1,
+                WorkerMessage::SpawnReadyEvent(_) => self.frames.readies += 1,
+                WorkerMessage::ExitReport(_) => {}
+                _ => self.frames.other += 1,
+            }
+        }
+    }
+
+    fn trigger_self_fence(&mut self, cause: &str, now: Instant) {
+        self.record_self_fence(cause, now);
         self.self_fenced = true;
         self.pending_lease_renews.clear();
         self.last_renew_sent_at = None;
@@ -407,7 +595,7 @@ impl NullWorkerState {
         if !self.self_fenced {
             let fenced_window_ms = self.lease_duration_ms.saturating_sub(self.fence_margin_ms);
             if fenced_window_ms == 0 || self.lease_expired(now) {
-                self.trigger_self_fence();
+                self.trigger_self_fence("lease_expired", now);
             } else if self.negotiated_protocol_version >= 2 {
                 let fenced_window = Duration::from_millis(fenced_window_ms);
                 let renew_offset = fenced_window / 2;
@@ -422,6 +610,7 @@ impl NullWorkerState {
                     let corr = self.alloc_worker_corr_id();
                     self.push_pending_lease_renew(corr, now);
                     self.last_renew_sent_at = Some(now);
+                    self.last_renewal = Some(now);
                     out.push(OutboundFrame {
                         correlation_id: corr,
                         message: WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
@@ -475,6 +664,7 @@ impl NullWorkerState {
             {
                 let next_retry = now + retry_interval;
                 entry.next_retry_at = next_retry;
+                self.frames.exits_resent += 1;
                 out.push(OutboundFrame {
                     correlation_id: entry.correlation_id,
                     message: WorkerMessage::ExitReport(entry.report),
@@ -516,6 +706,16 @@ impl NullWorkerState {
             WorkerMessage::TerminateRequest(req) => {
                 self.handle_terminate(hdr.correlation_id, req, now, now_ms, out);
             }
+            WorkerMessage::ExecRequest(req) => out.push(OutboundFrame {
+                correlation_id: hdr.correlation_id,
+                message: WorkerMessage::ExecResponse(WorkerExecResponse {
+                    job_id: req.job_id,
+                    result: WardenExecResult::Failed {
+                        code: -95, // EOPNOTSUPP
+                        message: "null worker has no guest runtime".into(),
+                    },
+                }),
+            }),
             WorkerMessage::DrainRequest(req) => {
                 self.handle_drain(hdr.correlation_id, req, now, out);
             }
@@ -527,6 +727,7 @@ impl NullWorkerState {
                 attempt,
                 epoch,
             } => {
+                self.frames.exit_acks += 1;
                 if let Some(pending) = self.exit_outbox.get(&job_id)
                     && pending.report.record.attempt == attempt
                     && pending.report.record.epoch == epoch
@@ -546,6 +747,7 @@ impl NullWorkerState {
             | WorkerMessage::ExitReport(_)
             | WorkerMessage::TelemetryBatch(_)
             | WorkerMessage::LeaseRenewRequest(_)
+            | WorkerMessage::ExecResponse(_)
             | WorkerMessage::SnapshotRequest(_)
             | WorkerMessage::SnapshotResponse(_)
             | WorkerMessage::ConsoleAttachRequest(_)
@@ -563,10 +765,26 @@ impl NullWorkerState {
         resp: LeaseRenewResponse,
         now: Instant,
     ) {
-        if resp.worker_id != self.worker_id || self.self_fenced {
-            // Ignore responses addressed to a different worker or arriving
-            // after self-fencing (only a fresh `join` with a higher `LeaseTerm`
-            // may resume).
+        let answer = |state: &mut Self, reason: RenewalReason| {
+            let count = &mut state.diagnostics.renewals[reason as usize];
+            *count = count.saturating_add(1);
+            if *count > SAMPLES_PER_REASON {
+                return;
+            }
+            let reason = reason.label();
+            state.diagnostics.record(format_args!(
+                "renewal reason={reason} correlation_id={correlation_id} accepted={} reply_worker={} reply_lease={} worker_lease={} duration_ms={} margin_ms={} inbound_wait_ms={} inbound_backlog={} sent_frames={}",
+                resp.accepted, resp.worker_id, resp.lease_term.0, state.lease_term.0,
+                resp.lease_duration_ms, resp.fence_margin_ms,
+                state.inbound_wait.as_millis(), state.inbound_backlog, state.sent_frames,
+            ));
+        };
+        if resp.worker_id != self.worker_id {
+            answer(self, RenewalReason::WrongWorker);
+            return;
+        }
+        if self.self_fenced {
+            answer(self, RenewalReason::SelfFenced);
             return;
         }
         let Some(idx) = self
@@ -574,32 +792,94 @@ impl NullWorkerState {
             .iter()
             .position(|(corr, _)| *corr == correlation_id)
         else {
-            // Never fall back to `now` or another retry's `sent_at` when
-            // `correlation_id` is unknown or already superseded.
+            answer(self, RenewalReason::UnknownCorrelation);
             return;
         };
         let sent_at = self.pending_lease_renews[idx].1;
-        // Prune the matched request and all older superseded retries so
-        // delayed responses to earlier retries can never overwrite a newer anchor.
+        // Prune the matched request and older retries, including for stale grants.
         self.pending_lease_renews.drain(..=idx);
-
         if !resp.accepted {
-            self.trigger_self_fence();
-        } else if resp.lease_term < self.lease_term {
-            // Stale lease term: ignore without mutating current grant.
-        } else if resp.lease_duration_ms <= resp.fence_margin_ms {
-            self.trigger_self_fence();
-        } else {
-            self.lease_term = resp.lease_term;
-            self.lease_granted_at = sent_at;
-            self.lease_duration_ms = resp.lease_duration_ms;
-            self.fence_margin_ms = resp.fence_margin_ms;
-            self.last_renew_sent_at = None;
-
-            if self.lease_expired(now) {
-                self.trigger_self_fence();
-            }
+            answer(self, RenewalReason::Refused);
+            self.trigger_self_fence("renewal_refused", now);
+            return;
         }
+        if resp.lease_term < self.lease_term {
+            answer(self, RenewalReason::StaleTerm);
+            return;
+        }
+        if resp.lease_duration_ms <= resp.fence_margin_ms {
+            answer(self, RenewalReason::InvalidWindow);
+            self.trigger_self_fence("invalid_window", now);
+            return;
+        }
+        if resp.lease_term != self.lease_term {
+            self.diagnostics.record(format_args!(
+                "lease_term old={} new={}",
+                self.lease_term.0, resp.lease_term.0
+            ));
+        }
+        self.lease_term = resp.lease_term;
+        self.lease_granted_at = sent_at;
+        self.lease_duration_ms = resp.lease_duration_ms;
+        self.fence_margin_ms = resp.fence_margin_ms;
+        self.last_renew_sent_at = None;
+
+        if self.lease_expired(now) {
+            self.trigger_self_fence("lease_expired", now);
+        }
+    }
+
+    fn stale_reason(
+        &self,
+        lease: LeaseTerm,
+        leader: LeaderTerm,
+        now: Instant,
+    ) -> Option<StaleReason> {
+        if self.self_fenced {
+            Some(StaleReason::SelfFenced)
+        } else if lease != self.lease_term {
+            Some(StaleReason::LeaseTerm)
+        } else if self.lease_expired(now) {
+            Some(StaleReason::LeaseExpired)
+        } else if leader < self.highest_leader_term {
+            Some(StaleReason::LeaderTerm)
+        } else {
+            None
+        }
+    }
+
+    fn record_refusal(
+        &mut self,
+        reason: StaleReason,
+        operation: &str,
+        lease: LeaseTerm,
+        leader: LeaderTerm,
+        job: Option<(JobId, PlacementEpoch)>,
+        now: Instant,
+    ) {
+        let count = &mut self.diagnostics.refusals[reason as usize];
+        *count = count.saturating_add(1);
+        if *count > SAMPLES_PER_REASON {
+            return;
+        }
+        let count = *count;
+        let job_epoch = job.and_then(|(id, _)| {
+            self.active
+                .get(&id)
+                .map(|sb| sb.epoch)
+                .or_else(|| self.exited_sandboxes.get(&id).map(|sb| sb.epoch))
+        });
+        let window = self.lease_duration_ms.saturating_sub(self.fence_margin_ms);
+        let expired_ms = now
+            .saturating_duration_since(self.lease_granted_at)
+            .as_millis()
+            .saturating_sub(u128::from(window));
+        self.diagnostics.record(format_args!(
+            "refused op={operation} reason={reason:?} count={count} request_lease={} worker_lease={} request_leader={} highest_leader={} job={} request_epoch={} job_epoch={} expired={} expired_ms={expired_ms} self_fenced={}",
+            lease.0, self.lease_term.0, leader.0, self.highest_leader_term.0,
+            optional(job.map(|(id, _)| id)), optional(job.map(|(_, epoch)| epoch.0)),
+            optional(job_epoch.map(|epoch| epoch.0)), self.lease_expired(now), self.self_fenced,
+        ));
     }
 
     fn handle_spawn_batch(
@@ -610,9 +890,20 @@ impl NullWorkerState {
         now_ms: u64,
         out: &mut Vec<OutboundFrame>,
     ) {
-        // 1. LeaseTerm / self-fence / lease-expiry check first so stale-lease
-        // messages never advance highest_leader_term.
-        if self.self_fenced || batch.lease_term != self.lease_term || self.lease_expired(now) {
+        if let Some(reason) = self.stale_reason(batch.lease_term, batch.leader_term, now) {
+            self.record_refusal(
+                reason,
+                "spawn_batch",
+                batch.lease_term,
+                batch.leader_term,
+                batch.items.first().map(|item| (item.job_id, item.epoch)),
+                now,
+            );
+            let wire_reason = if reason == StaleReason::LeaderTerm {
+                RefusalReason::StaleLeaderTerm
+            } else {
+                RefusalReason::StaleLeaseTerm
+            };
             for item in batch.items {
                 out.push(OutboundFrame {
                     correlation_id,
@@ -620,23 +911,7 @@ impl NullWorkerState {
                         request_id: item.request_id,
                         job_id: item.job_id,
                         attempt: item.attempt,
-                        decision: AdmitDecision::Refused(RefusalReason::StaleLeaseTerm),
-                    }),
-                });
-            }
-            return;
-        }
-
-        // 2. LeaderTerm check (monotonic high-water mark).
-        if batch.leader_term < self.highest_leader_term {
-            for item in batch.items {
-                out.push(OutboundFrame {
-                    correlation_id,
-                    message: WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
-                        request_id: item.request_id,
-                        job_id: item.job_id,
-                        attempt: item.attempt,
-                        decision: AdmitDecision::Refused(RefusalReason::StaleLeaderTerm),
+                        decision: AdmitDecision::Refused(wire_reason),
                     }),
                 });
             }
@@ -782,8 +1057,8 @@ impl NullWorkerState {
 
         // Admit and reserve capacity.
         let control_endpoint = format!(
-            "null://{}/sandboxes/{}:{}",
-            self.advertised_listen_addr, item.job_id.shard, item.job_id.sequence
+            "null://{}/sandboxes/{}",
+            self.advertised_listen_addr, item.job_id
         );
         let immediate_ready = self.config.startup_delay.is_zero();
 
@@ -951,12 +1226,16 @@ impl NullWorkerState {
         now_ms: u64,
         out: &mut Vec<OutboundFrame>,
     ) {
-        // 1. LeaseTerm, self-fence, lease-expiry, and LeaderTerm fencing.
-        if self.self_fenced
-            || req.lease_term != self.lease_term
-            || self.lease_expired(now)
-            || req.leader_term < self.highest_leader_term
-        {
+        let job = Some((req.job_id, req.epoch));
+        if let Some(reason) = self.stale_reason(req.lease_term, req.leader_term, now) {
+            self.record_refusal(
+                reason,
+                "terminate",
+                req.lease_term,
+                req.leader_term,
+                job,
+                now,
+            );
             out.push(OutboundFrame {
                 correlation_id,
                 message: WorkerMessage::TerminateResponse(TerminateResponse {
@@ -971,6 +1250,14 @@ impl NullWorkerState {
         // 2. Active sandbox check (with PlacementEpoch fencing).
         if let Some(sb) = self.active.get(&req.job_id) {
             if req.epoch != sb.epoch {
+                self.record_refusal(
+                    StaleReason::PlacementEpoch,
+                    "terminate",
+                    req.lease_term,
+                    req.leader_term,
+                    job,
+                    now,
+                );
                 out.push(OutboundFrame {
                     correlation_id,
                     message: WorkerMessage::TerminateResponse(TerminateResponse {
@@ -1024,6 +1311,8 @@ impl NullWorkerState {
                     attempt: sb.attempt,
                     exit_code,
                     exited_at_unix_ms: now_ms,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 result: BlobId::ZERO,
             };
@@ -1038,6 +1327,7 @@ impl NullWorkerState {
                 },
             );
             self.exit_retry_heap.push(Reverse((next_retry, sb.job_id)));
+            self.frames.exits_first += 1;
             out.push(OutboundFrame {
                 correlation_id: report_corr,
                 message: WorkerMessage::ExitReport(report),
@@ -1048,7 +1338,17 @@ impl NullWorkerState {
         // 3. Already exited check.
         if let Some(exited) = self.exited_sandboxes.get(&req.job_id) {
             let status = match req.epoch.cmp(&exited.epoch) {
-                Ordering::Less => TerminateStatus::StaleTerm,
+                Ordering::Less => {
+                    self.record_refusal(
+                        StaleReason::PlacementEpoch,
+                        "terminate",
+                        req.lease_term,
+                        req.leader_term,
+                        job,
+                        now,
+                    );
+                    TerminateStatus::StaleTerm
+                }
                 Ordering::Equal => TerminateStatus::AlreadyExited,
                 Ordering::Greater => TerminateStatus::NotFound,
             };
@@ -1108,6 +1408,7 @@ impl NullWorkerState {
         for (&sid, entry) in &mut self.exit_outbox {
             if entry.next_retry_at <= now {
                 entry.next_retry_at = now + retry_interval;
+                self.frames.exits_resent += 1;
                 out.push(OutboundFrame {
                     correlation_id: entry.correlation_id,
                     message: WorkerMessage::ExitReport(entry.report),
@@ -1181,31 +1482,65 @@ const DIRECT_PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_ACCEPT_POLL: Duration = Duration::from_millis(10);
 
 enum InboundEvent {
-    Frame(FrameHeader, WorkerMessage),
+    Frame(FrameHeader, WorkerMessage, Instant),
     DirectRpc {
         hdr: FrameHeader,
         msg: WorkerMessage,
         reply_tx: mpsc::SyncSender<Vec<OutboundFrame>>,
     },
     Disconnected,
-    Error(io::Error),
 }
 
 fn is_direct_rpc_reply(msg: &WorkerMessage) -> bool {
     matches!(
         msg,
         WorkerMessage::TerminateResponse(_)
+            | WorkerMessage::ExecResponse(_)
             | WorkerMessage::CancelResponse(_)
             | WorkerMessage::DrainResponse(_)
             | WorkerMessage::SpawnAdmitReply(_)
     )
 }
 
-/// Connect to the control plane, complete one-round-trip `join`, and run the
-/// null-worker protocol loop until EOF/disconnect. Also serves direct inbound
-/// framed RPCs (such as `TerminateRequest` routed directly from `rvisor-infra-api`)
-/// on `--listen`.
+fn log_line(
+    stderr: &mut impl Write,
+    worker: impl fmt::Display,
+    elapsed: Duration,
+    message: impl fmt::Display,
+) {
+    let _ = writeln!(
+        stderr,
+        "null-worker {worker}: t_ms={} {message}",
+        elapsed.as_millis()
+    );
+}
+
+fn log_diagnostics(stderr: &mut impl Write, state: &mut NullWorkerState, elapsed: Duration) {
+    for line in state.diagnostics.lines.drain(..) {
+        log_line(stderr, state.worker_id, elapsed, line);
+    }
+}
+
+/// Connect to the control plane, join, and serve control and direct RPCs until disconnect.
 pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
+    run_null_worker_with_shutdown(config, || Ok(Arc::default()))
+}
+
+/// Obtain the caller's shutdown flag after the control plane accepts the join.
+pub fn run_null_worker_with_shutdown(
+    config: NullWorkerConfig,
+    on_join: impl FnOnce() -> Result<Arc<AtomicUsize>, String>,
+) -> Result<(), String> {
+    run_null_worker_with_stderr(config, &mut io::stderr(), on_join, || {})
+}
+
+fn run_null_worker_with_stderr(
+    config: NullWorkerConfig,
+    stderr: &mut impl Write,
+    on_join: impl FnOnce() -> Result<Arc<AtomicUsize>, String>,
+    reader_finished: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    let started = Instant::now();
     // Bind our advertised listen socket first so `--listen 127.0.0.1:0` resolves
     // to a real ephemeral address and serves direct worker RPCs while running.
     let listener = TcpListener::bind(&config.listen_addr)
@@ -1231,6 +1566,7 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: config.identity.clone(),
         listen_addr: bound_listen.clone(),
+        tunnel_addr: String::new(),
         probe: config.host_probe(),
     });
     write_frame(&mut stream, 1, &join_req).map_err(|e| format!("send JoinRequest: {e}"))?;
@@ -1243,131 +1579,191 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
                     "expected JoinResponse from control plane, got {other:?}"
                 ));
             }
-            None => return Ok(()),
+            None => {
+                let elapsed = started.elapsed();
+                log_line(
+                    stderr,
+                    "unassigned",
+                    elapsed,
+                    "exit path=closed_before_join active_jobs=0 error=- sent_frames=0",
+                );
+                Diagnostics::default().log_totals(stderr, "unassigned", elapsed);
+                log_line(stderr, "unassigned", elapsed, FrameTotals::default());
+                return Ok(());
+            }
         };
 
     let mut state = NullWorkerState::new_at(config, bound_listen, &join_resp, join_start)?;
+    let signal = on_join()?;
+    let joined = Instant::now();
+    log_line(
+        stderr,
+        state.worker_id,
+        joined - started,
+        format_args!(
+            "join lease_term={} duration_ms={} margin_ms={}",
+            state.lease_term.0, state.lease_duration_ms, state.fence_margin_ms,
+        ),
+    );
+    if state.self_fenced {
+        state.record_self_fence("invalid_window", joined);
+        log_diagnostics(stderr, &mut state, joined - started);
+    }
     let negotiated_protocol_version = state.negotiated_protocol_version();
 
     // 2. Spawn dedicated control-plane reader thread and direct `--listen` accept thread.
     let mut read_stream = stream
         .try_clone()
         .map_err(|e| format!("clone control-plane socket: {e}"))?;
+    let interrupt_stream = stream
+        .try_clone()
+        .map_err(|e| format!("clone control-plane socket: {e}"))?;
     let (tx, rx) = mpsc::channel::<InboundEvent>();
     let cp_tx = tx.clone();
+    let backlog = Arc::new(AtomicUsize::new(0));
+    let read_backlog = Arc::clone(&backlog);
     let reader = thread::spawn(move || {
-        loop {
+        let error = loop {
             match read_frame_or_eof(&mut read_stream) {
                 Ok(Some((hdr, msg))) => {
-                    if cp_tx.send(InboundEvent::Frame(hdr, msg)).is_err() {
-                        break;
+                    read_backlog.fetch_add(1, AtomicOrdering::Relaxed);
+                    let event = InboundEvent::Frame(hdr, msg, Instant::now());
+                    if cp_tx.send(event).is_err() {
+                        break None;
                     }
                 }
-                Ok(None) => {
-                    let _ = cp_tx.send(InboundEvent::Disconnected);
-                    break;
-                }
-                Err(e) => {
-                    let _ = cp_tx.send(InboundEvent::Error(e));
-                    break;
-                }
+                Ok(None) => break None,
+                Err(e) => break Some(e),
             }
-        }
+        };
+        let _ = cp_tx.send(InboundEvent::Disconnected);
+        reader_finished();
+        error
     });
 
     let stop_listener = Arc::new(AtomicBool::new(false));
     let stop_listener_clone = Arc::clone(&stop_listener);
+    let listener_signal = Arc::clone(&signal);
     let direct_tx = tx;
     let accept_thread = thread::spawn(move || {
-        run_direct_listener(listener, direct_tx, stop_listener_clone);
+        run_direct_listener(
+            listener,
+            direct_tx,
+            stop_listener_clone,
+            listener_signal,
+            interrupt_stream,
+        );
     });
 
     // 3. Main actor / timer loop.
     let mut out = Vec::with_capacity(16);
     let mut direct_scratch = Vec::with_capacity(8);
     let mut write_buf = Vec::with_capacity(512);
-    let result: Result<(), String> = loop {
+    let (path, io_result) = loop {
+        if signal.load(AtomicOrdering::Relaxed) != 0 {
+            break ("signal", Ok(()));
+        }
         let now = Instant::now();
         state.poll_timers(now, &mut out);
-        if let Err(e) = flush_outbound(
+        state.note_sent(&out);
+        let result = flush_outbound(
             &mut stream,
             negotiated_protocol_version,
             &mut out,
             &mut write_buf,
-        ) {
-            if is_disconnect_err(&e) {
-                break Ok(());
-            }
-            break Err(format!("write control-plane frame: {e}"));
+        );
+        log_diagnostics(stderr, &mut state, now - started);
+        if let Err(e) = result {
+            break ("timer_write", Err(e));
         }
 
         let event = match state.next_timer_deadline() {
             Some(deadline) => {
                 let wait = deadline.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(wait) {
-                    Ok(ev) => Some(ev),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break ("inbound_closed", Ok(())),
                 }
             }
             None => match rx.recv() {
-                Ok(ev) => Some(ev),
-                Err(_) => break Ok(()),
+                Ok(ev) => ev,
+                Err(_) => break ("inbound_closed", Ok(())),
             },
         };
 
-        if let Some(ev) = event {
-            match ev {
-                InboundEvent::Frame(hdr, msg) => {
-                    state.handle_message(hdr, msg, Instant::now(), &mut out);
-                    if let Err(e) = flush_outbound(
-                        &mut stream,
-                        negotiated_protocol_version,
-                        &mut out,
-                        &mut write_buf,
-                    ) {
-                        if is_disconnect_err(&e) {
-                            break Ok(());
-                        }
-                        break Err(format!("write control-plane frame: {e}"));
-                    }
-                }
-                InboundEvent::DirectRpc { hdr, msg, reply_tx } => {
-                    direct_scratch.clear();
-                    state.handle_message(hdr, msg, Instant::now(), &mut direct_scratch);
-                    let mut direct_replies = Vec::with_capacity(direct_scratch.len());
-                    for frame in direct_scratch.drain(..) {
-                        if is_direct_rpc_reply(&frame.message) {
-                            direct_replies.push(frame);
-                        } else {
-                            out.push(frame);
-                        }
-                    }
-                    let _ = reply_tx.send(direct_replies);
-                    if let Err(e) = flush_outbound(
-                        &mut stream,
-                        negotiated_protocol_version,
-                        &mut out,
-                        &mut write_buf,
-                    ) {
-                        if is_disconnect_err(&e) {
-                            break Ok(());
-                        }
-                        break Err(format!("write control-plane frame: {e}"));
-                    }
-                }
-                InboundEvent::Disconnected => break Ok(()),
-                InboundEvent::Error(e) => break Err(format!("read control-plane frame: {e}")),
+        let now = Instant::now();
+        let path = match event {
+            InboundEvent::Frame(hdr, msg, read_at) => {
+                let behind = backlog.fetch_sub(1, AtomicOrdering::Relaxed) - 1;
+                state.note_inbound(now.saturating_duration_since(read_at), behind);
+                state.handle_message(hdr, msg, now, &mut out);
+                "control_reply_write"
             }
+            InboundEvent::DirectRpc { hdr, msg, reply_tx } => {
+                direct_scratch.clear();
+                state.handle_message(hdr, msg, now, &mut direct_scratch);
+                let mut direct_replies = Vec::with_capacity(direct_scratch.len());
+                for frame in direct_scratch.drain(..) {
+                    if is_direct_rpc_reply(&frame.message) {
+                        direct_replies.push(frame);
+                    } else {
+                        out.push(frame);
+                    }
+                }
+                let _ = reply_tx.send(direct_replies);
+                "direct_rpc_control_write"
+            }
+            InboundEvent::Disconnected => break ("control_closed", Ok(())),
+        };
+        state.note_sent(&out);
+        let result = flush_outbound(
+            &mut stream,
+            negotiated_protocol_version,
+            &mut out,
+            &mut write_buf,
+        );
+        log_diagnostics(stderr, &mut state, now - started);
+        if let Err(e) = result {
+            break (path, Err(e));
         }
+    };
+    let _ = stream.shutdown(Shutdown::Both);
+    let (path, io_result) = match reader.join() {
+        Ok(Some(e)) if io_result.is_ok() || e.kind() == ErrorKind::InvalidData => {
+            ("control_read", Err(e))
+        }
+        _ => (path, io_result),
+    };
+    // Socket shutdown in the listener can wake either a blocked write or the control reader.
+    #[cfg(unix)]
+    let (path, io_result) = stop_outcome(path, io_result, signal.load(AtomicOrdering::Relaxed));
+    let elapsed = started.elapsed();
+    log_line(
+        stderr,
+        state.worker_id,
+        elapsed,
+        format_args!(
+            "exit path={path} active_jobs={} error={} sent_frames={}",
+            state.active.len(),
+            optional(io_result.as_ref().err()),
+            state.sent_frames,
+        ),
+    );
+    state
+        .diagnostics
+        .log_totals(stderr, state.worker_id, elapsed);
+    log_line(stderr, state.worker_id, elapsed, &state.frames);
+    let result = match io_result {
+        Err(e) if path == "control_read" => Err(format!("read control-plane frame: {e}")),
+        Err(e) if !is_disconnect_err(&e) => Err(format!("write control-plane frame: {e}")),
+        _ => Ok(()),
     };
 
     stop_listener.store(true, AtomicOrdering::Release);
     // Drop `rx` before joining listener/peers so any in-flight `DirectRpc` waiting
     // on `reply_rx` disconnects immediately instead of waiting for DIRECT_PEER_TIMEOUT.
     drop(rx);
-    let _ = stream.shutdown(Shutdown::Both);
-    let _ = reader.join();
     let _ = accept_thread.join();
     result
 }
@@ -1388,9 +1784,15 @@ fn run_direct_listener(
     listener: TcpListener,
     tx: mpsc::Sender<InboundEvent>,
     stop: Arc<AtomicBool>,
+    signal: Arc<AtomicUsize>,
+    control: TcpStream,
 ) {
     let mut peers: Vec<(TcpStream, thread::JoinHandle<()>)> = Vec::new();
     while !stop.load(AtomicOrdering::Acquire) {
+        if signal.load(AtomicOrdering::Relaxed) != 0 {
+            let _ = control.shutdown(Shutdown::Both);
+            break;
+        }
         reap_finished_peers(&mut peers);
         match listener.accept() {
             Ok((peer, _)) => {
@@ -1513,7 +1915,7 @@ pub fn read_frame_or_eof(
         }
     }
 
-    let hdr = FrameHeader::decode(&hdr_buf)
+    let hdr = FrameHeader::decode_worker(&hdr_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     let payload_len = hdr.payload_len as usize;
     let max_payload = MAX_FRAME_PAYLOAD_LEN as usize;
@@ -1529,6 +1931,26 @@ pub fn read_frame_or_eof(
     let msg = WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     Ok(Some((hdr, msg)))
+}
+
+#[cfg(unix)]
+fn stop_outcome(
+    path: &'static str,
+    io_result: io::Result<()>,
+    flag: usize,
+) -> (&'static str, io::Result<()>) {
+    const SIGTERM: usize = signal_hook::consts::SIGTERM as usize;
+    const SIGINT: usize = signal_hook::consts::SIGINT as usize;
+    let from_shutdown = io_result.as_ref().err().is_none_or(|e| {
+        is_disconnect_err(e) || matches!(e.kind(), ErrorKind::WriteZero | ErrorKind::NotConnected)
+    });
+    match flag {
+        0 => (path, io_result),
+        _ if !from_shutdown => (path, io_result),
+        SIGTERM => ("sigterm", Ok(())),
+        SIGINT => ("sigint", Ok(())),
+        _ => ("signal", Ok(())),
+    }
 }
 
 fn is_disconnect_err(e: &io::Error) -> bool {
@@ -1566,7 +1988,7 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvisor_protocol::{BlobId, SpawnMode, SpawnSource};
+    use rvisor_protocol::{BlobId, JobRuntime, SpawnMode, SpawnSource};
 
     fn make_state(cfg: NullWorkerConfig) -> NullWorkerState {
         let join = JoinResponse {
@@ -1592,12 +2014,15 @@ mod tests {
                 spec: BlobId::ZERO,
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: cpu,
                 memory_mib: mem,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         }
     }
 
@@ -1608,6 +2033,707 @@ mod tests {
             payload_len: 0,
             correlation_id: corr,
         }
+    }
+
+    // One admitted job at epoch 1, with a 25,000 ms fenced window.
+    fn active_job() -> (NullWorkerState, TerminateRequest, Instant) {
+        let mut st = make_state(NullWorkerConfig::default());
+        let now = st.lease_granted_at();
+        let item = sample_item(1, 1, 1, 100, 64);
+        let req = TerminateRequest {
+            job_id: item.job_id,
+            epoch: item.epoch,
+            lease_term: LeaseTerm(3),
+            leader_term: LeaderTerm(8),
+            grace_ms: 0,
+        };
+        st.handle_spawn_batch(
+            1,
+            SpawnBatch {
+                leader_term: req.leader_term,
+                lease_term: req.lease_term,
+                items: vec![item],
+            },
+            now,
+            0,
+            &mut Vec::new(),
+        );
+        assert_eq!(st.active_count(), 1);
+        (st, req, now)
+    }
+
+    fn check_stale(
+        st: &mut NullWorkerState,
+        req: TerminateRequest,
+        now: Instant,
+        reason: StaleReason,
+        fields: &str,
+    ) {
+        let mut out = Vec::new();
+        st.handle_terminate(2, req, now, 0, &mut out);
+        assert!(
+            matches!(&out[..], [OutboundFrame { message: WorkerMessage::TerminateResponse(r), .. }] if r.status == TerminateStatus::StaleTerm)
+        );
+        assert_eq!(st.diagnostics.refusals[reason as usize], 1);
+        assert_eq!(
+            st.diagnostics.lines.pop().unwrap(),
+            format!(
+                "refused op=terminate reason={reason:?} count=1 {}",
+                fields.replace("{job}", &req.job_id.to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn records_self_fenced_terminate() {
+        let (mut st, req, now) = active_job();
+        st.poll_timers(now + Duration::from_millis(25_000), &mut Vec::new());
+        check_stale(
+            &mut st,
+            req,
+            now + Duration::from_millis(25_014),
+            StaleReason::SelfFenced,
+            "request_lease=3 worker_lease=3 request_leader=8 highest_leader=8 job={job} request_epoch=1 job_epoch=- expired=true expired_ms=14 self_fenced=true",
+        );
+    }
+
+    #[test]
+    fn records_mismatched_lease_term() {
+        let (mut st, mut req, now) = active_job();
+        req.lease_term = LeaseTerm(2);
+        req.leader_term = LeaderTerm(9);
+        check_stale(
+            &mut st,
+            req,
+            now,
+            StaleReason::LeaseTerm,
+            "request_lease=2 worker_lease=3 request_leader=9 highest_leader=8 job={job} request_epoch=1 job_epoch=1 expired=false expired_ms=0 self_fenced=false",
+        );
+    }
+
+    #[test]
+    fn records_expired_lease_before_timer_fences() {
+        let (mut st, req, now) = active_job();
+        check_stale(
+            &mut st,
+            req,
+            now + Duration::from_millis(25_012),
+            StaleReason::LeaseExpired,
+            "request_lease=3 worker_lease=3 request_leader=8 highest_leader=8 job={job} request_epoch=1 job_epoch=1 expired=true expired_ms=12 self_fenced=false",
+        );
+    }
+
+    #[test]
+    fn records_old_leader_term() {
+        let (mut st, mut req, now) = active_job();
+        req.leader_term = LeaderTerm(7);
+        check_stale(
+            &mut st,
+            req,
+            now,
+            StaleReason::LeaderTerm,
+            "request_lease=3 worker_lease=3 request_leader=7 highest_leader=8 job={job} request_epoch=1 job_epoch=1 expired=false expired_ms=0 self_fenced=false",
+        );
+    }
+
+    #[test]
+    fn records_active_and_exited_epoch_mismatches() {
+        for exited in [false, true] {
+            let (mut st, mut req, now) = active_job();
+            if exited {
+                st.handle_terminate(1, req, now, 0, &mut Vec::new());
+            }
+            req.epoch = PlacementEpoch(0);
+            check_stale(
+                &mut st,
+                req,
+                now,
+                StaleReason::PlacementEpoch,
+                "request_lease=3 worker_lease=3 request_leader=8 highest_leader=8 job={job} request_epoch=0 job_epoch=1 expired=false expired_ms=0 self_fenced=false",
+            );
+        }
+    }
+
+    #[test]
+    fn samples_first_five_per_reason_across_batches_and_terminates() {
+        let (mut st, mut req, now) = active_job();
+        req.leader_term = LeaderTerm(7);
+        for _ in 0..4 {
+            st.handle_terminate(1, req, now, 0, &mut Vec::new());
+        }
+        for _ in 0..10 {
+            st.handle_spawn_batch(
+                2,
+                SpawnBatch {
+                    leader_term: req.leader_term,
+                    lease_term: req.lease_term,
+                    items: vec![sample_item(1, 1, 1, 100, 64), sample_item(2, 2, 1, 100, 64)],
+                },
+                now,
+                0,
+                &mut Vec::new(),
+            );
+        }
+        assert_eq!(
+            st.diagnostics.refusals[StaleReason::LeaderTerm as usize],
+            14
+        );
+        assert_eq!(st.diagnostics.lines.len(), 5);
+        assert_eq!(
+            st.diagnostics.lines[4],
+            format!(
+                "refused op=spawn_batch reason=LeaderTerm count=5 request_lease=3 worker_lease=3 request_leader=7 highest_leader=8 job={} request_epoch=1 job_epoch=1 expired=false expired_ms=0 self_fenced=false",
+                req.job_id
+            )
+        );
+        req.lease_term = LeaseTerm(2);
+        st.handle_terminate(1, req, now, 0, &mut Vec::new());
+        assert_eq!(st.diagnostics.lines.len(), 6);
+        assert_eq!(st.diagnostics.refusals[StaleReason::LeaseTerm as usize], 1);
+    }
+
+    #[test]
+    fn self_fence_records_last_grant_renewals_and_dropped_jobs_once() {
+        let (mut st, _, now) = active_job();
+        for ms in [12_500, 14_500, 25_012, 26_000] {
+            st.poll_timers(now + Duration::from_millis(ms), &mut Vec::new());
+        }
+        assert_eq!(
+            st.diagnostics.lines,
+            [
+                "self_fence cause=lease_expired grant_age_ms=25012 pending_renewals=2 last_renew_ago_ms=10512 dropped_jobs=1 inbound_wait_ms=0 inbound_backlog=0 sent_frames=0"
+            ]
+        );
+    }
+
+    #[test]
+    fn self_fence_after_grant_reports_age_of_latest_renewal_sent() {
+        let mut st = make_state(NullWorkerConfig::default());
+        let now = st.lease_granted_at();
+        let mut out = Vec::new();
+        for ms in [12_500, 14_500] {
+            st.poll_timers(now + Duration::from_millis(ms), &mut out);
+        }
+        assert_eq!(out.len(), 2);
+        st.handle_lease_renew_response(
+            out[0].correlation_id,
+            LeaseRenewResponse {
+                worker_id: st.worker_id,
+                lease_term: st.lease_term,
+                lease_duration_ms: 3_000,
+                fence_margin_ms: 500,
+                accepted: true,
+            },
+            now + Duration::from_millis(14_600),
+        );
+        assert!(!st.is_self_fenced());
+        out.clear();
+        st.note_inbound(Duration::from_millis(1_234), 7);
+        st.sent_frames = 3;
+        st.poll_timers(now + Duration::from_millis(15_010), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(
+            st.diagnostics.lines,
+            [
+                "self_fence cause=lease_expired grant_age_ms=2510 pending_renewals=1 last_renew_ago_ms=510 dropped_jobs=0 inbound_wait_ms=1234 inbound_backlog=7 sent_frames=3"
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_totals_count_all_events_beyond_the_renewal_sample_limit() {
+        let (mut st, req, now) = active_job();
+        let mut resp = LeaseRenewResponse {
+            worker_id: st.worker_id,
+            lease_term: st.lease_term,
+            lease_duration_ms: st.lease_duration_ms,
+            fence_margin_ms: st.fence_margin_ms,
+            accepted: true,
+        };
+        let fenced = now + Duration::from_millis(25_000);
+        st.poll_timers(fenced, &mut Vec::new());
+        st.handle_terminate(1, req, fenced, 0, &mut Vec::new());
+        st.note_inbound(Duration::from_millis(13), 5);
+        st.sent_frames = 8;
+        for id in 0..40 {
+            st.handle_lease_renew_response(id, resp, fenced);
+        }
+        resp.worker_id += 1;
+        for id in 0..8 {
+            st.handle_lease_renew_response(id, resp, fenced);
+        }
+        let mut stderr = Vec::new();
+        log_diagnostics(&mut stderr, &mut st, Duration::ZERO);
+        let samples = String::from_utf8(stderr).unwrap();
+        for reason in ["self_fenced", "wrong_worker"] {
+            let ids: Vec<_> = samples
+                .lines()
+                .filter(|line| line.contains(&format!("renewal reason={reason} ")))
+                .map(|line| {
+                    assert!(
+                        line.ends_with(" inbound_wait_ms=13 inbound_backlog=5 sent_frames=8"),
+                        "{line}"
+                    );
+                    line.split_once("correlation_id=")
+                        .unwrap()
+                        .1
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(ids, ["0", "1", "2", "3", "4"]);
+        }
+        st.handle_lease_renew_response(8, resp, fenced);
+        assert!(st.diagnostics.lines.is_empty());
+        let mut totals = Vec::new();
+        st.diagnostics
+            .log_totals(&mut totals, st.worker_id, Duration::ZERO);
+        assert_eq!(
+            String::from_utf8(totals).unwrap(),
+            concat!(
+                "null-worker 7: t_ms=0 refusals SelfFenced=1 LeaseTerm=0 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0\n",
+                "null-worker 7: t_ms=0 diagnostics renewal_wrong_worker=9 renewal_self_fenced=40 renewal_unknown_correlation=0 renewal_refused=0 renewal_stale_term=0 renewal_invalid_window=0 dropped_lines=0\n",
+            )
+        );
+    }
+
+    #[test]
+    fn repeated_term_changes_are_bounded_until_drain() {
+        let mut st = make_state(NullWorkerConfig::default());
+        let mut out = Vec::new();
+        for _ in 0..MAX_DIAGNOSTIC_LINES + 3 {
+            let sent = st.lease_granted_at() + Duration::from_millis(12_500);
+            st.poll_timers(sent, &mut out);
+            st.handle_lease_renew_response(
+                out.pop().unwrap().correlation_id,
+                LeaseRenewResponse {
+                    worker_id: st.worker_id,
+                    lease_term: LeaseTerm(st.lease_term.0 + 1),
+                    lease_duration_ms: st.lease_duration_ms,
+                    fence_margin_ms: st.fence_margin_ms,
+                    accepted: true,
+                },
+                sent,
+            );
+        }
+        assert_eq!(st.diagnostics.lines.len(), MAX_DIAGNOSTIC_LINES);
+        assert_eq!(st.diagnostics.lines[0], "lease_term old=3 new=4");
+        log_diagnostics(&mut io::sink(), &mut st, Duration::ZERO);
+        let expired = st.lease_granted_at() + Duration::from_millis(25_000);
+        st.poll_timers(expired, &mut out);
+        assert_eq!(st.diagnostics.lines.len(), 1);
+        assert!(st.diagnostics.lines[0].starts_with("self_fence "));
+        let mut totals = Vec::new();
+        st.diagnostics
+            .log_totals(&mut totals, st.worker_id, Duration::ZERO);
+        assert!(totals.ends_with(b" dropped_lines=3\n"));
+    }
+
+    fn accept_worker(listener: &TcpListener) -> TcpStream {
+        use rustix::event::{PollFd, PollFlags, poll};
+
+        let timeout = Duration::from_secs(5);
+        let mut fds = [PollFd::new(listener, PollFlags::IN)];
+        assert_eq!(
+            poll(&mut fds, Some(&timeout.try_into().unwrap())).unwrap(),
+            1,
+            "join timed out"
+        );
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        stream
+    }
+
+    fn accept_worker_join(cp: &mut TcpStream) {
+        let (join, _) = read_frame_or_eof(cp).unwrap().unwrap();
+        write_frame(
+            cp,
+            join.correlation_id,
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+                worker_id: 7,
+                lease_term: LeaseTerm(3),
+                lease_duration_ms: 86_400_000,
+                fence_margin_ms: 500,
+                tunnel_key: [0; 32],
+                telemetry_interval_ms: 500,
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn stale_reply_arrives_before_stderr_and_clean_exit_reports_its_total() {
+        // The join line passes. The stale refusal line blocks until the peer opens the gate.
+        struct GatedStderr {
+            bytes: Vec<u8>,
+            release: Option<mpsc::Receiver<()>>,
+        }
+
+        impl Write for GatedStderr {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.bytes.ends_with(b"\n")
+                    && let Some(release) = self.release.take()
+                {
+                    let _ = release.recv();
+                }
+                self.bytes.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, gate) = mpsc::channel::<()>();
+        let (reader_done, drained) = mpsc::channel();
+        const QUEUED: Duration = Duration::from_millis(2);
+        let worker = thread::spawn(move || {
+            let mut stderr = GatedStderr {
+                bytes: Vec::new(),
+                release: Some(gate),
+            };
+            let result = run_null_worker_with_stderr(
+                NullWorkerConfig {
+                    control_plane: addr.to_string(),
+                    startup_delay: Duration::from_millis(1),
+                    ..NullWorkerConfig::default()
+                },
+                &mut stderr,
+                || Ok(Arc::default()),
+                move || {
+                    let _ = reader_done.send(());
+                },
+            );
+            (result, String::from_utf8(stderr.bytes).unwrap())
+        });
+        let peer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cp = accept_worker(&listener);
+            accept_worker_join(&mut cp);
+            let mut received = 0;
+            let mut read_post_join = |cp: &mut TcpStream| {
+                let frame = read_frame_or_eof(cp).unwrap().unwrap();
+                received += 1;
+                frame
+            };
+            write_frame(
+                &mut cp,
+                41,
+                &WorkerMessage::SpawnBatch(SpawnBatch {
+                    leader_term: LeaderTerm(1),
+                    lease_term: LeaseTerm(3),
+                    items: vec![sample_item(1, 1, 1, 100, 64), sample_item(2, 2, 1, 100, 64)],
+                }),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                assert!(matches!(
+                    read_post_join(&mut cp).1,
+                    WorkerMessage::SpawnAdmitReply(_)
+                ));
+            }
+            for _ in 0..2 {
+                assert!(matches!(
+                    read_post_join(&mut cp).1,
+                    WorkerMessage::SpawnReadyEvent(_)
+                ));
+            }
+            write_frame(
+                &mut cp,
+                42,
+                &WorkerMessage::TerminateRequest(TerminateRequest {
+                    job_id: JobId::new(0, 1),
+                    epoch: PlacementEpoch(1),
+                    lease_term: LeaseTerm(2),
+                    leader_term: LeaderTerm(1),
+                    grace_ms: 0,
+                }),
+            )
+            .unwrap();
+            let (header, message) = read_post_join(&mut cp);
+            assert_eq!(header.correlation_id, 42);
+            assert!(
+                matches!(message, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::StaleTerm)
+            );
+
+            // The prior flushes sent two admits, two delayed readies (timer) and the stale
+            // terminate. Neither renewal response generates output. Wait for reader EOF while
+            // stderr still holds the main loop, so exactly one frame is behind 43 and none
+            // behind 44, and hold it a little longer so both have waited a measurable time.
+            for id in [43, 44] {
+                write_frame(
+                    &mut cp,
+                    id,
+                    &WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                        worker_id: 8,
+                        lease_term: LeaseTerm(3),
+                        lease_duration_ms: 60_000,
+                        fence_margin_ms: 500,
+                        accepted: true,
+                    }),
+                )
+                .unwrap();
+            }
+            cp.shutdown(Shutdown::Write).unwrap();
+            drained.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(QUEUED);
+            (received, cp)
+        }));
+        // However the peer fared, the gate opens, the connection ends and the worker is joined.
+        drop(release);
+        drop(listener);
+        let (result, stderr) = worker.join().unwrap();
+        let (received, _cp) = peer.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        result.unwrap();
+        let first = stderr.lines().next().unwrap();
+        assert!(first.contains(" join lease_term=3 "), "{first}");
+        assert!(stderr.contains(" refused op=terminate reason=LeaseTerm count=1 "));
+        for (id, backlog) in [(43, 1), (44, 0)] {
+            let line = stderr
+                .lines()
+                .find(|line| {
+                    line.contains(&format!(
+                        " renewal reason=wrong_worker correlation_id={id} "
+                    ))
+                })
+                .unwrap();
+            assert!(
+                line.ends_with(&format!(
+                    " inbound_backlog={backlog} sent_frames={received}"
+                )),
+                "{line}"
+            );
+            let waited = line.split(" inbound_wait_ms=").nth(1).unwrap();
+            let waited: u128 = waited.split(' ').next().unwrap().parse().unwrap();
+            assert!(waited >= QUEUED.as_millis(), "{line}");
+        }
+        assert_eq!(received, 5);
+        assert!(stderr.contains(" exit path=control_closed active_jobs=2 error=- sent_frames=5\n"));
+        assert!(stderr.contains(
+            " refusals SelfFenced=0 LeaseTerm=1 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0\n"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_stop_keeps_malformed_control_frame_error() {
+        let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = NullWorkerConfig {
+            control_plane: cp.local_addr().unwrap().to_string(),
+            ..NullWorkerConfig::default()
+        };
+        let peer = thread::spawn(move || {
+            let mut conn = accept_worker(&cp);
+            accept_worker_join(&mut conn);
+            conn.write_all(&[0; FrameHeader::WIRE_LEN]).unwrap();
+        });
+        let signal = Arc::new(AtomicUsize::new(0));
+        let reader_signal = Arc::clone(&signal);
+        let mut stderr = Vec::new();
+        let result = run_null_worker_with_stderr(
+            config,
+            &mut stderr,
+            || Ok(signal),
+            move || {
+                reader_signal.store(
+                    signal_hook::consts::SIGTERM as usize,
+                    AtomicOrdering::Relaxed,
+                );
+            },
+        );
+        peer.join().unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            "read control-plane frame: invalid frame magic: [0, 0, 0, 0]"
+        );
+        let log = String::from_utf8(stderr).unwrap();
+        assert!(log.contains(" exit path=control_read active_jobs=0 error=invalid frame magic: [0, 0, 0, 0] sent_frames=0"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_flag_relabels_only_what_a_shutdown_can_cause_at_its_full_width() {
+        let wide = 1 << (usize::BITS - 1);
+        let sigterm = signal_hook::consts::SIGTERM as usize;
+        let sigint = signal_hook::consts::SIGINT as usize;
+        let from_shutdown = [
+            None,
+            Some(ErrorKind::UnexpectedEof),
+            Some(ErrorKind::ConnectionReset),
+            Some(ErrorKind::ConnectionAborted),
+            Some(ErrorKind::BrokenPipe),
+            Some(ErrorKind::WriteZero),
+            Some(ErrorKind::NotConnected),
+        ];
+        let kept = [ErrorKind::InvalidData, ErrorKind::PermissionDenied];
+        let outcome = |kind: Option<ErrorKind>, flag| {
+            let (path, result) = stop_outcome(
+                "control_read",
+                kind.map_or(Ok(()), |kind| Err(io::Error::from(kind))),
+                flag,
+            );
+            (path, result.map_err(|e| e.kind()))
+        };
+        for (flag, label) in [
+            (sigterm, "sigterm"),
+            (sigint, "sigint"),
+            (1, "signal"),
+            (wide, "signal"),
+            (wide + sigterm, "signal"),
+            (wide + sigint, "signal"),
+        ] {
+            for kind in from_shutdown {
+                assert_eq!(outcome(kind, flag), (label, Ok(())), "{flag} {kind:?}");
+            }
+            for kind in kept {
+                assert_eq!(
+                    outcome(Some(kind), flag),
+                    ("control_read", Err(kind)),
+                    "{flag} {kind:?}"
+                );
+            }
+        }
+        for kind in from_shutdown.into_iter().chain(kept.map(Some)) {
+            assert_eq!(
+                outcome(kind, 0),
+                ("control_read", kind.map_or(Ok(()), Err)),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_callers_own_flag_value_ends_a_run_whose_peer_stays_connected() {
+        let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = NullWorkerConfig {
+            control_plane: cp.local_addr().unwrap().to_string(),
+            ..NullWorkerConfig::default()
+        };
+        let signal = Arc::new(AtomicUsize::new(0));
+        let peer_signal = Arc::clone(&signal);
+        let peer = thread::spawn(move || {
+            let mut conn = accept_worker(&cp);
+            accept_worker_join(&mut conn);
+            conn.write_all(&[0]).unwrap();
+            peer_signal.store(1, AtomicOrdering::Relaxed);
+            // The socket stays open: the worker has to end the read itself.
+            conn.read_to_end(&mut Vec::new()).unwrap();
+        });
+        let mut stderr = Vec::new();
+        let result = run_null_worker_with_stderr(config, &mut stderr, || Ok(signal), || {});
+        peer.join().unwrap();
+        assert_eq!(result, Ok(()));
+        let log = String::from_utf8(stderr).unwrap();
+        assert!(
+            log.contains(" exit path=signal active_jobs=0 error=- sent_frames=0\n"),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_stop_counts_exit_resends_until_ack() {
+        let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = NullWorkerConfig {
+            control_plane: cp.local_addr().unwrap().to_string(),
+            exit_retry_interval: Duration::from_millis(50),
+            ..NullWorkerConfig::default()
+        };
+        let signal = Arc::new(AtomicUsize::new(0));
+        let worker_signal = Arc::clone(&signal);
+        let (done, finished) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut stderr = Vec::new();
+            run_null_worker_with_stderr(config, &mut stderr, || Ok(worker_signal), || {}).unwrap();
+            done.send(()).unwrap();
+            stderr
+        });
+
+        let mut cp = accept_worker(&cp);
+        cp.set_nodelay(true).unwrap();
+        accept_worker_join(&mut cp);
+        let item = sample_item(1, 1, 1, 100, 64);
+        let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(3),
+            job_id: item.job_id,
+            epoch: item.epoch,
+            grace_ms: 0,
+        });
+        let ack = WorkerMessage::ExitAck {
+            job_id: item.job_id,
+            attempt: item.attempt,
+            epoch: item.epoch,
+        };
+        write_frame(
+            &mut cp,
+            2,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![item],
+            }),
+        )
+        .unwrap();
+        let read = |cp: &mut TcpStream| read_frame_or_eof(cp).unwrap().unwrap().1;
+        assert!(matches!(read(&mut cp), WorkerMessage::SpawnAdmitReply(_)));
+        assert!(matches!(read(&mut cp), WorkerMessage::SpawnReadyEvent(_)));
+        write_frame(&mut cp, 3, &terminate).unwrap();
+        assert!(
+            matches!(read(&mut cp), WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered)
+        );
+        let first = read(&mut cp);
+        assert!(matches!(first, WorkerMessage::ExitReport(_)));
+        assert_eq!(read(&mut cp), first);
+        write_frame(&mut cp, 4, &ack).unwrap();
+        // This reply proves the ack was handled. Count any retries already in flight.
+        write_frame(&mut cp, 5, &terminate).unwrap();
+        let mut resent = 1;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "no reply after the exit ack");
+            let msg = read(&mut cp);
+            if msg == first {
+                resent += 1;
+            } else {
+                assert!(
+                    matches!(msg, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::AlreadyExited)
+                );
+                break;
+            }
+        }
+        signal.store(
+            signal_hook::consts::SIGINT as usize,
+            AtomicOrdering::Relaxed,
+        );
+        // Keep the connection open: only the flag can wake an otherwise idle worker.
+        assert!(read_frame_or_eof(&mut cp).unwrap().is_none());
+        finished
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker did not finish");
+        let stderr = String::from_utf8(worker.join().unwrap()).unwrap();
+        let logs: Vec<_> = stderr
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.strip_prefix("null-worker 7: t_ms=")
+                    .unwrap()
+                    .split_once(' ')
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        assert_eq!(logs, [
+            format!("exit path=sigint active_jobs=0 error=- sent_frames={}", 5 + resent),
+            "refusals SelfFenced=0 LeaseTerm=0 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0".into(),
+            "diagnostics renewal_wrong_worker=0 renewal_self_fenced=0 renewal_unknown_correlation=0 renewal_refused=0 renewal_stale_term=0 renewal_invalid_window=0 dropped_lines=0".into(),
+            format!("frames renewals=0 admits=1 readies=1 exits_first=1 exits_resent={resent} other=2 exit_acks=1"),
+        ]);
     }
 
     #[test]
@@ -2308,6 +3434,7 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(matches!(out[0].message, WorkerMessage::SpawnAdmitReply(_)));
         assert!(matches!(out[1].message, WorkerMessage::SpawnAdmitReply(_)));
+        st.note_sent(&out);
         out.clear();
 
         // Terminate sandbox 1 BEFORE its startup delay expires -> Delivered + ExitReport,
@@ -2334,6 +3461,7 @@ mod tests {
             WorkerMessage::ExitReport(r) if r.record.job_id == JobId::new(0, 1)
         ));
         assert_eq!(st.pending_exits_count(), 1);
+        st.note_sent(&out);
         out.clear();
 
         // At t0 + 45ms: only sandbox 2 emits SpawnReadyEvent (sandbox 1 already exited).
@@ -2345,6 +3473,7 @@ mod tests {
                 if r.job_id == JobId::new(0, 2)
                     && matches!(r.outcome, ReadyOutcome::Ready { .. })
         ));
+        st.note_sent(&out);
         out.clear();
 
         // At t0 + 65ms: ExitReport for sandbox 1 is retried (10ms + 50ms = 60ms).
@@ -2354,6 +3483,7 @@ mod tests {
             out[0].message,
             WorkerMessage::ExitReport(r) if r.record.job_id == JobId::new(0, 1)
         ));
+        st.note_sent(&out);
         out.clear();
 
         // Send ExitAck -> outbox clears and no further retries fire.
@@ -2370,6 +3500,68 @@ mod tests {
         assert_eq!(st.pending_exits_count(), 0);
         st.poll_timers(t0 + Duration::from_millis(500), &mut out);
         assert!(out.is_empty());
+
+        st.poll_timers(
+            st.lease_granted_at() + Duration::from_millis(12_500),
+            &mut out,
+        );
+        st.note_sent(&out);
+        let f = &st.frames;
+        assert_eq!(
+            st.sent_frames,
+            f.renewals + f.admits + f.readies + f.exits_first + f.exits_resent + f.other
+        );
+        let mut stderr = Vec::new();
+        log_line(&mut stderr, st.worker_id, Duration::from_millis(12_500), f);
+        assert_eq!(stderr, b"null-worker 7: t_ms=12500 frames renewals=1 admits=2 readies=1 exits_first=1 exits_resent=1 other=1 exit_acks=1\n");
+    }
+
+    #[test]
+    fn a_drain_that_flushes_a_due_exit_counts_it_as_resent() {
+        let mut st = make_state(NullWorkerConfig {
+            exit_retry_interval: Duration::from_millis(50),
+            ..NullWorkerConfig::default()
+        });
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        st.handle_message(
+            hdr(1),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![sample_item(1, 1, 1, 100, 64)],
+            }),
+            t0,
+            &mut out,
+        );
+        st.handle_message(
+            hdr(2),
+            WorkerMessage::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                job_id: JobId::new(0, 1),
+                epoch: PlacementEpoch(1),
+                grace_ms: 0,
+            }),
+            t0,
+            &mut out,
+        );
+        st.handle_message(
+            hdr(3),
+            WorkerMessage::DrainRequest(DrainRequest {
+                lease_term: LeaseTerm(3),
+                deadline_ms: 0,
+            }),
+            t0 + Duration::from_millis(60),
+            &mut out,
+        );
+        st.note_sent(&out);
+        let exits = out
+            .iter()
+            .filter(|f| matches!(f.message, WorkerMessage::ExitReport(_)));
+        assert_eq!(exits.count(), 2);
+        assert_eq!((st.frames.exits_first, st.frames.exits_resent), (1, 1));
+        assert_eq!(st.sent_frames, out.len() as u64);
     }
 
     #[test]

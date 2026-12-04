@@ -2,7 +2,7 @@
 
 Exercises `Function`, `Workflow`, `Step`, `Cron`, `JobTier.BATCH` + `within`,
 `ServiceSpec` / `@app.server`, and `ImageBuildRecipe` against an in-process binary
-`RVDT` v1 server (`_MockRvdtServer`) so tests are 100% hermetic and fast.
+`RVDT` v2 server (`_MockRvdtServer`) so tests are 100% hermetic and fast.
 """
 
 from __future__ import annotations
@@ -73,10 +73,11 @@ class TestComputeSpecsCronBatchServiceAndImageBuild(unittest.TestCase):
 
     def test_job_runtime_validation(self) -> None:
         self.assertEqual(JobRuntime.coerce("rvisor"), JobRuntime.RVISOR)
-        self.assertEqual(JobRuntime.coerce("vm"), JobRuntime.VM)
+        self.assertEqual(JobRuntime.coerce("vivid"), JobRuntime.VIVID)
         self.assertEqual(JobRuntime.coerce("bare"), JobRuntime.BARE)
-        with self.assertRaises(ValueError):
-            JobRuntime.coerce("docker")
+        for bad in ("vm", "docker"):
+            with self.assertRaises(ValueError):
+                JobRuntime.coerce(bad)
 
     def test_cron_parsing_orthogonal_flags_and_firing_id(self) -> None:
         # All 4 combinations of orthogonal (at_least_once, cancel_existing_run) are valid.

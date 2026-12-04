@@ -10,7 +10,7 @@ STATE = "/run/rvisor-ci/shards"
 SHA = re.compile("[0-9a-f]{40}")
 # The replay implements the ordinary full-workspace gates in this exact workflow.
 # Review the gate mapping before accepting any workflow edits.
-WORKFLOW_SHA256 = "f7a8853a962fde3fac3147130091eb1042d51aae799ec5e8217ecb5ba41e5eb2"
+WORKFLOW_SHA256 = "59a8dd67856e7c1ec800c03d9509f2ccdb9ebd2057d90cf8864d30fac2d47b29"
 
 
 def revision(repo, run, api):
@@ -54,9 +54,11 @@ def offer(repo, job, api):
     return candidate, local
 
 
-def publish_offer(sb, candidate):
-    return sb.exec("sh", "-ec", 'mkdir -p "$1"; install -d -m 1777 "$1/gate"; '
-                   'printf "%s\\n" "$2" > "$1/offer"', "sh", STATE, candidate).wait() == 0
+def publish_offer(sb, candidate, held=False):
+    # `held`: the worker still waits at the gate, and an offer that arrives after its release is dropped.
+    return sb.exec("sh", "-ec", ('test ! -e /run/rvisor-ci/assigned; ' if held else '')
+                   + 'mkdir -p "$1"; install -d -m 1777 "$1/gate"; '
+                   'printf "%s\\n" "$2" > "$1/offer"', "sh", STATE, candidate, timeout=30).wait() == 0
 
 
 def claim(sb):

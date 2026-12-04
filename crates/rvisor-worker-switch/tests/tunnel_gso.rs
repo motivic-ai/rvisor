@@ -73,6 +73,7 @@ impl Cluster {
             region_id: sw.region_id(),
             epoch: PlacementEpoch(1),
             tenant_id: 1,
+            environment_id: 0,
             network_id: NETWORK,
             mesh_ids: MeshSet::EMPTY,
         });

@@ -4,16 +4,16 @@
 //! version negotiation across `[MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION]`),
 //! self-contained with zero dependencies beyond `rvisor-protocol`.
 
-use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, WireError};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
 
 /// Fixed 4-byte wire frame magic for volume metadata RPCs (`"RVVM"`).
 pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 1;
+pub const VOLUME_PROTO_VERSION: u16 = 5;
 
-/// Oldest volume wire protocol version accepted by this build (supports `N` and `N - 1`).
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 1;
+/// Oldest volume wire protocol version accepted by this build.
+pub const MIN_VOLUME_PROTO_VERSION: u16 = 5;
 
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
@@ -360,9 +360,15 @@ pub struct ExtentDelta {
     pub backing: ExtentBacking,
 }
 
+pub(crate) fn valid_symlink_target(target: &[u8]) -> bool {
+    (1..=4095).contains(&target.len()) && !target.contains(&0)
+}
+
 /// POSIX-like inode attributes returned by namespace operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InodeAttr {
+    /// Raw pathname bytes, present only for symlinks.
+    pub symlink_target: Option<Vec<u8>>,
     pub inode: InodeId,
     pub parent: InodeId,
     pub kind: FileKind,
@@ -373,6 +379,20 @@ pub struct InodeAttr {
     pub mtime_unix_ms: u64,
     pub atime_unix_ms: u64,
     pub nlink: u32,
+}
+
+impl InodeAttr {
+    pub(crate) fn checked_target(&self) -> Result<Option<&[u8]>, WireError> {
+        match (self.kind, self.symlink_target.as_deref()) {
+            (FileKind::Symlink, Some(target))
+                if target.len() as u64 == self.size && valid_symlink_target(target) =>
+            {
+                Ok(Some(target))
+            }
+            (FileKind::Regular | FileKind::Directory, None) => Ok(None),
+            _ => Err(WireError::InvalidField("invalid symlink target")),
+        }
+    }
 }
 
 /// Single directory entry returned by [`VolumeRequest::Readdir`].
@@ -401,6 +421,16 @@ pub enum DirBatchOp {
         parent: InodeId,
         inode: InodeId,
         name: String,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        mtime_unix_ms: u64,
+    },
+    Symlink {
+        parent: InodeId,
+        inode: InodeId,
+        name: String,
+        target: Vec<u8>,
         mode: u32,
         uid: u32,
         gid: u32,
@@ -488,8 +518,10 @@ pub struct VolumeRequestEnvelope {
 pub enum VolumeRequest {
     OpenSession {
         volume_id: VolumeId,
+        tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     },
     Lookup {
@@ -522,6 +554,14 @@ pub enum VolumeRequest {
     Mkdir {
         parent: InodeId,
         name: String,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    },
+    Symlink {
+        parent: InodeId,
+        name: String,
+        target: Vec<u8>,
         mode: u32,
         uid: u32,
         gid: u32,
@@ -642,6 +682,7 @@ pub enum VolumeResponse {
         epoch: DirLeaseEpoch,
         ino_start: InodeId,
         ino_count: u32,
+        ownership: OwnershipMap,
     },
     DirLeasePendingRecall {
         holder_job_id: JobId,
@@ -655,6 +696,13 @@ pub enum VolumeResponse {
     WritableSharedMmapAllowed {
         allowed: bool,
         holder_epoch: Option<LeaseEpoch>,
+    },
+    Unlinked {
+        deleted_inode: InodeId,
+    },
+    Renamed {
+        attr: InodeAttr,
+        replaced_inode: Option<InodeId>,
     },
 }
 
@@ -1259,7 +1307,7 @@ fn decode_held_lease(r: &mut BinReader<'_>) -> Result<HeldLease, WireError> {
     }
 }
 
-pub(crate) fn encode_inode_attr(w: &mut BinWriter, attr: &InodeAttr) {
+pub(crate) fn encode_inode_attr(w: &mut BinWriter, attr: &InodeAttr) -> Result<(), WireError> {
     w.put_u64(attr.inode);
     w.put_u64(attr.parent);
     w.put_u8(attr.kind as u8);
@@ -1270,10 +1318,15 @@ pub(crate) fn encode_inode_attr(w: &mut BinWriter, attr: &InodeAttr) {
     w.put_u64(attr.mtime_unix_ms);
     w.put_u64(attr.atime_unix_ms);
     w.put_u32(attr.nlink);
+    if let Some(target) = attr.checked_target()? {
+        w.buf.extend_from_slice(target);
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_inode_attr(r: &mut BinReader<'_>) -> Result<InodeAttr, WireError> {
-    Ok(InodeAttr {
+    let mut attr = InodeAttr {
+        symlink_target: None,
         inode: r.get_u64()?,
         parent: r.get_u64()?,
         kind: FileKind::from_u8(r.get_u8()?)?,
@@ -1284,7 +1337,18 @@ pub(crate) fn decode_inode_attr(r: &mut BinReader<'_>) -> Result<InodeAttr, Wire
         mtime_unix_ms: r.get_u64()?,
         atime_unix_ms: r.get_u64()?,
         nlink: r.get_u32()?,
-    })
+    };
+    if attr.kind == FileKind::Symlink {
+        if !(1..=4095).contains(&attr.size) {
+            return Err(WireError::InvalidField("invalid symlink size"));
+        }
+        let target = r.take(attr.size as usize)?;
+        if !valid_symlink_target(target) {
+            return Err(WireError::InvalidField("invalid symlink target"));
+        }
+        attr.symlink_target = Some(target.to_vec());
+    }
+    Ok(attr)
 }
 
 pub(crate) fn encode_byte_range_lock(w: &mut BinWriter, lock: &ByteRangeLock) {
@@ -1301,6 +1365,162 @@ pub(crate) fn decode_byte_range_lock(r: &mut BinReader<'_>) -> Result<ByteRangeL
         start: r.get_u64()?,
         len: r.get_u64()?,
     })
+}
+
+/// Per-volume UID/GID ownership mapping policy (`V6`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum OwnershipMap {
+    /// Store and report UID/GID unchanged.
+    #[default]
+    Passthrough,
+    /// Shift caller UID/GID by fixed offsets (`canonical = caller + offset`).
+    Offset { uid_offset: u32, gid_offset: u32 },
+    /// Squash all files/directories to a fixed `(uid, gid)`.
+    Squash { uid: u32, gid: u32 },
+}
+
+impl OwnershipMap {
+    /// Map caller `(uid, gid)` into the volume's canonical `(uid, gid)`.
+    pub fn map_to_canonical(
+        &self,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(u32, u32), crate::VolumeClientError> {
+        match *self {
+            Self::Passthrough => Ok((uid, gid)),
+            Self::Offset {
+                uid_offset,
+                gid_offset,
+            } => {
+                let mapped_uid = uid.checked_add(uid_offset).ok_or_else(|| {
+                    crate::VolumeClientError::InvalidArgument(format!(
+                        "uid {uid} + offset {uid_offset} overflows u32"
+                    ))
+                })?;
+                let mapped_gid = gid.checked_add(gid_offset).ok_or_else(|| {
+                    crate::VolumeClientError::InvalidArgument(format!(
+                        "gid {gid} + offset {gid_offset} overflows u32"
+                    ))
+                })?;
+                Ok((mapped_uid, mapped_gid))
+            }
+            Self::Squash {
+                uid: sq_uid,
+                gid: sq_gid,
+            } => Ok((sq_uid, sq_gid)),
+        }
+    }
+}
+
+pub(crate) fn encode_ownership_map(w: &mut BinWriter, map: &OwnershipMap) {
+    match *map {
+        OwnershipMap::Passthrough => w.put_u8(0),
+        OwnershipMap::Offset {
+            uid_offset,
+            gid_offset,
+        } => {
+            w.put_u8(1);
+            w.put_u32(uid_offset);
+            w.put_u32(gid_offset);
+        }
+        OwnershipMap::Squash { uid, gid } => {
+            w.put_u8(2);
+            w.put_u32(uid);
+            w.put_u32(gid);
+        }
+    }
+}
+
+pub(crate) fn decode_ownership_map(r: &mut BinReader<'_>) -> Result<OwnershipMap, WireError> {
+    match r.get_u8()? {
+        0 => Ok(OwnershipMap::Passthrough),
+        1 => Ok(OwnershipMap::Offset {
+            uid_offset: r.get_u32()?,
+            gid_offset: r.get_u32()?,
+        }),
+        2 => Ok(OwnershipMap::Squash {
+            uid: r.get_u32()?,
+            gid: r.get_u32()?,
+        }),
+        v => Err(WireError::InvalidDiscriminant {
+            field: "ownership_map",
+            value: u64::from(v),
+        }),
+    }
+}
+
+/// Encoded wire length of one [`ExtentDelta`] carrying [`ExtentBacking::Blob`]:
+/// `file_offset (8) + len (8) + backing_tag (1) + blob_id (BlobId::WIRE_LEN) + offset (4) + len (4)`.
+pub(crate) const BLOB_EXTENT_DELTA_WIRE_LEN: usize = 8 + 8 + 1 + BlobId::WIRE_LEN + 4 + 4;
+
+/// Fixed frame header bytes for a [`VolumeRequest::PublishDirBatch`] request frame.
+const DIR_BATCH_FRAME_HEADER_LEN: usize = VolumeFrameHeader::WIRE_LEN + 8 + 8 + 2 + 8 + 8 + 4;
+
+/// Exact encoded frame length (including [`VolumeFrameHeader`]) of a [`VolumeMessage::Request`]
+/// carrying [`VolumeRequest::Publish`] with `delta_count` [`ExtentBacking::Blob`] deltas and an
+/// optional `expected_base_versions` list of length `expected_versions_count`.
+pub(crate) fn publish_request_frame_len(
+    delta_count: usize,
+    expected_versions_count: Option<usize>,
+) -> usize {
+    // VolumeFrameHeader (20) + session_id (8) + seq (8) + tag (2)
+    // + inode (8) + lease_epoch (8) + deltas_len (4) + mtime_unix_ms (8) + expected_opt_tag (1).
+    const FIXED: usize = VolumeFrameHeader::WIRE_LEN + 8 + 8 + 2 + 8 + 8 + 4 + 8 + 1;
+    let deltas_bytes = delta_count.saturating_mul(BLOB_EXTENT_DELTA_WIRE_LEN);
+    let versions_bytes = match expected_versions_count {
+        None => 0,
+        Some(n) => 4usize.saturating_add(n.saturating_mul(16)),
+    };
+    FIXED
+        .saturating_add(deltas_bytes)
+        .saturating_add(versions_bytes)
+}
+
+/// Maximum number of [`ExtentBacking::Blob`] [`ExtentDelta`] entries that fit inside a
+/// single-op [`VolumeRequest::PublishDirBatch`] carrying [`DirBatchOp::CreateFile`] with
+/// filename `name` under `frame_limit`.
+///
+/// Returns `Err(WireError::FrameTooLarge { .. })` when even zero extents exceed `frame_limit`.
+pub(crate) fn create_file_extent_capacity(
+    name: &str,
+    frame_limit: usize,
+) -> Result<usize, WireError> {
+    if name.len() > MAX_WIRE_STRING_LEN {
+        return Err(WireError::InvalidField("string exceeds wire max length"));
+    }
+    // op_tag (1) + parent (8) + inode (8) + name_len (4) + name.len()
+    // + mode (4) + uid (4) + gid (4) + extents_len (4) + size (8) + mtime_unix_ms (8).
+    const CREATE_FILE_FIXED: usize = 1 + 8 + 8 + 4 + 4 + 4 + 4 + 4 + 8 + 8;
+    let base_frame_len = DIR_BATCH_FRAME_HEADER_LEN
+        .saturating_add(CREATE_FILE_FIXED)
+        .saturating_add(name.len());
+    if base_frame_len > frame_limit {
+        return Err(WireError::FrameTooLarge {
+            len: base_frame_len.try_into().unwrap_or(u32::MAX),
+            max: frame_limit.try_into().unwrap_or(u32::MAX),
+        });
+    }
+    Ok(((frame_limit - base_frame_len) / BLOB_EXTENT_DELTA_WIRE_LEN).min(MAX_WIRE_VEC_LEN))
+}
+
+/// Account for the transport's complete-frame limit, including RVVM's
+/// header, session and sequence, request tag, directory, epoch and operation count.
+pub(crate) fn dir_batch_prefix(ops: &[DirBatchOp], frame_limit: usize) -> Result<usize, WireError> {
+    let mut w = BinWriter::new();
+    for (index, op) in ops.iter().enumerate() {
+        encode_dir_batch_op(&mut w, op)?;
+        let frame_len = DIR_BATCH_FRAME_HEADER_LEN + w.buf.len();
+        if frame_len > frame_limit {
+            if index == 0 {
+                return Err(WireError::FrameTooLarge {
+                    len: frame_len.try_into().unwrap_or(u32::MAX),
+                    max: frame_limit.try_into().unwrap_or(u32::MAX),
+                });
+            }
+            return Ok(index);
+        }
+    }
+    Ok(ops.len())
 }
 
 pub(crate) fn encode_dir_batch_op(w: &mut BinWriter, op: &DirBatchOp) -> Result<(), WireError> {
@@ -1343,6 +1563,27 @@ pub(crate) fn encode_dir_batch_op(w: &mut BinWriter, op: &DirBatchOp) -> Result<
             w.put_u64(*parent);
             w.put_u64(*inode);
             w.put_str(name)?;
+            w.put_u32(*mode);
+            w.put_u32(*uid);
+            w.put_u32(*gid);
+            w.put_u64(*mtime_unix_ms);
+        }
+        DirBatchOp::Symlink {
+            parent,
+            inode,
+            name,
+            target,
+            mode,
+            uid,
+            gid,
+            mtime_unix_ms,
+        } => {
+            w.put_u8(5);
+            w.put_u64(*parent);
+            w.put_u64(*inode);
+            w.put_str(name)?;
+            w.put_len(target.len())?;
+            w.buf.extend_from_slice(target);
             w.put_u32(*mode);
             w.put_u32(*uid);
             w.put_u32(*gid);
@@ -1408,6 +1649,23 @@ pub(crate) fn decode_dir_batch_op(r: &mut BinReader<'_>) -> Result<DirBatchOp, W
             parent: r.get_u64()?,
             inode: r.get_u64()?,
             name: r.get_string()?,
+            mode: r.get_u32()?,
+            uid: r.get_u32()?,
+            gid: r.get_u32()?,
+            mtime_unix_ms: r.get_u64()?,
+        }),
+        5 => Ok(DirBatchOp::Symlink {
+            parent: r.get_u64()?,
+            inode: r.get_u64()?,
+            name: r.get_string()?,
+            target: {
+                let len = r.get_len(1)?;
+                let target = r.take(len)?;
+                if !valid_symlink_target(target) {
+                    return Err(WireError::InvalidField("invalid symlink target"));
+                }
+                target.to_vec()
+            },
             mode: r.get_u32()?,
             uid: r.get_u32()?,
             gid: r.get_u32()?,
@@ -1503,14 +1761,18 @@ fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(), WireErro
     match req {
         VolumeRequest::OpenSession {
             volume_id,
+            tenant_id,
             job_id,
             placement_epoch,
+            client_instance,
             held_leases,
         } => {
             w.put_u16(3);
             w.put_u64(*volume_id);
+            w.put_u64(*tenant_id);
             w.put_job_id(*job_id);
             w.put_u64(placement_epoch.0);
+            w.put_u64(*client_instance);
             w.put_len(held_leases.len())?;
             for l in held_leases {
                 encode_held_lease(w, l);
@@ -1573,6 +1835,23 @@ fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(), WireErro
             w.put_u16(9);
             w.put_u64(*parent);
             w.put_str(name)?;
+            w.put_u32(*mode);
+            w.put_u32(*uid);
+            w.put_u32(*gid);
+        }
+        VolumeRequest::Symlink {
+            parent,
+            name,
+            target,
+            mode,
+            uid,
+            gid,
+        } => {
+            w.put_u16(31);
+            w.put_u64(*parent);
+            w.put_str(name)?;
+            w.put_len(target.len())?;
+            w.buf.extend_from_slice(target);
             w.put_u32(*mode);
             w.put_u32(*uid);
             w.put_u32(*gid);
@@ -1732,8 +2011,10 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
     match r.get_u16()? {
         3 => {
             let volume_id = r.get_u64()?;
+            let tenant_id = r.get_u64()?;
             let job_id = r.get_job_id()?;
             let placement_epoch = PlacementEpoch(r.get_u64()?);
+            let client_instance = r.get_u64()?;
             let n = r.get_len(17)?;
             let mut held_leases = Vec::with_capacity(n);
             for _ in 0..n {
@@ -1741,8 +2022,10 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
             }
             Ok(VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             })
         }
@@ -1774,6 +2057,17 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
         9 => Ok(VolumeRequest::Mkdir {
             parent: r.get_u64()?,
             name: r.get_string()?,
+            mode: r.get_u32()?,
+            uid: r.get_u32()?,
+            gid: r.get_u32()?,
+        }),
+        31 => Ok(VolumeRequest::Symlink {
+            parent: r.get_u64()?,
+            name: r.get_string()?,
+            target: {
+                let len = r.get_len(1)?;
+                r.take(len)?.to_vec()
+            },
             mode: r.get_u32()?,
             uid: r.get_u32()?,
             gid: r.get_u32()?,
@@ -1914,11 +2208,11 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
         }
         VolumeResponse::Attr { attr } => {
             w.put_u16(5);
-            encode_inode_attr(w, attr);
+            encode_inode_attr(w, attr)?;
         }
         VolumeResponse::Getattr { attr, extents } => {
             w.put_u16(6);
-            encode_inode_attr(w, attr);
+            encode_inode_attr(w, attr)?;
             w.put_len(extents.len())?;
             for e in extents {
                 encode_extent(w, e)?;
@@ -1974,11 +2268,13 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
             epoch,
             ino_start,
             ino_count,
+            ownership,
         } => {
             w.put_u16(12);
             w.put_u64(*epoch);
             w.put_u64(*ino_start);
             w.put_u32(*ino_count);
+            encode_ownership_map(w, ownership);
         }
         VolumeResponse::DirLeasePendingRecall { holder_job_id } => {
             w.put_u16(13);
@@ -2002,6 +2298,18 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
             w.put_u16(21);
             w.put_bool(*allowed);
             w.put_opt_u64(*holder_epoch);
+        }
+        VolumeResponse::Unlinked { deleted_inode } => {
+            w.put_u16(23);
+            w.put_u64(*deleted_inode);
+        }
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            w.put_u16(24);
+            encode_inode_attr(w, attr)?;
+            w.put_opt_u64(*replaced_inode);
         }
     }
     Ok(())
@@ -2079,6 +2387,7 @@ fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, WireError> {
             epoch: r.get_u64()?,
             ino_start: r.get_u64()?,
             ino_count: r.get_u32()?,
+            ownership: decode_ownership_map(r)?,
         }),
         13 => Ok(VolumeResponse::DirLeasePendingRecall {
             holder_job_id: r.get_job_id()?,
@@ -2098,9 +2407,159 @@ fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, WireError> {
             allowed: r.get_bool()?,
             holder_epoch: r.get_opt_u64()?,
         }),
+        23 => Ok(VolumeResponse::Unlinked {
+            deleted_inode: r.get_u64()?,
+        }),
+        24 => Ok(VolumeResponse::Renamed {
+            attr: decode_inode_attr(r)?,
+            replaced_inode: r.get_opt_u64()?,
+        }),
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_response",
             value: u64::from(other),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_protocol::{BlobClass, BlobTag, HashAlgorithm};
+
+    fn sample_blob_delta(index: usize) -> ExtentDelta {
+        ExtentDelta {
+            file_offset: (index as u64) * EXTENT_ALIGN,
+            len: EXTENT_ALIGN,
+            backing: ExtentBacking::Blob(BlobSlice {
+                blob_id: BlobId::new(
+                    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+                    [0xAB; 32],
+                ),
+                offset: (index as u32) * (EXTENT_ALIGN as u32),
+                len: EXTENT_ALIGN as u32,
+            }),
+        }
+    }
+
+    #[test]
+    fn publish_request_frame_len_matches_encoded_frame_exact() {
+        let cases = [
+            (0usize, None),
+            (1, None),
+            (17, None),
+            (0, Some(0)),
+            (1, Some(1)),
+            (5, Some(12)),
+            (256, Some(512)),
+        ];
+        for (delta_count, expected_versions_count) in cases {
+            let deltas: Vec<ExtentDelta> = (0..delta_count).map(sample_blob_delta).collect();
+            let expected_base_versions = expected_versions_count.map(|n| {
+                (0..n)
+                    .map(|i| ((i as u64) * EXTENT_ALIGN, i as u64))
+                    .collect::<Vec<_>>()
+            });
+            let encoded = VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: 42,
+                seq: 7,
+                request: VolumeRequest::Publish {
+                    inode: 99,
+                    lease_epoch: 3,
+                    deltas,
+                    mtime_unix_ms: 1_700_000_000_000,
+                    expected_base_versions,
+                },
+            })
+            .encode_frame(11)
+            .expect("encode Publish frame");
+            assert_eq!(
+                publish_request_frame_len(delta_count, expected_versions_count),
+                encoded.len(),
+                "mismatch for delta_count={delta_count}, expected_versions_count={expected_versions_count:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_file_extent_capacity_matches_encoded_frame_and_dir_batch_prefix() {
+        for (name, frame_limit) in [
+            ("large", 120 * 1024),
+            ("a-longer-file-name.dat", 120 * 1024),
+            ("x", 256),
+            (
+                "exact-zero",
+                DIR_BATCH_FRAME_HEADER_LEN + 53 + "exact-zero".len(),
+            ),
+        ] {
+            let cap = create_file_extent_capacity(name, frame_limit)
+                .expect("frame_limit must fit at least 0 extents");
+
+            let make_op = |n: usize| DirBatchOp::CreateFile {
+                parent: ROOT_INODE,
+                inode: 100,
+                name: name.to_string(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                extents: (0..n).map(sample_blob_delta).collect(),
+                size: (n as u64) * EXTENT_ALIGN,
+                mtime_unix_ms: 1_700_000_000_000,
+            };
+
+            let op_at_cap = make_op(cap);
+            let encoded_at_cap = VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: 1,
+                seq: 2,
+                request: VolumeRequest::PublishDirBatch {
+                    dir_inode: ROOT_INODE,
+                    epoch: 3,
+                    ops: vec![op_at_cap.clone()],
+                },
+            })
+            .encode_frame(1)
+            .expect("encode CreateFile at capacity");
+            assert!(
+                encoded_at_cap.len() <= frame_limit,
+                "at-cap frame {} exceeded limit {frame_limit}",
+                encoded_at_cap.len()
+            );
+            assert!(
+                frame_limit - encoded_at_cap.len() < BLOB_EXTENT_DELTA_WIRE_LEN,
+                "at-cap frame left room for another extent: {} vs {frame_limit}",
+                encoded_at_cap.len()
+            );
+            assert_eq!(dir_batch_prefix(&[op_at_cap], frame_limit).unwrap(), 1);
+
+            let op_over_cap = make_op(cap + 1);
+            let encoded_over_cap = VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: 1,
+                seq: 2,
+                request: VolumeRequest::PublishDirBatch {
+                    dir_inode: ROOT_INODE,
+                    epoch: 3,
+                    ops: vec![op_over_cap.clone()],
+                },
+            })
+            .encode_frame(1)
+            .expect("encode CreateFile over capacity");
+            assert!(
+                encoded_over_cap.len() > frame_limit,
+                "over-cap frame {} must exceed limit {frame_limit}",
+                encoded_over_cap.len()
+            );
+            assert!(matches!(
+                dir_batch_prefix(&[op_over_cap], frame_limit),
+                Err(WireError::FrameTooLarge { .. })
+            ));
+        }
+
+        // One byte smaller than the zero-extent CreateFile frame must fail with FrameTooLarge.
+        let name = "too-small";
+        let min_frame = DIR_BATCH_FRAME_HEADER_LEN + 53 + name.len();
+        assert_eq!(create_file_extent_capacity(name, min_frame).unwrap(), 0);
+        assert!(matches!(
+            create_file_extent_capacity(name, min_frame - 1),
+            Err(WireError::FrameTooLarge { .. })
+        ));
     }
 }

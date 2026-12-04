@@ -474,6 +474,7 @@ mod tests {
         let profiles = [
             AbiProfile::R550,
             AbiProfile::R570,
+            AbiProfile::R580Dot178,
             AbiProfile::R580,
             AbiProfile::R595,
             AbiProfile::R615,

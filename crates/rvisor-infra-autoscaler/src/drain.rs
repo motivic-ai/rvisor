@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use rvisor_infra_scheduler::check_host_guardrails;
 use rvisor_protocol::{
     BlobId, Digest, HostProbe, JobId, JobRuntime, JobTier, LeaseTerm, PlacementEpoch,
-    PreemptionOutcome, ShapeClassId, TenantId, WorkerId,
+    PreemptionOutcome, ShapeClassId, TenantId, WorkerId, format_worker_id,
 };
 
 use crate::cloud::{CloudDriver, CloudInstanceId, NoticeSource};
@@ -154,13 +154,15 @@ impl HostedJob {
     /// Effective preemption outcome enforcing `spot.md` runtime, tier, and checkpointability rules.
     ///
     /// [`JobRuntime::Bare`] jobs cannot be checkpointed or moved and always take `Terminate`
-    /// regardless of tier. Under [`JobRuntime::Rvisor`], [`JobTier::OnDemand`] jobs are never
+    /// regardless of tier, and so do [`JobRuntime::Vivid`] jobs until the monitor has a
+    /// snapshot: their worker answers a stop or move request `NotCheckpointable`. Under
+    /// [`JobRuntime::Rvisor`], [`JobTier::OnDemand`] jobs are never
     /// ended by preemption policy and always take `Move` during planned drains, while
     /// non-checkpointable reclaimable ([`JobTier::Spot`] / [`JobTier::Batch`]) jobs can only
     /// take `Terminate`.
     pub fn effective_outcome(&self) -> PreemptionOutcome {
         match self.runtime {
-            JobRuntime::Bare => PreemptionOutcome::Terminate,
+            JobRuntime::Bare | JobRuntime::Vivid => PreemptionOutcome::Terminate,
             JobRuntime::Rvisor => match self.tier {
                 JobTier::OnDemand => PreemptionOutcome::Move,
                 JobTier::Spot | JobTier::Batch => {
@@ -678,7 +680,7 @@ impl DrainOrchestrator {
         if !ack.accepted {
             return Err(AutoscalerError::Drain(format!(
                 "worker {} rejected drain cordon",
-                source.worker_id
+                format_worker_id(source.worker_id)
             )));
         }
 
@@ -714,7 +716,7 @@ impl DrainOrchestrator {
         if source.reclaimable {
             return Err(AutoscalerError::Drain(format!(
                 "worker {} is reclaimable and cannot host JobTier::OnDemand workloads",
-                source.worker_id
+                format_worker_id(source.worker_id)
             )));
         }
 
@@ -754,7 +756,9 @@ impl DrainOrchestrator {
         {
             return Err(AutoscalerError::Drain(format!(
                 "worker {} lacks sufficient preemptible spot capacity: available ({freed_cpu} mCPU, {freed_mem} MiB) < needed ({} mCPU, {} MiB)",
-                source.worker_id, demand.needed_cpu_millis, demand.needed_memory_mib
+                format_worker_id(source.worker_id),
+                demand.needed_cpu_millis,
+                demand.needed_memory_mib
             )));
         }
 
@@ -795,14 +799,14 @@ impl DrainOrchestrator {
         let Some(ref instance_id) = source.instance_id else {
             return Err(AutoscalerError::Drain(format!(
                 "worker {} has no cloud instance_id for termination confirmation",
-                source.worker_id
+                format_worker_id(source.worker_id)
             )));
         };
         let conf = driver.confirm_terminated(instance_id)?;
         if !conf.confirmed_terminated {
             return Err(AutoscalerError::Drain(format!(
                 "refusing no-notice recovery for worker {} ({}): cloud state is {:?} (not confirmed terminated)",
-                source.worker_id,
+                format_worker_id(source.worker_id),
                 instance_id.as_str(),
                 conf.state
             )));
@@ -1466,19 +1470,23 @@ mod tests {
     }
 
     #[test]
-    fn bare_runtime_always_terminates_regardless_of_tier() {
-        for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
-            for outcome in [
-                PreemptionOutcome::Move,
-                PreemptionOutcome::Stop,
-                PreemptionOutcome::Terminate,
-            ] {
-                let job = sample_job(JobRuntime::Bare, tier, outcome, true);
-                assert_eq!(
-                    job.effective_outcome(),
+    fn bare_and_vivid_runtimes_always_terminate_regardless_of_tier() {
+        for runtime in [JobRuntime::Bare, JobRuntime::Vivid] {
+            for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
+                for outcome in [
+                    PreemptionOutcome::Move,
+                    PreemptionOutcome::Stop,
                     PreemptionOutcome::Terminate,
-                    "bare job with tier={tier:?} outcome={outcome:?} must always terminate"
-                );
+                ] {
+                    for checkpointable in [true, false] {
+                        let job = sample_job(runtime, tier, outcome, checkpointable);
+                        assert_eq!(
+                            job.effective_outcome(),
+                            PreemptionOutcome::Terminate,
+                            "{runtime:?} job with tier={tier:?} outcome={outcome:?} must always terminate"
+                        );
+                    }
+                }
             }
         }
     }

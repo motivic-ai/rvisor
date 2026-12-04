@@ -211,12 +211,78 @@ impl HttpTransport {
         &self.base_url.raw
     }
 
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
+    fn is_idempotent(method: &str, extra_headers: &[(&str, &str)]) -> bool {
+        matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS")
+            || extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+    }
+
     pub(crate) fn request(
         &self,
         method: &str,
         path_and_query: &str,
         extra_headers: &[(&str, &str)],
         body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        self.request_inner(
+            method,
+            path_and_query,
+            extra_headers,
+            body,
+            Self::is_idempotent(method, extra_headers),
+            self.request_timeout,
+        )
+    }
+
+    pub(crate) fn request_with_idempotency(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        idempotent: bool,
+    ) -> Result<HttpResponse> {
+        self.request_inner(
+            method,
+            path_and_query,
+            extra_headers,
+            body,
+            idempotent,
+            self.request_timeout,
+        )
+    }
+
+    pub(crate) fn request_with_read_timeout(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        read_timeout: Duration,
+    ) -> Result<HttpResponse> {
+        self.request_inner(
+            method,
+            path_and_query,
+            extra_headers,
+            body,
+            Self::is_idempotent(method, extra_headers),
+            read_timeout,
+        )
+    }
+
+    fn request_inner(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        idempotent: bool,
+        read_timeout: Duration,
     ) -> Result<HttpResponse> {
         if path_and_query
             .bytes()
@@ -244,15 +310,11 @@ impl HttpTransport {
             "close"
         };
         let req_bytes = self.build_request_bytes(method, &target, extra_headers, body, connection);
-        let idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS")
-            || extra_headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"));
 
         if self.keep_alive
             && let Some(pooled) = self.take_pooled(!idempotent)
         {
-            match self.exchange(pooled, method, &req_bytes, idempotent) {
+            match self.exchange(pooled, method, &req_bytes, idempotent, read_timeout) {
                 Ok(resp) => return Ok(resp),
                 Err(ExchangeError::RetryableStale) => {
                     // Server closed the idle keep-alive socket before processing this request.
@@ -263,7 +325,7 @@ impl HttpTransport {
         }
 
         let fresh = self.connect_fresh()?;
-        match self.exchange(fresh, method, &req_bytes, false) {
+        match self.exchange(fresh, method, &req_bytes, false, read_timeout) {
             Ok(resp) => Ok(resp),
             Err(ExchangeError::RetryableStale) => Err(Error::Transport(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -444,6 +506,7 @@ impl HttpTransport {
         method: &str,
         req_bytes: &[u8],
         retryable: bool,
+        read_timeout: Duration,
     ) -> std::result::Result<HttpResponse, ExchangeError> {
         if let Err(err) = reader.get_mut().write_all(req_bytes) {
             if retryable && is_stale_socket_err(&err) {
@@ -452,8 +515,19 @@ impl HttpTransport {
             return Err(ExchangeError::Fatal(Error::Transport(err)));
         }
 
+        let restore_timeout = read_timeout != self.request_timeout;
+        if restore_timeout && let Err(err) = reader.get_ref().set_read_timeout(Some(read_timeout)) {
+            return Err(ExchangeError::Fatal(Error::Transport(err)));
+        }
+
         let (resp, can_reuse) = read_http_response(&mut reader, method, retryable)?;
-        if can_reuse {
+        if can_reuse
+            && (!restore_timeout
+                || reader
+                    .get_ref()
+                    .set_read_timeout(Some(self.request_timeout))
+                    .is_ok())
+        {
             self.return_pooled(reader);
         }
         Ok(resp)
@@ -934,8 +1008,66 @@ mod tests {
             assert_eq!(pool.len(), 1);
             assert_eq!(pool[0].get_ref().peek(&mut [0u8; 1]).unwrap(), 0);
         }
-        let resp = transport.request("POST", "/v1/sandboxes/0:1/exec", &[], Some(b"{}"));
+        let resp = transport.request(
+            "POST",
+            "/v1/sandboxes/job-0000000000000001/exec",
+            &[],
+            Some(b"{}"),
+        );
         assert_eq!(resp.unwrap().status, 200);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_with_read_timeout_restores_pooled_socket_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut body_len = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    body_len = v.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; body_len]).unwrap();
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}",
+                )
+                .unwrap();
+        });
+
+        let url = ParsedBaseUrl::parse(&format!("http://{addr}")).unwrap();
+        let connect_timeout = Duration::from_secs(2);
+        let request_timeout = Duration::from_secs(5);
+        let transport =
+            HttpTransport::new(url, None, connect_timeout, request_timeout, true).unwrap();
+        let resp = transport
+            .request_with_read_timeout(
+                "POST",
+                "/v1/sandboxes/job-0000000000000001/exec",
+                &[],
+                Some(b"{}"),
+                Duration::from_secs(120),
+            )
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        {
+            let pool = transport.pool.lock().unwrap();
+            assert_eq!(pool.len(), 1);
+            assert_eq!(
+                pool[0].get_ref().read_timeout().unwrap(),
+                Some(request_timeout)
+            );
+        }
         server.join().unwrap();
     }
 }

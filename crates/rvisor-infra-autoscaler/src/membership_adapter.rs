@@ -26,7 +26,9 @@ use rvisor_infra_membership::{
     DepartureReason, MAX_LEASE_DURATION_MS, MembershipClient, MembershipError, MembershipEvent,
     MembershipNode, RemoteEventStream, WorkerRecord,
 };
-use rvisor_protocol::{BlobId, JobId, LeaseTerm, PlacementEpoch, ShapeClassId, WorkerId};
+use rvisor_protocol::{
+    BlobId, JobId, LeaseTerm, PlacementEpoch, ShapeClassId, WorkerId, format_worker_id,
+};
 
 use crate::cloud::CloudInstanceId;
 use crate::drain::{
@@ -495,7 +497,8 @@ impl<B: DrainBackend> DrainBackend for MembershipDrainBackend<B> {
             .find(|w| w.worker_id == worker_id)
             .ok_or_else(|| {
                 AutoscalerError::Drain(format!(
-                    "cannot apply rebalance cordon: worker {worker_id} not found in membership"
+                    "cannot apply rebalance cordon: worker {} not found in membership",
+                    format_worker_id(worker_id)
                 ))
             })?;
         self.membership.cordon_worker(
@@ -770,12 +773,15 @@ mod tests {
             max_protocol_version: PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: format!("127.0.0.1:{port}"),
+            tunnel_addr: String::new(),
             probe: HostProbe {
                 arch: HostArch::X86_64,
                 cpu_feature_fingerprint: [1; 32],
                 total_memory_mib: 8192,
                 total_cpu_millis: 4000,
                 has_kvm: true,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable,
                 reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
                 gpu_count: 0,
@@ -1062,6 +1068,7 @@ mod tests {
             worker_id: 77,
             identity: "ops-cordoned-spot".into(),
             listen_addr: "127.0.0.1:41077".into(),
+            tunnel_addr: String::new(),
             probe: sample_join_req("ops-cordoned-spot", 41077, true).probe,
             locality: MembershipLocality::new("us-east-1", "us-east-1a", "vpc-1"),
             lease_term: LeaseTerm(4),
@@ -1108,6 +1115,7 @@ mod tests {
             worker_id: 80,
             identity: "gpu-a100".into(),
             listen_addr: "127.0.0.1:41080".into(),
+            tunnel_addr: String::new(),
             probe: probe_a100,
             locality: MembershipLocality::new("us-west-2", "us-west-2a", "vpc-gpu"),
             lease_term: LeaseTerm(1),

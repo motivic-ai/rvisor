@@ -26,7 +26,7 @@ export interface RawSandbox {
   state?: string;
   runtime?: string;
   tenant_id?: number | null;
-  worker_id?: number | null;
+  worker_id?: string | null;
   attempt?: number | null;
   epoch?: number | null;
   control_endpoint?: string | null;
@@ -51,7 +51,7 @@ export interface SandboxesResponse {
 export type SandboxDetail = Record<string, unknown>;
 
 export interface WorkerInfo {
-  worker_id: number;
+  worker_id: string;
   state: string;
   endpoint?: string;
   arch?: string;
@@ -67,7 +67,7 @@ export interface WorkerInfo {
   cpu_millis_available?: number;
   memory_mib_total?: number;
   memory_mib_available?: number;
-  active_sandboxes?: number;
+  active_jobs?: number;
   identity?: string;
 }
 

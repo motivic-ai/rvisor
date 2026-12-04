@@ -1345,7 +1345,16 @@ fn live_x86_64_snapshot_and_end_keeps_the_guest_stopped_through_commit() {
     let mut seen = None;
     let snap = sb
         .snapshot_and_end(&store, options(), &mut |_| {
-            let at_commit = ticks();
+            let settle_deadline = Instant::now() + Duration::from_secs(1);
+            let mut at_commit = ticks();
+            while Instant::now() < settle_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                let next = ticks();
+                if next == at_commit {
+                    break;
+                }
+                at_commit = next;
+            }
             std::thread::sleep(Duration::from_millis(100));
             seen = Some((at_commit, ticks()));
             true
@@ -1828,10 +1837,10 @@ fn live_x86_64_restored_and_cloned_guests_read_effective_job_id() {
     // Resume preserves the captured job_id (7:42), and Clone exposes the new job_id (9:99).
     let clone_job = JobId::new(9, 99);
     for (options, expected_line) in [
-        (RestoreOptions::resume(1), "JOB=7:42\n"),
+        (RestoreOptions::resume(1), "JOB=job-003g00000000001a\n"),
         (
             RestoreOptions::clone_sandbox(1, clone_job, None),
-            "JOB=9:99\n",
+            "JOB=job-004g000000000033\n",
         ),
     ] {
         console.capture.clear();
@@ -2002,5 +2011,637 @@ fn live_x86_64_snapshot_restore_preserves_guest_cpu_and_rejects_incompatible() {
             )
         ),
         "expected cross-arch restore rejection, got {err:?}"
+    );
+}
+
+const SHM_BASE: u64 = 0x2000_0000;
+const SHM_DATA_PAGES: u64 = 15;
+const SHM_PHASE: u64 = SHM_BASE + SHM_DATA_PAGES * (PAGE_SIZE as u64);
+
+/// Wait until the phase word in the shared mapping is at least `phase`.
+fn emit_wait_phase(a: &mut X86Asm, phase: u64) {
+    let (again, done) = (a.new_label(), a.new_label());
+    a.bind_label(again);
+    a.mov_r64_imm64(7, SHM_PHASE);
+    a.emit(&[0x48, 0x8B, 0x07]); // mov rax, [rdi]
+    a.mov_r64_imm64(1, phase);
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x83, done); // jae
+    a.emit_nanosleep_ms(1);
+    a.jmp_rel32(again);
+    a.bind_label(done);
+}
+
+fn emit_verify_shared_anon_pages(a: &mut X86Asm, fail_old: usize, fail_new: usize) {
+    a.emit_verify_pages(0, 3, SALT_V0, fail_old);
+    a.emit_verify_pages(3, 4, SALT_V2, fail_new);
+    a.emit_verify_pages(4, 5, SALT_V0, fail_old);
+    a.emit_verify_pages(5, 6, SALT_V1, fail_new);
+    a.emit_verify_pages(6, SHM_DATA_PAGES, SALT_V0, fail_old);
+}
+
+/// Parent and child share 15 data pages and a phase word, all written by the parent
+/// before `fork`. The host advances the phase with SIGUSR1 to the parent, whose handler
+/// increments the word. Before phase 1 the child writes page 3. After phase 1 the child
+/// rewrites page 3 and the parent writes page 5; after phase 2 both verify every page.
+fn build_shared_anon_fork_delta_guest_elf() -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let [child_lbl, h_usr1, restorer] = [(); 3].map(|()| a.new_label());
+    let fails: Vec<usize> = (0..9).map(|_| a.new_label()).collect();
+
+    for (addr, len, flags) in [
+        (SIG_ALT, SIG_ALT_SIZE + 0x2000, 0x32u64), // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+        (SHM_BASE, (SHM_DATA_PAGES + 1) * (PAGE_SIZE as u64), 0x31), // MAP_SHARED | ..
+    ] {
+        a.mov_r64_imm64(0, 9); // SYS_mmap
+        a.mov_r64_imm64(7, addr);
+        a.mov_r64_imm64(6, len);
+        a.mov_r64_imm64(2, 3); // PROT_READ | PROT_WRITE
+        a.mov_r64_imm64(10, flags);
+        a.mov_r64_imm64(8, u64::MAX);
+        a.mov_r64_imm64(9, 0);
+        a.syscall();
+        a.mov_r64_imm64(1, addr);
+        a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        a.jcc_rel32(0x85, fails[0]);
+    }
+    a.mov_r64_imm64(12, SHM_BASE);
+    a.emit_fill_pages(0, SHM_DATA_PAGES, SALT_V0);
+    emit_store_u64(&mut a, SHM_PHASE, 0);
+    emit_sigaction(&mut a, 10, h_usr1, 0, restorer);
+    emit_jump_if_rax_nonzero(&mut a, fails[1]);
+
+    // clone(SIGCHLD, 0, 0, 0, 0)
+    a.mov_r64_imm64(8, 0);
+    emit_syscall4(&mut a, 56, [17, 0, 0, 0]);
+    a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc_rel32(0x88, fails[2]); // js
+    a.jcc_rel32(0x84, child_lbl); // jz
+
+    a.emit(&[0x49, 0x89, 0xC5]); // mov r13, rax
+    a.emit_write_stdout(b"PARENT_P0\n");
+    emit_wait_phase(&mut a, 1);
+    a.emit_fill_pages(5, 6, SALT_V1);
+    a.emit_write_stdout(b"PARENT_P1\n");
+    emit_wait_phase(&mut a, 2);
+    a.emit(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+    a.emit(&[0x31, 0xC0, 0x48, 0x89, 0x04, 0x24]); // xor eax, eax; mov [rsp], rax
+    a.emit(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+    a.emit(&[0x48, 0x89, 0xE6]); // mov rsi, rsp
+    a.emit(&[0x31, 0xD2]); // xor edx, edx
+    a.emit(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+    a.mov_r64_imm64(0, 61); // SYS_wait4
+    a.syscall();
+    a.emit(&[0x4C, 0x39, 0xE8]); // cmp rax, r13
+    a.jcc_rel32(0x85, fails[3]);
+    a.emit(&[0x8B, 0x04, 0x24]); // mov eax, [rsp]
+    a.emit(&[0x85, 0xC0]); // test eax, eax
+    a.jcc_rel32(0x85, fails[4]);
+    a.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+    emit_verify_shared_anon_pages(&mut a, fails[5], fails[6]);
+    a.emit_write_stdout(b"PARENT_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(child_lbl);
+    a.emit_fill_pages(3, 4, SALT_V1);
+    a.emit_write_stdout(b"CHILD_P0\n");
+    emit_wait_phase(&mut a, 1);
+    a.emit_fill_pages(3, 4, SALT_V2);
+    a.emit_write_stdout(b"CHILD_P1\n");
+    emit_wait_phase(&mut a, 2);
+    emit_verify_shared_anon_pages(&mut a, fails[7], fails[8]);
+    a.emit_write_stdout(b"CHILD_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(h_usr1);
+    a.mov_r64_imm64(7, SHM_PHASE);
+    a.emit(&[0xF0, 0x48, 0xFF, 0x07]); // lock inc qword [rdi]
+    a.emit(&[0xC3]); // ret
+
+    a.bind_label(restorer);
+    a.mov_r64_imm64(0, 15); // rt_sigreturn
+    a.syscall();
+
+    for (i, &label) in fails.iter().enumerate() {
+        a.bind_label(label);
+        a.emit_exit_group(10 + i as u64);
+    }
+    a.build_elf64()
+}
+
+#[test]
+fn live_x86_64_shared_anon_fork_live_delta_across_backends() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-shared-anon-fork");
+    let blob_dir = dir.path().join("blobs");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(&blob_dir).expect("open LocalDirStore"));
+
+    let mut backends = vec![PlatformBackend::SeccompTrap, PlatformBackend::Ptrace];
+    if fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+    {
+        backends.push(PlatformBackend::Kvm);
+    }
+
+    // Pages 3 and 5 and the phase word change between the snapshots; the rest stay clean.
+    const CLEAN_SHARED_PAGES: u64 = SHM_DATA_PAGES - 2;
+    let elf = build_shared_anon_fork_delta_guest_elf();
+    let wait_markers = |backend: PlatformBackend, markers: [&str; 2]| {
+        for marker in markers {
+            assert!(
+                console.capture.wait_for(marker, Duration::from_secs(10)),
+                "{backend:?} missing {marker:?}: {:?}",
+                console.capture.text()
+            );
+        }
+    };
+
+    for (b_idx, &backend) in backends.iter().enumerate() {
+        console.capture.clear();
+        let mut orig = RunningSandbox::launch_on_backend(backend, boot_from_elf(elf.clone()))
+            .unwrap_or_else(|e| panic!("launch {backend:?}: {e}"));
+        wait_markers(backend, ["PARENT_P0\n", "CHILD_P0\n"]);
+
+        let _snap1 = orig
+            .snapshot_live(
+                &store,
+                CaptureOptions::durable_full(
+                    JobId::new(91, b_idx as u64 * 10 + 1),
+                    HostArch::X86_64,
+                ),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?} snap1 failed: {e}"));
+
+        // Only now may the guest write: every store below lands on a page the first
+        // snapshot write-protected, in a process that had it writable before.
+        orig.send_signal(10)
+            .unwrap_or_else(|e| panic!("{backend:?} SIGUSR1: {e:?}"));
+        wait_markers(backend, ["PARENT_P1\n", "CHILD_P1\n"]);
+
+        let snap2 = orig
+            .snapshot_live(
+                &store,
+                CaptureOptions::durable_delta(
+                    JobId::new(91, b_idx as u64 * 10 + 2),
+                    HostArch::X86_64,
+                ),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?} snap2 failed: {e}"));
+        assert!(
+            snap2.stats.clean_pages_reused >= CLEAN_SHARED_PAGES,
+            "{backend:?} expected at least {CLEAN_SHARED_PAGES} clean pages reused in snap2, got {:?}",
+            snap2.stats
+        );
+        // Private pages alone satisfy the count above; the untouched shared pages are not read.
+        assert!(
+            snap2.stats.dirty_pages_scanned < CLEAN_SHARED_PAGES,
+            "{backend:?} snap2 scanned the untouched shared pages: {:?}",
+            snap2.stats
+        );
+
+        let _ = orig.send_sigkill();
+        let orig_comp = orig
+            .recv_completion_timeout(Duration::from_secs(5))
+            .expect("orig exit");
+        assert_eq!(orig_comp.live_frames_after_teardown, 0);
+        drop(orig);
+
+        console.capture.clear();
+        let (mut restored, _) = RunningSandbox::restore_on_backend(
+            backend,
+            &store,
+            &snap2.manifest_id,
+            RestoreOptions::resume(1),
+        )
+        .unwrap_or_else(|e| panic!("{backend:?} restore failed: {e}"));
+        restored
+            .send_signal(10)
+            .unwrap_or_else(|e| panic!("{backend:?} SIGUSR1: {e:?}"));
+        let comp = restored
+            .recv_completion_timeout(Duration::from_secs(10))
+            .expect("restored exit");
+        let output = console.capture.text();
+        assert_eq!(
+            comp.result,
+            Ok(TaskExit::GroupExited(0)),
+            "{backend:?} restored guest failed (output={output:?})"
+        );
+        assert!(
+            output.contains("CHILD_OK\n") && output.contains("PARENT_OK\n"),
+            "{backend:?} missing CHILD_OK/PARENT_OK in {output:?}"
+        );
+        assert_eq!(comp.live_frames_after_teardown, 0);
+    }
+}
+
+fn build_unix_listener_guest_elf(sleep_ms: u64) -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let fail_sock = a.new_label();
+    let fail_bind = a.new_label();
+    let fail_listen = a.new_label();
+    let fail_client = a.new_label();
+    let fail_connect = a.new_label();
+    let fail_accept = a.new_label();
+    let fail_io = a.new_label();
+
+    let mut sockaddr = Vec::new();
+    sockaddr.extend_from_slice(&1u16.to_le_bytes()); // AF_UNIX
+    sockaddr.push(0); // abstract namespace leading NUL
+    sockaddr.extend_from_slice(b"rvisor\0live-sock");
+    let addr_len = sockaddr.len() as u64;
+    let addr_off = a.add_rodata_bytes(&sockaddr);
+    let ping_off = a.add_rodata_bytes(b"PING");
+
+    // listener = socket(AF_UNIX=1, SOCK_SEQPACKET=5, 0)
+    a.mov_r64_imm64(0, 41);
+    a.mov_r64_imm64(7, 1);
+    a.mov_r64_imm64(6, 5);
+    a.mov_r64_imm64(2, 0);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_sock);
+    a.emit(&[0x49, 0x89, 0xC4]); // mov r12, rax
+
+    // bind(listener, &sockaddr, addr_len)
+    a.mov_r64_imm64(0, 49);
+    a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.lea_rsi_rodata(addr_off);
+    a.mov_r64_imm64(2, addr_len);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_bind);
+
+    // listen(listener, 4)
+    a.mov_r64_imm64(0, 50);
+    a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.mov_r64_imm64(6, 4);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_listen);
+
+    a.emit_write_stdout(b"READY\n");
+    a.emit_nanosleep_ms(sleep_ms);
+
+    // After restore: client = socket(AF_UNIX=1, SOCK_SEQPACKET=5, 0)
+    a.mov_r64_imm64(0, 41);
+    a.mov_r64_imm64(7, 1);
+    a.mov_r64_imm64(6, 5);
+    a.mov_r64_imm64(2, 0);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_client);
+    a.emit(&[0x49, 0x89, 0xC5]); // mov r13, rax
+
+    // connect(client, &sockaddr, addr_len)
+    a.mov_r64_imm64(0, 42);
+    a.emit(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+    a.lea_rsi_rodata(addr_off);
+    a.mov_r64_imm64(2, addr_len);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_connect);
+
+    // accepted = accept4(listener, NULL, NULL, 0)
+    a.mov_r64_imm64(0, 288);
+    a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.mov_r64_imm64(6, 0);
+    a.mov_r64_imm64(2, 0);
+    a.mov_r64_imm64(10, 0);
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]);
+    a.jcc_rel32(0x88, fail_accept);
+    a.emit(&[0x49, 0x89, 0xC6]); // mov r14, rax
+
+    // write(client, "PING", 4)
+    a.mov_r64_imm64(0, 1);
+    a.emit(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+    a.lea_rsi_rodata(ping_off);
+    a.mov_r64_imm64(2, 4);
+    a.syscall();
+    a.emit(&[0x48, 0x83, 0xF8, 0x04]); // cmp rax, 4
+    a.jcc_rel32(0x85, fail_io);
+
+    // read(accepted, rsp_buf, 4) and verify "PING"
+    a.emit(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+    a.mov_r64_imm64(0, 0);
+    a.emit(&[0x4C, 0x89, 0xF7]); // mov rdi, r14
+    a.emit(&[0x48, 0x89, 0xE6]); // mov rsi, rsp
+    a.mov_r64_imm64(2, 4);
+    a.syscall();
+    a.emit(&[0x48, 0x83, 0xF8, 0x04]); // cmp rax, 4
+    a.jcc_rel32(0x85, fail_io);
+    a.emit(&[0x8B, 0x04, 0x24]); // mov eax, [rsp]
+    a.mov_r64_imm64(2, u32::from_le_bytes(*b"PING") as u64);
+    a.emit(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+    a.jcc_rel32(0x85, fail_io);
+    a.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+
+    a.emit_write_stdout(b"UNIX_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(fail_sock);
+    a.emit_exit_group(11);
+    a.bind_label(fail_bind);
+    a.emit_exit_group(12);
+    a.bind_label(fail_listen);
+    a.emit_exit_group(13);
+    a.bind_label(fail_client);
+    a.emit_exit_group(14);
+    a.bind_label(fail_connect);
+    a.emit_exit_group(15);
+    a.bind_label(fail_accept);
+    a.emit_exit_group(16);
+    a.bind_label(fail_io);
+    a.emit_exit_group(17);
+
+    a.build_elf64()
+}
+
+#[test]
+fn live_snapshot_restore_abstract_unix_listener() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-snap-unix-listener");
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(dir.path()).expect("open store"));
+
+    let elf = build_unix_listener_guest_elf(400);
+    let mut orig = RunningSandbox::launch_native(boot_from_elf(elf)).expect("launch guest");
+
+    if !console.capture.wait_for("READY\n", Duration::from_secs(2)) {
+        let comp = orig.recv_completion_timeout(Duration::from_millis(500));
+        panic!(
+            "guest never emitted READY; console={:?}; comp={comp:?}",
+            console.capture.text()
+        );
+    }
+
+    let snap = orig
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(JobId::new(9, 1), HostArch::X86_64),
+        )
+        .expect("live snapshot with listening abstract Unix socket");
+
+    let _ = orig.send_sigkill();
+    let orig_comp = orig
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("original exits");
+    assert_eq!(orig_comp.live_frames_after_teardown, 0);
+    drop(orig);
+    console.capture.clear();
+
+    let (mut restored, _) =
+        RunningSandbox::restore_native(&store, &snap.manifest_id, RestoreOptions::resume(1))
+            .expect("restore sandbox with listening abstract Unix socket");
+    let comp = restored
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("restored guest exits");
+    assert_eq!(
+        comp.result,
+        Ok(TaskExit::GroupExited(0)),
+        "restored guest failed; console={:?}",
+        console.capture.text()
+    );
+    assert!(
+        console.capture.text().contains("UNIX_OK\n"),
+        "expected UNIX_OK, got {:?}",
+        console.capture.text()
+    );
+    assert_eq!(comp.live_frames_after_teardown, 0);
+}
+
+// ============================================================================
+// Test 9: KVM Delta Snapshot Under Signal Load (#1562)
+// ============================================================================
+
+/// Wait until the qword at `addr` is at least `phase`.
+fn emit_wait_phase_at(a: &mut X86Asm, addr: u64, phase: u64) {
+    let (again, done) = (a.new_label(), a.new_label());
+    a.bind_label(again);
+    a.mov_r64_imm64(7, addr);
+    a.emit(&[0x48, 0x8B, 0x07]); // mov rax, [rdi]
+    a.mov_r64_imm64(1, phase);
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x83, done); // jae
+    a.emit_nanosleep_ms(1);
+    a.jmp_rel32(again);
+    a.bind_label(done);
+}
+
+/// Guest that maps `num_pages` private anonymous pages, writes pass-1 (`SALT_V0`),
+/// waits for host `SIGUSR1`, overwrites all `num_pages` pages with pass-2 (`SALT_V1`),
+/// waits for host `SIGUSR1`, then verifies every 8-byte word matches `SALT_V1`.
+/// Installs a no-op `SIGUSR2` handler so the host can drive concurrent vCPU kicks
+/// during `snap1` and `snap2`.
+fn build_kvm_signal_load_delta_guest_elf(num_pages: u64) -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let [h_usr1, h_usr2, restorer] = [(); 3].map(|()| a.new_label());
+    let fail_ctrl = a.new_label();
+    let fail_sig = a.new_label();
+    let fail_mmap = a.new_label();
+    let fail_mem = a.new_label();
+
+    // Control page at SIG_ALT for phase word (SIG_DATA) and sigaction buffer (SIG_ACT).
+    a.mov_r64_imm64(0, 9); // SYS_mmap
+    a.mov_r64_imm64(7, SIG_ALT);
+    a.mov_r64_imm64(6, SIG_ALT_SIZE + 0x2000);
+    a.mov_r64_imm64(2, 3); // PROT_READ | PROT_WRITE
+    a.mov_r64_imm64(10, 0x32); // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+    a.mov_r64_imm64(8, u64::MAX);
+    a.mov_r64_imm64(9, 0);
+    a.syscall();
+    a.mov_r64_imm64(1, SIG_ALT);
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x85, fail_ctrl);
+
+    emit_store_u64(&mut a, SIG_DATA, 0);
+    emit_sigaction(&mut a, 10, h_usr1, 0, restorer);
+    emit_jump_if_rax_nonzero(&mut a, fail_sig);
+    emit_sigaction(&mut a, 12, h_usr2, 0, restorer);
+    emit_jump_if_rax_nonzero(&mut a, fail_sig);
+
+    a.emit_mmap_anon_to_r12(num_pages, fail_mmap);
+
+    // Pass 1: fill all pages with SALT_V0, signal ready, wait for phase 1.
+    a.emit_fill_pages(0, num_pages, SALT_V0);
+    a.emit_write_stdout(b"P1_READY\n");
+    emit_wait_phase_at(&mut a, SIG_DATA, 1);
+
+    // Pass 2: overwrite all pages with SALT_V1, signal ready, wait for phase 2.
+    a.emit_fill_pages(0, num_pages, SALT_V1);
+    a.emit_write_stdout(b"P2_READY\n");
+    emit_wait_phase_at(&mut a, SIG_DATA, 2);
+
+    // Final verification after restore of snap2.
+    a.emit_verify_pages(0, num_pages, SALT_V1, fail_mem);
+    a.emit_write_stdout(b"PASS2_VERIFIED_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(h_usr1);
+    a.mov_r64_imm64(7, SIG_DATA);
+    a.emit(&[0xF0, 0x48, 0xFF, 0x07]); // lock inc qword [rdi]
+    a.emit(&[0xC3]); // ret
+
+    a.bind_label(h_usr2);
+    a.emit(&[0xC3]); // ret
+
+    a.bind_label(restorer);
+    a.mov_r64_imm64(0, 15); // rt_sigreturn
+    a.syscall();
+
+    a.bind_label(fail_ctrl);
+    a.emit_exit_group(10);
+    a.bind_label(fail_sig);
+    a.emit_exit_group(11);
+    a.bind_label(fail_mmap);
+    a.emit_exit_group(12);
+    a.bind_label(fail_mem);
+    a.emit_exit_group(20);
+
+    a.build_elf64()
+}
+
+#[test]
+fn live_x86_64_kvm_delta_snapshot_under_signal_load() {
+    use std::sync::atomic::AtomicBool;
+
+    if fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_err()
+    {
+        eprintln!("SKIP live_x86_64_kvm_delta_snapshot_under_signal_load: /dev/kvm unavailable");
+        return;
+    }
+
+    const NUM_PAGES: u64 = 1024; // 4 MiB private anonymous working set
+
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-kvm-delta-sigload");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
+
+    let elf = build_kvm_signal_load_delta_guest_elf(NUM_PAGES);
+    let mut orig = RunningSandbox::launch_on_backend(PlatformBackend::Kvm, boot_from_elf(elf))
+        .expect("launch KVM guest");
+
+    assert!(
+        console
+            .capture
+            .wait_for("P1_READY\n", Duration::from_secs(5)),
+        "KVM guest never reached P1_READY; console={:?}",
+        console.capture.text()
+    );
+
+    let capture_under_signal_load = |sb: &RunningSandbox, opts: CaptureOptions| {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let snapshotter = sb.live_snapshotter();
+        let store_ref = &store;
+        std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let snap_handle = s.spawn(move || {
+                let _stop_guard = StopOnDrop(stop_ref);
+                snapshotter.snapshot_live(store_ref, opts)
+            });
+            let pid = rustix::process::getpid();
+            while !stop.load(Ordering::Relaxed) {
+                // Drive real KVM vCPU SIGUSR1 kicks via guest SIGUSR2 plus host SIGUSR1 load.
+                let _ = sb.send_signal(12);
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::USR1);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            snap_handle.join().expect("snapshot thread panicked")
+        })
+    };
+
+    // Pass 1 full snapshot under concurrent signal load (exercises KVM_RESET_DIRTY_RINGS).
+    let snap1 = capture_under_signal_load(
+        &orig,
+        CaptureOptions::durable_full(JobId::new(1562, 1), HostArch::X86_64),
+    )
+    .expect("KVM snap1 under signal load");
+    assert_eq!(snap1.manifest.mode, SnapshotMode::Full);
+    assert!(
+        snap1.stats.dirty_pages_committed >= NUM_PAGES,
+        "expected >= {NUM_PAGES} pages committed in snap1, got {:?}",
+        snap1.stats
+    );
+
+    // Advance guest to Pass 2: overwrite all 1024 pages with SALT_V1.
+    orig.send_signal(10).expect("SIGUSR1 to advance to pass 2");
+    assert!(
+        console
+            .capture
+            .wait_for("P2_READY\n", Duration::from_secs(5)),
+        "KVM guest never reached P2_READY; console={:?}",
+        console.capture.text()
+    );
+
+    // Pass 2 delta snapshot under concurrent signal load.
+    let snap2 = capture_under_signal_load(
+        &orig,
+        CaptureOptions::durable_delta(JobId::new(1562, 2), HostArch::X86_64),
+    )
+    .expect("KVM snap2 delta under signal load");
+    assert_eq!(snap2.manifest.mode, SnapshotMode::Delta);
+    assert!(
+        snap2.stats.dirty_pages_scanned >= NUM_PAGES,
+        "expected >= {NUM_PAGES} dirty pages scanned in snap2 (all pass-2 overwrites tracked), got {:?}",
+        snap2.stats
+    );
+    assert!(
+        snap2.stats.dirty_pages_committed >= NUM_PAGES,
+        "expected >= {NUM_PAGES} dirty pages committed in snap2, got {:?}",
+        snap2.stats
+    );
+
+    let _ = orig.send_sigkill();
+    let orig_comp = orig
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("original KVM guest exits");
+    assert_eq!(
+        orig_comp.live_frames_after_teardown, 0,
+        "original KVM sandbox leaked frames"
+    );
+    drop(orig);
+    console.capture.clear();
+
+    // Restore snap2 on KVM and verify every single pass-2 page matches SALT_V1.
+    let (mut restored, _) = RunningSandbox::restore_on_backend(
+        PlatformBackend::Kvm,
+        &store,
+        &snap2.manifest_id,
+        RestoreOptions::resume(1),
+    )
+    .expect("restore KVM snap2");
+    restored
+        .send_signal(10)
+        .expect("SIGUSR1 to trigger pass-2 verification");
+    let comp = restored
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("restored KVM guest finishes");
+    let out = console.capture.text();
+    assert_eq!(
+        comp.result,
+        Ok(TaskExit::GroupExited(0)),
+        "restored KVM guest pass-2 verification failed (exit 20 = page mismatch); console={out:?}"
+    );
+    assert!(
+        out.contains("PASS2_VERIFIED_OK\n"),
+        "expected PASS2_VERIFIED_OK, got {out:?}"
+    );
+    assert_eq!(
+        comp.live_frames_after_teardown, 0,
+        "restored KVM sandbox leaked frames"
     );
 }

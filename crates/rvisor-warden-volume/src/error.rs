@@ -106,6 +106,8 @@ pub enum VolumeClientError {
     InvalidArgument(String),
     /// Operation is not supported by the current volume protocol or mount configuration.
     Unsupported(String),
+    /// Local VFS or client mapping state became inconsistent.
+    InconsistentState(String),
     /// Open file handle is unknown or already closed.
     InvalidHandle(OpenHandle),
     /// Transport connection to the volume relay or service was lost.
@@ -161,14 +163,73 @@ impl VolumeClientError {
         )
     }
 
+    /// Returns `true` if a first-attempt `AcquireLease` or `AcquireDirLease` RPC ending in this
+    /// error leaves the outcome unknown (the service may have granted the lease and
+    /// `VolumeSession` will not replay the request with the same sequence number).
+    ///
+    /// `Disconnected` and `StaleSession` return `false` here because `VolumeSession` either
+    /// retries them (and reports the prior disconnect so any non-grant final outcome records a
+    /// possible orphan) or leaves the request in `pending_unacked` so
+    /// `has_held_or_pending_lease()` keeps polling until `reconnect()` replays it.
+    pub(crate) const fn acquire_may_have_been_applied(&self) -> bool {
+        match self {
+            Self::Timeout
+            | Self::UnexpectedResponse(_)
+            | Self::Wire(_)
+            | Self::Ring(_)
+            | Self::BlobIo(_)
+            | Self::NotLeader(_)
+            | Self::InvalidArgument(_) => true,
+            Self::Remote {
+                code:
+                    wire_code::NO_SUCH_VOLUME
+                    | wire_code::VOLUME_ALREADY_EXISTS
+                    | wire_code::QUIESCE_PENDING
+                    | wire_code::QUIESCE_IN_PROGRESS
+                    | wire_code::EXTERNAL_STORE,
+                ..
+            } => false,
+            Self::Remote { .. } => true,
+            Self::Disconnected(_)
+            | Self::StaleSession(_)
+            | Self::NoSuchVolume(_)
+            | Self::NotFound(_)
+            | Self::AlreadyExists(_)
+            | Self::NotDir(_)
+            | Self::IsDir(_)
+            | Self::NotEmpty(_)
+            | Self::LoopDetected { .. }
+            | Self::SharedMmapRefused
+            | Self::StalePlacementEpoch { .. }
+            | Self::StaleLeaseEpoch { .. }
+            | Self::ExtentVersionConflict { .. }
+            | Self::LeasePendingRecall { .. }
+            | Self::DirLeasePendingRecall { .. }
+            | Self::LeaseRevoked { .. }
+            | Self::LeaseRequired { .. }
+            | Self::LockContended { .. }
+            | Self::QuotaExceeded(_)
+            | Self::PermissionDenied(_)
+            | Self::Unsupported(_)
+            | Self::InvalidHandle(_)
+            | Self::ExternalPinMismatch(_)
+            | Self::InconsistentState(_) => false,
+        }
+    }
+
     /// Convert a structured wire error code + message from the remote service into a typed
     /// [`VolumeClientError`].
     pub fn from_wire_error(err: WireVolumeError) -> Self {
         match err.code {
-            wire_code::NO_SUCH_VOLUME => Self::Remote {
-                code: err.code,
-                message: err.message,
-            },
+            wire_code::NO_SUCH_VOLUME => {
+                let vol_id = err
+                    .message
+                    .rsplit(|c: char| !c.is_ascii_digit())
+                    .find(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<VolumeId>().ok())
+                    .unwrap_or(0);
+                Self::NoSuchVolume(vol_id)
+            }
             wire_code::NOT_FOUND => Self::NotFound(err.message),
             wire_code::ALREADY_EXISTS => Self::AlreadyExists(err.message),
             wire_code::NOT_DIR => Self::NotDir(0),
@@ -245,7 +306,9 @@ impl VolumeClientError {
             Self::ExternalPinMismatch(_) => wire_code::EXTERNAL_PIN_MISMATCH,
             Self::BlobIo(_) => wire_code::BLOB,
             Self::Wire(_) | Self::UnexpectedResponse(_) => wire_code::WIRE,
-            Self::Disconnected(_) | Self::Timeout | Self::Ring(_) => wire_code::IO,
+            Self::Disconnected(_) | Self::Timeout | Self::Ring(_) | Self::InconsistentState(_) => {
+                wire_code::IO
+            }
             Self::NotLeader(_) => wire_code::NOT_LEADER,
             Self::Remote { code, .. } => *code,
         };
@@ -335,6 +398,7 @@ impl fmt::Display for VolumeClientError {
             Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
+            Self::InconsistentState(msg) => write!(f, "inconsistent state: {msg}"),
             Self::InvalidHandle(h) => write!(f, "invalid or closed open handle {h}"),
             Self::Disconnected(msg) => write!(f, "volume transport disconnected: {msg}"),
             Self::Timeout => f.write_str("volume transport operation timed out"),

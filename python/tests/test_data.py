@@ -1,6 +1,6 @@
-"""Comprehensive unit & loopback integration tests for the RVDT v1 binary Python SDK.
+"""Comprehensive unit & loopback integration tests for the RVDT v2 binary Python SDK.
 
-Runs an exact in-process `RVDT` v1 binary server implementing `rvdt-v1-spec.md` over
+Runs an exact in-process `RVDT` v2 binary server implementing `WIRE_PROTOCOL.md` over
 ephemeral loopback TCP (`127.0.0.1:0`) and Unix domain sockets inside fresh temp dirs.
 Zero JSON, zero external dependencies.
 """
@@ -70,7 +70,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# In-Process Spec-Exact RVDT v1 Binary Server
+# In-Process Spec-Exact RVDT v2 Binary Server
 # ---------------------------------------------------------------------------
 
 
@@ -106,7 +106,9 @@ class _MockQueueState:
     total_enqueued: int = 0
     total_acked: int = 0
     total_redelivered: int = 0
+    total_expired: int = 0
     put_ms: dict[int, int] = field(default_factory=dict)  # seq -> first put time
+    expire_at_ms: dict[int, int] = field(default_factory=dict)  # seq -> absolute expiry ms (0=none)
 
 
 @dataclass
@@ -172,7 +174,7 @@ class _MockObject:
 
 
 class _MockRvdtServer:
-    """In-process binary `RVDT` v1 server speaking `rvdt-v1-spec.md` byte-for-byte."""
+    """In-process binary `RVDT` v2 server speaking `WIRE_PROTOCOL.md` byte-for-byte."""
 
     def __init__(
         self,
@@ -181,10 +183,8 @@ class _MockRvdtServer:
         force_hello_version: int | None = None,
         close_after_first_rpc: bool = False,
         corrupt_next_response: str | None = None,
-        without_queue_stats_v2: bool = False,
     ) -> None:
         self.unix_path = unix_path
-        self.without_queue_stats_v2 = without_queue_stats_v2
         self.force_hello_version = force_hello_version
         self.close_after_first_rpc = close_after_first_rpc
         self.corrupt_next_response = corrupt_next_response
@@ -349,13 +349,26 @@ class _MockRvdtServer:
         conn.sendall(hdr + payload)
 
     def _sweep_queue_locked(self, qs: _MockQueueState, now: int) -> None:
+        live_queued: deque[tuple[int, int, bytes]] = deque()
+        for seq, attempts, raw in qs.queued:
+            exp = qs.expire_at_ms.get(seq, 0)
+            if exp != 0 and exp <= now:
+                qs.total_expired += 1
+            else:
+                live_queued.append((seq, attempts, raw))
+        qs.queued = live_queued
+
         expired = [
             did for did, inf in qs.in_flight.items() if inf.visible_at_ms <= now
         ]
         for did in expired:
             inf = qs.in_flight.pop(did)
-            qs.queued.appendleft((inf.seq, inf.attempts, inf.payload))
-            qs.total_redelivered += 1
+            exp = qs.expire_at_ms.get(inf.seq, 0)
+            if exp != 0 and exp <= now:
+                qs.total_expired += 1
+            else:
+                qs.queued.appendleft((inf.seq, inf.attempts, inf.payload))
+                qs.total_redelivered += 1
 
     def _sweep_lock_locked(self, ls: _MockLockState, now: int) -> None:
         if ls.exclusive is not None and ls.exclusive.expires_at_ms <= now:
@@ -370,8 +383,6 @@ class _MockRvdtServer:
             ls.expired_leases[(old.holder_id, old.fencing_token)] = old.expires_at_ms
 
     def _dispatch(self, opcode: int, flags: int, payload: bytes) -> tuple[int, bytes]:
-        if self.without_queue_stats_v2 and opcode == Opcode.QUEUE_STATS_V2:
-            return self._err_str(StatusCode.INVALID_FRAME, f"unknown opcode 0x{opcode:04x}")
         r = BufReader(payload)
 
         if opcode == Opcode.HELLO:
@@ -690,8 +701,12 @@ class _MockRvdtServer:
                 if obj.kind != ObjectKind.QUEUE:
                     return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
                 qs: _MockQueueState = obj.state
+                max_wait_ms = r.read_u64()
                 count = r.read_u32()
                 items = [r.read_bytes() for _ in range(count)]
+                now = _now_ms()
+                self._sweep_queue_locked(qs, now)
+                exp = 0 if max_wait_ms == 0 else now + max_wait_ms
                 if count == 0:
                     first_seq = qs.next_seq
                     last_seq = qs.next_seq
@@ -701,14 +716,15 @@ class _MockRvdtServer:
                         seq = qs.next_seq
                         qs.next_seq += 1
                         qs.queued.append((seq, 0, raw))
-                        qs.put_ms[seq] = _now_ms()
+                        qs.put_ms[seq] = now
+                        qs.expire_at_ms[seq] = exp
                         qs.total_enqueued += 1
                     last_seq = qs.next_seq - 1
                     self._cond.notify_all()
                 w = BufWriter()
                 w.write_u64(first_seq)
                 w.write_u64(last_seq)
-                w.write_u64(len(qs.queued) + len(qs.in_flight))
+                w.write_u64(len(qs.queued))
                 return int(StatusCode.OK), w.to_bytes()
 
             if opcode == Opcode.QUEUE_GET:
@@ -788,7 +804,7 @@ class _MockRvdtServer:
                 w.write_u32(requeued)
                 return int(StatusCode.OK), w.to_bytes()
 
-            if opcode in (Opcode.QUEUE_STATS, Opcode.QUEUE_STATS_V2):
+            if opcode == Opcode.QUEUE_STATS:
                 if obj.kind != ObjectKind.QUEUE:
                     return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
                 qs = obj.state
@@ -801,11 +817,11 @@ class _MockRvdtServer:
                 w.write_u64(qs.total_acked)
                 w.write_u64(qs.total_redelivered)
                 w.write_u8(1 if qs.single_reader else 0)
-                if opcode == Opcode.QUEUE_STATS_V2:
-                    age = max((now - qs.put_ms[seq] for seq, _, _ in qs.queued), default=None)
-                    w.write_u8(0 if age is None else 1)
-                    if age is not None:
-                        w.write_u64(age)
+                age = max((now - qs.put_ms[seq] for seq, _, _ in qs.queued), default=None)
+                w.write_u8(0 if age is None else 1)
+                if age is not None:
+                    w.write_u64(age)
+                w.write_u64(qs.total_expired)
                 return int(StatusCode.OK), w.to_bytes()
 
             # --- Dict ---
@@ -1112,7 +1128,7 @@ class _MockRvdtServer:
                         w.write_u32(granted.depth)
                         return int(StatusCode.OK), w.to_bytes()
 
-                    if wait_ms == 0:
+                    if wait_ms == 0 or time.monotonic() >= deadline:
                         cur_tok = (
                             ls.exclusive.fencing_token
                             if ls.exclusive is not None
@@ -1129,8 +1145,8 @@ class _MockRvdtServer:
                         w.write_str("lock is held by another holder")
                         return int(StatusCode.LOCK_CONTENDED), w.to_bytes()
 
-                    if time.monotonic() >= deadline or self._stop.is_set():
-                        return self._err_str(StatusCode.TIMEOUT, "timed out waiting for lock")
+                    if self._stop.is_set():
+                        return self._err_str(StatusCode.DRAINING, "server is shutting down")
                     self._cond.wait(timeout=min(0.05, max(0.005, deadline - time.monotonic())))
 
             if opcode == Opcode.LOCK_RELEASE:
@@ -1465,7 +1481,7 @@ class TestRvdtWireAndTransport(unittest.TestCase):
         self.assertEqual(e20_empty.status_code, 20)
 
     def test_hello_version_mismatch_and_frame_corruption_rejected(self) -> None:
-        bad_ver_srv = _MockRvdtServer(force_hello_version=2)
+        bad_ver_srv = _MockRvdtServer(force_hello_version=1)
         try:
             with DataClient(url=bad_ver_srv.addr) as dc:
                 with self.assertRaises(rvisor.TransportError):
@@ -1491,13 +1507,19 @@ class TestRvdtWireAndTransport(unittest.TestCase):
             finally:
                 srv.close()
 
-    def test_queue_stats_against_a_server_without_queue_stats_v2_names_the_old_server(self) -> None:
-        srv = _MockRvdtServer(without_queue_stats_v2=True)
+    def test_queue_put_max_wait_ms_and_total_expired(self) -> None:
+        srv = _MockRvdtServer()
         try:
             with DataClient(url=srv.url) as dc:
-                q = dc.create_or_open_object(ObjectKind.QUEUE, name="old-server")
-                with self.assertRaisesRegex(rvisor.DataError, "older than this client"):
-                    dc.queue_stats(q.object_id)
+                q = dc.create_or_open_object(ObjectKind.QUEUE, name="max-wait-q")
+                dc.queue_put(q.object_id, [b"expiring"], max_wait_ms=25)
+                dc.queue_put(q.object_id, [b"lasting"], max_wait_ms=0)
+                time.sleep(0.05)
+                st = dc.queue_stats(q.object_id)
+                self.assertEqual(st.queued, 1)
+                self.assertEqual(st.total_expired, 1)
+                got = dc.queue_get(q.object_id, "c1", max_items=10)
+                self.assertEqual([m.payload for m in got], [b"lasting"])
         finally:
             srv.close()
 
@@ -1512,7 +1534,7 @@ class TestRvdtWireAndTransport(unittest.TestCase):
                     self.assertGreater(pong.server_time_ms, 0)
                     self.assertIsNotNone(dc.server_info)
                     assert dc.server_info is not None
-                    self.assertEqual(dc.server_info.negotiated_version, 1)
+                    self.assertEqual(dc.server_info.negotiated_version, 2)
                     self.assertEqual(dc.server_info.region_name, "local-test-region")
 
             # ListObjects & CancelStream & Session heartbeat/close.
@@ -1876,6 +1898,209 @@ class TestDataPrimitives(unittest.TestCase):
             s2.release()
         finally:
             s1.delete()
+
+    def test_lock_wait_expiry_status_and_sdk_behavior(self) -> None:
+        # A wait that runs out is status 7 on the wire and LockContendedError, never a
+        # TimeoutError, from DataClient.lock_acquire(wait_ms=) and from acquire(timeout=) alike.
+        def assert_not_acquired(acquire: Any, holder_token: int | None) -> None:
+            with self.assertRaises(rvisor.LockContendedError) as cm:
+                acquire(timeout=0.04)
+            self.assertNotIsInstance(cm.exception, rvisor.TimeoutError)
+            self.assertEqual(cm.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+            self.assertEqual(cm.exception.current_token, holder_token)
+            self.assertGreater(cm.exception.expires_at_ms, 0)
+
+        lk1 = rvisor.Lock("wait-status-lk", ttl=5.0)
+        lk2 = rvisor.Lock("wait-status-lk", ttl=5.0)
+        rl1 = rvisor.RLock("wait-status-rlk", ttl=5.0)
+        rl2 = rvisor.RLock("wait-status-rlk", ttl=5.0)
+        rw = rvisor.RWLock("wait-status-rw", ttl=5.0)
+        try:
+            with lk1:
+                t1 = lk1.fencing_token
+                assert t1 is not None
+                with self.assertRaises(rvisor.LockContendedError) as raw_cm:
+                    lk2._client.lock_acquire(
+                        lk2.object_id,
+                        lk2.holder_id,
+                        LockMode.EXCLUSIVE,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(raw_cm.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(raw_cm.exception.current_token, t1)
+                self.assertGreater(raw_cm.exception.expires_at_ms, 0)
+
+                with self.assertRaises(rvisor.LockContendedError):
+                    lk2.acquire(timeout=0)
+                assert_not_acquired(lk2.acquire, t1)
+                self.assertIsNone(lk2.try_acquire())
+
+            with rl1:
+                rt1 = rl1.fencing_token
+                assert rt1 is not None
+                with self.assertRaises(rvisor.LockContendedError) as r_raw:
+                    rl2._client.lock_acquire(
+                        rl2.object_id,
+                        rl2.holder_id,
+                        LockMode.REENTRANT,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(r_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(r_raw.exception.current_token, rt1)
+                assert_not_acquired(rl2.acquire, rt1)
+
+            with rw.read_lock() as rh:
+                with self.assertRaises(rvisor.LockContendedError) as rw_raw:
+                    rw._client.lock_acquire(
+                        rw.object_id,
+                        "raw-writer",
+                        LockMode.EXCLUSIVE,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(rw_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(rw_raw.exception.current_token, rh.fencing_token)
+                assert_not_acquired(rw.acquire_write, rh.fencing_token)
+                self.assertIsNone(rw.try_acquire_write())
+
+            with rw.write_lock() as wh:
+                with self.assertRaises(rvisor.LockContendedError) as rw_read_raw:
+                    rw._client.lock_acquire(
+                        rw.object_id,
+                        "raw-reader",
+                        LockMode.SHARED,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(rw_read_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(rw_read_raw.exception.current_token, wh.fencing_token)
+                assert_not_acquired(rw.acquire_read, wh.fencing_token)
+                self.assertIsNone(rw.try_acquire_read())
+
+            # Ambiguous status-16 DataTimeoutError (e.g., Raft proposal timeout) must NEVER
+            # be retried by Lock.acquire(timeout=None) or swallowed by try_acquire().
+            calls = 0
+
+            def _raise_proposal_timeout(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                raise rvisor.DataTimeoutError("raft proposal timed out")
+
+            self.assertIs(lk2._client, rw._client)
+            orig_acquire = lk2._client.lock_acquire
+            lk2._client.lock_acquire = _raise_proposal_timeout  # type: ignore[method-assign]
+            try:
+                # The bounded ones first: a loop that retried would then fail here, not hang.
+                attempts: list[Any] = [
+                    lambda: lk2.acquire(timeout=0.5),
+                    lambda: rw.acquire_read(timeout=0.5),
+                    lambda: lk2.acquire(timeout=None),
+                    lk2.try_acquire,
+                    lambda: rw.acquire_write(timeout=None),
+                    rw.try_acquire_read,
+                    rw.try_acquire_write,
+                ]
+                for n, attempt in enumerate(attempts, start=1):
+                    with self.assertRaises(rvisor.DataTimeoutError):
+                        attempt()
+                    self.assertEqual(calls, n)
+
+                # A server that answers LockContended before the wait is over: the caller
+                # still waits out its timeout, without a busy loop.
+                calls = 0
+
+                def _contended_at_once(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal calls
+                    calls += 1
+                    raise rvisor.LockContendedError(7, 0, "held")
+
+                lk2._client.lock_acquire = _contended_at_once  # type: ignore[method-assign]
+                t0 = time.monotonic()
+                with self.assertRaises(rvisor.LockContendedError):
+                    lk2.acquire(timeout=0.03)
+                self.assertGreaterEqual(time.monotonic() - t0, 0.03)
+                self.assertTrue(2 <= calls <= 12, msg=f"calls={calls}")
+            finally:
+                lk2._client.lock_acquire = orig_acquire  # type: ignore[method-assign]
+        finally:
+            lk1.delete()
+            rl1.delete()
+            rw.delete()
+
+    def test_rlock_holder_drains_a_grant_it_has_no_handle_for(self) -> None:
+        # What `Lock.acquire` tells a caller to do after an unknown outcome on an `RLock`:
+        # the grant below stands for one made by a call that raised `DataTimeoutError`.
+        rl = rvisor.RLock("unknown-grant-rlk", ttl=5.0)
+        try:
+            rl._client.lock_acquire(
+                rl.object_id, rl.holder_id, LockMode.REENTRANT, ttl_ms=5_000, wait_ms=0
+            )
+            handle = rl.acquire(timeout=0)
+            self.assertEqual(handle.reentrant_depth, 2)
+            self.assertEqual(handle.release(), 1)
+            with self.assertRaises(rvisor.LockNotHeldError):
+                handle.release()
+            self.assertEqual(rl.release(), 0)
+            other = rvisor.RLock("unknown-grant-rlk", ttl=5.0)
+            with other.acquire(timeout=0):
+                pass
+        finally:
+            rl.delete()
+
+    def test_lock_acquire_wait_stays_within_its_deadline_and_tries_at_least_once(self) -> None:
+        import types
+        from unittest import mock
+
+        import rvisor.data as data_mod
+
+        class _Clock:
+            def __init__(self, jump: float) -> None:
+                self.now, self.jump = 0.0, jump
+
+            def monotonic(self) -> float:
+                now = self.now
+                self.now, self.jump = self.now + self.jump, 0.0
+                return now
+
+            def sleep(self, seconds: float) -> None:
+                assert seconds > 0.0, seconds
+                self.now += seconds
+
+        class _Held:
+            """A held lock: answers after `wait_ms`, or after 1 ms when it does not honour the wait."""
+
+            def __init__(self, clock: _Clock, honours_wait: bool) -> None:
+                self.clock, self.honours_wait = clock, honours_wait
+                self.calls: list[tuple[float, int]] = []
+
+            def lock_acquire(self, *args: Any, wait_ms: int, **kwargs: Any) -> Any:
+                self.calls.append((round(self.clock.now, 6), wait_ms))
+                self.clock.now += wait_ms / 1000.0 if self.honours_wait else 0.001
+                raise rvisor.LockContendedError(7, 0, "held")
+
+        # timeout, how far the clock jumps between setting the deadline and the first attempt,
+        # whether the service honours the wait, and the attempts expected as (start, wait_ms).
+        for timeout, jump, honours_wait, calls in (
+            (0.010, 0.0, False, [(0.0, 10), (0.006, 4)]),
+            (0.010, 1.0, False, [(1.0, 0)]),
+            (60.002, 0.0, True, [(0.0, 60_000)]),
+            (120.0, 0.0, True, [(0.0, 60_000), (60.005, 59_995)]),
+        ):
+            clock = _Clock(jump)
+            client = _Held(clock, honours_wait)
+            fake = types.SimpleNamespace(
+                **{**vars(time), "monotonic": clock.monotonic, "sleep": clock.sleep}
+            )
+            with mock.patch.object(data_mod, "time", fake):
+                with self.assertRaises(rvisor.LockContendedError):
+                    data_mod._acquire_with_timeout(
+                        client, 1, "h", LockMode.EXCLUSIVE, 1_000, timeout  # type: ignore[arg-type]
+                    )
+            self.assertEqual(client.calls, calls, msg=f"timeout={timeout} jump={jump}")
+            if not jump:
+                self.assertLessEqual(clock.now, timeout + 1e-9)
 
     def test_future_sync_asyncio_serialize_pickle_error_and_fanout(self) -> None:
         handle, control = rvisor.Future()
@@ -2616,7 +2841,7 @@ def _pack_rvdt_frame(
 ) -> bytes:
     return HEADER_STRUCT.pack(
         DATA_FRAME_MAGIC,
-        1,
+        DATA_PROTO_VERSION,
         flags,
         opcode,
         status,
@@ -2627,7 +2852,7 @@ def _pack_rvdt_frame(
 
 def _hello_ok_payload() -> bytes:
     w = BufWriter()
-    w.write_u16(1)
+    w.write_u16(DATA_PROTO_VERSION)
     w.write_u32(1)
     w.write_str("drain-test")
     w.write_u64(42)
@@ -2936,10 +3161,10 @@ class TestDataClientDraining(unittest.TestCase):
             srv.close()
 
 
-class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
-    """Issues #616 (QueueStatsV2 oldest_queued_age_ms) and #618 (file:// chardev transport)."""
+class TestQueueStatsAndCharDevTransport(unittest.TestCase):
+    """Issues #616 (QueueStats oldest_queued_age_ms) and #618 (file:// chardev transport)."""
 
-    def test_opt_u64_codec_and_queue_stats_v2_empty_nonempty_and_invalid_wire(self) -> None:
+    def test_opt_u64_codec_and_queue_stats_empty_nonempty_and_invalid_wire(self) -> None:
         # Wire-codec round-trip for opt_u64.
         for val in (None, 0, 42, (1 << 64) - 1):
             w = BufWriter()
@@ -2959,11 +3184,10 @@ class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
         srv = _MockRvdtServer()
         try:
             with DataClient(url=srv.url) as dc:
-                q = rvisor.Queue("stats-v2-q", data_client=dc)
+                q = rvisor.Queue("stats-q", data_client=dc)
                 st_empty = q.stats()
                 self.assertEqual((st_empty.queued, st_empty.in_flight), (0, 0))
                 self.assertIsNone(st_empty.oldest_queued_age_ms)
-                self.assertEqual(dc.queue_stats_v2(q.object_id), st_empty)
 
                 q.put("item-1")
                 st_one = q.stats()
@@ -2973,7 +3197,7 @@ class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
                 self.assertGreaterEqual(st_one.oldest_queued_age_ms, 0)
 
                 time.sleep(0.025)
-                st_aged = dc.queue_stats_v2(q.object_id)
+                st_aged = dc.queue_stats(q.object_id)
                 self.assertIsNotNone(st_aged.oldest_queued_age_ms)
                 assert st_aged.oldest_queued_age_ms is not None
                 self.assertGreaterEqual(st_aged.oldest_queued_age_ms, 15)
@@ -2994,13 +3218,14 @@ class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
         finally:
             srv.close()
 
-        # Corrupt QueueStatsV2 wire payloads (invalid tag / trailing bytes) raise TransportError.
-        for bad_tail in (b"\x02", b"\x00\xff"):
+        # Corrupt QueueStats wire payloads (invalid tag / missing total_expired / trailing bytes)
+        # raise TransportError.
+        for bad_tail in (b"\x02", b"\x00", b"\x00" + b"\x00" * 8 + b"\xff"):
             def handler(conn: socket.socket, _idx: int, tail: bytes = bad_tail) -> None:
                 _, op, sid, _ = _recv_rvdt_frame(conn)
                 conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))
                 _, op2, sid2, _ = _recv_rvdt_frame(conn)
-                self.assertEqual(op2, int(Opcode.QUEUE_STATS_V2))
+                self.assertEqual(op2, int(Opcode.QUEUE_STATS))
                 w = BufWriter()
                 for _ in range(5):
                     w.write_u64(0)
@@ -3013,7 +3238,7 @@ class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
             try:
                 with DataClient(url=raw_srv.url) as dc:
                     with self.assertRaises(rvisor.TransportError):
-                        dc.queue_stats_v2(1)
+                        dc.queue_stats(1)
             finally:
                 raw_srv.close()
 

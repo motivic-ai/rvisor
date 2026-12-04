@@ -14,6 +14,8 @@ pub enum CounterCasPreview {
     Mismatch(i64),
 }
 
+pub(crate) const MAX_PIPELINED_DELTA: i64 = 1 << 36;
+
 struct CounterInner {
     consistency: Consistency,
     region_id: u32,
@@ -190,20 +192,30 @@ impl CounterObject {
     }
 
     /// Returns `true` when the counter is unbounded and far from `i64`/`u64` overflow limits so
-    /// concurrent durable `CounterAdd`s can safely coalesce via the ordered post-fsync apply queue.
+    /// concurrent durable `CounterAdd`s can safely coalesce via the ordered post-sync apply queue.
     pub fn is_safe_to_pipeline_add(&self, delta: i64) -> bool {
+        self.is_safe_to_pipeline_add_with_pending(delta, 0)
+    }
+
+    /// Stronger variant checked under `durable_gate` against the number of in-flight pending
+    /// applies so concurrent pipelined adds (or a racing `CounterSet`) can never overflow `i64`
+    /// or `u64` after commit.
+    pub fn is_safe_to_pipeline_add_with_pending(&self, delta: i64, pending_count: usize) -> bool {
+        if pending_count >= 65_536 {
+            return false;
+        }
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if g.min_val.is_some() || g.max_val.is_some() {
             return false;
         }
         let cur = g.current_value();
-        let half_i64 = i64::MAX / 2;
-        if cur.saturating_abs() > half_i64 || delta.saturating_abs() > half_i64 / 2 {
+        let max_cur = i64::MAX / 4;
+        if cur.saturating_abs() > max_cur || delta.saturating_abs() > MAX_PIPELINED_DELTA {
             return false;
         }
         if g.consistency == Consistency::Regional {
             let (pos, neg) = g.slots.get(&g.region_id).copied().unwrap_or((0, 0));
-            let limit = u64::MAX / 2;
+            let limit = u64::MAX / 4;
             if pos > limit || neg > limit {
                 return false;
             }
@@ -443,7 +455,7 @@ impl FrozenCounter {
         self.estimated_bytes
     }
 
-    /// Encode this frozen counter into the canonical `RVDS` v2 counter body format.
+    /// Encode this frozen counter into the canonical `RVDS` v3 counter body format.
     pub fn encode(self, w: &mut BinWriter) {
         w.write_i64(self.global_value);
         w.write_u32(self.slots.len() as u32);

@@ -8,6 +8,7 @@ Shared-machine isolation:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -21,6 +22,7 @@ import unittest
 
 from rvisor import rvisor
 from rvisor.client import resolve_api_key, resolve_api_url
+from rvisor.ids import format_job_id, parse_job_id
 from rvisor.types import (
     CreateMode,
     ExitReason,
@@ -43,19 +45,17 @@ class _MockControlPlane:
         strict_g1: bool = False,
         api_key: str | None = None,
         plaintext_mode: bool = False,
-        legacy_sandbox_id: bool = False,
         close_after_first: bool = False,
     ) -> None:
         self.strict_g1 = strict_g1
         self.api_key = api_key
         self.plaintext_mode = plaintext_mode
-        self.legacy_sandbox_id = legacy_sandbox_id
         self.close_after_first = close_after_first
 
         self._lock = threading.Lock()
         self._next_seq = 1
         self._next_snap = 1
-        self.snapshots: set[str] = set()
+        self.snapshots: dict[str, str] = {}
         self.sandboxes: dict[str, dict[str, Any]] = {}
         self.sandbox_resources: dict[str, tuple[int, int]] = {}
         self.idempotency: dict[str, str] = {}
@@ -193,12 +193,6 @@ class _MockControlPlane:
                     )
                 return parent.close_after_first and count == 1
 
-            def _sandbox_wire(self, sb: dict[str, Any]) -> dict[str, Any]:
-                out = dict(sb)
-                if parent.legacy_sandbox_id:
-                    out["sandbox_id"] = out.pop("job_id")
-                return out
-
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
                 force_close = self._record("GET", self.path, b"")
@@ -215,7 +209,7 @@ class _MockControlPlane:
 
                 if path == "/v1/sandboxes":
                     with parent._lock:
-                        items = [self._sandbox_wire(s) for s in parent.sandboxes.values()]
+                        items = [dict(s) for s in parent.sandboxes.values()]
                     self._send_json(200, {"sandboxes": items}, force_close=force_close)
                     return
 
@@ -223,7 +217,7 @@ class _MockControlPlane:
                     with parent._lock:
                         active = sum(1 for s in parent.sandboxes.values() if s["state"] == "running")
                     worker: dict[str, Any] = {
-                        "worker_id": 1,
+                        "worker_id": "worker-0000000000001",
                         "state": "ready",
                         "endpoint": "sim://worker-1",
                         "arch": "x86_64",
@@ -236,10 +230,7 @@ class _MockControlPlane:
                         "capacity": 64,
                         "lease_term": 1,
                     }
-                    if parent.legacy_sandbox_id:
-                        worker["active_sandboxes"] = active
-                    else:
-                        worker["active_jobs"] = active
+                    worker["active_jobs"] = active
                     self._send_json(200, {"workers": [worker]}, force_close=force_close)
                     return
 
@@ -254,7 +245,7 @@ class _MockControlPlane:
                             counts[st] += 1
                         else:
                             counts["exited"] += 1
-                        item = self._sandbox_wire(s)
+                        item = dict(s)
                         item["tenant_id"] = 1
                         items.append(item)
                     self._send_json(
@@ -274,15 +265,12 @@ class _MockControlPlane:
 
                 if path.startswith("/v1/frontend/sandboxes/"):
                     jid = path.removeprefix("/v1/frontend/sandboxes/")
-                    if ":" not in jid or "/" in jid:
-                        self._send_json(
-                            400,
-                            {"error": "invalid_job_id", "message": f"invalid job_id {jid!r}"},
-                            force_close=force_close,
-                        )
-                        return
-                    parts = jid.split(":", 1)
-                    if not (parts[0].isascii() and parts[0].isdigit() and parts[1].isascii() and parts[1].isdigit()):
+                    try:
+                        parse_job_id(jid)
+                        bad_jid = False
+                    except ValueError:
+                        bad_jid = True
+                    if bad_jid:
                         self._send_json(
                             400,
                             {"error": "invalid_job_id", "message": f"invalid job_id {jid!r}"},
@@ -299,7 +287,7 @@ class _MockControlPlane:
                             force_close=force_close,
                         )
                         return
-                    item = self._sandbox_wire(sb)
+                    item = dict(sb)
                     item["surface"] = "frontend_readonly_v1"
                     item["tenant_id"] = 1
                     item["cpu_millis"] = cpu_m
@@ -311,7 +299,7 @@ class _MockControlPlane:
                     with parent._lock:
                         active = sum(1 for s in parent.sandboxes.values() if s["state"] == "running")
                     worker = {
-                        "worker_id": 1,
+                        "worker_id": "worker-0000000000001",
                         "state": "ready",
                         "endpoint": "sim://worker-1",
                         "arch": "x86_64",
@@ -321,7 +309,7 @@ class _MockControlPlane:
                         "cpu_millis_available": 4000,
                         "memory_mib_total": 4096,
                         "memory_mib_available": 4096,
-                        "active_sandboxes": active,
+                        "active_jobs": active,
                         "capacity": 64,
                         "lease_term": 1,
                     }
@@ -676,7 +664,7 @@ class _MockControlPlane:
                             lines.append(f"exit_count={sb['exit']['exit_count']}")
                         self._send_text(200, "\n".join(lines) + "\n", force_close=force_close)
                     else:
-                        self._send_json(200, self._sandbox_wire(sb), force_close=force_close)
+                        self._send_json(200, dict(sb), force_close=force_close)
                     return
 
                 self._send_json(404, {"error": "not_found", "message": "unknown path"})
@@ -709,7 +697,7 @@ class _MockControlPlane:
                     with parent._lock:
                         if req_id and req_id in parent.idempotency:
                             existing = parent.sandboxes[parent.idempotency[req_id]]
-                            self._send_json(200, self._sandbox_wire(existing), force_close=force_close)
+                            self._send_json(200, dict(existing), force_close=force_close)
                             return
 
                         if mode == "clone" and not payload.get("manifest_digest"):
@@ -724,26 +712,38 @@ class _MockControlPlane:
                             return
 
                         if mode == "resume":
-                            jid = payload.get("job_id") or payload.get("sandbox_id")
+                            jid = payload.get("job_id")
                             sb = parent.sandboxes.get(jid)
                             if sb is None:
                                 self._send_json(404, {"error": "not_found", "message": "missing resume target"})
+                                return
+                            if sb["state"] != "stopped":
+                                live = sb["state"] == "running"
+                                reason = "already live" if live else f"{sb['state']}, not stopped"
+                                self._send_json(
+                                    409,
+                                    {
+                                        "error": "conflict" if live else "resume_conflict",
+                                        "message": f"job {jid} is {reason}",
+                                    },
+                                    force_close=force_close,
+                                )
                                 return
                             sb["state"] = "running"
                             sb["attempt"] = sb.get("attempt", 1) + 1
                             sb.pop("exit", None)
                             if req_id:
                                 parent.idempotency[req_id] = jid
-                            self._send_json(201, self._sandbox_wire(sb), force_close=force_close)
+                            self._send_json(201, dict(sb), force_close=force_close)
                             return
 
                         seq = parent._next_seq
                         parent._next_seq += 1
-                        jid = f"0:{seq}"
+                        jid = format_job_id(0, seq)
                         sb = {
                             "job_id": jid,
                             "state": "running",
-                            "worker_id": 1,
+                            "worker_id": "worker-0000000000001",
                             "attempt": 1,
                             "epoch": 1,
                             "control_endpoint": f"sim://worker-1/{jid}",
@@ -767,9 +767,9 @@ class _MockControlPlane:
                             parent.idempotency[req_id] = jid
 
                     if parent.plaintext_mode:
-                        self._send_text(201, f"job_id={jid}\nstate=running\nworker_id=1\n", force_close=force_close)
+                        self._send_text(201, f"job_id={jid}\nstate=running\nworker_id=worker-0000000000001\n", force_close=force_close)
                     else:
-                        self._send_json(201, self._sandbox_wire(sb), force_close=force_close)
+                        self._send_json(201, dict(sb), force_close=force_close)
                     return
 
                 if path.startswith("/v1/sandboxes/"):
@@ -798,8 +798,7 @@ class _MockControlPlane:
                                     "exit_count": 1,
                                 }
                                 status = "delivered"
-                        id_key = "sandbox_id" if parent.legacy_sandbox_id else "job_id"
-                        self._send_json(200, {id_key: jid, "status": status}, force_close=force_close)
+                        self._send_json(200, {"job_id": jid, "status": status}, force_close=force_close)
                         return
 
                     if parent.strict_g1 and action in ("exec", "snapshot", "fork"):
@@ -831,14 +830,35 @@ class _MockControlPlane:
                     if action == "snapshot":
                         snap_mode = payload.get("mode", "fork")
                         with parent._lock:
-                            n = parent._next_snap
-                            parent._next_snap += 1
-                            digest = f"{n:064x}"
-                            sb["last_snapshot"] = digest
-                            parent.snapshots.add(digest)
-                            if snap_mode == "stop":
-                                sb["state"] = "stopped"
-                        snap_id = f"snap-{n}"
+                            if sb["state"] == "stopped" and snap_mode == "stop":
+                                digest = sb.get("last_snapshot")
+                                snap_id = parent.snapshots.get(digest)
+                                if snap_id is None:
+                                    self._send_json(
+                                        409,
+                                        {
+                                            "error": "stop_not_recorded",
+                                            "message": f"sandbox {jid} has no recorded stop manifest",
+                                        },
+                                        force_close=force_close,
+                                    )
+                                    return
+                            elif sb["state"] == "running":
+                                n = parent._next_snap
+                                parent._next_snap += 1
+                                digest = f"{n:064x}"
+                                snap_id = f"snap-{n}"
+                                sb["last_snapshot"] = digest
+                                parent.snapshots[digest] = snap_id
+                                if snap_mode == "stop":
+                                    sb["state"] = "stopped"
+                            else:
+                                self._send_json(
+                                    409,
+                                    {"error": "not_running", "message": f"sandbox {jid} is {sb['state']}"},
+                                    force_close=force_close,
+                                )
+                                return
                         self._send_json(
                             200,
                             {
@@ -852,18 +872,25 @@ class _MockControlPlane:
                         return
 
                     if action == "fork":
+                        req_id = payload.get("request_id") or self.headers.get("Idempotency-Key") or ""
                         with parent._lock:
-                            seq = parent._next_seq
-                            parent._next_seq += 1
-                            new_id = f"0:{seq}"
-                            child = dict(sb)
-                            child["job_id"] = new_id
-                            child["state"] = "running"
-                            child.pop("exit", None)
-                            if payload.get("tier"):
-                                child["tier"] = payload["tier"]
-                            parent.sandboxes[new_id] = child
-                        self._send_json(201, self._sandbox_wire(child))
+                            if req_id and req_id in parent.idempotency:
+                                child, status = parent.sandboxes[parent.idempotency[req_id]], 200
+                            else:
+                                seq = parent._next_seq
+                                parent._next_seq += 1
+                                new_id = format_job_id(0, seq)
+                                child = dict(sb)
+                                child["job_id"] = new_id
+                                child["state"] = "running"
+                                child.pop("exit", None)
+                                if payload.get("tier"):
+                                    child["tier"] = payload["tier"]
+                                parent.sandboxes[new_id] = child
+                                if req_id:
+                                    parent.idempotency[req_id] = new_id
+                                status = 201
+                        self._send_json(status, dict(child))
                         return
 
                 if path == "/v1/tenants":
@@ -1294,9 +1321,8 @@ class _MockControlPlane:
                         )
                         return
                     with parent._lock:
-                        existed = digest in parent.snapshots
-                        parent.snapshots.discard(digest)
-                    if not existed:
+                        snapshot_id = parent.snapshots.pop(digest, None)
+                    if snapshot_id is None:
                         self._send_json(
                             404,
                             {
@@ -1364,27 +1390,22 @@ class TestTypesAndConfig(unittest.TestCase):
                     resolve_api_key(None, {"RVISOR_API_KEY_FILE": path})
 
     def test_types_aliases_and_kv_parser(self) -> None:
-        sb = SandboxInfo.from_dict({"sandbox_id": "2:99", "state": "running", "tier": "spot"})
-        self.assertEqual(sb.id, "2:99")
-        self.assertEqual(sb.job_id, "2:99")
-        self.assertEqual(sb.sandbox_id, "2:99")
+        sb = SandboxInfo.from_dict({"job_id": "job-0010000000000033", "state": "running", "tier": "spot"})
+        self.assertEqual(sb.id, "job-0010000000000033")
+        self.assertEqual(sb.job_id, "job-0010000000000033")
         self.assertEqual(sb.tier, JobTier.SPOT)
 
-        w1 = WorkerInfo.from_dict({"worker_id": 1, "state": "ready", "active_jobs": 4})
+        w1 = WorkerInfo.from_dict({"worker_id": "worker-0000000000001", "state": "ready", "active_jobs": 4})
         self.assertEqual(w1.active_jobs, 4)
-        self.assertEqual(w1.active_sandboxes, 4)
         self.assertIsNone(w1.region_id)
         self.assertIsNone(w1.az_id)
         self.assertIsNone(w1.vpc_id)
         self.assertIsNone(w1.cpus)
         self.assertIsNone(w1.mem_mb)
 
-        w2 = WorkerInfo.from_dict({"worker_id": 2, "state": "ready", "active_sandboxes": 3})
-        self.assertEqual(w2.active_jobs, 3)
-
         w3 = WorkerInfo.from_dict(
             {
-                "worker_id": 3,
+                "worker_id": "worker-0000000000003",
                 "state": "ready",
                 "region_id": "us-west-2",
                 "az_id": "us-west-2a",
@@ -1401,7 +1422,7 @@ class TestTypesAndConfig(unittest.TestCase):
 
         w_empty = WorkerInfo.from_dict(
             {
-                "worker_id": 4,
+                "worker_id": "worker-0000000000004",
                 "state": "ready",
                 "region_id": "",
                 "az_id": "",
@@ -1412,10 +1433,10 @@ class TestTypesAndConfig(unittest.TestCase):
         self.assertIsNone(w_empty.az_id)
         self.assertIsNone(w_empty.vpc_id)
 
-        kv = parse_kv_lines("job_id=0:7\nstate=exited\nexit_code=0\nexit_count=1\n")
-        self.assertEqual(kv["job_id"], "0:7")
-        sb_kv = SandboxInfo.from_kv_text("sandbox_id=0:8\nstate=exited\nexit_code=0\nexit_count=1\n")
-        self.assertEqual(sb_kv.job_id, "0:8")
+        kv = parse_kv_lines("job_id=job-0000000000000007\nstate=exited\nexit_code=0\nexit_count=1\n")
+        self.assertEqual(kv["job_id"], "job-0000000000000007")
+        sb_kv = SandboxInfo.from_kv_text("job_id=job-0000000000000008\nstate=exited\nexit_code=0\nexit_count=1\n")
+        self.assertEqual(sb_kv.job_id, "job-0000000000000008")
         self.assertIsNotNone(sb_kv.exit)
         assert sb_kv.exit is not None
         self.assertEqual(sb_kv.exit.exit_code, 0)
@@ -1426,7 +1447,7 @@ class TestTypesAndConfig(unittest.TestCase):
         deadline = 1_700_000_060_000
         sb_batch = SandboxInfo.from_dict(
             {
-                "job_id": "0:9",
+                "job_id": "job-0000000000000009",
                 "state": "pending",
                 "tier": "batch",
                 "batch_start_deadline_unix_ms": deadline,
@@ -1436,7 +1457,7 @@ class TestTypesAndConfig(unittest.TestCase):
         self.assertEqual(sb_batch.batch_start_deadline_unix_ms, deadline)
         self.assertEqual(sb_batch.to_dict()["batch_start_deadline_unix_ms"], deadline)
         sb_batch_kv = SandboxInfo.from_kv_text(
-            f"job_id=0:9\nstate=pending\ntier=batch\nbatch_start_deadline_unix_ms={deadline}\n"
+            f"job_id=job-0000000000000009\nstate=pending\ntier=batch\nbatch_start_deadline_unix_ms={deadline}\n"
         )
         self.assertEqual(sb_batch_kv, sb_batch)
 
@@ -1482,12 +1503,12 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             self.assertTrue(rvisor.health().ok)
             workers = rvisor.workers()
             self.assertEqual(len(workers), 1)
-            self.assertEqual(workers[0].worker_id, 1)
+            self.assertEqual(workers[0].worker_id, "worker-0000000000001")
 
             # Zero-arg Sandbox() construction + context manager cleanup.
             with rvisor.Sandbox() as sb0:
-                self.assertEqual(sb0.id, "0:1")
-                self.assertEqual(sb0.job_id, "0:1")
+                self.assertEqual(sb0.id, "job-0000000000000001")
+                self.assertEqual(sb0.job_id, "job-0000000000000001")
                 self.assertIsNone(sb0.poll())
             exited0 = sb0.wait(timeout=2.0)
             self.assertIsNotNone(exited0.exit)
@@ -1552,19 +1573,101 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             term2 = sb1.terminate()
             self.assertEqual(term2.status, TerminateOutcome.ALREADY_EXITED)
 
-            resumed = rvisor.Sandbox.resume(sb1.id)
-            self.assertEqual(resumed.id, sb1.id)
-            self.assertEqual(resumed.state, "running")
+            # Termination is final for the id: only a stopped sandbox is resumed.
+            with self.assertRaises(rvisor.ApiError) as final:
+                rvisor.Sandbox.resume(sb1.id)
+            self.assertEqual((final.exception.status, final.exception.code), (409, "resume_conflict"))
+            self.assertEqual(sb1.status().state, "exited")
 
             # 404 raises NotFoundError.
             with self.assertRaises(rvisor.NotFoundError) as ctx:
-                rvisor.Sandbox.from_id("0:999999")
+                rvisor.Sandbox.from_id("job-000000000000yghz")
             self.assertEqual(ctx.exception.status, 404)
 
             # All sequential operations reused a single keep-alive TCP connection!
             self.assertEqual(srv.accepted_connections, 1)
         finally:
             srv.close()
+
+    def test_terminated_sandbox_refuses_pause_and_resume(self) -> None:
+        srv = _MockControlPlane()
+        self.addCleanup(srv.close)
+        with rvisor.Client(srv.url) as client, rvisor.Sandbox(client=client) as sb:
+            with self.assertRaises(rvisor.ApiError) as live:
+                sb.resume()
+            self.assertEqual((live.exception.status, live.exception.code), (409, "conflict"))
+            snap = sb.snapshot(mode=SnapshotMode.FORK)
+            sb.terminate()
+            final = sb.status()
+            self.assertEqual((final.state, final.attempt), ("exited", 1))
+            self.assertEqual(final.last_snapshot, snap.manifest_digest)
+            with self.assertRaises(rvisor.ApiError) as pause:
+                sb.pause()
+            self.assertEqual((pause.exception.status, pause.exception.code), (409, "not_running"))
+            self.assertEqual(sb.status(), final)
+            with self.assertRaises(rvisor.ApiError) as resume:
+                sb.resume()
+            self.assertEqual((resume.exception.status, resume.exception.code), (409, "resume_conflict"))
+            self.assertEqual(sb.status(), final)
+            with self.assertRaises(rvisor.ApiError) as fork:
+                sb.snapshot(mode=SnapshotMode.FORK)
+            self.assertEqual((fork.exception.status, fork.exception.code), (409, "not_running"))
+            self.assertEqual(sb.status(), final)
+
+    def test_pause_and_both_resume_forms(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            # No default client points at this server. The bound form must use its handle.
+            with rvisor.Client(srv.url) as client:
+                with rvisor.Sandbox(client=client) as sb:
+                    job_id = sb.id
+                    snap = sb.pause()
+                    self.assertEqual(sb.pause(), snap)
+                    with self.assertRaises(rvisor.ApiError) as fork:
+                        sb.snapshot(mode=SnapshotMode.FORK)
+                    self.assertEqual((fork.exception.status, fork.exception.code), (409, "not_running"))
+                    sb.status()
+                    self.assertEqual(sb.state, "stopped")
+                    self.assertEqual(sb.last_snapshot, snap.manifest_digest)
+                self.assertEqual(client.get_sandbox(job_id).state, "stopped")
+                self.assertIs(sb.resume(manifest_digest=snap, wait_ready=True), sb)
+                self.assertEqual((sb.id, sb.state), (job_id, "running"))
+                sb.pause()
+                # The bound form resumes with its own client and app, and from the last snapshot when none is named.
+                with rvisor.Client(srv.url) as other:
+                    with self.assertRaises(ValueError):
+                        sb.resume(client=other)
+                with self.assertRaises(ValueError):
+                    sb.resume(app=rvisor.App("another"))
+                self.assertEqual(sb.state, "stopped")
+                self.assertIs(sb.resume(), sb)
+                self.assertEqual((sb.id, sb.state), (job_id, "running"))
+                sb.pause()
+                with rvisor.Sandbox.resume(job_id=job_id, client=client) as by_id:
+                    self.assertIsNot(by_id, sb)
+                    self.assertEqual((by_id.id, by_id.state), (job_id, "running"))
+
+                # A state reported in another case still counts as paused when the handle leaves a context.
+                sb._info = dataclasses.replace(by_id.info, state="Stopped")
+                before = len(srv.requests)
+                with sb:
+                    pass
+                self.assertEqual(len(srv.requests), before)
+        finally:
+            srv.close()
+
+    def test_pause_after_stop_manifest_is_deleted(self) -> None:
+        srv = _MockControlPlane()
+        self.addCleanup(srv.close)
+        with rvisor.Client(srv.url) as client, rvisor.Sandbox(client=client) as sb:
+            snap = sb.pause()
+            client.delete_snapshot(snap.manifest_digest)
+            with self.assertRaises(rvisor.ApiError) as pause:
+                sb.pause()
+            self.assertEqual((pause.exception.status, pause.exception.code), (409, "stop_not_recorded"))
+            info = sb.status()
+            self.assertEqual((info.state, info.last_snapshot), ("stopped", snap.manifest_digest))
+            sb.terminate()
 
     def test_batch_tier_within_ms_and_deadline(self) -> None:
         srv = _MockControlPlane()
@@ -1645,8 +1748,8 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         finally:
             srv.close()
 
-    def test_strict_g1_501_and_legacy_plaintext_compatibility(self) -> None:
-        srv_strict = _MockControlPlane(strict_g1=True, legacy_sandbox_id=True)
+    def test_strict_g1_501_and_plaintext_responses(self) -> None:
+        srv_strict = _MockControlPlane(strict_g1=True)
         try:
             os.environ["RVISOR_API_URL"] = srv_strict.url
             rvisor.reset_default_client()
@@ -1667,9 +1770,9 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             with rvisor.connect(srv_kv.url) as client:
                 self.assertTrue(client.health().ok)
                 info = client.create_sandbox()
-                self.assertEqual(info.job_id, "0:1")
-                got = client.get_sandbox("0:1")
-                self.assertEqual(got.job_id, "0:1")
+                self.assertEqual(info.job_id, "job-0000000000000001")
+                got = client.get_sandbox("job-0000000000000001")
+                self.assertEqual(got.job_id, "job-0000000000000001")
         finally:
             srv_kv.close()
 
@@ -1883,7 +1986,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 # 2. Close server-side socket again while idle; non-idempotent POST /exec probes
                 #    and evicts stale socket BEFORE sending, so it succeeds on a fresh socket!
                 close_idle_server_sockets()
-                res = client.exec_sandbox("0:1", ["echo", "ok"])
+                res = client.exec_sandbox("job-0000000000000001", ["echo", "ok"])
                 self.assertTrue(res.ok)
                 self.assertEqual(exec_hits, 1)
 
@@ -1891,7 +1994,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 #    client MUST NOT retry (exec_hits stays 2, NOT 3!).
                 drop_next_exec_after_recv.set()
                 with self.assertRaises(rvisor.TransportError):
-                    client.exec_sandbox("0:1", ["echo", "once"])
+                    client.exec_sandbox("job-0000000000000001", ["echo", "once"])
                 self.assertEqual(exec_hits, 2)
 
                 # 4. Mid-body truncation after response headers MUST NOT retry even on GET!
@@ -1974,7 +2077,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         try:
             with rvisor.connect(srv.url) as client:
                 with self.assertRaises(TypeError):
-                    client.exec_sandbox("0:1", "echo hi")  # type: ignore[arg-type]
+                    client.exec_sandbox("job-0000000000000001", "echo hi")  # type: ignore[arg-type]
                 sb = rvisor.Sandbox(client=client)
                 with self.assertRaises(TypeError):
                     sb.exec(["echo", "hi"], "extra")  # type: ignore[arg-type]
@@ -2228,9 +2331,11 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 fh.write("#!/bin/sh\necho 'simulated bench boom' >&2\nexit 7\n")
             os.chmod(fail_bench, 0o755)
 
+            true_bin = mod.shutil.which("true")
+            self.assertIsNotNone(true_bin)
             with (
                 mock.patch.object(mod, "_find_workspace_binary", side_effect=lambda name, **_: fail_bench if name == "rvisor-bench" else None),
-                mock.patch.object(mod.shutil, "which", side_effect=lambda name: None if name == "runsc" else "/bin/true"),
+                mock.patch.object(mod.shutil, "which", side_effect=lambda name: true_bin if name == "true" else None),
             ):
                 res_fail = mod._collect_runtime_comparison(
                     enabled=True, startup_iters=2, syscall_iters=100, pagefault_pages=8
@@ -2256,7 +2361,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 captured.append(body)
                 resp = json.dumps(
                     {
-                        "job_id": "0:9",
+                        "job_id": "job-0000000000000009",
                         "state": "running",
                         "image": body.get("image"),
                         "spec_digest": "cd" * 32,
@@ -2281,7 +2386,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                     tty=True,
                     wait_ready=True,
                 )
-                self.assertEqual(info.job_id, "0:9")
+                self.assertEqual(info.job_id, "job-0000000000000009")
                 self.assertEqual(info.image, "ubuntu")
                 self.assertEqual(info.spec_digest, "cd" * 32)
                 self.assertEqual(captured[-1]["image"], "ubuntu")
@@ -2290,7 +2395,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                 self.assertIs(captured[-1]["tty"], True)
 
                 sb = rvisor.Sandbox.create(client=client, image="ubuntu", tty=False, wait_ready=True)
-                self.assertEqual(sb.id, "0:9")
+                self.assertEqual(sb.id, "job-0000000000000009")
                 self.assertIs(captured[-1]["tty"], False)
 
                 with self.assertRaises(ValueError):

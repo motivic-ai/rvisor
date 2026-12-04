@@ -13,11 +13,12 @@ pub mod stage_trace;
 mod util;
 mod wal;
 
-pub use error::LogError;
+pub use error::{ExitResultError, LogError};
 pub use log::{
     CURRENT_SHARD_SM_VERSION, CompactionStats, CreateOutcome, DedupEntry, ExitOutcome, JobEntry,
     JobState, LiveJobRoot, PlacementOutcome, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2,
     ShardCapabilities, ShardLog, ShardLogConfig, ShardStateMachineVersion, route_shard,
+    validate_exit_result_for,
 };
 pub use mtls::{
     DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_LOG_TLS_SERVER_NAME, LogMtlsConfig, LogMtlsConnector,
@@ -25,10 +26,13 @@ pub use mtls::{
 };
 pub use server::{
     JobQueryStatus, JobReadyStatus, LogClient, LogServer, MAX_LONG_POLL_WAIT_MS,
-    MAX_POLL_PENDING_BATCH, PendingCreatesBatch, ReadyReport, SharedShardLog,
+    MAX_POLL_PENDING_BATCH, PendingCreatesBatch, ReadyReport, SLOW_WAL_WRITE_BOUND, SharedShardLog,
     handle_control_stream, handle_control_stream_mtls, probe_shard_capabilities,
 };
-pub use util::{FastBuildHasher, FastHasher};
+pub use util::{
+    FastBuildHasher, FastHasher, SLOW_WRITE_LOG_INTERVAL, SlowWriteEmit, SlowWriteGate,
+    SlowWriteSink, SlowWriteTimer, format_slow_log_call_line,
+};
 pub use wal::SyncMode;
 
 /// Shortest `within_ms` the API accepts for a `JobTier::Batch` create (60 s, interim).

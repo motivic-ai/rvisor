@@ -52,6 +52,14 @@ impl SpecStore {
     pub fn image_alias_count(&self) -> usize {
         self.aliases.len()
     }
+
+    pub(crate) fn blob_store(&self) -> &Arc<dyn BlobStore> {
+        &self.store
+    }
+
+    pub(crate) fn resolve_alias(&self, name: &str) -> Option<BlobId> {
+        self.aliases.get(name).copied()
+    }
 }
 
 /// Parse `<name>=<66-hex blob id>` (the value of `--image-alias`).
@@ -63,6 +71,16 @@ pub fn parse_image_alias(raw: &str) -> Result<(&str, BlobId), String> {
         format!("invalid image alias `{raw}`: blob id must be 66 hex digits (tag byte + digest)")
     })?;
     Ok((name, image))
+}
+
+/// Format a [`BlobId`]'s 33-byte wire encoding as 66 lowercase hex digits.
+pub fn format_blob_id_hex(id: &BlobId) -> String {
+    let mut out = String::with_capacity(2 * BlobId::WIRE_LEN);
+    for b in id.to_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// The hex form of a [`BlobId`]'s 33-byte wire encoding, as `rvisor-image` prints it.
@@ -78,7 +96,7 @@ pub fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
     (id.tag.algorithm().is_ok() && !id.is_zero()).then_some(id)
 }
 
-fn looks_like_id(s: &str) -> bool {
+pub(crate) fn looks_like_id(s: &str) -> bool {
     matches!(s.len(), 64 | 66) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -91,11 +109,17 @@ pub(crate) struct InlineSpec {
     pub(crate) tty: bool,
 }
 
-pub(crate) fn parse_argv(val: &JsonValue) -> Result<Vec<String>, String> {
-    let items = val.as_array().ok_or("`argv` must be an array of strings")?;
-    if items.len() > MAX_INLINE_SPEC_STRINGS {
+pub(crate) fn parse_argv_with(
+    val: &JsonValue,
+    field: &str,
+    max_entries: usize,
+) -> Result<Vec<String>, String> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| format!("`{field}` must be an array of strings"))?;
+    if items.len() > max_entries {
         return Err(format!(
-            "`argv` has {} entries, more than {MAX_INLINE_SPEC_STRINGS}",
+            "`{field}` has {} entries, more than {max_entries}",
             items.len()
         ));
     }
@@ -103,14 +127,18 @@ pub(crate) fn parse_argv(val: &JsonValue) -> Result<Vec<String>, String> {
         .iter()
         .map(|v| v.as_str().map(str::to_owned))
         .collect::<Option<Vec<String>>>()
-        .ok_or("`argv` must be an array of strings")?;
+        .ok_or_else(|| format!("`{field}` must be an array of strings"))?;
     if argv.first().is_some_and(String::is_empty) {
-        return Err("`argv[0]` must not be empty".into());
+        return Err(format!("`{field}[0]` must not be empty"));
     }
     if argv.iter().any(|a| a.contains('\0')) {
-        return Err("`argv` must not contain NUL bytes".into());
+        return Err(format!("`{field}` must not contain NUL bytes"));
     }
     Ok(argv)
+}
+
+pub(crate) fn parse_argv(val: &JsonValue) -> Result<Vec<String>, String> {
+    parse_argv_with(val, "argv", MAX_INLINE_SPEC_STRINGS)
 }
 
 /// `env` is an object of string values; the spec gets `KEY=VALUE` in key order.
@@ -155,12 +183,13 @@ pub(crate) struct ComposedSpec {
 }
 
 impl SpecStore {
-    /// `raw_id_allowed` is false for a tenant key: until images have owners, a tenant names
-    /// an image only through an alias.
+    /// `raw_id_allowed` is false for a tenant key: a tenant names an image by alias, or by
+    /// the 66-hex id of an image its own successful build produced (`allow_owned_id`).
     pub(crate) fn compose(
         &self,
         inline: InlineSpec,
         raw_id_allowed: bool,
+        allow_owned_id: impl Fn(BlobId) -> bool,
     ) -> Result<ComposedSpec, ComposeError> {
         let total: usize = inline.argv.iter().chain(&inline.env).map(String::len).sum();
         if total > MAX_INLINE_SPEC_BYTES {
@@ -171,17 +200,21 @@ impl SpecStore {
         let name = inline.image.ok_or_else(|| {
             ComposeError::Invalid("`image` is required with `argv`, `env` or `tty`".into())
         })?;
-        let image = if looks_like_id(&name) && !raw_id_allowed {
-            return Err(ComposeError::Invalid(
-                "a tenant key names `image` by alias; a raw blob id needs the admin key".into(),
-            ));
-        } else if looks_like_id(&name) {
-            parse_blob_id_hex(&name).ok_or_else(|| {
-                ComposeError::Invalid(
-                    "`image` must be a 66-hex blob id (tag byte + digest, the `image_id` rvisor-image prints) or an image alias"
-                        .into(),
-                )
-            })?
+        let image = if looks_like_id(&name) {
+            if raw_id_allowed {
+                parse_blob_id_hex(&name).ok_or_else(|| {
+                    ComposeError::Invalid(
+                        "`image` must be a 66-hex blob id (tag byte + digest, the `image_id` rvisor-image prints) or an image alias"
+                            .into(),
+                    )
+                })?
+            } else if let Some(id) = parse_blob_id_hex(&name).filter(|&id| allow_owned_id(id)) {
+                id
+            } else {
+                return Err(ComposeError::Invalid(
+                    "a tenant key names `image` by alias; a raw blob id needs the admin key".into(),
+                ));
+            }
         } else {
             *self.aliases.get(&name).ok_or(ComposeError::UnknownImage)?
         };
@@ -198,6 +231,7 @@ impl SpecStore {
             argv: inline.argv,
             env: inline.env,
             tty: inline.tty,
+            options: Default::default(),
         }
         .encode()
         .map_err(|e| ComposeError::Invalid(e.to_string()))?;

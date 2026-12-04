@@ -11,11 +11,12 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use rvisor_ring::{RingEndpoint, RingPair};
+use rvisor_protocol::JobId;
+use rvisor_ring::{RingEndpoint, RingPair, SpinPolicy};
 
 use super::error::WardenDataError;
 use super::proto::{
-    BatchSliceIter, DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MIN_WORKER_DATA_PROTO_VERSION,
+    BatchSliceIter, DEFAULT_WARDEN_SPIN_BUDGET, MAX_BATCH_ITEMS, MIN_WORKER_DATA_PROTO_VERSION,
     MSG_KIND_RESPONSE, OP_ERROR, OP_HELLO_ACK, OP_PONG, OP_QUEUE_ACKED, OP_QUEUE_DELIVERIES,
     OP_QUEUE_NACKED, OP_QUEUE_OPENED, OP_QUEUE_PUT_ACK, OP_RING_APPENDED, OP_RING_FETCHED,
     OP_RING_LAGGED, OP_RING_OPENED, OP_RING_SEEKED, OP_UPSTREAM_RELAY_REPLY, QueueDelivery,
@@ -92,10 +93,11 @@ pub struct QueuePutAck {
 /// Shared-memory IPC client connecting a warden sandbox to its local `WorkerDataDaemon`.
 #[derive(Debug)]
 pub struct WardenDataClient {
-    sandbox_id: u64,
+    job_id: JobId,
     endpoint: RingEndpoint,
     negotiated_version: u16,
     hello_done: bool,
+    answer_pending: bool,
     worker_max_msg_len: u32,
     next_req_id: u64,
     timeout: Option<Duration>,
@@ -119,12 +121,12 @@ impl WardenDataClient {
     /// `rvisor_ring::RingPair` transferred over `SCM_RIGHTS`, and negotiate the `RVDR` version.
     pub fn connect_unix(
         socket_path: impl AsRef<Path>,
-        sandbox_id: u64,
+        job_id: JobId,
     ) -> Result<Self, WardenDataError> {
-        Self::connect_unix_with_config(
+        Self::connect_unix_with_spin_policy(
             socket_path,
-            sandbox_id,
-            DEFAULT_WARDEN_SPIN_ITERS,
+            job_id,
+            SpinPolicy::Duration(DEFAULT_WARDEN_SPIN_BUDGET),
             Some(DEFAULT_RPC_TIMEOUT),
         )
     }
@@ -133,42 +135,59 @@ impl WardenDataClient {
     /// RPC timeout.
     pub fn connect_unix_with_config(
         socket_path: impl AsRef<Path>,
-        sandbox_id: u64,
+        job_id: JobId,
         spin_iters: u32,
+        timeout: Option<Duration>,
+    ) -> Result<Self, WardenDataError> {
+        Self::connect_unix_with_spin_policy(
+            socket_path,
+            job_id,
+            SpinPolicy::Iters(spin_iters),
+            timeout,
+        )
+    }
+
+    /// Connect to `WorkerDataDaemon` over Unix socket with an explicit pre-sleep [`SpinPolicy`]
+    /// and RPC timeout.
+    pub fn connect_unix_with_spin_policy(
+        socket_path: impl AsRef<Path>,
+        job_id: JobId,
+        spin_policy: SpinPolicy,
         timeout: Option<Duration>,
     ) -> Result<Self, WardenDataError> {
         let stream = UnixStream::connect(socket_path.as_ref())?;
         let sock_timeout = timeout.map(|d| d.max(Duration::from_micros(1)));
         stream.set_read_timeout(sock_timeout)?;
         stream.set_write_timeout(sock_timeout)?;
-        let endpoint = RingPair::attach_from_peer(&stream, spin_iters)?;
+        let endpoint = RingPair::attach_from_peer(&stream, spin_policy)?;
         let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(None);
         drop(stream);
-        Self::connect_endpoint_with_timeout(endpoint, sandbox_id, timeout)
+        Self::connect_endpoint_with_timeout(endpoint, job_id, timeout)
     }
 
     /// Wrap an already-established [`RingEndpoint`] (e.g. from [`RingPair::create`]) and run the
     /// `Hello` / `HelloAck` handshake.
     pub fn connect_endpoint(
         endpoint: RingEndpoint,
-        sandbox_id: u64,
+        job_id: JobId,
     ) -> Result<Self, WardenDataError> {
-        Self::connect_endpoint_with_timeout(endpoint, sandbox_id, Some(DEFAULT_RPC_TIMEOUT))
+        Self::connect_endpoint_with_timeout(endpoint, job_id, Some(DEFAULT_RPC_TIMEOUT))
     }
 
     /// Wrap an already-established [`RingEndpoint`] with an explicit per-RPC timeout.
     pub fn connect_endpoint_with_timeout(
         endpoint: RingEndpoint,
-        sandbox_id: u64,
+        job_id: JobId,
         timeout: Option<Duration>,
     ) -> Result<Self, WardenDataError> {
         let prealloc = (endpoint.tx().max_msg_len() as usize).min(64 * 1024);
         let mut client = Self {
-            sandbox_id,
+            job_id,
             endpoint,
             negotiated_version: WORKER_DATA_PROTO_VERSION,
             hello_done: false,
+            answer_pending: false,
             worker_max_msg_len: 0,
             next_req_id: 1,
             timeout,
@@ -188,9 +207,28 @@ impl WardenDataClient {
         self.timeout = timeout;
     }
 
-    /// Return this client's sandbox identifier.
-    pub const fn sandbox_id(&self) -> u64 {
-        self.sandbox_id
+    /// Return the active pre-sleep [`SpinPolicy`] on this client's `(tx, rx)` ring halves.
+    pub fn spin_policy(&self) -> (SpinPolicy, SpinPolicy) {
+        (
+            self.endpoint.tx().spin_policy(),
+            self.endpoint.rx().spin_policy(),
+        )
+    }
+
+    /// How many times this client slept in the kernel for a reply.
+    pub fn rx_wake_count(&self) -> u64 {
+        self.endpoint.rx().wake_count()
+    }
+
+    /// Override the pre-sleep [`SpinPolicy`] on both halves of this client's ring endpoint.
+    pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
+        self.endpoint.tx_mut().set_spin_policy(policy);
+        self.endpoint.rx_mut().set_spin_policy(policy);
+    }
+
+    /// Return this client's job identifier.
+    pub const fn job_id(&self) -> JobId {
+        self.job_id
     }
 
     /// Return the negotiated `RVDR` wire protocol version.
@@ -213,7 +251,7 @@ impl WardenDataClient {
                 WireReader::new(&self.rx_buf[20..]).expect_eof()?;
                 Ok(())
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to Ping"
             ))),
@@ -251,7 +289,7 @@ impl WardenDataClient {
                     capacity,
                 })
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to RingCreateOrOpen"
             ))),
@@ -295,7 +333,7 @@ impl WardenDataClient {
                     tail_seq,
                 })
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to RingAppendBatch"
             ))),
@@ -337,6 +375,21 @@ impl WardenDataClient {
         reader_id: u64,
         max_items: u32,
         max_bytes: u32,
+        on_item: F,
+    ) -> Result<RingFetchMeta, WardenDataError>
+    where
+        F: FnMut(u64, &[u8]),
+    {
+        self.ring_fetch_from(ring_id, reader_id, u64::MAX, max_items, max_bytes, on_item)
+    }
+
+    pub(crate) fn ring_fetch_from<F>(
+        &mut self,
+        ring_id: u64,
+        reader_id: u64,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
         mut on_item: F,
     ) -> Result<RingFetchMeta, WardenDataError>
     where
@@ -349,6 +402,7 @@ impl WardenDataClient {
             req_id,
             ring_id,
             reader_id,
+            from_seq,
             max_items,
             max_bytes,
         )?;
@@ -374,8 +428,8 @@ impl WardenDataClient {
                     count,
                 })
             }
-            OP_RING_LAGGED => Err(decode_ring_lagged_body(&self.rx_buf[20..])?),
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_RING_LAGGED => Err(self.refusal(decode_ring_lagged_body(&self.rx_buf[20..]))),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to RingFetch"
             ))),
@@ -413,8 +467,8 @@ impl WardenDataClient {
                     tail_seq,
                 })
             }
-            OP_RING_LAGGED => Err(decode_ring_lagged_body(&self.rx_buf[20..])?),
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_RING_LAGGED => Err(self.refusal(decode_ring_lagged_body(&self.rx_buf[20..]))),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to RingSeek"
             ))),
@@ -448,7 +502,7 @@ impl WardenDataClient {
                 self.queue_names.insert(queue_id, name.to_owned());
                 Ok(QueueHandleInfo { queue_id, depth })
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueueCreateOrOpen"
             ))),
@@ -492,7 +546,7 @@ impl WardenDataClient {
                     depth,
                 })
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueuePutBatch"
             ))),
@@ -564,7 +618,7 @@ impl WardenDataClient {
                 }
                 Ok(items)
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueueGet"
             ))),
@@ -596,7 +650,7 @@ impl WardenDataClient {
                 }
                 Ok(count)
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueueAck"
             ))),
@@ -628,7 +682,7 @@ impl WardenDataClient {
                 }
                 Ok(count)
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueueNack"
             ))),
@@ -636,6 +690,10 @@ impl WardenDataClient {
     }
 
     /// Forward a binary payload to the daemon's configured upstream relay hook for a remote object.
+    ///
+    /// Because the reply must traverse an upstream network round trip (`>= 100 µs`), this
+    /// temporarily disables the RX pre-sleep spin (`SpinPolicy::Iters(0)`) while awaiting the
+    /// reply and restores the client's previous RX spin policy on return.
     pub fn upstream_relay(
         &mut self,
         object_id: u64,
@@ -649,7 +707,11 @@ impl WardenDataClient {
             object_id,
             payload,
         )?;
-        let (op, _ver) = self.exchange(req_id)?;
+        let saved_rx_policy = self.endpoint.rx().spin_policy();
+        self.endpoint.rx_mut().set_spin_policy(SpinPolicy::Iters(0));
+        let exchange_res = self.exchange(req_id);
+        self.endpoint.rx_mut().set_spin_policy(saved_rx_policy);
+        let (op, _ver) = exchange_res?;
         match op {
             OP_UPSTREAM_RELAY_REPLY => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -657,7 +719,7 @@ impl WardenDataClient {
                 r.expect_eof()?;
                 Ok(bytes)
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to UpstreamRelay"
             ))),
@@ -744,7 +806,7 @@ impl WardenDataClient {
             req_id,
             MIN_WORKER_DATA_PROTO_VERSION,
             WORKER_DATA_PROTO_VERSION,
-            self.sandbox_id,
+            self.job_id,
         )?;
         let (op, header_version) = self.exchange(req_id)?;
         match op {
@@ -772,15 +834,28 @@ impl WardenDataClient {
                 self.hello_done = true;
                 Ok(())
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to Hello"
             ))),
         }
     }
 
+    /// After a call returned an error: whether its request reached the ring and the daemon's
+    /// answer to it was not read. The daemon may then have carried the request out.
+    pub fn answer_lost(&self) -> bool {
+        self.answer_pending
+    }
+
+    /// The daemon answered that it refused or failed the request.
+    fn refusal(&mut self, decoded: Result<WardenDataError, WardenDataError>) -> WardenDataError {
+        self.answer_pending = decoded.is_err();
+        decoded.unwrap_or_else(|undecodable| undecodable)
+    }
+
     #[inline]
     fn alloc_req_id(&mut self) -> u64 {
+        self.answer_pending = false;
         let id = self.next_req_id;
         self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
         id
@@ -798,6 +873,7 @@ impl WardenDataClient {
             });
         }
         self.endpoint.send_blocking(&self.tx_buf, self.timeout)?;
+        self.answer_pending = true;
         self.endpoint
             .recv_blocking(&mut self.rx_buf, self.timeout)?;
         let (hdr, _body) = decode_frame_header(&self.rx_buf)?;
@@ -821,7 +897,7 @@ impl WardenDataClient {
                 max: self.negotiated_version,
             });
         }
-        if hdr.req_id != expected_req_id && hdr.op_code != OP_ERROR {
+        if hdr.req_id != expected_req_id {
             return Err(WardenDataError::Protocol(format!(
                 "RVDR req_id mismatch: expected {expected_req_id}, got {}",
                 hdr.req_id

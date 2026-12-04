@@ -97,18 +97,39 @@ def load_api_key(
     return None
 
 
+_JOB_ID_PREFIX = "job-"
+_JOB_ID_TEXT_LEN = 20
+_JOB_ID_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
+_JOB_ID_DECODE = {c: i for i, c in enumerate(_JOB_ID_ALPHABET)}
+
+
+def _format_job_id(shard: int, seq: int) -> str:
+    """Text form of a job id, as `rvisor-protocol` writes it: `job-` and 16 base32 characters."""
+    value = (shard << 64) | seq
+    return _JOB_ID_PREFIX + "".join(
+        _JOB_ID_ALPHABET[(value >> (5 * i)) & 31] for i in range(15, -1, -1)
+    )
+
+
+def _format_worker_id(worker_id: int) -> str:
+    """Text form of a worker id, as `rvisor-protocol` writes it: `worker-` and 13 base32 characters."""
+    return "worker-" + "".join(
+        _JOB_ID_ALPHABET[(worker_id >> (5 * i)) & 31] for i in range(12, -1, -1)
+    )
+
+
 def _parse_job_id(raw: str) -> tuple[int, int] | None:
-    parts = raw.strip().split(":")
-    if len(parts) != 2:
+    """Strict inverse of `_format_job_id`; `None` for anything else, the old colon form included."""
+    data = raw.encode("utf-8")
+    if not raw.startswith(_JOB_ID_PREFIX) or len(data) != _JOB_ID_TEXT_LEN:
         return None
-    try:
-        shard = int(parts[0])
-        seq = int(parts[1])
-    except ValueError:
-        return None
-    if shard < 0 or shard > 65535 or seq < 0:
-        return None
-    return shard, seq
+    value = 0
+    for byte in data[len(_JOB_ID_PREFIX):]:
+        digit = _JOB_ID_DECODE.get(chr(byte))
+        if digit is None:
+            return None
+        value = (value << 5) | digit
+    return value >> 64, value & ((1 << 64) - 1)
 
 
 def _sandbox_summary_state(raw_state: str, exit_reason: str | None) -> str:
@@ -167,7 +188,7 @@ class _SyntheticSandbox:
     ) -> None:
         self.shard = shard
         self.seq = seq
-        self.job_id = f"{shard}:{seq}"
+        self.job_id = _format_job_id(shard, seq)
         self.raw_state = raw_state
         self.runtime = runtime
         self.tenant_id = tenant_id
@@ -200,7 +221,7 @@ class _SyntheticSandbox:
             "runtime": self.runtime,
         }
         if self.worker_id != 0:
-            obj["worker_id"] = self.worker_id
+            obj["worker_id"] = _format_worker_id(self.worker_id)
         if self.attempt != 0:
             obj["attempt"] = self.attempt
         if self.epoch != 0:
@@ -225,7 +246,7 @@ class _SyntheticSandbox:
             "runtime": self.runtime,
         }
         if self.worker_id != 0:
-            obj["worker_id"] = self.worker_id
+            obj["worker_id"] = _format_worker_id(self.worker_id)
         if self.attempt != 0:
             obj["attempt"] = self.attempt
         if self.epoch != 0:
@@ -317,7 +338,7 @@ class SyntheticDataset:
             total_mem_mib = mem_mb
             workers.append(
                 {
-                    "worker_id": wid,
+                    "worker_id": _format_worker_id(wid),
                     "state": "draining" if draining else "ready",
                     "endpoint": f"127.0.0.1:{4100 + wid}",
                     "arch": arch,
@@ -333,7 +354,7 @@ class SyntheticDataset:
                     "cpu_millis_available": total_cpu_millis // 2,
                     "memory_mib_total": total_mem_mib,
                     "memory_mib_available": total_mem_mib // 2,
-                    "active_sandboxes": 0,
+                    "active_jobs": 0,
                 }
             )
         return workers
@@ -560,7 +581,7 @@ class SyntheticDataset:
                 400,
                 _error_json(
                     "invalid_job_id",
-                    f"invalid job_id `{id_str}`: expected `<shard>:<sequence>`",
+                    "invalid job_id: expected `job-` and 16 characters",
                 ),
             )
         with self._lock:
@@ -594,7 +615,7 @@ class SyntheticDataset:
                         assigned += active_total % max(1, n_workers - (1 if n_workers >= 4 else 0))
                 if w["reclaimable"]:
                     reclaimable += 1
-                w["active_sandboxes"] = assigned
+                w["active_jobs"] = assigned
                 used_cpu = min(int(w["cpu_millis_total"]), assigned * 250)
                 used_mem = min(int(w["memory_mib_total"]), assigned * 128)
                 w["cpu_millis_available"] = max(0, int(w["cpu_millis_total"]) - used_cpu)

@@ -31,13 +31,22 @@ RUNSC=${RUNSC:-$(command -v runsc || true)}
 RUNSC_ID=""
 CKPT_TARGET_PID=""
 CKPT_TARGET_PGID=""
+CKPT_TARGET_WAIT_PID=""
 CKPT_TARGET_APP_PID=""
+CKPT_TARGET_TRACED=0
 CKPT_HOLD_FD=""
 RUN_CHILD_PID=""
 RUN_CHILD_PGID=""
 NVENV=()
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+clear_ckpt_target() {
+    CKPT_TARGET_PID=""
+    CKPT_TARGET_PGID=""
+    CKPT_TARGET_APP_PID=""
+    CKPT_TARGET_TRACED=0
+}
 
 close_ckpt_hold() {
     if [ -n "$CKPT_HOLD_FD" ]; then
@@ -56,10 +65,15 @@ signal_ckpt_target() {
 }
 
 ckpt_target_alive() {
+    if [ -n "$CKPT_TARGET_PID" ] && ! kill -0 "$CKPT_TARGET_PID" 2>/dev/null; then
+        CKPT_TARGET_PID=""
+    fi
     if [ -n "$CKPT_TARGET_PGID" ]; then
         kill -0 -- "-$CKPT_TARGET_PGID" 2>/dev/null && return 0
     fi
-    [ -n "$CKPT_TARGET_PID" ] && kill -0 "$CKPT_TARGET_PID" 2>/dev/null
+    [ -n "$CKPT_TARGET_PID" ] && return 0
+    clear_ckpt_target
+    return 1
 }
 
 recover_ckpt_target() {
@@ -71,13 +85,22 @@ recover_ckpt_target() {
         pgid=$(ps -o pgid= -p "$app_pid" 2>/dev/null | tr -d ' ')
         [ "$pgid" = "$CKPT_TARGET_PGID" ] || return 0
     elif [ -n "$CKPT_TARGET_PID" ]; then
-        kill -0 "$CKPT_TARGET_PID" 2>/dev/null || return 0
+        local tppid ppid
+        tppid=$(ps -o ppid= -p "$CKPT_TARGET_PID" 2>/dev/null | tr -d ' ')
+        [ "$tppid" = "${BASHPID:-$$}" ] || return 0
+        if [ "$CKPT_TARGET_TRACED" = 1 ]; then
+            ppid=$(ps -o ppid= -p "$app_pid" 2>/dev/null | tr -d ' ')
+            [ "$ppid" = "$CKPT_TARGET_PID" ] || return 0
+        else
+            [ "$app_pid" = "$CKPT_TARGET_PID" ] || return 0
+        fi
     else
         return 0
     fi
     local state
-    state=$(timeout 10 env "${NVENV[@]}" cuda-checkpoint --get-state --pid "$app_pid" 2>/dev/null | tr '[:upper:]' '[:lower:]')
-    case "$state" in
+    state=$(timeout 10 env "${NVENV[@]}" cuda-checkpoint --get-state --pid "$app_pid" 2>/dev/null) || return 0
+    [ -n "${state//[[:space:]]/}" ] || return 0
+    case "${state,,}" in
         *checkpoint*)
             timeout 30 env "${NVENV[@]}" cuda-checkpoint --action restore --pid "$app_pid" >/dev/null 2>&1 || true
             timeout 30 env "${NVENV[@]}" cuda-checkpoint --action unlock --pid "$app_pid" >/dev/null 2>&1 || true
@@ -88,8 +111,7 @@ recover_ckpt_target() {
         *running*)
             ;;
         *)
-            timeout 30 env "${NVENV[@]}" cuda-checkpoint --action restore --pid "$app_pid" >/dev/null 2>&1 || true
-            timeout 30 env "${NVENV[@]}" cuda-checkpoint --action unlock --pid "$app_pid" >/dev/null 2>&1 || true
+            echo "recover_ckpt_target: unknown state '${state//$'\n'/ }' for pid $app_pid; skipping"
             ;;
     esac
 }
@@ -97,39 +119,40 @@ recover_ckpt_target() {
 stop_ckpt_target() {
     local grace=${1:-0}
     close_ckpt_hold
-    [ -n "$CKPT_TARGET_PID" ] || return 0
-    if [ "$grace" -gt 0 ]; then
-        local i
-        for i in $(seq "$grace"); do
-            ckpt_target_alive || break
-            sleep 1
-        done
-    fi
-    if ckpt_target_alive; then
-        recover_ckpt_target "$CKPT_TARGET_APP_PID"
+    if [ -n "$CKPT_TARGET_PID" ] || [ -n "$CKPT_TARGET_PGID" ]; then
         if [ "$grace" -gt 0 ]; then
             local i
-            for i in $(seq 5); do
+            for i in $(seq "$grace"); do
                 ckpt_target_alive || break
-                sleep 0.2
+                sleep 1
             done
         fi
-    fi
-    if ckpt_target_alive; then
-        signal_ckpt_target TERM
-        local i
-        for i in $(seq 10); do
-            ckpt_target_alive || break
-            sleep 0.1
-        done
         if ckpt_target_alive; then
-            signal_ckpt_target KILL
+            recover_ckpt_target "$CKPT_TARGET_APP_PID"
+            if [ "$grace" -gt 0 ]; then
+                local i
+                for i in $(seq 5); do
+                    ckpt_target_alive || break
+                    sleep 0.2
+                done
+            fi
         fi
+        if ckpt_target_alive; then
+            signal_ckpt_target TERM
+            local i
+            for i in $(seq 10); do
+                ckpt_target_alive || break
+                sleep 0.1
+            done
+            if ckpt_target_alive; then
+                signal_ckpt_target KILL
+            fi
+        fi
+        clear_ckpt_target
     fi
-    local tpid=$CKPT_TARGET_PID
-    CKPT_TARGET_PID=""
-    CKPT_TARGET_PGID=""
-    CKPT_TARGET_APP_PID=""
+    local tpid=$CKPT_TARGET_WAIT_PID
+    CKPT_TARGET_WAIT_PID=""
+    [ -n "$tpid" ] || return 0
     wait "$tpid" 2>/dev/null
 }
 
@@ -153,7 +176,7 @@ cleanup() {
         RUN_CHILD_PID=""
         RUN_CHILD_PGID=""
     fi
-    if [ -n "$CKPT_TARGET_PID" ]; then
+    if [ -n "$CKPT_TARGET_PID" ] || [ -n "$CKPT_TARGET_PGID" ]; then
         stop_ckpt_target 0 || true
     fi
     if [ -d "$WORK/runsc" ]; then
@@ -219,8 +242,19 @@ run() {
         RUN_CHILD_PGID=""
     fi
     RUN_CHILD_PID=$cmd_pid
-    wait "$cmd_pid"
-    rc=$?
+    if [ -n "$CKPT_TARGET_PID" ] || [ -n "$CKPT_TARGET_PGID" ]; then
+        while kill -0 "$cmd_pid" 2>/dev/null; do
+            ckpt_target_alive || break
+            sleep 0.2 &
+            wait $!
+        done
+        wait "$cmd_pid"
+        rc=$?
+        ckpt_target_alive || true
+    else
+        wait "$cmd_pid"
+        rc=$?
+    fi
     RUN_CHILD_PID=""
     RUN_CHILD_PGID=""
     t1=$(date +%s%N)
@@ -231,8 +265,10 @@ run() {
 }
 
 STRACE_ARGS=(-f -y -qq -e trace=ioctl)
+STRACE_KILL_ON_EXIT=0
 if have strace && strace --help 2>&1 | grep -q -- '--kill-on-exit'; then
     STRACE_ARGS+=(--kill-on-exit)
+    STRACE_KILL_ON_EXIT=1
 fi
 
 section "native_gpu_trace.sh"
@@ -391,8 +427,18 @@ record_checkpoint() {
     mkfifo "$fifo" || return 1
     local tcmd=(env "${NVENV[@]}" ${ptx:+"CKPT_PTX=$ptx"} "NVTRACE_OUT=$trace"
         "LD_PRELOAD=$WORK/libnvtrace.so" "$WORK/ckpt" hold 64)
-    have strace && tcmd=(strace "${STRACE_ARGS[@]}" -o "$strace_out" "${tcmd[@]}")
+    local strace_skip=""
+    CKPT_TARGET_TRACED=0
+    if have strace; then
+        if have setsid || [ "$STRACE_KILL_ON_EXIT" = 1 ]; then
+            tcmd=(strace "${STRACE_ARGS[@]}" -o "$strace_out" "${tcmd[@]}")
+            CKPT_TARGET_TRACED=1
+        else
+            strace_skip="skipped (setsid absent and strace lacks --kill-on-exit)"
+        fi
+    fi
     printf -- '--- record ckpt-target\n'
+    [ -n "$strace_skip" ] && echo "ckpt-target: strace $strace_skip"
     t0=$(date +%s%N)
     if have setsid; then
         setsid "${tcmd[@]}" <"$fifo" >"$out" 2>&1 &
@@ -403,10 +449,11 @@ record_checkpoint() {
         CKPT_TARGET_PID=$!
         CKPT_TARGET_PGID=""
     fi
+    CKPT_TARGET_WAIT_PID=$CKPT_TARGET_PID
     exec {CKPT_HOLD_FD}>"$fifo"
     for _ in $(seq "$ready_secs"); do
         line=$(grep -m1 '^READY ' "$out" 2>/dev/null) && break
-        kill -0 "$CKPT_TARGET_PID" 2>/dev/null || break
+        ckpt_target_alive || break
         sleep 1
     done
     local caller_ok=0 caller_rc=0 caller_state="" failed_action="" target_note=""
@@ -443,7 +490,7 @@ record_checkpoint() {
             (printf 'verify\n' >&"$CKPT_HOLD_FD") 2>/dev/null || true
             for _ in $(seq 60); do
                 grep -q '^VERIFY ' "$out" 2>/dev/null && break
-                kill -0 "$CKPT_TARGET_PID" 2>/dev/null || break
+                ckpt_target_alive || break
                 sleep 1
             done
         fi
@@ -467,6 +514,8 @@ record_checkpoint() {
         sa=$(grep -c -E '(^| )ioctl\(' "$strace_out")
         sn=$(grep -c -E "(^| )ioctl\([0-9]+<(${STRACE_PATHS:-/dev/nvidia})" "$strace_out")
         echo "cross-check ckpt-target: recorder ioctls=$n; strace ioctls on the recorded nodes=$sn (all ioctls=$sa); missed by the recorder=$((sn - n))"
+    elif [ -n "$strace_skip" ]; then
+        echo "cross-check ckpt-target: recorder ioctls=$n; strace $strace_skip"
     else
         echo "cross-check ckpt-target: recorder ioctls=$n; strace absent"
     fi
@@ -479,6 +528,214 @@ record_checkpoint() {
     fi
 }
 
+selftest_ckpt_fallback() {
+    (
+        set +e
+        local st="$WORK/selftest-ckpt"
+        local st_pids=()
+        cleanup_st() {
+            local p
+            for p in ${st_pids[@]+"${st_pids[@]}"}; do
+                kill -KILL "$p" 2>/dev/null || true
+                wait "$p" 2>/dev/null || true
+            done
+            rm -rf "$st"
+        }
+        trap cleanup_st EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+
+        mkdir -p "$st/bin" "$st/work" "$st/traces" || return 1
+        local u p
+        for u in date rm mkfifo env grep seq sleep cat wc stat sha256sum cut timeout tr ps sh; do
+            p=$(command -v "$u" 2>/dev/null) || { echo "self-test ckpt: missing $u"; return 1; }
+            ln -s "$p" "$st/bin/$u"
+        done
+        cat > "$st/bin/strace" <<'STUB'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -f|-y|-qq) shift ;;
+        -e) shift 2 ;;
+        -o) out=$2; shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+case "$out" in
+    *ckpt-target.strace) echo "$out" >> "$ST_DIR/target-strace.called" ;;
+esac
+[ -n "$out" ] && : > "$out"
+exec "$@"
+STUB
+        cat > "$st/bin/cuda-checkpoint" <<'STUB'
+#!/bin/sh
+echo "$*" >> "$ST_DIR/cuda-checkpoint.log"
+[ -n "${NVTRACE_OUT:-}" ] && printf 'I 0 0 0 /dev/nvidiactl 0xc020462a 0 0\n' >> "$NVTRACE_OUT"
+case "$*" in
+    *--get-state*)
+        [ "${ST_CKPT_STATE_RC:-0}" = 0 ] || exit "$ST_CKPT_STATE_RC"
+        printf '%s\n' "${ST_CKPT_STATE-locked}"
+        ;;
+esac
+exit 0
+STUB
+        cat > "$st/work/ckpt" <<'STUB'
+#!/bin/sh
+if [ "${ST_CKPT_MODE:-ok}" = "hang" ]; then
+    echo "$$" > "$ST_DIR/hang.pid"
+    exec sleep 10
+fi
+[ -n "${NVTRACE_OUT:-}" ] && printf 'I 0 0 0 /dev/nvidiactl 0xc020462a 0 0\n' >> "$NVTRACE_OUT"
+echo "READY pid=$$"
+read -r _ || true
+echo "VERIFY ok"
+exit 0
+STUB
+        chmod +x "$st/bin/strace" "$st/bin/cuda-checkpoint" "$st/work/ckpt"
+        ln -s "$WORK/libnvtrace.so" "$st/work/libnvtrace.so"
+
+        local orig_path=$PATH
+        export ST_DIR="$st"
+        WORK="$st/work"
+        TRACE_DIR="$st/traces"
+        NVENV=()
+        LABELS=()
+        SUMMARY=()
+        PATH="$st/bin"
+        STRACE_ARGS=(-f -y -qq -e trace=ioctl)
+        STRACE_KILL_ON_EXIT=0
+
+        ST_CKPT_MODE=ok record_checkpoint > "$st/case1.out" 2>&1 || {
+            cat "$st/case1.out"
+            echo "self-test ckpt: fallback record_checkpoint failed"
+            return 1
+        }
+        if [ -e "$st/target-strace.called" ] || [ -e "$TRACE_DIR/ckpt-target.strace" ]; then
+            echo "self-test ckpt: strace ran on ckpt-target without setsid or --kill-on-exit"
+            return 1
+        fi
+        if ! grep -q 'strace skipped (setsid absent and strace lacks --kill-on-exit)' "$st/case1.out"; then
+            cat "$st/case1.out"
+            echo "self-test ckpt: output did not state why strace was skipped"
+            return 1
+        fi
+
+        rm -f "$st/hang.pid" "$st/target-strace.called"
+        ST_CKPT_MODE=hang CKPT_READY_TIMEOUT_S=2 record_checkpoint > "$st/case2.out" 2>&1 || true
+        if [ -e "$st/target-strace.called" ]; then
+            echo "self-test ckpt: strace ran on hanging fallback target"
+            return 1
+        fi
+        local hpid
+        hpid=$(cat "$st/hang.pid" 2>/dev/null || true)
+        if [ -z "$hpid" ]; then
+            echo "self-test ckpt: hanging stub did not record its pid"
+            return 1
+        fi
+        if kill -0 "$hpid" 2>/dev/null; then
+            st_pids+=("$hpid")
+            echo "self-test ckpt: hanging target pid $hpid survived stop_ckpt_target"
+            return 1
+        fi
+        if ! grep -q -E '^--- record ckpt-target: exit=(137|143) \(no READY\)' "$st/case2.out"; then
+            cat "$st/case2.out"
+            echo "self-test ckpt: hanging target was not killed by signal"
+            return 1
+        fi
+
+        rm -f "$st/cuda-checkpoint.log" "$st/child.pid"
+        sh -c 'sleep 30 & echo $! > "$1"; wait' _ "$st/child.pid" &
+        local tracer_pid=$!
+        st_pids+=("$tracer_pid")
+        sleep 30 &
+        local other_pid=$!
+        st_pids+=("$other_pid")
+        local child_pid="" i
+        for i in $(seq 20); do
+            child_pid=$(cat "$st/child.pid" 2>/dev/null || true)
+            [ -n "$child_pid" ] && break
+            sleep 0.1
+        done
+        [ -n "$child_pid" ] && st_pids+=("$child_pid") || { echo "self-test ckpt: no tracer child pid"; return 1; }
+        CKPT_TARGET_PID=$tracer_pid
+        CKPT_TARGET_PGID=""
+        CKPT_TARGET_TRACED=1
+        recover_ckpt_target "$other_pid"
+        [ ! -s "$st/cuda-checkpoint.log" ] || { echo "self-test ckpt: recover_ckpt_target acted on non-child pid"; return 1; }
+        recover_ckpt_target "$child_pid"
+        grep -q -- "--pid $child_pid" "$st/cuda-checkpoint.log" 2>/dev/null || {
+            echo "self-test ckpt: recover_ckpt_target did not act on tracer child pid"
+            return 1
+        }
+        rm -f "$st/cuda-checkpoint.log"
+        CKPT_TARGET_PID=$other_pid
+        CKPT_TARGET_TRACED=0
+        recover_ckpt_target "$tracer_pid"
+        [ ! -s "$st/cuda-checkpoint.log" ] || { echo "self-test ckpt: untraced recover_ckpt_target acted on mismatched pid"; return 1; }
+        recover_ckpt_target "$other_pid"
+        grep -q -- "--pid $other_pid" "$st/cuda-checkpoint.log" 2>/dev/null || {
+            echo "self-test ckpt: untraced recover_ckpt_target did not act on target pid"
+            return 1
+        }
+        rm -f "$st/cuda-checkpoint.log"
+        CKPT_TARGET_PID=$child_pid
+        recover_ckpt_target "$child_pid"
+        [ ! -s "$st/cuda-checkpoint.log" ] || { echo "self-test ckpt: recover_ckpt_target acted on non-child target pid"; return 1; }
+        CKPT_TARGET_PID=$other_pid
+        ST_CKPT_STATE_RC=1 recover_ckpt_target "$other_pid"
+        ST_CKPT_STATE="" recover_ckpt_target "$other_pid"
+        ST_CKPT_STATE="bogus" recover_ckpt_target "$other_pid" > "$st/unk.out"
+        if grep -q -- '--action' "$st/cuda-checkpoint.log" 2>/dev/null || ! grep -q 'bogus' "$st/unk.out"; then
+            echo "self-test ckpt: recover_ckpt_target acted on failed/empty/unknown state"
+            return 1
+        fi
+        kill -KILL "$child_pid" "$tracer_pid" "$other_pid" 2>/dev/null || true
+        wait "$tracer_pid" "$other_pid" 2>/dev/null || true
+        clear_ckpt_target
+
+        PATH="$orig_path"
+        eval "orig_$(declare -f clear_ckpt_target)"
+        clear_ckpt_target() {
+            orig_clear_ckpt_target
+            [ -z "$CKPT_TARGET_PID" ] && [ -z "$CKPT_TARGET_PGID" ] && : > "$st/cleared"
+        }
+        local mode rrc trc
+        for mode in setsid plain; do
+            [ "$mode" = setsid ] && ! have setsid && continue
+            rm -f "$st/cleared"
+            if [ "$mode" = setsid ]; then
+                setsid sh -c 'sleep 0.2; exit 7' &
+                CKPT_TARGET_PID=$!
+                CKPT_TARGET_PGID=$CKPT_TARGET_PID
+            else
+                sh -c 'sleep 0.2; exit 7' &
+                CKPT_TARGET_PID=$!
+                CKPT_TARGET_PGID=""
+            fi
+            CKPT_TARGET_WAIT_PID=$CKPT_TARGET_PID
+            run "selftest early-exit ($mode)" 10 sh -c '
+                for _ in $(seq 20); do [ -e "$1" ] && exit 42; sleep 0.1; done
+                exit 1
+            ' _ "$st/cleared" > /dev/null
+            rrc=$?
+            if [ "$rrc" -ne 42 ] || [ -n "$CKPT_TARGET_PID" ] || [ -n "$CKPT_TARGET_PGID" ]; then
+                stop_ckpt_target 0 || true
+                echo "self-test ckpt: $mode target not cleared during run (rc=$rrc)"
+                return 1
+            fi
+            stop_ckpt_target 0
+            trc=$?
+            if [ "$trc" -ne 7 ]; then
+                echo "self-test ckpt: $mode stop_ckpt_target returned $trc instead of 7"
+                return 1
+            fi
+        done
+        echo "self-test ckpt-target fallback: PASS"
+    )
+}
+
 section "record"
 ALIASES=()
 if [ "$SELF_TEST" = 1 ]; then
@@ -486,6 +743,7 @@ if [ "$SELF_TEST" = 1 ]; then
         run "extract_gvisor_nvproxy --self-test" 30 \
             python3 "$TOOLS/native_gpu_trace/extract_gvisor_nvproxy.py" --self-test || STATUS=1
     fi
+    selftest_ckpt_fallback || STATUS=1
     # Stand-in devices: every ioctl fails, and the recorder must still log each one.
     export NVTRACE_PATHS=/dev/null:/dev/zero:/dev/full
     STRACE_PATHS='/dev/null|/dev/zero|/dev/full'

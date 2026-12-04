@@ -842,6 +842,7 @@ mod linux_e2e {
                     region_id,
                     epoch: PlacementEpoch(1),
                     tenant_id,
+                    environment_id: 0,
                     network_id,
                     mesh_ids: MeshSet::EMPTY,
                 });
@@ -1179,6 +1180,7 @@ mod linux_e2e {
                     region_id,
                     epoch: PlacementEpoch(1),
                     tenant_id,
+                    environment_id: 0,
                     network_id,
                     mesh_ids: MeshSet::EMPTY,
                 });
@@ -1263,6 +1265,7 @@ mod linux_e2e {
                     job_a,
                     PlacementEpoch(2),
                     network_id,
+                    0,
                     MeshSet::EMPTY,
                     Some(sw_a.local_tunnel_addr()),
                 )
@@ -1321,6 +1324,7 @@ mod linux_e2e {
                     region_id,
                     epoch: PlacementEpoch(2),
                     tenant_id,
+                    environment_id: 0,
                     network_id,
                     mesh_ids: MeshSet::EMPTY,
                 });

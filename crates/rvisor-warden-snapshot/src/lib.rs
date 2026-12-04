@@ -54,7 +54,7 @@ pub use manifest::{
     MAX_TABLE_IMAGE_SLICES, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc, RVIM_FS_KIND,
     SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest,
     SnapshotMode, SnapshotParts, TABLE_IMAGE_INDEX_MAGIC, TABLE_IMAGE_INDEX_VERSION,
-    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
+    TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc, VolumeMountManifestEntry,
 };
 pub use migration::{
     CommitEpochGuard, DirtySource, GuestPageRange, InMemoryMigrationTransport,

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end integration tests for polling real `rvisor-infra-data` `QueueStatsV2`
+//! End-to-end integration tests for polling real `rvisor-infra-data` `QueueStats`
 //! into [`PoolLoad::Function`], [`PoolSignals`], and [`PoolAutoscaler`].
 
 use std::collections::BTreeMap;
@@ -135,6 +135,7 @@ fn pool_load_from_queue_stats_maps_fields() {
         total_redelivered: 2,
         single_reader: false,
         oldest_queued_age: Some(Duration::from_millis(250)),
+        total_expired: 0,
     };
     assert_eq!(
         PoolLoad::from_queue_stats(&resp),
@@ -147,7 +148,7 @@ fn pool_load_from_queue_stats_maps_fields() {
 }
 
 #[test]
-fn real_queue_stats_v2_drives_scale_from_zero_queue_age_and_scaledown() {
+fn real_queue_stats_drives_scale_from_zero_queue_age_and_scaledown() {
     let srv = TestDataServer::start("lifecycle");
     let mut admin = srv.client();
     let queue = admin

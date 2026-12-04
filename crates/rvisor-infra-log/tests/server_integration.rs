@@ -79,6 +79,10 @@ fn make_create(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -124,6 +128,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
         worker_id: 101,
         identity: "worker-1".into(),
         listen_addr: "127.0.0.1:45001".into(),
+        tunnel_addr: "10.0.0.1:45001".into(),
         arch: HostArch::X86_64,
         lease_term: LeaseTerm(3),
         total_cpu_millis: 8000,
@@ -138,6 +143,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
         worker_id: 102,
         identity: "worker-2".into(),
         listen_addr: "127.0.0.1:45002".into(),
+        tunnel_addr: String::new(),
         arch: HostArch::Arm64,
         lease_term: LeaseTerm(4),
         total_cpu_millis: 4000,
@@ -239,6 +245,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
         PlacementEpoch(1),
         0x100,
         0x200,
+        1_000,
     );
     let placed = sched
         .append_placement(term, placement)
@@ -306,12 +313,14 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
     let exit_rec = ExitRecord {
         record_version: RECORD_VERSION,
         job_id,
-        reason: ExitReason::Exited,
+        reason: ExitReason::Moved,
         worker_id: worker1.worker_id,
         epoch: PlacementEpoch(1),
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 2_500,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     let exit_out = sched
         .append_exit(term, exit_rec)
@@ -351,6 +360,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
                 PlacementEpoch(1),
                 0x100,
                 0x201,
+                1_000,
             ),
         )
         .unwrap()
@@ -397,6 +407,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
                 PlacementEpoch(1),
                 0x100,
                 0x202,
+                1_000,
             ),
         )
         .unwrap()
@@ -417,6 +428,8 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
         attempt: Attempt(1),
         exit_code: -1,
         exited_at_unix_ms: 3_200,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     sched
         .append_exit(term, j3_exit)
@@ -641,18 +654,24 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
     client
         .append_placement(
             term,
-            PlacementRecord::assigned(job1, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(job1, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )
         .unwrap()
         .unwrap();
-    assert_eq!(client.query_job(job1).unwrap().last_snapshot, None);
+    let q_init = client.query_job(job1).unwrap();
+    assert_eq!(q_init.last_snapshot, None);
+    assert_eq!(q_init.last_snapshot_incarnation, 0);
+    assert_eq!(q_init.incarnation, 1);
 
     let m_stop = [0xAA; 32];
     client
-        .record_manifest_owner(job1, m_stop)
+        .record_manifest_owner(job1, m_stop, 1)
         .unwrap()
         .expect("record_manifest_owner");
-    assert_eq!(client.query_job(job1).unwrap().last_snapshot, Some(m_stop));
+    let q_snap1 = client.query_job(job1).unwrap();
+    assert_eq!(q_snap1.last_snapshot, Some(m_stop));
+    assert_eq!(q_snap1.last_snapshot_incarnation, 1);
+    assert_eq!(q_snap1.incarnation, 1);
     assert!(client.manifest_owned(77, m_stop).unwrap());
 
     client
@@ -667,6 +686,8 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
                 exit_code: 0,
                 reason: ExitReason::Moved,
                 exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()
@@ -682,13 +703,13 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
     client
         .append_placement(
             term,
-            PlacementRecord::assigned(job2, 2, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(job2, 2, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )
         .unwrap()
         .unwrap();
     let m_fork = [0xBB; 32];
     client
-        .record_manifest_owner(job2, m_fork)
+        .record_manifest_owner(job2, m_fork, 1)
         .unwrap()
         .expect("record_manifest_owner fork");
     client
@@ -703,6 +724,8 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: 2_500,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()
@@ -731,7 +754,9 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
     // 3. Remove m_stop ownership over TCP: clears last_snapshot, drops root, and is idempotent.
     assert!(client.remove_manifest_owner(77, m_stop).unwrap().unwrap());
     assert!(!client.remove_manifest_owner(77, m_stop).unwrap().unwrap());
-    assert_eq!(client.query_job(job1).unwrap().last_snapshot, None);
+    let q_cleared = client.query_job(job1).unwrap();
+    assert_eq!(q_cleared.last_snapshot, None);
+    assert_eq!(q_cleared.last_snapshot_incarnation, 0);
     assert!(!client.manifest_owned(77, m_stop).unwrap());
 
     let roots_after = client.live_job_roots().unwrap();
@@ -744,6 +769,86 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
             result_blob: None,
         }]
     );
+
+    // 4. Owner record on already-exited job1 records ownership without setting last_snapshot.
+    let m_late = [0xC0; 32];
+    client
+        .record_manifest_owner(job1, m_late, 1)
+        .unwrap()
+        .unwrap();
+    assert!(client.manifest_owned(77, m_late).unwrap());
+    let q_late = client.query_job(job1).unwrap();
+    assert_eq!(q_late.last_snapshot, None);
+    assert_eq!(q_late.last_snapshot_incarnation, 0);
+
+    // 5. Snapshot -> stop -> resume -> second snapshot over TCP RPC: tag tracks incarnation across resume.
+    let req3 = make_create([0xF4; 16], [0x30; 32], [0x00; 32], 100_000);
+    let job3 = client
+        .append_create(None, req3, 2_600)
+        .unwrap()
+        .unwrap()
+        .job_id;
+    client
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job3, 3, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
+        )
+        .unwrap()
+        .unwrap();
+    let m_inc1 = [0xCC; 32];
+    client
+        .record_manifest_owner(job3, m_inc1, 1)
+        .unwrap()
+        .unwrap();
+    let q_pre_resume = client.query_job(job3).unwrap();
+    assert_eq!(q_pre_resume.last_snapshot, Some(m_inc1));
+    assert_eq!(q_pre_resume.last_snapshot_incarnation, 1);
+    assert_eq!(q_pre_resume.incarnation, 1);
+    client
+        .append_exit(
+            term,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job3,
+                worker_id: 3,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                reason: ExitReason::Moved,
+                exited_at_unix_ms: 2_800,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    let mut resume_req = make_create([0xF3; 16], m_inc1, [0x00; 32], 100_000);
+    resume_req.flags = rvisor_protocol::CreateFlags::new(
+        rvisor_protocol::CreateMode::Resume,
+        rvisor_protocol::JobTier::OnDemand,
+        rvisor_protocol::PreemptionOutcome::Move,
+        false,
+    );
+    resume_req.job_id = job3;
+    client
+        .append_create(None, resume_req, 3_000)
+        .unwrap()
+        .unwrap();
+    let q_resumed = client.query_job(job3).unwrap();
+    assert_eq!(q_resumed.last_snapshot, Some(m_inc1));
+    assert_eq!(q_resumed.last_snapshot_incarnation, 1);
+    assert_eq!(q_resumed.incarnation, 2);
+
+    let m_inc2 = [0xDD; 32];
+    client
+        .record_manifest_owner(job3, m_inc2, 2)
+        .unwrap()
+        .unwrap();
+    let q_snap2 = client.query_job(job3).unwrap();
+    assert_eq!(q_snap2.last_snapshot, Some(m_inc2));
+    assert_eq!(q_snap2.last_snapshot_incarnation, 2);
+    assert_eq!(q_snap2.incarnation, 2);
 
     server.shutdown();
 }

@@ -14,9 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rustix::termios::{self, OptionalActions, Termios};
-use rvisor_sdk::{
-    AttachOptions, Client, ConsoleEvent, ConsoleWriter, Error, ExitReason, JobId, format_job_id,
-};
+use rvisor_sdk::{AttachOptions, Client, ConsoleEvent, ConsoleWriter, Error, ExitReason, JobId};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 
 use crate::cli::{EXIT_CONNECTION_LOST, retry_unavailable};
@@ -103,7 +101,7 @@ impl Ephemeral {
             Ok(_) => {}
             Err(e) if e.is_not_found() => {}
             Err(e) => {
-                let id = format_job_id(self.id);
+                let id = self.id.to_string();
                 eprintln!(
                     "warning: could not terminate sandbox {id}: {e}; run `rvisor terminate {id}`"
                 );
@@ -273,7 +271,7 @@ fn pump_stdin(writer: ConsoleWriter, escape: Option<EscapeTo>) {
                             out.clear();
                             if escaper.feed(&buf[..n], &mut out) {
                                 let _ = writer.send_stdin(&out);
-                                let id = format_job_id(to.id);
+                                let id = to.id.to_string();
                                 let note = if to.ephemeral.is_some() {
                                     format!("rvisor: closed (~.); terminating sandbox {id}")
                                 } else if to.kill_on_close {
@@ -358,10 +356,7 @@ pub(crate) fn interact(
             Ok(event) => event,
             Err(Error::Transport(e)) => {
                 drop(raw_mode);
-                eprintln!(
-                    "rvisor: lost the console of sandbox {}: {e}",
-                    format_job_id(id)
-                );
+                eprintln!("rvisor: lost the console of sandbox {}: {e}", id);
                 return Ok(EXIT_CONNECTION_LOST);
             }
             Err(e) => return Err(e),
@@ -388,8 +383,7 @@ pub(crate) fn interact(
                 {
                     eprintln!(
                         "rvisor: sandbox {} ended without exiting (reason {})",
-                        format_job_id(id),
-                        exit.reason
+                        id, exit.reason
                     );
                 }
                 return Ok(exit.status());

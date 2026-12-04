@@ -88,6 +88,7 @@ impl BenchServiceState {
             ROOT_INODE,
             BenchInode {
                 attr: InodeAttr {
+                    symlink_target: None,
                     inode: ROOT_INODE,
                     parent: ROOT_INODE,
                     kind: FileKind::Directory,
@@ -168,6 +169,7 @@ impl BenchService {
                 let ino = st.next_ino;
                 st.next_ino += 1;
                 let attr = InodeAttr {
+                    symlink_target: None,
                     inode: ino,
                     parent,
                     kind: FileKind::Regular,
@@ -205,6 +207,7 @@ impl BenchService {
                 let ino = st.next_ino;
                 st.next_ino += 1;
                 let attr = InodeAttr {
+                    symlink_target: None,
                     inode: ino,
                     parent,
                     kind: FileKind::Directory,
@@ -341,6 +344,7 @@ impl BenchService {
                 st.dir_leases
                     .insert(dir_inode, (job_id, epoch, BTreeSet::new()));
                 Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: Default::default(),
                     epoch,
                     ino_start,
                     ino_count: reserved_ino_count,
@@ -369,6 +373,7 @@ impl BenchService {
                                 inode,
                                 BenchInode {
                                     attr: InodeAttr {
+                                        symlink_target: None,
                                         inode,
                                         parent,
                                         kind: FileKind::Regular,
@@ -405,6 +410,7 @@ impl BenchService {
                                 inode,
                                 BenchInode {
                                     attr: InodeAttr {
+                                        symlink_target: None,
                                         inode,
                                         parent,
                                         kind: FileKind::Directory,
@@ -430,6 +436,9 @@ impl BenchService {
                                 nested.insert(inode);
                             }
                             applied += 1;
+                        }
+                        DirBatchOp::Symlink { .. } => {
+                            unreachable!("benchmark does not create symlinks")
                         }
                         DirBatchOp::Unlink { parent, name, .. } => {
                             if let Some(ino) = st
@@ -471,20 +480,21 @@ impl BenchService {
                     .unwrap()
                     .children
                     .remove(&old_name);
-                if let Some(replaced) = st
+                let replaced = st
                     .inodes
                     .get_mut(&new_parent)
                     .unwrap()
                     .children
                     .insert(new_name, moved_ino)
-                    && replaced != moved_ino
-                {
-                    st.inodes.remove(&replaced);
+                    .filter(|&r| r != moved_ino);
+                if let Some(replaced_ino) = replaced {
+                    st.inodes.remove(&replaced_ino);
                 }
                 let node = st.inodes.get_mut(&moved_ino).unwrap();
                 node.attr.parent = new_parent;
-                Ok(VolumeResponse::Attr {
+                Ok(VolumeResponse::Renamed {
                     attr: node.attr.clone(),
+                    replaced_inode: replaced,
                 })
             }
             _ => Ok(VolumeResponse::Unit),
@@ -510,7 +520,10 @@ fn spawn_ring_relay_with_spin(
         let mut peer = RingVolumePeer::new(peer_ep);
         while let Ok(true) = peer.serve_one(Some(Duration::from_secs(10)), |env| srv.handle(env)) {}
     });
-    assert_eq!(transport.handshake().unwrap(), 1);
+    assert_eq!(
+        transport.handshake().unwrap(),
+        rvisor_warden_volume::VOLUME_PROTO_VERSION
+    );
     (transport, handle)
 }
 

@@ -559,6 +559,19 @@ fn cli_info_flags_and_error_handling() {
         .expect("run mixed flags");
     assert_eq!(mixed.status.code(), Some(2));
 
+    // The worker relay without a job id is refused before anything starts.
+    let relay_without_job = Command::new(bin)
+        .args(["--run", "/bin/foo", "--data-worker-socket", "relay.sock"])
+        .output()
+        .expect("run relay without job id");
+    assert_eq!(relay_without_job.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&relay_without_job.stderr)
+            .contains("`--data-worker-socket` requires `--job-id"),
+        "stderr: {}",
+        String::from_utf8_lossy(&relay_without_job.stderr)
+    );
+
     // --run with missing file exits non-zero with diagnostic on stderr.
     let tmp = TempDir::new("rvisor-warden-missing");
     let missing = tmp.0.join("does-not-exist.elf");
@@ -574,6 +587,37 @@ fn cli_info_flags_and_error_handling() {
             .is_empty(),
         "expected stderr diagnostic for missing --run ELF"
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn warden_started_with_a_low_soft_nofile_limit_runs_at_the_hard_limit() {
+    let tmp = TempDir::new("rvisor-warden-nofile");
+    let sock_path = tmp.0.join("warden.sock");
+    let blob_dir = tmp.0.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    let warden = ChildGuard::spawn(
+        Command::new("sh")
+            .args(["-c", "ulimit -S -n 256 && exec \"$@\"", "sh"])
+            .arg(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--control-socket")
+            .arg(&sock_path)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--exit-journal")
+            .arg(tmp.0.join("exit.journal")),
+    );
+    let _conn = connect_with_retry(&sock_path, Duration::from_secs(3));
+
+    let pid = warden.0.as_ref().unwrap().id();
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let line = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max open files"))
+        .expect("Max open files line");
+    let mut fields = line.split_whitespace();
+    assert_eq!(fields.next(), fields.next(), "soft and hard differ:{line}");
 }
 
 #[test]
@@ -616,6 +660,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
         argv: vec!["/bin/missing-exec".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (bad_path_spec_id, _) = store.put_cold_boot_spec(&bad_path_spec).unwrap();
 
@@ -735,6 +780,7 @@ fn black_box_control_socket_bind_before_boot_errors_and_idle_terminate() {
             argv: vec![],
             env: vec![],
             tty: false,
+            options: Default::default(),
         };
         let (valid_spec_id, _) = store.put_cold_boot_spec(&valid_spec).unwrap();
         let start_valid = WardenControlMessage::StartColdBoot(WardenStartColdBoot {
@@ -799,9 +845,10 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         argv: vec!["/init".into(), "--fast".into()],
         env: vec!["K=V".into()],
         tty: false,
+        options: Default::default(),
     };
     let (raw_spec_id, _) = store.put_cold_boot_spec(&raw_spec).unwrap();
-    let resolved_raw = resolve_cold_boot_from_store(&store, &raw_spec_id).unwrap();
+    let (resolved_raw, _) = resolve_cold_boot_from_store(&store, &raw_spec_id).unwrap();
     assert_eq!(resolved_raw.elf_bytes, elf);
     assert_eq!(
         resolved_raw.argv,
@@ -830,9 +877,10 @@ fn blob_and_rvim_resolution_supports_data_and_image_index_specs() {
         argv: vec![],
         env: vec!["A=2".into(), "B=3".into()],
         tty: false,
+        options: Default::default(),
     };
     let (img_spec_id, _) = store.put_cold_boot_spec(&img_spec).unwrap();
-    let resolved_img = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
+    let (resolved_img, _) = resolve_cold_boot_from_store(&store, &img_spec_id).unwrap();
     assert!(resolved_img.elf_bytes.is_empty());
     assert!(resolved_img.rootfs.is_some());
     assert_eq!(
@@ -887,6 +935,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
             argv: vec!["spinloop".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -942,8 +991,11 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        gpu_resume_stall_ms: 180_000,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
+        volumes: vec![],
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1037,6 +1089,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
             argv: vec![],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -1060,8 +1113,11 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        gpu_resume_stall_ms: 180_000,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
+        volumes: vec![],
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1136,6 +1192,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
                 argv: vec!["stubborn".into()],
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 
@@ -1169,8 +1226,11 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            gpu_resume_stall_ms: 180_000,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1248,6 +1308,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
                 argv: vec!["spinner".into()],
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 
@@ -1264,8 +1325,11 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            gpu_resume_stall_ms: 180_000,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1320,6 +1384,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
                 argv: vec!["spinner".into()],
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 
@@ -1336,8 +1401,11 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            gpu_resume_stall_ms: 180_000,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1534,6 +1602,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
             argv: vec![huge_prog],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -1549,8 +1618,11 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        gpu_resume_stall_ms: 180_000,
         export_root: None,
+        export_root_from_job_dir: false,
         export_blob_dir: None,
+        volumes: vec![],
     };
     let server_thread = thread::spawn(move || {
         run_control_socket_with_launcher(&args, |_| {
@@ -1626,6 +1698,7 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
                 argv: vec!["/init".into()],
                 env: vec![],
                 tty: want_tty,
+                options: Default::default(),
             })
             .unwrap();
 
@@ -1643,8 +1716,11 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            gpu_resume_stall_ms: 180_000,
             export_root: None,
+            export_root_from_job_dir: false,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let server_thread = thread::spawn(move || {
             run_control_socket_with_fs_launcher(&args, move |boot, fs| {
@@ -1723,4 +1799,155 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
         let expected = want_tty.then(TtySize::default);
         assert_eq!(*observed_tty.lock().unwrap(), Some(expected));
     }
+}
+
+#[test]
+fn control_explicit_export_root_missing_parent_fails_before_binding_nic_socket() {
+    let tmp = TempDir::new("rvisor-warden-export-missing");
+    let blob_dir = tmp.0.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let nic_sock = tmp.0.join("nic.sock");
+    let ctrl_dir = tmp.0.join("ctrl-dir");
+    let journal_dir = tmp.0.join("journal-dir");
+    let missing_dir = tmp.0.join("missing-parent");
+    let export_path = missing_dir.join("out.id");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+        .arg("--control-socket")
+        .arg(ctrl_dir.join("warden.sock"))
+        .arg("--exit-journal")
+        .arg(journal_dir.join("exit.journal"))
+        .arg("--blob-dir")
+        .arg(&blob_dir)
+        .arg("--nic-socket")
+        .arg(&nic_sock)
+        .arg("--export-root")
+        .arg(&export_path)
+        .output()
+        .expect("run rvisor-warden with missing --export-root parent");
+
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not exist"),
+        "expected missing directory diagnostic, got stderr={stderr:?}"
+    );
+    assert!(
+        !nic_sock.exists(),
+        "--nic-socket must not be bound when explicit --export-root parent is missing"
+    );
+    assert!(!missing_dir.exists());
+}
+
+#[test]
+fn control_explicit_export_root_non_directory_parent_fails_before_binding_nic_socket() {
+    let tmp = TempDir::new("rvisor-warden-export-notdir");
+    let blob_dir = tmp.0.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let not_a_dir = tmp.0.join("regular-file");
+    fs::write(&not_a_dir, b"not a directory").unwrap();
+    let nic_sock = tmp.0.join("nic.sock");
+    let ctrl_dir = tmp.0.join("ctrl-dir");
+    let journal_dir = tmp.0.join("journal-dir");
+    let export_path = not_a_dir.join("out.id");
+
+    // 1. In-process check verifies exact error variant (WardenError::Io with NotADirectory / ENOTDIR).
+    let args = ControlSocketArgs {
+        control_socket: ctrl_dir.join("warden.sock"),
+        blob_dir: blob_dir.clone(),
+        exit_journal: journal_dir.join("exit.journal"),
+        pager_socket: None,
+        platform: PlatformBackend::Auto,
+        nic_socket: Some(nic_sock.clone()),
+        data_socket: None,
+        data_worker_socket: None,
+        data_namespace: None,
+        guest_cgroup: None,
+        gpus: None,
+        gpu_resume_stall_ms: 180_000,
+        export_root: Some(export_path.clone()),
+        export_root_from_job_dir: false,
+        export_blob_dir: None,
+        volumes: vec![],
+    };
+    let err = run_control_socket_with_launcher(&args, |_| {
+        panic!("launcher must not be called when --export-root parent is a regular file")
+    })
+    .expect_err("explicit --export-root under regular file must fail");
+    match err {
+        rvisor_warden::error::WardenError::Io { context, source } => {
+            assert_eq!(context, "remove stale root export file");
+            assert_eq!(
+                source.kind(),
+                std::io::ErrorKind::NotADirectory,
+                "expected ENOTDIR/NotADirectory, got {source:?}"
+            );
+        }
+        other => panic!("expected WardenError::Io(NotADirectory), got {other:?}"),
+    }
+    assert!(
+        !nic_sock.exists(),
+        "--nic-socket must not be bound when explicit --export-root parent is not a directory"
+    );
+
+    // 2. Black-box CLI check confirms clean exit code 1 and diagnostic without binding --nic-socket.
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+        .arg("--control-socket")
+        .arg(ctrl_dir.join("warden.sock"))
+        .arg("--exit-journal")
+        .arg(journal_dir.join("exit.journal"))
+        .arg("--blob-dir")
+        .arg(&blob_dir)
+        .arg("--nic-socket")
+        .arg(&nic_sock)
+        .arg("--export-root")
+        .arg(&export_path)
+        .output()
+        .expect("run rvisor-warden with non-directory --export-root parent");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("remove stale root export file"),
+        "expected export-root error in stderr, got stderr={stderr:?}"
+    );
+    assert!(!nic_sock.exists());
+}
+
+#[test]
+fn control_job_dir_creates_missing_dir_for_explicit_export_root_inside_it() {
+    let tmp = TempDir::new("rvisor-warden-jobdir-export");
+    let blob_dir = tmp.0.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let job_dir = tmp.0.join("fresh-job-dir");
+    let export_path = job_dir.join("custom.id");
+    let ctrl_sock = job_dir.join("warden.sock");
+    assert!(!job_dir.exists());
+
+    let mut child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--job-dir")
+            .arg(&job_dir)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--export-root")
+            .arg(&export_path),
+    );
+    let mut conn = connect_with_retry(&ctrl_sock, Duration::from_secs(5));
+    assert!(
+        job_dir.is_dir(),
+        "--job-dir must be created ahead of explicit --export-root inside it"
+    );
+    conn.write_all(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+            .encode_frame(1)
+            .unwrap(),
+    )
+    .expect("send Terminate");
+    let status = child
+        .wait_timeout(Duration::from_secs(5))
+        .expect("warden should exit cleanly on Idle Terminate");
+    assert!(
+        status.success(),
+        "warden with --job-dir D --export-root D/custom.id must start and terminate cleanly, got {status:?}"
+    );
 }

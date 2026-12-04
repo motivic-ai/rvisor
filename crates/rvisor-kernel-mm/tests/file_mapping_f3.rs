@@ -27,7 +27,7 @@ use rvisor_kernel_core::{
 use rvisor_kernel_frames::{ExtentId, ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_mm::{
     FaultError, FaultResolution, FileBacking, FileExtentInit, MappingKind, MmConfig, MmError,
-    MmManager, PageInExtent,
+    MmManager, PageInExtent, PageInOutcome,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, TableSet, held_lock_count};
 
@@ -83,7 +83,7 @@ struct TestLazyBacking {
 }
 
 impl FileBacking for TestLazyBacking {
-    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<Option<PageInExtent>, MmError> {
+    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
         assert_eq!(
             held_lock_count(),
             0,
@@ -95,12 +95,20 @@ impl FileBacking for TestLazyBacking {
             return Err(MmError::BackingIo);
         }
         if self.hole_page == Some(file_page) {
-            return Ok(None);
+            return Ok(PageInOutcome::ZeroRun {
+                file_page_start: file_page,
+                page_count: 1,
+                direct_private: false,
+            });
         }
 
         let start_byte = (file_page as usize).saturating_mul(PAGE_SIZE);
         if start_byte >= self.data.len() {
-            return Ok(None);
+            return Ok(PageInOutcome::ZeroRun {
+                file_page_start: file_page,
+                page_count: 1,
+                direct_private: false,
+            });
         }
 
         let total_pages = self.data.len().div_ceil(PAGE_SIZE) as u64;
@@ -123,7 +131,7 @@ impl FileBacking for TestLazyBacking {
             return Err(MmError::BackingIo);
         }
 
-        Ok(Some(PageInExtent {
+        Ok(PageInOutcome::Loaded(PageInExtent {
             file_page_start: file_page,
             slice,
             cow_on_write: self.cow_on_write,
@@ -1767,6 +1775,7 @@ struct HookPlatform {
     inner: Arc<MockPlatform>,
     fail_next_maps: AtomicUsize,
     fail_next_unmaps: AtomicUsize,
+    fail_protect_at: AtomicUsize,
     on_unmap: Mutex<Option<PlatformHookFn>>,
     on_protect: Mutex<Option<PlatformHookFn>>,
     on_destroy_address_space: Mutex<Option<DestroySpaceHookFn>>,
@@ -1778,6 +1787,7 @@ impl HookPlatform {
             inner,
             fail_next_maps: AtomicUsize::new(0),
             fail_next_unmaps: AtomicUsize::new(0),
+            fail_protect_at: AtomicUsize::new(0),
             on_unmap: Mutex::new(None),
             on_protect: Mutex::new(None),
             on_destroy_address_space: Mutex::new(None),
@@ -1790,6 +1800,11 @@ impl HookPlatform {
 
     fn set_fail_next_unmaps(&self, count: usize) {
         self.fail_next_unmaps.store(count, Ordering::SeqCst);
+    }
+
+    /// Refuse the `nth` `protect` call from now (1 is the next one).
+    fn set_fail_protect_at(&self, nth: usize) {
+        self.fail_protect_at.store(nth, Ordering::SeqCst);
     }
 
     fn set_on_unmap<F>(&self, f: Option<F>)
@@ -1864,6 +1879,13 @@ impl Platform for HookPlatform {
             && !f(space, at)
         {
             *self.on_protect.lock().unwrap() = Some(f);
+        }
+        let countdown = self.fail_protect_at.load(Ordering::SeqCst);
+        if countdown > 0 {
+            self.fail_protect_at.store(countdown - 1, Ordering::SeqCst);
+            if countdown == 1 {
+                return Err(PlatformError::InvalidArgument);
+            }
         }
         self.inner.protect(space, at, prot)
     }
@@ -2444,13 +2466,9 @@ fn f3_audit4_map_fixed_error_after_unmap_leaves_no_orphan_active_or_ptes() {
 fn f3_audit5_populate_backing_overflow_and_partial_eof_error_no_livelock() {
     struct OverflowBacking;
     impl FileBacking for OverflowBacking {
-        fn page_in(
-            &self,
-            _file_page: u64,
-            pool: &ExtentPool,
-        ) -> Result<Option<PageInExtent>, MmError> {
+        fn page_in(&self, _file_page: u64, pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
             let slice = pool.alloc_extent(2)?;
-            Ok(Some(PageInExtent {
+            Ok(PageInOutcome::Loaded(PageInExtent {
                 file_page_start: u64::MAX - 1,
                 slice,
                 cow_on_write: false,
@@ -2463,17 +2481,13 @@ fn f3_audit5_populate_backing_overflow_and_partial_eof_error_no_livelock() {
         calls: AtomicUsize,
     }
     impl FileBacking for BogusExtentBacking {
-        fn page_in(
-            &self,
-            file_page: u64,
-            _pool: &ExtentPool,
-        ) -> Result<Option<PageInExtent>, MmError> {
+        fn page_in(&self, file_page: u64, _pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
             let n = self.calls.fetch_add(1, Ordering::Relaxed);
             assert!(
                 n < 4,
                 "livelock detected in populate_backing_page_unlocked (calls={n})!"
             );
-            Ok(Some(PageInExtent {
+            Ok(PageInOutcome::Loaded(PageInExtent {
                 file_page_start: file_page,
                 slice: ExtentSlice::new(ExtentId(999_999), 0, 1),
                 cow_on_write: self.cow_on_write,
@@ -2565,8 +2579,33 @@ fn f3_audit5_populate_backing_overflow_and_partial_eof_error_no_livelock() {
     assert_eq!(pool.live_frames(), 1);
 }
 
+/// After a refused `Platform::unmap` or `Platform::protect` the space named `refused`
+/// answers no fault and is neither forked nor write-protected for a snapshot.
+fn assert_space_refuses<P: Platform>(
+    mm: &MmManager<P>,
+    thread: &rvisor_kernel_table::RegisteredThread,
+    refused: Handle<rvisor_kernel_core::kind::AddressSpace>,
+    probe_va: u64,
+) {
+    let err = PlatformError::InvalidArgument;
+    assert_eq!(
+        mm.handle_fault(refused, probe_va, Access::READ),
+        Err(FaultError::Platform(err))
+    );
+    assert_eq!(
+        mm.fork_cow(thread, refused).err(),
+        Some(MmError::Platform(err))
+    );
+    assert_eq!(
+        mm.write_protect_address_space(refused),
+        Err(MmError::Platform(err))
+    );
+}
+
 // Audit #6 [MEDIUM]: invalidate_rmap_entries_locked must finish processing remaining entries
-// and release ALL displaced extent slices even when Platform::unmap returns an error.
+// when Platform::unmap returns an error. It releases every displaced slice the platform
+// confirmed unmapped; the refused mapper's slices are held until its space is destroyed
+// (#1962), and that space is unusable from then on.
 #[test]
 fn f3_audit6_invalidate_rmap_platform_unmap_error_releases_all_slices() {
     let host = mock_host();
@@ -2629,9 +2668,25 @@ fn f3_audit6_invalidate_rmap_platform_unmap_error_releases_all_slices() {
     mm.destroy_file_content(&thread, fc_trunc).unwrap();
     assert_eq!(
         pool.live_frames(),
+        1 + 2,
+        "the refused mapper's two pages are held while its space exists"
+    );
+    let (refused, healthy) = if mm.write_protect_address_space(as1).is_err() {
+        (as1, as2)
+    } else {
+        (as2, as1)
+    };
+    assert_space_refuses(&mm, &thread, refused, va1);
+    mm.write_protect_address_space(healthy).unwrap();
+    mm.destroy_address_space(&thread, as1).unwrap();
+    mm.destroy_address_space(&thread, as2).unwrap();
+    assert_eq!(
+        pool.live_frames(),
         1,
         "truncate_file Platform::unmap error must leak zero extent refcounts!"
     );
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let as2 = mm.create_address_space(&thread).unwrap();
 
     // Case B: write_file copy-up with Platform::unmap failing -> error propagates, zero leaks!
     let fc_wf = mm
@@ -2677,9 +2732,18 @@ fn f3_audit6_invalidate_rmap_platform_unmap_error_releases_all_slices() {
     mm.destroy_file_content(&thread, fc_wf).unwrap();
     assert_eq!(
         pool.live_frames(),
+        1 + 1,
+        "the refused mapper's page is held while its space exists"
+    );
+    mm.destroy_address_space(&thread, as1).unwrap();
+    mm.destroy_address_space(&thread, as2).unwrap();
+    assert_eq!(
+        pool.live_frames(),
         1,
         "write_file copy-up Platform::unmap error must leak zero extent refcounts!"
     );
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let as2 = mm.create_address_space(&thread).unwrap();
 
     // Case C: handle_fault MAP_SHARED copy-up with Platform::unmap failing -> error propagates, zero leaks!
     let fc_flt = mm
@@ -2729,6 +2793,199 @@ fn f3_audit6_invalidate_rmap_platform_unmap_error_releases_all_slices() {
         1,
         "handle_fault copy-up Platform::unmap error must leak zero extent refcounts!"
     );
+}
+
+/// An `MmManager` whose anonymous faults install one page each, so a test decides
+/// which pages are installed.
+fn one_page_fault_mm(
+    pool: &Arc<ExtentPool>,
+    platform: &Arc<HookPlatform>,
+) -> MmManager<HookPlatform> {
+    MmManager::new(
+        &TableSet::new(QuiescenceDomain::new()),
+        Arc::clone(pool),
+        Arc::clone(platform),
+        MmConfig {
+            fault_around_pages: 1,
+            fault_around_max_pages: 1,
+            ..MmConfig::default()
+        },
+    )
+    .unwrap()
+}
+
+/// A refused `munmap` returns its error, keeps the frames the platform may still map
+/// until the space is destroyed, and leaves the space unusable (#1962).
+#[test]
+fn refused_munmap_holds_its_frames_until_the_space_is_destroyed() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+    let pool = Arc::new(ExtentPool::new());
+    let platform = HookPlatform::new(MockPlatform::new_arm64_ptrace(host));
+    let mm = one_page_fault_mm(&pool, &platform);
+    let thread = mm.quiescence().register();
+    let rw = Prot::READ.union(Prot::WRITE);
+
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let other = mm.create_address_space(&thread).unwrap();
+    let va = mm
+        .mmap_anonymous(
+            &thread,
+            as1,
+            0,
+            4 * PAGE_U64,
+            rw,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    // Pages 0, 1 and 3 are installed (two spans); page 2 is never touched.
+    for page in [0, 1, 3] {
+        mm.handle_fault(as1, va + page * PAGE_U64, Access::WRITE)
+            .unwrap();
+    }
+    assert_eq!(pool.live_frames(), 1 + 3);
+
+    // The first span (pages 0 and 1) is refused; the second (page 3) is unmapped.
+    platform.set_fail_next_unmaps(1);
+    assert_eq!(
+        mm.munmap(&thread, as1, va, 4 * PAGE_U64),
+        Err(MmError::Platform(PlatformError::InvalidArgument))
+    );
+    assert_eq!(
+        pool.live_frames(),
+        1 + 2,
+        "the confirmed span is released and the refused one is held"
+    );
+    assert_space_refuses(&mm, &thread, as1, va);
+    mm.write_protect_address_space(other).unwrap();
+
+    mm.destroy_address_space(&thread, as1).unwrap();
+    assert_eq!(pool.live_frames(), 1);
+    mm.destroy_address_space(&thread, other).unwrap();
+}
+
+/// A refused `mprotect` records the runs the platform confirmed before the refusal,
+/// leaves the rest as they were, and leaves the space unusable (#1962).
+#[test]
+fn refused_mprotect_commits_the_confirmed_runs_and_fails_the_space() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+    let pool = Arc::new(ExtentPool::new());
+    let platform = HookPlatform::new(MockPlatform::new_arm64_ptrace(host));
+    let mm = one_page_fault_mm(&pool, &platform);
+    let thread = mm.quiescence().register();
+    let rw = Prot::READ.union(Prot::WRITE);
+
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let va = mm
+        .mmap_anonymous(
+            &thread,
+            as1,
+            0,
+            3 * PAGE_U64,
+            rw,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    let (first, second) = (va, va + 2 * PAGE_U64);
+    mm.handle_fault(as1, first, Access::WRITE).unwrap();
+    mm.handle_fault(as1, second, Access::WRITE).unwrap();
+    assert_eq!(mm.installed_prot(as1, first), Ok(Some(rw)));
+    assert_eq!(mm.installed_prot(as1, second), Ok(Some(rw)));
+
+    platform.set_fail_protect_at(2);
+    assert_eq!(
+        mm.mprotect(&thread, as1, va, 3 * PAGE_U64, Prot::READ),
+        Err(MmError::Platform(PlatformError::InvalidArgument))
+    );
+    assert_eq!(mm.installed_prot(as1, first), Ok(Some(Prot::READ)));
+    assert_eq!(mm.installed_prot(as1, second), Ok(Some(rw)));
+    assert_space_refuses(&mm, &thread, as1, first);
+
+    mm.destroy_address_space(&thread, as1).unwrap();
+    assert_eq!(pool.live_frames(), 1);
+}
+
+/// `mprotect` stops at the first refused `protect`: a run after it is neither sent to
+/// the platform nor recorded, so the record never claims more than the platform did.
+#[test]
+fn refused_mprotect_stops_at_the_first_refusal() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+    let pool = Arc::new(ExtentPool::new());
+    let platform = HookPlatform::new(MockPlatform::new_arm64_ptrace(host));
+    let mm = one_page_fault_mm(&pool, &platform);
+    let thread = mm.quiescence().register();
+    let rw = Prot::READ.union(Prot::WRITE);
+
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let va = mm
+        .mmap_anonymous(
+            &thread,
+            as1,
+            0,
+            5 * PAGE_U64,
+            rw,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    let pages = [va, va + 2 * PAGE_U64, va + 4 * PAGE_U64];
+    for page in pages {
+        mm.handle_fault(as1, page, Access::WRITE).unwrap();
+    }
+
+    let protects = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&protects);
+    platform.set_on_protect(Some(move |_, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        false
+    }));
+    platform.set_fail_protect_at(1);
+    assert_eq!(
+        mm.mprotect(&thread, as1, va, 5 * PAGE_U64, Prot::READ),
+        Err(MmError::Platform(PlatformError::InvalidArgument))
+    );
+    assert_eq!(protects.load(Ordering::SeqCst), 1);
+    for page in pages {
+        assert_eq!(mm.installed_prot(as1, page), Ok(Some(rw)));
+    }
+
+    mm.destroy_address_space(&thread, as1).unwrap();
+    assert_eq!(pool.live_frames(), 1);
+}
+
+/// Dropping the manager releases the frames a refused `munmap` left held.
+#[test]
+fn dropping_the_manager_releases_the_frames_of_a_refused_munmap() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+    let pool = Arc::new(ExtentPool::new());
+    let platform = HookPlatform::new(MockPlatform::new_arm64_ptrace(host));
+    let mm = one_page_fault_mm(&pool, &platform);
+    let thread = mm.quiescence().register();
+    let rw = Prot::READ.union(Prot::WRITE);
+
+    let as1 = mm.create_address_space(&thread).unwrap();
+    let va = mm
+        .mmap_anonymous(
+            &thread,
+            as1,
+            0,
+            2 * PAGE_U64,
+            rw,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    mm.handle_fault(as1, va, Access::WRITE).unwrap();
+    mm.handle_fault(as1, va + PAGE_U64, Access::WRITE).unwrap();
+
+    platform.set_fail_next_unmaps(1);
+    assert!(mm.munmap(&thread, as1, va, 2 * PAGE_U64).is_err());
+    assert!(pool.live_frames() > 1);
+
+    drop(thread);
+    drop(mm);
+    assert_eq!(pool.live_frames(), 0);
 }
 
 // Audit #7 [MEDIUM]: fork_cow races with (a) truncate(shrink)+truncate(regrow) ABA and
@@ -3408,11 +3665,7 @@ fn f3_file_fault_around_does_not_overfetch_lazy_backing() {
     }
 
     impl FileBacking for SinglePageCountingBacking {
-        fn page_in(
-            &self,
-            file_page: u64,
-            pool: &ExtentPool,
-        ) -> Result<Option<PageInExtent>, MmError> {
+        fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
             assert_eq!(held_lock_count(), 0);
             self.calls.fetch_add(1, Ordering::SeqCst);
             let slice = pool.alloc_extent(1)?;
@@ -3420,7 +3673,7 @@ fn f3_file_fault_around_does_not_overfetch_lazy_backing() {
             page[..8].copy_from_slice(&(0x5555_0000u64 + file_page).to_le_bytes());
             pool.copy_to_guest(slice.extent, slice.byte_offset(), &page)
                 .map_err(|_| MmError::BackingIo)?;
-            Ok(Some(PageInExtent {
+            Ok(PageInOutcome::Loaded(PageInExtent {
                 file_page_start: file_page,
                 slice,
                 cow_on_write: true,
@@ -4107,6 +4360,102 @@ fn prot_write_only_readable_file_private_and_shared() {
     assert_eq!(got, [0x5Au8; 16]);
 
     mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    assert_eq!(pool.live_frames(), 1, "only shared trampoline frame left");
+}
+
+#[test]
+fn f3_direct_private_zero_run_skips_file_content_and_supports_fork_cow() {
+    struct DirectPrivateZeroBacking {
+        total_pages: u64,
+        calls: AtomicUsize,
+    }
+    impl FileBacking for DirectPrivateZeroBacking {
+        fn page_in(&self, file_page: u64, _pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
+            assert_eq!(held_lock_count(), 0);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let rem = self.total_pages.saturating_sub(file_page).clamp(1, 512) as u32;
+            Ok(PageInOutcome::ZeroRun {
+                file_page_start: file_page,
+                page_count: rem,
+                direct_private: true,
+            })
+        }
+    }
+
+    let host = mock_host();
+    let _guard = host.shared_guard();
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let parent = mm.create_address_space(&thread).unwrap();
+
+    const PAGES: u64 = 1024;
+    let backing = Arc::new(DirectPrivateZeroBacking {
+        total_pages: PAGES,
+        calls: AtomicUsize::new(0),
+    });
+    let fc = mm
+        .create_file_content_with_backing(
+            &thread,
+            PAGES * PAGE_U64,
+            Arc::clone(&backing) as Arc<dyn FileBacking>,
+        )
+        .unwrap();
+    let va = mm
+        .mmap_file(
+            &thread,
+            parent,
+            0,
+            PAGES * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE,
+            fc,
+            0,
+        )
+        .unwrap();
+
+    // Sequential read + write across all 1024 pages should coalesce via fault_around_window
+    // and never populate FileContent.
+    let mut word = [0u8; 8];
+    for p in 0..PAGES {
+        let pva = va + p * PAGE_U64;
+        mm.copy_in(parent, pva, &mut word).unwrap();
+        assert_eq!(word, [0u8; 8]);
+    }
+    assert!(
+        backing.calls.load(Ordering::Relaxed) < 20,
+        "expected < 20 page_in calls for {PAGES} pages, got {}",
+        backing.calls.load(Ordering::Relaxed)
+    );
+    assert_eq!(
+        mm.file_content_info(fc).unwrap().cached_pages,
+        0,
+        "direct_private zero runs must not populate FileContent"
+    );
+
+    // Write parent page 10, fork child, diverge both parent and child on page 10!
+    mm.copy_out(parent, va + 10 * PAGE_U64, b"parent_v1")
+        .unwrap();
+    let child = mm.fork_cow(&thread, parent).unwrap();
+
+    let mut check = [0u8; 9];
+    mm.copy_in(child, va + 10 * PAGE_U64, &mut check).unwrap();
+    assert_eq!(&check, b"parent_v1");
+
+    mm.copy_out(child, va + 10 * PAGE_U64, b"child_v2!")
+        .unwrap();
+    mm.copy_out(parent, va + 10 * PAGE_U64, b"parent_v2")
+        .unwrap();
+
+    mm.copy_in(child, va + 10 * PAGE_U64, &mut check).unwrap();
+    assert_eq!(&check, b"child_v2!");
+    mm.copy_in(parent, va + 10 * PAGE_U64, &mut check).unwrap();
+    assert_eq!(&check, b"parent_v2");
+
+    mm.destroy_address_space(&thread, child).unwrap();
+    mm.destroy_address_space(&thread, parent).unwrap();
     mm.destroy_file_content(&thread, fc).unwrap();
     assert_eq!(pool.live_frames(), 1, "only shared trampoline frame left");
 }

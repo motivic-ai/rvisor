@@ -8,6 +8,7 @@ import threading
 import unittest
 
 import rvisor
+from rvisor.ids import format_job_id
 from rvisor import ApiError, Client, JobRuntime, PreemptionOutcome, Sandbox, SandboxInfo
 
 SPEC_HEX = "22" * 32
@@ -23,11 +24,11 @@ class _FakeRpc:
 
     def create_sandbox(self, **kwargs):  # type: ignore[no-untyped-def]
         self.calls.append("create_sandbox")
-        return SandboxInfo(job_id="0:99", state="pending")
+        return SandboxInfo(job_id="job-0000000000000033", state="pending")
 
     def restore_sandbox(self, **kwargs):  # type: ignore[no-untyped-def]
         self.calls.append("restore_sandbox")
-        return SandboxInfo(job_id="0:99", state="pending")
+        return SandboxInfo(job_id="job-0000000000000033", state="pending")
 
     def close(self) -> None:
         pass
@@ -84,7 +85,7 @@ def _make_handler(state: _BareApiState):
                             {"error": "invalid_request", "message": "invalid bare request"},
                         )
                         return
-                jid = f"0:{state.next_seq}"
+                jid = format_job_id(0, state.next_seq)
                 state.next_seq += 1
                 default_po = "terminate" if runtime == "bare" else "move"
                 rec: dict[str, object] = {
@@ -140,33 +141,40 @@ class BareRuntimeTests(unittest.TestCase):
         self.thread.join(timeout=5)
 
     def test_sandbox_info_parses_runtime_json_and_kv(self) -> None:
-        info = SandboxInfo.from_dict({"job_id": "0:1", "state": "running", "runtime": "bare"})
+        info = SandboxInfo.from_dict({"job_id": "job-0000000000000001", "state": "running", "runtime": "bare"})
         self.assertEqual(info.runtime, JobRuntime.BARE)
         self.assertEqual(info.to_dict()["runtime"], "bare")
 
-        info_rv = SandboxInfo.from_dict({"job_id": "0:2", "state": "pending", "runtime": "rvisor"})
+        info_rv = SandboxInfo.from_dict({"job_id": "job-0000000000000002", "state": "pending", "runtime": "rvisor"})
         self.assertEqual(info_rv.runtime, JobRuntime.RVISOR)
 
-        info_none = SandboxInfo.from_dict({"job_id": "0:3", "state": "pending"})
+        info_vivid = SandboxInfo.from_dict({"job_id": "job-000000000000000b", "state": "pending", "runtime": "vivid"})
+        self.assertEqual(info_vivid.runtime, JobRuntime.VIVID)
+        self.assertEqual(info_vivid.to_dict()["runtime"], "vivid")
+
+        info_none = SandboxInfo.from_dict({"job_id": "job-0000000000000003", "state": "pending"})
         self.assertIsNone(info_none.runtime)
         self.assertNotIn("runtime", info_none.to_dict())
 
-        info_null = SandboxInfo.from_dict({"job_id": "0:30", "state": "pending", "runtime": None})
+        info_null = SandboxInfo.from_dict({"job_id": "job-000000000000000y", "state": "pending", "runtime": None})
         self.assertIsNone(info_null.runtime)
 
-        for bad_rt in ("", "docker", 123, True, [], {}):
+        for bad_rt in ("", "vm", "docker", 123, True, [], {}):
             with self.assertRaises(ValueError, msg=f"expected ValueError for runtime={bad_rt!r}"):
-                SandboxInfo.from_dict({"job_id": "0:6", "state": "pending", "runtime": bad_rt})
+                SandboxInfo.from_dict({"job_id": "job-0000000000000006", "state": "pending", "runtime": bad_rt})
 
-        kv = SandboxInfo.from_kv_text("job_id=0:4\nstate=pending\nruntime=bare\n")
+        kv = SandboxInfo.from_kv_text("job_id=job-0000000000000004\nstate=pending\nruntime=bare\n")
         self.assertEqual(kv.runtime, JobRuntime.BARE)
 
-        kv_none = SandboxInfo.from_kv_text("job_id=0:5\nstate=pending\n")
+        kv_vivid = SandboxInfo.from_kv_text("job_id=job-000000000000000c\nstate=pending\nruntime=vivid\n")
+        self.assertEqual(kv_vivid.runtime, JobRuntime.VIVID)
+
+        kv_none = SandboxInfo.from_kv_text("job_id=job-0000000000000005\nstate=pending\n")
         self.assertIsNone(kv_none.runtime)
 
     def test_client_validates_runtime_values(self) -> None:
         client = Client(self.url, api_key=ADMIN_KEY)
-        for bad in ("vm", "", "docker", JobRuntime.VM, 123):
+        for bad in ("vm", "", "docker", 123):
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
                 client.create_sandbox(runtime=bad)  # type: ignore[arg-type]
 
@@ -232,12 +240,42 @@ class BareRuntimeTests(unittest.TestCase):
         # Ordinary runtime="rvisor" still uses RVRP when configured.
         rv = client.create_sandbox(runtime="rvisor")
         self.assertEqual(fake_rpc.calls, ["create_sandbox"])
-        self.assertEqual(rv.job_id, "0:99")
+        self.assertEqual(rv.job_id, "job-0000000000000033")
 
     def test_job_runtime_exported_from_package_root(self) -> None:
         self.assertIs(rvisor.JobRuntime, JobRuntime)
         self.assertEqual(JobRuntime.RVISOR.value, "rvisor")
+        self.assertEqual(JobRuntime.VIVID.value, "vivid")
         self.assertEqual(JobRuntime.BARE.value, "bare")
+        self.assertFalse(hasattr(JobRuntime, "VM"))
+
+    def test_vivid_runtime_create_payload_bypass_rvrp_and_reject_on_functions_workflows(self) -> None:
+        client = Client(self.url, api_key=TENANT_KEY)
+        fake_rpc = _FakeRpc()
+        client._rpc = fake_rpc  # type: ignore[assignment]
+
+        # runtime="vivid" and JobRuntime.VIVID serialize "runtime":"vivid" over HTTP and bypass RVRP.
+        vv = client.create_sandbox(runtime="vivid")
+        self.assertEqual(fake_rpc.calls, [])
+        self.assertEqual(vv.runtime, JobRuntime.VIVID)
+        self.assertEqual(self.state.last_create_payload["runtime"], "vivid")  # type: ignore[index]
+
+        vv_enum = client.create_sandbox(runtime=JobRuntime.VIVID)
+        self.assertEqual(fake_rpc.calls, [])
+        self.assertEqual(vv_enum.runtime, JobRuntime.VIVID)
+        self.assertEqual(self.state.last_create_payload["runtime"], "vivid")  # type: ignore[index]
+
+        sb = Sandbox.create(runtime="vivid", client=client)
+        self.assertEqual(sb.runtime, JobRuntime.VIVID)
+
+        # Functions and workflows still refuse vivid (sandboxes only in this slice).
+        for rt in ("vivid", JobRuntime.VIVID):
+            with self.assertRaises(ValueError):
+                client.create_function("fn-vivid", 10, image="img", runtime=rt)
+            with self.assertRaises(ValueError):
+                client.create_workflow("wf-vivid", runtime=rt)
+            with self.assertRaises(ValueError):
+                client.patch_workflow("wf-vivid", runtime=rt)
 
 
 if __name__ == "__main__":

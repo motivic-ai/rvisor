@@ -4,8 +4,10 @@
 //! and worker switches over RVTN v2 authenticated UDP tunnels using [`EdgeRouter`].
 //!
 //! **Zero per-flow state**: `EdgeTunNode` holds no connection table and no TCP/UDP flow state.
-//! Every inbound packet from the TUN device is routed solely by [`EdgeRouter::route_internet_packet_fast`]
-//! using its [`PortBlockLookup`] (e.g. `ReplicatedPortBlockLookup`) and [`LocationLookup`] directory.
+//! Every inbound packet from the TUN device is checked first by
+//! [`EdgeRouter::route_edge_ingress_packet_fast`] (when edge ingress is configured) and otherwise
+//! routed by [`EdgeRouter::route_internet_packet_fast`] using its [`PortBlockLookup`] (e.g.
+//! `ReplicatedPortBlockLookup`) and [`LocationLookup`] directory.
 //! Live-moving a sandbox from Worker A to Worker B requires updating only its location directory
 //! / `PlacementEpoch`; `EdgeTunNode` requires zero connection migration.
 
@@ -76,6 +78,8 @@ pub struct EdgeTunStatsSnapshot {
     pub tunnel_rx_packets: u64,
     /// RVTN v2 datagrams sent to worker switches over the UDP tunnel socket.
     pub tunnel_tx_packets: u64,
+    /// Worker tunnel frames rejected by intra-region authentication.
+    pub tunnel_auth_drops: u64,
     /// Outbound worker frames dropped due to spoofed/unowned egress port blocks or failed auth.
     pub spoof_or_unowned_drops: u64,
 }
@@ -173,6 +177,7 @@ mod linux_impl {
         tun_tx_errors: AtomicU64,
         tunnel_rx_packets: AtomicU64,
         tunnel_tx_packets: AtomicU64,
+        tunnel_auth_drops: AtomicU64,
         spoof_or_unowned_drops: AtomicU64,
     }
 
@@ -185,6 +190,7 @@ mod linux_impl {
                 tun_tx_errors: self.tun_tx_errors.load(Ordering::Relaxed),
                 tunnel_rx_packets: self.tunnel_rx_packets.load(Ordering::Relaxed),
                 tunnel_tx_packets: self.tunnel_tx_packets.load(Ordering::Relaxed),
+                tunnel_auth_drops: self.tunnel_auth_drops.load(Ordering::Relaxed),
                 spoof_or_unowned_drops: self.spoof_or_unowned_drops.load(Ordering::Relaxed),
             }
         }
@@ -199,8 +205,9 @@ mod linux_impl {
     ///   IP packets directly to the TUN device.
     /// - **Inbound (`rvisor-edge-tun-in`)**: waits via `poll(2)` on the TUN device (`IFF_TUN |
     ///   IFF_NO_PI`) and shutdown `eventfd`, drains all available raw L3 IP packets, resolves
-    ///   destination sandbox and current worker via [`EdgeRouter::route_internet_packet_fast`],
-    ///   and transmits RVTN v2 HMAC-authenticated datagrams to the target worker switch.
+    ///   destination sandbox and current worker via [`EdgeRouter::route_edge_ingress_packet_fast`]
+    ///   first and then [`EdgeRouter::route_internet_packet_fast`], and transmits RVTN v2
+    ///   HMAC-authenticated datagrams to the target worker switch.
     ///
     /// Cleanly stops and joins both threads on [`Self::shutdown`] or [`Drop`].
     pub struct EdgeTunNode {
@@ -244,12 +251,16 @@ mod linux_impl {
             tun: Tun,
             config: EdgeTunConfig,
         ) -> io::Result<Self> {
+            router
+                .validate_config()
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
             tun.set_nonblocking(true)?;
             let tun_name = tun.name()?.name().to_string_lossy().into_owned();
 
             let (req_recv_buf, req_send_buf) = router.udp_socket_buffer_sizes();
             let tunnel_key = router.intra_region_key();
-            let tunnel_sock = UdpSocket::bind(config.tunnel_bind)?;
+            let tunnel_sock = UdpSocket::bind(config.tunnel_bind)
+                .map_err(|e| io::Error::new(e.kind(), format!("--tunnel-bind: {e}")))?;
             let inter_region_sock = UdpSocket::bind(config.inter_region_bind)?;
 
             let effective_tunnel_bufs =
@@ -305,7 +316,14 @@ mod linux_impl {
                             let (hdr, verified_payload) =
                                 match verify_worker_frame(frame, tunnel_key.as_ref()) {
                                     Ok(v) => v,
-                                    Err(_) => {
+                                    Err(reason) => {
+                                        if reason
+                                            == crate::router::DropReason::IntraRegionAuthFailed
+                                        {
+                                            stats_bg
+                                                .tunnel_auth_drops
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
                                         stats_bg
                                             .spoof_or_unowned_drops
                                             .fetch_add(1, Ordering::Relaxed);
@@ -335,6 +353,16 @@ mod linux_impl {
                                             .fetch_add(1, Ordering::Relaxed);
                                         continue;
                                     }
+                                    match write_tun_packet(&tun_bg, &payload) {
+                                        Ok(_) => {
+                                            stats_bg.tun_tx_packets.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(_) => {
+                                            stats_bg.tun_tx_errors.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                WorkerControlAction::EmitEdgeIngressReply { payload } => {
                                     match write_tun_packet(&tun_bg, &payload) {
                                         Ok(_) => {
                                             stats_bg.tun_tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -405,11 +433,19 @@ mod linux_impl {
                                         let now = Instant::now();
                                         let outcome = {
                                             let mut guard = router_bg.lock().unwrap();
-                                            guard.route_internet_packet_fast(
-                                                &rx_buf[..n],
-                                                now,
-                                                &mut tx_buf,
-                                            )
+                                            guard
+                                                .route_edge_ingress_packet_fast(
+                                                    &rx_buf[..n],
+                                                    now,
+                                                    &mut tx_buf,
+                                                )
+                                                .unwrap_or_else(|| {
+                                                    guard.route_internet_packet_fast(
+                                                        &rx_buf[..n],
+                                                        now,
+                                                        &mut tx_buf,
+                                                    )
+                                                })
                                         };
                                         match outcome {
                                             FastRouteOutcome::ForwardToWorker {
@@ -478,8 +514,17 @@ mod linux_impl {
                                 Err(_) => break,
                             }
                         }
-                    })?;
-                handles.push(h);
+                    });
+                match h {
+                    Ok(h) => handles.push(h),
+                    Err(e) => {
+                        stop.store(true, Ordering::Release);
+                        for handle in handles {
+                            let _ = handle.join();
+                        }
+                        return Err(e);
+                    }
+                }
             }
 
             Ok(Self {

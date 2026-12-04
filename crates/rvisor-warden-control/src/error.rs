@@ -19,6 +19,8 @@ pub mod error_codes {
     pub const READ_TIMEOUT: i32 = -5;
     /// Server rejected the connection because the concurrent client limit was reached.
     pub const TOO_MANY_CLIENTS: i32 = -6;
+    /// The runtime command queue is full. The client may retry later.
+    pub const COMMAND_QUEUE_FULL: i32 = -7;
 }
 
 /// Errors produced when reading a framed [`rvisor_protocol::WardenControlMessage`] from a stream.

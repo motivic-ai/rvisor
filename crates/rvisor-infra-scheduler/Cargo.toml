@@ -16,6 +16,9 @@ rvisor-infra-svid = { workspace = true }
 sha2 = { workspace = true }
 wasmtime = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true }
+
 [dev-dependencies]
 rvisor-blob = { workspace = true }
 
@@ -28,6 +31,10 @@ harness = false
 
 [[bench]]
 name = "lease_renew"
+harness = false
+
+[[bench]]
+name = "exit_drain"
 harness = false
 
 [[bench]]

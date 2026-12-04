@@ -189,6 +189,15 @@ pub enum NonCheckpointableReason {
     },
     /// Sandbox holds an open non-savable device file descriptor.
     NonSavableDeviceFd { guest_fd: GuestFd },
+    /// `/dev/nvidia-uvm` descriptor has mappings outside the single 2 MiB plain-CUDA shape.
+    UvmMappings {
+        guest_fd: GuestFd,
+        count: usize,
+        bytes: u64,
+    },
+    /// `/dev/nvidia-uvm` descriptor had mappings before a warden upgrade whose holds were not
+    /// transferred; close the descriptor before checkpointing.
+    UvmMappingsUntrackedAfterUpgrade { guest_fd: GuestFd },
 }
 
 impl fmt::Display for NonCheckpointableReason {
@@ -258,6 +267,21 @@ impl fmt::Display for NonCheckpointableReason {
             Self::NonSavableDeviceFd { guest_fd } => {
                 write!(f, "non-savable device fd {} is open", guest_fd.0)
             }
+            Self::UvmMappings {
+                guest_fd,
+                count,
+                bytes,
+            } => write!(
+                f,
+                "UVM descriptor {} has {count} {}, {bytes} bytes",
+                guest_fd.0,
+                if *count == 1 { "mapping" } else { "mappings" }
+            ),
+            Self::UvmMappingsUntrackedAfterUpgrade { guest_fd } => write!(
+                f,
+                "UVM descriptor {} had mappings before warden upgrade; close it before checkpointing",
+                guest_fd.0
+            ),
         }
     }
 }
