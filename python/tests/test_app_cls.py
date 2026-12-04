@@ -663,6 +663,83 @@ class TestVariantRoutingParity(unittest.TestCase):
             ["llama-70b", "qwen-32b"],
         )
 
+    def test_init_snapshot_barrier_restore_on_init_failure_and_mounts_deepcopy(self) -> None:
+        from unittest import mock
+        from rvisor import app_cls
+
+        with tempfile.TemporaryDirectory() as tmp:
+            guest_dir = Path(tmp)
+            events_path = guest_dir / "events"
+            events_path.write_text("resumes=0\nclones=0\nforks=0\n", encoding="utf-8")
+
+            seen: list[str] = []
+
+            @cls(name="snap-worker", init_snapshot=True)
+            class SnapWorker:
+                @on_init
+                def init_fn(self, origin: str) -> None:
+                    seen.append(f"init:{origin}")
+
+                @on_restore
+                def restore_fn(self, origin: str) -> None:
+                    seen.append(f"restore:{origin}")
+
+                @method
+                def ping(self) -> str:
+                    return "pong"
+
+            real_signal_ready = app_cls.signal_guest_ready
+
+            def fake_ready_and_clone_resume(path: str | Path) -> bool:
+                ok = real_signal_ready(path)
+                # Simulate warden freezing at /run/rvisor/ready and resuming as a clone.
+                events_path.write_text("resumes=0\nclones=1\nforks=0\n", encoding="utf-8")
+                return ok
+
+            rt = SnapWorker.runtime(guest_dir=guest_dir, install_signal_handlers=False)
+            with mock.patch.object(app_cls, "signal_guest_ready", side_effect=fake_ready_and_clone_resume):
+                rt.start()
+            self.assertEqual(seen, ["init:cold_boot"])
+            # First dispatch must detect the clone bump that occurred at the ready barrier!
+            self.assertEqual(rt.dispatch("ping"), "pong")
+            self.assertEqual(seen, ["init:cold_boot", "restore:clone"])
+            rt.shutdown()
+
+            # @on_init failure must not leave ClsRuntime half-started.
+            @cls(name="failing-worker", init_snapshot=True)
+            class FailingWorker:
+                @on_init
+                def init_fn(self) -> None:
+                    raise RuntimeError("boom")
+
+                @method
+                def ping(self) -> str:
+                    return "ok"
+
+            bad_rt = FailingWorker.runtime(guest_dir=guest_dir, install_signal_handlers=False)
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                bad_rt.start()
+            with self.assertRaises(RuntimeError):
+                bad_rt.dispatch("ping")
+
+            # Nested dicts inside ServerTemplate mounts must be deep-copied (no aliasing).
+            base_mounts = {"/models": {"options": {"read_only": True}}}
+            tmpl = ServerTemplate(
+                "llm-deepcopy",
+                image="rvisor/vllm:latest",
+                command=["vllm", "serve"],
+                mounts=base_mounts,
+            )
+            override_mounts = {"/cache": {"options": {"size_mib": 512}}}
+            pool = tmpl.pool("v1", mounts=override_mounts)
+            base_mounts["/models"]["options"]["read_only"] = False
+            override_mounts["/cache"]["options"]["size_mib"] = 9999
+            self.assertTrue(pool.mounts["/models"]["options"]["read_only"])
+            self.assertEqual(pool.mounts["/cache"]["options"]["size_mib"], 512)
+            # Mutating pool.mounts must not affect template.mounts either.
+            pool.mounts["/models"]["options"]["read_only"] = False
+            self.assertTrue(tmpl.mounts["/models"]["options"]["read_only"])
+
 
 if __name__ == "__main__":
     unittest.main()

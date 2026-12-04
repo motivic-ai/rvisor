@@ -1216,24 +1216,29 @@ class ClsRuntime:
         )
 
     def start(self) -> Any:
-        """Instantiate the target class, run ``@on_init``, signal ready, and arm exit hooks."""
+        """Instantiate the target class, run ``@on_init``, arm hooks, and signal ready."""
         if self._started:
             raise RuntimeError("ClsRuntime is already started")
 
-        self._instance = self._target_cls(*self._init_args, **self._init_kwargs)
-        self._started = True
+        instance = self._target_cls(*self._init_args, **self._init_kwargs)
+        self._instance = instance
         self._exited = False
         self._exit_reason = None
         self._origin = "cold_boot"
 
         on_init_attr = self._meta.hooks.get("on_init")
         if on_init_attr is not None:
-            _invoke_lifecycle_hook(self._instance, on_init_attr, "cold_boot")
+            try:
+                _invoke_lifecycle_hook(instance, on_init_attr, "cold_boot")
+            except BaseException:
+                self._instance = None
+                raise
 
-        if self._init_snapshot:
-            self._ready_signaled = signal_guest_ready(self._ready_path)
-
+        # Capture the pre-snapshot baseline events and arm exit handlers BEFORE
+        # writing /run/rvisor/ready (which is the init-snapshot freeze barrier),
+        # so clones/restores resuming right after ready detect their first event.
         self._last_events = read_guest_events(self._events_path)
+        self._started = True
 
         if self._install_signal_handlers:
             self._exit_handle = register_guest_on_exit(
@@ -1243,10 +1248,13 @@ class ClsRuntime:
                 chain_previous=True,
             )
 
-        return self._instance
+        if self._init_snapshot:
+            self._ready_signaled = signal_guest_ready(self._ready_path)
+
+        return instance
 
     def _handle_signal_exit(self, reason: str) -> None:
-        self.shutdown(reason=reason)
+        self._fire_exit(reason=reason, unregister=False)
 
     def poll_lifecycle(self) -> LifecycleOrigin | None:
         """Poll ``/run/rvisor/events`` and invoke ``@on_restore(origin)`` if advanced."""
@@ -1325,9 +1333,8 @@ class ClsRuntime:
             }
         return {"ok": True, "result": result}
 
-    def shutdown(self, reason: str = "user_shutdown") -> bool:
-        """Idempotently invoke ``@on_exit(reason)`` at most once and unregister signals."""
-        if self._exit_handle is not None:
+    def _fire_exit(self, *, reason: str, unregister: bool) -> bool:
+        if unregister and self._exit_handle is not None:
             self._exit_handle.unregister()
             self._exit_handle = None
 
@@ -1341,6 +1348,10 @@ class ClsRuntime:
         if on_exit_attr is not None:
             _invoke_lifecycle_hook(self._instance, on_exit_attr, reason)
         return True
+
+    def shutdown(self, reason: str = "user_shutdown") -> bool:
+        """Idempotently invoke ``@on_exit(reason)`` at most once and unregister signals."""
+        return self._fire_exit(reason=reason, unregister=True)
 
     def __enter__(self) -> ClsRuntime:
         if not self._started:
