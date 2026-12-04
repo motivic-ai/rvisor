@@ -22,7 +22,7 @@ Guest scripts and contract for the Vivid VNC + Chromium CDP desktop image (`dock
 - `/usr/local/bin/rvisor-desktop-ctl`: guest control CLI used by `rvisor.DesktopSandbox`:
   - `geometry` -> `WIDTH HEIGHT`
   - `screenshot [path|-]` -> PNG via `scrot` (to file or stdout)
-  - `click <x> <y> [button]` -> `xdotool mousemove --sync <x> <y> click <button>`
+  - `click <x> <y> [button]` -> `xdotool mousemove <x> <y> click <button>`
   - `type <text...>` -> `xdotool type --delay 12 -- <text>`
   - `press <key>` -> `xdotool key -- <key>`
 
