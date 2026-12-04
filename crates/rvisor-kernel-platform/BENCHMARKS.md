@@ -6344,3 +6344,134 @@ load average at end: 0.51 0.27 0.44
 ```
 
 </details>
+
+---
+
+## Bare-Metal Intel Xeon x86-64 KVM Suite (`k2_ring0`, `k3_patch_and_k4`, `runsc_scoreboard`, `rvisor-bench runtime`, core benches; issue #261)
+
+### Environment
+
+- **Machine:** Bare-metal cloud server (`systemd-detect-virt` = `none`), 1 socket × 48 cores × 2 threads = 96 vCPUs, Intel Xeon Platinum 8488C (Sapphire Rapids), 188 GiB RAM, `vmx` + `ospke` (hardware PKU/MPK), `/dev/kvm` bare-metal KVM
+- **OS & Kernel:** Ubuntu 24.04 LTS, Linux `7.0.0-1018-aws` (`x86_64`), 4 KiB pages, THP `enabled = always [madvise] never`, `defrag = [madvise]`, `shmem_enabled = [never]`
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` / `--release` optimised, commit `fe8dc17dd` (`origin/main`)
+- **Comparators:** `runsc version release-20261130.0` (`spec: 1.2.1`, `--platform=kvm`, `--platform=systrap`, `--platform=ptrace`); `Firecracker v1.18.0`
+- **Load average:** `0.62 0.21 0.07` at start, `2.96 2.18 0.92` at end (dedicated single-tenant bare-metal host)
+
+### Commands
+
+```sh
+cargo xtask fixtures --arch x86_64 --vivid --vivid-agent built
+for b in k2_ring0 k3_patch_and_k4 runsc_scoreboard; do
+  for i in 1 2 3; do cargo bench -p rvisor-kernel-platform --bench "$b"; done
+done
+for b in trap_cost kvm_dirty_log dirty_pages live_handover systrap_mt vdso_x86_64; do
+  cargo bench -p rvisor-kernel-platform --bench "$b"
+done
+cargo build --release -p rvisor-warden -p rvisor-bench
+target/release/rvisor-bench runtime --warden-bin target/release/rvisor-warden --runsc-platform kvm --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --rvisor-platforms systrap,kvm,ptrace
+target/release/rvisor-bench runtime --warden-bin target/release/rvisor-warden --runsc-platform systrap --startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024 --rvisor-platforms systrap,kvm,ptrace
+```
+
+### 1. Package K2 Bare-Metal Comparison (`k2_ring0`, 3 runs: median `[min..max]`)
+
+| Runtime / Backend | `getpid` (ns/call) | Demand `#PF` (µs/4KiB) | Host `write(2,16B)` (ns/call) | VMEXITs (sys / `#PF` / io) |
+|---|---:|---:|---:|---:|
+| native Linux | 70.6 `[70.5..70.7]` | 1.16 `[1.08..1.18]` | 97.8 `[97.2..98.4]` | — |
+| `runsc --platform=kvm` (`release-20261130.0`) | 440.6 `[439.5..467.9]` | 3.03 `[2.87..3.05]` | 4874.6 `[4865.9..5001.0]` | — |
+| `runsc --platform=systrap` (`release-20261130.0`) | 3149.6 `[3086.6..3287.5]` | 1.65 `[1.64..1.67]` | 3797.0 `[3762.9..3937.2]` | — |
+| `rvisor K1` (`KvmPlatform`, host warden) | 3098.0 `[3046.7..3120.3]` | 6.54 `[6.43..6.91]` | 2880.9 `[2841.2..2895.8]` | 20504 / 1031 / 20504 |
+| `rvisor K2(a)` (hosted Rust Ring-0, bluepill) | **56.7** `[56.6..56.8]` | 2.90 `[2.61..2.90]` (warm `1.82`) | 2536.9 `[2445.5..2550.5]` | 2 / 2 / 20502 |
+| `rvisor K2(b)` (freestanding Ring-0 + shm ring) | **58.2** `[57.6..59.4]` | **2.80** `[2.62..2.81]` (warm `1.81`) | **632.2** `[510.4..668.2]` | **1 / 1 / 1** |
+
+### 2. Package K3 Patching & K4 Hardware `WRPKRU` (`k3_patch_and_k4`, 3 runs: median `[min..max]`)
+
+Hardware probe: `CPUID(7,0).ECX PKU=1 OSPKE=1 | SYS_pkey_alloc(0,0)=1 (errno=0) | usable=true`.
+
+| Runtime / Mechanism | `getpid` (ns/call) | Trust Boundary |
+|---|---:|---|
+| native Linux | 70.5 `[70.4..70.7]` | host kernel |
+| `runsc --platform=systrap` (`release-20261130.0`) | 3123.6 `[3070.6..3235.1]` | separate stub process |
+| `rvisor K3` unpatched (`SeccompTrapPlatform`) | 1691.8 `[1588.5..1763.7]` | separate stub process |
+| `rvisor K3` + syscall-site patching (`usertrap` prototype) | 304.5 `[298.5..388.3]` | forked prototype stub |
+| `rvisor K4` (in-process + real hardware `WRPKRU`) | **29.5** `[29.5..29.7]` | single process (guest + warden shared; not multi-tenant safe without outer VM) |
+
+### 3. Three-Column Platform Scoreboard (`runsc_scoreboard`, 3 runs: median `[min..max]`)
+
+| Column / Backend | `getpid` (ns) | `writeio` (ns) | Demand `#PF` (µs/4KiB) | Eager `mmap` (µs/4KiB) |
+|---|---:|---:|---:|---:|
+| native Linux | 70.8 `[70.4..71.6]` | 97.8 `[97.4..98.3]` | 1.15 `[1.10..1.16]` | — |
+| `runsc --platform=systrap` (`release-20261130.0`) | 3128.6 `[3118.6..3156.7]` | 3837.2 `[3623.8..3838.7]` | 1.63 `[1.57..1.63]` | — |
+| `runsc --platform=kvm` (bare-metal) | 453.9 `[444.2..484.6]` | 4861.1 `[4845.3..4968.9]` | 2.82 `[2.81..2.85]` | — |
+| `runsc --platform=ptrace` | 15259.0 `[14754.3..16013.3]` | 14600.3 `[14565.4..15085.7]` | 1.74 `[1.66..1.74]` | — |
+| `rvisor SeccompTrap` (`spin_ns=50us`) | **1687.3** `[1684.8..1775.5]` | **1801.4** `[1764.6..1865.8]` | 5.94 `[5.87..6.25]` | **1.55** `[1.53..1.55]` |
+| `rvisor SeccompTrap` (`spin_ns=0`) | 6336.2 `[6312.4..6478.1]` | 6520.2 `[6178.3..6601.8]` | 32.24 `[32.12..32.89]` | 1.56 `[1.48..1.56]` |
+| `rvisor KvmPlatform` (bare-metal K1) | 2776.8 `[2773.1..2780.0]` | **2896.2** `[2893.1..2908.4]` | 6.70 `[6.65..6.74]` | **2.66** `[2.44..2.74]` |
+| `rvisor PtracePlatform` | **3906.3** `[3848.1..3909.2]` | **4004.9** `[4001.3..4005.9]` | 11.16 `[11.13..11.18]` | **1.35** `[1.29..1.44]` |
+
+### 4. End-to-End Three-Column Runtime Scoreboard (`rvisor-bench runtime`, bare-metal)
+
+| Metric | native (host) | `runsc` (`kvm`) | `runsc` (`systrap`) | `rvisor` (`systrap`) | `rvisor` (`kvm`) | `rvisor` (`ptrace`) |
+|---|---:|---:|---:|---:|---:|---:|
+| Start-up (p50) | 0.36–0.37 ms | 65.12 ms | 26.10 ms | **4.16 ms** | **17.54 ms** | **3.75–3.89 ms** |
+| Syscall (`getpid`, raw / libc-shaped) | 75.4 / 75.1 ns | 439.2 / 445.6 ns | 2994.1 / 1236.9 ns | 1504.9 / **689.9 ns** | 2878.9 / 2869.9 ns | 3862.9 / 3815.4 ns |
+| Page fault (4 KiB anon) | 1.07–1.22 µs | 3.00 µs | 1.71 µs | **1.45–1.71 µs** | 3.47–3.49 µs | **1.56–1.58 µs** |
+| Memory per sandbox (host PSS) | 52–56 KiB | 56,439 KiB | 51,165 KiB | **8,145–8,170 KiB** | **7,970–12,019 KiB** | **7,740–7,994 KiB** |
+| Snapshot (1024 pages / 4 MiB) | — | 12.58 ms | 12.39 ms | **5.83–5.99 ms** | **5.82–5.91 ms** | **5.35–5.60 ms** |
+| Restore (lazy / runsc bg) | — | 98.55 ms | 27.73 ms | **3.08–3.09 ms** | **2.91–2.95 ms** | **2.62–2.80 ms** |
+| Loopback TCP 64 B RTT (p50) | 3.58 µs | 23.07 µs | 60.83 µs | **18.60–18.82 µs** | 37.75–38.36 µs | 32.46–40.05 µs |
+| Loopback TCP bulk (16 MiB) | 29.0–35.7 Gbps | 2.48 Gbps | 2.33 Gbps | **6.02–6.26 Gbps** | **4.55–4.58 Gbps** | **4.68–4.72 Gbps** |
+
+### 5. Core Bare-Metal Platform Microbenches & Acceptance Verification
+
+- **`trap_cost`:** `SeccompTrap (spin_ns=50us)` `getpid` p50 `0.64 µs`, `#PF` p50 `5.34 µs`; `KvmPlatform` (bare-metal) `getpid` p50 `2.77 µs`, `#PF` p50 `3.86 µs`, MM ops `0.07–0.15 µs`; 4 GiB 2 MiB PDE bulk map `17.52 µs` vs 4 KiB PTE `5,823.57 µs` (**332× faster**); `LinuxHost` vDSO clocks `14.7 ns/call` vs `102 ns` raw syscall.
+- **`kvm_dirty_log`:** `KvmPlatform(dirty_ring)` 4 GiB slot `take_p50` = `0.1 µs` (0 dirty), `1.3 µs` (1 dirty), `167.5 µs` (4096 dirty) vs legacy bitmap `39.1 µs` / `40.1 µs` / `1,048.9 µs` (**6.3×–391× faster**).
+- **`dirty_pages`:** 64 MiB clean `PrivateAnon` `PAGEMAP_SCAN` `0.4 µs` vs `pread64` `52.9 µs` (**119× faster**); `SharedMemfd` `cachestat_hybrid` catches 100% of cross-mapping and `MADV_PAGEOUT` pages (`28.4–30.9 µs` on 16 MiB).
+- **`live_handover`:** total cutover p50 **`65.3 µs`** (1 vCPU) / **`125.4 µs`** (4 vCPUs); idle lifeline=0 CPU `0.000 ms`, `14 KiB` PSS.
+- **`systrap_mt`:** patching on reaches **1.92 Mtraps/s** (1 vCPU), **6.92 Mtraps/s** (8 vCPUs shared space), and **13.48 Mtraps/s** (8 spaces).
+- **`vdso_x86_64`:** guest vDSO `clock_gettime` **`21.53 ns/call`** vs ptrace trap `4,001 ns/call` (**185.8× speedup**).
+- **Bare-metal acceptance tests (`rvisor-kernel-platform`, debug, `--include-ignored --test-threads=4`):** **156/156 passed** across all 9 suites (`acceptance_kvm_x86_64` 41/41, `acceptance_systrap_x86_64` 62/62, `acceptance_r3_x86_64` 13/13, `acceptance_k5_vdso_x86_64` 5/5, `live_stub_handover_x86_64` 7/7, `x86_64_m11_readiness` 4/4, `xsave_fp_state` 3/3, `r3_edge_cases` 4/4, `device_mmio` 17/17).
+- **Not verified in this run (`firecracker_compare`):** Vivid's guest kernel timed out with empty `hvc0` on bare-metal Intel Xeon 8488C (`Linux 7.0.0-1018-aws`), reproducing open issue `#1938` (Vivid Linux boot on Intel KVM hosts); bare-metal Vivid vs Firecracker numbers await the `#1938` fix.
+
+### Decisions Driven by These Bare-Metal Measurements
+
+1. **Package K2 settled in favor of K2(b) (Ring-0 + shared-memory Host I/O Ring) over K2(a) (bluepill) for future in-guest KVM work:** Both K2(a) (`56.7 ns`) and K2(b) (`58.2 ns`) beat bare-metal `runsc --platform=kvm` (`440.6 ns`) by **7.6–7.8×** and beat native Linux `getpid` (`70.6 ns`) on pure syscalls, and both beat `runsc --platform=kvm` on demand `#PF` (`2.80–2.90 µs` cold / `1.81 µs` warm vs `3.03 µs`). On host-crossing I/O (`write(2,16B)`), however, K2(b)'s shared-memory ring cuts latency **4.0× vs K2(a)** (`632.2 ns` vs `2,536.9 ns`) and **7.7× vs `runsc --platform=kvm`** (`4,874.6 ns`) by collapsing 20,501 host I/Os into **1 VMEXIT total**.
+2. **Package K4 (`WRPKRU`) settled on real Intel `OSPKE` hardware:** Real hardware `WRPKRU` reaches **`29.5 ns/call`** (`2.4×` faster than native `getpid`), confirming the theoretical ceiling while keeping K4 strictly rejected for multi-tenant isolation because Ring-3 `WRPKRU(0)` is unprivileged.
+3. **Production defaults validated on bare metal:** `SeccompTrapPlatform` (with usertrap patching) beats `runsc --platform=systrap` across every end-to-end metric (6.3× faster startup, 1.7–2.0× faster syscall, 6.3× lower PSS, 2.1× faster snapshot, 9.0× faster restore, 3.3× lower loopback RTT, 2.7× higher loopback throughput). `KvmPlatform` (K1) beats `runsc --platform=kvm` by 3.7× on startup, 4.7× on PSS, 2.1× on snapshot, 33.9× on lazy restore, and 1.8× on bulk loopback TCP; `DirtyRing` stays the default dirty-tracking backend.
+
+### Raw Output (Representative Rep 1 of 3)
+
+<details><summary>Bare-metal Intel Xeon 8488C raw output at fe8dc17dd (k2_ring0, k3_patch_and_k4, runsc_scoreboard, runtime)</summary>
+
+```text
+commit: fe8dc17dd97a9a8cfeffc2c891cebbc5c9734087
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+uname: Linux 7.0.0-1018-aws x86_64 | virt: none | 96 CPUs (Intel(R) Xeon(R) Platinum 8488C) | 188 GiB | vmx + ospke
+runsc: runsc version release-20261130.0 spec: 1.2.1
+
+=== k2_ring0 (rep 1/3) ===
+| native Linux                                 |   70.5 ns | 1.18 us |   97.2 ns | - / - / - |
+| runsc --platform=kvm                         |  439.5 ns | 3.03 us | 5001.0 ns | - / - / - |
+| runsc --platform=systrap                     | 3149.6 ns | 1.64 us | 3937.2 ns | - / - / - |
+| rvisor K1 (KvmPlatform, host warden)         | 3120.3 ns | 6.91 us | 2880.9 ns | 20504 / 1031 / 20504 |
+| rvisor K2(a) (hosted Rust Ring-0, bluepill)  |   56.8 ns | 2.90 us | 2550.5 ns | 2 / 2 / 20502 |
+| rvisor K2(b) (freestanding Ring-0 + shm ring)|   59.4 ns | 2.80 us |  668.2 ns | 1 / 1 / 1 |
+
+=== k3_patch_and_k4 (rep 1/3) ===
+PKU/MPK hardware probe: CPUID(7,0).ECX PKU=1 OSPKE=1 | SYS_pkey_alloc(0,0)=1 (errno=0) | usable=true
+| native Linux                                      |   70.5 ns |
+| runsc --platform=systrap                          | 3070.6 ns |
+| rvisor K3 unpatched (SeccompTrapPlatform)         | 1763.7 ns |
+| rvisor K3 + syscall-site patching (usertrap)      |  388.3 ns |
+| rvisor K4 (in-process + hardware WRPKRU)          |   29.5 ns |
+
+=== runsc_scoreboard (rep 1/3) ===
+native Linux                         | syscall=    71.60 ns | writeio=    97.84 ns | page_fault=  1.161 us
+runsc --platform=systrap             | syscall=  3128.59 ns | writeio=  3623.79 ns | page_fault=  1.573 us
+runsc --platform=kvm (bare-metal)    | syscall=   444.24 ns | writeio=  4845.33 ns | page_fault=  2.847 us
+runsc --platform=ptrace              | syscall= 16013.25 ns | writeio= 14565.35 ns | page_fault=  1.744 us
+rvisor SeccompTrap (spin_ns=50us)    | syscall=  1687.25 ns | writeio=  1865.82 ns | lazy_pf=  5.944 us | eager_mmap= 1.554 us
+rvisor KvmPlatform (bare-metal)      | syscall=  2780.00 ns | writeio=  2893.09 ns | lazy_pf=  6.652 us | eager_mmap= 2.438 us
+rvisor PtracePlatform                | syscall=  3909.18 ns | writeio=  4001.28 ns | lazy_pf= 11.132 us | eager_mmap= 1.441 us
+```
+
+</details>
