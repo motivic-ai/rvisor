@@ -740,6 +740,10 @@ fn synthesize_ndp_na(src_mac: [u8; 6], ipv6: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let target_ip = &ipv6[IPV6_HDR_LEN + 8..IPV6_HDR_LEN + 24];
+    if target_ip[0] == 0xff {
+        // RFC 4861 §7.1.1: Target Address must not be a multicast address.
+        return None;
+    }
 
     let total_len = ETH_HDR_LEN + IPV6_HDR_LEN + ICMPV6_NA_LEN;
     let mut frame = vec![0u8; total_len];

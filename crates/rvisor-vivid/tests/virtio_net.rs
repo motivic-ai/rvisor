@@ -193,7 +193,9 @@ fn make_machine_config(rootfs: File, net_dev: Net<Box<dyn NetBackend>>) -> Machi
         },
         root_disk: Some(root_disk),
         output_capacity: 256 * 1024,
-        agent_channel: None,
+        // Include an agent channel before `extra.net` so snapshot/restore also proves
+        // `validate_restore_inputs` matches `build_unbooted` device slot order.
+        agent_channel: Some(Default::default()),
         extra: ExtraDevices {
             net: Some(net_dev),
             ..Default::default()

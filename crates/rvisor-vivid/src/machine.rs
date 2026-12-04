@@ -1021,6 +1021,9 @@ fn run_net_loop(
                         Ok(true) => (true, true, None),
                         Ok(false) => (true, false, None),
                         Err(Error::Platform(err)) => (false, false, Some(err)),
+                        // Non-platform arming failure (e.g., transient backend I/O error): fall
+                        // back to polling both `notify` and `rx_wake_fd` so the next host event
+                        // or guest kick still wakes the loop without ending the machine.
                         Err(_) => (true, false, None),
                     }
                 }
@@ -1899,19 +1902,6 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
         )?;
         next_transport += 1;
     }
-    if let Some(net_dev) = config.extra.net.as_ref() {
-        let Some(net_state) = decoded.devices.transports.get(next_transport) else {
-            return Err(Error::SnapshotMalformed("missing net transport state"));
-        };
-        validate_transport_state_against_regions(
-            net_dev.device_type(),
-            net_dev.features(),
-            net_dev.config_generation(),
-            net_dev.queue_max_sizes(),
-            net_state,
-            &regions,
-        )?;
-    }
     let agent_channel = match config.agent_channel {
         Some(ac) => {
             let Some(agent_state) = decoded.devices.transports.get(next_transport) else {
@@ -1948,19 +1938,6 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
             &regions,
         )?;
         next_transport += 1;
-    }
-    if let Some(net_dev) = config.extra.net.as_ref() {
-        let Some(net_state) = decoded.devices.transports.get(next_transport) else {
-            return Err(Error::SnapshotMalformed("missing net transport state"));
-        };
-        validate_transport_state_against_regions(
-            net_dev.device_type(),
-            net_dev.features(),
-            net_dev.config_generation(),
-            net_dev.queue_max_sizes(),
-            net_state,
-            &regions,
-        )?;
     }
     for &(start, len) in &placed {
         let Some(state) = decoded.devices.transports.get(next_transport) else {
