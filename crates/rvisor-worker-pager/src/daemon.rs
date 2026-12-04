@@ -1629,6 +1629,24 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         ids
     };
 
+    if exit_on_stdin_eof {
+        let stop = Arc::clone(&sig_stop);
+        let _ = thread::Builder::new()
+            .name("pager-stdin-eof".into())
+            .spawn(move || {
+                let mut buf = [0u8; 16];
+                let stdin = std::io::stdin();
+                loop {
+                    match stdin.lock().read(&mut buf) {
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                stop.store(true, Ordering::Release);
+            });
+    }
+
     if let Some(ms) = exit_after_ms {
         let deadline = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < deadline
@@ -1638,21 +1656,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
             let remaining = deadline.saturating_duration_since(Instant::now());
             thread::sleep(remaining.min(Duration::from_millis(20)));
         }
-    } else if exit_on_stdin_eof {
-        let mut buf = [0u8; 16];
-        let stdin = std::io::stdin();
-        loop {
-            if sig_stop.load(Ordering::Acquire) || daemon.shared.shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            match stdin.lock().read(&mut buf) {
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
     } else {
-        // Stay alive until terminated by SIGTERM/SIGINT or supervisor shutdown even when spawned with Stdio::null().
+        // Stay alive until SIGTERM/SIGINT, stdin EOF (when enabled), or supervisor shutdown.
         while !sig_stop.load(Ordering::Acquire) && !daemon.shared.shutdown.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(50));
         }
@@ -1714,15 +1719,15 @@ fn parse_s3_credentials_file(contents: &str, path: &Path) -> Result<(String, Str
             }
         }
     }
-    let ak = access_key.ok_or_else(|| {
+    let ak = access_key.filter(|s| !s.is_empty()).ok_or_else(|| {
         PagerError::InvalidConfig(format!(
-            "missing AWS_ACCESS_KEY_ID in --s3-credentials-file {}",
+            "missing or empty AWS_ACCESS_KEY_ID in --s3-credentials-file {}",
             path.display()
         ))
     })?;
-    let sk = secret_key.ok_or_else(|| {
+    let sk = secret_key.filter(|s| !s.is_empty()).ok_or_else(|| {
         PagerError::InvalidConfig(format!(
-            "missing AWS_SECRET_ACCESS_KEY in --s3-credentials-file {}",
+            "missing or empty AWS_SECRET_ACCESS_KEY in --s3-credentials-file {}",
             path.display()
         ))
     })?;
@@ -2769,6 +2774,12 @@ mod tests {
         assert_eq!(sk2, "sk2");
 
         assert!(parse_s3_credentials_file("AWS_ACCESS_KEY_ID=only-ak\n", p).is_err());
+        assert!(
+            parse_s3_credentials_file("AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=sk\n", p).is_err()
+        );
+        assert!(
+            parse_s3_credentials_file("AWS_ACCESS_KEY_ID=ak\nAWS_SECRET_ACCESS_KEY=\n", p).is_err()
+        );
         assert!(parse_s3_credentials_file("BAD_LINE_NO_EQUALS\n", p).is_err());
         assert!(parse_s3_credentials_file("UNKNOWN_KEY=1\n", p).is_err());
     }

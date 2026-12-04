@@ -97,15 +97,21 @@ pub fn write_addr_file(path: &Path, addr: &str) -> Result<(), VolumeError> {
             .open(&candidate)
         {
             Ok(mut f) => {
-                writeln!(f, "{addr}")?;
-                f.sync_all()?;
+                if let Err(e) = writeln!(f, "{addr}").and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(VolumeError::Io(e));
+                }
                 break candidate;
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(VolumeError::Io(e)),
         }
     };
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(VolumeError::Io(e));
+    }
     Ok(())
 }
 
