@@ -1,6 +1,8 @@
 //! `copy_file_range(2)` — copy between two regular files inside the kernel.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_COPY_FILE_RANGE as SYS_COPY_FILE_RANGE_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_COPY_FILE_RANGE as SYS_COPY_FILE_RANGE_X86_64;
 use rvisor_kernel_fs::{FileKind, OpenFlags, SeekFrom};
 
 use crate::sys::_fs::{file_info, offset_from_arg, tri};
@@ -8,8 +10,8 @@ use crate::sys::_sock::{MAX_RW_COUNT, fd_from_arg, require_vfs};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "copy_file_range";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(285);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(326);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_COPY_FILE_RANGE_ARM64 as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_COPY_FILE_RANGE_X86_64 as usize);
 
 const CHUNK: usize = 64 * 1024;
 
@@ -30,8 +32,12 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     if in_info.kind == FileKind::DIRECTORY || out_info.kind == FileKind::DIRECTORY {
         return Errno::EISDIR.into();
     }
-    let regular =
-        |k: FileKind| matches!(k, FileKind::REGULAR | FileKind::EXTENT_FILE | FileKind::MEMFD);
+    let regular = |k: FileKind| {
+        matches!(
+            k,
+            FileKind::REGULAR | FileKind::EXTENT_FILE | FileKind::MEMFD
+        )
+    };
     if !regular(in_info.kind) || !regular(out_info.kind) {
         return Errno::EINVAL.into();
     }

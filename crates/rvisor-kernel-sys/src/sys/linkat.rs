@@ -1,15 +1,16 @@
 //! `linkat(2)` — create a hard link (`AT_SYMLINK_FOLLOW` resolves a trailing symlink).
 
-use rvisor_kernel_arch::x86_64::syscall::SYS_LINKAT as SYS_LINKAT_X86_64;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::AT_SYMLINK_FOLLOW;
+use rvisor_kernel_arch::arm64::syscall::SYS_LINKAT as SYS_LINKAT_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_LINKAT as SYS_LINKAT_X86_64;
 use rvisor_kernel_fs::PinnedPath;
 
-use crate::sys::_fs::{ARM64_SYS_LINKAT, AT_EMPTY_PATH, at_start, read_path, require_fs, tri};
+use crate::sys::_fs::{AT_EMPTY_PATH, at_start, read_path, require_fs, tri};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "linkat";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_LINKAT);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_LINKAT_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_LINKAT_X86_64 as usize);
 
 /// Shared by `linkat(2)` and x86-64 `link(2)`.

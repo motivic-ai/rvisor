@@ -5,13 +5,14 @@
 //! and VMA coverage checks pass there is no separate page-cache writeback step.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_MSYNC as SYS_MSYNC_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_MSYNC as SYS_MSYNC_X86_64;
 use rvisor_kernel_mm::Madvise;
 
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "msync";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(227);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_MSYNC_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_MSYNC_X86_64 as usize);
 
 const MS_ASYNC: u32 = 1;

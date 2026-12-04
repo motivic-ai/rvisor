@@ -11,7 +11,6 @@ use rvisor_kernel_abi::fcntl::{
 };
 use rvisor_kernel_abi::signal::{SIGPIPE, SigInfo};
 use rvisor_kernel_arch::ArchKind;
-use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{FileDescription, FsContext, WaitEntry, WaitQueue};
 use rvisor_kernel_fs::{
     EpollEvent, EpollWaitOutcome, FdTable, FileKind, OpenFlags, PATH_MAX, PathHandle, PinnedFile,
@@ -24,25 +23,6 @@ use rvisor_kernel_task::{ClockId, Deadline, TaskTables, WaitKind, WaitResult, Wa
 
 use crate::signal::restart_record_matches;
 use crate::{RestartKind, SyscallCtx, SyscallOutcome};
-
-// Linux arm64 (`include/uapi/asm-generic/unistd.h`) socket syscall numbers.
-pub(crate) const ARM64_SYS_SOCKET: usize = 198;
-pub(crate) const ARM64_SYS_SOCKETPAIR: usize = 199;
-pub(crate) const ARM64_SYS_BIND: usize = 200;
-pub(crate) const ARM64_SYS_LISTEN: usize = 201;
-pub(crate) const ARM64_SYS_ACCEPT: usize = 202;
-pub(crate) const ARM64_SYS_CONNECT: usize = 203;
-pub(crate) const ARM64_SYS_GETSOCKNAME: usize = 204;
-pub(crate) const ARM64_SYS_GETPEERNAME: usize = 205;
-pub(crate) const ARM64_SYS_SENDTO: usize = 206;
-pub(crate) const ARM64_SYS_RECVFROM: usize = 207;
-pub(crate) const ARM64_SYS_SETSOCKOPT: usize = 208;
-pub(crate) const ARM64_SYS_GETSOCKOPT: usize = 209;
-pub(crate) const ARM64_SYS_SHUTDOWN: usize = 210;
-pub(crate) const ARM64_SYS_SENDMSG: usize = 211;
-pub(crate) const ARM64_SYS_RECVMSG: usize = 212;
-pub(crate) const ARM64_SYS_ACCEPT4: usize = 242;
-pub(crate) const ARM64_SYS_EPOLL_PWAIT2: usize = 441;
 
 /// Linux `SOL_SOCKET` option number for `SO_TYPE`.
 pub(crate) const SO_TYPE: i32 = 3;
@@ -139,18 +119,6 @@ pub(crate) fn is_fd_nonblock(
     };
     vfs.unpin_file(thread, pinned);
     Ok(flags.ok_or(Errno::EBADF)?.contains(OpenFlags::NONBLOCK))
-}
-
-#[inline]
-fn host_err_to_errno(err: HostError) -> Errno {
-    match err {
-        HostError::OutOfMemory => Errno::ENOMEM,
-        HostError::InvalidArgument => Errno::EINVAL,
-        HostError::NotFound => Errno::ENOENT,
-        HostError::Unsupported => Errno::ENOSYS,
-        HostError::Io(raw) if raw > 0 => Errno(raw),
-        HostError::Io(_) => Errno::EIO,
-    }
 }
 
 /// Panic-safe RAII unpin guard for a pinned [`FileDescription`] across blocking waits.
@@ -340,7 +308,7 @@ pub(crate) fn wait_for_fd_readiness(
             Err(err) => {
                 entries_guard.detach_all(ctx.thread);
                 pinned_guard.unpin(ctx.thread);
-                return Err(SyscallOutcome::Error(host_err_to_errno(err)));
+                return Err(SyscallOutcome::Error(err.to_errno()));
             }
         }
     }
@@ -540,7 +508,7 @@ pub(crate) fn retry_fd_blocking<'a, T>(
                 entries_guard.detach_all(ctx.thread);
                 pinned_guard.unpin(ctx.thread);
                 clear_matching_restart_record(ctx, current_pc);
-                return Err(SyscallOutcome::Error(host_err_to_errno(err)));
+                return Err(SyscallOutcome::Error(err.to_errno()));
             }
         }
     }

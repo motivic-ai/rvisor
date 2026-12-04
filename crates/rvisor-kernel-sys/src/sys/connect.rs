@@ -1,19 +1,20 @@
 //! `connect(2)` — initiate a socket connection (blocking on `EINPROGRESS` for blocking sockets).
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_CONNECT as SYS_CONNECT_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_CONNECT as SYS_CONNECT_X86_64;
 use rvisor_kernel_fs::PollEvents;
-use rvisor_kernel_net::abi::{SOL_SOCKET};
+use rvisor_kernel_net::abi::SOL_SOCKET;
 
 use crate::signal::restart_record_matches;
 use crate::sys::_sock::{
-    ARM64_SYS_CONNECT, SO_ERROR, caller_creds, clear_matching_restart_record, fd_from_arg,
-    is_fd_nonblock, require_net, socklen_from_arg, wait_for_fd_readiness,
+    SO_ERROR, caller_creds, clear_matching_restart_record, fd_from_arg, is_fd_nonblock,
+    require_net, socklen_from_arg, wait_for_fd_readiness,
 };
 use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "connect";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_CONNECT);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_CONNECT_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_CONNECT_X86_64 as usize);
 
 /// `RestartRecord::phase` tag indicating a blocking `connect(2)` already sent its

@@ -2,10 +2,11 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGCHLD, SIGCONT};
+use rvisor_kernel_arch::arm64::syscall::SYS_WAITID as SYS_WAITID_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_WAITID as SYS_WAITID_X86_64;
 use rvisor_kernel_task::{
-    CLD_CONTINUED, CLD_STOPPED, ExitStatus, WALL, WCLONE, WCONTINUED, WEXITED, WNOHANG,
-    WNOTHREAD, WNOWAIT, WSKIP_EXITED, WSTOPPED, wifcontinued, wifstopped, wstopsig,
+    CLD_CONTINUED, CLD_STOPPED, ExitStatus, WALL, WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD,
+    WNOWAIT, WSKIP_EXITED, WSTOPPED, wifcontinued, wifstopped, wstopsig,
 };
 
 use crate::process::wait_child;
@@ -13,7 +14,7 @@ use crate::sys::getrusage::rusage_bytes;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "waitid";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(95);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_WAITID_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_WAITID_X86_64 as usize);
 
 const P_ALL: u64 = 0;

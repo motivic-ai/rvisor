@@ -1,18 +1,19 @@
 //! `utimensat(2)` — set `atime`/`mtime` (`UTIME_NOW`, `UTIME_OMIT`, `NULL` path = `dirfd`).
 
-use rvisor_kernel_arch::x86_64::syscall::SYS_UTIMENSAT as SYS_UTIMENSAT_X86_64;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::AT_FDCWD;
 use rvisor_kernel_abi::time::Timespec;
+use rvisor_kernel_arch::arm64::syscall::SYS_UTIMENSAT as SYS_UTIMENSAT_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_UTIMENSAT as SYS_UTIMENSAT_X86_64;
 use rvisor_kernel_fs::UtimeSpec;
 
 use crate::sys::_fs::{
-    ARM64_SYS_UTIMENSAT, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, read_path_raw, require_fs, tri, with_at,
+    AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, read_path_raw, require_fs, tri, with_at,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "utimensat";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_UTIMENSAT);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_UTIMENSAT_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_UTIMENSAT_X86_64 as usize);
 
 const UTIME_NOW: i64 = (1 << 30) - 1;

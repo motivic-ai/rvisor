@@ -1,6 +1,7 @@
 //! `mincore(2)` — every mapped page is reported resident (`ENOMEM` for a hole).
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_MINCORE as SYS_MINCORE_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_MINCORE as SYS_MINCORE_X86_64;
 use rvisor_kernel_mm::Madvise;
 
@@ -8,7 +9,7 @@ use crate::sys::_fs::tri;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "mincore";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(232);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_MINCORE_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_MINCORE_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {

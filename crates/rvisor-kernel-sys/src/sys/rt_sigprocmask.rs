@@ -3,12 +3,13 @@
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SIGSET_SIZE};
 use rvisor_kernel_arch::arm64::syscall::SYS_RT_SIGPROCMASK;
+use rvisor_kernel_arch::x86_64::syscall::SYS_RT_SIGPROCMASK as SYS_RT_SIGPROCMASK_X86_64;
 
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "rt_sigprocmask";
 pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_RT_SIGPROCMASK as usize);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(14);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_RT_SIGPROCMASK_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let how = args.args[0] as i32;

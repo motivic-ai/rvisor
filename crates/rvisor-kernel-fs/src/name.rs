@@ -261,11 +261,5 @@ impl FrozenStrTable {
 
 #[inline]
 pub(crate) fn host_to_errno(err: HostError) -> Errno {
-    match err {
-        HostError::OutOfMemory => Errno::ENOMEM,
-        HostError::InvalidArgument => Errno::EINVAL,
-        HostError::NotFound => Errno::ENOENT,
-        HostError::Unsupported => Errno::EOPNOTSUPP,
-        HostError::Io(e) => Errno(e),
-    }
+    err.to_errno()
 }

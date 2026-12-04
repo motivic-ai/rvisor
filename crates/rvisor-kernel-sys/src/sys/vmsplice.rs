@@ -1,19 +1,19 @@
 //! `vmsplice(2)` — splice user pages (`iovec` array) into or out of a pipe.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_VMSPLICE as SYS_VMSPLICE_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_VMSPLICE as SYS_VMSPLICE_X86_64;
 use rvisor_kernel_fs::{FileKind, OpenFlags, PollEvents};
 
 use crate::sys::_fs::{
     file_info, gather_iovecs_capped, iov_total, read_iovecs, scatter_iovecs, tri,
 };
-use crate::sys::_sock::{
-    MAX_RW_COUNT, fd_from_arg, queue_sigpipe, require_vfs, retry_fd_blocking,
-};
+use crate::sys::_sock::{MAX_RW_COUNT, fd_from_arg, queue_sigpipe, require_vfs, retry_fd_blocking};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "vmsplice";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(75);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(278);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_VMSPLICE_ARM64 as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_VMSPLICE_X86_64 as usize);
 
 /// Non-blocking flag (`SPLICE_F_NONBLOCK`).
 const SPLICE_F_NONBLOCK: u32 = 2;

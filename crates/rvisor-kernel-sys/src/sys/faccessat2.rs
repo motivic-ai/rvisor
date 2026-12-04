@@ -2,17 +2,18 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::AT_FDCWD;
+use rvisor_kernel_arch::arm64::syscall::SYS_FACCESSAT2 as SYS_FACCESSAT2_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_FACCESSAT2 as SYS_FACCESSAT2_X86_64;
 use rvisor_kernel_fs::{DacCred, LookupFlags, MountFlags, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 
 use crate::sys::_fs::{
-    ARM64_SYS_FACCESSAT2, AT_EACCESS, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, caller_cred, file_info,
-    read_path_raw, require_fs, tri, with_at,
+    AT_EACCESS, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, caller_cred, file_info, read_path_raw,
+    require_fs, tri, with_at,
 };
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "faccessat2";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_FACCESSAT2);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_FACCESSAT2_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_FACCESSAT2_X86_64 as usize);
 
 const W_OK: u32 = 2;

@@ -1,12 +1,13 @@
 //! `mknodat(2)` — create a regular file, FIFO, socket or device node.
 
+use rvisor_kernel_arch::arm64::syscall::SYS_MKNODAT as SYS_MKNODAT_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_MKNODAT as SYS_MKNODAT_X86_64;
 
-use crate::sys::_fs::{ARM64_SYS_MKNODAT, caller_cred, read_path, tri, with_at};
+use crate::sys::_fs::{caller_cred, read_path, tri, with_at};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "mknodat";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_MKNODAT);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_MKNODAT_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_MKNODAT_X86_64 as usize);
 
 /// Shared by `mknodat(2)` and x86-64 `mknod(2)`. `dev` is the kernel's 32-bit `dev_t`,

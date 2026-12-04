@@ -2,6 +2,7 @@
 //! `SCM_CREDENTIALS`) and send on a socket.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_SENDMSG as SYS_SENDMSG_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_SENDMSG as SYS_SENDMSG_X86_64;
 use rvisor_kernel_fs::PollEvents;
 use rvisor_kernel_net::abi::{MsgFlags, SOCK_STREAM, SOL_SOCKET};
@@ -9,14 +10,14 @@ use rvisor_kernel_net::sockabi::{LinuxIovec, LinuxMsgHdr, decode_cmsgs};
 use rvisor_kernel_net::vfs_seam::SendMsgControl;
 
 use crate::sys::_sock::{
-    ARM64_SYS_SENDMSG, MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, SO_TYPE, UIO_MAXIOV, caller_creds,
+    MAX_CMSG_LEN, MAX_RW_COUNT, MAX_SOCK_IO, SO_TYPE, UIO_MAXIOV, caller_creds,
     clear_matching_restart_record, fd_from_arg, is_fd_nonblock, queue_sigpipe, require_net,
     retry_fd_blocking,
 };
 use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "sendmsg";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_SENDMSG);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_SENDMSG_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_SENDMSG_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {

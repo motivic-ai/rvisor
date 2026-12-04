@@ -38,15 +38,25 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             .tasks
             .caps(ctx.owner.handle())
             .has_effective(CAP_SYS_PTRACE);
-        // Only SUID_DUMP_USER (1) permits cross-thread-group access without CAP_SYS_PTRACE
-        // (UID/GID equality holds trivially under the sandbox's fixed root identity).
-        let dumpable = ctx
-            .tasks
-            .dumpable(target_meta.thread_group)
-            .unwrap_or(0)
-            == SUID_DUMP_USER;
-        if !same_tg && !has_ptrace && !dumpable {
-            return Errno::EPERM.into();
+        if !same_tg && !has_ptrace {
+            // Linux `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` requires both
+            // `SUID_DUMP_USER` (1) and caller real UID/GID matching all target UID/GIDs.
+            let dumpable =
+                ctx.tasks.dumpable(target_meta.thread_group).unwrap_or(0) == SUID_DUMP_USER;
+            let Some(target_creds) = ctx.tasks.task_credentials_by_handle(ctx.thread, target)
+            else {
+                return Errno::ESRCH.into();
+            };
+            let caller = ctx.tasks.task_credentials(ctx.owner);
+            let creds_match = caller.ruid == target_creds.euid
+                && caller.ruid == target_creds.suid
+                && caller.ruid == target_creds.ruid
+                && caller.rgid == target_creds.egid
+                && caller.rgid == target_creds.sgid
+                && caller.rgid == target_creds.rgid;
+            if !dumpable || !creds_match {
+                return Errno::EPERM.into();
+            }
         }
         match ctx.tasks.get_robust_list_for_task(target) {
             Some(pair) => pair,

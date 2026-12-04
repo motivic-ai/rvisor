@@ -1,15 +1,16 @@
 //! `pread64(2)` — read at an explicit offset without moving the file offset.
 
-use rvisor_kernel_arch::x86_64::syscall::SYS_PREAD64 as SYS_PREAD64_X86_64;
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_PREAD64 as SYS_PREAD64_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_PREAD64 as SYS_PREAD64_X86_64;
 use rvisor_kernel_fs::{FileKind, OpenFlags};
 
-use crate::sys::_fs::{ARM64_SYS_PREAD64, file_info, offset_from_arg, tri};
+use crate::sys::_fs::{file_info, offset_from_arg, tri};
 use crate::sys::_sock::{MAX_RW_COUNT, MAX_SOCK_IO, fd_from_arg, require_vfs};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "pread64";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_PREAD64);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_PREAD64_ARM64 as usize);
 pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_PREAD64_X86_64 as usize);
 
 /// Validate a positional read in Linux's order: seekable (`ESPIPE`), readable (`EBADF`),

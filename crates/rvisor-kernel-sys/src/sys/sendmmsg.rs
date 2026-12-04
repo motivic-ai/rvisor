@@ -1,6 +1,8 @@
 //! `sendmmsg(2)` — send multiple messages on a socket in one syscall.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_SENDMMSG as SYS_SENDMMSG_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_SENDMMSG as SYS_SENDMMSG_X86_64;
 use rvisor_kernel_fs::FileKind;
 use rvisor_kernel_net::sockabi::LinuxMsgHdr;
 
@@ -9,8 +11,8 @@ use crate::sys::_sock::{UIO_MAXIOV, fd_from_arg, require_net};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "sendmmsg";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(269);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(307);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_SENDMMSG_ARM64 as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_SENDMMSG_X86_64 as usize);
 
 /// Size of 64-bit Linux `struct mmsghdr` (`struct msghdr` (56 B) + `u32 msg_len` + 4 B pad).
 const MMSGHDR_WIRE_LEN: usize = 64;

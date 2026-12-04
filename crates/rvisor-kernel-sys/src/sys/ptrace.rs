@@ -3,13 +3,15 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo};
+use rvisor_kernel_arch::arm64::syscall::SYS_PTRACE as SYS_PTRACE_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_PTRACE as SYS_PTRACE_X86_64;
 
 use crate::sys::_task::{KickTarget, kick_receivers, target_thread_group};
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "ptrace";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(117);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(101);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_PTRACE_ARM64 as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_PTRACE_X86_64 as usize);
 
 const PTRACE_TRACEME: u64 = 0;
 const PTRACE_CONT: u64 = 7;
@@ -55,7 +57,8 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             } else {
                 target_thread_group(ctx, pid).and_then(|target| {
                     let opts = u32::try_from(data).map_err(|_| Errno::EINVAL)?;
-                    ctx.tasks.ptrace_setoptions(ctx.thread_group, target, opts)?;
+                    ctx.tasks
+                        .ptrace_setoptions(ctx.thread_group, target, opts)?;
                     Ok(0)
                 })
             }
@@ -84,9 +87,12 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                     if ctx.tasks.ptrace_tracer(target) != ctx.thread_group {
                         return Err(Errno::ESRCH);
                     }
-                    let _ = ctx
-                        .tasks
-                        .queue_group_signal(target, SIGKILL, SigInfo::default(), ctx.thread);
+                    let _ = ctx.tasks.queue_group_signal(
+                        target,
+                        SIGKILL,
+                        SigInfo::default(),
+                        ctx.thread,
+                    );
                     let _ = ctx
                         .tasks
                         .ptrace_cont(ctx.thread_group, target, 0, false, ctx.thread);

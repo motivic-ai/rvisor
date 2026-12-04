@@ -1,6 +1,8 @@
 //! `tee(2)` — duplicate data between two pipes without consuming the source pipe.
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_TEE as SYS_TEE_ARM64;
+use rvisor_kernel_arch::x86_64::syscall::SYS_TEE as SYS_TEE_X86_64;
 use rvisor_kernel_fs::{FileKind, OpenFlags, PollEvents};
 
 use crate::sys::_fs::{file_info, tri};
@@ -10,8 +12,8 @@ use crate::sys::_sock::{
 use crate::{RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "tee";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(77);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(276);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_TEE_ARM64 as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_TEE_X86_64 as usize);
 
 /// Non-blocking flag (`SPLICE_F_NONBLOCK`).
 const SPLICE_F_NONBLOCK: u32 = 2;
