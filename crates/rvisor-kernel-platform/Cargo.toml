@@ -109,3 +109,7 @@ harness = false
 [[bench]]
 name = "k5_vdso_arm64"
 harness = false
+
+[[bench]]
+name = "vdso_x86_64"
+harness = false
