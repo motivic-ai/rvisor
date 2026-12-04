@@ -15,6 +15,7 @@ rvisor-kernel-platform = { workspace = true }
 rvisor-guest = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-warden-control = { workspace = true }
+rvisor-worker-switch = { workspace = true }
 sha2 = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]

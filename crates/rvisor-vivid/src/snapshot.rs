@@ -7,6 +7,7 @@ use crate::block::MIN_QUEUE_SIZE;
 use crate::error::Error;
 use crate::mem::GuestAddress;
 use crate::mmio::MmioTransportState;
+use crate::net::{MIN_NET_MTU, NET_QUEUE_MAX_SIZE};
 use crate::queue::{MAX_QUEUE_SIZE, QueueState};
 use crate::serial::Serial8250State;
 
@@ -45,6 +46,13 @@ pub(crate) struct DiskSnapshotConfig {
     pub queue_size: u16,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NetSnapshotConfig {
+    pub mac: [u8; 6],
+    pub mtu: u16,
+    pub queue_size: u16,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MachineSnapshotConfig {
     pub ram_bytes: u64,
@@ -57,6 +65,7 @@ pub(crate) struct MachineSnapshotConfig {
     pub extra_disks: Vec<DiskSnapshotConfig>,
     /// Bytes of each mapped device's memory.
     pub mapped: Vec<u64>,
+    pub net: Option<NetSnapshotConfig>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,15 +117,16 @@ fn encode_config_section(cfg: &MachineSnapshotConfig) -> Result<Vec<u8>, Error> 
     }
     // Each trailing part is omitted when nothing follows it, so a machine without it keeps the
     // bytes it had before the part existed.
+    let has_net = cfg.net.is_some();
     match cfg.agent_channel {
         Some(ac) => {
             out.push(1);
             out.extend_from_slice(&ac.input_queue_size.to_le_bytes());
         }
-        None if !cfg.extra_disks.is_empty() || !cfg.mapped.is_empty() => out.push(0),
+        None if !cfg.extra_disks.is_empty() || !cfg.mapped.is_empty() || has_net => out.push(0),
         None => {}
     }
-    if !cfg.extra_disks.is_empty() || !cfg.mapped.is_empty() {
+    if !cfg.extra_disks.is_empty() || !cfg.mapped.is_empty() || has_net {
         let count = u8::try_from(cfg.extra_disks.len())
             .map_err(|_| Error::SnapshotMalformed("extra disk count overflow"))?;
         out.push(count);
@@ -124,13 +134,19 @@ fn encode_config_section(cfg: &MachineSnapshotConfig) -> Result<Vec<u8>, Error> 
             push_disk(&mut out, disk);
         }
     }
-    if !cfg.mapped.is_empty() {
+    if !cfg.mapped.is_empty() || has_net {
         let count = u8::try_from(cfg.mapped.len())
             .map_err(|_| Error::SnapshotMalformed("mapped device count overflow"))?;
         out.push(count);
         for len in &cfg.mapped {
             out.extend_from_slice(&len.to_le_bytes());
         }
+    }
+    if let Some(net) = cfg.net {
+        out.push(1);
+        out.extend_from_slice(&net.mac);
+        out.extend_from_slice(&net.mtu.to_le_bytes());
+        out.extend_from_slice(&net.queue_size.to_le_bytes());
     }
     Ok(out)
 }
@@ -378,7 +394,7 @@ fn decode_config_section(bytes: &[u8], max_vcpus: u8) -> Result<MachineSnapshotC
     let mut mapped = Vec::new();
     if r.has_remaining() {
         let count = r.read_u8()?;
-        if count == 0 {
+        if count == 0 && !r.has_remaining() {
             return Err(Error::SnapshotMalformed(
                 "non-canonical empty mapped device list",
             ));
@@ -391,6 +407,32 @@ fn decode_config_section(bytes: &[u8], max_vcpus: u8) -> Result<MachineSnapshotC
             mapped.push(len);
         }
     }
+    let net = if r.has_remaining() {
+        let enabled = r.read_bool("invalid has_net flag")?;
+        if !enabled {
+            return Err(Error::SnapshotMalformed("non-canonical disabled net flag"));
+        }
+        let mac_bytes = r.read_exact(6)?;
+        let mac: [u8; 6] = mac_bytes.try_into().map_err(|_| Error::SnapshotTruncated)?;
+        if mac == [0u8; 6] || (mac[0] & 1) != 0 {
+            return Err(Error::SnapshotMalformed("invalid net MAC address"));
+        }
+        let mtu = r.read_u16()?;
+        if mtu < MIN_NET_MTU {
+            return Err(Error::SnapshotMalformed("invalid net MTU"));
+        }
+        let queue_size = r.read_u16()?;
+        if queue_size < 2 || !queue_size.is_power_of_two() || queue_size > NET_QUEUE_MAX_SIZE {
+            return Err(Error::SnapshotMalformed("invalid net queue_size"));
+        }
+        Some(NetSnapshotConfig {
+            mac,
+            mtu,
+            queue_size,
+        })
+    } else {
+        None
+    };
     r.finish("trailing bytes in machine config section")?;
     Ok(MachineSnapshotConfig {
         ram_bytes,
@@ -402,6 +444,7 @@ fn decode_config_section(bytes: &[u8], max_vcpus: u8) -> Result<MachineSnapshotC
         agent_channel,
         extra_disks,
         mapped,
+        net,
     })
 }
 
@@ -533,7 +576,8 @@ pub(crate) fn decode_snapshot<'a>(
         + usize::from(config.root_disk.is_some())
         + usize::from(config.agent_channel.is_some())
         + config.extra_disks.len()
-        + config.mapped.len();
+        + config.mapped.len()
+        + usize::from(config.net.is_some());
     let devices = decode_devices_section(dev_sec, expected_transports)?;
 
     Ok(DecodedSnapshot {
@@ -626,6 +670,25 @@ pub(crate) fn check_config_match(
             field: "extra.mapped.len",
         });
     }
+    match (stored.net, target.net) {
+        (None, None) => {}
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(Error::SnapshotConfigMismatch { field: "net" });
+        }
+        (Some(s), Some(t)) => {
+            if s.mac != t.mac {
+                return Err(Error::SnapshotConfigMismatch { field: "net.mac" });
+            }
+            if s.mtu != t.mtu {
+                return Err(Error::SnapshotConfigMismatch { field: "net.mtu" });
+            }
+            if s.queue_size != t.queue_size {
+                return Err(Error::SnapshotConfigMismatch {
+                    field: "net.queue_size",
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -683,6 +746,7 @@ mod tests {
             agent_channel: None,
             extra_disks: Vec::new(),
             mapped: Vec::new(),
+            net: None,
         };
         let platform_cfg = b"RVXC0001\x02\x00\x00\x00".to_vec();
         let isa = vec![0xaa, 0xbb, 0xcc, 0xdd];
@@ -1720,9 +1784,7 @@ mod tests {
                     HostArch::MAX_VCPUS,
                     &with_config_section(&blob, &trailing)
                 ),
-                Err(Error::SnapshotMalformed(
-                    "trailing bytes in machine config section"
-                )),
+                Err(Error::SnapshotMalformed("non-canonical disabled net flag")),
                 "disks={disks}"
             );
         }
@@ -1760,5 +1822,233 @@ mod tests {
                 })
             );
         }
+    }
+
+    fn sample_net(
+        agent: bool,
+        disks: bool,
+        mapped: bool,
+    ) -> (MachineSnapshotConfig, Vec<u8>, Vec<u8>, DeviceSnapshotState) {
+        let (mut cfg, platform_cfg, isa, mut devices) = if mapped {
+            sample_mapped(agent, disks)
+        } else if disks {
+            sample_extra_disks(agent)
+        } else {
+            let mut sample = sample_with_disk();
+            if agent {
+                sample.0.agent_channel = Some(AgentChannelConfig {
+                    input_queue_size: 64,
+                });
+                let console = sample.3.transports[0].clone();
+                sample.3.transports.push(console);
+            }
+            sample
+        };
+        cfg.net = Some(NetSnapshotConfig {
+            mac: [0x02, 0x72, 0x76, 0x00, 0x00, 0x42],
+            mtu: 1420,
+            queue_size: 128,
+        });
+        let mut net_transport = devices.transports[0].clone();
+        net_transport.device_type = crate::net::VIRTIO_ID_NET;
+        devices.transports.push(net_transport);
+        (cfg, platform_cfg, isa, devices)
+    }
+
+    #[test]
+    fn snapshot_codec_round_trips_net_with_all_optional_combinations() {
+        for agent in [false, true] {
+            for disks in [false, true] {
+                for mapped in [false, true] {
+                    let (cfg, platform_cfg, isa, devices) = sample_net(agent, disks, mapped);
+                    let blob = encode_snapshot(
+                        HostArch::SNAPSHOT_MAGIC,
+                        &cfg,
+                        &platform_cfg,
+                        &isa,
+                        &devices,
+                        b"view",
+                    )
+                    .expect("encode");
+                    let decoded =
+                        decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob)
+                            .expect("decode");
+                    assert_eq!(
+                        decoded.config, cfg,
+                        "agent={agent} disks={disks} mapped={mapped}"
+                    );
+                    assert_eq!(
+                        decoded.devices, devices,
+                        "agent={agent} disks={disks} mapped={mapped}"
+                    );
+
+                    // One fewer transport is rejected.
+                    let mut short = devices.clone();
+                    short.transports.pop();
+                    let short_blob = encode_snapshot(
+                        HostArch::SNAPSHOT_MAGIC,
+                        &cfg,
+                        &platform_cfg,
+                        &isa,
+                        &short,
+                        b"view",
+                    )
+                    .expect("encode short");
+                    assert_eq!(
+                        decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &short_blob),
+                        Err(Error::SnapshotMalformed("virtio transport count mismatch"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_decoder_rejects_malformed_net_fields_and_trailing_bytes() {
+        let (cfg, platform_cfg, isa, devices) = sample_net(false, false, false);
+        let blob = encode_snapshot(
+            HostArch::SNAPSHOT_MAGIC,
+            &cfg,
+            &platform_cfg,
+            &isa,
+            &devices,
+            b"view",
+        )
+        .expect("encode");
+        let section = config_section(&blob).to_vec();
+        // Net trailer is 11 bytes: flag(1) + mac(6) + mtu(2) + queue_size(2).
+        let net_off = section.len() - 11;
+        assert_eq!(section[net_off], 1);
+
+        // Truncated net trailer.
+        for cut in net_off + 1..section.len() {
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &section[..cut])
+                ),
+                Err(Error::SnapshotTruncated),
+                "cut={cut}"
+            );
+        }
+
+        // Invalid has_net flag (2).
+        let mut bad_flag = section.clone();
+        bad_flag[net_off] = 2;
+        assert_eq!(
+            decode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                HostArch::MAX_VCPUS,
+                &with_config_section(&blob, &bad_flag)
+            ),
+            Err(Error::SnapshotMalformed("invalid has_net flag"))
+        );
+
+        // Non-canonical disabled net flag (0).
+        let mut disabled = section[..net_off + 1].to_vec();
+        disabled[net_off] = 0;
+        assert_eq!(
+            decode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                HostArch::MAX_VCPUS,
+                &with_config_section(&blob, &disabled)
+            ),
+            Err(Error::SnapshotMalformed("non-canonical disabled net flag"))
+        );
+
+        // Zero MAC and multicast MAC.
+        for bad_mac in [[0u8; 6], [0x01, 0x00, 0x00, 0x00, 0x00, 0x01]] {
+            let mut bad = section.clone();
+            bad[net_off + 1..net_off + 7].copy_from_slice(&bad_mac);
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &bad)
+                ),
+                Err(Error::SnapshotMalformed("invalid net MAC address"))
+            );
+        }
+
+        // Invalid MTU (< 68).
+        for bad_mtu in [0u16, 67] {
+            let mut bad = section.clone();
+            bad[net_off + 7..net_off + 9].copy_from_slice(&bad_mtu.to_le_bytes());
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &bad)
+                ),
+                Err(Error::SnapshotMalformed("invalid net MTU"))
+            );
+        }
+
+        // Invalid queue_size.
+        for bad_q in [0u16, 1, 3, 512] {
+            let mut bad = section.clone();
+            bad[net_off + 9..net_off + 11].copy_from_slice(&bad_q.to_le_bytes());
+            assert_eq!(
+                decode_snapshot(
+                    HostArch::SNAPSHOT_MAGIC,
+                    HostArch::MAX_VCPUS,
+                    &with_config_section(&blob, &bad)
+                ),
+                Err(Error::SnapshotMalformed("invalid net queue_size"))
+            );
+        }
+
+        // Trailing bytes after net.
+        let mut trailing = section.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_snapshot(
+                HostArch::SNAPSHOT_MAGIC,
+                HostArch::MAX_VCPUS,
+                &with_config_section(&blob, &trailing)
+            ),
+            Err(Error::SnapshotMalformed(
+                "trailing bytes in machine config section"
+            ))
+        );
+    }
+
+    #[test]
+    fn config_match_names_the_net_field_that_differs() {
+        let (cfg, ..) = sample_net(false, false, false);
+        assert_eq!(check_config_match(&cfg, &cfg), Ok(()));
+
+        let mut none = cfg.clone();
+        none.net = None;
+        for (stored, target) in [(&cfg, &none), (&none, &cfg)] {
+            assert_eq!(
+                check_config_match(stored, target),
+                Err(Error::SnapshotConfigMismatch { field: "net" })
+            );
+        }
+
+        let mut bad_mac = cfg.clone();
+        bad_mac.net.as_mut().unwrap().mac[5] ^= 1;
+        assert_eq!(
+            check_config_match(&cfg, &bad_mac),
+            Err(Error::SnapshotConfigMismatch { field: "net.mac" })
+        );
+
+        let mut bad_mtu = cfg.clone();
+        bad_mtu.net.as_mut().unwrap().mtu = 1500;
+        assert_eq!(
+            check_config_match(&cfg, &bad_mtu),
+            Err(Error::SnapshotConfigMismatch { field: "net.mtu" })
+        );
+
+        let mut bad_q = cfg.clone();
+        bad_q.net.as_mut().unwrap().queue_size = 64;
+        assert_eq!(
+            check_config_match(&cfg, &bad_q),
+            Err(Error::SnapshotConfigMismatch {
+                field: "net.queue_size"
+            })
+        );
     }
 }

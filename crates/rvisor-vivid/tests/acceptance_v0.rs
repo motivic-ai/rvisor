@@ -6297,6 +6297,7 @@ mod x86_64_machine_tests {
                 open_disk(&mapped_path, false).into(),
                 open_disk(&small_path, false).into(),
             ],
+            ..Default::default()
         };
 
         let text = run_guest_script_with(&vmlinux_path, rootfs_file, extra, "", SCRIPT, b"PM-DONE");

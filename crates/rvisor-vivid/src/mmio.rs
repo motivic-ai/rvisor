@@ -508,6 +508,18 @@ impl MmioTransport {
         })
     }
 
+    /// Arms host-side wakeup notifications while the device is active.
+    ///
+    /// Returns `Ok(true)` if host-side work is already pending and the caller should invoke
+    /// [`Self::host_event`] immediately instead of polling, `Ok(false)` if polling should proceed,
+    /// or `Err` if checking queue availability failed.
+    pub(crate) fn arm_host_wakeup(&mut self, mem: &GuestMemory) -> Result<bool, Error> {
+        if !self.activated {
+            return Ok(false);
+        }
+        self.device.arm_host_wakeup(&self.queues, mem)
+    }
+
     fn dispatch_device_event<F>(&mut self, mem: &GuestMemory, irq: &dyn Interrupt, f: F) -> bool
     where
         F: FnOnce(

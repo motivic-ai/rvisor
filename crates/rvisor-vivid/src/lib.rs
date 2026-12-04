@@ -65,6 +65,11 @@ pub mod monitor;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod net;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod output;
 #[cfg(all(
     target_os = "linux",
@@ -134,6 +139,11 @@ pub use mem::{GuestAddress, GuestMemory};
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use mmio::MmioTransport;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use net::{GATEWAY_MAC, Net, NetBackend, NetConfig, ShmNicBackend, VIRTIO_ID_NET};
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

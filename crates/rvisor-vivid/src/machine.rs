@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockWriteGuard, Weak};
 use std::thread::{self, JoinHandle};
@@ -24,6 +24,7 @@ pub use crate::agent_channel::AgentChannelConfig;
 use crate::error::Error;
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY, validate_transport_state_against_regions};
+use crate::net::{NET_RX_QUEUE, Net, NetBackend};
 use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, lock_unpoison};
 use crate::pmem::{PMEM_ALIGN, Pmem};
 use crate::ram_image::{
@@ -32,7 +33,7 @@ use crate::ram_image::{
 use crate::serial::Serial8250;
 use crate::snapshot::{
     DecodedSnapshot, DeviceSnapshotState, DiskSnapshotConfig, MachineSnapshotConfig,
-    check_config_match, decode_snapshot, encode_snapshot,
+    NetSnapshotConfig, check_config_match, decode_snapshot, encode_snapshot,
 };
 
 // Bounded per-exit drain iterations for the virtio console output ring.
@@ -113,6 +114,8 @@ pub struct ExtraDevices {
     /// to hold its RAM and the whole length of its mapped memory. Each length is a non-zero
     /// multiple of 2 MiB.
     pub mapped: Vec<Mapped>,
+    /// Optional virtio-net device (`eth0`), attached after any mapped devices.
+    pub net: Option<Net<Box<dyn NetBackend>>>,
 }
 
 /// The memory of one persistent-memory disk.
@@ -423,6 +426,16 @@ struct BuiltConfig {
     agent_channel: Option<AgentChannelConfig>,
     extra_disks: Vec<DiskSnapshotConfig>,
     mapped: Vec<u64>,
+    net: Option<NetSnapshotConfig>,
+}
+
+fn net_snapshot_config(net: &Net<Box<dyn NetBackend>>) -> NetSnapshotConfig {
+    let cfg = net.config();
+    NetSnapshotConfig {
+        mac: cfg.mac,
+        mtu: cfg.mtu,
+        queue_size: cfg.queue_size,
+    }
 }
 
 fn disk_snapshot_config(blk: &Block<Box<dyn BlockBackend>>) -> DiskSnapshotConfig {
@@ -441,6 +454,7 @@ struct MmioDeviceSlot {
     notify: EventFd,
     console_handle: Option<ConsoleHandle>,
     agent_socket: Option<Arc<AgentSocket>>,
+    net_rx_wake: Option<OwnedFd>,
 }
 
 impl MmioDeviceSlot {
@@ -972,12 +986,109 @@ fn run_agent_channel_loop(
     None
 }
 
+/// Returns the platform error a device event got from guest memory, if that ended the loop.
+fn run_net_loop(
+    dev: &MmioDeviceSlot,
+    rx_wake_fd: BorrowedFd<'_>,
+    control: &RunControl,
+    mem: &GuestMemory,
+) -> Option<PlatformError> {
+    loop {
+        match control.lifecycle() {
+            Lifecycle::Ended => break,
+            Lifecycle::Paused => {
+                if !control.park_until_resumed_or_ended() {
+                    break;
+                }
+                continue;
+            }
+            Lifecycle::Running => {}
+        }
+
+        let (poll_rx, ready_now, host_err) = {
+            let mut transport = lock_unpoison(&dev.transport);
+            if !transport.is_active() {
+                (false, false, None)
+            } else {
+                let rx_avail = transport
+                    .queues()
+                    .get(NET_RX_QUEUE)
+                    .is_some_and(|q| q.is_ready() && q.has_available(mem) == Ok(true));
+                if !rx_avail {
+                    (false, false, None)
+                } else {
+                    match transport.arm_host_wakeup(mem) {
+                        Ok(true) => (true, true, None),
+                        Ok(false) => (true, false, None),
+                        Err(Error::Platform(err)) => (false, false, Some(err)),
+                        Err(_) => (true, false, None),
+                    }
+                }
+            }
+        };
+        if host_err.is_some() {
+            return host_err;
+        }
+
+        let notify_ready = if ready_now {
+            false
+        } else if poll_rx {
+            let mut fds = [
+                PollFd::new(dev.notify.as_fd(), POLLIN),
+                PollFd::new(rx_wake_fd, POLLIN),
+            ];
+            if poll_fds(&mut fds).is_err() {
+                break;
+            }
+            fds[0].revents() != 0
+        } else {
+            let mut fds = [PollFd::new(dev.notify.as_fd(), POLLIN)];
+            if poll_fds(&mut fds).is_err() {
+                break;
+            }
+            fds[0].revents() != 0
+        };
+
+        if notify_ready && dev.notify.wait().is_err() {
+            break;
+        }
+        match control.lifecycle() {
+            Lifecycle::Ended => break,
+            Lifecycle::Paused => {
+                // Preserve any guest notification that coalesced into `wait()`.
+                if notify_ready {
+                    let _ = dev.notify.signal();
+                }
+                continue;
+            }
+            Lifecycle::Running => {}
+        }
+
+        let (more, failed) = {
+            let mut transport = lock_unpoison(&dev.transport);
+            (
+                transport.host_event(mem, &dev.irq),
+                transport.take_host_error(),
+            )
+        };
+        if failed.is_some() {
+            return failed;
+        }
+        if more && control.lifecycle() != Lifecycle::Ended {
+            let _ = dev.notify.signal();
+        }
+    }
+    None
+}
+
 fn device_loop<A: VividArch>(shared: Arc<SharedState<A>>, slot_idx: usize) {
     let Some(dev) = shared.devices.get(slot_idx) else {
         return;
     };
     let failed = if let Some(agent_sock) = &dev.agent_socket {
         run_agent_channel_loop(dev, agent_sock, &shared.control, &shared.mem)
+    } else if let Some(rx_wake_fd) = &dev.net_rx_wake {
+        run_net_loop(dev, rx_wake_fd.as_fd(), &shared.control, &shared.mem)
     } else {
         run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output)
     };
@@ -1249,6 +1360,7 @@ fn build_unbooted<A: private::VividArch>(
             .map(disk_snapshot_config)
             .collect(),
         mapped: placed.iter().map(|&(_, len)| len).collect(),
+        net: config.extra.net.as_ref().map(net_snapshot_config),
     };
 
     let registry = Arc::new(BackingRegistry::new());
@@ -1327,6 +1439,7 @@ fn build_unbooted<A: private::VividArch>(
         notify: console_notify_fd,
         console_handle: Some(console_handle),
         agent_socket: None,
+        net_rx_wake: None,
     });
     mmio_specs.push((console_base, console_irq_line));
 
@@ -1362,6 +1475,7 @@ fn build_unbooted<A: private::VividArch>(
             notify: blk_notify_fd,
             console_handle: None,
             agent_socket: None,
+            net_rx_wake: None,
         });
         mmio_specs.push((blk_base, blk_irq_line));
         (true, ro)
@@ -1409,6 +1523,7 @@ fn build_unbooted<A: private::VividArch>(
             notify: agent_notify_fd,
             console_handle: None,
             agent_socket: Some(agent_socket),
+            net_rx_wake: None,
         });
         mmio_specs.push((agent_base, agent_irq_line));
         Some(peer)
@@ -1478,6 +1593,22 @@ fn build_unbooted<A: private::VividArch>(
         )?;
     }
 
+    if let Some(net_dev) = config.extra.net {
+        let rx_wake = net_dev
+            .clone_rx_wake_fd()
+            .map_err(|e| Error::Io(e.kind()))?;
+        attach_device(
+            &machine,
+            &mut devices,
+            &mut mmio_specs,
+            Box::new(net_dev),
+            &NET_DEVICE_ERRORS,
+        )?;
+        if let Some(slot) = devices.last_mut() {
+            slot.net_rx_wake = rx_wake;
+        }
+    }
+
     let output_cap = if config.output_capacity == 0 {
         DEFAULT_OUTPUT_CAPACITY
     } else {
@@ -1514,6 +1645,12 @@ const MAPPED_FILE_ERRORS: AttachErrors = AttachErrors {
     address: "no virtio-mmio address available for mapped file",
     irq_line: "no IRQ line available for mapped file",
     overflow: "virtio-mmio mapped file address overflow",
+};
+
+const NET_DEVICE_ERRORS: AttachErrors = AttachErrors {
+    address: "no virtio-mmio address available for network device",
+    irq_line: "no IRQ line available for network device",
+    overflow: "virtio-mmio network device address overflow",
 };
 
 /// Gives `device` the next virtio-mmio slot, its interrupt line and its notification eventfd.
@@ -1554,6 +1691,7 @@ fn attach_device<A: private::VividArch>(
         notify: notify_fd,
         console_handle: None,
         agent_socket: None,
+        net_rx_wake: None,
     });
     mmio_specs.push((base, irq_line));
     Ok(())
@@ -1658,6 +1796,7 @@ fn snapshot_config_from(config: &MachineConfig, mapped: Vec<u64>) -> MachineSnap
             .map(disk_snapshot_config)
             .collect(),
         mapped,
+        net: config.extra.net.as_ref().map(net_snapshot_config),
     }
 }
 
@@ -1672,6 +1811,7 @@ fn snapshot_config_from_built(config: &BuiltConfig) -> MachineSnapshotConfig {
         agent_channel: config.agent_channel,
         extra_disks: config.extra_disks.clone(),
         mapped: config.mapped.clone(),
+        net: config.net,
     }
 }
 
@@ -1759,6 +1899,19 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
         )?;
         next_transport += 1;
     }
+    if let Some(net_dev) = config.extra.net.as_ref() {
+        let Some(net_state) = decoded.devices.transports.get(next_transport) else {
+            return Err(Error::SnapshotMalformed("missing net transport state"));
+        };
+        validate_transport_state_against_regions(
+            net_dev.device_type(),
+            net_dev.features(),
+            net_dev.config_generation(),
+            net_dev.queue_max_sizes(),
+            net_state,
+            &regions,
+        )?;
+    }
     let agent_channel = match config.agent_channel {
         Some(ac) => {
             let Some(agent_state) = decoded.devices.transports.get(next_transport) else {
@@ -1796,6 +1949,19 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
         )?;
         next_transport += 1;
     }
+    if let Some(net_dev) = config.extra.net.as_ref() {
+        let Some(net_state) = decoded.devices.transports.get(next_transport) else {
+            return Err(Error::SnapshotMalformed("missing net transport state"));
+        };
+        validate_transport_state_against_regions(
+            net_dev.device_type(),
+            net_dev.features(),
+            net_dev.config_generation(),
+            net_dev.queue_max_sizes(),
+            net_state,
+            &regions,
+        )?;
+    }
     for &(start, len) in &placed {
         let Some(state) = decoded.devices.transports.get(next_transport) else {
             return Err(Error::SnapshotMalformed(
@@ -1812,6 +1978,19 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
             &regions,
         )?;
         next_transport += 1;
+    }
+    if let Some(net_dev) = config.extra.net.as_ref() {
+        let Some(net_state) = decoded.devices.transports.get(next_transport) else {
+            return Err(Error::SnapshotMalformed("missing net transport state"));
+        };
+        validate_transport_state_against_regions(
+            net_dev.device_type(),
+            net_dev.features(),
+            net_dev.config_generation(),
+            net_dev.queue_max_sizes(),
+            net_state,
+            &regions,
+        )?;
     }
 
     Ok(ValidatedRestore {
@@ -3061,6 +3240,7 @@ mod tests {
             notify: EventFd::new().expect("notify EventFd"),
             console_handle: Some(handle.clone()),
             agent_socket: None,
+            net_rx_wake: None,
         });
         ConsoleLoopFixture {
             mem,
