@@ -4,8 +4,12 @@
 //! external crate dependencies.
 
 mod dirty;
+mod hugepage;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use hugepage::mmap_aligned_2m;
+pub use hugepage::{HUGE_PAGE_SIZE, HugepageAdvice};
 
 use std::collections::HashMap;
 use std::fs::File;

@@ -17,7 +17,7 @@ pub use host::{BackingEntry, BackingRegistry, ConsoleSink, PortableHost, RegionK
 pub use systrap::SeccompTrapConfig;
 
 #[cfg(target_os = "linux")]
-pub use host::{ExportedRegion, LinuxHost};
+pub use host::{ExportedRegion, HUGE_PAGE_SIZE, HugepageAdvice, LinuxHost};
 
 pub use cpu::{
     Arm64HostInfo, X86_64HostInfo, arm64_ami_cpu_caps_mask, decode_clflush_line_bytes,

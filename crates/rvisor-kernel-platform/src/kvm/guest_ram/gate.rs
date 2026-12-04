@@ -191,6 +191,24 @@ impl RamMapping {
             .and_then(Weak::upgrade)
     }
 
+    /// Executes `f` while holding the `watch` read lock, after confirming that
+    /// no [`MissingWatch`] is active and no file piece overlaps `[start, end)`.
+    pub(super) fn with_unwatched_unpieced<T>(
+        &self,
+        start: usize,
+        end: usize,
+        f: impl FnOnce() -> Result<T, PlatformError>,
+    ) -> Result<T, PlatformError> {
+        let guard = self
+            .watch
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().and_then(Weak::upgrade).is_some() || self.holds_piece(start, end) {
+            return Err(PlatformError::InvalidArgument);
+        }
+        f()
+    }
+
     pub(crate) fn take_written(&self, mut f: impl FnMut(u64)) {
         for (word_idx, word) in self.written.iter().enumerate() {
             if word.load(Ordering::SeqCst) == 0 {

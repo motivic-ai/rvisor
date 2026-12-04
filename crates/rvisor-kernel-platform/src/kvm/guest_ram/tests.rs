@@ -1705,3 +1705,136 @@ fn missing_watch_concurrent_overlapping_fill_and_map_piece() {
     }
     watch.stop().expect("watch stop");
 }
+
+#[test]
+fn reserve_dense_alignment_read_write_and_advice() {
+    let huge = crate::host::linux::HUGE_PAGE_SIZE;
+    let ps = crate::sys::host_page_size() as u64;
+
+    // Invalid sizes rejected.
+    assert_eq!(
+        GuestRam::reserve_dense(0).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+    assert_eq!(
+        GuestRam::reserve_dense(ps + 1).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    // Sub-2MiB reservation works and reads/writes normally.
+    let small = GuestRam::reserve_dense(4 * ps).expect("reserve_dense small");
+    small.write(0, b"small-dense").expect("write small");
+    let mut small_buf = [0u8; 11];
+    small.read(0, &mut small_buf).expect("read small");
+    assert_eq!(&small_buf, b"small-dense");
+
+    // 4 MiB dense reservation is 2 MiB-aligned.
+    let ram = GuestRam::reserve_dense(2 * huge as u64).expect("reserve_dense 4 MiB");
+    assert_eq!(ram.len(), 2 * huge as u64);
+    assert_eq!(
+        ram.host_base() % huge,
+        0,
+        "reserve_dense >= 2 MiB must be 2 MiB-aligned"
+    );
+
+    // Unaligned / zero / out-of-bounds advice calls are rejected.
+    assert_eq!(
+        ram.advise_hugepage(0, 0),
+        Err(PlatformError::InvalidArgument)
+    );
+    assert_eq!(
+        ram.collapse_hugepages(0, 0),
+        Err(PlatformError::InvalidArgument)
+    );
+    assert_eq!(
+        ram.advise_hugepage(ps, huge),
+        Err(PlatformError::InvalidArgument)
+    );
+    assert_eq!(
+        ram.collapse_hugepages(0, huge + ps as usize),
+        Err(PlatformError::InvalidArgument)
+    );
+    assert_eq!(
+        ram.advise_hugepage(huge as u64, 2 * huge),
+        Err(PlatformError::InvalidArgument)
+    );
+
+    // Aligned advise_hugepage succeeds (or returns Ok(false) if THP disabled/unsupported).
+    let _ = ram
+        .advise_hugepage(0, 2 * huge)
+        .expect("advise_hugepage aligned");
+
+    // Read/write across both 2 MiB slabs.
+    let pattern = [0x5au8; 4096];
+    for off in (0..ram.len()).step_by(4096) {
+        ram.write(off, &pattern).expect("write dense slab");
+    }
+    let mut got = [0u8; 4096];
+    ram.read(0, &mut got).expect("read first page");
+    assert_eq!(got, pattern);
+    ram.read(ram.len() - 4096, &mut got)
+        .expect("read last page");
+    assert_eq!(got, pattern);
+
+    // Collapse may succeed, return Ok(false) if unsupported, or fail transiently with OOM/EAGAIN.
+    match ram.collapse_hugepages(0, huge) {
+        Ok(_) => {}
+        Err(PlatformError::OutOfMemory) => {}
+        Err(PlatformError::Backend(e)) if e == crate::sys::Errno::EAGAIN.raw() => {}
+        other => panic!("unexpected collapse_hugepages result: {other:?}"),
+    }
+}
+
+#[test]
+fn hugepage_advice_rejects_piece_mapped_and_watched_ranges() {
+    use std::os::fd::AsFd;
+
+    let huge = crate::host::linux::HUGE_PAGE_SIZE;
+    let ps = crate::sys::host_page_size() as u64;
+    let tmp = temp_dir("hugepage-guards");
+    let (path, _) = write_pattern_file(&tmp, "piece.bin", 2);
+    let file = std::fs::File::open(&path).expect("open piece");
+
+    let ram = Arc::new(GuestRam::reserve_dense(2 * huge as u64).expect("reserve_dense 4 MiB"));
+
+    // Map a file piece inside the first 2 MiB slab.
+    ram.map_piece(ps, file.as_fd(), 0, 2 * ps)
+        .expect("map_piece");
+
+    // First 2 MiB overlaps the piece -> both advise and collapse MUST be rejected.
+    assert_eq!(
+        ram.advise_hugepage(0, huge),
+        Err(PlatformError::InvalidArgument)
+    );
+    assert_eq!(
+        ram.collapse_hugepages(0, huge),
+        Err(PlatformError::InvalidArgument)
+    );
+    // Whole 4 MiB also overlaps the piece -> rejected.
+    assert_eq!(
+        ram.advise_hugepage(0, 2 * huge),
+        Err(PlatformError::InvalidArgument)
+    );
+
+    // Second 2 MiB has no piece and no watch -> allowed.
+    let _ = ram
+        .advise_hugepage(huge as u64, huge)
+        .expect("second 2 MiB without piece should succeed");
+
+    // Installing a MissingWatch on the second 2 MiB must cause hugepage advice to be rejected.
+    let supplier = Arc::clone(&ram);
+    let Some(watch) = try_watch_missing(&ram, &[(huge as u64, huge as u64)], move |off, len| {
+        supplier.fill(off, &vec![0u8; len as usize])
+    }) else {
+        return;
+    };
+    assert_eq!(
+        ram.advise_hugepage(huge as u64, huge),
+        Err(PlatformError::InvalidArgument)
+    );
+    assert_eq!(
+        ram.collapse_hugepages(huge as u64, huge),
+        Err(PlatformError::InvalidArgument)
+    );
+    watch.stop().expect("watch stop");
+}
