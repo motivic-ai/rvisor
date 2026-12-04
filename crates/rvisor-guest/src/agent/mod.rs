@@ -451,6 +451,7 @@ where
                 break Err(err);
             }
         };
+        writer.close();
         active.shutdown_all();
         managed.shutdown_all();
         for h in handles {
@@ -476,6 +477,7 @@ impl Drop for SlotGuard<'_> {
 struct WriterState<W> {
     inner: W,
     poisoned: Option<(ErrorKind, String)>,
+    closing: bool,
     /// The restore the host last announced; zero before any.
     restore: u64,
 }
@@ -492,11 +494,16 @@ impl<W: Write> FrameWriter<W> {
             state: Mutex::new(WriterState {
                 inner,
                 poisoned: None,
+                closing: false,
                 restore: 0,
             }),
             active,
             managed,
         }
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closing = true;
     }
 
     fn restore(&self) -> u64 {
@@ -535,6 +542,9 @@ impl<W: Write> FrameWriter<W> {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((kind, msg)) = &g.poisoned {
                 return Err(AgentError::Io(io::Error::new(*kind, msg.clone())));
+            }
+            if g.closing {
+                return Ok(());
             }
             if asked_in.is_some_and(|restore| restore != g.restore) {
                 return Ok(());
