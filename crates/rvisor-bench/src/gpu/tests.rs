@@ -302,7 +302,7 @@ fn self_test_table_json_roundtrip_and_compare() {
 
 #[test]
 fn write_gpu_oci_bundle_emits_devices_and_permissions() {
-    let tmp = TempDirGuard::new("rvisor-gpu-oci-test").unwrap();
+    let tmp = new_temp_dir("rvisor-gpu-oci-test").unwrap();
     let bundle = tmp.path().join("bundle");
     let argv = vec!["/usr/bin/nvidia-smi".to_owned(), "-L".to_owned()];
     let devices = vec![
@@ -326,22 +326,18 @@ fn write_gpu_oci_bundle_emits_devices_and_permissions() {
     let rootfs = tmp.path().join("guest-rootfs");
     write_gpu_oci_bundle(&bundle, &rootfs, &argv, &[], &devices).unwrap();
     let raw = fs::read_to_string(bundle.join("config.json")).unwrap();
-    let val = JsonParser::new(&raw).parse_root().unwrap();
-    let root = val.as_object("oci config").unwrap();
-    let proc_obj = root
-        .req_value("process")
-        .unwrap()
-        .as_object("process")
-        .unwrap();
-    assert!(proc_obj.req_array("env").unwrap().is_empty());
-    let root_obj = root.req_value("root").unwrap().as_object("root").unwrap();
+    let val = parse_json_root(&raw).unwrap();
+    let root = json_as_object(&val, "oci config").unwrap();
+    let proc_obj = json_as_object(json_req_value(root, "process").unwrap(), "process").unwrap();
+    assert!(json_req_array(proc_obj, "env").unwrap().is_empty());
+    let root_obj = json_as_object(json_req_value(root, "root").unwrap(), "root").unwrap();
     assert_eq!(
-        root_obj.req_string("path").unwrap(),
+        json_req_string(root_obj, "path").unwrap(),
         rootfs.display().to_string()
     );
-    assert!(root_obj.req_bool("readonly").unwrap());
-    let linux = root.req_value("linux").unwrap().as_object("linux").unwrap();
-    let dev_arr = linux.req_array("devices").unwrap();
+    assert!(json_req_bool(root_obj, "readonly").unwrap());
+    let linux = json_as_object(json_req_value(root, "linux").unwrap(), "linux").unwrap();
+    let dev_arr = json_req_array(linux, "devices").unwrap();
     assert_eq!(dev_arr.len(), 3);
 
     let bundle_env = tmp.path().join("bundle-env");
@@ -354,29 +350,29 @@ fn write_gpu_oci_bundle_emits_devices_and_permissions() {
     )
     .unwrap();
     let raw_env = fs::read_to_string(bundle_env.join("config.json")).unwrap();
-    let val_env = JsonParser::new(&raw_env).parse_root().unwrap();
-    let proc_env = val_env
-        .as_object("oci config")
-        .unwrap()
-        .req_value("process")
-        .unwrap()
-        .as_object("process")
-        .unwrap()
-        .req_array("env")
-        .unwrap();
+    let val_env = parse_json_root(&raw_env).unwrap();
+    let proc_env = json_req_array(
+        json_as_object(
+            json_req_value(json_as_object(&val_env, "oci config").unwrap(), "process").unwrap(),
+            "process",
+        )
+        .unwrap(),
+        "env",
+    )
+    .unwrap();
     assert_eq!(proc_env.len(), 2);
 
-    let d0 = dev_arr[0].as_object("dev0").unwrap();
-    assert_eq!(d0.req_string("path").unwrap(), "/dev/nvidiactl");
-    assert_eq!(d0.req_string("type").unwrap(), "c");
-    assert_eq!(d0.req_usize("major").unwrap(), 195);
-    assert_eq!(d0.req_usize("minor").unwrap(), 255);
-    assert_eq!(d0.req_string("access").unwrap(), "rwm");
+    let d0 = json_as_object(&dev_arr[0], "dev0").unwrap();
+    assert_eq!(json_req_string(d0, "path").unwrap(), "/dev/nvidiactl");
+    assert_eq!(json_req_string(d0, "type").unwrap(), "c");
+    assert_eq!(json_req_usize(d0, "major").unwrap(), 195);
+    assert_eq!(json_req_usize(d0, "minor").unwrap(), 255);
+    assert_eq!(json_req_string(d0, "access").unwrap(), "rwm");
 
-    let d2 = dev_arr[2].as_object("dev2").unwrap();
-    assert_eq!(d2.req_string("path").unwrap(), "/dev/nvidia-uvm");
-    assert_eq!(d2.req_usize("major").unwrap(), 511);
-    assert_eq!(d2.req_usize("minor").unwrap(), 0);
+    let d2 = json_as_object(&dev_arr[2], "dev2").unwrap();
+    assert_eq!(json_req_string(d2, "path").unwrap(), "/dev/nvidia-uvm");
+    assert_eq!(json_req_usize(d2, "major").unwrap(), 511);
+    assert_eq!(json_req_usize(d2, "minor").unwrap(), 0);
 
     #[cfg(unix)]
     {
@@ -576,26 +572,18 @@ fn isolation_ok_requires_non_empty_host_uuid() {
 
 #[test]
 fn json_parser_depth_cap_and_linear_strings() {
-    let deep_arr = format!(
-        "{}{}",
-        "[".repeat(MAX_JSON_DEPTH + 10),
-        "]".repeat(MAX_JSON_DEPTH + 10)
-    );
-    let err = JsonParser::new(&deep_arr).parse_root().unwrap_err();
-    assert!(err.contains("depth"), "{err}");
+    let deep_arr = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let err = parse_json_root(&deep_arr).unwrap_err();
+    assert!(err.contains("recursion"), "{err}");
 
-    let deep_obj = format!(
-        "{}1{}",
-        "{\"a\":".repeat(MAX_JSON_DEPTH + 10),
-        "}".repeat(MAX_JSON_DEPTH + 10)
-    );
-    let err = JsonParser::new(&deep_obj).parse_root().unwrap_err();
-    assert!(err.contains("depth"), "{err}");
+    let deep_obj = format!("{}1{}", "{\"a\":".repeat(200), "}".repeat(200));
+    let err = parse_json_root(&deep_obj).unwrap_err();
+    assert!(err.contains("recursion"), "{err}");
 
     let payload = "café—ok\\n".repeat(4096);
     let json = format!("\"{payload}\"");
-    let parsed = JsonParser::new(&json).parse_root().unwrap();
-    let JsonVal::Str(s) = parsed else {
+    let parsed = parse_json_root(&json).unwrap();
+    let rvisor_common::json::Value::String(s) = parsed else {
         panic!("expected string");
     };
     assert_eq!(s, "café—ok\n".repeat(4096));
@@ -762,7 +750,7 @@ fn parse_image_id_ldconfig_and_privileged_cmd() {
 
 #[test]
 fn validate_confined_dir_rejects_symlinks_root_and_relative() {
-    let tmp = TempDirGuard::new("rvisor-gpu-confine-test").unwrap();
+    let tmp = new_temp_dir("rvisor-gpu-confine-test").unwrap();
     let child = tmp.path().join("sub");
     fs::create_dir(&child).unwrap();
     let (canon_base, canon_child) = validate_confined_dir(tmp.path(), &child).unwrap();
@@ -772,7 +760,7 @@ fn validate_confined_dir_rejects_symlinks_root_and_relative() {
     assert!(validate_confined_dir(Path::new("/"), &child).is_err());
     assert!(validate_confined_dir(tmp.path(), tmp.path()).is_err());
 
-    let outside = TempDirGuard::new("rvisor-gpu-outside-test").unwrap();
+    let outside = new_temp_dir("rvisor-gpu-outside-test").unwrap();
     let outside_nested = outside.path().join("nested");
     fs::create_dir(&outside_nested).unwrap();
     assert!(validate_confined_dir(tmp.path(), outside.path()).is_err());
@@ -937,7 +925,7 @@ fn run_cmd_capture_both_honors_stop_and_timeout_abort() {
     assert!(aborted);
     assert!(err.contains("timed out"), "{err}");
 
-    let tmp = TempDirGuard::new("rvisor-gpu-stop-midrun-test").unwrap();
+    let tmp = new_temp_dir("rvisor-gpu-stop-midrun-test").unwrap();
     let marker = tmp.path().join("started");
     let stop_mid = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_mid);
@@ -970,7 +958,7 @@ fn run_cmd_capture_both_honors_stop_and_timeout_abort() {
 fn runsc_container_guard_stays_active_across_early_abort() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = TempDirGuard::new("rvisor-gpu-guard-test").unwrap();
+    let tmp = new_temp_dir("rvisor-gpu-guard-test").unwrap();
     let log = tmp.path().join("calls.log");
     let stub = tmp.path().join("fake-runsc");
     fs::write(

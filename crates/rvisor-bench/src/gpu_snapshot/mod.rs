@@ -40,7 +40,7 @@ pub(crate) use probe::{
     select_host_gpu,
 };
 pub(crate) use session::{
-    ControlWardenSession, StampedLog, TempDirGuard, parse_blob_id_hex, realtime_ns,
+    ControlWardenSession, StampedLog, new_temp_dir, parse_blob_id_hex, realtime_ns,
     run_command_with_timeout, spawn_gpuio_broker, verify_committed_gpu_manifest,
 };
 

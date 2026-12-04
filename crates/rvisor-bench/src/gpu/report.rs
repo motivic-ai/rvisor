@@ -1,6 +1,6 @@
 use crate::drain::escape_json;
 use crate::drain::write_atomic;
-use std::collections::BTreeMap;
+use rvisor_common::json::{self, Map, Value};
 use std::path::Path;
 
 use super::runner::format_runsc_header;
@@ -135,38 +135,38 @@ impl GpuScoreboardReport {
 
     /// Parse a report from JSON produced by [`Self::to_json`].
     pub fn from_json(s: &str) -> Result<Self, String> {
-        let val = JsonParser::new(s).parse_root()?;
-        let obj = val.as_object("report")?;
-        let binary_version = obj.opt_string("binary_version")?.unwrap_or_default();
-        let host_os = obj.req_string("host_os")?;
-        let host_arch = obj.req_string("host_arch")?;
-        let kernel = obj.req_string("kernel")?;
-        let driver_version = obj.opt_string("driver_version")?;
-        let runsc_version = obj.opt_string("runsc_version")?;
-        let runsc_platform = obj.req_string("runsc_platform")?;
-        let rvisor_platform = obj.req_string("rvisor_platform")?;
-        let image_source = obj.opt_string("image_source")?;
-        let guest_env = obj.opt_string("guest_env")?;
-        let timed_intervals = obj.opt_string("timed_intervals")?;
-        let runsc_wrapper_ms = match obj.0.get("runsc_wrapper_ms") {
-            None | Some(JsonVal::Null) => None,
+        let val = parse_json_root(s)?;
+        let obj = json_as_object(&val, "report")?;
+        let binary_version = json_opt_string(obj, "binary_version")?.unwrap_or_default();
+        let host_os = json_req_string(obj, "host_os")?;
+        let host_arch = json_req_string(obj, "host_arch")?;
+        let kernel = json_req_string(obj, "kernel")?;
+        let driver_version = json_opt_string(obj, "driver_version")?;
+        let runsc_version = json_opt_string(obj, "runsc_version")?;
+        let runsc_platform = json_req_string(obj, "runsc_platform")?;
+        let rvisor_platform = json_req_string(obj, "rvisor_platform")?;
+        let image_source = json_opt_string(obj, "image_source")?;
+        let guest_env = json_opt_string(obj, "guest_env")?;
+        let timed_intervals = json_opt_string(obj, "timed_intervals")?;
+        let runsc_wrapper_ms = match obj.get("runsc_wrapper_ms") {
+            None | Some(Value::Null) => None,
             Some(v) => Some(latency_summary_from_json(v)?),
         };
-        let iters = obj.req_usize("iters")?;
-        let warmup = obj.req_usize("warmup")?;
-        let column_order = match obj.opt_string("column_order")? {
+        let iters = json_req_usize(obj, "iters")?;
+        let warmup = json_req_usize(obj, "warmup")?;
+        let column_order = match json_opt_string(obj, "column_order")? {
             Some(s) => ColumnOrder::parse(&s)?,
             None => ColumnOrder::Fixed,
         };
-        let all_measured_passed = obj.req_bool("all_measured_passed")?;
-        let rows_arr = obj.req_array("rows")?;
+        let all_measured_passed = json_req_bool(obj, "all_measured_passed")?;
+        let rows_arr = json_req_array(obj, "rows")?;
         let mut rows = Vec::with_capacity(rows_arr.len());
         for item in rows_arr {
-            let row_obj = item.as_object("row")?;
-            let workload = GpuWorkload::parse(&row_obj.req_string("workload")?)?;
-            let native = column_status_from_json(row_obj.req_value("native")?)?;
-            let runsc = column_status_from_json(row_obj.req_value("runsc")?)?;
-            let rvisor = column_status_from_json(row_obj.req_value("rvisor")?)?;
+            let row_obj = json_as_object(item, "row")?;
+            let workload = GpuWorkload::parse(&json_req_string(row_obj, "workload")?)?;
+            let native = column_status_from_json(json_req_value(row_obj, "native")?)?;
+            let runsc = column_status_from_json(json_req_value(row_obj, "runsc")?)?;
+            let rvisor = column_status_from_json(json_req_value(row_obj, "rvisor")?)?;
             rows.push(WorkloadRow {
                 workload,
                 native,
@@ -325,352 +325,127 @@ pub(super) fn column_status_to_json(status: &ColumnStatus) -> String {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(JsonObj),
+const MAX_REPORT_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn parse_json_root(s: &str) -> Result<Value, String> {
+    json::parse_str(s, MAX_REPORT_JSON_BYTES).map_err(|e| e.to_string())
 }
 
-#[derive(Debug)]
-pub(crate) struct JsonObj(pub(crate) BTreeMap<String, JsonVal>);
-
-impl JsonVal {
-    pub(crate) fn as_object(&self, ctx: &str) -> Result<&JsonObj, String> {
-        match self {
-            Self::Obj(o) => Ok(o),
-            _ => Err(format!("expected JSON object for {ctx}")),
-        }
-    }
-
-    pub(crate) fn as_f64(&self, ctx: &str) -> Result<f64, String> {
-        match self {
-            Self::Num(n) => Ok(*n),
-            _ => Err(format!("expected JSON number for {ctx}")),
-        }
-    }
+pub(crate) fn json_as_object<'a>(
+    val: &'a Value,
+    ctx: &str,
+) -> Result<&'a Map<String, Value>, String> {
+    val.as_object()
+        .ok_or_else(|| format!("expected JSON object for {ctx}"))
 }
 
-impl JsonObj {
-    pub(crate) fn req_value(&self, key: &str) -> Result<&JsonVal, String> {
-        self.0
-            .get(key)
-            .ok_or_else(|| format!("missing JSON field `{key}`"))
-    }
+pub(crate) fn json_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
+    val.as_f64()
+        .ok_or_else(|| format!("expected JSON number for {ctx}"))
+}
 
-    pub(crate) fn req_string(&self, key: &str) -> Result<String, String> {
-        match self.req_value(key)? {
-            JsonVal::Str(s) => Ok(s.clone()),
-            _ => Err(format!("expected string for JSON field `{key}`")),
-        }
-    }
+pub(crate) fn json_req_value<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a Value, String> {
+    obj.get(key)
+        .ok_or_else(|| format!("missing JSON field `{key}`"))
+}
 
-    pub(crate) fn opt_string(&self, key: &str) -> Result<Option<String>, String> {
-        match self.0.get(key) {
-            None | Some(JsonVal::Null) => Ok(None),
-            Some(JsonVal::Str(s)) => Ok(Some(s.clone())),
-            _ => Err(format!("expected string or null for JSON field `{key}`")),
-        }
-    }
+pub(crate) fn json_req_string(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
+    json::req_str(obj, key)
+        .map(str::to_owned)
+        .map_err(|e| e.to_string())
+}
 
-    pub(crate) fn req_bool(&self, key: &str) -> Result<bool, String> {
-        match self.req_value(key)? {
-            JsonVal::Bool(b) => Ok(*b),
-            _ => Err(format!("expected boolean for JSON field `{key}`")),
-        }
-    }
+pub(crate) fn json_opt_string(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    json::opt_str(obj, key)
+        .map(|s| s.map(str::to_owned))
+        .map_err(|e| e.to_string())
+}
 
-    pub(crate) fn opt_bool(&self, key: &str) -> Result<Option<bool>, String> {
-        match self.0.get(key) {
-            None | Some(JsonVal::Null) => Ok(None),
-            Some(JsonVal::Bool(b)) => Ok(Some(*b)),
-            _ => Err(format!("expected boolean or null for JSON field `{key}`")),
-        }
-    }
+pub(crate) fn json_req_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, String> {
+    json::req_bool(obj, key).map_err(|e| e.to_string())
+}
 
-    pub(crate) fn req_f64(&self, key: &str) -> Result<f64, String> {
-        match self.req_value(key)? {
-            JsonVal::Num(n) => Ok(*n),
-            _ => Err(format!("expected number for JSON field `{key}`")),
-        }
-    }
+pub(crate) fn json_opt_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    json::opt_bool(obj, key).map_err(|e| e.to_string())
+}
 
-    pub(crate) fn opt_f64(&self, key: &str) -> Result<Option<f64>, String> {
-        match self.0.get(key) {
-            None | Some(JsonVal::Null) => Ok(None),
-            Some(JsonVal::Num(n)) => Ok(Some(*n)),
-            _ => Err(format!("expected number or null for JSON field `{key}`")),
-        }
-    }
-
-    pub(crate) fn req_u64(&self, key: &str) -> Result<u64, String> {
-        let n = self.req_f64(key)?;
-        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
-            return Err(format!("expected non-negative integer for `{key}`"));
-        }
-        Ok(n as u64)
-    }
-
-    pub(crate) fn req_usize(&self, key: &str) -> Result<usize, String> {
-        let n = self.req_f64(key)?;
-        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
-            return Err(format!("expected non-negative integer for `{key}`"));
-        }
-        Ok(n as usize)
-    }
-
-    pub(crate) fn req_array(&self, key: &str) -> Result<&[JsonVal], String> {
-        match self.req_value(key)? {
-            JsonVal::Arr(a) => Ok(a),
-            _ => Err(format!("expected array for JSON field `{key}`")),
-        }
+pub(crate) fn json_req_f64(obj: &Map<String, Value>, key: &str) -> Result<f64, String> {
+    match json_req_value(obj, key)? {
+        Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| format!("expected finite number for JSON field `{key}`")),
+        _ => Err(format!("expected number for JSON field `{key}`")),
     }
 }
 
-pub(super) fn latency_summary_from_json(val: &JsonVal) -> Result<LatencySummary, String> {
-    let obj = val.as_object("latency summary")?;
+pub(crate) fn json_opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| format!("expected finite number for JSON field `{key}`")),
+        _ => Err(format!("expected number or null for JSON field `{key}`")),
+    }
+}
+
+pub(crate) fn json_req_u64(obj: &Map<String, Value>, key: &str) -> Result<u64, String> {
+    json::req_u64(obj, key).map_err(|e| e.to_string())
+}
+
+pub(crate) fn json_req_usize(obj: &Map<String, Value>, key: &str) -> Result<usize, String> {
+    let n = json::req_u64(obj, key).map_err(|e| e.to_string())?;
+    usize::try_from(n).map_err(|_| format!("integer out of range for `{key}`"))
+}
+
+pub(crate) fn json_req_array<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a [Value], String> {
+    json::req_array(obj, key)
+        .map(Vec::as_slice)
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn latency_summary_from_json(val: &Value) -> Result<LatencySummary, String> {
+    let obj = json_as_object(val, "latency summary")?;
     Ok(LatencySummary {
-        median: obj.req_f64("median")?,
-        min: obj.req_f64("min")?,
-        max: obj.req_f64("max")?,
+        median: json_req_f64(obj, "median")?,
+        min: json_req_f64(obj, "min")?,
+        max: json_req_f64(obj, "max")?,
     })
 }
 
-pub(super) fn column_status_from_json(val: &JsonVal) -> Result<ColumnStatus, String> {
-    let obj = val.as_object("column status")?;
-    match obj.req_string("status")?.as_str() {
+pub(super) fn column_status_from_json(val: &Value) -> Result<ColumnStatus, String> {
+    let obj = json_as_object(val, "column status")?;
+    match json_req_string(obj, "status")?.as_str() {
         "empty" => Ok(ColumnStatus::Empty {
-            reason: obj.req_string("reason")?,
+            reason: json_req_string(obj, "reason")?,
         }),
         "measured" => {
-            let wall_ms = match obj.0.get("wall_ms") {
-                None | Some(JsonVal::Null) => None,
+            let wall_ms = match obj.get("wall_ms") {
+                None | Some(Value::Null) => None,
                 Some(v) => Some(latency_summary_from_json(v)?),
             };
-            let device_ioctl_ms = match obj.0.get("device_ioctl_ms") {
-                None | Some(JsonVal::Null) => None,
+            let device_ioctl_ms = match obj.get("device_ioctl_ms") {
+                None | Some(Value::Null) => None,
                 Some(v) => Some(latency_summary_from_json(v)?),
             };
             Ok(ColumnStatus::Measured(ColumnMetrics {
-                runs: obj.req_usize("runs")?,
-                passed: obj.req_usize("passed")?,
+                runs: json_req_usize(obj, "runs")?,
+                passed: json_req_usize(obj, "passed")?,
                 wall_ms,
                 device_ioctl_ms,
-                isolation_ok: obj.opt_bool("isolation_ok")?,
-                verdict: obj.req_string("verdict")?,
+                isolation_ok: json_opt_bool(obj, "isolation_ok")?,
+                verdict: json_req_string(obj, "verdict")?,
             }))
         }
         other => Err(format!("unknown column status `{other}`")),
-    }
-}
-
-pub(crate) struct JsonParser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    depth: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    pub(crate) fn new(s: &'a str) -> Self {
-        Self {
-            src: s,
-            bytes: s.as_bytes(),
-            pos: 0,
-            depth: 0,
-        }
-    }
-
-    pub(crate) fn parse_root(&mut self) -> Result<JsonVal, String> {
-        let v = self.parse_value()?;
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(format!("trailing JSON bytes at offset {}", self.pos));
-        }
-        Ok(v)
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<JsonVal, String> {
-        if self.depth >= MAX_JSON_DEPTH {
-            return Err(format!(
-                "JSON nesting depth exceeds maximum ({MAX_JSON_DEPTH})"
-            ));
-        }
-        self.depth += 1;
-        let res = match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => Ok(JsonVal::Str(self.parse_string()?)),
-            Some(b't') => {
-                self.expect_literal(b"true")?;
-                Ok(JsonVal::Bool(true))
-            }
-            Some(b'f') => {
-                self.expect_literal(b"false")?;
-                Ok(JsonVal::Bool(false))
-            }
-            Some(b'n') => {
-                self.expect_literal(b"null")?;
-                Ok(JsonVal::Null)
-            }
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(c) => Err(format!(
-                "unexpected JSON char `{}` at offset {}",
-                c as char, self.pos
-            )),
-            None => Err("unexpected end of JSON input".to_owned()),
-        };
-        self.depth -= 1;
-        res
-    }
-
-    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
-        self.skip_ws();
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(format!("expected literal at offset {}", self.pos))
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonVal, String> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Obj(JsonObj(map)));
-        }
-        loop {
-            let key = self.parse_string()?;
-            if self.peek() != Some(b':') {
-                return Err(format!("expected `:` after key `{key}`"));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Obj(JsonObj(map)));
-                }
-                _ => return Err(format!("expected `,` or `}}` at offset {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_array(&mut self) -> Result<JsonVal, String> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Arr(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Arr(items));
-                }
-                _ => return Err(format!("expected `,` or `]` at offset {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.peek() != Some(b'"') {
-            return Err(format!("expected `\"` at offset {}", self.pos));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        let mut chunk_start = self.pos;
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b'"' => {
-                    out.push_str(&self.src[chunk_start..self.pos]);
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    out.push_str(&self.src[chunk_start..self.pos]);
-                    self.pos += 1;
-                    if self.pos >= self.bytes.len() {
-                        return Err("unterminated JSON escape".to_owned());
-                    }
-                    let esc = self.bytes[self.pos];
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("short \\u escape in JSON".to_owned());
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "invalid utf8 in \\u escape".to_owned())?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| format!("invalid hex `{hex}` in \\u escape"))?;
-                            self.pos += 4;
-                            let ch = char::from_u32(code)
-                                .ok_or_else(|| format!("invalid unicode scalar {code:#x}"))?;
-                            out.push(ch);
-                        }
-                        other => {
-                            return Err(format!("unsupported JSON escape `\\{}`", other as char));
-                        }
-                    }
-                    chunk_start = self.pos;
-                }
-                _ => {
-                    self.pos += 1;
-                }
-            }
-        }
-        Err("unterminated JSON string".to_owned())
-    }
-
-    fn parse_number(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        let start = self.pos;
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
-            )
-        {
-            self.pos += 1;
-        }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid UTF-8 in JSON number".to_owned())?;
-        let n = slice
-            .parse::<f64>()
-            .map_err(|e| format!("invalid JSON number `{slice}`: {e}"))?;
-        if !n.is_finite() {
-            return Err(format!("non-finite JSON number `{slice}`"));
-        }
-        Ok(JsonVal::Num(n))
     }
 }

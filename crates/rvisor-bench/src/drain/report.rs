@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Summary of GPU sandbox drain outcomes inside a reclaim notice window (Step 13).
 #[derive(Clone, Debug, PartialEq)]
@@ -284,22 +283,14 @@ pub(crate) fn percentile(sorted: &[f64], pct: f64) -> f64 {
 }
 
 pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
     }
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("bench");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, content).map_err(|e| format!("failed to write `{}`: {e}", tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed to rename `{}`: {e}", path.display()));
-    }
-    Ok(())
+    rvisor_common::fs::atomic_write_file(path, content.as_bytes())
+        .map_err(|e| format!("failed to write `{}`: {e}", path.display()))
 }
 
 /// Extract the brace-balanced JSON object `{...}` immediately following `key`
@@ -362,19 +353,6 @@ pub(crate) fn extract_json_u64(raw: &str, key: &str) -> Option<u64> {
 }
 
 pub(crate) fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    let quoted = rvisor_common::json::to_string(&rvisor_common::json::Value::String(s.to_owned()));
+    quoted[1..quoted.len() - 1].to_owned()
 }

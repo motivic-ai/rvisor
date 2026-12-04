@@ -12,8 +12,8 @@ use rustix::io::{FdFlags, fcntl_setfd};
 use rvisor_ring::{MemfdRegion, recv_all_fds, send_all_fds};
 
 use super::harness::{
-    CTRL_ACK, CTRL_GO, CTRL_PREPARED, ChildGuard, TempDir, WorkerStateEnvelope, inflight_pattern,
-    post_ping_byte, post_pong_byte, pre_ping_byte, set_timeouts,
+    CTRL_ACK, CTRL_GO, CTRL_PREPARED, ChildGuard, WorkerStateEnvelope, inflight_pattern,
+    new_temp_dir, post_ping_byte, post_pong_byte, pre_ping_byte, set_timeouts,
 };
 use super::report::SingleCutoverSample;
 
@@ -30,7 +30,7 @@ pub fn run_single_exec_cutover(
     num_fds: usize,
     inflight_bytes: usize,
 ) -> Result<SingleCutoverSample, String> {
-    let tmp = TempDir::new("rvisor-cutover-exec")?;
+    let tmp = new_temp_dir("rvisor-cutover-exec")?;
     let sock_path = tmp.path().join("sync.sock");
     let listener = UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind {}: {e}", sock_path.display()))?;

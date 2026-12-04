@@ -10,7 +10,7 @@ use rvisor_protocol::{
 };
 
 use crate::drain::ChildGuard;
-use crate::gpu_snapshot::{TempDirGuard, realtime_ns};
+use crate::gpu_snapshot::{new_temp_dir, realtime_ns};
 
 use super::system::*;
 use super::warden::*;
@@ -883,7 +883,7 @@ fn config_rejects_unknown_columns_zero_runs_and_tiny_sizes() {
 
 #[test]
 fn fsync_new_files_takes_what_is_new_or_changed_since_the_listing() {
-    let tmp = TempDirGuard::new("rvisor-gpu-parity-test").unwrap();
+    let tmp = new_temp_dir("rvisor-gpu-parity-test").unwrap();
     fs::create_dir_all(tmp.path().join("a/b")).unwrap();
     fs::write(tmp.path().join("a/old"), [0u8; 10]).unwrap();
     fs::write(tmp.path().join("a/grows"), [0u8; 3]).unwrap();
@@ -933,7 +933,7 @@ fn backing_counters_come_from_the_wardens_line_by_exact_field_name() {
 
 #[test]
 fn a_cache_drop_covers_everything_gained_since_the_listing_whoever_wrote_it() {
-    let tmp = TempDirGuard::new("rvisor-gpu-parity-test").unwrap();
+    let tmp = new_temp_dir("rvisor-gpu-parity-test").unwrap();
     fs::write(tmp.path().join("image"), [0u8; 10]).unwrap();
     let image = list_files(tmp.path()).unwrap();
     fs::create_dir(tmp.path().join("d")).unwrap();

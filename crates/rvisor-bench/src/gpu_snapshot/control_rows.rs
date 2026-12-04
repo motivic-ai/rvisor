@@ -20,7 +20,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use super::session::{
-    ControlWardenSession, TempDirGuard, check_guest_state_running, parse_blob_id_hex,
+    ControlWardenSession, check_guest_state_running, new_temp_dir, parse_blob_id_hex,
     parse_ready_pid, spawn_gpuio_broker, verify_committed_gpu_manifest,
 };
 use super::*;
@@ -70,7 +70,7 @@ pub(super) fn run_control_live_snapshot_row(
 
         for run_idx in 0..runs {
             let res: Result<f64, String> = (|| {
-                let tmp = TempDirGuard::new("rvisor-gpu-snap-live")?;
+                let tmp = new_temp_dir("rvisor-gpu-snap-live")?;
                 let broker_sock = tmp.path().join("gpuio.sock");
                 let control_sock = tmp.path().join("control.sock");
                 let journal = tmp.path().join("exit.journal");
@@ -269,7 +269,7 @@ pub(super) fn run_control_stop_restore_row(
 
         for run_idx in 0..runs {
             let res: Result<(f64, f64, f64), String> = (|| {
-                let tmp = TempDirGuard::new("rvisor-gpu-snap-stop")?;
+                let tmp = new_temp_dir("rvisor-gpu-snap-stop")?;
                 let broker1_sock = tmp.path().join("gpuio-1.sock");
                 let control1_sock = tmp.path().join("control-1.sock");
                 let journal1 = tmp.path().join("exit-1.journal");
@@ -570,7 +570,7 @@ pub(super) fn run_control_uvm_refusal(
     {
         let res: Result<(f64, String), String> = (|| {
             let image_blob = parse_blob_id_hex(&image.image_id)?;
-            let tmp = TempDirGuard::new("rvisor-gpu-snap-uvm")?;
+            let tmp = new_temp_dir("rvisor-gpu-snap-uvm")?;
             let broker_sock = tmp.path().join("gpuio.sock");
             let control_sock = tmp.path().join("control.sock");
             let journal = tmp.path().join("exit.journal");

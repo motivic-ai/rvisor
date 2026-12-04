@@ -42,7 +42,7 @@ use crate::gpu::{
     resolve_probe_src_dir,
 };
 use crate::gpu_snapshot::{
-    TempDirGuard, find_in_path, read_kernel_release, read_nvidia_driver_version,
+    find_in_path, new_temp_dir, read_kernel_release, read_nvidia_driver_version,
     resolve_sibling_bin, select_host_gpu,
 };
 use crate::runtime::{probe_runsc_version, resolve_runsc_bin};
@@ -587,9 +587,20 @@ pub(super) fn clone_source_gap(
 }
 
 fn sha256_hex(path: &Path) -> Option<String> {
-    let out = Command::new("sha256sum").arg(path).output().ok()?;
-    let text = String::from_utf8(out.stdout).ok()?;
-    text.split_whitespace().next().map(str::to_owned)
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(rvisor_common::hex::encode_lower(&hasher.finalize()))
 }
 
 fn gpu_name() -> Option<String> {
@@ -626,7 +637,7 @@ pub fn run_gpu_parity_scoreboard(config: &GpuParityConfig) -> Result<GpuParityRe
         rows: Vec::new(),
     };
 
-    let tmp = TempDirGuard::new("rvisor-gpu-parity-img")?;
+    let tmp = new_temp_dir("rvisor-gpu-parity-img")?;
     let stop = AtomicBool::new(false);
     let src = resolve_probe_src_dir();
     let built = build_ckpt_probe(&src, &tmp.path().join("ckpt"), &stop).and_then(|ckpt| {

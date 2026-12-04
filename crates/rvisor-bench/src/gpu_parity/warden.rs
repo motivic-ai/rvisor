@@ -16,7 +16,7 @@ use rvisor_protocol::{
 use crate::drain::ChildGuard;
 use crate::gpu::{AssembledGuestImage, privileged_cmd};
 use crate::gpu_snapshot::{
-    ControlWardenSession, REAP_TIMEOUT, StampedLog, TempDirGuard, parse_blob_id_hex, realtime_ns,
+    ControlWardenSession, REAP_TIMEOUT, StampedLog, new_temp_dir, parse_blob_id_hex, realtime_ns,
     spawn_gpuio_broker, verify_committed_gpu_manifest,
 };
 
@@ -895,7 +895,7 @@ pub(super) fn run_warden(
     run: usize,
     row: &mut RunRow,
 ) -> Result<(), String> {
-    let tmp = TempDirGuard::new("rvisor-gpu-parity")?;
+    let tmp = new_temp_dir("rvisor-gpu-parity")?;
     let blob_dir = &ctx.image.blob_dir;
     let store = LocalDirStore::open(blob_dir).map_err(|e| format!("open blob dir: {e}"))?;
     let job_id = JobId::new(22, 100 + run as u64);

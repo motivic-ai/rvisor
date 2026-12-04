@@ -13,6 +13,8 @@ mod tests;
 
 use std::time::Duration;
 
+use crate::drain::escape_json;
+
 pub use http::parse_job_id;
 pub use runner::run_loadgen;
 
@@ -160,24 +162,4 @@ impl LoadgenReport {
 
 fn sanitize_f64(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
-}
-
-fn escape_json(s: &str) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) <= 0x1F => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }

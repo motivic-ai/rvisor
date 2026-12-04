@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use crate::drain::escape_json;
+
 /// Default FD counts measured by `rvisor-bench cutover`.
 pub const DEFAULT_FD_COUNTS: &[usize] = &[1, 16, 64, 256];
 
@@ -191,8 +193,8 @@ impl CutoverReport {
         let _ = write!(
             out,
             "{{\"benchmark\":\"cutover\",\"binary_version\":\"{}\",\"host\":\"{}\",\"iters\":{},\"warmup\":{},\"max_fds_per_scm_msg\":{},\"rows\":[",
-            json_escape(&self.binary_version),
-            json_escape(&self.host),
+            escape_json(&self.binary_version),
+            escape_json(&self.host),
             self.iters,
             self.warmup,
             self.max_fds_per_scm_msg
@@ -227,22 +229,4 @@ fn format_stats_json(s: LatencyStats) -> String {
         "{{\"min\":{:.3},\"p50\":{:.3},\"p95\":{:.3},\"max\":{:.3}}}",
         s.min, s.p50, s.p95, s.max
     )
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }

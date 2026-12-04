@@ -40,7 +40,11 @@ pub(crate) use guest_image::{
     resolve_sibling_bin, runsc_root_arg, set_dir_mode_0755, sudo_noninteractive_ok,
     validate_confined_dir,
 };
-pub(crate) use report::{JsonObj, JsonParser, JsonVal, json_opt_str};
+pub(crate) use report::{
+    json_as_f64, json_as_object, json_opt_f64, json_opt_str, json_opt_string, json_req_array,
+    json_req_bool, json_req_f64, json_req_string, json_req_u64, json_req_usize, json_req_value,
+    parse_json_root,
+};
 pub(crate) use runner::{OciCharDevice, discover_nvidia_oci_devices, runsc_supports_driver};
 
 /// Default virtual GPU UUID presented to the guest (disable with `--guest-uuid none`).
@@ -52,7 +56,6 @@ pub const DEFAULT_GUEST_PCI: &str = "0000:00:00.0";
 pub(super) const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const BROKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const ABORT_REAP_GRACE: Duration = Duration::from_secs(5);
-pub(super) const MAX_JSON_DEPTH: usize = 64;
 pub(super) const STANDARD_GUEST_PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub(super) const STANDARD_GUEST_ENV: &[(&str, &str)] =

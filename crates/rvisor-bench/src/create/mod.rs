@@ -31,7 +31,7 @@ use crate::runtime::{
 };
 
 use self::control_plane::{run_plane_samples, run_plane_snapshot};
-use self::process::{BinDir, TempDir, run_proc_samples};
+use self::process::{BinDir, new_temp_dir, run_proc_samples};
 use self::report::{format_spread, format_trial};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -150,8 +150,8 @@ pub fn run_create_scoreboard(cfg: &CreateBenchConfig) -> Result<String, String> 
         return Err("--creates and --trials must be >= 1".into());
     }
     let bins = BinDir::resolve(cfg.bin_dir.as_deref())?;
-    let tmp = TempDir::new("rvisor-create-bench")?;
-    let probe = match prepare_probe_binary(&RuntimeBenchConfig::default(), &tmp.0)? {
+    let tmp = new_temp_dir("rvisor-create-bench")?;
+    let probe = match prepare_probe_binary(&RuntimeBenchConfig::default(), tmp.path())? {
         ProbeArtifact::FullStatic {
             path,
             freestanding: true,
@@ -191,7 +191,7 @@ pub fn run_create_scoreboard(cfg: &CreateBenchConfig) -> Result<String, String> 
     let mut trials = Vec::new();
     for t in 0..cfg.trials {
         let runsc = runsc.as_deref().map_err(String::as_str);
-        let trial = run_trial(cfg, &bins, &probe, runsc, &tmp.0, t)?;
+        let trial = run_trial(cfg, &bins, &probe, runsc, tmp.path(), t)?;
         out.push_str(&format_trial(t + 1, cfg, &trial));
         trials.push(trial);
     }

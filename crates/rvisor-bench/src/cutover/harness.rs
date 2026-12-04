@@ -1,9 +1,7 @@
 use std::env;
-use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -19,35 +17,15 @@ pub(super) const CTRL_ACK: u8 = b'K';
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
-static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 // ============================================================================
 // RAII isolation helpers (fresh temp dirs + child cleanup)
 // ============================================================================
 
-pub(super) struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    pub(super) fn new(prefix: &str) -> Result<Self, String> {
-        let pid = std::process::id();
-        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("{prefix}-{pid}-{seq}"));
-        fs::create_dir_all(&path)
-            .map_err(|e| format!("failed to create temp dir {}: {e}", path.display()))?;
-        Ok(Self { path })
-    }
-
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+pub(super) fn new_temp_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .map_err(|e| format!("failed to create temp dir: {e}"))
 }
 
 pub(super) struct ChildGuard {

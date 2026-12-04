@@ -205,22 +205,11 @@ impl WorkloadReport {
     }
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("rvisor-workloads-{}-{n}", std::process::id()));
-        fs::create_dir(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn new_temp_dir() -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("rvisor-workloads-")
+        .tempdir()
+        .map_err(|e| format!("failed to create temp dir: {e}"))
 }
 
 enum Runner {
@@ -234,10 +223,10 @@ pub fn run_workloads(cfg: &WorkloadBenchConfig) -> Result<WorkloadReport, String
         return Err("--iters must be >= 1".into());
     }
     let loadavg_start = loadavg();
-    let tmp = TempDir::new()?;
+    let tmp = new_temp_dir()?;
     // One copy of each root per column, so one runtime's writes never reach another's runs.
     let roots = COLUMNS.map(|col| {
-        let dir = tmp.0.join(col);
+        let dir = tmp.path().join(col);
         let busybox = make_busybox_root(&cfg.busybox, &dir.join("busybox-root"));
         let ubuntu = make_ubuntu_root(cfg, &dir.join("ubuntu-root"));
         (busybox, ubuntu)
@@ -246,7 +235,7 @@ pub fn run_workloads(cfg: &WorkloadBenchConfig) -> Result<WorkloadReport, String
     let (runsc, runsc_label) = match resolve_runsc_bin(cfg.runsc_bin.as_deref()) {
         _ if cfg.skip_runsc => (Err("skipped via --skip-runsc".to_owned()), "skipped".into()),
         Some(bin) => {
-            let state = tmp.0.join("runsc-state");
+            let state = tmp.path().join("runsc-state");
             fs::create_dir(&state).map_err(|e| format!("failed to create runsc state: {e}"))?;
             let label = format!(
                 "{}, --platform={} --rootless --ignore-cgroups --network=none --overlay2=root:memory",
@@ -277,9 +266,13 @@ pub fn run_workloads(cfg: &WorkloadBenchConfig) -> Result<WorkloadReport, String
             };
             cells.push(match (runner, root) {
                 (Err(reason), _) | (_, Err(reason)) => MetricCell::empty(reason.clone()),
-                (Ok(runner), Ok(root)) => {
-                    measure(runner, cfg, w, root, &tmp.0.join(format!("bundle-{wi}")))
-                }
+                (Ok(runner), Ok(root)) => measure(
+                    runner,
+                    cfg,
+                    w,
+                    root,
+                    &tmp.path().join(format!("bundle-{wi}")),
+                ),
             });
         }
         let cells: [MetricCell; 3] = cells.try_into().expect("one cell per column");
@@ -602,10 +595,10 @@ mod tests {
 
     #[test]
     fn bundle_carries_argv_env_root_and_terminal() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = new_temp_dir().unwrap();
         let w = &WORKLOADS[6];
-        write_bundle(&tmp.0.join("b"), Path::new("/r\"oot"), w).unwrap();
-        let config = fs::read_to_string(tmp.0.join("b/config.json")).unwrap();
+        write_bundle(&tmp.path().join("b"), Path::new("/r\"oot"), w).unwrap();
+        let config = fs::read_to_string(tmp.path().join("b/config.json")).unwrap();
         assert!(config.contains("\"terminal\":true"));
         assert!(config.contains("\"args\":[\"/bin/bash\"]"));
         assert!(config.contains("\"TERM=xterm-256color\""));
@@ -626,11 +619,11 @@ mod tests {
 
     #[test]
     fn missing_inputs_give_empty_cells_with_reasons() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = new_temp_dir().unwrap();
         let cfg = WorkloadBenchConfig {
             iters: 1,
-            busybox: tmp.0.join("no-busybox"),
-            ubuntu_rootfs: Some(tmp.0.join("missing")),
+            busybox: tmp.path().join("no-busybox"),
+            ubuntu_rootfs: Some(tmp.path().join("missing")),
             skip_runsc: true,
             ..WorkloadBenchConfig::default()
         };
