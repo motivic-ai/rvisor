@@ -493,6 +493,12 @@ struct WorkerState {
     lease_duration_ms: u64,
     fence_margin_ms: u64,
     self_fenced: bool,
+    /// Set when a live session self-fences (lease expiry or refused renewal) so the
+    /// worker closes the fenced session once every sandbox has exited and rejoins on a
+    /// fresh connection with a new lease term. Left `false` when the initial join
+    /// itself delivered a zero fenced window so we do not spin against a misconfigured
+    /// scheduler.
+    rejoin_on_fence: bool,
     pending_lease_renews: VecDeque<(u64, Instant)>,
     last_renew_sent_at: Option<Instant>,
     locality: WorkerLocality,
@@ -834,11 +840,23 @@ pub struct WorkerShared {
     shutdown_mu: Mutex<bool>,
     shutdown_cv: Condvar,
     shutdown: AtomicBool,
+    active_supervisors: AtomicUsize,
+    self_fence_cleanup_active: AtomicUsize,
+    session_threads: Mutex<Vec<JoinHandle<()>>>,
     in_flight_snapshots: AtomicUsize,
     in_flight_execs: AtomicUsize,
     exec_replay: Mutex<exec::ExecReplayCache>,
     next_corr_id: AtomicU64,
     next_snapshot_id: AtomicU64,
+}
+
+pub(crate) struct ActiveSupervisorGuard(Arc<WorkerShared>);
+
+impl Drop for ActiveSupervisorGuard {
+    fn drop(&mut self) {
+        self.0.active_supervisors.fetch_sub(1, Ordering::AcqRel);
+        self.0.notify_lease_updated();
+    }
 }
 
 /// Resolves the `ExitReport::result` for an exiting job.
@@ -1198,6 +1216,7 @@ impl WorkerShared {
             lease_duration_ms: 60_000,
             fence_margin_ms: 5_000,
             self_fenced: false,
+            rejoin_on_fence: false,
             pending_lease_renews: VecDeque::new(),
             last_renew_sent_at: None,
             locality: WorkerLocality::default(),
@@ -1259,6 +1278,9 @@ impl WorkerShared {
             shutdown_mu: Mutex::new(false),
             shutdown_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            active_supervisors: AtomicUsize::new(0),
+            self_fence_cleanup_active: AtomicUsize::new(0),
+            session_threads: Mutex::new(Vec::new()),
             in_flight_snapshots: AtomicUsize::new(0),
             in_flight_execs: AtomicUsize::new(0),
             exec_replay: Mutex::new(exec::ExecReplayCache::new()),
@@ -1620,10 +1642,21 @@ impl WorkerShared {
     ///   short-timeout `Terminate(0)` frames (for re-attached wardens), drain
     ///   pre-started idle wardens, and notify the GPU adapter of the drain.
     pub(crate) fn trigger_self_fence(self: &Arc<Self>, reason: &str) {
+        self.trigger_self_fence_inner(reason, true);
+    }
+
+    fn trigger_self_fence_no_rejoin(self: &Arc<Self>, reason: &str) {
+        self.trigger_self_fence_inner(reason, false);
+    }
+
+    fn trigger_self_fence_inner(self: &Arc<Self>, reason: &str, rejoin_after: bool) {
         let live_controls: Vec<Arc<SandboxControl>> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let already_fenced = state.self_fenced;
             state.self_fenced = true;
+            if rejoin_after {
+                state.rejoin_on_fence = true;
+            }
             state.pending_lease_renews.clear();
             let controls: Vec<_> = state
                 .sandboxes
@@ -1631,6 +1664,10 @@ impl WorkerShared {
                 .map(|entry| Arc::clone(&entry.control))
                 .collect();
             if already_fenced && controls.is_empty() {
+                drop(state);
+                if rejoin_after {
+                    self.notify_lease_updated();
+                }
                 return;
             }
             controls
@@ -1646,22 +1683,81 @@ impl WorkerShared {
             control.mark_force_fence_killed();
         }
         self.hooks.tls_signer.revoke_all();
-        self.notify_lease_updated();
 
         // Phase 2: off-critical-path socket notification, pool drain, and GPU cleanup.
+        // Increment `self_fence_cleanup_active` BEFORE waking `lease_cv` so the lease
+        // monitor waits for cleanup to finish before closing the session to rejoin.
+        self.self_fence_cleanup_active
+            .fetch_add(1, Ordering::AcqRel);
+        self.notify_lease_updated();
+
         let cleanup_shared = Arc::clone(self);
         let fallback_controls = live_controls.clone();
-        if thread::Builder::new()
+        match thread::Builder::new()
             .name("self-fence-cleanup".into())
             .spawn(move || {
+                struct CleanupGuard(Arc<WorkerShared>);
+                impl Drop for CleanupGuard {
+                    fn drop(&mut self) {
+                        self.0
+                            .self_fence_cleanup_active
+                            .fetch_sub(1, Ordering::AcqRel);
+                        self.0.notify_lease_updated();
+                    }
+                }
+                let _guard = CleanupGuard(Arc::clone(&cleanup_shared));
                 run_self_fence_cleanup(&cleanup_shared, live_controls);
-            })
-            .is_err()
-        {
-            // Every operation inside `run_self_fence_cleanup` is bounded
-            // (25ms write timeout / async GPU detach), so inline fallback stays safe.
-            run_self_fence_cleanup(self, fallback_controls);
+            }) {
+            Ok(handle) => self.track_session_thread(handle),
+            Err(_) => {
+                // Every operation inside `run_self_fence_cleanup` is bounded
+                // (25ms write timeout / async GPU detach), so inline fallback stays safe.
+                run_self_fence_cleanup(self, fallback_controls);
+                self.self_fence_cleanup_active
+                    .fetch_sub(1, Ordering::AcqRel);
+                self.notify_lease_updated();
+            }
         }
+    }
+
+    pub(crate) fn enter_active_supervisor(self: &Arc<Self>) -> ActiveSupervisorGuard {
+        self.active_supervisors.fetch_add(1, Ordering::AcqRel);
+        ActiveSupervisorGuard(Arc::clone(self))
+    }
+
+    fn track_session_thread(&self, handle: JoinHandle<()>) {
+        let mut threads = self
+            .session_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < threads.len() {
+            if threads[i].is_finished() {
+                let done = threads.swap_remove(i);
+                let _ = done.join();
+            } else {
+                i += 1;
+            }
+        }
+        threads.push(handle);
+    }
+
+    fn join_session_threads(&self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut threads = self
+                .session_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *threads)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    fn should_rejoin_after_fence(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.self_fenced && state.rejoin_on_fence
     }
 
     fn build_telemetry_snapshot(&self, now: Instant) -> rvisor_protocol::TelemetryBatch {
@@ -2164,10 +2260,12 @@ fn run_with(
     let term_watcher = runtime_io::TermSignalWatcher::install()?;
 
     let mut session_idx: u64 = 0;
+    let mut rejoin_backoff = Duration::from_millis(50);
     loop {
         if term_watcher.is_requested() {
             return Ok(());
         }
+        let session_started = Instant::now();
         let session_res = run_session(
             config.clone(),
             &worker_binary,
@@ -2184,14 +2282,43 @@ fn run_with(
         if term_watcher.is_requested() {
             return Ok(());
         }
-        if mtls_runtime.is_none() {
-            return session_res;
+        match session_res {
+            Ok(SessionOutcome::RejoinAfterFence) => {
+                session_idx = session_idx.saturating_add(1);
+                eprintln!(
+                    "rvisor-worker: all fenced sandboxes ended; rejoining scheduler (session {session_idx})"
+                );
+                if session_started.elapsed() < Duration::from_millis(500) {
+                    thread::sleep(rejoin_backoff);
+                    rejoin_backoff = (rejoin_backoff * 2).min(Duration::from_secs(1));
+                } else {
+                    rejoin_backoff = Duration::from_millis(50);
+                }
+            }
+            Ok(SessionOutcome::Ended) => {
+                if mtls_runtime.is_none() {
+                    return Ok(());
+                }
+                rejoin_backoff = Duration::from_millis(50);
+                session_idx = session_idx.saturating_add(1);
+            }
+            Err(err) => {
+                if session_idx == 0 {
+                    return Err(err);
+                }
+                eprintln!("rvisor-worker: rejoin session {session_idx} failed: {err}; retrying");
+                thread::sleep(rejoin_backoff);
+                rejoin_backoff = (rejoin_backoff * 2).min(Duration::from_secs(1));
+                session_idx = session_idx.saturating_add(1);
+            }
         }
-        if session_idx == 0 && session_res.is_err() {
-            return session_res;
-        }
-        session_idx = session_idx.saturating_add(1);
     }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SessionOutcome {
+    Ended,
+    RejoinAfterFence,
 }
 
 enum ControlPlaneConnect {
@@ -2207,6 +2334,19 @@ impl ControlPlaneConnect {
             }
             Self::Mtls(s) => {
                 let _ = s.get_ref().set_nodelay(nodelay);
+            }
+        }
+    }
+
+    fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) {
+        match self {
+            Self::Plain(s) => {
+                let _ = s.set_read_timeout(read);
+                let _ = s.set_write_timeout(write);
+            }
+            Self::Mtls(s) => {
+                let _ = s.get_ref().set_read_timeout(read);
+                let _ = s.get_ref().set_write_timeout(write);
             }
         }
     }
@@ -2269,7 +2409,7 @@ fn run_session(
     #[cfg(unix)] handover_endpoint: Option<&runtime_io::UpgradeHandoverEndpoint>,
     term_watcher: &runtime_io::TermSignalWatcher,
     session_idx: u64,
-) -> io::Result<()> {
+) -> io::Result<SessionOutcome> {
     let total_start = Instant::now();
     let data_config = WardenDataConfig::from_options(
         config.data_socket.clone(),
@@ -2522,7 +2662,7 @@ fn run_session(
                 let mut backoff = Duration::from_millis(50);
                 loop {
                     if term_watcher.is_requested() {
-                        return Ok(());
+                        return Ok(SessionOutcome::Ended);
                     }
                     match mtls.connect_scheduler(&config.control_plane) {
                         Ok(stream) => break ControlPlaneConnect::Mtls(Box::new(stream)),
@@ -2538,7 +2678,29 @@ fn run_session(
                 }
             }
         }
-        None => ControlPlaneConnect::Plain(connect_tcp_fast(&config.control_plane)?),
+        None => {
+            if session_idx == 0 {
+                ControlPlaneConnect::Plain(connect_tcp_fast(&config.control_plane)?)
+            } else {
+                let mut backoff = Duration::from_millis(50);
+                loop {
+                    if term_watcher.is_requested() {
+                        return Ok(SessionOutcome::Ended);
+                    }
+                    match connect_tcp_fast(&config.control_plane) {
+                        Ok(stream) => break ControlPlaneConnect::Plain(stream),
+                        Err(err) => {
+                            eprintln!(
+                                "rvisor-worker: reconnect to scheduler {} failed: {err}; retrying",
+                                config.control_plane
+                            );
+                            thread::sleep(backoff);
+                            backoff = (backoff * 2).min(Duration::from_millis(250));
+                        }
+                    }
+                }
+            }
+        }
     };
     cp_stream.set_nodelay(true);
     let connect_us = elapsed_us(connect_start);
@@ -2560,6 +2722,9 @@ fn run_session(
     });
     // Frame `JoinRequest` at `PROTOCOL_VERSION`; every join carries `tunnel_addr`
     // and `gpu_classes`.
+    if session_idx > 0 {
+        cp_stream.set_io_timeouts(Some(CP_WRITE_TIMEOUT), Some(CP_WRITE_TIMEOUT));
+    }
     let join_frame_version = join_request_frame_version(&probe);
     cp_stream.write_join_request(join_frame_version, &join_req)?;
 
@@ -2578,6 +2743,9 @@ fn run_session(
             ));
         }
     };
+    if session_idx > 0 {
+        cp_stream.set_io_timeouts(None, Some(CP_WRITE_TIMEOUT));
+    }
     if !is_supported_version(join_resp.negotiated_protocol_version) {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -2625,6 +2793,7 @@ fn run_session(
         lease_duration_ms: join_resp.lease_duration_ms,
         fence_margin_ms: join_resp.fence_margin_ms,
         self_fenced: initially_expired,
+        rejoin_on_fence: false,
         pending_lease_renews: VecDeque::new(),
         last_renew_sent_at: None,
         locality,
@@ -2854,6 +3023,9 @@ fn run_session(
         shutdown_mu: Mutex::new(false),
         shutdown_cv: Condvar::new(),
         shutdown: AtomicBool::new(false),
+        active_supervisors: AtomicUsize::new(0),
+        self_fence_cleanup_active: AtomicUsize::new(0),
+        session_threads: Mutex::new(Vec::new()),
         in_flight_snapshots: AtomicUsize::new(0),
         in_flight_execs: AtomicUsize::new(0),
         exec_replay: Mutex::new(exec::ExecReplayCache::new()),
@@ -2877,13 +3049,14 @@ fn run_session(
 
     // Spawn re-attached warden supervisors recovered from `--journal-dir`.
     for reattached in reattached_wardens {
-        spawn_reattached_supervisor(Arc::clone(&shared), reattached)?;
+        let handle = spawn_reattached_supervisor(Arc::clone(&shared), reattached)?;
+        shared.track_session_thread(handle);
     }
 
     if initially_expired && had_reattached {
         // Surviving wardens from before a restart must be fenced immediately
         // when the control plane grants an already-expired lease window.
-        shared.trigger_self_fence("joined with already-expired lease window");
+        shared.trigger_self_fence_no_rejoin("joined with already-expired lease window");
     } else if !initially_expired && negotiated_protocol_version >= 2 {
         // Negotiate v2 per-warden via v1-framed `Hello` so v2 wardens upgrade
         // cleanly upon `HelloAck` while older v1 wardens stay safely at v1.
@@ -3043,14 +3216,32 @@ fn run_session(
     // Clean shutdown without killing live active wardens (active wardens survive
     // worker process restart for re-attach), while cleanly reaping all idle
     // pre-started wardens in `WardenPool` and joining every background thread.
+    // When tearing down after a self-fence to rejoin, join every supervisor and
+    // self-fence cleanup thread first so every fenced sandbox has exited, written
+    // its exit record to the journal, and released `JournalStore`'s lock before
+    // the next session starts.
+    let rejoin_after_fence = shared.should_rejoin_after_fence() && !term_watcher.is_requested();
+    if rejoin_after_fence {
+        cp_writer.shutdown();
+        shared.join_session_threads();
+    }
     term_watcher.clear_session();
     signal_shutdown(&shared, &cp_writer, scrub_thread);
     shared.pool.shutdown();
     for handle in bg_threads {
         let _ = handle.join();
     }
+    if rejoin_after_fence {
+        shared.join_session_threads();
+    }
+    drop(cp_writer);
+    drop(shared);
 
-    loop_result
+    if rejoin_after_fence {
+        Ok(SessionOutcome::RejoinAfterFence)
+    } else {
+        loop_result.map(|()| SessionOutcome::Ended)
+    }
 }
 
 fn reconcile_gpu_jobs(
@@ -3695,14 +3886,16 @@ fn handle_spawn_batch(
     // so concurrent term updates or lease expiration cannot race across items.
     for item in batch.items {
         crate::stage_trace::emit("worker_recv", item.job_id);
-        process_single_spawn_item(
+        if let Some(handle) = process_single_spawn_item(
             shared,
             writer,
             correlation_id,
             batch.leader_term,
             batch.lease_term,
             item,
-        )?;
+        )? {
+            shared.track_session_thread(handle);
+        }
     }
     Ok(())
 }
@@ -4676,6 +4869,7 @@ struct SnapshotSlotGuard(Arc<WorkerShared>);
 impl Drop for SnapshotSlotGuard {
     fn drop(&mut self) {
         self.0.in_flight_snapshots.fetch_sub(1, Ordering::AcqRel);
+        self.0.notify_lease_updated();
     }
 }
 
@@ -4861,22 +5055,25 @@ fn handle_snapshot_request(
             let exec_shared = Arc::clone(shared);
             let exec_writer = Arc::clone(writer);
             let thread_name = format!("snap-{}-{}", req.job_id.shard, req.job_id.sequence);
-            if let Err(err) = thread::Builder::new().name(thread_name).spawn(move || {
+            match thread::Builder::new().name(thread_name).spawn(move || {
                 let _slot = slot_guard;
                 let resp =
                     execute_snapshot_fenced(&exec_shared, worker_id, req, dirty_bytes, &control);
                 let _ = exec_writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
             }) {
-                let resp = SnapshotResponse {
-                    job_id: req.job_id,
-                    epoch: req.epoch,
-                    status: SnapshotStatus::Failed,
-                    captured_parts: SnapshotParts::NONE,
-                    manifest: BlobId::ZERO,
-                    dirty_bytes: 0,
-                    message: format!("failed to spawn snapshot executor: {err}"),
-                };
-                let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
+                Ok(handle) => shared.track_session_thread(handle),
+                Err(err) => {
+                    let resp = SnapshotResponse {
+                        job_id: req.job_id,
+                        epoch: req.epoch,
+                        status: SnapshotStatus::Failed,
+                        captured_parts: SnapshotParts::NONE,
+                        manifest: BlobId::ZERO,
+                        dirty_bytes: 0,
+                        message: format!("failed to spawn snapshot executor: {err}"),
+                    };
+                    let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
+                }
             }
         }
     }
@@ -5171,6 +5368,7 @@ fn run_lease_monitor(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
         enum Action {
             Wait(Duration),
             WaitIndefinite,
+            CloseToRejoin,
             SendRenew(u64, LeaseRenewRequest),
             SelfFence(&'static str),
         }
@@ -5181,7 +5379,16 @@ fn run_lease_monitor(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
                 return;
             }
             if state.self_fenced {
-                Action::WaitIndefinite
+                if state.rejoin_on_fence
+                    && state.sandboxes.is_empty()
+                    && shared.active_supervisors.load(Ordering::Acquire) == 0
+                    && shared.self_fence_cleanup_active.load(Ordering::Acquire) == 0
+                    && shared.in_flight_snapshots.load(Ordering::Acquire) == 0
+                {
+                    Action::CloseToRejoin
+                } else {
+                    Action::WaitIndefinite
+                }
             } else {
                 let now = Instant::now();
                 let fenced_window_ms = state
@@ -5241,6 +5448,10 @@ fn run_lease_monitor(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
         match action {
             Action::SelfFence(reason) => {
                 shared.trigger_self_fence(reason);
+            }
+            Action::CloseToRejoin => {
+                cp_writer.shutdown();
+                return;
             }
             Action::SendRenew(corr, req) => {
                 let _ = cp_writer.send(&WorkerMessage::LeaseRenewRequest(req), corr);
@@ -5815,6 +6026,7 @@ mod tests {
             lease_duration_ms,
             fence_margin_ms,
             self_fenced: false,
+            rejoin_on_fence: false,
             pending_lease_renews: VecDeque::new(),
             last_renew_sent_at: None,
             locality: WorkerLocality::default(),
@@ -6021,6 +6233,9 @@ mod tests {
             shutdown_mu: Mutex::new(false),
             shutdown_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            active_supervisors: AtomicUsize::new(0),
+            self_fence_cleanup_active: AtomicUsize::new(0),
+            session_threads: Mutex::new(Vec::new()),
             in_flight_snapshots: AtomicUsize::new(0),
             in_flight_execs: AtomicUsize::new(0),
             exec_replay: Mutex::new(exec::ExecReplayCache::new()),
