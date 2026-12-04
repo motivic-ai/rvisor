@@ -17,7 +17,6 @@ fn main() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod bench {
-    use core::sync::atomic::{AtomicU64, Ordering};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File, OpenOptions};
     use std::path::{Path, PathBuf};
@@ -30,6 +29,7 @@ mod bench {
     use rvisor_vivid::x86_64::{
         ConsoleConfig, ExitCounters, MachineConfig, MachineExit, X86_64Machine,
     };
+    use tempfile::TempDir;
 
     const LARGE_QUEUE_SIZE: u16 = console::QUEUE_MAX_SIZE;
     const SMALL_QUEUE_SIZE: u16 = console::DEFAULT_INPUT_QUEUE_SIZE;
@@ -40,30 +40,11 @@ mod bench {
     const BOOT_DEADLINE: Duration = Duration::from_secs(30);
     const EXTRA_CMDLINE: &str = "init=/sbin/vivid-init initcall_debug ignore_loglevel";
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "rvisor-vivid-console-probe-{tag}-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(tag: &str) -> TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-vivid-console-probe-{tag}-"))
+            .tempdir()
+            .expect("create temp dir")
     }
 
     struct MachineGuard(X86_64Machine);
@@ -205,7 +186,7 @@ mod bench {
         input_queue_size: u16,
         pair: usize,
     ) -> BootSample {
-        let tmp = TempDir::new(&format!("q{input_queue_size}-p{pair}"));
+        let tmp = temp_dir(&format!("q{input_queue_size}-p{pair}"));
         let dst = tmp.path().join("rootfs.ext4");
         fs::copy(rootfs_path, &dst).expect("copy rootfs.ext4 into temp dir");
         let file = OpenOptions::new()

@@ -23,7 +23,7 @@ fn restore_partial_mixed_image_matches_eager_restore() {
         return;
     }
 
-    let tmp = TempDir::new("mixed");
+    let tmp = temp_dir("mixed");
     let img_path = tmp.path().join("ram.img");
     let elf = build_pattern_guest_elf();
     let state = boot_and_save_guest(&elf, &img_path);
@@ -167,7 +167,7 @@ fn restore_partial_save_ram_matches_eager_twin_byte_for_byte() {
         return;
     }
 
-    let tmp = TempDir::new("save-after-partial");
+    let tmp = temp_dir("save-after-partial");
     let img_path = tmp.path().join("ram.img");
     let elf = build_pattern_guest_elf();
     let state = boot_and_save_guest(&elf, &img_path);
@@ -283,7 +283,7 @@ fn restore_partial_refusals_before_kvm_and_after_prepare() {
 
     let ps = dirty_page_bytes();
     let ps_usize = ps as usize;
-    let tmp = TempDir::new("refusals");
+    let tmp = temp_dir("refusals");
     let img_path = tmp.path().join("ram.img");
     let elf = build_pattern_guest_elf();
     let state = boot_and_save_guest(&elf, &img_path);
@@ -523,7 +523,7 @@ fn restore_partial_empty_missing_matches_mapped_and_spawns_no_watcher() {
     }
 
     let tasks_before = count_proc_tasks();
-    let tmp = TempDir::new("empty-missing");
+    let tmp = temp_dir("empty-missing");
     let img_path = tmp.path().join("ram.img");
     let elf = build_pattern_guest_elf();
     let state = boot_and_save_guest(&elf, &img_path);
@@ -609,7 +609,7 @@ fn restore_partial_failed_prepare_closes_the_handle() {
     }
 
     let ps = dirty_page_bytes();
-    let tmp = TempDir::new("failed-prepare");
+    let tmp = temp_dir("failed-prepare");
     let img_path = tmp.path().join("ram.img");
     let state = boot_and_save_guest(&build_fail_touch_guest_elf(FAIL_ADDR), &img_path);
     let img = File::open(&img_path).expect("open ram.img");
@@ -647,7 +647,7 @@ fn restore_partial_panicking_prepare_closes_the_handle() {
     }
 
     let ps = dirty_page_bytes();
-    let tmp = TempDir::new("panicking-prepare");
+    let tmp = temp_dir("panicking-prepare");
     let img_path = tmp.path().join("ram.img");
     let state = boot_and_save_guest(&build_fail_touch_guest_elf(FAIL_ADDR), &img_path);
     let img = File::open(&img_path).expect("open ram.img");
@@ -687,7 +687,7 @@ fn restore_partial_with_nothing_missing_places_nothing_after_prepare() {
     }
 
     let ps = dirty_page_bytes();
-    let tmp = TempDir::new("nothing-missing");
+    let tmp = temp_dir("nothing-missing");
     let img_path = tmp.path().join("ram.img");
     let state = boot_and_save_guest(&build_pattern_guest_elf(), &img_path);
     let img = Arc::new(File::open(&img_path).expect("open ram.img"));

@@ -60,6 +60,7 @@ mod bench {
     use rvisor_vivid::x86_64::{
         ConsoleConfig, ExtraDevices, LazyMapped, MachineConfig, Mapped, MappedMemory, X86_64Machine,
     };
+    use tempfile::TempDir;
 
     const TRIALS_ENV: &str = "RVISOR_VIVID_TRIALS";
     const DELAY_ENV: &str = "RVISOR_VIVID_ORIGIN_DELAY_MS";
@@ -116,26 +117,11 @@ mod bench {
         }
     }
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "rvisor-vivid-mapped-ahead-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir() -> TempDir {
+        tempfile::Builder::new()
+            .prefix("rvisor-vivid-mapped-ahead-")
+            .tempdir()
+            .expect("create temp dir")
     }
 
     struct StopOnDrop(X86_64Machine);
@@ -853,12 +839,12 @@ exec /sbin/vivid-init
         runs_check.record(4 * PAGE, PAGE);
         assert_eq!((runs_check.runs, runs_check.bytes), (2, 3 * PAGE));
 
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let images = Images {
-            ext4: tmp.0.join("image.ext4"),
-            lower: tmp.0.join("lower.erofs"),
-            upper: tmp.0.join("upper.ext4"),
-            scratch: tmp.0.join("disk.ext4"),
+            ext4: tmp.path().join("image.ext4"),
+            lower: tmp.path().join("lower.erofs"),
+            upper: tmp.path().join("upper.ext4"),
+            scratch: tmp.path().join("disk.ext4"),
         };
         let image_len = fs::copy(&rootfs, &images.ext4).expect("copy the image");
         assert!(
@@ -868,10 +854,10 @@ exec /sbin/vivid-init
         let tar = roots
             .iter()
             .any(|r| r.overlay())
-            .then(|| tmp.0.join("root.tar"));
+            .then(|| tmp.path().join("root.tar"));
         let corpus = add_corpus(&vmlinux, &images.ext4, tar.as_deref());
         if let Some(tar) = tar {
-            let store = LocalDirStore::open(tmp.0.join("store")).expect("open image store");
+            let store = LocalDirStore::open(tmp.path().join("store")).expect("open image store");
             let ingested = ingest_rootfs_tar(
                 &store,
                 io::BufReader::new(open(&tar, false)),

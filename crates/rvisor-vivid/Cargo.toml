@@ -18,10 +18,12 @@ rvisor-warden-control = { workspace = true }
 rvisor-worker-switch = { workspace = true }
 sha2 = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dev-dependencies]
 rvisor-blob = { workspace = true }
 rvisor-image = { workspace = true }
-tempfile = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 rvisor-worker-pager = { workspace = true }

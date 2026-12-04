@@ -31,7 +31,6 @@ fn main() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod bench {
-    use core::sync::atomic::{AtomicU64, Ordering};
     use std::fs::{self, File, OpenOptions};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::AsFd;
@@ -51,6 +50,7 @@ mod bench {
     use rvisor_vivid::console;
     use rvisor_vivid::ram_image::RamPiece;
     use rvisor_vivid::x86_64::{ConsoleConfig, ExtraDevices, MachineConfig, X86_64Machine};
+    use tempfile::TempDir;
 
     const DEFAULT_TRIALS: usize = 5;
     const DEFAULT_EXEC_ITERS: usize = 50;
@@ -66,30 +66,11 @@ mod bench {
     const CMD_TIMEOUT: Duration = Duration::from_secs(30);
     const SOCKET_WAIT: Duration = Duration::from_secs(10);
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(base: &Path, tag: &str) -> Self {
-            let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!(
-                "rvisor-vivid-fc-cmp-{tag}-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(base: &Path, tag: &str) -> TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-vivid-fc-cmp-{tag}-"))
+            .tempdir_in(base)
+            .expect("create temp dir")
     }
 
     struct ChildGuard {
@@ -1080,7 +1061,7 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
         }
 
         fn run_vivid_shell_trial(cfg: &Config, trial: usize, clk_tck: f64) -> FullTrial {
-            let dir = TempDir::new(&cfg.workdir, &format!("vivid-t{trial}"));
+            let dir = temp_dir(&cfg.workdir, &format!("vivid-t{trial}"));
             let vmlinux = cfg.fixture.join("vmlinux");
             let rootfs = dir.path().join("rootfs.ext4");
             let rootfs_snap = dir.path().join("rootfs.snap.ext4");
@@ -1281,7 +1262,7 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
         }
 
         fn run_vivid_agent_trial(cfg: &Config, trial: usize) -> AgentTrial {
-            let dir = TempDir::new(&cfg.workdir, &format!("vivid-agent-t{trial}"));
+            let dir = temp_dir(&cfg.workdir, &format!("vivid-agent-t{trial}"));
             let vmlinux = cfg.fixture.join("vmlinux");
             let rootfs = dir.path().join("rootfs.ext4");
             fs::copy(cfg.fixture.join("rootfs.ext4"), &rootfs).expect("copy rootfs");
@@ -1325,7 +1306,7 @@ print(c.nr_cache * os.sysconf('SC_PAGE_SIZE'))
             trial: usize,
             clk_tck: f64,
         ) -> FullTrial {
-            let dir = TempDir::new(&cfg.workdir, &format!("fc-t{trial}"));
+            let dir = temp_dir(&cfg.workdir, &format!("fc-t{trial}"));
             let vmlinux = cfg.fixture.join("vmlinux");
             let rootfs = dir.path().join("rootfs.ext4");
             let rootfs_snap = dir.path().join("rootfs.snap.ext4");

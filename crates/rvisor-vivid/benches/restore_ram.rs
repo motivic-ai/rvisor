@@ -21,7 +21,6 @@ fn main() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod bench {
-    use core::sync::atomic::{AtomicU64, Ordering};
     use std::fs::{self, File, OpenOptions};
     use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
     use std::os::fd::AsFd;
@@ -39,6 +38,7 @@ mod bench {
     use rvisor_vivid::x86_64::{
         ConsoleConfig, MAX_VCPUS, MachineConfig, MachineExit, X86_64Machine,
     };
+    use tempfile::TempDir;
 
     const DEFAULT_TRIALS: usize = 30;
     const DEFAULT_RAM_MIB: u64 = 256;
@@ -58,30 +58,11 @@ mod bench {
     const LINUX_BLOCK_QUEUE_SIZE: u16 = 256;
     const TAIL_MAX_BYTES: usize = 4096;
 
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "rvisor-vivid-restore-ram-{tag}-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(tag: &str) -> TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-vivid-restore-ram-{tag}-"))
+            .tempdir()
+            .expect("create temp dir")
     }
 
     struct StopOnDrop(X86_64Machine);
@@ -687,7 +668,7 @@ mod bench {
     }
 
     fn run_hand_assembled(params: Params, page_size: u64) {
-        let tmp = TempDir::new("bench");
+        let tmp = temp_dir("bench");
         let fs_type = detect_fs_type(tmp.path());
         let img_path = tmp.path().join("ram.img");
 
@@ -892,7 +873,7 @@ mod bench {
     }
 
     fn run_linux(params: Params, page_size: u64, vmlinux_path: &Path, rootfs_path: &Path) {
-        let tmp = TempDir::new("linux");
+        let tmp = temp_dir("linux");
         let fs_type = detect_fs_type(tmp.path());
         let saved_disk_path = tmp.path().join("saved-rootfs.ext4");
         let trial_disk_path = tmp.path().join("trial-rootfs.ext4");

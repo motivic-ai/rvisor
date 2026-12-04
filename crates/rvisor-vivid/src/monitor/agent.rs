@@ -292,15 +292,15 @@ mod tests {
 
     use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame};
 
-    use super::super::tests::TestDir;
+    use super::super::tests::test_dir;
     use super::*;
 
     const LIVENESS: Duration = Duration::from_secs(30);
 
     #[test]
     fn a_write_that_cannot_finish_holds_up_only_its_own_clients_later_answers() {
-        let dir = TestDir::new("answers");
-        let server = WardenControlServer::bind(dir.0.join("control.sock")).unwrap();
+        let dir = test_dir("answers");
+        let server = WardenControlServer::bind(dir.path().join("control.sock")).unwrap();
         thread::scope(|scope| {
             let answers = Answers::new(scope, &server);
             let queued = |client: u64| {
@@ -365,8 +365,8 @@ mod tests {
 
     #[test]
     fn an_exec_expired_before_enqueue_times_out_without_writing_to_the_agent() {
-        let dir = TestDir::new("expired-at-admission");
-        let socket = dir.0.join("control.sock");
+        let dir = test_dir("expired-at-admission");
+        let socket = dir.path().join("control.sock");
         let server = WardenControlServer::bind(&socket).unwrap();
         let mut client = UnixStream::connect(&socket).unwrap();
         client.set_read_timeout(Some(LIVENESS)).unwrap();

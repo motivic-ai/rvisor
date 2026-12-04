@@ -10,7 +10,6 @@
 #![forbid(unsafe_code)]
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs::{self, File, OpenOptions};
 use std::io::Cursor;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -30,6 +29,7 @@ use rvisor_worker_switch::{
     RateLimits, SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig, SystemMonotonicClock,
     TunnelTransport, UdpTunnelTransport,
 };
+use tempfile::TempDir;
 
 const BOOT_DEADLINE: Duration = Duration::from_secs(30);
 const CMD_DEADLINE: Duration = Duration::from_secs(15);
@@ -38,30 +38,11 @@ const GUEST_MAC: [u8; 6] = [0x02, 0x72, 0x76, 0x00, 0x00, 0x42];
 const GUEST_MAC_STR: &str = "02:72:76:00:00:42";
 const GUEST_MTU: u16 = 1420;
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vivid-net-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-vivid-net-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct SwitchGuard {
@@ -212,7 +193,7 @@ fn linux_guest_virtio_net_talks_through_switch_nic_port_and_survives_restore() {
         return;
     };
 
-    let tmp = TempDir::new("switch-e2e");
+    let tmp = temp_dir("switch-e2e");
     let rootfs_path = tmp.path().join("rootfs.ext4");
     let rootfs = open_rootfs_copy(&rootfs_fixture, &rootfs_path);
 
