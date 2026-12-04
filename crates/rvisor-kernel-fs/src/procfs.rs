@@ -1848,7 +1848,7 @@ fn describe_file_description(
         FileKind::SIGNALFD => "anon_inode:[signalfd]".to_string(),
         FileKind::MEMFD => format!("/memfd:anon-{}", meta.backend_id),
         FileKind::UNIX_SOCKET | FileKind::INET_SOCKET | FileKind::NETLINK_SOCKET => {
-            format!("socket:[{}]", meta.backend_id)
+            format!("socket:[{}]", file_h.to_u64().max(1))
         }
         _ => format!("anon_inode:[kind-{}]", meta.kind),
     })
