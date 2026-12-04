@@ -57,27 +57,33 @@ pub struct BackingEntry {
 
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
-pub(crate) struct OwnedFd(i32);
+pub(crate) struct OwnedFd(std::os::fd::OwnedFd);
 
 #[cfg(target_os = "linux")]
 impl OwnedFd {
+    /// Wrap a valid, newly-owned raw file descriptor.
     #[inline]
-    pub(crate) const fn new(fd: i32) -> Self {
-        Self(fd)
+    pub(crate) fn new(fd: i32) -> Self {
+        use std::os::fd::FromRawFd;
+
+        assert!(fd >= 0, "OwnedFd::new called with negative fd {fd}");
+        // SAFETY: Callers pass a fresh, valid, owned raw file descriptor.
+        Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
     }
 
     #[inline]
-    pub(crate) const fn as_raw_fd(&self) -> i32 {
-        self.0
+    pub(crate) fn as_raw_fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+
+        self.0.as_raw_fd()
     }
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for OwnedFd {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            let _ = crate::sys::close(self.0);
-        }
+impl From<std::os::fd::OwnedFd> for OwnedFd {
+    #[inline]
+    fn from(fd: std::os::fd::OwnedFd) -> Self {
+        Self(fd)
     }
 }
 
@@ -196,10 +202,7 @@ impl BackingRegistry {
 
     /// Look up a backing descriptor and clone its `OwnedFd` guard so the
     /// underlying fd stays open while a `Platform::map` syscall runs.
-    ///
-    /// Used by `ptrace::arm64` today and shared with future Linux backends (`x86_64`).
     #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
     pub(crate) fn get_with_guard(
         &self,
         id: RegionId,
@@ -299,8 +302,6 @@ impl BackingRegistry {
 
     #[cfg(target_os = "linux")]
     fn insert_device(&self, fd: std::os::fd::OwnedFd) -> u32 {
-        use std::os::fd::IntoRawFd;
-
         let mut table = self.devices.write().unwrap_or_else(|e| e.into_inner());
         let mut id = table.last_id;
         loop {
@@ -310,9 +311,7 @@ impl BackingRegistry {
             }
         }
         table.last_id = id;
-        table
-            .fds
-            .insert(id, Arc::new(OwnedFd::new(fd.into_raw_fd())));
+        table.fds.insert(id, Arc::new(OwnedFd::from(fd)));
         id
     }
 
@@ -383,8 +382,6 @@ impl BackingRegistry {
 
     #[cfg(target_os = "linux")]
     fn insert_device_exact(&self, device_id: u32, fd: std::os::fd::OwnedFd) -> std::io::Result<()> {
-        use std::os::fd::IntoRawFd;
-
         if device_id == 0 {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -392,9 +389,7 @@ impl BackingRegistry {
         if table.fds.contains_key(&device_id) {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
-        table
-            .fds
-            .insert(device_id, Arc::new(OwnedFd::new(fd.into_raw_fd())));
+        table.fds.insert(device_id, Arc::new(OwnedFd::from(fd)));
         if device_id > table.last_id {
             table.last_id = device_id;
         }
