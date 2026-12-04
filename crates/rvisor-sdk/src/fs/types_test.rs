@@ -28,11 +28,11 @@ fn fs_file_kind_and_watch_event_kind_round_trip() {
     assert!(FsFileKind::from_wire_str("bogus").is_err());
 
     for kind in [
-        FsWatchEventKind::Create,
-        FsWatchEventKind::Modify,
-        FsWatchEventKind::Delete,
-        FsWatchEventKind::Rename,
-        FsWatchEventKind::Attrib,
+        FsWatchEventKind::Created,
+        FsWatchEventKind::Modified,
+        FsWatchEventKind::Deleted,
+        FsWatchEventKind::Renamed,
+        FsWatchEventKind::AttrChanged,
         FsWatchEventKind::Overflow,
     ] {
         assert_eq!(
@@ -41,6 +41,8 @@ fn fs_file_kind_and_watch_event_kind_round_trip() {
         );
     }
     assert!(FsWatchEventKind::from_wire_str("unknown").is_err());
+    assert!(FsWatchEventKind::from_wire_str("create").is_err());
+    assert!(FsWatchEventKind::from_wire_str("attrib").is_err());
 }
 
 #[test]
@@ -89,7 +91,7 @@ fn fs_stat_ls_op_and_watch_event_json_round_trip() {
     let ev = FsWatchEvent {
         watch_id: 9,
         seq: 3,
-        kind: FsWatchEventKind::Rename,
+        kind: FsWatchEventKind::Renamed,
         path: "/workspace/new.txt".into(),
         old_path: Some("/workspace/old.txt".into()),
         is_dir: false,

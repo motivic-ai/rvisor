@@ -228,25 +228,27 @@ fn fs_crud_raw_binary_and_watch_streams() {
                 http_bytes("200 OK", "application/octet-stream", &expected_bytes[4..12])
             }
             ("GET", t) if t.starts_with("/v1/sandboxes/job-0000000000000001/fs/watch?") => {
-                if t.contains("recursive=true") {
+                if t.contains("path=%2Fbad-utf8") {
+                    http_bytes("200 OK", "application/x-ndjson", b"\xff\xfe\n")
+                } else if t.contains("recursive=true") {
                     // Chunked SSE with comments, blank lines, and trailing line without newline.
                     http_chunked(
-                    "text/event-stream",
-                    &[
-                        b": keepalive\n\n",
-                        b"data: {\"watch_id\":1,\"seq\":1,\"kind\":\"create\",\"path\":\"/w/a\",\"is_dir\":false}\n\n",
-                        b"data: {\"watch_id\":1,\"seq\":2,\"kind\":\"rename\",\"path\":\"/w/b\",\"old_path\":\"/w/a\",\"is_dir\":false}",
-                    ],
-                )
+                        "text/event-stream",
+                        &[
+                            b": keepalive\n\n",
+                            b"data: {\"watch_id\":1,\"seq\":1,\"kind\":\"created\",\"path\":\"/w/a\",\"is_dir\":false}\n\n",
+                            b"data: {\"watch_id\":1,\"seq\":2,\"kind\":\"renamed\",\"path\":\"/w/b\",\"old_path\":\"/w/a\",\"is_dir\":false}",
+                        ],
+                    )
                 } else {
                     // Plain NDJSON stream.
                     http_chunked(
-                    "application/x-ndjson",
-                    &[
-                        b"{\"watch_id\":2,\"seq\":1,\"kind\":\"modify\",\"path\":\"/w/x\",\"is_dir\":false}\n",
-                        b"{\"watch_id\":2,\"seq\":2,\"kind\":\"delete\",\"path\":\"/w/x\",\"is_dir\":false}\n",
-                    ],
-                )
+                        "application/x-ndjson",
+                        &[
+                            b"{\"watch_id\":2,\"seq\":1,\"kind\":\"modified\",\"path\":\"/w/x\",\"is_dir\":false}\n",
+                            b"{\"watch_id\":2,\"seq\":2,\"kind\":\"deleted\",\"path\":\"/w/x\",\"is_dir\":false}\n",
+                        ],
+                    )
                 }
             }
             _ => http_json("404 Not Found", r#"{"error":"not_found","message":"nope"}"#),
@@ -338,8 +340,8 @@ fn fs_crud_raw_binary_and_watch_streams() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(sse_events.len(), 2);
-    assert_eq!(sse_events[0].kind, FsWatchEventKind::Create);
-    assert_eq!(sse_events[1].kind, FsWatchEventKind::Rename);
+    assert_eq!(sse_events[0].kind, FsWatchEventKind::Created);
+    assert_eq!(sse_events[1].kind, FsWatchEventKind::Renamed);
     assert_eq!(sse_events[1].old_path.as_deref(), Some("/w/a"));
 
     // NDJSON watch stream.
@@ -349,8 +351,13 @@ fn fs_crud_raw_binary_and_watch_streams() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(ndjson_events.len(), 2);
-    assert_eq!(ndjson_events[0].kind, FsWatchEventKind::Modify);
-    assert_eq!(ndjson_events[1].kind, FsWatchEventKind::Delete);
+    assert_eq!(ndjson_events[0].kind, FsWatchEventKind::Modified);
+    assert_eq!(ndjson_events[1].kind, FsWatchEventKind::Deleted);
+
+    // Stream error terminates cleanly: Some(Err(_)) once, then None.
+    let mut err_stream = fs.watch("/bad-utf8", &FsWatchOptions::default()).unwrap();
+    assert!(matches!(err_stream.next(), Some(Err(Error::Protocol(_)))));
+    assert!(err_stream.next().is_none());
 }
 
 #[test]

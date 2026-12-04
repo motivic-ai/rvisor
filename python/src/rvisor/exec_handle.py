@@ -263,7 +263,11 @@ class ExecEventStream:
         if not isinstance(parsed, Mapping):
             self.close()
             raise TransportError("expected JSON object in exec stream")
-        return parse_exec_stream_event(parsed)
+        try:
+            return parse_exec_stream_event(parsed)
+        except Exception:
+            self.close()
+            raise
 
 
 def build_exec_start_payload(

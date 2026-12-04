@@ -394,11 +394,11 @@ impl FsOpResponse {
 /// Filesystem watch event kind.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum FsWatchEventKind {
-    Create,
-    Modify,
-    Delete,
-    Rename,
-    Attrib,
+    Created,
+    Modified,
+    Deleted,
+    Renamed,
+    AttrChanged,
     Overflow,
 }
 
@@ -406,11 +406,11 @@ impl FsWatchEventKind {
     /// Canonical wire string for this watch event kind.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Create => "create",
-            Self::Modify => "modify",
-            Self::Delete => "delete",
-            Self::Rename => "rename",
-            Self::Attrib => "attrib",
+            Self::Created => "created",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+            Self::Renamed => "renamed",
+            Self::AttrChanged => "attr_changed",
             Self::Overflow => "overflow",
         }
     }
@@ -418,11 +418,11 @@ impl FsWatchEventKind {
     /// Parse a wire string into [`FsWatchEventKind`].
     pub fn from_wire_str(raw: &str) -> Result<Self> {
         match raw {
-            "create" => Ok(Self::Create),
-            "modify" => Ok(Self::Modify),
-            "delete" => Ok(Self::Delete),
-            "rename" => Ok(Self::Rename),
-            "attrib" => Ok(Self::Attrib),
+            "created" => Ok(Self::Created),
+            "modified" => Ok(Self::Modified),
+            "deleted" => Ok(Self::Deleted),
+            "renamed" => Ok(Self::Renamed),
+            "attr_changed" => Ok(Self::AttrChanged),
             "overflow" => Ok(Self::Overflow),
             other => Err(Error::Protocol(format!(
                 "unknown fs watch event kind `{other}`"

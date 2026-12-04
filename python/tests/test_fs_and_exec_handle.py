@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
@@ -10,7 +11,7 @@ import urllib.parse
 import warnings
 
 import rvisor
-from rvisor import Client, ExecHandle, ExecResult, NotFoundError, Sandbox, SandboxFs
+from rvisor import Client, ExecHandle, ExecResult, NotFoundError, Sandbox, SandboxFs, TransportError
 from rvisor.exec_handle import (
     MAX_EXEC_BUFFER_BYTES,
     ExecStateKind,
@@ -122,21 +123,28 @@ class _MockFsExecServer:
                     self.wfile.write(data)
                     return
                 if path == f"/v1/sandboxes/{JOB_ID}/fs/watch":
-                    if qs.get("recursive") == ["true"]:
+                    if qs.get("path") == ["/bad-schema"]:
+                        self._send_chunked(
+                            "application/x-ndjson",
+                            [
+                                b'{"watch_id":3,"seq":1,"kind":"create","path":"/w/bad","is_dir":false}\n',
+                            ],
+                        )
+                    elif qs.get("recursive") == ["true"]:
                         self._send_chunked(
                             "text/event-stream",
                             [
                                 b": ping\n\n",
-                                b'data: {"watch_id":1,"seq":1,"kind":"create","path":"/w/a","is_dir":false}\n\n',
-                                b'data: {"watch_id":1,"seq":2,"kind":"rename","path":"/w/b","old_path":"/w/a","is_dir":false}',
+                                b'data: {"watch_id":1,"seq":1,"kind":"created","path":"/w/a","is_dir":false}\n\n',
+                                b'data: {"watch_id":1,"seq":2,"kind":"renamed","path":"/w/b","old_path":"/w/a","is_dir":false}',
                             ],
                         )
                     else:
                         self._send_chunked(
                             "application/x-ndjson",
                             [
-                                b'{"watch_id":2,"seq":1,"kind":"modify","path":"/w/x","is_dir":false}\n',
-                                b'{"watch_id":2,"seq":2,"kind":"delete","path":"/w/x","is_dir":false}\n',
+                                b'{"watch_id":2,"seq":1,"kind":"modified","path":"/w/x","is_dir":false}\n',
+                                b'{"watch_id":2,"seq":2,"kind":"deleted","path":"/w/x","is_dir":false}\n',
                             ],
                         )
                     return
@@ -192,6 +200,14 @@ class _MockFsExecServer:
                             b'{"type":"chunk","exec_id":"exec-1","stream":"stdout","offset":0,"data":"hello\\n"}\n',
                             b'data: {"type":"truncated","exec_id":"exec-1","stream":"stderr","dropped_until":64}\n',
                             b'{"type":"done","exec_id":"exec-1","state":"exited","exit_code":0}',
+                        ],
+                    )
+                    return
+                if path == f"/v1/sandboxes/{JOB_ID}/exec/exec-bad-schema/stream":
+                    self._send_chunked(
+                        "application/x-ndjson",
+                        [
+                            b'{"type":"bogus","exec_id":"exec-bad-schema"}\n',
                         ],
                     )
                     return
@@ -281,9 +297,12 @@ class TestFsAndExecHandle(unittest.TestCase):
             fs = self.sb.fs
             self.assertIsInstance(fs, SandboxFs)
 
-            st = fs.stat("/workspace/link", follow_symlinks=True, as_root=True)
+            st = fs.stat("/workspace/my file.txt", follow_symlinks=True, as_root=True)
             self.assertEqual(st.kind, FsFileKind.SYMLINK)
             self.assertEqual(st.symlink_target, "/etc/hosts")
+            _, stat_target, _, _ = self.srv.last_requests[-1]
+            self.assertIn("path=%2Fworkspace%2Fmy%20file.txt", stat_target)
+            self.assertNotIn("+", stat_target)
 
             ls = fs.ls("/workspace")
             self.assertEqual(len(ls.entries), 1)
@@ -317,13 +336,13 @@ class TestFsAndExecHandle(unittest.TestCase):
             with fs.watch("/w", recursive=True) as stream:
                 sse_events = list(stream)
             self.assertEqual(len(sse_events), 2)
-            self.assertEqual(sse_events[0].kind, FsWatchEventKind.CREATE)
-            self.assertEqual(sse_events[1].kind, FsWatchEventKind.RENAME)
+            self.assertEqual(sse_events[0].kind, FsWatchEventKind.CREATED)
+            self.assertEqual(sse_events[1].kind, FsWatchEventKind.RENAMED)
             self.assertEqual(sse_events[1].old_path, "/w/a")
 
             with fs.watch("/w") as stream:
                 first_only = next(stream)
-            self.assertEqual(first_only.kind, FsWatchEventKind.MODIFY)
+            self.assertEqual(first_only.kind, FsWatchEventKind.MODIFIED)
 
             self.assertEqual(caught, [])
 
@@ -419,6 +438,35 @@ class TestFsAndExecHandle(unittest.TestCase):
             handle.kill(signal=65)
         with self.assertRaises(ValueError):
             self.client.exec_handle(JOB_ID, "../bad")
+
+    def test_watch_event_kind_canonical_discriminants_and_rejects_legacy(self) -> None:
+        for expected in (
+            FsWatchEventKind.CREATED,
+            FsWatchEventKind.MODIFIED,
+            FsWatchEventKind.DELETED,
+            FsWatchEventKind.RENAMED,
+            FsWatchEventKind.ATTR_CHANGED,
+            FsWatchEventKind.OVERFLOW,
+        ):
+            self.assertEqual(FsWatchEventKind.from_wire(expected.value), expected)
+        for legacy in ("create", "modify", "delete", "rename", "attrib"):
+            with self.assertRaises(TransportError):
+                FsWatchEventKind.from_wire(legacy)
+
+    def test_streams_close_on_schema_parse_failure_without_resource_warning(self) -> None:
+        watch_stream = self.sb.fs.watch("/bad-schema")
+        with self.assertRaises(TransportError):
+            next(watch_stream)
+        self.assertTrue(watch_stream._stream._closed)
+        del watch_stream
+
+        exec_stream = self.client.exec_handle(JOB_ID, "exec-bad-schema").stream()
+        with self.assertRaises(TransportError):
+            next(exec_stream)
+        self.assertTrue(exec_stream._stream._closed)
+        del exec_stream
+
+        gc.collect()
 
 
 if __name__ == "__main__":

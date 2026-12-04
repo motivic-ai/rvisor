@@ -164,7 +164,7 @@ fn cli_fs_and_exec_handle_end_to_end_against_mock_api() {
         ("GET", t) if t.starts_with("/v1/sandboxes/job-0000000000000001/fs/watch?") => http_bytes(
             "200 OK",
             "application/x-ndjson",
-            b"{\"watch_id\":1,\"seq\":1,\"kind\":\"create\",\"path\":\"/tmp/f.bin\",\"is_dir\":false}\n",
+            b"{\"watch_id\":1,\"seq\":1,\"kind\":\"created\",\"path\":\"/tmp/f.bin\",\"is_dir\":false}\n",
         ),
         ("POST", "/v1/sandboxes/job-0000000000000001/exec/start") => {
             http_json("200 OK", r#"{"exec_id":"exec-7","pid":99,"state":"running"}"#)
@@ -261,7 +261,7 @@ fn cli_fs_and_exec_handle_end_to_end_against_mock_api() {
         String::from_utf8_lossy(&out.stderr)
     );
     let ev = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
-    assert_eq!(ev.get("kind").and_then(JsonValue::as_str), Some("create"));
+    assert_eq!(ev.get("kind").and_then(JsonValue::as_str), Some("created"));
 
     // exec start / poll / wait / output / kill / stream
     let out = Command::new(rvisor_bin())

@@ -50,6 +50,10 @@ def _validate_u64(value: int | None, field: str) -> int | None:
     return value
 
 
+def _encode_query(params: list[tuple[str, str]]) -> str:
+    return urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+
 class FsFileKind(str, Enum):
     """Guest filesystem object kind."""
 
@@ -169,11 +173,11 @@ class FsOpResponse:
 class FsWatchEventKind(str, Enum):
     """Filesystem watch event kind."""
 
-    CREATE = "create"
-    MODIFY = "modify"
-    DELETE = "delete"
-    RENAME = "rename"
-    ATTRIB = "attrib"
+    CREATED = "created"
+    MODIFIED = "modified"
+    DELETED = "deleted"
+    RENAMED = "renamed"
+    ATTR_CHANGED = "attr_changed"
     OVERFLOW = "overflow"
 
     @classmethod
@@ -243,7 +247,11 @@ class FsWatchStream:
         if not isinstance(parsed, Mapping):
             self.close()
             raise TransportError("expected JSON object in fs watch stream")
-        return FsWatchEvent.from_dict(parsed)
+        try:
+            return FsWatchEvent.from_dict(parsed)
+        except Exception:
+            self.close()
+            raise
 
 
 class SandboxFs:
@@ -271,7 +279,7 @@ class SandboxFs:
             params.append(("follow_symlinks", "true"))
         if as_root:
             params.append(("as_root", "true"))
-        url = f"/v1/sandboxes/{self._job_id}/fs/stat?{urllib.parse.urlencode(params)}"
+        url = f"/v1/sandboxes/{self._job_id}/fs/stat?{_encode_query(params)}"
         resp = self._client._request("GET", url)
         parsed = self._client._try_parse_json(resp)
         if not isinstance(parsed, Mapping):
@@ -284,7 +292,7 @@ class SandboxFs:
         params: list[tuple[str, str]] = [("path", valid)]
         if as_root:
             params.append(("as_root", "true"))
-        url = f"/v1/sandboxes/{self._job_id}/fs/ls?{urllib.parse.urlencode(params)}"
+        url = f"/v1/sandboxes/{self._job_id}/fs/ls?{_encode_query(params)}"
         resp = self._client._request("GET", url)
         parsed = self._client._try_parse_json(resp)
         if not isinstance(parsed, Mapping):
@@ -333,7 +341,7 @@ class SandboxFs:
             params.append(("force", "true"))
         if as_root:
             params.append(("as_root", "true"))
-        url = f"/v1/sandboxes/{self._job_id}/fs?{urllib.parse.urlencode(params)}"
+        url = f"/v1/sandboxes/{self._job_id}/fs?{_encode_query(params)}"
         resp = self._client._request("DELETE", url)
         parsed = self._client._try_parse_json(resp)
         if not isinstance(parsed, Mapping):
@@ -382,7 +390,7 @@ class SandboxFs:
             params.append(("max_bytes", str(valid_max)))
         if as_root:
             params.append(("as_root", "true"))
-        url = f"/v1/sandboxes/{self._job_id}/fs/file?{urllib.parse.urlencode(params)}"
+        url = f"/v1/sandboxes/{self._job_id}/fs/file?{_encode_query(params)}"
         resp = self._client._request(
             "GET",
             url,
@@ -437,7 +445,7 @@ class SandboxFs:
             params.append(("create_parents", "true"))
         if as_root:
             params.append(("as_root", "true"))
-        url = f"/v1/sandboxes/{self._job_id}/fs/file?{urllib.parse.urlencode(params)}"
+        url = f"/v1/sandboxes/{self._job_id}/fs/file?{_encode_query(params)}"
         resp = self._client._request_raw(
             "PUT",
             url,
@@ -486,7 +494,7 @@ class SandboxFs:
             params.append(("recursive", "true"))
         if as_root:
             params.append(("as_root", "true"))
-        url = f"/v1/sandboxes/{self._job_id}/fs/watch?{urllib.parse.urlencode(params)}"
+        url = f"/v1/sandboxes/{self._job_id}/fs/watch?{_encode_query(params)}"
         stream = self._client._open_stream(
             "GET",
             url,

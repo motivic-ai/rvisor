@@ -918,14 +918,30 @@ impl HttpStreamReader {
         }
         loop {
             self.line_buf.clear();
-            let n = read_line_limited(&mut self.reader, &mut self.line_buf, MAX_STREAM_LINE_BYTES)
-                .map_err(map_line_io_err)?;
+            let n = match read_line_limited(
+                &mut self.reader,
+                &mut self.line_buf,
+                MAX_STREAM_LINE_BYTES,
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    self.finished = true;
+                    return Err(map_line_io_err(err));
+                }
+            };
             if n == 0 {
                 self.finished = true;
                 return Ok(None);
             }
-            let raw = std::str::from_utf8(trim_crlf(&self.line_buf))
-                .map_err(|e| Error::Protocol(format!("non-UTF-8 event stream line: {e}")))?;
+            let raw = match std::str::from_utf8(trim_crlf(&self.line_buf)) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.finished = true;
+                    return Err(Error::Protocol(format!(
+                        "non-UTF-8 event stream line: {err}"
+                    )));
+                }
+            };
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with(':') {
                 continue;
@@ -1466,6 +1482,44 @@ mod tests {
                 Some(request_timeout)
             );
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stream_reader_marks_finished_after_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for payload in [
+                &b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZ\r\n"[..],
+                &b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: 3\r\nConnection: close\r\n\r\n\xff\xfe\n"[..],
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                reader.get_mut().write_all(payload).unwrap();
+            }
+        });
+
+        let url = ParsedBaseUrl::parse(&format!("http://{addr}")).unwrap();
+        let timeout = Duration::from_secs(5);
+        let transport = HttpTransport::new(url, None, timeout, timeout, false).unwrap();
+
+        for _ in 0..2 {
+            let mut stream = transport
+                .request_stream("GET", "/events", &[], None)
+                .unwrap()
+                .expect("expected 200 stream");
+            assert!(matches!(stream.next_event_line(), Err(Error::Protocol(_))));
+            assert!(matches!(stream.next_event_line(), Ok(None)));
+        }
+
         server.join().unwrap();
     }
 }
