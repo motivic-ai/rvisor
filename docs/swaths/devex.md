@@ -45,7 +45,7 @@ Last refreshed at `origin/main` `25f1cf313` (2026-12-04).
 
 ### 3. Interactive Console, `rvisor shell`, & `rvisor dashboard`
 Speaks `GET /v1/sandboxes/<id>/attach?offset=<n>&kill_on_close=<0|1>` (`rvisor-console/1`), `GET /v1/sandboxes/<id>/output?offset=<n>`, single-connection create-and-upgrade (`#1348`, `#2598`), and `POST /v1/sandboxes/<id>/attach-ticket`.
-- **Commands:** `rvisor shell [--image <alias|66-hex> | --spec-digest <64-hex>] [-e KEY=VAL] [--no-tty] [--direct-ticket] [--heartbeat-timeout SECS] [-- cmd...]`, `rvisor attach <ID> [--direct-ticket]`, `rvisor sandbox attach-ticket <ID> [--kind pty|exec] [--offset N] [--kill-on-close] [--json]`, `rvisor output <ID>`, `rvisor dashboard [--dist <dir>] [--listen 127.0.0.1:0] [--api-url <url>]` (`#2753`); local Ubuntu seeding via `rvisor local up --shell`.
+- **Commands:** `rvisor shell [--image <alias|66-hex> | --spec-digest <64-hex>] [-e KEY=VAL] [--no-tty] [--direct-ticket] [--heartbeat-timeout SECS] [-- cmd...]`, `rvisor attach <ID> [--direct-ticket]`, `rvisor sandbox attach-ticket <ID> [--kind pty|exec] [--offset N] [--kill-on-close] [--json]`, `rvisor output <ID>`, `rvisor dashboard [--host <ADDR>] [--port <PORT>] [--dist <DIR>] [--url <URL>]` (`#2753`); local Ubuntu seeding via `rvisor local up --shell`.
 - **Escape & liveness:** `~.` at line start detaches/terminates (`~~` sends literal `~`); empty `Output` heartbeats arm `--heartbeat-timeout` (default 10 s); `503 worker_unavailable` retries with backoff (~3 s).
 
 ### 4. Local Two-Machine Release Trains (`#2830`)
