@@ -1447,20 +1447,24 @@ fn save_and_restore_with_and_without_agent_channel() {
             .expect("save plain ram");
         assert_eq!(plain.stop(), MachineExit::Stopped);
 
-        // Verify version and 28-byte config section (no trailing agent channel bytes).
+        // Verify version and 32-byte canonical config section.
         assert_eq!(&plain_state[0..8], b"RVVMDX64");
         assert_eq!(
             u32::from_le_bytes(plain_state[8..12].try_into().expect("ver")),
-            3
+            4
         );
         let cfg_len = u32::from_le_bytes(plain_state[44..48].try_into().expect("cfg_len")) as usize;
-        let mut expected_cfg = Vec::with_capacity(28);
+        let mut expected_cfg = Vec::with_capacity(32);
         expected_cfg.extend_from_slice(&MIN_RAM_BYTES.to_le_bytes());
         expected_cfg.push(1u8);
         expected_cfg.extend_from_slice(&(64u64 * 1024).to_le_bytes());
         expected_cfg.extend_from_slice(&4096u64.to_le_bytes());
         expected_cfg.extend_from_slice(&console::DEFAULT_INPUT_QUEUE_SIZE.to_le_bytes());
         expected_cfg.push(0u8); // has_root_disk = false
+        expected_cfg.push(0u8); // has_agent_channel = false
+        expected_cfg.push(0u8); // extra_disks = 0
+        expected_cfg.push(0u8); // mapped = 0
+        expected_cfg.push(0u8); // has_net = false
         assert_eq!(cfg_len, expected_cfg.len());
         assert_eq!(&plain_state[48..48 + cfg_len], expected_cfg.as_slice());
 
