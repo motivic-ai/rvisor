@@ -136,7 +136,7 @@ def run_compute_tier(
         def tick(label: str) -> str:
             return f"tick:{label}"
 
-        @app.server(port=8080, balancing="least_in_flight", exposure="shared_proxy", auth="bearer_token")
+        @app.server(port=8080, balancing="least_in_flight", exposure="shared_proxy", auth="token")
         def svc() -> str:
             return "ok"
 

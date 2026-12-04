@@ -374,7 +374,7 @@ class WorkflowStepRecord:
                 raise TransportError(f"invalid WorkflowStepRecord.job_id: {err}") from None
         return cls(
             step_key=str(data["step_key"]),
-            attempt=int(data["attempt"]),
+            attempt=int(data["attempt"]) if data.get("attempt") is not None else 0,
             status=WorkflowStepStatus.coerce(str(data["status"])),
             output_digest=(
                 str(data["output_digest"]) if data.get("output_digest") is not None else None

@@ -19,17 +19,12 @@ def run_m3_tier(
     def case_snapshot_and_create_from_snapshot() -> str:
         with rvisor.Sandbox(image=guest, wait=wait_ready) as sb:
             snap = sb.snapshot(mode="fork")
-            if not snap.snapshot_id or not snap.manifest_digest:
+            if not snap.snapshot_id or not snap.snapshot_id.startswith("snap-"):
                 raise AssertionError(f"invalid snapshot: {snap}")
-            if snap.captured_parts is None:
-                raise AssertionError(f"snapshot missing captured_parts: {snap}")
             with rvisor.Sandbox(image=snap, wait=wait_ready) as clone:
                 if clone.id == sb.id:
                     raise AssertionError(f"clone returned identical job_id: {clone.id}")
-                return (
-                    f"snapshot={snap.snapshot_id} (parts={snap.captured_parts}) "
-                    f"-> clone={clone.id}"
-                )
+                return f"snapshot={snap.snapshot_id} -> clone={clone.id}"
 
     def case_fork_sandbox() -> str:
         def marker(sb: rvisor.Sandbox, write: str | None = None) -> str:
@@ -246,11 +241,11 @@ def run_m3_tier(
         with rvisor.Sandbox(image=guest, wait=wait_ready) as sb:
             snap = sb.snapshot(mode="fork")
             with rvisor.Client.from_env() as client:
-                deleted = client.delete_snapshot(snap.manifest_digest)
-                if not deleted.deleted or deleted.manifest_digest != snap.manifest_digest:
+                deleted = client.delete_snapshot(snap.snapshot_id)
+                if not deleted.deleted or deleted.id != snap.snapshot_id:
                     raise AssertionError(f"unexpected delete_snapshot response: {deleted}")
                 try:
-                    client.delete_snapshot(snap.manifest_digest)
+                    client.delete_snapshot(snap.snapshot_id)
                 except rvisor.NotFoundError as exc:
                     if exc.status != 404 or exc.code != "snapshot_not_found":
                         raise AssertionError(
@@ -258,7 +253,7 @@ def run_m3_tier(
                         ) from exc
                 else:
                     raise AssertionError("repeat delete_snapshot unexpectedly succeeded")
-            return f"deleted={snap.manifest_digest[:12]}..., repeat=404(snapshot_not_found)"
+            return f"deleted={snap.snapshot_id}, repeat=404(snapshot_not_found)"
 
     for name, fn in [
         ("snapshot_and_create_from_snapshot", case_snapshot_and_create_from_snapshot),

@@ -16,10 +16,11 @@ from urllib.parse import parse_qs, urlparse
 
 from rvisor import (
     ApiError,
+    Client as PublicClient,
     NotFoundError,
     TransportError,
 )
-from rvisor.admin import AdminClient as Client, ScaleFunctionResponse
+from rvisor.admin import AdminClient, AdminClient as Client, ScaleFunctionResponse
 from rvisor.errors import RevisionConflictError
 from rvisor.ids import ID_PREFIX_CRON, ID_PREFIX_FUNC, format_opaque_id_u64
 from rvisor.types import (
@@ -1313,6 +1314,8 @@ class FunctionsCronSdkTests(unittest.TestCase):
                     str(api_bin),
                     "--listen",
                     "127.0.0.1:0",
+                    "--internal-listen",
+                    "127.0.0.1:0",
                     "--state-dir",
                     os.path.join(tmpdir, "state"),
                     "--api-key",
@@ -1327,31 +1330,45 @@ class FunctionsCronSdkTests(unittest.TestCase):
             try:
                 assert proc.stdout is not None
                 base_url = None
+                internal_url = None
                 for line in proc.stdout:
                     line = line.strip()
                     if line.startswith("listening="):
                         base_url = "http://" + line.removeprefix("listening=")
+                    elif line.startswith("internal_listen="):
+                        internal_url = "http://" + line.removeprefix("internal_listen=")
+                    if base_url is not None and internal_url is not None:
                         break
                 self.assertIsNotNone(base_url, "rvisor-infra-api did not report listening=")
+                self.assertIsNotNone(
+                    internal_url, "rvisor-infra-api did not report internal_listen="
+                )
                 assert base_url is not None
+                assert internal_url is not None
 
-                client = Client(url=base_url, api_key=admin_key)
+                client = PublicClient(url=base_url, api_key=admin_key)
+                admin = AdminClient(url=base_url, internal_url=internal_url, api_key=admin_key)
                 try:
                     fn = client.create_function(
                         "py-infer",
-                        501,
                         image="registry.local/py:v1",
                         target_concurrency=2,
                         max_concurrency=6,
                         queue_age_target_ms=300,
                     )
                     self.assertEqual(fn.name, "py-infer")
+                    self.assertIsNotNone(fn.id)
+                    assert fn.id is not None
+                    self.assertTrue(fn.id.startswith("fn-"))
                     self.assertEqual(fn.revision, 1)
-                    self.assertEqual(fn.next_revision, 2)
                     self.assertEqual(fn.max_concurrency, 6)
                     self.assertEqual(fn.queue_age_target_ms, 300)
 
-                    status = client.get_function_status("py-infer")
+                    got = client.get_function("py-infer")
+                    self.assertEqual(got.id, fn.id)
+                    self.assertEqual(got.revision, 1)
+
+                    status = admin.get_function_status("py-infer")
                     self.assertEqual(len(status.revisions), 1)
                     self.assertIsNone(status.revisions[0].sample)
 
@@ -1359,22 +1376,20 @@ class FunctionsCronSdkTests(unittest.TestCase):
                         client.update_function(
                             "py-infer",
                             image="registry.local/py:v2",
-                            queue_object_id=502,
                             expected_revision=9,
                         )
-                    self.assertEqual(conflict_ctx.exception.next_revision, 2)
+                    self.assertEqual(conflict_ctx.exception.current_revision, 1)
 
                     v2 = client.update_function(
                         "py-infer",
                         image="registry.local/py:v2",
-                        queue_object_id=502,
                         queue_age_target_ms=None,
-                        expected_revision=2,
+                        expected_revision=1,
                     )
                     self.assertEqual(v2.revision, 2)
                     self.assertIsNone(v2.queue_age_target_ms)
 
-                    internal = client.list_internal_functions()
+                    internal = admin.list_internal_functions()
                     self.assertEqual(
                         [(f.name, f.revision, f.current) for f in internal.functions],
                         [("py-infer", 2, True), ("py-infer", 1, False)],
@@ -1387,7 +1402,9 @@ class FunctionsCronSdkTests(unittest.TestCase):
                     self.assertTrue(retired.deleted)
                     self.assertEqual(retired.revision, 2)
 
-                    self.assertTrue(client.delete_function("py-infer").deleted)
+                    deleted_fn = client.delete_function("py-infer")
+                    self.assertTrue(deleted_fn.deleted)
+                    self.assertEqual(deleted_fn.id, fn.id)
 
                     trig = client.create_cron_trigger(
                         "py-nightly",
@@ -1395,14 +1412,18 @@ class FunctionsCronSdkTests(unittest.TestCase):
                         target_function="py-infer",
                     )
                     self.assertEqual(trig.name, "py-nightly")
-                    self.assertIsNotNone(trig.next_firing_unix_sec)
+                    self.assertTrue(trig.id.startswith("cron-"))
+                    self.assertIsNotNone(trig.next_firing_unix_ms)
                     with self.assertRaises(ApiError) as ctx:
                         client.create_cron_trigger("py-nightly", "0 3 * * *", target_function="py-infer")
                     self.assertEqual(ctx.exception.status, 409)
                     disabled = client.update_cron_trigger(trig.id, enabled=False)
                     self.assertIsNone(disabled.next_firing_unix_ms)
-                    self.assertTrue(client.delete_cron_trigger(trig.id).deleted)
+                    deleted_trig = client.delete_cron_trigger(trig.id)
+                    self.assertTrue(deleted_trig.deleted)
+                    self.assertEqual(deleted_trig.id, trig.id)
                 finally:
+                    admin.close()
                     client.close()
             finally:
                 proc.kill()

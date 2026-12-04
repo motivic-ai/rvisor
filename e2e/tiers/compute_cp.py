@@ -488,7 +488,7 @@ def run_compute_control_plane_cases(
         if tag_val != _BINARY_VERSION:
             raise AssertionError(f"/internal/v1/version tag expected {_BINARY_VERSION!r}, got {data!r}")
 
-        hz_status, hz_headers, _ = _http_request(api_url, "GET", "/healthz", accept="text/plain")
+        hz_status, hz_headers, _ = _http_request(internal_url, "GET", "/healthz", accept="text/plain")
         if hz_status != 200 or hz_headers.get("x-rvisor-binary-version") != _BINARY_VERSION:
             raise AssertionError(
                 f"GET /healthz header check failed: status={hz_status}, hdr={hz_headers.get('x-rvisor-binary-version')!r}"
@@ -731,22 +731,22 @@ def run_compute_control_plane_cases(
         return f"tenant_id={tenant.tenant_id}, non_admin_bare=403(forbidden_runtime)"
 
     def case_snapshot_delete_endpoint_not_found_and_validation() -> str:
-        missing_digest = "fe" * 32
+        missing_snap_id = "snap-000000000000000zzzzz"
         with rvisor.Client.from_env() as client:
             try:
-                client.delete_snapshot("not-a-digest")
+                client.delete_snapshot("not-a-snap-id")
             except ValueError:
                 pass
             else:
-                raise AssertionError("invalid digest should fail client-side validation")
+                raise AssertionError("invalid snapshot_id should fail client-side validation")
 
             try:
-                client.delete_snapshot(missing_digest)
+                client.delete_snapshot(missing_snap_id)
             except rvisor.NotFoundError as exc:
                 if exc.status == 404 and exc.code == "not_found":
                     raise UnsupportedOperationError(
                         501,
-                        f"control plane does not implement DELETE /v1/snapshots/<hex64>: {exc}",
+                        f"control plane does not implement DELETE /v1/snapshots/<snap_id>: {exc}",
                     ) from exc
                 if exc.status != 404 or exc.code != "snapshot_not_found":
                     raise AssertionError(
@@ -754,7 +754,7 @@ def run_compute_control_plane_cases(
                     ) from exc
             else:
                 raise AssertionError("DELETE /v1/snapshots/<missing> unexpectedly succeeded")
-        return f"missing={missing_digest[:12]}... -> 404(snapshot_not_found), bad_digest=ValueError"
+        return f"missing={missing_snap_id} -> 404(snapshot_not_found), bad_id=ValueError"
 
     def case_tunnel_get_or_create_stop_and_rotate() -> str:
         port = 8080

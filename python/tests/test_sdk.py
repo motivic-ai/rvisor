@@ -210,10 +210,22 @@ class _MockControlPlane:
                 force_close = self._record("GET", self.path, b"")
 
                 if path == "/healthz":
+                    ver_hdr = {"X-Rvisor-Binary-Version": "v1"}
                     if parent.plaintext_mode:
-                        self._send_text(200, "ok\n", force_close=force_close)
+                        self._send(
+                            200,
+                            b"ok\n",
+                            "text/plain; charset=utf-8",
+                            force_close=force_close,
+                            extra_headers=ver_hdr,
+                        )
                     else:
-                        self._send_json(200, {"status": "ok"}, force_close=force_close)
+                        self._send_json(
+                            200,
+                            {"status": "ok"},
+                            force_close=force_close,
+                            extra_headers=ver_hdr,
+                        )
                     return
 
                 if not self._check_auth():
@@ -226,9 +238,13 @@ class _MockControlPlane:
                             "binary": "rvisor-infra-api",
                             "version": "0.1.0",
                             "git_sha": "mock",
+                            "binary_version": 1,
+                            "binary_version_tag": "v1",
                             "protocol_version": 1,
+                            "record_version": 1,
                         },
                         force_close=force_close,
+                        extra_headers={"X-Rvisor-Binary-Version": "v1"},
                     )
                     return
 
@@ -508,6 +524,29 @@ class _MockControlPlane:
                         meta = parent.ingress_certs.get((tid, cid))
                     if meta is None:
                         self._send_json(404, {"error": "not_found", "message": "certificate not found"})
+                        return
+                    self._send_json(200, meta, force_close=force_close)
+                    return
+
+                if path == "/internal/v1/ingress/wildcard-certs":
+                    with parent._lock:
+                        items = [
+                            m for (t, _), m in parent.ingress_certs.items() if t == 0 and m.get("is_wildcard")
+                        ]
+                    self._send_json(200, {"tenant_id": 0, "certificates": items}, force_close=force_close)
+                    return
+
+                if path.startswith("/internal/v1/ingress/wildcard-certs/"):
+                    cid_raw = path.removeprefix("/internal/v1/ingress/wildcard-certs/")
+                    try:
+                        cid = validate_opaque_id(ID_PREFIX_CERT, cid_raw)
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid_request", "message": "cert_id must be a cert-* id"})
+                        return
+                    with parent._lock:
+                        meta = parent.ingress_certs.get((0, cid))
+                    if meta is None or not meta.get("is_wildcard"):
+                        self._send_json(404, {"error": "not_found", "message": "wildcard certificate not found"})
                         return
                     self._send_json(200, meta, force_close=force_close)
                     return
@@ -938,13 +977,15 @@ class _MockControlPlane:
                     self._send_json(201, rec, force_close=force_close)
                     return
 
-                if path == "/v1/ingress/certs":
+                if path in ("/v1/ingress/certs", "/internal/v1/ingress/wildcard-certs"):
                     pem = payload.get("cert_chain_pem") or ""
                     pkey = payload.get("private_key") or ""
                     if not pem.strip() or not pkey.strip():
                         self._send_json(400, {"error": "invalid_request", "message": "invalid cert fields"})
                         return
-                    is_wc = bool(payload.get("is_wildcard", False))
+                    is_wc = path == "/internal/v1/ingress/wildcard-certs" or bool(
+                        payload.get("is_wildcard", False)
+                    )
                     tid = 0 if is_wc else int(payload.get("tenant_id") or self._query_tenant_id())
                     with parent._lock:
                         cid = format_opaque_id_u64(ID_PREFIX_CERT, parent._next_cert)
