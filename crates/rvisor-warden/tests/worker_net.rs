@@ -407,6 +407,46 @@ fn refused4(ip: &str, port: u16) -> c_int {
     0
 }
 
+/// An IPv4 TCP connect to `ip:port` must not complete: the switch silently drops the SYN
+/// on `EgressDecision::Deny`.
+fn unreachable4(ip: &str, port: u16) -> c_int {
+    let Ok(ip) = ip.parse::<std::net::Ipv4Addr>() else {
+        return 2;
+    };
+    let fd = unsafe { socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) };
+    let addr = sa4(ip.octets(), port);
+    if fd < 3 {
+        return fail(80);
+    }
+    if unsafe { connect(fd, (&raw const addr).cast(), 16) } == 0 {
+        unsafe { close(fd) };
+        return fail(81);
+    }
+    let mut p = PollFd { fd, events: POLLOUT, revents: 0 };
+    let rc = unsafe { poll(&mut p, 1, 2000) };
+    unsafe { close(fd) };
+    if rc != 0 {
+        return fail(82);
+    }
+    0
+}
+
+fn policy_check4(allow_ip: &str, allow_port: u16, deny_ip: &str, deny_port: u16) -> c_int {
+    let rc = dial4(allow_ip, allow_port);
+    if rc != 0 {
+        return rc;
+    }
+    unreachable4(deny_ip, deny_port)
+}
+
+fn dial4_both(ip: &str, port_a: u16, port_b: u16) -> c_int {
+    let rc = dial4(ip, port_a);
+    if rc != 0 {
+        return rc;
+    }
+    dial4(ip, port_b)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
     let args: Vec<&str> = (0..argc as usize)
@@ -421,8 +461,13 @@ pub extern "C" fn main(argc: c_int, argv: *const *const i8) -> c_int {
         }
         Some(["dial", name, p]) => dial(name, port(p)),
         Some(["dial4", ip, p]) => dial4(ip, port(p)),
+        Some(["dial4-both", ip, pa, pb]) => dial4_both(ip, port(pa), port(pb)),
         Some(["udp4", ip, p]) => udp4(ip, port(p)),
         Some(["refused4", ip, p]) => refused4(ip, port(p)),
+        Some(["unreachable4", ip, p]) => unreachable4(ip, port(p)),
+        Some(["policy-check4", a_ip, a_p, d_ip, d_p]) => {
+            policy_check4(a_ip, port(a_p), d_ip, port(d_p))
+        }
         Some(["unreachable", ip, p]) => unreachable(ip, port(p)),
         Some(["exit"]) => 0,
         _ => 2,
@@ -536,6 +581,27 @@ fn put_spec(blob_dir: &Path, argv: &[&str]) -> BlobId {
     let store = LocalDirStore::open(blob_dir).expect("open blob dir");
     let (image, _) = store.put_data(guest_elf()).expect("store guest");
     put_guest_spec(&store, image, "net-guest", argv)
+}
+
+fn put_spec_with_options(
+    blob_dir: &Path,
+    argv: &[&str],
+    options: rvisor_blob::ColdBootOptions,
+) -> BlobId {
+    let store = LocalDirStore::open(blob_dir).expect("open blob dir");
+    let (image, _) = store.put_data(guest_elf()).expect("store guest");
+    let mut full_argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+    full_argv.insert(0, "net-guest".into());
+    let (spec, _) = store
+        .put_cold_boot_spec(&ColdBootSpec {
+            image,
+            argv: full_argv,
+            env: vec![],
+            tty: false,
+            options,
+        })
+        .expect("store cold boot spec");
+    spec
 }
 
 fn put_image_spec(blob_dir: &Path, argv: &[&str]) -> BlobId {
@@ -1339,6 +1405,266 @@ fn host_egress_uplink_allows_tcp_and_udp_and_enforces_guardrails() {
     assert!(
         blocked_listener.accept().is_err(),
         "--egress-uplink-deny must not open a host socket to {host_ip}"
+    );
+}
+
+struct HostEchoServer {
+    port: u16,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HostEchoServer {
+    fn start(host_ip: Ipv4Addr) -> Self {
+        let listener = TcpListener::bind((host_ip, 0)).expect("bind host TCP echo");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let accepted_bg = std::sync::Arc::clone(&accepted);
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        accepted_bg.fetch_add(1, Ordering::Relaxed);
+                        conn.set_nonblocking(false).unwrap();
+                        conn.set_read_timeout(Some(WAIT_TIMEOUT)).unwrap();
+                        conn.set_write_timeout(Some(WAIT_TIMEOUT)).unwrap();
+                        let mut buf = [0u8; 64];
+                        for _ in 0..4 {
+                            if conn.read_exact(&mut buf).is_err() {
+                                break;
+                            }
+                            if conn.write_all(&buf).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept host TCP echo: {e}"),
+                }
+            }
+        });
+        Self {
+            port,
+            accepted,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::Relaxed)
+    }
+
+    fn stop(mut self) -> usize {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.join().expect("host TCP echo thread");
+        }
+        self.accepted.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for HostEchoServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[test]
+fn two_sandboxes_enforce_distinct_per_job_net_policies_on_one_worker() {
+    use rvisor_blob::ColdBootOptions;
+    use rvisor_worker_switch::{CidrProto, CidrRule, NetPolicySpec, PortRange, RuleAction};
+
+    let _serial = serial();
+    let Some(host_ip) = host_non_loopback_ipv4() else {
+        eprintln!("skipping two-policy E2E: host has no non-loopback IPv4 address");
+        return;
+    };
+    let host_ip_str = host_ip.to_string();
+    let host_cidr = IpCidr::v4(host_ip, 32);
+
+    let server_a = HostEchoServer::start(host_ip);
+    let server_b = HostEchoServer::start(host_ip);
+    let port_a = server_a.port;
+    let port_b = server_b.port;
+    assert_ne!(port_a, port_b);
+    let port_a_str = port_a.to_string();
+    let port_b_str = port_b.to_string();
+
+    let policy_for_port = |port: u16| {
+        NetPolicySpec {
+            default_action: RuleAction::Deny,
+            allow_http_host_on_port_80: false,
+            cidr_rules: vec![CidrRule {
+                cidr: host_cidr,
+                proto: CidrProto::Tcp,
+                action: RuleAction::Allow,
+                ports: PortRange { lo: port, hi: port },
+            }],
+            domain_rules: Vec::new(),
+        }
+        .encode()
+        .expect("encode NetPolicySpec")
+    };
+    let policy_a = policy_for_port(port_a);
+    let policy_b = policy_for_port(port_b);
+
+    {
+        let mut w = Worker::start(
+            "rvisor-worker-net-two-policy",
+            Some(NetConfig {
+                egress_uplink: EgressUplinkMode::Host,
+                egress_uplink_allow: vec![host_cidr],
+                ..NetConfig::default()
+            }),
+        );
+        let blob_dir = w.blob_dir();
+        let spec_a = put_spec_with_options(
+            &blob_dir,
+            &[
+                "policy-check4",
+                &host_ip_str,
+                &port_a_str,
+                &host_ip_str,
+                &port_b_str,
+            ],
+            ColdBootOptions {
+                net_policy: Some(policy_a),
+                ..ColdBootOptions::default()
+            },
+        );
+        let spec_b = put_spec_with_options(
+            &blob_dir,
+            &[
+                "policy-check4",
+                &host_ip_str,
+                &port_b_str,
+                &host_ip_str,
+                &port_a_str,
+            ],
+            ColdBootOptions {
+                net_policy: Some(policy_b),
+                ..ColdBootOptions::default()
+            },
+        );
+        let spec_c = put_spec(
+            &blob_dir,
+            &["dial4-both", &host_ip_str, &port_a_str, &port_b_str],
+        );
+        let spec_bad = put_spec_with_options(
+            &blob_dir,
+            &["dial4-both", &host_ip_str, &port_a_str, &port_b_str],
+            ColdBootOptions {
+                net_policy: Some(b"BAD!".to_vec()),
+                ..ColdBootOptions::default()
+            },
+        );
+
+        let (job_a, job_b, job_c, job_bad) = (
+            JobId::new(16, 1),
+            JobId::new(16, 2),
+            JobId::new(16, 3),
+            JobId::new(16, 4),
+        );
+        let cp = w.cp();
+
+        // 1. Two live sandboxes on the same worker concurrently enforce distinct per-job policies:
+        //    sandbox A reaches port_a and is dropped on port_b; sandbox B reaches port_b and is
+        //    dropped on port_a.
+        cp.spawn(
+            job_a,
+            SpawnSource::ColdBoot { spec: spec_a },
+            SpawnMode::Clone,
+        );
+        cp.spawn(
+            job_b,
+            SpawnSource::ColdBoot { spec: spec_b },
+            SpawnMode::Clone,
+        );
+        assert!(matches!(cp.ready(job_a), ReadyOutcome::Ready { .. }));
+        assert!(matches!(cp.ready(job_b), ReadyOutcome::Ready { .. }));
+        assert_exit_ok(
+            &cp.exit_of(job_a),
+            "sandbox A (policy_a: allow port_a, deny port_b)",
+        );
+        assert_exit_ok(
+            &cp.exit_of(job_b),
+            "sandbox B (policy_b: allow port_b, deny port_a)",
+        );
+        assert_eq!(
+            server_a.accepted(),
+            1,
+            "only sandbox A may connect to listener A"
+        );
+        assert_eq!(
+            server_b.accepted(),
+            1,
+            "only sandbox B may connect to listener B"
+        );
+
+        // 2. Sandbox C with net_policy: None on the same worker inherits the worker-wide default
+        //    policy and reaches both listeners.
+        cp.spawn(
+            job_c,
+            SpawnSource::ColdBoot { spec: spec_c },
+            SpawnMode::Clone,
+        );
+        assert!(matches!(cp.ready(job_c), ReadyOutcome::Ready { .. }));
+        assert_exit_ok(
+            &cp.exit_of(job_c),
+            "sandbox C (net_policy: None) must inherit worker-wide default policy",
+        );
+        assert_eq!(
+            server_a.accepted(),
+            2,
+            "sandbox C must reach listener A under worker default policy"
+        );
+        assert_eq!(
+            server_b.accepted(),
+            2,
+            "sandbox C must reach listener B under worker default policy"
+        );
+
+        // 3. Invalid per-job net_policy bytes fail closed at startup without falling back to the
+        //    worker-wide default policy or opening any connection.
+        cp.spawn(
+            job_bad,
+            SpawnSource::ColdBoot { spec: spec_bad },
+            SpawnMode::Clone,
+        );
+        let ReadyOutcome::Failed { message, .. } = cp.ready(job_bad) else {
+            panic!("invalid net_policy must fail startup rather than fall back to worker default");
+        };
+        assert!(
+            message.contains("invalid network policy"),
+            "expected invalid network policy failure, got: {message}"
+        );
+
+        assert_eq!(
+            w.leftover_nic_sockets(),
+            Vec::<PathBuf>::new(),
+            "no leftover .nic sockets after all jobs finish or fail"
+        );
+    }
+
+    assert_eq!(
+        server_a.stop(),
+        2,
+        "listener A must accept exactly 2 connections (sandbox A + sandbox C)"
+    );
+    assert_eq!(
+        server_b.stop(),
+        2,
+        "listener B must accept exactly 2 connections (sandbox B + sandbox C)"
     );
 }
 
