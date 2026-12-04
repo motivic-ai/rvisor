@@ -19,6 +19,7 @@ struct IdleEntry {
     in_flight_ops: usize,
     pause_in_flight: bool,
     paused: bool,
+    generation: u64,
 }
 
 /// Thread-safe per-sandbox activity & idle-pause coordinator.
@@ -89,8 +90,15 @@ impl IdleActivityTracker {
                 in_flight_ops: 0,
                 pause_in_flight: false,
                 paused: false,
+                generation: 0,
             },
         );
+    }
+
+    /// Return the current monotonic lifecycle generation for `job_id`, if tracked.
+    pub fn generation_of(&self, job_id: JobId) -> Option<u64> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.get(&job_id).map(|e| e.generation)
     }
 
     /// Remove a sandbox on terminal delete or exit.
@@ -105,11 +113,12 @@ impl IdleActivityTracker {
         entries.get(&job_id).map(|e| e.policy)
     }
 
-    /// Record instantaneous activity on `job_id`, refreshing `last_activity_ms` and clearing `paused`.
+    /// Record instantaneous activity on `job_id`, refreshing `last_activity_ms` monotonically
+    /// and clearing `paused`.
     pub fn touch(&self, job_id: JobId, now_ms: u64) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = entries.get_mut(&job_id) {
-            entry.last_activity_ms = now_ms;
+            entry.last_activity_ms = entry.last_activity_ms.max(now_ms);
             entry.paused = false;
         }
     }
@@ -124,7 +133,7 @@ impl IdleActivityTracker {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = entries.get_mut(&job_id) {
                 entry.in_flight_ops = entry.in_flight_ops.saturating_add(1);
-                entry.last_activity_ms = now_ms;
+                entry.last_activity_ms = entry.last_activity_ms.max(now_ms);
                 true
             } else {
                 false
@@ -137,12 +146,13 @@ impl IdleActivityTracker {
         }
     }
 
-    /// Atomically claim every registered sandbox eligible for idle auto-pause at `now_ms`.
+    /// Atomically claim every registered sandbox eligible for idle auto-pause at `now_ms`,
+    /// returning `(job_id, tenant_id, generation)` for generation-fenced completion.
     ///
     /// Each returned job has `pause_in_flight` set to `true` so concurrent sweeps cannot
     /// double-stop it. The caller MUST pair every claimed job with either
     /// [`Self::finish_pause_attempt`] or [`Self::unregister`].
-    pub fn claim_due_pauses(&self, now_ms: u64) -> Vec<(JobId, TenantId)> {
+    pub fn claim_due_pauses(&self, now_ms: u64) -> Vec<(JobId, TenantId, u64)> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut due = Vec::new();
         for (&job_id, entry) in entries.iter_mut() {
@@ -153,7 +163,7 @@ impl IdleActivityTracker {
                 && now_ms.saturating_sub(entry.last_activity_ms) >= entry.policy.idle_timeout_ms
             {
                 entry.pause_in_flight = true;
-                due.push((job_id, entry.tenant_id));
+                due.push((job_id, entry.tenant_id, entry.generation));
             }
         }
         due
@@ -161,28 +171,54 @@ impl IdleActivityTracker {
 
     /// Record the outcome of an idle-pause attempt previously claimed by [`Self::claim_due_pauses`].
     ///
-    /// On success, marks `paused = true`. On failure/race, refreshes `last_activity_ms = now_ms`
-    /// so the sandbox backs off for another `idle_timeout_ms` instead of spinning.
-    pub fn finish_pause_attempt(&self, job_id: JobId, succeeded: bool, now_ms: u64) {
+    /// Fenced by `expected_generation`: if [`Self::mark_resumed`] ran concurrently and bumped
+    /// the generation, this stale completion is ignored so a resumed sandbox is never marked
+    /// permanently paused. On failure/race, refreshes `last_activity_ms` monotonically to at
+    /// least `now_ms` so the sandbox backs off instead of spinning.
+    pub fn finish_pause_attempt(
+        &self,
+        job_id: JobId,
+        expected_generation: u64,
+        succeeded: bool,
+        now_ms: u64,
+    ) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = entries.get_mut(&job_id) {
+            if entry.generation != expected_generation || !entry.pause_in_flight {
+                return;
+            }
             entry.pause_in_flight = false;
             if succeeded {
                 entry.paused = true;
             } else {
-                entry.last_activity_ms = now_ms;
+                entry.last_activity_ms = entry.last_activity_ms.max(now_ms);
             }
         }
     }
 
-    /// Mark a paused sandbox as resumed, clearing `paused` and `pause_in_flight` and
+    /// Mark a sandbox stopped after a manual `SnapshotMode::Stop` RPC, fenced by the
+    /// generation captured before sending the worker stop request.
+    pub fn mark_stopped_for_generation(&self, job_id: JobId, expected_generation: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get_mut(&job_id) {
+            if entry.generation != expected_generation {
+                return;
+            }
+            entry.pause_in_flight = false;
+            entry.paused = true;
+        }
+    }
+
+    /// Mark a paused sandbox as resumed, incrementing its lifecycle generation (invalidating
+    /// any stale in-flight pause completions), clearing `paused` and `pause_in_flight`, and
     /// re-arming the idle countdown from `now_ms`.
     pub fn mark_resumed(&self, job_id: JobId, now_ms: u64) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = entries.get_mut(&job_id) {
+            entry.generation = entry.generation.wrapping_add(1);
             entry.paused = false;
             entry.pause_in_flight = false;
-            entry.last_activity_ms = now_ms;
+            entry.last_activity_ms = entry.last_activity_ms.max(now_ms);
         }
     }
 
@@ -190,7 +226,7 @@ impl IdleActivityTracker {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = entries.get_mut(&job_id) {
             entry.in_flight_ops = entry.in_flight_ops.saturating_sub(1);
-            entry.last_activity_ms = now_ms;
+            entry.last_activity_ms = entry.last_activity_ms.max(now_ms);
         }
     }
 }

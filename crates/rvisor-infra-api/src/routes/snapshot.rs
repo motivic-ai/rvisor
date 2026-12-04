@@ -462,6 +462,9 @@ pub(super) fn snapshot_job(
         mode,
         parts: SnapshotParts::FS_AND_MEMORY,
     };
+    let pre_stop_generation = (mode == SnapshotMode::Stop)
+        .then(|| state.idle_tracker.generation_of(job_id))
+        .flatten();
     let rpc_timeout = snapshot_rpc_timeout(q.create_request.as_ref());
     let resp = send_snapshot_request(
         &worker.listen_addr,
@@ -577,9 +580,11 @@ pub(super) fn snapshot_job(
                 )));
             }
         }
-        state
-            .idle_tracker
-            .finish_pause_attempt(job_id, true, state.now_unix_ms());
+        if let Some(gen_token) = pre_stop_generation {
+            state
+                .idle_tracker
+                .mark_stopped_for_generation(job_id, gen_token);
+        }
     }
     Ok(SnapshotOk {
         manifest: resp.manifest,

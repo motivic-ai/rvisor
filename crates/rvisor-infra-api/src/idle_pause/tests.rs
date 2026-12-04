@@ -109,7 +109,7 @@ fn activity_guard_blocks_pause_and_resets_timer_on_drop() {
         tracker.claim_due_pauses(5_499).is_empty(),
         "idle timer must start strictly after guard drop"
     );
-    assert_eq!(tracker.claim_due_pauses(5_500), vec![(job, 10)]);
+    assert_eq!(tracker.claim_due_pauses(5_500), vec![(job, 10, 0)]);
 }
 
 #[test]
@@ -120,32 +120,55 @@ fn single_flight_pause_and_resume_rearm() {
     tracker.register(job, 20, policy, 10_000);
 
     // First claim wins; second concurrent claim sees empty list while pause_in_flight.
-    assert_eq!(tracker.claim_due_pauses(11_000), vec![(job, 20)]);
+    assert_eq!(tracker.claim_due_pauses(11_000), vec![(job, 20, 0)]);
     assert!(tracker.claim_due_pauses(12_000).is_empty());
 
     // Pause succeeds -> stays paused until resumed.
-    tracker.finish_pause_attempt(job, true, 11_050);
+    tracker.finish_pause_attempt(job, 0, true, 11_050);
     assert!(tracker.claim_due_pauses(99_000).is_empty());
 
-    // Resume re-arms idle countdown from 20_000.
+    // Resume increments generation and re-arms idle countdown from 20_000.
     tracker.mark_resumed(job, 20_000);
     assert!(tracker.claim_due_pauses(20_999).is_empty());
-    assert_eq!(tracker.claim_due_pauses(21_000), vec![(job, 20)]);
+    assert_eq!(tracker.claim_due_pauses(21_000), vec![(job, 20, 1)]);
 }
 
 #[test]
-fn failed_pause_backs_off_instead_of_spinning() {
+fn stale_pause_completion_after_concurrent_resume_never_marks_paused() {
+    let tracker = Arc::new(IdleActivityTracker::new());
+    let job = JobId::new(0, 9);
+    let policy = IdlePausePolicy::new_unchecked(1_000, true, true);
+    tracker.register(job, 90, policy, 1_000);
+
+    let claimed = tracker.claim_due_pauses(2_000);
+    assert_eq!(claimed, vec![(job, 90, 0)]);
+
+    // Simulate concurrent resume before the old pause attempt's finish callback runs.
+    tracker.mark_resumed(job, 2_200);
+    // Stale completion with old generation 0 must be ignored.
+    tracker.finish_pause_attempt(job, 0, true, 2_250);
+    tracker.mark_stopped_for_generation(job, 0);
+
+    // Resumed sandbox remains eligible for auto-pause once its new idle window elapses.
+    assert!(tracker.claim_due_pauses(3_199).is_empty());
+    assert_eq!(tracker.claim_due_pauses(3_200), vec![(job, 90, 1)]);
+}
+
+#[test]
+fn failed_pause_backs_off_monotonically_instead_of_spinning() {
     let tracker = Arc::new(IdleActivityTracker::new());
     let job = JobId::new(0, 3);
     let policy = IdlePausePolicy::new_unchecked(1_000, true, true);
     tracker.register(job, 30, policy, 1_000);
 
-    assert_eq!(tracker.claim_due_pauses(2_000), vec![(job, 30)]);
-    tracker.finish_pause_attempt(job, false, 2_100);
+    assert_eq!(tracker.claim_due_pauses(2_000), vec![(job, 30, 0)]);
+    // Concurrent newer activity at t=2_500 must not be moved backward by an older failure ts.
+    tracker.touch(job, 2_500);
+    tracker.finish_pause_attempt(job, 0, false, 2_100);
 
-    // Must wait a full idle_timeout_ms from failure timestamp 2_100.
-    assert!(tracker.claim_due_pauses(3_099).is_empty());
-    assert_eq!(tracker.claim_due_pauses(3_100), vec![(job, 30)]);
+    // Must wait a full idle_timeout_ms from the monotonic max timestamp 2_500.
+    assert!(tracker.claim_due_pauses(3_499).is_empty());
+    assert_eq!(tracker.claim_due_pauses(3_500), vec![(job, 30, 0)]);
 }
 
 #[test]

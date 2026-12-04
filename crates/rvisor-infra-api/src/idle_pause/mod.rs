@@ -27,18 +27,20 @@ pub const DEFAULT_IDLE_PAUSE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) fn sweep_idle_pauses_once(state: &ApiState, now_ms: u64) -> usize {
     let due = state.idle_tracker.claim_due_pauses(now_ms);
     let mut paused = 0usize;
-    for (job_id, tenant_id) in due {
+    for (job_id, tenant_id, generation) in due {
         if state.stop.load(Ordering::Acquire) {
+            let finish_ms = now_ms.max(state.idle_tracker.now_ms());
             state
                 .idle_tracker
-                .finish_pause_attempt(job_id, false, now_ms);
+                .finish_pause_attempt(job_id, generation, false, finish_ms);
             break;
         }
         match trigger_idle_stop(state, job_id, tenant_id) {
             Ok(_) => {
+                let finish_ms = now_ms.max(state.idle_tracker.now_ms());
                 state
                     .idle_tracker
-                    .finish_pause_attempt(job_id, true, now_ms);
+                    .finish_pause_attempt(job_id, generation, true, finish_ms);
                 state.ingress.sync_job_tunnel_members(job_id, false);
                 paused += 1;
             }
@@ -46,15 +48,17 @@ pub(crate) fn sweep_idle_pauses_once(state: &ApiState, now_ms: u64) -> usize {
                 state.idle_tracker.unregister(job_id);
             }
             Err(SnapshotOpError::NotRunning("stopped")) => {
+                let finish_ms = now_ms.max(state.idle_tracker.now_ms());
                 state
                     .idle_tracker
-                    .finish_pause_attempt(job_id, true, now_ms);
+                    .finish_pause_attempt(job_id, generation, true, finish_ms);
                 state.ingress.sync_job_tunnel_members(job_id, false);
             }
             Err(_) => {
+                let finish_ms = now_ms.max(state.idle_tracker.now_ms());
                 state
                     .idle_tracker
-                    .finish_pause_attempt(job_id, false, now_ms);
+                    .finish_pause_attempt(job_id, generation, false, finish_ms);
             }
         }
     }
