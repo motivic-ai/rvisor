@@ -19,6 +19,7 @@ rvisor-kernel-task = { workspace = true }
 rvisor-kernel-mm = { workspace = true }
 
 [dev-dependencies]
+rvisor-blob = { workspace = true, features = ["mock-s3"] }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
 
 [lints]

@@ -12,6 +12,7 @@ pub mod external;
 pub mod frame;
 pub mod hash;
 pub mod key;
+#[cfg(any(test, feature = "mock-s3"))]
 pub mod mock_s3;
 pub mod replication;
 pub mod s3;
@@ -44,7 +45,10 @@ pub use hash::{
     LEAF_MANIFEST_HEADER_LEN, LEAF_MANIFEST_MAGIC, LEAF_MANIFEST_VERSION, LeafManifest,
     ROOT_DOMAIN_PREFIX, hash_blob, hash_blob_with_leaf_size, hash_data, hash_index,
 };
-pub use key::{format_key, hex_decode_32, hex_encode, parse_key};
+pub use key::{
+    format_blob_id_hex, format_key, hex_decode_32, hex_encode, parse_blob_id_hex, parse_key,
+};
+#[cfg(any(test, feature = "mock-s3"))]
 pub use mock_s3::MockS3Server;
 pub use replication::{
     EvacuationConfig, EvacuationPassReport, EvacuationReport, ReplicatedRegionStore,

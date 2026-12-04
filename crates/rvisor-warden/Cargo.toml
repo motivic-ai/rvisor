@@ -38,6 +38,7 @@ signal-hook = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+rvisor-blob = { workspace = true, features = ["mock-s3"] }
 rvisor-infra-data = { workspace = true }
 rvisor-infra-volume = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
