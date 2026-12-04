@@ -18,7 +18,7 @@ use super::parsers::{
 };
 use super::types::{
     ApiClientError, ApiDomainKind, ApiIngressLookup, ApiIngressTarget, ApiOwnershipState,
-    ApiReplicaPoolTarget, ApiReplicaState, ApiSingleJobTarget,
+    ApiReplicaPoolTarget, ApiReplicaState, ApiSingleJobTarget, AutoResumeTarget,
 };
 use super::watcher::{WatcherShared, on_directory_restart};
 
@@ -76,6 +76,9 @@ struct DirectoryCacheState {
     pools_by_service: HashMap<String, Arc<ServicePool>>,
     /// Keys of `pools_by_service` whose pool is a `SingleJob` route's, not a replica pool's.
     single_job_services: HashSet<String>,
+    /// Single-sandbox job tunnels configured for transparent `auto_resume` wake-up, keyed by
+    /// `service_id`.
+    auto_resume_targets: HashMap<String, AutoResumeTarget>,
     /// Highest `directory_version` applied to each service's live pool (`ReplicaPool` keyed by
     /// `service_id`, `SingleJob` keyed by `job:<job_id>`). Cleared when `directory_epoch`
     /// changes.
@@ -165,6 +168,7 @@ impl ApiIngressDirectory {
                 by_host: HashMap::new(),
                 pools_by_service: HashMap::new(),
                 single_job_services: HashSet::new(),
+                auto_resume_targets: HashMap::new(),
                 applied_version_by_service: HashMap::new(),
                 hostnames_by_service: HashMap::new(),
                 directory_epoch: None,
@@ -248,14 +252,54 @@ impl ApiIngressDirectory {
         st.directory_restarts_observed
     }
 
-    /// Return the sorted `service_id`s of the replica pools in `pools_by_service`. The pools of
-    /// single-job routes are left out: the wake route knows no such service.
+    /// Return the [`AutoResumeTarget`] registered for `service_id`, if it is a single-sandbox
+    /// job tunnel with `auto_resume` enabled.
+    pub fn auto_resume_target(&self, service_id: &str) -> Option<AutoResumeTarget> {
+        self.state
+            .read()
+            .unwrap()
+            .auto_resume_targets
+            .get(service_id)
+            .copied()
+    }
+
+    /// Explicitly register an [`AutoResumeTarget`] for `service_id` (useful for direct wiring
+    /// and tests).
+    pub fn register_auto_resume_target(
+        &self,
+        service_id: impl Into<String>,
+        target: AutoResumeTarget,
+    ) {
+        self.state
+            .write()
+            .unwrap()
+            .auto_resume_targets
+            .insert(service_id.into(), target);
+    }
+
+    /// Remove any [`AutoResumeTarget`] registered for `service_id`.
+    pub fn clear_auto_resume_target(&self, service_id: &str) {
+        self.state
+            .write()
+            .unwrap()
+            .auto_resume_targets
+            .remove(service_id);
+    }
+
+    /// Return the sorted `service_id`s of the replica pools in `pools_by_service`.
+    ///
+    /// Pools of single-job routes and single-sandbox `auto_resume` job tunnels are left out so
+    /// [`crate::load_report::LoadReporter`] does not post `/v1/internal/ingress/wakeup` for them:
+    /// those routes are woken via `POST /v1/sandboxes/<job_id>/resume` instead of replica-pool
+    /// autoscaling.
     pub fn replica_pool_service_ids(&self) -> Vec<String> {
         let st = self.state.read().unwrap();
         let mut ids: Vec<String> = st
             .pools_by_service
             .keys()
-            .filter(|id| !st.single_job_services.contains(*id))
+            .filter(|id| {
+                !st.single_job_services.contains(*id) && !st.auto_resume_targets.contains_key(*id)
+            })
             .cloned()
             .collect();
         drop(st);
@@ -559,7 +603,7 @@ impl ApiIngressDirectory {
                     t.service_id.clone(),
                     t.tenant_id,
                     t.balancing_policy.clone(),
-                    t.scale_from_zero,
+                    t.scale_from_zero || (t.auto_resume && t.owner_job_id.is_some()),
                 ),
                 ApiIngressTarget::SingleJob(_) => (
                     lookup.target.service_id().into_owned(),
@@ -659,10 +703,24 @@ impl ApiIngressDirectory {
                         );
                         reconcile_replica_pool(&pool, target, now_ms);
                         st.single_job_services.remove(&service_id);
+                        if target.auto_resume
+                            && let Some(job_id) = target.owner_job_id
+                        {
+                            st.auto_resume_targets.insert(
+                                service_id.clone(),
+                                AutoResumeTarget {
+                                    job_id,
+                                    tenant_id: target.tenant_id,
+                                },
+                            );
+                        } else {
+                            st.auto_resume_targets.remove(&service_id);
+                        }
                     }
                     ApiIngressTarget::SingleJob(target) => {
                         reconcile_single_job_pool(&pool, target);
                         st.single_job_services.insert(service_id.clone());
+                        st.auto_resume_targets.remove(&service_id);
                     }
                 }
                 st.applied_version_by_service

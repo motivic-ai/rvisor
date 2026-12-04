@@ -20,6 +20,7 @@
 //! 4. [`HttpCertFetchClient`]: internal certificate fetch client for
 //!    `POST /v1/internal/ingress/certs/fetch` with private key material redacted in [`fmt::Debug`].
 
+mod auto_resume;
 mod cert_fetch;
 mod codec;
 mod config;
@@ -32,7 +33,11 @@ mod types;
 mod watcher;
 
 #[cfg(test)]
+mod auto_resume_test;
+#[cfg(test)]
 mod tests;
+
+pub use auto_resume::sandbox_resume_path;
 
 pub use cert_fetch::{FetchedCertMaterial, HttpCertFetchClient};
 pub(crate) use codec::json;
@@ -57,6 +62,7 @@ pub use service_auth::{
 pub use types::{
     ApiClientError, ApiDomainKind, ApiIngressLookup, ApiIngressTarget, ApiOwnershipState,
     ApiReplicaEntry, ApiReplicaPoolTarget, ApiReplicaState, ApiSingleJobTarget, ApiTlsMode,
+    AutoResumeTarget,
 };
 pub use watcher::{
     ApiReplicaWakeup, DirectoryRefreshCallback, DirectoryVersionWatcher, INGRESS_VERSION_PATH,

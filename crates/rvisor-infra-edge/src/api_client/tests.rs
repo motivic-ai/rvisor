@@ -731,6 +731,8 @@ fn make_replica_pool_lookup(spec: TestPoolLookup<'_>) -> ApiIngressLookup {
             drain_timeout_ms: 5_000,
             hold_timeout_ms: spec.hold_timeout_ms,
             max_held: spec.max_held,
+            owner_job_id: None,
+            auto_resume: false,
             replicas: spec
                 .replicas
                 .into_iter()

@@ -118,6 +118,10 @@ impl RouterCore {
             match check_request_domain(hosts.as_ref(), &self.config, &req, &meta) {
                 Ok(resolved) => {
                     if !Arc::ptr_eq(&resolved.pool, &self.pool) {
+                        let sfz = resolved.pool.scale_from_zero();
+                        if self.pool.scale_from_zero() != sfz {
+                            self.pool.set_scale_from_zero(sfz);
+                        }
                         self.pool.set_hold_settings(
                             resolved.pool.hold_timeout(),
                             resolved.pool.max_held(),
