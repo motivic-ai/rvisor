@@ -8,8 +8,8 @@ mod file_mapping_common;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
-use rvisor_kernel_arch::Regs;
 use rvisor_kernel_arch::arm64::ARM64_LAYOUT;
+use rvisor_kernel_arch::{Arch, Regs};
 use rvisor_kernel_core::{Access, GuestRange, Platform, PlatformCaps, Prot, SpaceId};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_mm::{
