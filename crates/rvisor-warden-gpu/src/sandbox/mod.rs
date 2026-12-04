@@ -178,6 +178,13 @@ mod install {
     }
 
     impl InstalledSandboxGpus {
+        #[cfg(test)]
+        pub(super) fn from_dxg_for_test(proxy: Arc<DxgProxy<GpuioBrokerTransport>>) -> Self {
+            Self {
+                kind: InstalledKind::Dxg { proxy },
+            }
+        }
+
         /// Abandon the installed GPU's broker connection when tearing down a killed sandbox.
         pub fn abandon_broker(&self) {
             match &self.kind {
@@ -954,47 +961,6 @@ mod install {
                 }
             }
         }
-    }
-
-    #[test]
-    fn abandon_closes_installed_dxg_connection() {
-        use std::fs;
-        use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::thread;
-
-        use rvisor_warden_gpuio::{BrokerConfig, BrokerError, BrokerServer};
-
-        struct TempDir(PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-dxg-abandon-{}-{id}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        let dir = TempDir(path);
-        let socket = dir.0.join("broker.sock");
-        let server = BrokerServer::bind(BrokerConfig::new(&socket)).unwrap();
-        let shutdown = server.shutdown_handle();
-        let broker = thread::spawn(move || server.run());
-        let replies = GpuioBrokerTransport::attach_active(&socket).map(|transport| {
-            let installed = InstalledSandboxGpus {
-                kind: InstalledKind::Dxg {
-                    proxy: Arc::new(DxgProxy::new(transport, vec![])),
-                },
-            };
-            let client = installed.dxg_proxy().unwrap().broker().client();
-            let before = client.ping(1);
-            installed.abandon_broker();
-            (before, client.ping(2))
-        });
-        shutdown.shutdown();
-        broker.join().unwrap().unwrap();
-        assert_eq!(replies.unwrap(), (Ok(1), Err(BrokerError::Closed)));
     }
 }
 

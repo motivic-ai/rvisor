@@ -602,22 +602,17 @@ mod linux_broker {
 
     static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    struct TempDir(PathBuf);
+    struct TempDir(tempfile::TempDir);
     impl TempDir {
         fn new(prefix: &str) -> Self {
-            let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir()
-                .join(format!("rvisor-osdesc-{prefix}-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("rvisor-osdesc-{prefix}-"))
+                .tempdir()
+                .unwrap();
+            Self(dir)
         }
         fn join(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            self.0.path().join(name)
         }
     }
 

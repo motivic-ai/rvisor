@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_warden_gpu::driver_layer::{
     CHECKPOINT_HELPER_BIN, DriverFileKind, DriverLayerArch, DriverLayerConfig, DriverLayerEntry,
@@ -11,30 +10,19 @@ use rvisor_warden_gpu::driver_layer::{
 use rvisor_warden_gpu::inventory::host_gpu_inventory;
 use rvisor_warden_gpu::passthrough::CapabilityMask;
 
-static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-gpu-driver-layer-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rvisor-gpu-driver-layer-{tag}-"))
+            .tempdir()
+            .expect("create temp dir");
+        Self(dir)
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

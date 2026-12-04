@@ -995,7 +995,6 @@ fn mig_partition_alloc_and_get_uuid_enforce_assigned_slice_and_cap_fds() {
 #[test]
 fn live_nvidia_step5_controls_on_hardware() {
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use real_rm::{MEM_BASE, MEM_LEN};
     use rvisor_warden_gpu::abi::structs::{
@@ -1009,8 +1008,6 @@ fn live_nvidia_step5_controls_on_hardware() {
     use rvisor_warden_gpuio::client::BrokerClient;
     use rvisor_warden_gpuio::server::{BrokerConfig, BrokerServer};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     let require = std::env::var("RVISOR_REQUIRE_NVIDIA").is_ok_and(|v| v == "1");
     if !Path::new("/dev/nvidiactl").exists() || !Path::new("/dev/nvidia0").exists() {
         assert!(
@@ -1020,18 +1017,11 @@ fn live_nvidia_step5_controls_on_hardware() {
         return;
     }
 
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!("rvisor-step5-live-{}-{id}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
-    struct DirGuard(std::path::PathBuf);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _guard = DirGuard(tmp.clone());
-
-    let sock = tmp.join("broker.sock");
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-step5-live-")
+        .tempdir()
+        .unwrap();
+    let sock = tmp.path().join("broker.sock");
     let mut cfg = BrokerConfig::new(&sock);
     cfg.allowed_prefixes = vec![
         "/dev/nvidiactl".into(),

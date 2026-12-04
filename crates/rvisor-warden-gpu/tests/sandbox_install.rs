@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -69,22 +69,19 @@ fn init_test_host() {
     });
 }
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{prefix}-"))
+            .tempdir()
+            .expect("create temp dir");
         Self(dir)
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -169,14 +166,14 @@ impl ScriptedBroker {
 
     fn with_uuid(card: Option<NvIoctlCardInfo>, uuid: [u8; 16], len: u32, status: u32) -> Self {
         let tmp = TempDir::new("rvisor-sandbox-install");
-        let dev_dir = tmp.0.join("dev");
+        let dev_dir = tmp.path().join("dev");
         fs::create_dir_all(&dev_dir).expect("create fake dev dir");
         let dev_dir = fs::canonicalize(&dev_dir).expect("resolve fake dev dir");
         for node in ["nvidiactl", "nvidia-uvm", &format!("nvidia{HOST_MINOR}")] {
             fs::write(dev_dir.join(node), b"").expect("create fake dev node");
         }
 
-        let socket_path = tmp.0.join("broker.sock");
+        let socket_path = tmp.path().join("broker.sock");
         let mut cfg = BrokerConfig::new(&socket_path);
         cfg.arena_base = next_arena_base();
         cfg.arena_size = 2 * 1024 * 1024;
@@ -773,7 +770,7 @@ struct MigScriptedBroker {
 impl MigScriptedBroker {
     fn start(script: MigScript) -> Self {
         let tmp = TempDir::new("rvisor-sandbox-mig-install");
-        let dev_dir = tmp.0.join("dev");
+        let dev_dir = tmp.path().join("dev");
         fs::create_dir_all(dev_dir.join("nvidia-caps")).expect("create fake dev dir");
         let dev_dir = fs::canonicalize(&dev_dir).expect("resolve fake dev dir");
         for node in ["nvidiactl", "nvidia-uvm", &format!("nvidia{HOST_MINOR}")] {
@@ -790,7 +787,7 @@ impl MigScriptedBroker {
             fs::write(&ci_cap_path, b"").expect("create fake ci cap node");
         }
 
-        let socket_path = tmp.0.join("broker.sock");
+        let socket_path = tmp.path().join("broker.sock");
         let mut cfg = BrokerConfig::new(&socket_path);
         cfg.arena_base = next_arena_base();
         cfg.arena_size = 2 * 1024 * 1024;
@@ -1151,7 +1148,7 @@ fn live_nvidia_card_identity_pass_and_wrong_uuid_refusal() {
     let minor = gpu.device.minor;
 
     let start_real_broker = |tmp: &TempDir, name: &str| {
-        let sock = tmp.0.join(name);
+        let sock = tmp.path().join(name);
         let mut cfg = BrokerConfig::new(&sock);
         cfg.arena_base = next_arena_base();
         cfg.arena_size = 2 * 1024 * 1024;

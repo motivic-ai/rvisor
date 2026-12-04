@@ -11,7 +11,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,27 +31,21 @@ use rvisor_warden_gpuio::checkpoint_caller::{
     MessageKind, Request, Response, ResponseBody, ResponseStatus,
 };
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static CALLEE_BIN: OnceLock<PathBuf> = OnceLock::new();
 
-struct UniqueTempDir {
-    path: PathBuf,
-}
+struct UniqueTempDir(tempfile::TempDir);
 
 impl UniqueTempDir {
     fn new(prefix: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rvisor-{prefix}-"))
+            .tempdir()
+            .expect("create unique temp dir");
+        Self(dir)
     }
-}
 
-impl Drop for UniqueTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -205,8 +198,8 @@ fn hex_uuid(u: GpuUuid) -> String {
 #[test]
 fn scripted_child_full_cycle_with_uuid_remap_and_state_checks() {
     let tmp = UniqueTempDir::new("remote-ckpt-cycle");
-    let sock = tmp.path.join("callee.sock");
-    let record = tmp.path.join("restore.log");
+    let sock = tmp.path().join("callee.sock");
+    let record = tmp.path().join("restore.log");
     let record_str = record.to_str().unwrap();
 
     let _child = spawn_scripted_callee(&sock, &["--record-file", record_str]);
@@ -294,7 +287,7 @@ fn scripted_child_full_cycle_with_uuid_remap_and_state_checks() {
 #[test]
 fn scripted_child_lock_timeout_and_out_of_order_calls() {
     let tmp = UniqueTempDir::new("remote-ckpt-errors");
-    let sock = tmp.path.join("callee.sock");
+    let sock = tmp.path().join("callee.sock");
 
     let _child = spawn_scripted_callee(&sock, &["--timeout-pid", "200"]);
     let stream = UnixStream::connect(&sock).expect("connect to callee socket");
@@ -366,7 +359,7 @@ fn scripted_child_lock_timeout_and_out_of_order_calls() {
 #[test]
 fn callee_exits_mid_call_returns_error_within_deadline_and_poisons() {
     let tmp = UniqueTempDir::new("remote-ckpt-crash");
-    let sock = tmp.path.join("callee.sock");
+    let sock = tmp.path().join("callee.sock");
 
     let _child = spawn_scripted_callee(&sock, &["--exit-on-op", "checkpoint"]);
     let stream = UnixStream::connect(&sock).expect("connect to callee socket");
@@ -630,8 +623,8 @@ fn seed_vram(proxy: &NvidiaProxy<MockNvidiaBroker>, client: u32, vram_bytes: u64
 fn snapshot_orchestrator_runs_over_remote_driver() {
     const MIB: u64 = 1024 * 1024;
     let tmp = UniqueTempDir::new("remote-ckpt-orch");
-    let sock = tmp.path.join("callee.sock");
-    let record = tmp.path.join("restore.log");
+    let sock = tmp.path().join("callee.sock");
+    let record = tmp.path().join("restore.log");
     let record_str = record.to_str().unwrap();
 
     let _child = spawn_scripted_callee(&sock, &["--record-file", record_str]);
@@ -1110,7 +1103,7 @@ fn live_real_callee_roundtrip() {
         .expect("RVISOR_CUDA_CHECKPOINT_PID must be a valid u32");
 
     let tmp = UniqueTempDir::new("remote-ckpt-live");
-    let sock = tmp.path.join("callee.sock");
+    let sock = tmp.path().join("callee.sock");
     let _child = spawn_callee(&sock, &[]);
     let mut rescue = LiveRescueGuard {
         sock: &sock,

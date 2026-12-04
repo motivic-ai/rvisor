@@ -143,7 +143,7 @@ fn subproc_gpuio_broker_helper() {
 }
 
 fn spawn_broker(dir: &TempDir, arena_base: u64) -> BrokerChild {
-    let socket = dir.0.join("gpuio.sock");
+    let socket = dir.path().join("gpuio.sock");
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args([
         "--exact",

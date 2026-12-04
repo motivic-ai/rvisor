@@ -1553,6 +1553,7 @@ dependencies = [
 name = "rvisor-warden-gpu"
 version = "0.1.0"
 dependencies = [
+ "rvisor-common",
  "rvisor-kernel-abi",
  "rvisor-kernel-core",
  "rvisor-kernel-frames",
@@ -1565,6 +1566,7 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-warden-gpuio",
  "sha2 0.11.2",
+ "tempfile",
 ]
 
 [[package]]

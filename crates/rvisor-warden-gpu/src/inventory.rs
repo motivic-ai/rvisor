@@ -676,19 +676,25 @@ pub fn parse_driver_version(text: &str) -> Option<String> {
 
 /// Parses `GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
 pub fn parse_gpu_uuid(text: &str) -> Option<GpuUuid> {
-    let hex: Vec<u8> = text
-        .strip_prefix("GPU-")?
-        .bytes()
-        .filter(|&b| b != b'-')
-        .collect();
-    if hex.len() != 32 {
+    let rest = text.strip_prefix("GPU-")?.as_bytes();
+    if rest.len() != 36
+        || rest[8] != b'-'
+        || rest[13] != b'-'
+        || rest[18] != b'-'
+        || rest[23] != b'-'
+    {
         return None;
     }
-    let mut bytes = [0u8; 16];
-    for (i, pair) in hex.chunks(2).enumerate() {
-        bytes[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(GpuUuid(bytes))
+    let mut hex = [0u8; 32];
+    hex[0..8].copy_from_slice(&rest[0..8]);
+    hex[8..12].copy_from_slice(&rest[9..13]);
+    hex[12..16].copy_from_slice(&rest[14..18]);
+    hex[16..20].copy_from_slice(&rest[19..23]);
+    hex[20..32].copy_from_slice(&rest[24..36]);
+    let hex_str = std::str::from_utf8(&hex).ok()?;
+    rvisor_common::hex::decode_array::<16>(hex_str)
+        .ok()
+        .map(GpuUuid)
 }
 
 fn parse_gpu_information(root: &Path, text: &str) -> io::Result<NvidiaGpu> {
@@ -714,155 +720,6 @@ fn parse_gpu_information(root: &Path, text: &str) -> io::Result<NvidiaGpu> {
     })
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    /// A fresh directory under the system's temporary one, removed on drop.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            loop {
-                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let dir = std::env::temp_dir()
-                    .join(format!("rvisor-inventory-unit-{}-{n}", std::process::id()));
-                match std::fs::create_dir(&dir) {
-                    Ok(()) => return Self(dir),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => panic!("create {}: {e}", dir.display()),
-                }
-            }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn inventory() -> (NvidiaHost, QueriedNvidiaGpu) {
-        let uuid = GpuUuid([7; 16]);
-        let query = QueriedNvidiaGpu {
-            minor_number: 3,
-            gpu_id: 0x300,
-            pci_domain: 0,
-            pci_bus: 3,
-            pci_slot: 0,
-            pci_function: 0,
-            vram_bytes: None,
-            uuid_ascii: Some(uuid.to_string()),
-            uuid_binary: Some(uuid.0),
-            mig_mode: None,
-        };
-        let device = DeviceNode {
-            path: "dev/nvidia3".into(),
-            major: NVIDIA_MAJOR,
-            minor: 3,
-            present: true,
-        };
-        let gpu = NvidiaGpu {
-            bus_location: query.bus_location(),
-            model: "test".into(),
-            uuid: Some(uuid),
-            pci_vendor_id: None,
-            pci_device_id: None,
-            pci_subsystem_vendor_id: None,
-            pci_subsystem_device_id: None,
-            vram_bytes: None,
-            rm_gpu_id: None,
-            excluded: false,
-            device,
-            caps: Vec::new(),
-            mig_slots: Vec::new(),
-        };
-        let host = NvidiaHost {
-            driver_details: BTreeMap::new(),
-            driver_version: "615.71.09".into(),
-            gpus: vec![gpu],
-            gpu_errors: Vec::new(),
-            control: DeviceNode {
-                path: "dev/nvidiactl".into(),
-                major: NVIDIA_MAJOR,
-                minor: NVIDIA_CTL_MINOR,
-                present: true,
-            },
-            uvm: None,
-            uvm_tools: None,
-            caps: Vec::new(),
-        };
-        (host, query)
-    }
-
-    #[test]
-    fn whole_card_slots_follow_driver_mig_mode() {
-        let (mut host, mut query) = inventory();
-        let whole = GpuSlotKey::whole_gpu(3, GpuUuid([7; 16]));
-        assert_eq!(host.assignable_slots(), [whole]);
-        for (mode, allowed) in [
-            (Some(MigMode::Enabled), false),
-            (Some(MigMode::EnablePending), false),
-            (Some(MigMode::DisablePending), false),
-            (Some(MigMode::Disabled), true),
-            (Some(MigMode::Unsupported), true),
-            (Some(MigMode::Unknown(99)), true),
-            (None, true),
-        ] {
-            query.mig_mode = mode;
-            assert_eq!(host.record_driver_details(vec![query.clone()]), 1);
-            let expected = if allowed { vec![whole] } else { vec![] };
-            assert_eq!(host.assignable_slots(), expected, "{mode:?}");
-        }
-    }
-
-    #[test]
-    fn driver_uuid_mismatch_skips_whole_card_and_slices() {
-        let (mut host, mut query) = inventory();
-        query.uuid_binary = Some([8; 16]);
-        host.record_driver_details(vec![query.clone()]);
-        assert!(host.assignable_slots().is_empty());
-
-        let cap = host.gpus[0].device.clone();
-        host.gpus[0].mig_slots.push(MigSlot {
-            gi_id: 1,
-            ci_id: 2,
-            gi_cap: cap.clone(),
-            ci_cap: cap,
-        });
-        query.uuid_binary = None;
-        query.uuid_ascii = Some(GpuUuid([8; 16]).to_string());
-        query.mig_mode = Some(MigMode::Enabled);
-        host.record_driver_details(vec![query.clone()]);
-        assert!(host.assignable_slots().is_empty());
-
-        query.uuid_ascii = Some(GpuUuid([7; 16]).to_string());
-        host.record_driver_details(vec![query]);
-        assert_eq!(
-            host.assignable_slots(),
-            [GpuSlotKey::mig_slice(3, GpuUuid([7; 16]), 1, 2)]
-        );
-    }
-
-    #[test]
-    fn a_refresh_replaces_the_driver_table_and_a_pci_conflict_vetoes_the_minor() {
-        let (mut host, mut query) = inventory();
-        let whole = GpuSlotKey::whole_gpu(3, GpuUuid([7; 16]));
-        query.mig_mode = Some(MigMode::Enabled);
-        assert_eq!(host.record_driver_details(vec![query.clone()]), 1);
-        assert!(host.assignable_slots().is_empty());
-        assert_eq!(host.record_driver_details(Vec::new()), 0);
-        assert_eq!(host.assignable_slots(), [whole]);
-
-        query.mig_mode = Some(MigMode::Disabled);
-        query.pci_bus = 4;
-        assert_eq!(host.record_driver_details(vec![query]), 0);
-        assert!(host.assignable_slots().is_empty());
-
-        let dir = TempDir::new();
-        host.control.path = dir.0.join("nvidiactl");
-        assert_eq!(host.populate_driver_details().unwrap(), 0);
-        assert!(host.assignable_slots().is_empty());
-    }
-}
+#[cfg(test)]
+#[path = "inventory_test.rs"]
+mod tests;

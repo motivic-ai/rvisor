@@ -6,9 +6,8 @@
 //! deadlock protection).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,26 +35,19 @@ use rvisor_warden_gpu::snapshot::{
     MockSandboxProcessControl, SandboxProcessControl, SnapshotConfig, SnapshotError, TaskInfo,
 };
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct UniqueTempDir {
-    path: PathBuf,
-}
+struct UniqueTempDir(tempfile::TempDir);
 
 impl UniqueTempDir {
     fn new(prefix: &str) -> Self {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rvisor-{prefix}-"))
+            .tempdir()
+            .expect("create unique temp dir");
+        Self(dir)
     }
-}
 
-impl Drop for UniqueTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -1274,7 +1266,7 @@ fn gpu_scrub_state_machine_persisted_clean_marks_restart_and_quarantine() {
     let inventory = [whole_gpu, mig_a, mig_b];
 
     // 1. Fresh worker startup without clean marks: ALL slots start Dirty and refuse assignment.
-    let store = FileCleanMarkStore::new(&tmp.path).unwrap();
+    let store = FileCleanMarkStore::new(tmp.path()).unwrap();
     let mut mgr = GpuScrubManager::new(inventory, boot_1, store);
     for slot in &inventory {
         assert_eq!(
@@ -1406,7 +1398,7 @@ fn gpu_scrub_state_machine_persisted_clean_marks_restart_and_quarantine() {
     assert!(st.is_faulted());
 
     // 7. Corrupted clean mark on disk OR host reboot (boot_2) forces Dirty on startup!
-    let mig_b_file = tmp.path.join(mig_b.stable_filename());
+    let mig_b_file = tmp.path().join(mig_b.stable_filename());
     assert!(mig_b_file.is_file());
     fs::write(&mig_b_file, "corrupted-half-written-file").unwrap();
     let store = mgr.into_store();
@@ -1739,7 +1731,7 @@ fn scrub_health_report_quarantines_failed_canary_ecc_u64_max_gen_and_store_io_er
     let boot = "boot-regress";
 
     // 1. On-disk clean mark with generation == u64::MAX is rejected cleanly (starts Dirty, no overflow!).
-    let mark_path = tmp.path.join(slot.stable_filename());
+    let mark_path = tmp.path().join(slot.stable_filename());
     fs::write(
         &mark_path,
         format!(
@@ -1748,7 +1740,7 @@ fn scrub_health_report_quarantines_failed_canary_ecc_u64_max_gen_and_store_io_er
         ),
     )
     .unwrap();
-    let store = FileCleanMarkStore::new(&tmp.path).unwrap();
+    let store = FileCleanMarkStore::new(tmp.path()).unwrap();
     let mut mgr = GpuScrubManager::new([slot], boot, store);
     assert!(mgr.state(&slot).unwrap().is_dirty());
 

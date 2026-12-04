@@ -4,8 +4,7 @@
 //! 580.105.08 `nv-procfs.c` / `nv-caps.c` `seq_printf` calls) and, where present, the live host.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
 use rvisor_protocol::{
     GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest, MAX_GPU_CLASS_STRING_LEN,
@@ -20,30 +19,26 @@ use rvisor_warden_gpu::scrub::GpuSlotKey;
 #[cfg(target_os = "linux")]
 use rvisor_warden_gpuio::nv_query::{MigMode, QueriedNvidiaGpu};
 
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-struct Fixture(PathBuf);
+struct Fixture(tempfile::TempDir);
 
 impl Fixture {
     fn new() -> Self {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rvisor-gpu-inventory-{}-{n}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        let dir = tempfile::Builder::new()
+            .prefix("rvisor-gpu-inventory-")
+            .tempdir()
+            .unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 
     fn file(&self, rel: &str, text: &str) -> &Self {
-        let path = self.0.join(rel);
+        let path = self.0.path().join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
         self
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -133,7 +128,7 @@ fn dev(root: &Path, rel: &str, major: u32, minor: u32, present: bool) -> DeviceN
 #[test]
 fn parses_two_gpu_mig_host() {
     let fx = two_gpu_host();
-    let root = &fx.0;
+    let root = fx.path();
     let inv = host_gpu_inventory(root).unwrap();
     let nv = inv.nvidia.expect("nvidia host");
     assert_eq!(nv.driver_version, "580.105.08");
@@ -200,7 +195,7 @@ fn parses_two_gpu_mig_host() {
 #[test]
 fn broker_nodes_cover_slot_devices_only() {
     let fx = two_gpu_host();
-    let nv = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    let nv = host_gpu_inventory(fx.path()).unwrap().nvidia.unwrap();
     let uuid0 = parse_gpu_uuid(UUID0).unwrap();
     let uuid1 = parse_gpu_uuid(UUID1).unwrap();
 
@@ -230,7 +225,7 @@ fn broker_nodes_cover_slot_devices_only() {
 #[test]
 fn empty_root_has_no_gpus() {
     let fx = Fixture::new();
-    assert_eq!(host_gpu_inventory(&fx.0).unwrap(), Default::default());
+    assert_eq!(host_gpu_inventory(fx.path()).unwrap(), Default::default());
 }
 
 #[test]
@@ -239,8 +234,8 @@ fn unreadable_gpus_are_recorded_not_fatal() {
     let nv = "proc/driver/nvidia/gpus";
     fx.file(&format!("{nv}/0000:5e:00.0/information"), "")
         .file(&format!("{nv}/0000:86:00.0/information"), "Model: \t\t X\n");
-    fs::create_dir_all(fx.0.join(format!("{nv}/0000:af:00.0"))).unwrap();
-    let inv = host_gpu_inventory(&fx.0).unwrap();
+    fs::create_dir_all(fx.path().join(format!("{nv}/0000:af:00.0"))).unwrap();
+    let inv = host_gpu_inventory(fx.path()).unwrap();
     let nv = inv.nvidia.unwrap();
     assert_eq!(nv.gpus.len(), 2);
     let bad: Vec<_> = nv
@@ -259,7 +254,7 @@ fn excluded_gpu_is_not_assignable() {
         "proc/driver/nvidia/gpus/0000:3b:00.0/information",
         &information("NVIDIA A100 80GB PCIe", UUID1, "0000:3b:00.0", 1, "Yes"),
     );
-    let nv = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    let nv = host_gpu_inventory(fx.path()).unwrap().nvidia.unwrap();
     assert!(nv.gpus[1].excluded);
     let slot = GpuSlotKey::whole_gpu(1, parse_gpu_uuid(UUID1).unwrap());
     assert!(nv.broker_nodes(&[slot]).is_err());
@@ -318,7 +313,7 @@ fn pci_ids(fx: &Fixture, bus: &str, device: &str) {
 }
 
 fn refusal(fx: &Fixture, slots: &[GpuSlotDetail]) -> String {
-    let inv = host_gpu_inventory(&fx.0).unwrap();
+    let inv = host_gpu_inventory(fx.path()).unwrap();
     inv.slot_classes(slots).unwrap_err().to_string()
 }
 
@@ -334,7 +329,7 @@ fn slot_classes_group_whole_cards_and_mig_slices() {
     )
     .file(&format!("{nv}/capabilities/gpu0/mig/gi2/access"), &cap(21))
     .file(&format!("{nv}/capabilities/gpu0/mig/gi5/access"), &cap(48));
-    let inv = host_gpu_inventory(&fx.0).unwrap();
+    let inv = host_gpu_inventory(fx.path()).unwrap();
     assert_eq!(inv.nvidia.as_ref().unwrap().gpus[0].mig_gi_ids(), [1, 2, 5]);
 
     // No slot is inferred: procfs shows a MIG-mode card with no GPU instance exactly as it
@@ -421,7 +416,7 @@ fn slot_classes_refuse_a_slot_the_host_cannot_back() {
     let mut profiled = whole(1, 81_920);
     profiled.mig_profile = "1g.10gb".into();
     assert!(refusal(&fx, &[profiled]).contains("profile on a whole card"));
-    let inv = host_gpu_inventory(&fx.0).unwrap();
+    let inv = host_gpu_inventory(fx.path()).unwrap();
     assert_eq!(
         inv.slot_classes(&[whole(1, 81_920), slice]).unwrap().len(),
         2
@@ -435,7 +430,7 @@ fn slot_classes_refuse_a_slot_the_host_cannot_back() {
     let dxg_only = Fixture::new();
     dxg_only.file("proc/misc", "258 dxg\n");
     assert!(refusal(&dxg_only, &[whole(0, 1)]).contains("no NVIDIA driver"));
-    let inv = host_gpu_inventory(&dxg_only.0).unwrap();
+    let inv = host_gpu_inventory(dxg_only.path()).unwrap();
     assert!(inv.dxg.is_some());
     assert!(inv.slot_classes(&[]).unwrap().is_empty());
 }
@@ -453,7 +448,7 @@ fn slot_classes_refuse_more_classes_than_a_join_carries() {
             gi_detail(0, gi, &format!("profile-{i}"), 1)
         })
         .collect();
-    let inv = host_gpu_inventory(&fx.0).unwrap();
+    let inv = host_gpu_inventory(fx.path()).unwrap();
     let most = inv.slot_classes(&slices[..MAX_GPU_SLOT_CLASSES]).unwrap();
     assert_eq!(most.len(), MAX_GPU_SLOT_CLASSES);
     join_round_trip(most);
@@ -561,7 +556,7 @@ fn mig_slots_assignable_slots_and_broker_nodes() {
         .file("dev/nvidia1", "")
         .file("dev/nvidia-uvm", "");
 
-    let host = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    let host = host_gpu_inventory(fx.path()).unwrap().nvidia.unwrap();
     let g0 = &host.gpus[0];
     let mig_ids: Vec<(u32, u32, u32, u32)> = g0
         .mig_slots
@@ -624,7 +619,7 @@ fn populate_driver_details_missing_dev_returns_zero() {
             &information("NVIDIA H100 80GB HBM3", UUID0, "0000:18:00.0", 0, "No"),
         );
 
-    let mut host = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    let mut host = host_gpu_inventory(fx.path()).unwrap().nvidia.unwrap();
     assert_eq!(host.populate_driver_details().unwrap(), 0);
     assert_eq!(host.gpus[0].rm_gpu_id, None);
     assert_eq!(host.gpus[0].vram_bytes, None);
@@ -643,7 +638,7 @@ fn populate_driver_details_with_takes_the_callers_query() {
         )
         .file("dev/nvidiactl", "")
         .file("dev/nvidia0", "");
-    let mut host = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    let mut host = host_gpu_inventory(fx.path()).unwrap().nvidia.unwrap();
     let whole = host.assignable_slots();
     assert_eq!(
         whole,
@@ -668,7 +663,7 @@ fn populate_driver_details_with_takes_the_callers_query() {
         Ok(vec![card.clone()])
     });
     assert_eq!(matched.unwrap(), 1);
-    assert_eq!(asked, Some(fx.0.join("dev")));
+    assert_eq!(asked, Some(fx.path().join("dev")));
     assert_eq!(host.gpus[0].rm_gpu_id, Some(0x1800));
     assert_eq!(host.gpus[0].vram_bytes, Some(80 << 30));
     assert_eq!(host.assignable_slots(), whole);
@@ -757,7 +752,7 @@ fn mig_incomplete_caps_zero_padded_ids_and_missing_uuid_fail_closed() {
              Excluded: \t No\n",
         );
 
-    let host = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    let host = host_gpu_inventory(fx.path()).unwrap().nvidia.unwrap();
     assert_eq!(host.gpus.len(), 4);
     assert!(host.gpus[0].has_mig_instance_caps());
     assert!(host.gpus[0].mig_slots.is_empty());

@@ -19,17 +19,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_protocol::JobId;
 
 use crate::nvidia::GpuUuid;
 
 const CLEAN_MARK_HEADER: &str = "rvisor-gpu-clean-mark-v1";
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Unique identifier for a schedulable whole GPU or MIG compute slice on a worker.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -63,11 +60,7 @@ impl GpuSlotKey {
 
     /// Deterministic filename-safe key used by [`FileCleanMarkStore`].
     pub fn stable_filename(&self) -> String {
-        use std::fmt::Write as _;
-        let mut hex = String::with_capacity(32);
-        for b in self.uuid.as_bytes() {
-            let _ = write!(&mut hex, "{b:02x}");
-        }
+        let hex = rvisor_common::hex::encode_lower(self.uuid.as_bytes());
         match (self.mig_gi_id, self.mig_ci_id) {
             (Some(gi), Some(ci)) => format!("gpu-{}-{hex}-gi{gi}-ci{ci}.clean", self.host_minor),
             _ => format!("gpu-{}-{hex}.clean", self.host_minor),
@@ -350,46 +343,14 @@ impl CleanMarkStore for FileCleanMarkStore {
         boot_id: &str,
         generation: u64,
     ) -> Result<(), CleanMarkStoreError> {
+        fs::create_dir_all(&self.dir).map_err(|e| {
+            CleanMarkStoreError::new(format!("failed to create {}: {e}", self.dir.display()))
+        })?;
         let final_path = self.mark_path(slot);
-        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self.dir.join(format!(
-            ".{}.tmp.{}.{}",
-            slot.stable_filename(),
-            std::process::id(),
-            seq
-        ));
-
         let payload = format!("{CLEAN_MARK_HEADER}\nboot_id={boot_id}\ngeneration={generation}\n");
-        let mut file = File::create(&tmp_path).map_err(|e| {
-            CleanMarkStoreError::new(format!("create {} failed: {e}", tmp_path.display()))
-        })?;
-        if let Err(e) = file.write_all(payload.as_bytes()) {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(CleanMarkStoreError::new(format!(
-                "write {} failed: {e}",
-                tmp_path.display()
-            )));
-        }
-        if let Err(e) = file.sync_all() {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(CleanMarkStoreError::new(format!(
-                "sync {} failed: {e}",
-                tmp_path.display()
-            )));
-        }
-        drop(file);
-
-        fs::rename(&tmp_path, &final_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            CleanMarkStoreError::new(format!(
-                "rename {} -> {} failed: {e}",
-                tmp_path.display(),
-                final_path.display()
-            ))
-        })?;
-        Ok(())
+        rvisor_common::fs::atomic_write_file(&final_path, payload.as_bytes()).map_err(|e| {
+            CleanMarkStoreError::new(format!("atomic write {} failed: {e}", final_path.display()))
+        })
     }
 
     fn remove_clean_mark(&mut self, slot: &GpuSlotKey) -> Result<(), CleanMarkStoreError> {

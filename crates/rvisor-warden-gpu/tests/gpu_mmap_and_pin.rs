@@ -104,7 +104,7 @@ impl Driver {
 
     /// The backing file of broker descriptor `fd` (kept here after close for reading back).
     fn backing(&self, fd: u32) -> File {
-        File::open(self.dir.0.join(fd.to_string())).unwrap()
+        File::open(self.dir.path().join(fd.to_string())).unwrap()
     }
 }
 
@@ -127,7 +127,7 @@ impl BrokerTransport for Driver {
             .read(true)
             .write(true)
             .create_new(true)
-            .open(self.dir.0.join(fd.to_string()))
+            .open(self.dir.path().join(fd.to_string()))
             .unwrap();
         file.set_len(BACKING_LEN).unwrap();
         self.open.lock().unwrap().insert(fd, file);
