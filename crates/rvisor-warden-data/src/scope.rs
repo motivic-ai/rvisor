@@ -14,15 +14,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mio::net::UnixStream;
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_lease::FencingToken;
+use rvisor_protocol::FencingToken;
 
 use super::guardian::{DEFAULT_SAFETY_MARGIN, HeldLeaseRecord, LeaseGuardian, LeaseKind};
 
-/// Fixed `RVDT` v2 frame header size in bytes.
-const FRAME_HEADER_LEN: usize = 24;
-const DATA_FRAME_MAGIC: [u8; 4] = *b"RVDT";
-const DATA_PROTO_VERSION: u16 = 2;
-const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
+use rvisor_protocol::wire::rvdt::{
+    DATA_FRAME_MAGIC, DATA_PROTO_VERSION, FLAG_CANCEL, FLAG_RESPONSE, FLAG_STREAM_END,
+    FRAME_HEADER_LEN, KNOWN_FLAGS_MASK, MAX_DATA_FRAME_LEN, OP_CANCEL_STREAM, OP_CLOSE_SESSION,
+    OP_CREATE_OR_OPEN, OP_HEARTBEAT_SESSION, OP_HELLO, OP_LOCK_ACQUIRE, OP_LOCK_RELEASE,
+    OP_LOCK_RENEW, OP_OPEN_SESSION, OP_PING, STATUS_INVALID_ARGUMENT, STATUS_INVALID_FRAME,
+    STATUS_OK, STATUS_UNAUTHORIZED,
+};
+
 /// Maximum `CreateOrOpenObject` payload buffered for inspection.
 const MAX_CREATE_PAYLOAD: usize = 64 * 1024;
 /// Maximum `LockAcquire` / `LockRelease` / `LockRenew` payload buffered when a guardian is attached.
@@ -47,28 +50,6 @@ const MAX_TRACKED_IDS: usize = 65_536;
 const MAX_PENDING_CAPTURES: usize = 1024;
 /// Maximum queued local error replies per connection before backpressure (`EAGAIN`).
 const MAX_LOCAL_REPLY_BYTES: usize = 64 * 1024;
-
-const FLAG_RESPONSE: u16 = 0x0001;
-const FLAG_STREAM_END: u16 = 0x0008;
-const FLAG_CANCEL: u16 = 0x0010;
-const KNOWN_FLAGS_MASK: u16 = 0x001F;
-
-const STATUS_OK: u16 = 0;
-const STATUS_INVALID_FRAME: u16 = 1;
-const STATUS_INVALID_ARGUMENT: u16 = 2;
-const STATUS_UNAUTHORIZED: u16 = 12;
-
-const OP_HELLO: u16 = 0x0001;
-const OP_PING: u16 = 0x0002;
-const OP_OPEN_SESSION: u16 = 0x0003;
-const OP_HEARTBEAT_SESSION: u16 = 0x0004;
-const OP_CLOSE_SESSION: u16 = 0x0005;
-const OP_CREATE_OR_OPEN: u16 = 0x0006;
-const OP_CANCEL_STREAM: u16 = 0x0009;
-
-const OP_LOCK_ACQUIRE: u16 = 0x0501;
-const OP_LOCK_RELEASE: u16 = 0x0502;
-const OP_LOCK_RENEW: u16 = 0x0503;
 
 const OBJECT_KIND_LOCK: u8 = 5;
 const OBJECT_KIND_RLOCK: u8 = 6;

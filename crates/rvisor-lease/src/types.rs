@@ -7,38 +7,7 @@ use rvisor_protocol::{LeaderTerm, WireError};
 /// Maximum permitted UTF-8 byte length for a resource name or holder identifier (64 KiB).
 pub const MAX_KEY_LEN: usize = 64 * 1024;
 
-/// Monotonically increasing fencing token issued on each new lease/lock grant for a resource.
-///
-/// `FencingToken(0)` is the sentinel value indicating no grant has ever been issued; valid grants
-/// start at `FencingToken(1)` and strictly increase per resource across expiry, revocation,
-/// release, and leader changes.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-#[repr(transparent)]
-pub struct FencingToken(pub u64);
-
-impl FencingToken {
-    /// Sentinel zero token (never granted to any holder).
-    pub const ZERO: Self = Self(0);
-
-    /// Raw numeric token value.
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    /// Return the next strictly greater token, or `None` on `u64::MAX` overflow.
-    pub const fn checked_next(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-}
-
-impl fmt::Display for FencingToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FencingToken({})", self.0)
-    }
-}
+pub use rvisor_protocol::FencingToken;
 
 /// Lease / lock concurrency mode.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]

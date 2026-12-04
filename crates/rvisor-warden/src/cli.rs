@@ -20,8 +20,7 @@ use std::path::PathBuf;
 
 use rvisor_blob::VolumeMountSpec;
 use rvisor_protocol::{
-    BlobId, JobId, MAX_EXEC_TIMEOUT_MS, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION,
+    BlobId, JobId, MAX_EXEC_TIMEOUT_MS, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
 };
 use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
 use rvisor_warden_data::{DataScope, MAX_NAME_LEN};
@@ -965,9 +964,7 @@ pub fn version_text() -> String {
 
 /// Wire protocol version line printed for `--wire-version`.
 pub fn wire_version_text() -> String {
-    format!(
-        "protocol={PROTOCOL_VERSION} min_protocol={MIN_SUPPORTED_PROTOCOL_VERSION} record={RECORD_VERSION}"
-    )
+    format!("protocol={PROTOCOL_VERSION} min_protocol={PROTOCOL_VERSION} record={RECORD_VERSION}")
 }
 
 #[cfg(test)]

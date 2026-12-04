@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io;
 
-use rvisor_lease::{FencingToken, WireError};
+use rvisor_protocol::{FencingToken, WireError};
 use rvisor_ring::RingError;
 
 use super::proto::{

@@ -37,12 +37,12 @@ mod bench {
         BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_FILL_UNIT, ExtentTree,
         LeafManifest, LocalDirStore, hex_encode,
     };
-    use rvisor_guest::agent::Client;
     use rvisor_image::{
         CorpusManifest, CorpusSpec, DEFAULT_CORPUS_SEED, ImageReader, IngestOptions,
         RootDiskOptions, RootDiskWriter, build_root_disk, build_root_lower, build_root_upper,
         ingest_rootfs_tar, min_root_disk_size, root_disk_tools,
     };
+    use rvisor_protocol::vivid_agent::Client;
     use rvisor_protocol::{JobId, PlacementEpoch, WardenExec, WardenExecResult};
     use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
     use rvisor_vivid::x86_64::{

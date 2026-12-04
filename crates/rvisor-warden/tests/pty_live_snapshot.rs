@@ -215,7 +215,7 @@ impl Warden {
     fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
         let frame = match msg {
             WardenControlMessage::ConsoleResize { .. } => msg
-                .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, corr)
+                .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
                 .unwrap(),
             _ => msg.encode_frame(corr).unwrap(),
         };

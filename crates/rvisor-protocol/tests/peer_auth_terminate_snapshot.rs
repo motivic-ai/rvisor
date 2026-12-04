@@ -2,9 +2,9 @@
 
 use rvisor_protocol::peer_auth::{PEER_AUTH_DOMAIN, PEER_AUTH_LEN};
 use rvisor_protocol::{
-    AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, DEFAULT_FRAME_VERSION, JobId,
-    LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, SnapshotMode, SnapshotParts,
-    SnapshotRequest, TerminateRequest, WireError, WorkerMessage,
+    AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, JobId, LeaderTerm, LeaseTerm,
+    PROTOCOL_VERSION, PlacementEpoch, SnapshotMode, SnapshotParts, SnapshotRequest,
+    TerminateRequest, WireError, WorkerMessage,
 };
 
 fn sample_terminate() -> TerminateRequest {
@@ -43,7 +43,7 @@ fn authenticated_terminate_roundtrip_and_strict_length() {
         );
     }
 
-    for version in [DEFAULT_FRAME_VERSION, PROTOCOL_VERSION] {
+    for version in [PROTOCOL_VERSION, PROTOCOL_VERSION] {
         let frame = msg.encode_frame_with_version(version, 42).unwrap();
         assert_eq!(&frame[frame.len() - PEER_AUTH_LEN..], &auth);
         let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
@@ -80,7 +80,7 @@ fn authenticated_snapshot_roundtrip_version_gate_and_strict_length() {
         );
     }
 
-    for version in [DEFAULT_FRAME_VERSION, PROTOCOL_VERSION] {
+    for version in [PROTOCOL_VERSION, PROTOCOL_VERSION] {
         let frame = msg.encode_frame_with_version(version, 99).unwrap();
         assert_eq!(&frame[frame.len() - PEER_AUTH_LEN..], &auth);
         let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();

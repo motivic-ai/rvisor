@@ -35,10 +35,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, SnapshotMode, SnapshotParts as ProtoParts, SpawnMode,
-    WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest,
-    WardenTerminate,
+    Attempt, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
+    SnapshotMode, SnapshotParts as ProtoParts, SpawnMode, WardenControlMessage, WardenSnapshot,
+    WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
 };
 
 use crate::drain::{
@@ -1543,7 +1542,7 @@ impl CpuControlWardenSession {
         };
         session.send(
             &WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
             0,

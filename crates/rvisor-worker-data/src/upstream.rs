@@ -36,31 +36,32 @@ use crate::daemon::UpstreamDataRelay;
 use crate::error::WorkerDataError;
 
 /// `RVDT` v2 wire magic bytes.
-pub const RVDT_MAGIC: [u8; 4] = *b"RVDT";
+pub const RVDT_MAGIC: [u8; 4] = rvisor_protocol::wire::rvdt::DATA_FRAME_MAGIC;
 
 /// `RVDT` v2 wire protocol version.
-pub const RVDT_VERSION: u16 = 2;
+pub const RVDT_VERSION: u16 = rvisor_protocol::wire::rvdt::DATA_PROTO_VERSION;
 
 /// Fixed `RVDT` v2 frame header size in bytes.
-pub const RVDT_HEADER_LEN: usize = 24;
+pub const RVDT_HEADER_LEN: usize = rvisor_protocol::wire::rvdt::FRAME_HEADER_LEN;
 
 /// Maximum permitted `RVDT` v2 frame payload length (16 MiB), checked before allocation.
-pub const MAX_RVDT_FRAME_LEN: usize = 16 * 1024 * 1024;
+pub const MAX_RVDT_FRAME_LEN: usize = rvisor_protocol::wire::rvdt::MAX_DATA_FRAME_LEN as usize;
 
 /// `RVDT` header flag indicating a response frame (`0` = request, `1` = response).
-pub const RVDT_FLAG_RESPONSE: u16 = 0x0001;
-const RVDT_FLAG_STREAM_END: u16 = 0x0008;
-const RVDT_KNOWN_FLAGS: u16 = 0x001f;
-const RVDT_STATUS_FENCING_TOKEN_STALE: u16 = 21;
+pub const RVDT_FLAG_RESPONSE: u16 = rvisor_protocol::wire::rvdt::FLAG_RESPONSE;
+const RVDT_FLAG_STREAM_END: u16 = rvisor_protocol::wire::rvdt::FLAG_STREAM_END;
+const RVDT_KNOWN_FLAGS: u16 = rvisor_protocol::wire::rvdt::KNOWN_FLAGS_MASK;
+const RVDT_STATUS_FENCING_TOKEN_STALE: u16 =
+    rvisor_protocol::wire::rvdt::STATUS_FENCING_TOKEN_STALE;
 
 /// `RVDT` status code `NotLeader` (payload: `leader_addr: str, msg: str`; request not applied).
-pub const RVDT_STATUS_NOT_LEADER: u16 = 18;
+pub const RVDT_STATUS_NOT_LEADER: u16 = rvisor_protocol::wire::rvdt::STATUS_NOT_LEADER;
 
 /// `RVDT` status code `Draining` (payload: `msg: str`; request not applied).
-pub const RVDT_STATUS_DRAINING: u16 = 20;
+pub const RVDT_STATUS_DRAINING: u16 = rvisor_protocol::wire::rvdt::STATUS_DRAINING;
 
 /// `RVDT` opcode `Ping`, which the unsolicited drain notice carries with stream id `0`.
-const RVDT_OPCODE_PING: u16 = 0x0002;
+const RVDT_OPCODE_PING: u16 = rvisor_protocol::wire::rvdt::OP_PING;
 
 /// Default per-request socket read/write timeout.
 pub const DEFAULT_UPSTREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);

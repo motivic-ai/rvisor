@@ -116,7 +116,7 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
         &mut client,
         70,
         &WardenControlMessage::Hello {
-            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     )
@@ -1341,7 +1341,7 @@ fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() 
 
     let send_v3_resize = |conn: &mut UnixStream, corr_id: u64, rows: u16, cols: u16| {
         let frame = WardenControlMessage::ConsoleResize { rows, cols }
-            .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, corr_id)
+            .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr_id)
             .unwrap();
         conn.write_all(&frame).unwrap();
     };
@@ -1416,7 +1416,7 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
         &mut worker_a,
         1,
         &WardenControlMessage::Hello {
-            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     )
@@ -1460,7 +1460,7 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
         &mut worker_b,
         10,
         &WardenControlMessage::Hello {
-            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     )
@@ -2392,7 +2392,7 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
         &mut stalled,
         10,
         &WardenControlMessage::Hello {
-            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     )

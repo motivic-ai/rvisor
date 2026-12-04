@@ -10,7 +10,6 @@
 //! and is counted for the guest's programs, and after it a command the host before it started
 //! runs on and answers nobody. [`Client`] is the host's end of all of it.
 
-mod client;
 mod exec;
 mod lifecycle;
 
@@ -25,14 +24,14 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_protocol::{
-    BINARY_VERSION_TAG, DEFAULT_FRAME_VERSION, FRAME_MAGIC, FrameHeader, LifecycleEvent,
-    MAX_EXEC_OUTPUT_BYTES, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WardenControlMessage as Msg,
-    WardenExecResult, WireError, negotiate_protocol_version,
+    BINARY_VERSION_TAG, FRAME_MAGIC, FrameHeader, LifecycleEvent, MAX_EXEC_OUTPUT_BYTES,
+    MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WardenControlMessage as Msg, WardenExecResult,
+    WireError, negotiate_protocol_version,
 };
 
-pub use client::{AgentInfo, Client, ClientError};
 use exec::ActiveExecs;
 pub use lifecycle::{Guest, LinuxGuest};
+pub use rvisor_protocol::vivid_agent::{AgentInfo, Client, ClientError};
 
 /// Default limit on concurrently executing commands; mirrors `crates/rvisor-worker/src/worker/exec.rs`.
 pub const DEFAULT_MAX_CONCURRENT_EXECS: usize = 8;
@@ -520,7 +519,7 @@ impl<W: Write> FrameWriter<W> {
 
     fn send_error(&self, corr_id: u64, code: i32, message: String) -> Result<(), AgentError> {
         let err = Msg::Error { code, message };
-        self.send(DEFAULT_FRAME_VERSION, corr_id, &err)
+        self.send(PROTOCOL_VERSION, corr_id, &err)
     }
 
     fn send_busy(&self, ver: u16, corr_id: u64, msg: &str) -> Result<(), AgentError> {

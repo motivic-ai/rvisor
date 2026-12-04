@@ -6299,7 +6299,9 @@ impl<K: Copy + Eq, V> ShardedMap<K, V> {
 // ---------------------------------------------------------------------------
 
 /// Magic header for [`LiveStubExportV1`] binary serialization.
-pub const LIVE_STUB_EXPORT_MAGIC: [u8; 4] = *b"RVLS";
+// Mirrors `rvisor_protocol::magic::LIVE_STUB_EXPORT_MAGIC` (`"RVSE"`); kernel-platform does not
+// depend on `rvisor-protocol` (Rule 1).
+pub const LIVE_STUB_EXPORT_MAGIC: [u8; 4] = *b"RVSE";
 /// Current wire format version for [`LiveStubExportV1`].
 pub const LIVE_STUB_EXPORT_VERSION: u16 = 1;
 /// Architecture tag for Linux arm64 (`aarch64`) in [`LiveStubExportV1`].

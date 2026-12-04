@@ -1944,7 +1944,7 @@ fn a_raise_waits_for_an_old_writers_wal_handoff() {
         vec![rvisor_protocol::DataGrantEntry::new(
             oid,
             ObjectKind::Counter as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT1,
+            rvisor_protocol::DATA_GRANT_OP_WRITE,
         )],
     );
     let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
@@ -2012,7 +2012,7 @@ fn review_raise_waits_for_serial_counter_set() {
         vec![rvisor_protocol::DataGrantEntry::new(
             oid,
             ObjectKind::Counter as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT1,
+            rvisor_protocol::DATA_GRANT_OP_WRITE,
         )],
     );
     let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
@@ -2185,7 +2185,7 @@ fn review_ambiguous_raise_same_term() {
         vec![rvisor_protocol::DataGrantEntry::new(
             oid,
             ObjectKind::Counter as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT1,
+            rvisor_protocol::DATA_GRANT_OP_WRITE,
         )],
     );
     let old = svc.verify_grant(&signed(1), HOLDER).unwrap();
@@ -2325,7 +2325,7 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
         vec![rvisor_protocol::DataGrantEntry::new(
             oid,
             ObjectKind::Counter as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT1,
+            rvisor_protocol::DATA_GRANT_OP_WRITE,
         )],
     );
     let old = svc.verify_grant(&signed(1), HOLDER).unwrap();
@@ -2610,7 +2610,7 @@ fn three_voter_aba_leadership_rejects_paused_old_write() {
         vec![rvisor_protocol::DataGrantEntry::new(
             oid,
             ObjectKind::Counter as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT0 | rvisor_protocol::DATA_GRANT_OP_BIT1,
+            rvisor_protocol::DATA_GRANT_OP_READ | rvisor_protocol::DATA_GRANT_OP_WRITE,
         )],
     );
 
@@ -3381,7 +3381,7 @@ fn counter_grant_entry(oid: u64) -> Vec<rvisor_protocol::DataGrantEntry> {
     vec![rvisor_protocol::DataGrantEntry::new(
         oid,
         ObjectKind::Counter as u8,
-        rvisor_protocol::DATA_GRANT_OP_BIT0 | rvisor_protocol::DATA_GRANT_OP_BIT1,
+        rvisor_protocol::DATA_GRANT_OP_READ | rvisor_protocol::DATA_GRANT_OP_WRITE,
     )]
 }
 
@@ -3630,8 +3630,8 @@ fn the_new_placements_first_read_waits_for_a_delete_the_local_log_committed_befo
         vec![rvisor_protocol::DataGrantEntry::new(
             oid,
             ObjectKind::Counter as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT0
-                | rvisor_protocol::DATA_GRANT_OP_BIT1
+            rvisor_protocol::DATA_GRANT_OP_READ
+                | rvisor_protocol::DATA_GRANT_OP_WRITE
                 | rvisor_protocol::DATA_GRANT_OP_DELETE,
         )],
     );
@@ -3688,8 +3688,8 @@ fn the_new_placements_first_read_waits_for_a_delete_the_leader_committed_before_
         vec![rvisor_protocol::DataGrantEntry::new(
             oid,
             ObjectKind::Counter as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT0
-                | rvisor_protocol::DATA_GRANT_OP_BIT1
+            rvisor_protocol::DATA_GRANT_OP_READ
+                | rvisor_protocol::DATA_GRANT_OP_WRITE
                 | rvisor_protocol::DATA_GRANT_OP_DELETE,
         )],
     );
@@ -3783,12 +3783,12 @@ fn the_new_placements_first_read_waits_for_a_session_close_the_leader_committed_
         rvisor_protocol::DataGrantEntry::new(
             lock_oid,
             ObjectKind::Lock as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT0 | rvisor_protocol::DATA_GRANT_OP_BIT1,
+            rvisor_protocol::DATA_GRANT_OP_READ | rvisor_protocol::DATA_GRANT_OP_WRITE,
         ),
         rvisor_protocol::DataGrantEntry::new(
             eph_oid,
             ObjectKind::Counter as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT0 | rvisor_protocol::DATA_GRANT_OP_BIT1,
+            rvisor_protocol::DATA_GRANT_OP_READ | rvisor_protocol::DATA_GRANT_OP_WRITE,
         ),
     ];
     grant_entries.sort_by_key(|e| (e.object_id, e.kind));

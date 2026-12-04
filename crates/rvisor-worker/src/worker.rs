@@ -23,16 +23,15 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream, SvidRoleKind};
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CONSOLE_PROTOCOL_VERSION, CancelRequest,
-    CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
-    ConsoleReadResponse, ConsoleStatus, DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse,
-    ExitReason, ExitRecord, ExitReport, HashAlgorithm, HostProbe, JobId, JobLimits, JobRuntime,
-    JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
-    ReadyOutcome, RefusalReason, RequestId, SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode,
-    SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnReadyEvent, SpawnSource, TenantId, TerminateRequest, TerminateResponse,
-    TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
+    AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelResponse,
+    CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
+    ConsoleReadResponse, ConsoleStatus, DrainRequest, DrainResponse, ExitReason, ExitRecord,
+    ExitReport, HashAlgorithm, HostProbe, JobId, JobLimits, JobRuntime, JoinRequest, LeaderTerm,
+    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
+    PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem,
+    SpawnReadyEvent, SpawnSource, TenantId, TerminateRequest, TerminateResponse, TerminateStatus,
+    WorkerId, WorkerMessage, is_supported_version,
 };
 
 use crate::bare;
@@ -1594,8 +1593,7 @@ impl WorkerShared {
 
     /// The tenant the spawn push names, on a control-plane session new enough to carry one.
     pub(crate) fn pushed_tenant(&self, item: &SpawnItem) -> Option<TenantId> {
-        (self.negotiated_protocol_version >= SPAWN_TENANT_PROTOCOL_VERSION)
-            .then_some(item.tenant_id)
+        (self.negotiated_protocol_version >= PROTOCOL_VERSION).then_some(item.tenant_id)
     }
 
     /// Persist the current state snapshot into `--journal-dir` atomically while
@@ -2981,7 +2979,7 @@ fn run_session(
 
     for active in loaded.active_jobs {
         watermarks.record_applied(active.job_id);
-        match probe_and_reattach_with_version(&active, MIN_SUPPORTED_PROTOCOL_VERSION) {
+        match probe_and_reattach_with_version(&active, PROTOCOL_VERSION) {
             RecoveryOutcome::StillAlive(reattached) => {
                 if reattached.record.process_pid != active.process_pid
                     || reattached.record.process_start_ticks != active.process_start_ticks
@@ -3164,7 +3162,7 @@ fn run_session(
         .map(|net| net.tunnel_addr().to_string())
         .unwrap_or_default();
     let join_req = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity,
         listen_addr: bound_addr.to_string(),
@@ -3287,19 +3285,19 @@ fn run_session(
 
     remove_inactive_job_dirs(journal.dir(), &worker_state);
 
-    if data_config.is_some() && negotiated_protocol_version < SPAWN_TENANT_PROTOCOL_VERSION {
+    if data_config.is_some() && negotiated_protocol_version < PROTOCOL_VERSION {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!(
                 "rvisor-worker: data service isolation requires wire protocol >= \
-                 {SPAWN_TENANT_PROTOCOL_VERSION} for per-job tenant_id \
+                 {PROTOCOL_VERSION} for per-job tenant_id \
                  (scheduler negotiated v{negotiated_protocol_version}); refusing to start \
                  to prevent cross-tenant --data-namespace collapse"
             ),
         ));
     }
 
-    if config.net.is_some() && negotiated_protocol_version < SPAWN_TENANT_PROTOCOL_VERSION {
+    if config.net.is_some() && negotiated_protocol_version < PROTOCOL_VERSION {
         eprintln!(
             "rvisor-worker: protocol {negotiated_protocol_version} names no tenant per job; \
              every sandbox on this worker shares --net-tenant's network"
@@ -3541,7 +3539,7 @@ fn run_session(
     // Spawn inbound `--listen` accept loop so direct control callers (e.g. terminate) also work.
     // A peer there negotiated nothing, so it is answered at a version an N-1 caller reads.
     let listener_shared = Arc::clone(&shared);
-    let peer_version = negotiated_protocol_version.min(DEFAULT_FRAME_VERSION);
+    let peer_version = negotiated_protocol_version.min(PROTOCOL_VERSION);
     let accept_listener = listener.try_clone()?;
     let mtls_listener = mtls_runtime.map(|m| Arc::clone(m.listener()));
     match thread::Builder::new()
@@ -4276,7 +4274,7 @@ fn run_connection_loop(
             WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
                 if !is_inbound_peer => {}
             WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
-                if shared.negotiated_protocol_version < CONSOLE_PROTOCOL_VERSION =>
+                if shared.negotiated_protocol_version < PROTOCOL_VERSION =>
             {
                 return Ok(());
             }
@@ -4771,11 +4769,9 @@ fn admit_fresh_item(
         shared.sandbox_paths(item.job_id, item.attempt, item.epoch)
     };
     let now = Instant::now();
-    // Start fresh wardens at DEFAULT_FRAME_VERSION (v2) before Hello negotiation;
+    // Start fresh wardens at PROTOCOL_VERSION (v2) before Hello negotiation;
     // the supervisor upgrades rvisor wardens up to negotiated_protocol_version post-Ready.
-    let warden_protocol_version = shared
-        .negotiated_protocol_version
-        .min(DEFAULT_FRAME_VERSION);
+    let warden_protocol_version = shared.negotiated_protocol_version.min(PROTOCOL_VERSION);
     let control = Arc::new(SandboxControl::new_with_version(warden_protocol_version));
     let key = (item.request_id, item.attempt);
     let runtime = if self_supervised {
@@ -5055,7 +5051,7 @@ fn handle_console_attach(
     };
     let reply = |status| {
         writer.send_with_version(
-            CONSOLE_PROTOCOL_VERSION,
+            PROTOCOL_VERSION,
             &WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
                 job_id: req.job_id,
                 status,
@@ -5106,7 +5102,7 @@ fn handle_console_read(
         Err(status) => (status, 0, Vec::new()),
     };
     let _ = writer.send_with_version(
-        CONSOLE_PROTOCOL_VERSION,
+        PROTOCOL_VERSION,
         &WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
             job_id: req.job_id,
             status,
@@ -8807,7 +8803,7 @@ exec sleep 20"#,
             let mut try_send = |msg, seq| {
                 crate::wire::write_warden_frame_with_version(
                     &mut stream,
-                    DEFAULT_FRAME_VERSION,
+                    PROTOCOL_VERSION,
                     &msg,
                     seq,
                 )

@@ -10,20 +10,11 @@ use rvisor_blob::BlobId;
 
 use crate::error::{DataError, StatusCode};
 
-/// Binary wire protocol magic bytes (`"RVDT"`).
-pub const DATA_FRAME_MAGIC: [u8; 4] = *b"RVDT";
-
-/// Current wire protocol version.
-pub const DATA_PROTO_VERSION: u16 = 2;
-
-/// Oldest wire protocol version supported.
-pub const MIN_DATA_PROTO_VERSION: u16 = 2;
-
-/// Fixed 24-byte `RVDT` frame header size.
-pub const FRAME_HEADER_LEN: usize = 24;
-
-/// Maximum permitted wire frame payload length (16 MiB), enforced before payload allocation.
-pub const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
+pub use rvisor_protocol::wire::rvdt::{
+    DATA_FRAME_MAGIC, DATA_PROTO_VERSION, FLAG_CANCEL, FLAG_DURABLE, FLAG_GRANT, FLAG_RESPONSE,
+    FLAG_STALE_OK, FLAG_STREAM_END, FRAME_HEADER_LEN, GRANT_HANDLE_LEN, KNOWN_FLAGS_MASK,
+    MAX_DATA_FRAME_LEN, MIN_DATA_PROTO_VERSION,
+};
 
 /// Maximum permitted single-item payload length accepted by `RingAppend`, `QueuePut`, etc.
 /// Leaves enough headroom for response framing headers so every accepted item is guaranteed to
@@ -56,25 +47,6 @@ pub const MAX_QUEUE_PEEK_LIMIT: u32 = 200;
 
 /// Maximum body preview bytes returned per message by `QueuePeek` (larger values are clamped to it).
 pub const MAX_QUEUE_PEEK_PREVIEW_BYTES: u32 = 4096;
-
-/// Header flag: `0` = request, `1` = response.
-pub const FLAG_RESPONSE: u16 = 0x0001;
-/// Header flag: `1` = wait for WAL/quorum before ack.
-pub const FLAG_DURABLE: u16 = 0x0002;
-/// Header flag: `1` = allow local possibly-stale read on `global` object.
-pub const FLAG_STALE_OK: u16 = 0x0004;
-/// Header flag: `1` = final frame for this `stream_id` (always set on unary responses).
-pub const FLAG_STREAM_END: u16 = 0x0008;
-/// Header flag: `1` = cancel in-flight `stream_id`.
-pub const FLAG_CANCEL: u16 = 0x0010;
-/// Header flag: `1` = the request runs under a job's grant; its payload ends with the
-/// `grant_handle: u32` that `GrantPresent` answered on this connection.
-pub const FLAG_GRANT: u16 = 0x0020;
-/// Bitmask of all defined `RVDT` v2 header flags.
-pub const KNOWN_FLAGS_MASK: u16 =
-    FLAG_RESPONSE | FLAG_DURABLE | FLAG_STALE_OK | FLAG_STREAM_END | FLAG_CANCEL | FLAG_GRANT;
-/// Byte length of the grant handle that ends the payload of a [`FLAG_GRANT`] request.
-pub const GRANT_HANDLE_LEN: usize = 4;
 
 /// `CreateOrOpenObject::obj_flags` bit 0: single-reader fast path for Queue.
 pub const OBJ_FLAG_SINGLE_READER: u32 = 0x0000_0001;

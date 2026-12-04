@@ -26,8 +26,7 @@ use rvisor_guest::agent::{
 };
 use rvisor_protocol::{
     DEFAULT_EXEC_TIMEOUT_MS, FrameHeader, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, WardenControlMessage, WardenExec,
-    WardenExecResult,
+    PROTOCOL_VERSION, WardenControlMessage, WardenExec, WardenExecResult,
 };
 
 const LONG_TIMEOUT_MS: u64 = 30_000;
@@ -157,7 +156,7 @@ impl AgentSession {
             self.client(),
             correlation_id,
             &WardenControlMessage::Hello {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
             },
         );
@@ -1497,7 +1496,7 @@ fn writer_failure_mid_frame_poisons_and_cancels_in_flight() {
         &mut client_writer,
         1,
         &WardenControlMessage::Hello {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     );
@@ -1612,7 +1611,7 @@ fn binary_stdio_roundtrip_and_version_flag() {
         &mut stdin,
         1,
         &WardenControlMessage::Hello {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         },
     );

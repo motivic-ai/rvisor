@@ -51,8 +51,8 @@ use rvisor_warden_snapshot::{
 
 use crate::handover_transport::{UnixSocketHandoverTransport, create_payload_fd, read_payload_fd};
 
-/// Binary magic header for the live stub handover inline metadata payload (`"RVLS"`).
-pub const LIVE_STUB_HANDOVER_INLINE_MAGIC: [u8; 4] = *b"RVLS";
+/// Binary magic header for the live stub handover inline metadata payload (`"RVSE"`).
+pub const LIVE_STUB_HANDOVER_INLINE_MAGIC: [u8; 4] = rvisor_protocol::magic::LIVE_STUB_EXPORT_MAGIC;
 
 /// Current wire version for the live stub handover inline metadata payload.
 pub const LIVE_STUB_HANDOVER_INLINE_VERSION: u16 = 1;

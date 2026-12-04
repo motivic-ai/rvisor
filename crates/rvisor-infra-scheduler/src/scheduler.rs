@@ -24,10 +24,10 @@ use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
     DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, FrameHeader,
     HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinResponse,
-    LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, PlacementRecord,
-    RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
-    ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
-    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage, format_worker_id,
+    LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch,
+    PlacementRecord, RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId, ShapeClassId, ShardId,
+    SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
+    TerminateRequest, TerminateResponse, WorkerId, WorkerMessage, format_worker_id,
     negotiate_protocol_version,
 };
 
@@ -1058,7 +1058,7 @@ impl SchedulerState {
             excluded.extend(
                 self.workers
                     .values()
-                    .filter(|w| w.outbound.protocol_version() < SPAWN_BARE_PROTOCOL_VERSION)
+                    .filter(|w| w.outbound.protocol_version() < PROTOCOL_VERSION)
                     .map(|w| w.worker_id),
             );
         }

@@ -68,9 +68,9 @@ use rvisor_worker_switch::{StandbyWardenShmNic, WardenShmHandoverFds, WardenShmN
 #[cfg(unix)]
 use crate::handover_transport::{UnixSocketHandoverTransport, create_payload_fd, read_payload_fd};
 
-/// Binary magic header for the network handover inline metadata payload (`"RVNH"`).
+/// Binary magic header for the network handover inline metadata payload (`"RVNW"`).
 #[cfg(unix)]
-pub const NET_HANDOVER_INLINE_MAGIC: [u8; 4] = *b"RVNH";
+pub const NET_HANDOVER_INLINE_MAGIC: [u8; 4] = rvisor_protocol::magic::NET_HANDOVER_INLINE_MAGIC;
 
 /// Current wire version for the network handover inline metadata payload.
 #[cfg(unix)]

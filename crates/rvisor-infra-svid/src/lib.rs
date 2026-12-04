@@ -15,6 +15,7 @@ pub mod gcp_attest;
 pub mod identity;
 pub mod pem;
 pub mod revocation;
+pub mod service;
 pub mod ticket;
 pub mod tls;
 pub mod transport;
@@ -50,6 +51,11 @@ pub use pem::{
 pub use revocation::{
     FederatedTrustBundle, REVOCATION_LIST_DOMAIN_SEPARATOR, RevocationEntry, RevocationError,
     RevocationReason, RevocationStore, RevocationTarget, SignedRevocationList,
+};
+pub use service::{
+    DEFAULT_SERVICE_MTLS_TIMEOUT, LoadedServicePem, PeerValidator, ServiceMtlsClientConfig,
+    ServiceMtlsConnector, ServiceMtlsError, ServiceMtlsListener, ServiceMtlsServerConfig,
+    ServicePemBootstrap, VerifiedPeer,
 };
 pub use ticket::{
     ATTACH_TICKET_HEADER, AttachTicketClaims, AttachTicketIssuer, AttachTicketKeyPair,

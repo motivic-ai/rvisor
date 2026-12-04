@@ -21,11 +21,11 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
-    AdmitDecision, Attempt, BlobId, DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, FrameHeader,
-    JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
-    PROTOCOL_VERSION, PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts,
-    SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    TerminateRequest, TerminateStatus, WardenControlMessage, WardenTerminate, WorkerMessage,
+    AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
+    JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION,
+    PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts, SnapshotRequest,
+    SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
+    TerminateStatus, WardenControlMessage, WardenTerminate, WorkerMessage,
 };
 use rvisor_warden_control::ExitJournal;
 
@@ -414,7 +414,7 @@ fn peer_terminate(addr: SocketAddr, request: &WorkerMessage) -> TerminateStatus 
     peer.write_all(&request.encode_frame(51).unwrap()).unwrap();
     match read_frame(&mut peer).expect("reply to an inbound TerminateRequest") {
         (hdr, WorkerMessage::TerminateResponse(resp)) => {
-            assert_eq!(hdr.version, DEFAULT_FRAME_VERSION);
+            assert_eq!(hdr.version, PROTOCOL_VERSION);
             resp.status
         }
         (_, other) => panic!("expected TerminateResponse, got {other:?}"),

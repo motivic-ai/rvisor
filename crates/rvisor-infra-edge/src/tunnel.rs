@@ -14,26 +14,16 @@ use crate::crypto::{
     hmac_sha256_parts, verify_aead_tag, verify_hmac_sha256_parts,
 };
 
-/// Magic bytes identifying an rvisor dataplane UDP tunnel frame (`"RVTN"`).
-pub const TUNNEL_MAGIC: [u8; 4] = *b"RVTN";
-
-/// Current dataplane tunnel header version (`N = 2`).
-pub const TUNNEL_PROTOCOL_VERSION: u8 = 2;
-
-/// Oldest dataplane tunnel header version accepted (`N - 1 = 1`).
-pub const MIN_TUNNEL_PROTOCOL_VERSION: u8 = 1;
+pub use rvisor_protocol::wire::rvtn::{
+    AEAD_TAG_LEN, HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION,
+    TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION,
+};
 
 /// Convenience alias for [`TUNNEL_PROTOCOL_VERSION`].
 pub const TUNNEL_VERSION: u8 = TUNNEL_PROTOCOL_VERSION;
 
-/// Maximum inner payload bytes carried in a single tunnel UDP datagram.
-pub const MAX_TUNNEL_PAYLOAD_LEN: usize = 65_000;
-
 /// Fixed wire size of [`RelayEnvelopePrefix`] (`key_id: 2 + sender: 16 + seq: 8`).
 pub const AEAD_ENVELOPE_PREFIX_LEN: usize = 26;
-
-/// Size of an RFC 8439 Poly1305 authentication tag in bytes.
-pub const AEAD_TAG_LEN: usize = 16;
 
 /// Total wire overhead of an encrypted AEAD envelope beyond the 48-byte `TunnelHeader`:
 /// `RelayEnvelopePrefix (26 B) + Poly1305 tag (16 B) = 42 B`.
@@ -41,9 +31,6 @@ pub const AEAD_ENVELOPE_OVERHEAD: usize = AEAD_ENVELOPE_PREFIX_LEN + AEAD_TAG_LE
 
 /// Convenience alias for [`AEAD_ENVELOPE_OVERHEAD`].
 pub const HAIRPIN_AEAD_OVERHEAD: usize = AEAD_ENVELOPE_OVERHEAD;
-
-/// Wire size of the intra-region HMAC-SHA256 authentication trailer.
-pub const HMAC_TRAILER_LEN: usize = 32;
 
 /// Domain label for the same-region tunnel MAC key.
 pub const INTRA_REGION_MAC_LABEL: &[u8] = b"rvisor intra-region tunnel mac";

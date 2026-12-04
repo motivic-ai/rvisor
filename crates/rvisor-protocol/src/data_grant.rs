@@ -19,7 +19,7 @@
 //!
 //! Each [`DataGrantEntry`] carries an `ops: u8` bitmask using bits 0, 1, and 2:
 //!
-//! | kind | wire value | bit 0 ([`DATA_GRANT_OP_BIT0`]) | bit 1 ([`DATA_GRANT_OP_BIT1`]) |
+//! | kind | wire value | bit 0 ([`DATA_GRANT_OP_READ`]) | bit 1 ([`DATA_GRANT_OP_WRITE`]) |
 //! |---|---|---|---|
 //! | `Ring` | `1` | `FETCH`: `RingFetch`, `RingSeek` | `APPEND`: `RingAppend` |
 //! | `Queue` | `2` | `GET`: `QueueGet`, `QueueAck`, `QueueNack`, `QueuePeek` | `PUT`: `QueuePut` |
@@ -113,17 +113,17 @@ pub const DATA_GRANT_EPHEMERAL_KINDS_MASK: u16 = ((1u16 << (MAX_DATA_OBJECT_KIND
 
 /// Operation bit 0 (`0x01`): `FETCH` (`Ring`), `GET` (`Queue`), `READ` (`Dict`/`Counter`),
 /// `CHECK` (`Lock`/`RLock`/`RWLock`), `AWAIT` (`Future`).
-pub const DATA_GRANT_OP_BIT0: u8 = 1 << 0;
+pub const DATA_GRANT_OP_READ: u8 = 1 << 0;
 
 /// Operation bit 1 (`0x02`): `APPEND` (`Ring`), `PUT` (`Queue`), `WRITE` (`Dict`/`Counter`),
 /// `HOLD` (`Lock`/`RLock`/`RWLock`), `RESOLVE` (`Future`).
-pub const DATA_GRANT_OP_BIT1: u8 = 1 << 1;
+pub const DATA_GRANT_OP_WRITE: u8 = 1 << 1;
 
 /// Operation bit 2 (`0x04`): `DELETE` (`DeleteObject`), valid for any object kind.
 pub const DATA_GRANT_OP_DELETE: u8 = 1 << 2;
 
 /// Bitmask of all defined [`DataGrantEntry::ops`] bits.
-pub const DATA_GRANT_OPS_MASK: u8 = DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1 | DATA_GRANT_OP_DELETE;
+pub const DATA_GRANT_OPS_MASK: u8 = DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE | DATA_GRANT_OP_DELETE;
 
 /// Returns `true` if `kind` is a known `rvisor-infra-data` `ObjectKind` wire value.
 pub const fn is_valid_data_object_kind(kind: u8) -> bool {
@@ -142,7 +142,7 @@ pub struct DataGrantEntry {
     pub object_id: u64,
     /// Wire value of `rvisor-infra-data`'s `ObjectKind` (`1..=8`).
     pub kind: u8,
-    /// Non-zero bitmask of [`DATA_GRANT_OP_BIT0`], [`DATA_GRANT_OP_BIT1`], and
+    /// Non-zero bitmask of [`DATA_GRANT_OP_READ`], [`DATA_GRANT_OP_WRITE`], and
     /// [`DATA_GRANT_OP_DELETE`].
     pub ops: u8,
 }

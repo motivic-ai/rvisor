@@ -858,8 +858,8 @@ fn control_socket_cold_boot_tty_and_console_resize() {
     use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
     use rvisor_image::{ImageConfig, IngestOptions, ingest_single_binary};
     use rvisor_protocol::{
-        Attempt, ExitReason, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-        PlacementEpoch, WardenControlMessage, WardenStartColdBoot,
+        Attempt, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
+        WardenControlMessage, WardenStartColdBoot,
     };
 
     let Some(elf) = busybox() else { return };
@@ -945,7 +945,7 @@ fn control_socket_cold_boot_tty_and_console_resize() {
 
     conn.write_all(
         &WardenControlMessage::Hello {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         }
         .encode_frame(1)
@@ -996,7 +996,7 @@ fn control_socket_cold_boot_tty_and_console_resize() {
             rows: 42,
             cols: 132,
         }
-        .encode_frame_with_version(rvisor_protocol::CONSOLE_PROTOCOL_VERSION, 3)
+        .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 3)
         .unwrap(),
     )
     .unwrap();

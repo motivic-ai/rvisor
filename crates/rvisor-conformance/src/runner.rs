@@ -26,9 +26,8 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 #[cfg(unix)]
 use rvisor_protocol::{
-    Attempt, ExitReason, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    PlacementEpoch, WardenControlMessage, WardenStartColdBoot, WardenTerminate,
-    is_supported_version,
+    Attempt, ExitReason, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
+    WardenControlMessage, WardenStartColdBoot, WardenTerminate, is_supported_version,
 };
 
 use crate::catalog::{Category, Preset, Tier};
@@ -1415,7 +1414,7 @@ fn run_rvisor_control_socket(
 
         // 1. Negotiate wire protocol version via Hello / HelloAck (PR #44).
         let hello = WardenControlMessage::Hello {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
             max_protocol_version: PROTOCOL_VERSION,
         };
         let hello_frame = hello

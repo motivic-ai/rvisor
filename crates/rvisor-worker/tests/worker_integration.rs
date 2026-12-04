@@ -18,10 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
     ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostProbe, JobId, JobLimits, JobRuntime,
-    JoinResponse, LeaderTerm, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnSource, TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus,
-    WorkerMessage,
+    JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
+    ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest,
+    TerminateStatus, WardenControlMessage, WardenStatus, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -178,7 +177,7 @@ fn accept_and_join_with_lease(
     let (hdr, msg) = read_worker_frame(&mut conn);
     let probe = match msg {
         WorkerMessage::JoinRequest(req) => {
-            assert_eq!(req.min_protocol_version, MIN_SUPPORTED_PROTOCOL_VERSION);
+            assert_eq!(req.min_protocol_version, PROTOCOL_VERSION);
             assert_eq!(req.max_protocol_version, PROTOCOL_VERSION);
             assert!(
                 req.probe.page_size_bytes.is_power_of_two() && req.probe.page_size_bytes >= 4096

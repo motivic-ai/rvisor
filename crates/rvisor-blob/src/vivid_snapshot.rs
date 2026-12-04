@@ -1,5 +1,5 @@
 //! Vivid snapshot index. References in order are the state blob, RAM root, then disk roots.
-//! The little-endian payload starts with `RVVS`, version (u16), architecture (u8) and
+//! The little-endian payload starts with `RVVV`, version (u16), architecture (u8) and
 //! parent presence (u8). Four u64 fields give creation time in Unix milliseconds,
 //! saving host page size, state length and RAM length. An optional 33-byte parent id
 //! follows, then one u64 length per disk reference. An initrd-only guest has zero disks.
@@ -12,7 +12,7 @@ use rvisor_protocol::HostArch;
 
 use crate::{BlobClass, BlobError, BlobId, EXTENT_PAGE_SIZE, IndexEnvelope, IndexKind};
 
-const MAGIC: [u8; 4] = *b"RVVS";
+const MAGIC: [u8; 4] = rvisor_protocol::magic::VIVID_SNAPSHOT_MAGIC;
 const VERSION: u16 = 1;
 
 /// One block device in the monitor's attachment order.

@@ -4,8 +4,7 @@
 //!
 //! Every hot-path record uses an explicit little-endian fixed-size binary layout
 //! with zero implicit padding and a schema version field. Every wire protocol
-//! carries a frame version header and refuses versions outside
-//! `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
+//! carries a frame version header and refuses versions other than [`PROTOCOL_VERSION`].
 
 pub mod console;
 pub mod constraints;
@@ -14,9 +13,12 @@ pub mod exec;
 mod gpu;
 pub use gpu::{GpuKind, gpu_model_matches};
 pub mod ids;
+pub mod magic;
 pub mod peer_auth;
 pub mod records;
+pub mod vivid_agent;
 pub mod warden;
+pub mod wire;
 pub mod worker;
 
 pub use constraints::{
@@ -29,7 +31,7 @@ pub use constraints::{
 pub use data_grant::{
     DATA_GRANT_DOMAIN, DATA_GRANT_ENTRY_WIRE_LEN, DATA_GRANT_EPHEMERAL_KINDS_MASK,
     DATA_GRANT_FIXED_HEADER_LEN, DATA_GRANT_HOLDER_SCHEME, DATA_GRANT_KIND_RANGE, DATA_GRANT_MAGIC,
-    DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DATA_GRANT_OPS_MASK,
+    DATA_GRANT_OP_DELETE, DATA_GRANT_OP_READ, DATA_GRANT_OP_WRITE, DATA_GRANT_OPS_MASK,
     DATA_GRANT_SIGNATURE_LEN, DATA_GRANT_VERSION, DataGrant, DataGrantEntry,
     MAX_DATA_GRANT_AUDIENCE_LEN, MAX_DATA_GRANT_ENTRIES, MAX_DATA_GRANT_HOLDER_LEN,
     MAX_DATA_GRANT_LEN, MAX_DATA_GRANT_NAMESPACE_LEN, MAX_DATA_GRANT_SIGNED_LEN,
@@ -41,12 +43,12 @@ pub use exec::{
     MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
 };
 pub use ids::{
-    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm, IdTextError,
-    JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK, JOB_ID_REGION_BITS, JobId, LeaderTerm,
-    LeaseTerm, MAX_JOB_LOCAL_SHARD, MAX_JOB_REGION_ID, PlacementEpoch, PolicyId, RequestId,
-    ShapeClassId, ShardId, TenantId, WORKER_ID_TEXT_LEN, WORKER_ID_TEXT_PREFIX, WorkerId,
-    WorkerIdText, deterministic_cron_firing_id, format_worker_id, pack_shard_id, parse_worker_id,
-    shard_local_id, shard_region_id,
+    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, FencingToken,
+    HashAlgorithm, IdTextError, JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK,
+    JOB_ID_REGION_BITS, JobId, LeaderTerm, LeaseTerm, MAX_JOB_LOCAL_SHARD, MAX_JOB_REGION_ID,
+    PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId, WORKER_ID_TEXT_LEN,
+    WORKER_ID_TEXT_PREFIX, WorkerId, WorkerIdText, deterministic_cron_firing_id, format_worker_id,
+    pack_shard_id, parse_worker_id, shard_local_id, shard_region_id,
 };
 pub use records::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
@@ -91,40 +93,13 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 
 /// Current wire protocol version.
 ///
-/// Only version 7 is accepted on the wire (`MIN_SUPPORTED_PROTOCOL_VERSION == PROTOCOL_VERSION`);
-/// every frame — including `JoinRequest` (which always carries `tunnel_addr` and `gpu_classes`),
-/// `SpawnBatch` (which always carries `runtime`, `tenant_id`, `environment_id`, `mesh_ids`, and
-/// all `SpawnSource` variants), console messages, exec messages, and warden control frames — is
-/// encoded at version 7, and any frame header with a different version is refused with
-/// [`WireError::UnsupportedVersion`] before its payload is inspected. Version 7 adds the GPU count and kind to each spawn item.
+/// Only version 7 is accepted on the wire; every frame — including `JoinRequest` (which always
+/// carries `tunnel_addr` and `gpu_classes`), `SpawnBatch` (which always carries `runtime`,
+/// `tenant_id`, `environment_id`, `mesh_ids`, and all `SpawnSource` variants), console messages,
+/// exec messages, and warden control frames — is encoded at version 7, and any frame header with
+/// a different version is refused with [`WireError::UnsupportedVersion`] before its payload is
+/// inspected. Version 7 adds the GPU count and kind to each spawn item.
 pub const PROTOCOL_VERSION: u16 = 7;
-
-/// Version of a frame built without naming one (`encode_frame`).
-///
-/// Equal to [`PROTOCOL_VERSION`]; kept as an alias while callers outside `rvisor-protocol` still
-/// reference it.
-pub const DEFAULT_FRAME_VERSION: u16 = PROTOCOL_VERSION;
-
-/// Wire version for `SpawnSource::Bare`. Equal to [`PROTOCOL_VERSION`]; frames below
-/// [`PROTOCOL_VERSION`] are refused at header decode.
-pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
-
-/// Wire version for `SpawnItem::{tenant_id, environment_id, mesh_ids}`. Equal to
-/// [`PROTOCOL_VERSION`]; frames below [`PROTOCOL_VERSION`] are refused at header decode.
-pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
-
-/// Wire version for console messages ([`ConsoleAttachRequest`],
-/// [`WardenControlMessage::ConsoleResize`], and replies). Equal to [`PROTOCOL_VERSION`]; frames
-/// below [`PROTOCOL_VERSION`] are refused at header decode.
-pub const CONSOLE_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
-
-/// Oldest wire protocol version accepted by this build (equal to [`PROTOCOL_VERSION`]).
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION;
-
-/// Wire version for `JoinRequest` carrying `HostProbe::gpu_classes`. Equal to
-/// [`PROTOCOL_VERSION`]; every `JoinRequest` carries `gpu_classes`, and frames below
-/// [`PROTOCOL_VERSION`] are refused at header decode.
-pub const JOIN_GPU_CLASSES_VERSION: u16 = PROTOCOL_VERSION;
 
 /// Current fixed-layout persisted log record version.
 pub const RECORD_VERSION: u16 = 2;
@@ -140,12 +115,11 @@ pub const MIN_SUPPORTED_RECORD_VERSION: u16 = 2;
 pub const MAX_FRAME_PAYLOAD_LEN: u32 = 16 * 1024 * 1024;
 
 /// Magic bytes framing worker and warden binary protocol messages (`"RVSP"`).
-pub const FRAME_MAGIC: [u8; 4] = *b"RVSP";
+pub const FRAME_MAGIC: [u8; 4] = magic::FRAME_MAGIC;
 
-/// Returns `true` if `version` is within the supported wire protocol window
-/// `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
+/// Returns `true` if `version` equals [`PROTOCOL_VERSION`].
 pub const fn is_supported_version(version: u16) -> bool {
-    version >= MIN_SUPPORTED_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
+    version == PROTOCOL_VERSION
 }
 
 /// Returns `true` if `version` is within the supported persisted log record
@@ -154,26 +128,17 @@ pub const fn is_supported_record_version(version: u16) -> bool {
     version >= MIN_SUPPORTED_RECORD_VERSION && version <= RECORD_VERSION
 }
 
-/// Negotiate the highest wire protocol version mutually supported by this build
+/// Negotiate the wire protocol version mutually supported by this build
 /// and a peer advertising `[peer_min, peer_max]`.
 ///
-/// Returns `None` if the peer range is inverted (`peer_min > peer_max`) or
-/// disjoint from `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
+/// Returns `Some(PROTOCOL_VERSION)` if `peer_min <= peer_max` and `PROTOCOL_VERSION` lies
+/// within `[peer_min, peer_max]`, or `None` otherwise.
 pub const fn negotiate_protocol_version(peer_min: u16, peer_max: u16) -> Option<u16> {
-    if peer_min > peer_max {
-        return None;
+    if peer_min <= peer_max && peer_min <= PROTOCOL_VERSION && PROTOCOL_VERSION <= peer_max {
+        Some(PROTOCOL_VERSION)
+    } else {
+        None
     }
-    let low = if peer_min > MIN_SUPPORTED_PROTOCOL_VERSION {
-        peer_min
-    } else {
-        MIN_SUPPORTED_PROTOCOL_VERSION
-    };
-    let high = if peer_max < PROTOCOL_VERSION {
-        peer_max
-    } else {
-        PROTOCOL_VERSION
-    };
-    if low <= high { Some(high) } else { None }
 }
 
 /// Errors produced when encoding or decoding fixed-layout records and protocol frames.

@@ -9,7 +9,7 @@ use crate::records::ExitRecord;
 use crate::worker::{
     Cursor, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, put_str, put_u16, put_u32, put_u64,
 };
-use crate::{DEFAULT_FRAME_VERSION, MAX_FRAME_PAYLOAD_LEN, WireError, is_supported_version};
+use crate::{MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION, WireError, is_supported_version};
 use crate::{WardenExec, WardenExecResult};
 
 /// Maximum UTF-8 byte length of each string field in [`WardenControlMessage::AgentInfo`].
@@ -223,9 +223,9 @@ impl WardenControlMessage {
     const MSG_LIFECYCLE: u16 = 121;
     const MSG_LIFECYCLE_ACK: u16 = 122;
 
-    /// Encode this message at [`DEFAULT_FRAME_VERSION`].
+    /// Encode this message at [`PROTOCOL_VERSION`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
-        self.encode_frame_with_version(DEFAULT_FRAME_VERSION, correlation_id)
+        self.encode_frame_with_version(PROTOCOL_VERSION, correlation_id)
     }
 
     /// Encode this message at an explicit supported wire protocol `version`.

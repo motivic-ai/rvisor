@@ -14,8 +14,8 @@ use rvisor_infra_scheduler::{
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, FrameHeader,
     HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
-    JoinRequest, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, RECORD_VERSION,
-    SPAWN_BARE_PROTOCOL_VERSION, SpawnSource, WorkerId, WorkerMessage,
+    JoinRequest, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, RECORD_VERSION, SpawnSource,
+    WorkerId, WorkerMessage,
 };
 
 fn now_unix_ms() -> u64 {
@@ -75,7 +75,7 @@ fn join_at(
         gpu_classes: Vec::new(),
     };
     let join = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         max_protocol_version,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),
@@ -208,7 +208,7 @@ fn an_older_worker_cannot_join_and_a_v5_worker_receives_bare_jobs() {
         .unwrap();
     let old_join = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: 1,
-        max_protocol_version: SPAWN_BARE_PROTOCOL_VERSION - 1,
+        max_protocol_version: PROTOCOL_VERSION - 1,
         identity: "old-1".into(),
         listen_addr: "127.0.0.1:0".into(),
         tunnel_addr: String::new(),

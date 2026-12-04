@@ -21,9 +21,8 @@ use rvisor_infra_log::{LogClient, LogServer, ShardLog, SharedShardLog};
 use rvisor_infra_scheduler::{SchedulerConfig, SchedulerServer};
 use rvisor_protocol::{
     AdmitDecision, FrameHeader, HostArch, HostProbe, JobId, JoinRequest, JoinResponse, LeaderTerm,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ReadyOutcome, SpawnAdmitReply,
-    SpawnReadyEvent, TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus,
-    WorkerMessage,
+    PROTOCOL_VERSION, ReadyOutcome, SpawnAdmitReply, SpawnReadyEvent, TelemetryBatch,
+    TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -117,7 +116,7 @@ impl LiveTestWorker {
         send_worker_frame(
             &mut cp,
             &WorkerMessage::JoinRequest(JoinRequest {
-                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
                 identity: identity.to_owned(),
                 listen_addr: listen_addr.to_string(),

@@ -156,7 +156,7 @@ fn join(sched: &SchedulerServer, identity: &str, reclaimable: bool) -> (TcpStrea
     send_frame(
         &mut stream,
         &WorkerMessage::JoinRequest(JoinRequest {
-            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),

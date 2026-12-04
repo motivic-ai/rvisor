@@ -403,6 +403,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
 name = "filetime"
 version = "0.2.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -729,6 +735,12 @@ name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
+
+[[package]]
+name = "lexopt"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413"
 
 [[package]]
 name = "libc"
@@ -1062,6 +1074,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvisor-common"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "lexopt",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rvisor-conformance"
 version = "0.1.0"
 dependencies = [
@@ -1256,6 +1279,7 @@ dependencies = [
  "rustls-pki-types",
  "rvisor-protocol",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]
@@ -1440,7 +1464,6 @@ name = "rvisor-vivid"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
- "rvisor-guest",
  "rvisor-image",
  "rvisor-kernel-core",
  "rvisor-kernel-platform",
@@ -1520,7 +1543,6 @@ dependencies = [
  "rvisor-kernel-sys",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
- "rvisor-lease",
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-worker-data",
@@ -1642,7 +1664,6 @@ dependencies = [
  "rvisor-kernel-fs",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
- "rvisor-lease",
  "rvisor-protocol",
  "rvisor-ring",
 ]
@@ -1715,6 +1736,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.154"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -1852,6 +1886,19 @@ name = "target-lexicon"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.3",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "termcolor"
@@ -2326,6 +2373,12 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"

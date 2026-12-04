@@ -30,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_lease::FencingToken;
+use rvisor_protocol::FencingToken;
 
 use super::error::WardenDataError;
 

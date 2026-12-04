@@ -18,21 +18,14 @@ use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
 use socket2::SockRef;
 
 use crate::crypto::{
-    AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, SHA256_LEN, aead_open_in_place, aead_seal_in_place,
+    AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, aead_open_in_place, aead_seal_in_place,
     hmac_sha256_parts, verify_hmac_sha256_parts,
 };
 
-/// Wire magic bytes for a [`TunnelHeader`] (`"RVTN"`).
-pub const TUNNEL_MAGIC: [u8; 4] = *b"RVTN";
-
-/// Current UDP tunnel protocol version (`N = 2`).
-pub const TUNNEL_PROTOCOL_VERSION: u8 = 2;
-
-/// Oldest UDP tunnel protocol version accepted (`N - 1 = 1`).
-pub const MIN_TUNNEL_PROTOCOL_VERSION: u8 = 1;
-
-/// Maximum inner payload bytes carried in a single tunnel UDP datagram.
-pub const MAX_TUNNEL_PAYLOAD_LEN: usize = 65_000;
+pub use rvisor_protocol::wire::rvtn::{
+    HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION, TUNNEL_MAGIC,
+    TUNNEL_PROTOCOL_VERSION,
+};
 
 /// Fixed wire size of [`AeadEnvelopePrefix`] (`key_id: 2 + reserved: 2 + nonce_salt: 4 + seq: 8`).
 pub const AEAD_ENVELOPE_PREFIX_LEN: usize = 16;
@@ -40,9 +33,6 @@ pub const AEAD_ENVELOPE_PREFIX_LEN: usize = 16;
 /// Total wire overhead added by an encrypted AEAD envelope beyond [`TunnelHeader::WIRE_LEN`]:
 /// `AeadEnvelopePrefix (16 B) + Poly1305 tag (16 B) = 32 B`.
 pub const AEAD_ENVELOPE_OVERHEAD: usize = AEAD_ENVELOPE_PREFIX_LEN + AEAD_TAG_LEN;
-
-/// Wire size of the intra-region HMAC-SHA256 authentication trailer.
-pub const HMAC_TRAILER_LEN: usize = SHA256_LEN;
 
 /// Default `SO_RCVBUF` / `SO_SNDBUF` size requested on UDP tunnel sockets (`4 MiB`).
 ///

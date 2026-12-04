@@ -16,5 +16,8 @@ rvisor-protocol = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 signal-hook = { workspace = true, features = ["iterator"] }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

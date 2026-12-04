@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Integration tests for Step 11 GPU class wiring in `rvisor-infra-scheduler`:
-//! - Accepting `JOIN_GPU_CLASSES_VERSION` (v4) `JoinRequest` frames while negotiating session
+//! - Accepting `PROTOCOL_VERSION` (v4) `JoinRequest` frames while negotiating session
 //!   `PROTOCOL_VERSION` (`<= 3`).
 //! - Interning and storing `HostProbe::gpu_classes` in `WorkerTable` from both direct worker
 //!   joins and `MembershipWorkerBridge`.
@@ -33,10 +33,9 @@ use rvisor_infra_scheduler::{
 use rvisor_infra_svid::{SvidId, SvidRole};
 use rvisor_protocol::{
     AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, FRAME_MAGIC, GpuClass,
-    GpuRequirement, GpuSlotClass, HashAlgorithm, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION,
-    JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, JoinRequest, LeaseTerm,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PreemptionOutcome, RECORD_VERSION, WorkerId,
-    WorkerMessage,
+    GpuRequirement, GpuSlotClass, HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId,
+    JobKind, JobRuntime, JobTier, JoinRequest, LeaseTerm, PROTOCOL_VERSION, PreemptionOutcome,
+    RECORD_VERSION, WorkerId, WorkerMessage,
 };
 
 fn make_gpu_probe(gpu_count: u16, gpu_classes: Vec<GpuSlotClass>) -> HostProbe {
@@ -142,12 +141,12 @@ fn scheduler_accepts_join_gpu_classes_v4_negotiates_session_protocol_and_filters
         .expect("start scheduler");
     let addr = server.local_addr();
 
-    // Connect worker 1 with JOIN_GPU_CLASSES_VERSION (v4) carrying H100 MIG + whole-card slots.
+    // Connect worker 1 with PROTOCOL_VERSION (v4) carrying H100 MIG + whole-card slots.
     let h100_slots = vec![h100_mig_1g10gb(7), h100_whole(4)];
     let mut s1 = TcpStream::connect(addr).expect("connect worker 1");
     s1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let join1 = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: "gpu-h100-worker".into(),
         listen_addr: "10.0.1.1:9100".into(),
@@ -155,7 +154,7 @@ fn scheduler_accepts_join_gpu_classes_v4_negotiates_session_protocol_and_filters
         probe: make_gpu_probe(5, h100_slots.clone()),
     });
     let frame1 = join1
-        .encode_frame_with_version(JOIN_GPU_CLASSES_VERSION, 11)
+        .encode_frame_with_version(PROTOCOL_VERSION, 11)
         .expect("encode v4 join");
     s1.write_all(&frame1).expect("send v4 join 1");
 
@@ -174,12 +173,12 @@ fn scheduler_accepts_join_gpu_classes_v4_negotiates_session_protocol_and_filters
         other => panic!("expected JoinResponse, got {other:?}"),
     };
 
-    // Connect worker 2 with JOIN_GPU_CLASSES_VERSION (v4) carrying L4 whole cards.
+    // Connect worker 2 with PROTOCOL_VERSION (v4) carrying L4 whole cards.
     let l4_slots = vec![l4_whole(2)];
     let mut s2 = TcpStream::connect(addr).expect("connect worker 2");
     s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let join2 = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity: "gpu-l4-worker".into(),
         listen_addr: "10.0.1.2:9100".into(),
@@ -187,7 +186,7 @@ fn scheduler_accepts_join_gpu_classes_v4_negotiates_session_protocol_and_filters
         probe: make_gpu_probe(2, l4_slots.clone()),
     });
     let frame2 = join2
-        .encode_frame_with_version(JOIN_GPU_CLASSES_VERSION, 12)
+        .encode_frame_with_version(PROTOCOL_VERSION, 12)
         .expect("encode v4 join 2");
     s2.write_all(&frame2).expect("send v4 join 2");
 

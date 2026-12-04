@@ -3,7 +3,7 @@
 use rvisor_protocol::{
     Attempt, DATA_GRANT_DOMAIN, DATA_GRANT_ENTRY_WIRE_LEN, DATA_GRANT_EPHEMERAL_KINDS_MASK,
     DATA_GRANT_FIXED_HEADER_LEN, DATA_GRANT_HOLDER_SCHEME, DATA_GRANT_KIND_RANGE, DATA_GRANT_MAGIC,
-    DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DATA_GRANT_OP_DELETE, DATA_GRANT_OPS_MASK,
+    DATA_GRANT_OP_DELETE, DATA_GRANT_OP_READ, DATA_GRANT_OP_WRITE, DATA_GRANT_OPS_MASK,
     DATA_GRANT_SIGNATURE_LEN, DATA_GRANT_VERSION, DataGrant, DataGrantEntry, JobId,
     MAX_DATA_GRANT_AUDIENCE_LEN, MAX_DATA_GRANT_ENTRIES, MAX_DATA_GRANT_HOLDER_LEN,
     MAX_DATA_GRANT_LEN, MAX_DATA_GRANT_NAMESPACE_LEN, MAX_DATA_GRANT_SIGNED_LEN,
@@ -25,9 +25,9 @@ fn sample_grant() -> DataGrant {
         namespace: "tenant-42".into(),
         holder: "spiffe://rvisor.prod/region/r1/worker/w-42".into(),
         entries: vec![
-            DataGrantEntry::new(10, 1, DATA_GRANT_OP_BIT0),
-            DataGrantEntry::new(10, 3, DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1),
-            DataGrantEntry::new(256, 8, DATA_GRANT_OP_BIT1 | DATA_GRANT_OP_DELETE),
+            DataGrantEntry::new(10, 1, DATA_GRANT_OP_READ),
+            DataGrantEntry::new(10, 3, DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE),
+            DataGrantEntry::new(256, 8, DATA_GRANT_OP_WRITE | DATA_GRANT_OP_DELETE),
         ],
     }
 }
@@ -412,7 +412,7 @@ fn validate_and_decode_refuse_every_invalid_field_and_bound() {
     // Too many entries (> MAX_DATA_GRANT_ENTRIES) in validate + decode.
     let mut g = sample_grant();
     g.entries = (1..=(MAX_DATA_GRANT_ENTRIES + 1) as u64)
-        .map(|id| DataGrantEntry::new(id, 1, DATA_GRANT_OP_BIT0))
+        .map(|id| DataGrantEntry::new(id, 1, DATA_GRANT_OP_READ))
         .collect();
     assert_eq!(
         g.validate(),
@@ -430,7 +430,7 @@ fn validate_and_decode_refuse_every_invalid_field_and_bound() {
     for id in 1..=(MAX_DATA_GRANT_ENTRIES + 1) as u64 {
         raw_too_many.extend_from_slice(&id.to_le_bytes());
         raw_too_many.push(1);
-        raw_too_many.push(DATA_GRANT_OP_BIT0);
+        raw_too_many.push(DATA_GRANT_OP_READ);
     }
     raw_too_many.extend_from_slice(&[0u8; DATA_GRANT_SIGNATURE_LEN]);
     assert_eq!(
@@ -459,12 +459,12 @@ fn validate_and_decode_refuse_non_canonical_entries() {
     let cases: &[(&str, Vec<DataGrantEntry>, WireError)] = &[
         (
             "zero object_id",
-            vec![DataGrantEntry::new(0, 1, DATA_GRANT_OP_BIT0)],
+            vec![DataGrantEntry::new(0, 1, DATA_GRANT_OP_READ)],
             WireError::InvalidField("data_grant.entry.object_id"),
         ),
         (
             "kind zero",
-            vec![DataGrantEntry::new(1, 0, DATA_GRANT_OP_BIT0)],
+            vec![DataGrantEntry::new(1, 0, DATA_GRANT_OP_READ)],
             WireError::InvalidDiscriminant {
                 field: "data_grant.entry.kind",
                 value: 0,
@@ -475,7 +475,7 @@ fn validate_and_decode_refuse_non_canonical_entries() {
             vec![DataGrantEntry::new(
                 1,
                 MAX_DATA_OBJECT_KIND + 1,
-                DATA_GRANT_OP_BIT0,
+                DATA_GRANT_OP_READ,
             )],
             WireError::InvalidDiscriminant {
                 field: "data_grant.entry.kind",
@@ -484,7 +484,7 @@ fn validate_and_decode_refuse_non_canonical_entries() {
         ),
         (
             "kind 255",
-            vec![DataGrantEntry::new(1, 255, DATA_GRANT_OP_BIT0)],
+            vec![DataGrantEntry::new(1, 255, DATA_GRANT_OP_READ)],
             WireError::InvalidDiscriminant {
                 field: "data_grant.entry.kind",
                 value: 255,
@@ -502,14 +502,14 @@ fn validate_and_decode_refuse_non_canonical_entries() {
         ),
         (
             "known plus unknown ops bits",
-            vec![DataGrantEntry::new(1, 1, DATA_GRANT_OP_BIT0 | 0x80)],
+            vec![DataGrantEntry::new(1, 1, DATA_GRANT_OP_READ | 0x80)],
             WireError::NonZeroReserved("data_grant.entry.ops"),
         ),
         (
             "unsorted by object_id",
             vec![
-                DataGrantEntry::new(20, 1, DATA_GRANT_OP_BIT0),
-                DataGrantEntry::new(10, 1, DATA_GRANT_OP_BIT0),
+                DataGrantEntry::new(20, 1, DATA_GRANT_OP_READ),
+                DataGrantEntry::new(10, 1, DATA_GRANT_OP_READ),
             ],
             WireError::InvalidField(
                 "data_grant.entries must be strictly ascending by (object_id, kind)",
@@ -518,8 +518,8 @@ fn validate_and_decode_refuse_non_canonical_entries() {
         (
             "unsorted by kind for same object_id",
             vec![
-                DataGrantEntry::new(10, 4, DATA_GRANT_OP_BIT0),
-                DataGrantEntry::new(10, 2, DATA_GRANT_OP_BIT0),
+                DataGrantEntry::new(10, 4, DATA_GRANT_OP_READ),
+                DataGrantEntry::new(10, 2, DATA_GRANT_OP_READ),
             ],
             WireError::InvalidField(
                 "data_grant.entries must be strictly ascending by (object_id, kind)",
@@ -528,8 +528,8 @@ fn validate_and_decode_refuse_non_canonical_entries() {
         (
             "duplicate (object_id, kind) with identical ops",
             vec![
-                DataGrantEntry::new(10, 3, DATA_GRANT_OP_BIT0),
-                DataGrantEntry::new(10, 3, DATA_GRANT_OP_BIT0),
+                DataGrantEntry::new(10, 3, DATA_GRANT_OP_READ),
+                DataGrantEntry::new(10, 3, DATA_GRANT_OP_READ),
             ],
             WireError::InvalidField(
                 "data_grant.entries must be strictly ascending by (object_id, kind)",
@@ -538,8 +538,8 @@ fn validate_and_decode_refuse_non_canonical_entries() {
         (
             "duplicate (object_id, kind) with different ops",
             vec![
-                DataGrantEntry::new(10, 3, DATA_GRANT_OP_BIT0),
-                DataGrantEntry::new(10, 3, DATA_GRANT_OP_BIT1),
+                DataGrantEntry::new(10, 3, DATA_GRANT_OP_READ),
+                DataGrantEntry::new(10, 3, DATA_GRANT_OP_WRITE),
             ],
             WireError::InvalidField(
                 "data_grant.entries must be strictly ascending by (object_id, kind)",
@@ -572,42 +572,42 @@ fn allows_and_allows_ephemeral_check_exact_entries_and_neighbours() {
     //   (10, 1 Ring, BIT0)
     //   (10, 3 Dict, BIT0 | BIT1)
     //   (256, 8 Future, BIT1 | DELETE)
-    assert!(grant.allows(1, 10, DATA_GRANT_OP_BIT0));
-    assert!(!grant.allows(1, 10, DATA_GRANT_OP_BIT1));
+    assert!(grant.allows(1, 10, DATA_GRANT_OP_READ));
+    assert!(!grant.allows(1, 10, DATA_GRANT_OP_WRITE));
     assert!(!grant.allows(1, 10, DATA_GRANT_OP_DELETE));
-    assert!(!grant.allows(1, 10, DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1));
+    assert!(!grant.allows(1, 10, DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE));
 
     // Same id, other kinds (neighbours around kind 1 and 3).
-    assert!(!grant.allows(2, 10, DATA_GRANT_OP_BIT0));
-    assert!(!grant.allows(4, 10, DATA_GRANT_OP_BIT0));
-    assert!(!grant.allows(8, 10, DATA_GRANT_OP_BIT1));
+    assert!(!grant.allows(2, 10, DATA_GRANT_OP_READ));
+    assert!(!grant.allows(4, 10, DATA_GRANT_OP_READ));
+    assert!(!grant.allows(8, 10, DATA_GRANT_OP_WRITE));
 
     // Same kind, neighbouring object ids.
-    assert!(!grant.allows(1, 9, DATA_GRANT_OP_BIT0));
-    assert!(!grant.allows(1, 11, DATA_GRANT_OP_BIT0));
-    assert!(!grant.allows(3, 9, DATA_GRANT_OP_BIT0));
-    assert!(!grant.allows(3, 11, DATA_GRANT_OP_BIT0));
-    assert!(!grant.allows(8, 255, DATA_GRANT_OP_BIT1));
-    assert!(!grant.allows(8, 257, DATA_GRANT_OP_BIT1));
+    assert!(!grant.allows(1, 9, DATA_GRANT_OP_READ));
+    assert!(!grant.allows(1, 11, DATA_GRANT_OP_READ));
+    assert!(!grant.allows(3, 9, DATA_GRANT_OP_READ));
+    assert!(!grant.allows(3, 11, DATA_GRANT_OP_READ));
+    assert!(!grant.allows(8, 255, DATA_GRANT_OP_WRITE));
+    assert!(!grant.allows(8, 257, DATA_GRANT_OP_WRITE));
 
     // Second and third entries with multiple bits.
-    assert!(grant.allows(3, 10, DATA_GRANT_OP_BIT0));
-    assert!(grant.allows(3, 10, DATA_GRANT_OP_BIT1));
-    assert!(grant.allows(3, 10, DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1));
+    assert!(grant.allows(3, 10, DATA_GRANT_OP_READ));
+    assert!(grant.allows(3, 10, DATA_GRANT_OP_WRITE));
+    assert!(grant.allows(3, 10, DATA_GRANT_OP_READ | DATA_GRANT_OP_WRITE));
     assert!(!grant.allows(3, 10, DATA_GRANT_OP_DELETE));
 
-    assert!(!grant.allows(8, 256, DATA_GRANT_OP_BIT0));
-    assert!(grant.allows(8, 256, DATA_GRANT_OP_BIT1));
+    assert!(!grant.allows(8, 256, DATA_GRANT_OP_READ));
+    assert!(grant.allows(8, 256, DATA_GRANT_OP_WRITE));
     assert!(grant.allows(8, 256, DATA_GRANT_OP_DELETE));
-    assert!(grant.allows(8, 256, DATA_GRANT_OP_BIT1 | DATA_GRANT_OP_DELETE));
+    assert!(grant.allows(8, 256, DATA_GRANT_OP_WRITE | DATA_GRANT_OP_DELETE));
 
     // Invalid inputs always return false.
-    assert!(!grant.allows(0, 10, DATA_GRANT_OP_BIT0));
-    assert!(!grant.allows(9, 10, DATA_GRANT_OP_BIT0));
-    assert!(!grant.allows(1, 0, DATA_GRANT_OP_BIT0));
+    assert!(!grant.allows(0, 10, DATA_GRANT_OP_READ));
+    assert!(!grant.allows(9, 10, DATA_GRANT_OP_READ));
+    assert!(!grant.allows(1, 0, DATA_GRANT_OP_READ));
     assert!(!grant.allows(1, 10, 0));
     assert!(!grant.allows(1, 10, 1 << 3));
-    assert!(!grant.allows(1, 10, DATA_GRANT_OP_BIT0 | (1 << 3)));
+    assert!(!grant.allows(1, 10, DATA_GRANT_OP_READ | (1 << 3)));
 
     // Ephemeral kinds: bits 1, 3, 8 set.
     for kind in 0u8..=u8::MAX {

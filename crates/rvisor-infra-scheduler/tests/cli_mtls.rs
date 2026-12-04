@@ -37,11 +37,10 @@ use rvisor_infra_svid::{
     TwoLoopAuthority, now_unix_secs, write_svid_pem_files,
 };
 use rvisor_protocol::{
-    AdmitDecision, AffinityHint, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode,
-    DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, HashAlgorithm,
-    HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, JoinRequest,
-    LeaderTerm, LeaseRenewRequest, PreemptionOutcome, RECORD_VERSION, RequestId, SpawnAdmitReply,
-    WorkerMessage,
+    AdmitDecision, AffinityHint, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, ExitReason,
+    ExitRecord, ExitReport, FRAME_MAGIC, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
+    JobId, JobKind, JobRuntime, JobTier, JoinRequest, LeaderTerm, LeaseRenewRequest,
+    PROTOCOL_VERSION, PreemptionOutcome, RECORD_VERSION, RequestId, SpawnAdmitReply, WorkerMessage,
 };
 
 const TRUST_DOMAIN: &str = "rvisor.internal";
@@ -265,8 +264,8 @@ fn make_probe() -> HostProbe {
 
 fn make_join_request(identity: &str) -> WorkerMessage {
     WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: DEFAULT_FRAME_VERSION,
-        max_protocol_version: DEFAULT_FRAME_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: "127.0.0.1:42001".into(),
         tunnel_addr: String::new(),

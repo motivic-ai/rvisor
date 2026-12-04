@@ -56,6 +56,7 @@ rvisor-infra-ami = { path = "crates/rvisor-infra-ami" }
 rvisor-infra-svid = { path = "crates/rvisor-infra-svid" }
 
 # Shared tier
+rvisor-common = { path = "crates/rvisor-common" }
 rvisor-protocol = { path = "crates/rvisor-protocol" }
 rvisor-rpc = { path = "crates/rvisor-rpc" }
 rvisor-blob = { path = "crates/rvisor-blob" }
@@ -124,3 +125,13 @@ wasmtime = { version = "51.0.0", default-features = false, features = ["cranelif
 
 # External dependencies (data swath: CRC32C through the CPU's instructions (SSE4.2 `crc32`, arm64 `crc32c`) behind a safe API with run-time detection, contains `unsafe`; optional in rvisor-infra-data behind the off-by-default `crc-bench` feature; build script generates tables and pulls in rustc_version + semver at build time only, 0 proc-macros)
 crc32c = "0.6"
+
+# External dependencies (shared tier / control swath: zero proc-macros)
+# dev-only temp dirs replacing hand-rolled TempDir structs; 0 proc-macros
+tempfile = "3"
+# zero-dep CLI argument parser replacing hand-rolled argv loops; 0 proc-macros
+lexopt = "0.3"
+# zero-proc-macro core serialization traits for `serde_json`; no `derive`
+serde = { version = "1", default-features = false, features = ["std"] }
+# audited RFC 8259 JSON parser/serializer; 0 proc-macros
+serde_json = "1"

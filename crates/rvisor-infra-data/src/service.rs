@@ -12986,8 +12986,8 @@ mod tests {
             grant.entries.push(rvisor_protocol::DataGrantEntry::new(
                 id,
                 kind as u8,
-                rvisor_protocol::DATA_GRANT_OP_BIT0
-                    | rvisor_protocol::DATA_GRANT_OP_BIT1
+                rvisor_protocol::DATA_GRANT_OP_READ
+                    | rvisor_protocol::DATA_GRANT_OP_WRITE
                     | rvisor_protocol::DATA_GRANT_OP_DELETE,
             ));
             let grant = svc.admit_grant(grant).unwrap();
@@ -13227,7 +13227,7 @@ mod tests {
         g.entries.push(rvisor_protocol::DataGrantEntry::new(
             oid,
             ObjectKind::Counter as u8,
-            rvisor_protocol::DATA_GRANT_OP_BIT1,
+            rvisor_protocol::DATA_GRANT_OP_WRITE,
         ));
         let low = svc.admit_grant(g).unwrap();
         std::thread::scope(|scope| {
@@ -13258,7 +13258,7 @@ mod tests {
             newer.entries.push(rvisor_protocol::DataGrantEntry::new(
                 oid,
                 ObjectKind::Counter as u8,
-                rvisor_protocol::DATA_GRANT_OP_BIT0,
+                rvisor_protocol::DATA_GRANT_OP_READ,
             ));
             let newer = svc.admit_grant(newer).unwrap();
             let read = || {

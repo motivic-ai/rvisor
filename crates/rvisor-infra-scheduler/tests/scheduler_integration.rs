@@ -163,7 +163,7 @@ fn join_worker(
     send_frame(
         &mut stream,
         &WorkerMessage::JoinRequest(JoinRequest {
-            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),
@@ -3546,7 +3546,7 @@ fn join_tunnel_addr_is_carried_to_summaries_and_invalid_values_are_refused() {
         send_frame(
             &mut s,
             &WorkerMessage::JoinRequest(JoinRequest {
-                min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
                 max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
                 identity: format!("bad-tunnel-{idx}"),
                 listen_addr: "127.0.0.1:41000".into(),
@@ -3582,7 +3582,7 @@ fn join_tunnel_addr_is_carried_to_summaries_and_invalid_values_are_refused() {
         send_frame(
             &mut s,
             &WorkerMessage::JoinRequest(JoinRequest {
-                min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+                min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
                 max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
                 identity: id.into(),
                 listen_addr: "127.0.0.1:41001".into(),
@@ -4723,7 +4723,7 @@ fn join_negotiates_the_current_protocol_version_end_to_end_and_refuses_older_ver
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     let join = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        min_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: "current-worker".into(),
         listen_addr: "127.0.0.1:0".into(),

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rvisor_protocol::{
-    GpuClass, GpuSlotClass, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION, JoinRequest,
-    MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, PROTOCOL_VERSION, WorkerMessage,
+    GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest, MAX_GPU_CLASS_STRING_LEN,
+    MAX_GPU_SLOT_CLASSES, PROTOCOL_VERSION, WorkerMessage,
 };
 use rvisor_warden_gpu::inventory::{
     DeviceNode, GpuSlotDetail, MigSlot, NVIDIA_MAJOR, host_gpu_inventory, parse_char_majors,
@@ -300,9 +300,7 @@ fn join_round_trip(gpu_classes: Vec<GpuSlotClass>) {
             gpu_classes,
         },
     });
-    let frame = msg
-        .encode_frame_with_version(JOIN_GPU_CLASSES_VERSION, 1)
-        .unwrap();
+    let frame = msg.encode_frame_with_version(PROTOCOL_VERSION, 1).unwrap();
     assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, msg);
 }
 

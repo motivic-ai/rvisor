@@ -862,7 +862,9 @@ fn bounded_add_observes_grant_expiry_during_its_prefix() {
 }
 
 fn expire_before_add(initially_bounded: bool) {
-    use rvisor_protocol::{Attempt, DATA_GRANT_OP_BIT1, DataGrant, DataGrantEntry, PlacementEpoch};
+    use rvisor_protocol::{
+        Attempt, DATA_GRANT_OP_WRITE, DataGrant, DataGrantEntry, PlacementEpoch,
+    };
 
     let dir = fresh_dir("burst-grant");
     let clock = Arc::new(crate::ManualClock::new(1000));
@@ -886,7 +888,7 @@ fn expire_before_add(initially_bounded: bool) {
         namespace: "sync".into(),
         holder: "spiffe://test/worker".into(),
         entries: [b, a]
-            .map(|id| DataGrantEntry::new(id, ObjectKind::Counter as u8, DATA_GRANT_OP_BIT1))
+            .map(|id| DataGrantEntry::new(id, ObjectKind::Counter as u8, DATA_GRANT_OP_WRITE))
             .to_vec(),
     });
     let svc = node.srv.service();

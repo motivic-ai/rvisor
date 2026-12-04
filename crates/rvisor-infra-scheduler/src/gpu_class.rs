@@ -1,6 +1,6 @@
 //! GPU slot class interning and placement requirement matching for `rvisor-infra-scheduler`.
 //!
-//! Workers joining at [`rvisor_protocol::JOIN_GPU_CLASSES_VERSION`] (or replicated via
+//! Workers joining at [`rvisor_protocol::PROTOCOL_VERSION`] (or replicated via
 //! `rvisor-infra-membership`) advertise their assignable GPU slots as [`GpuSlotClass`] entries
 //! on [`rvisor_protocol::HostProbe::gpu_classes`]. This module interns [`GpuClass`] values into
 //! compact [`GpuClassId`] handles stored alongside [`crate::WorkerTable`] and provides

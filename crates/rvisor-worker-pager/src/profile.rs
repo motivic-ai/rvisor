@@ -35,8 +35,8 @@ pub const BLOB_PROFILE_MAGIC: [u8; 4] = *b"RVBP";
 /// Current binary payload version for [`BlobProfile`].
 pub const BLOB_PROFILE_VERSION: u16 = 1;
 
-/// Fixed magic identifying a [`HotSetHintIndex`] payload inside `IndexKind::WorkingSetList` (`"RVHS"`).
-pub const HOT_SET_HINT_MAGIC: [u8; 4] = *b"RVHS";
+/// Fixed magic identifying a [`HotSetHintIndex`] payload inside `IndexKind::WorkingSetList` (`"RVHH"`).
+pub const HOT_SET_HINT_MAGIC: [u8; 4] = rvisor_protocol::magic::HOT_SET_HINT_MAGIC;
 
 /// Current binary payload version for [`HotSetHintIndex`].
 pub const HOT_SET_HINT_VERSION: u16 = 1;

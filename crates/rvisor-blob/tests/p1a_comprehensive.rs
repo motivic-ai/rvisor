@@ -782,9 +782,17 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
         Err(BlobError::InvalidFormat(_))
     ));
 
+    // Wrong payload magic rejected.
+    let mut bad_magic = env.clone();
+    bad_magic.payload[0..4].copy_from_slice(b"XXXX");
+    assert!(matches!(
+        ColdBootSpec::from_envelope(&bad_magic),
+        Err(BlobError::InvalidMagic { .. })
+    ));
+
     // Unsupported spec_version rejected.
     let mut bad_ver = env.clone();
-    bad_ver.payload[0..2].copy_from_slice(&4u16.to_le_bytes());
+    bad_ver.payload[4..6].copy_from_slice(&4u16.to_le_bytes());
     assert!(matches!(
         ColdBootSpec::from_envelope(&bad_ver),
         Err(BlobError::UnsupportedVersion { version: 4, .. })
@@ -792,7 +800,7 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
 
     // Out-of-bounds image_ref_index rejected.
     let mut bad_ref_idx = env.clone();
-    bad_ref_idx.payload[2..6].copy_from_slice(&1u32.to_le_bytes());
+    bad_ref_idx.payload[6..10].copy_from_slice(&1u32.to_le_bytes());
     assert!(matches!(
         ColdBootSpec::from_envelope(&bad_ref_idx),
         Err(BlobError::InvalidFormat(_))
@@ -821,8 +829,8 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
 
     // Invalid UTF-8 in argv rejected.
     let mut bad_utf8 = env.clone();
-    // Payload: ver(2) + img_idx(4) + argv_count(4) + argv[0].len(4) + "/init"(5)
-    bad_utf8.payload[14] = 0xFF;
+    // Payload: magic(4) + ver(2) + img_idx(4) + argv_count(4) + argv[0].len(4) + "/init"(5)
+    bad_utf8.payload[18] = 0xFF;
     assert!(matches!(
         ColdBootSpec::from_envelope(&bad_utf8),
         Err(BlobError::InvalidFormat(_))
@@ -830,7 +838,7 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
 
     // Huge bogus argv count does not OOM.
     let mut huge_count = env.clone();
-    huge_count.payload[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+    huge_count.payload[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         ColdBootSpec::from_envelope(&huge_count),
         Err(BlobError::BufferTooShort { .. })

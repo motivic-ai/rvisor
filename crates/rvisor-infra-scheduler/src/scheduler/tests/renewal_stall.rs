@@ -158,7 +158,7 @@ fn the_frame_types_read_past_are_the_protocols() {
 /// How many reports fill a session backlog.
 fn full_backlog(shared: &SchedulerShared) -> u64 {
     let frame = WorkerMessage::TerminateResponse(RESPONSE)
-        .encode_frame_with_version(rvisor_protocol::DEFAULT_FRAME_VERSION, 0)
+        .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 0)
         .unwrap();
     let payload = frame[FrameHeader::WIRE_LEN..].to_vec();
     (shared.session_backlog_bytes / queued_bytes(&payload)) as u64
@@ -587,7 +587,7 @@ fn a_backlog_is_full_by_its_bytes_however_few_frames_hold_them() {
             thread::yield_now();
         }
         let telemetry = telemetry(&join, 6_000)
-            .encode_frame_with_version(rvisor_protocol::DEFAULT_FRAME_VERSION, 2)
+            .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 2)
             .unwrap();
         // Each is read into 64 KiB or 96 KiB; the 16 MiB of a backlog hold 255 at most. The
         // writer may block on a full socket once the reader has stopped, so it is not this thread.

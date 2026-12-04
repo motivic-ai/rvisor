@@ -59,6 +59,7 @@ fn string_list(out: &mut Vec<u8>, items: &[&str]) {
 /// Build a raw `IndexEnvelope` from explicit `flags` and `(tag, body)` sections.
 fn raw_envelope(flags: u32, sections: &[(u16, &[u8])]) -> IndexEnvelope {
     let mut payload = Vec::new();
+    payload.extend_from_slice(&rvisor_protocol::magic::COLD_BOOT_SPEC_MAGIC);
     payload.extend_from_slice(&COLD_BOOT_SPEC_VERSION.to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes());
     string_list(&mut payload, &["/bin/sh"]);
@@ -99,6 +100,7 @@ fn plain_and_tty_specs_have_the_documented_bytes() {
         expected.extend_from_slice(&1u32.to_le_bytes());
         expected.extend_from_slice(&0u32.to_le_bytes());
         expected.extend_from_slice(&hash_data(b"image").to_bytes());
+        expected.extend_from_slice(&rvisor_protocol::magic::COLD_BOOT_SPEC_MAGIC);
         expected.extend_from_slice(&3u16.to_le_bytes());
         expected.extend_from_slice(&0u32.to_le_bytes());
         string_list(&mut expected, &["/bin/sh", "-c", "id"]);
@@ -669,7 +671,7 @@ fn volume_mounts_body_truncation_and_oversize_path_len_are_rejected() {
 fn every_other_version_is_refused() {
     for version in [0u16, 1, 2, 4, u16::MAX] {
         let mut env = raw_envelope(0, &[(1, b"/app")]);
-        env.payload[0..2].copy_from_slice(&version.to_le_bytes());
+        env.payload[4..6].copy_from_slice(&version.to_le_bytes());
         assert!(
             matches!(
                 ColdBootSpec::from_envelope(&env),
@@ -697,12 +699,13 @@ fn every_other_version_is_refused() {
 #[test]
 fn payloads_shaped_like_the_removed_versions_are_refused() {
     let mut v1 = Vec::new();
+    v1.extend_from_slice(&rvisor_protocol::magic::COLD_BOOT_SPEC_MAGIC);
     v1.extend_from_slice(&1u16.to_le_bytes());
     v1.extend_from_slice(&0u32.to_le_bytes());
     string_list(&mut v1, &["/bin/sh"]);
     string_list(&mut v1, &[]);
     let mut v2 = v1.clone();
-    v2[0..2].copy_from_slice(&2u16.to_le_bytes());
+    v2[4..6].copy_from_slice(&2u16.to_le_bytes());
     v2.extend_from_slice(&1u32.to_le_bytes());
 
     for (version, payload) in [(1u16, v1), (2, v2)] {
@@ -729,7 +732,7 @@ fn the_image_is_the_only_ref_and_its_index_is_zero() {
 
     let mut second_ref = canonical.clone();
     second_ref.refs = vec![extra, spec.image];
-    second_ref.payload[2..6].copy_from_slice(&1u32.to_le_bytes());
+    second_ref.payload[6..10].copy_from_slice(&1u32.to_le_bytes());
     assert!(matches!(
         ColdBootSpec::from_envelope(&second_ref),
         Err(BlobError::InvalidFormat(_))
@@ -743,7 +746,7 @@ fn the_image_is_the_only_ref_and_its_index_is_zero() {
     ));
 
     let mut index_one = canonical;
-    index_one.payload[2..6].copy_from_slice(&1u32.to_le_bytes());
+    index_one.payload[6..10].copy_from_slice(&1u32.to_le_bytes());
     assert!(matches!(
         ColdBootSpec::from_envelope(&index_one),
         Err(BlobError::InvalidFormat(_))
