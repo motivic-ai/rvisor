@@ -285,7 +285,7 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
         .env_remove("RVISOR_RPC_URL")
         .env("RVISOR_API_URL", url)
         .env("RVISOR_API_KEY_FILE", &key_path)
-        .args(["--json", "create"])
+        .args(["--json", "sandbox", "create"])
         .output()
         .expect("run rvisor create");
     assert!(
@@ -298,7 +298,7 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
         .env_remove("RVISOR_API_KEY_FILE")
         .env_remove("RVISOR_RPC_URL")
         .env("RVISOR_API_URL", url)
-        .args(["--json", "create"])
+        .args(["--json", "sandbox", "create"])
         .output()
         .expect("run rvisor create");
     assert!(!denied.status.success(), "create without a key succeeded");
@@ -309,7 +309,7 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
         .env_remove("RVISOR_API_KEY_FILE")
         .env_remove("RVISOR_API_URL")
         .env_remove("RVISOR_RPC_URL")
-        .args(["--url", rpc_url, "--json", "ls"])
+        .args(["--url", rpc_url, "--json", "sandbox", "ls"])
         .output()
         .expect("run rvisor ls over RVRP without key");
     assert!(
@@ -322,7 +322,15 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
         .env_remove("RVISOR_API_KEY_FILE")
         .env_remove("RVISOR_API_URL")
         .env_remove("RVISOR_RPC_URL")
-        .args(["--url", rpc_url, "--api-key", "wrong-key", "--json", "ls"])
+        .args([
+            "--url",
+            rpc_url,
+            "--api-key",
+            "wrong-key",
+            "--json",
+            "sandbox",
+            "ls",
+        ])
         .output()
         .expect("run rvisor ls over RVRP with wrong key");
     assert!(
@@ -335,7 +343,15 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
         .env_remove("RVISOR_API_KEY_FILE")
         .env_remove("RVISOR_API_URL")
         .env_remove("RVISOR_RPC_URL")
-        .args(["--url", rpc_url, "--api-key", key, "--json", "ls"])
+        .args([
+            "--url",
+            rpc_url,
+            "--api-key",
+            key,
+            "--json",
+            "sandbox",
+            "ls",
+        ])
         .output()
         .expect("run rvisor ls over RVRP with valid key");
     assert!(

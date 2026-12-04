@@ -259,7 +259,7 @@ fn local_up_real_with_args(
 fn create_running_guest(env: &StackEnv) {
     let created = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .env("RVISOR_API_URL", &env["RVISOR_API_URL"])
-        .args(["--json", "create", "--wait"])
+        .args(["--json", "sandbox", "create", "--wait"])
         .args(["--spec-digest", &env["RVISOR_SPEC_DIGEST"]])
         .args(["--image-digest", &env["RVISOR_IMAGE_DIGEST"]])
         .output()
