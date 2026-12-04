@@ -88,33 +88,7 @@ pub fn is_gpu_slot_checkpointable(class: &GpuClass) -> bool {
     class.mig_profile.is_empty()
 }
 
-/// Token-based case-insensitive GPU model matcher.
-///
-/// Splits both `advertised_model` and `requested_kind` on non-alphanumeric separators
-/// (`' '`, `'-'`, `'_'`, `'/'`, etc.) and checks that every requested token appears as an
-/// exact token in `advertised_model`. This matches `"H100"` or `"H100-80GB"` against
-/// `"NVIDIA H100 80GB HBM3"` while preventing false positives such as `"A10"` matching
-/// `"NVIDIA A100-SXM4-80GB"` or `"L4"` matching `"NVIDIA L40S"`.
-pub fn gpu_model_matches(advertised_model: &str, requested_kind: &str) -> bool {
-    let req_tokens: Vec<String> = split_model_tokens(requested_kind);
-    if req_tokens.is_empty() {
-        return false;
-    }
-    let adv_tokens: Vec<String> = split_model_tokens(advertised_model);
-    if adv_tokens.is_empty() {
-        return false;
-    }
-    req_tokens
-        .iter()
-        .all(|rt| adv_tokens.iter().any(|at| at == rt))
-}
-
-fn split_model_tokens(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| tok.to_ascii_lowercase())
-        .collect()
-}
+pub use rvisor_protocol::gpu_model_matches;
 
 /// Scheduler GPU placement requirement matched against a worker's [`HostProbe::gpu_classes`]
 /// (or legacy [`HostProbe::gpu_count`] when no class-specific constraint is requested).
@@ -315,18 +289,6 @@ mod tests {
         assert_eq!(interner.get(id1), Some(&c1));
         assert_eq!(interner.get(id2), Some(&c2));
         assert_eq!(interner.id_of(&c1), Some(id1));
-    }
-
-    #[test]
-    fn gpu_model_token_matching_avoids_false_positives() {
-        assert!(gpu_model_matches("NVIDIA H100 80GB HBM3", "H100"));
-        assert!(gpu_model_matches("NVIDIA H100 80GB HBM3", "h100-80gb"));
-        assert!(gpu_model_matches("NVIDIA H100 80GB HBM3", "nvidia-h100"));
-        assert!(gpu_model_matches("NVIDIA L4", "L4"));
-        assert!(!gpu_model_matches("NVIDIA L40S", "L4"));
-        assert!(!gpu_model_matches("NVIDIA A100-SXM4-80GB", "A10"));
-        assert!(gpu_model_matches("NVIDIA A100-SXM4-80GB", "A100"));
-        assert!(!gpu_model_matches("NVIDIA H100 80GB HBM3", ""));
     }
 
     #[test]

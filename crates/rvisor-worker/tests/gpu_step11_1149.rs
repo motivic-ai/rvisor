@@ -340,7 +340,11 @@ fn recv_worker_msg(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
 }
 
 fn accept_and_join(listener: &TcpListener) -> TcpStream {
-    accept_and_join_until(listener, Instant::now() + Duration::from_secs(10), 30_000)
+    accept_and_join_with_probe(listener).0
+}
+
+fn accept_and_join_with_probe(listener: &TcpListener) -> (TcpStream, HostProbe) {
+    accept_and_join_until_with_probe(listener, Instant::now() + Duration::from_secs(10), 30_000)
 }
 
 fn accept_and_join_until(
@@ -348,6 +352,14 @@ fn accept_and_join_until(
     deadline: Instant,
     lease_duration_ms: u64,
 ) -> TcpStream {
+    accept_and_join_until_with_probe(listener, deadline, lease_duration_ms).0
+}
+
+fn accept_and_join_until_with_probe(
+    listener: &TcpListener,
+    deadline: Instant,
+    lease_duration_ms: u64,
+) -> (TcpStream, HostProbe) {
     listener.set_nonblocking(true).unwrap();
     let mut stream = loop {
         match listener.accept() {
@@ -363,7 +375,9 @@ fn accept_and_join_until(
         .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
         .unwrap();
     let (hdr, msg) = recv_worker_msg(&mut stream);
-    assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
+    let WorkerMessage::JoinRequest(join) = msg else {
+        panic!("expected join")
+    };
     send_worker_msg(
         &mut stream,
         &WorkerMessage::JoinResponse(JoinResponse {
@@ -377,7 +391,7 @@ fn accept_and_join_until(
         }),
         hdr.correlation_id,
     );
-    stream
+    (stream, join.probe)
 }
 
 fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
@@ -385,6 +399,8 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
     request_id[..8].copy_from_slice(&job_id.sequence.to_le_bytes());
     request_id[8..].copy_from_slice(&epoch.to_le_bytes());
     SpawnItem {
+        gpu_count: 1,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id,
         job_id,
         attempt: Attempt(1),
@@ -930,13 +946,25 @@ enum BrokerJob {
     Gpu,
     ReplaceUuid,
     RemoveNvidiaOnRetry,
+    Mixed,
+}
+
+#[test]
+fn gpu_request_mixed_models_from_admission_to_warden() {
+    run_broker_job(BrokerJob::Mixed);
 }
 
 fn run_broker_job(case: BrokerJob) {
-    let gpu_every_job = case != BrokerJob::Cpu;
+    let requests_gpu = case != BrokerJob::Cpu;
     let dir = TempDir::new("gpu11-e2e");
     let sysfs = dir.path().join("sysfs");
-    let (whole_slot, _mig_slot) = setup_synthetic_nvidia_sysfs(&sysfs);
+    let (first, mig) = setup_synthetic_nvidia_sysfs(&sysfs);
+    let whole_slot = if case == BrokerJob::Mixed {
+        fs::remove_dir_all(sysfs.join("proc/driver/nvidia/capabilities/gpu2")).unwrap();
+        GpuSlotKey::whole_gpu(mig.host_minor, mig.uuid)
+    } else {
+        first
+    };
 
     let cgroup_parent = dir.path().join("broker-cgroups");
     let state_dir = dir.path().join("broker-state");
@@ -962,7 +990,7 @@ fn run_broker_job(case: BrokerJob) {
 
     let warden_args_log = dir.path().join("warden-args.log");
     let attempt_file = dir.path().join("warden-attempt.txt");
-    if !gpu_every_job {
+    if !requests_gpu {
         fs::write(&attempt_file, "1").unwrap();
     }
     let test_exe = std::env::current_exe().expect("current_exe");
@@ -1009,7 +1037,11 @@ fn run_broker_job(case: BrokerJob) {
 
     let scrub_adapter = Arc::new(
         PersistedGpuScrubAdapter::open(
-            [whole_slot],
+            if case == BrokerJob::Mixed {
+                vec![first, whole_slot]
+            } else {
+                vec![whole_slot]
+            },
             "boot-e2e",
             &mark_dir,
             Box::new(MockGpuScrubber::new()),
@@ -1017,8 +1049,8 @@ fn run_broker_job(case: BrokerJob) {
         )
         .expect("scrub adapter"),
     );
-    scrub_adapter.scrub_all_dirty();
-    assert!(scrub_adapter.slot_state(&whole_slot).unwrap().is_clean());
+    scrub_adapter.scrub_slot(&first).unwrap();
+    assert!(scrub_adapter.slot_state(&first).unwrap().is_clean());
 
     if case == BrokerJob::ReplaceUuid {
         let info = dir
@@ -1050,7 +1082,7 @@ fn run_broker_job(case: BrokerJob) {
         vpc_id: 0,
         imds_endpoint: None,
         imds_poll_interval_ms: DEFAULT_IMDS_POLL_INTERVAL_MS,
-        warden_pool_size: usize::from(gpu_every_job), // GPU jobs must bypass the idle pool.
+        warden_pool_size: usize::from(requests_gpu), // GPU jobs must bypass the idle pool.
         exposure_reserve_ms: None,
         initial_drain_rate_bps: None,
         pass_interval_ms: 0,
@@ -1061,9 +1093,8 @@ fn run_broker_job(case: BrokerJob) {
         data_socket: None,
         data_worker_socket: None,
         data_namespace_prefix: None,
-        gpu_scrub_command: None,
+        gpu_scrub_command: (case == BrokerJob::Mixed).then(|| "/bin/false".into()),
         gpu_scrub_timeout_ms: 60_000,
-        gpu_every_job,
         gpu_broker_cgroup_parent: None,
         gpu_broker_uid: None,
         gpu_broker_gid: None,
@@ -1082,9 +1113,68 @@ fn run_broker_job(case: BrokerJob) {
     broker_guard.track(job_id);
     thread::scope(|scope| {
         let worker_handle = scope.spawn(move || rvisor_worker::worker::run(cfg));
-        let mut cp = accept_and_join(&cp_listener);
+        let (mut cp, probe) = accept_and_join_with_probe(&cp_listener);
+        if case == BrokerJob::Mixed {
+            assert_eq!(probe.gpu_count, 2);
+            assert_eq!(probe.gpu_classes.len(), 2);
+        } else {
+            assert_eq!(probe.gpu_count, 0);
+            assert!(probe.gpu_classes.is_empty());
+        }
 
-        let item = make_spawn_item(job_id, 99, 1);
+        if case == BrokerJob::Mixed {
+            for (seq, count, kind, bare, reason) in [
+                (
+                    31,
+                    1,
+                    "a100",
+                    false,
+                    rvisor_protocol::RefusalReason::NoCapacity,
+                ),
+                (
+                    32,
+                    1,
+                    "l40s",
+                    false,
+                    rvisor_protocol::RefusalReason::NoCapacity,
+                ),
+                (33, 2, "", false, rvisor_protocol::RefusalReason::NoCapacity),
+                (34, 1, "", true, rvisor_protocol::RefusalReason::InvalidSpec),
+            ] {
+                let mut item = make_spawn_item(JobId::new(3, seq), 99, 1);
+                item.gpu_count = count;
+                if !kind.is_empty() {
+                    item.gpu_kind = rvisor_protocol::GpuKind::new(kind).unwrap();
+                }
+                if bare {
+                    let SpawnSource::ColdBoot { spec } = item.source else {
+                        unreachable!()
+                    };
+                    item.source = SpawnSource::Bare { spec };
+                    item.runtime = rvisor_protocol::JobRuntime::Bare;
+                }
+                send_worker_msg(
+                    &mut cp,
+                    &WorkerMessage::SpawnBatch(SpawnBatch {
+                        leader_term: LeaderTerm(1),
+                        lease_term: LeaseTerm(1),
+                        items: vec![item],
+                    }),
+                    seq,
+                );
+                let (_, reply) = recv_worker_msg(&mut cp);
+                assert!(
+                    matches!(reply, WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(reason)),
+                    "{reply:?}"
+                );
+            }
+            scrub_adapter.scrub_slot(&whole_slot).unwrap();
+        }
+        let mut item = make_spawn_item(job_id, 99, 1);
+        if case == BrokerJob::Mixed {
+            item.gpu_kind = rvisor_protocol::GpuKind::new("a100").unwrap();
+        }
+        item.gpu_count = u16::from(requests_gpu);
         send_worker_msg(
             &mut cp,
             &WorkerMessage::SpawnBatch(SpawnBatch {
@@ -1137,7 +1227,7 @@ fn run_broker_job(case: BrokerJob) {
         assert_eq!(exit_rec.reason, ExitReason::Exited);
         assert_eq!(exit_rec.exit_code, 0);
 
-        if !gpu_every_job {
+        if !requests_gpu {
             drop(cp);
             worker_handle.join().unwrap().unwrap();
             assert!(scrub_adapter.slot_state(&whole_slot).unwrap().is_clean());
@@ -1230,7 +1320,18 @@ fn run_broker_job(case: BrokerJob) {
             2,
             "expected 2 GPU warden launches (attempt 1 fail + attempt 2 retry), got: {warden_lines:?}"
         );
+        if case == BrokerJob::Mixed {
+            assert!(scrub_adapter.slot_state(&first).unwrap().is_clean());
+        }
         for line in &gpu_warden_lines {
+            if case == BrokerJob::Mixed {
+                assert!(
+                    line.contains(&whole_slot.uuid.to_string())
+                        && line.contains("model=NVIDIA A100"),
+                    "{line}"
+                );
+                assert!(!line.contains(&first.uuid.to_string()), "{line}");
+            }
             assert!(
                 line.contains("--nvidia-driver 580.196.11"),
                 "missing driver: {line}"
@@ -1292,7 +1393,6 @@ fn scrub_worker_config(root: &Path, addr: &str, command: &Path, timeout_ms: &str
     .unwrap() else {
         panic!("worker config")
     };
-    cfg.gpu_every_job = true;
     cfg.gpu_broker_manager = Some(Arc::new(GpuBrokerManager::new(broker)));
     cfg
 }
@@ -1528,13 +1628,14 @@ fn gpu_scrub_disconnect_while_reading_the_driver_report() {
     fifo();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut worker = spawn_scrub_worker(root, &listener);
-    let mut cp = accept_and_join_until(&listener, deadline, 70_000);
-    let mut manager = writer();
-    // Replace the FIFO before letting the manager finish its own inventory read.
+    // Replace the FIFO before letting the startup inventory probe finish so the scrub thread's
+    // driver report blocks on the second FIFO across join, spawn refusal, renewal, and disconnect.
+    let mut startup = writer();
     fs::remove_file(&version).unwrap();
     fifo();
-    manager.write_all(&contents).unwrap();
-    drop(manager);
+    startup.write_all(&contents).unwrap();
+    drop(startup);
+    let mut cp = accept_and_join_until(&listener, deadline, 70_000);
     let report = writer();
 
     send_gpu_spawn(&mut cp);

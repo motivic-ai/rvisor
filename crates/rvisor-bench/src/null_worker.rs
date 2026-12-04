@@ -2005,6 +2005,8 @@ mod tests {
 
     fn sample_item(req_byte: u8, seq: u64, attempt: u32, cpu: u32, mem: u32) -> SpawnItem {
         SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [req_byte; 16],
             job_id: JobId::new(0, seq),
             attempt: Attempt(attempt),

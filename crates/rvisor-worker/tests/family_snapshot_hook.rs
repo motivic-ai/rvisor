@@ -535,7 +535,6 @@ fn make_in_process_worker_config(
         data_namespace_prefix: None,
         gpu_scrub_command: None,
         gpu_scrub_timeout_ms: 60_000,
-        gpu_every_job: false,
         gpu_broker_cgroup_parent: None,
         gpu_broker_uid: None,
         gpu_broker_gid: None,
@@ -552,6 +551,8 @@ fn make_in_process_worker_config(
 
 fn make_spawn_item(req_byte: u8, shard: u16, seq: u64) -> SpawnItem {
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [req_byte; 16],
         job_id: JobId::new(shard, seq),
         attempt: Attempt(1),

@@ -858,7 +858,8 @@ fn gpu_cleanup_hook_persisted_tears_down_confined_broker_and_marks_slot_dirty() 
         torn_down.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!handle.cgroup_path.exists());
         for err in [
-            hook.acquire_clean_slots(job, 1).unwrap_err(),
+            hook.acquire_clean_slots(job, 1, rvisor_protocol::GpuKind::ANY)
+                .unwrap_err(),
             hook.on_job_assign(job, &[second.host_minor]).unwrap_err(),
             hook.adopt_leased_slots(job, &[second]).unwrap_err(),
         ] {
@@ -877,7 +878,11 @@ fn gpu_cleanup_hook_persisted_tears_down_confined_broker_and_marks_slot_dirty() 
     assert!(scrub_adapter.slot_state(&slot0).unwrap().is_dirty());
     assert!(broker_mgr.load_record(job).unwrap().is_none());
     assert_eq!(scrub_adapter.assignable_slots(), [second]);
-    assert_eq!(hook.acquire_clean_slots(job, 1).unwrap(), [second]);
+    assert_eq!(
+        hook.acquire_clean_slots(job, 1, rvisor_protocol::GpuKind::ANY)
+            .unwrap(),
+        [second]
+    );
 
     let ops = factory.ops();
     assert!(ops.contains(&MockCgroupOp::Adopt(handle.cgroup_path.clone())));

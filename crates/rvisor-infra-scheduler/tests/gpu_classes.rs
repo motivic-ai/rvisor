@@ -104,6 +104,8 @@ fn l4_whole(count: u16) -> GpuSlotClass {
 
 fn sample_job_request() -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         request_id: [0xAA; 16],
         job_id: JobId::new(1, 1),

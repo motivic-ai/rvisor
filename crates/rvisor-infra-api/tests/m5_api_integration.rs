@@ -2254,6 +2254,8 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
         rid[..2].copy_from_slice(&sid.to_le_bytes());
         rid[2] = tenant_id as u8;
         let req = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
@@ -3590,6 +3592,8 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
         .append_create(
             Some(LeaderTerm(1)),
             JobCreateRequest {
+                gpu_count: 0,
+                gpu_kind: rvisor_protocol::GpuKind::ANY,
                 record_version: RECORD_VERSION,
                 blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
                 kind: JobKind::Sandbox,

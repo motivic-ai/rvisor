@@ -1368,6 +1368,7 @@ impl SchedulerState {
         self.worker_table.sync_soa_bytes();
 
         let mut dispatches = Vec::new();
+        let refreshed_gpus = self.refresh_gpu_jobs(&ready_jobs);
         for chunk in ready_jobs.chunks(MAX_SPAWN_BATCH_ITEMS) {
             self.place_candidates(
                 chunk,
@@ -1381,6 +1382,9 @@ impl SchedulerState {
         // pass dispatched nothing, so it takes nothing a waiting job could have used this pass.
         if dispatches.is_empty() && self.batch_fill_due(now) {
             let fill = self.batch_fill_candidates(membership_shards, now);
+            if !refreshed_gpus {
+                self.refresh_gpu_jobs(&fill);
+            }
             self.place_candidates(
                 &fill,
                 plugin_host,
@@ -1397,6 +1401,25 @@ impl SchedulerState {
         }
 
         (dispatches, earliest_retry, timed_out_exits)
+    }
+
+    fn refresh_gpu_jobs(&mut self, candidates: &[CandidateJob]) -> bool {
+        if !candidates.iter().any(|c| c.request.gpu_count > 0) {
+            return false;
+        }
+        self.worker_table.gpu_jobs.clear();
+        for job in self.jobs.values() {
+            if job.request.gpu_count > 0
+                && let Some(active) = &job.active_placement
+            {
+                self.worker_table
+                    .gpu_jobs
+                    .entry(active.worker_id)
+                    .or_default()
+                    .push((job.request.gpu_kind, job.request.gpu_count));
+            }
+        }
+        true
     }
 
     fn place_candidates(
@@ -1489,6 +1512,13 @@ impl SchedulerState {
                 cpu_millis: cand.request.cpu_millis,
                 memory_mib: cand.request.memory_mib,
             };
+            if cand.request.gpu_count > 0 {
+                self.worker_table
+                    .gpu_jobs
+                    .entry(worker_id)
+                    .or_default()
+                    .push((cand.request.gpu_kind, cand.request.gpu_count));
+            }
             let res_seq = self.reservations.record(
                 worker_id,
                 cand.job_id,
@@ -5637,6 +5667,8 @@ pub fn build_spawn_item(
     };
 
     Ok(SpawnItem {
+        gpu_count: req.gpu_count,
+        gpu_kind: req.gpu_kind,
         request_id: req.request_id,
         job_id,
         attempt,
@@ -5693,6 +5725,8 @@ mod tests {
 
     fn sample_create_request(kind: JobKind) -> JobCreateRequest {
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind,

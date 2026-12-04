@@ -38,6 +38,7 @@ pub enum FilterReject {
     UnsupportedRuntime,
     VividUnavailable,
     VividLazyMemoryUnavailable,
+    InsufficientGpus,
 }
 
 impl FilterReject {
@@ -59,6 +60,7 @@ impl FilterReject {
             Self::UnsupportedRuntime => 13,
             Self::VividUnavailable => 14,
             Self::VividLazyMemoryUnavailable => 15,
+            Self::InsufficientGpus => 16,
         }
     }
 
@@ -80,6 +82,7 @@ impl FilterReject {
             13 => Some(Self::UnsupportedRuntime),
             14 => Some(Self::VividUnavailable),
             15 => Some(Self::VividLazyMemoryUnavailable),
+            16 => Some(Self::InsufficientGpus),
             _ => None,
         }
     }
@@ -102,6 +105,7 @@ impl FilterReject {
             Self::UnsupportedRuntime => "unsupported_runtime",
             Self::VividUnavailable => "vivid_unavailable",
             Self::VividLazyMemoryUnavailable => "vivid_lazy_memory_unavailable",
+            Self::InsufficientGpus => "insufficient_gpus",
         }
     }
 }
@@ -117,6 +121,8 @@ pub struct StageContext<'a> {
     pub vivid_partial_restore: bool,
     pub connected: bool,
     pub lease_expired: bool,
+    /// Free slots whose model matches this request.
+    pub free_gpus: u16,
     /// Effective free CPU after subtracting this shard's unreflected reservations.
     pub effective_free_cpu_millis: u32,
     /// Effective free memory after subtracting this shard's unreflected reservations.
@@ -211,7 +217,7 @@ mod tests {
 
     #[test]
     fn generated_builtin_stages_are_strictly_ordered_and_complete() {
-        assert_eq!(BUILTIN_STAGES.len(), 7);
+        assert_eq!(BUILTIN_STAGES.len(), 8);
         let names: Vec<&str> = BUILTIN_STAGES.iter().map(|s| s.name).collect();
         assert_eq!(
             names,
@@ -223,6 +229,7 @@ mod tests {
                 "job_tier",
                 "capacity",
                 "vivid",
+                "gpu",
             ]
         );
         for pair in BUILTIN_STAGES.windows(2) {

@@ -82,6 +82,8 @@ fn make_request(
         BlobTag(0)
     };
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag,
         kind: JobKind::Sandbox,

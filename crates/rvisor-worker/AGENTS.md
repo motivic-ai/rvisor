@@ -1,5 +1,8 @@
 # `rvisor-worker` — Package N4
 
+The worker advertises GPUs when configured with a broker and a scrub command. Each warden job gets its spawn item’s count of clean slots matching its GPU kind. This replaces `--gpu-every-job`.
+
+
 ## Goal
 
 Implement `rvisor-worker` v0, shipped as the single static bundle executable (exposing `worker`, `pager`, `switch`, and `gpuio` personalities) for Gate G1:
