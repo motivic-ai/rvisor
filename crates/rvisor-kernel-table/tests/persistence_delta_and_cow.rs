@@ -7,8 +7,8 @@ use persistence_common::{FrozenLabel48, RowMeta24, make_label, router_host};
 use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::{Dentry, Task};
 use rvisor_kernel_table::{
-    ChunkState, Handle, PersistError, QuiescenceDomain, SnapshotImageKind, Table, TableConfig,
-    inspect_snapshot, parse_base_layout, parse_base_layout_header_only,
+    ChunkState, Handle, PersistError, Plain, QuiescenceDomain, SnapshotImageKind, Table,
+    TableConfig, inspect_snapshot, parse_base_layout, parse_base_layout_header_only,
 };
 use std::sync::Arc;
 

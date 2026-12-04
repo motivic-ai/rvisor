@@ -8,8 +8,8 @@ use rvisor_kernel_core::LockLevel;
 use rvisor_kernel_core::kind::{Dentry, Task};
 use rvisor_kernel_table::{
     AdditiveZeroUpgrade, ChunkState, ColumnDescriptor, ColumnSpec, ColumnUpgradePlan, PersistError,
-    QuiescenceDomain, SourceRowView, Table, TableConfig, TableSchemaDescriptor, TableSchemaUpgrade,
-    define_atomic_row, inspect_snapshot, parse_base_layout,
+    Plain, QuiescenceDomain, SourceRowView, Table, TableConfig, TableSchemaDescriptor,
+    TableSchemaUpgrade, define_atomic_row, inspect_snapshot, parse_base_layout,
 };
 use std::sync::Arc;
 

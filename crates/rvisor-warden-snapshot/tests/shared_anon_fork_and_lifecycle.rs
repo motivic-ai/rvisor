@@ -6,7 +6,6 @@ mod shared_anon_common;
 
 use rvisor_blob::{BlobStore, MemoryStore};
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_SHARED};
-use rvisor_kernel_arch::arm64::Arm64;
 use rvisor_kernel_core::Prot;
 use rvisor_protocol::HostArch;
 use rvisor_warden_snapshot::{

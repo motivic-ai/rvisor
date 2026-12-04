@@ -309,6 +309,7 @@ pub mod linux_host {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     const PAGEMAP_SCAN: u64 = 0xC060_6610; // _IOWR('f', 16, struct pm_scan_arg)
     const PAGE_IS_FILE: u64 = 1 << 2;

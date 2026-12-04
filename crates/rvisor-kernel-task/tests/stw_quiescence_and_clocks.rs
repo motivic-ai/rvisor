@@ -12,8 +12,8 @@ use rvisor_kernel_core::kind::AddressSpace;
 use rvisor_kernel_table::{DeferredList, Handle, OwnershipState, QuiescenceDomain};
 use rvisor_kernel_task::{
     ClockId, ClockOffsets, ClockRebase, DeferredAction, FutexError, FutexKey, RestartKind,
-    SleepResult, SnapshotClocks, StopTheWorldCoordinator, StopWorldError, TaskHandleSet,
-    TaskTables, WaitKind, WaitResult, WakeKind, apply_signed_offset,
+    SleepResult, SnapshotClocks, StopTheWorldCoordinator, StopWorldError, TASK_FLAG_STOP_REQUESTED,
+    TaskHandleSet, TaskTables, WaitKind, WaitResult, WakeKind, apply_signed_offset,
 };
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
