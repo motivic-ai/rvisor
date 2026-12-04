@@ -19,7 +19,7 @@ pub struct RunRow {
 }
 
 impl RunRow {
-    fn new(column: &str, vram_bytes: u64, run: usize) -> Self {
+    pub(super) fn new(column: &str, vram_bytes: u64, run: usize) -> Self {
         Self {
             column: column.to_owned(),
             vram_bytes,
@@ -28,12 +28,12 @@ impl RunRow {
         }
     }
 
-    fn set(&mut self, key: &'static str, value: f64) {
+    pub(super) fn set(&mut self, key: &'static str, value: f64) {
         debug_assert!(METRICS.iter().any(|m| m.0 == key));
         self.values.insert(key, value);
     }
 
-    fn lacks(&mut self, keys: &[&'static str], reason: &str) {
+    pub(super) fn lacks(&mut self, keys: &[&'static str], reason: &str) {
         for key in keys {
             self.unavailable.insert(key, reason.to_owned());
         }
@@ -57,7 +57,7 @@ pub struct GpuParityReport {
 
 impl GpuParityReport {
     /// The report of a host where the probe cannot be built: no column can run.
-    fn without_probe(mut self, why: &str) -> Self {
+    pub(super) fn without_probe(mut self, why: &str) -> Self {
         for column in &self.columns {
             self.column_unavailable
                 .insert(column.clone(), format!("the probe was not built: {why}"));
@@ -103,7 +103,7 @@ impl GpuParityReport {
             .collect()
     }
 
-    fn cell(&self, column: &str, vram_bytes: u64, key: &str) -> String {
+    pub(super) fn cell(&self, column: &str, vram_bytes: u64, key: &str) -> String {
         if let Some(reason) = self.column_unavailable.get(column) {
             return format!("unavailable: {reason}");
         }

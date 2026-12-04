@@ -314,11 +314,11 @@ pub(super) struct ClockWatch {
     stop: Arc<AtomicBool>,
     range: Arc<Mutex<Option<(i128, i128)>>>,
     t0: Instant,
-    first_sample: Instant,
+    pub(super) first_sample: Instant,
 }
 
 impl ClockWatch {
-    fn start() -> Result<Self, String> {
+    pub(super) fn start() -> Result<Self, String> {
         let t0 = Instant::now();
         let range = Arc::default();
         let first_sample = (0..100)
@@ -343,7 +343,7 @@ impl ClockWatch {
     /// Fails when the watch had no sample by `source_start`, when no closing sample can be taken
     /// now, or when the samples allow a step. A first sample read at the same instant as
     /// `source_start` passes: `start_watched` takes it first.
-    fn check(&self, source_start: Instant) -> Result<(), String> {
+    pub(super) fn check(&self, source_start: Instant) -> Result<(), String> {
         if self.first_sample > source_start {
             return Err("the clock watch started after the source".into());
         }

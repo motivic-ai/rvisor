@@ -1,5 +1,5 @@
 use crate::gpu::DiscoveredGpu;
-use rvisor_blob::IndexKind;
+use rvisor_blob::{BlobStore, IndexKind};
 use rvisor_protocol::SnapshotParts as ProtoParts;
 use rvisor_protocol::WardenSnapshotCommitted;
 use rvisor_warden_gpu::snapshot::GpuSnapshotImage;

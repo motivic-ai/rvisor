@@ -517,7 +517,7 @@ impl ControlWardenSession {
             .map_err(|e| format!("decode control message: {e}"))
     }
 
-    fn wait_stdout_line<F>(
+    pub(super) fn wait_stdout_line<F>(
         &self,
         pred: F,
         timeout: Duration,
@@ -558,7 +558,7 @@ impl ControlWardenSession {
         }
     }
 
-    fn write_stdin_line(&mut self) -> Result<(), String> {
+    pub(super) fn write_stdin_line(&mut self) -> Result<(), String> {
         let Some(ref mut stdin) = self.stdin else {
             return Err("warden stdin already closed".to_owned());
         };

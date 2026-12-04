@@ -582,9 +582,9 @@ pub(super) fn format_timed_intervals(
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OciCharDevice {
-    path: String,
-    major: u32,
-    minor: u32,
+    pub(super) path: String,
+    pub(super) major: u32,
+    pub(super) minor: u32,
 }
 
 pub(crate) fn discover_nvidia_oci_devices(gpu_minor: u32) -> Vec<OciCharDevice> {
@@ -649,7 +649,7 @@ pub(super) struct RvisorContext {
 }
 
 impl RvisorContext {
-    fn uses_assembled_image(&self) -> bool {
+    pub(super) fn uses_assembled_image(&self) -> bool {
         matches!(
             self.root,
             RvisorRoot::Image {
@@ -745,7 +745,7 @@ pub(super) struct ColumnAccum {
 }
 
 impl ColumnAccum {
-    fn record(
+    pub(super) fn record(
         &mut self,
         wall_ms: Option<f64>,
         ioctl_ms: Option<f64>,
@@ -774,7 +774,7 @@ impl ColumnAccum {
         }
     }
 
-    fn finish(self) -> ColumnStatus {
+    pub(super) fn finish(self) -> ColumnStatus {
         if self.runs == 0 {
             return ColumnStatus::empty(
                 self.first_error

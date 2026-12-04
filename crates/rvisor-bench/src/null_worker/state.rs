@@ -155,7 +155,7 @@ impl NullWorkerState {
             .push_back((correlation_id, sent_at));
     }
 
-    fn record_self_fence(&mut self, cause: &str, now: Instant) {
+    pub(super) fn record_self_fence(&mut self, cause: &str, now: Instant) {
         self.diagnostics.record(format_args!(
             "self_fence cause={cause} grant_age_ms={} pending_renewals={} last_renew_ago_ms={} dropped_jobs={} inbound_wait_ms={} inbound_backlog={} sent_frames={}",
             now.saturating_duration_since(self.lease_granted_at).as_millis(),
@@ -177,7 +177,7 @@ impl NullWorkerState {
 
     /// Count the whole batch before encoding and writing it. Each renewal or fence line
     /// records the count before the flush that follows it.
-    fn note_sent(&mut self, frames: &[OutboundFrame]) {
+    pub(super) fn note_sent(&mut self, frames: &[OutboundFrame]) {
         self.sent_frames += frames.len() as u64;
         for frame in frames {
             match frame.message {
@@ -418,7 +418,7 @@ impl NullWorkerState {
         }
     }
 
-    fn handle_lease_renew_response(
+    pub(super) fn handle_lease_renew_response(
         &mut self,
         correlation_id: u64,
         resp: LeaseRenewResponse,
@@ -541,7 +541,7 @@ impl NullWorkerState {
         ));
     }
 
-    fn handle_spawn_batch(
+    pub(super) fn handle_spawn_batch(
         &mut self,
         correlation_id: u64,
         batch: SpawnBatch,
@@ -877,7 +877,7 @@ impl NullWorkerState {
         });
     }
 
-    fn handle_terminate(
+    pub(super) fn handle_terminate(
         &mut self,
         correlation_id: u64,
         req: TerminateRequest,
@@ -1117,12 +1117,12 @@ impl NullWorkerState {
     }
 
     #[cfg(test)]
-    fn tombstone_prune_scans(&self) -> u64 {
+    pub(super) fn tombstone_prune_scans(&self) -> u64 {
         self.tombstone_prune_scans
     }
 
     #[cfg(test)]
-    fn tombstone_count(&self) -> usize {
+    pub(super) fn tombstone_count(&self) -> usize {
         self.tombstones.len()
     }
 

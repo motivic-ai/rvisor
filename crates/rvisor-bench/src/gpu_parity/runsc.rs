@@ -39,7 +39,7 @@ pub(super) struct RunscCtx {
 }
 
 impl RunscCtx {
-    fn new(
+    pub(super) fn new(
         tmp: &Path,
         bin: PathBuf,
         cuda_checkpoint: PathBuf,

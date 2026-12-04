@@ -31,7 +31,7 @@ pub(super) struct SignalStopGuard {
 }
 
 impl SignalStopGuard {
-    fn install() -> Result<Self, String> {
+    pub(super) fn install() -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         #[cfg(unix)]
         let mut ids = Vec::with_capacity(2);
@@ -50,7 +50,7 @@ impl SignalStopGuard {
         })
     }
 
-    fn flag(&self) -> &AtomicBool {
+    pub(super) fn flag(&self) -> &AtomicBool {
         &self.stop
     }
 }
@@ -67,7 +67,7 @@ impl Drop for SignalStopGuard {
 pub(super) struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, String> {
+    pub(super) fn new(prefix: &str) -> Result<Self, String> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let base = env::temp_dir();
         for _ in 0..64 {
@@ -99,7 +99,7 @@ impl TempDirGuard {
         ))
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -396,7 +396,7 @@ pub(crate) struct RunscContainerGuard {
     runsc_root: PathBuf,
     container_id: String,
     use_sudo: bool,
-    active: bool,
+    pub(super) active: bool,
 }
 
 impl RunscContainerGuard {
@@ -415,7 +415,7 @@ impl RunscContainerGuard {
         }
     }
 
-    fn delete_container(&self) {
+    pub(super) fn delete_container(&self) {
         let out = privileged_cmd(self.use_sudo, &self.runsc_bin)
             .arg(runsc_root_arg(&self.runsc_root))
             .args(["delete", "-force", &self.container_id])
@@ -835,8 +835,8 @@ pub(crate) struct AssembledGuestImage {
     pub(crate) rootfs: PathBuf,
     pub(crate) blob_dir: PathBuf,
     pub(crate) image_id: String,
-    file_count: usize,
-    driver_entries: usize,
+    pub(super) file_count: usize,
+    pub(super) driver_entries: usize,
 }
 
 pub(super) fn discover_extra_nvidia_lib_dirs() -> Vec<PathBuf> {

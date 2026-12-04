@@ -8,23 +8,23 @@ use super::*;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct LiveSnapshotTelemetry {
     snapshot_pause_ms: f64,
-    source_kept_running: bool,
-    checkpoint_count: u64,
+    pub(super) source_kept_running: bool,
+    pub(super) checkpoint_count: u64,
 }
 
 /// Parsed telemetry emitted by the `uuid_remap_clone` probe.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct UuidRemapCloneTelemetry {
     clone_start_and_serve_ms: f64,
-    uuid_remapped: bool,
+    pub(super) uuid_remapped: bool,
 }
 
 /// Parsed telemetry emitted by the `uvm_pre_lock_refusal` probe.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct UvmRefusalTelemetry {
-    refused: bool,
+    pub(super) refused: bool,
     refusal_latency_ms: f64,
-    lock_call_count: u64,
+    pub(super) lock_call_count: u64,
     sandbox_unaffected: bool,
     refusal_reason: String,
 }
