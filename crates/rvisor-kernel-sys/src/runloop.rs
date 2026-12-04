@@ -23,9 +23,17 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SEGV_ACCERR, SIGKILL, SIGSTOP, SIGTERM, SigInfo};
-use rvisor_kernel_arch::arm64::{Arm64, FpState as Arm64FpState, Regs as Arm64Regs};
+use rvisor_kernel_arch::arm64::{
+    Arm64, FpState as Arm64FpState, Regs as Arm64Regs,
+    syscall::{SYS_CLONE as SYS_CLONE_ARM64, SYS_CLONE3 as SYS_CLONE3_ARM64},
+};
 use rvisor_kernel_arch::x86_64::{
-    FpState as X86_64FpState, Regs as X86_64Regs, X86_64, xsave_image,
+    FpState as X86_64FpState, Regs as X86_64Regs, X86_64,
+    syscall::{
+        SYS_CLONE as SYS_CLONE_X86_64, SYS_CLONE3 as SYS_CLONE3_X86_64,
+        SYS_FORK as SYS_FORK_X86_64, SYS_VFORK as SYS_VFORK_X86_64,
+    },
+    xsave_image,
 };
 use rvisor_kernel_arch::{Arch, ArchKind, Regs as PlatformRegs, SignalFrameLayout};
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
@@ -34,7 +42,7 @@ use rvisor_kernel_fs::{FdTable, Vfs};
 use rvisor_kernel_mm::FaultError;
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, RegisteredThread, held_lock_count};
-use rvisor_kernel_task::{DeferredAction, GroupStop, TaskTables, WaitResult};
+use rvisor_kernel_task::{DeferredAction, FpExtState, GroupStop, TaskTables, WaitResult};
 
 use crate::arch_regs::{
     load_x86_64_fp_state, load_x86_64_general_regs, store_x86_64_fp_state,
@@ -680,6 +688,12 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                     DeferredList::new(),
                 );
 
+                // Capture live vCPU FP/SIMD/XSAVE state into `TaskTables` before
+                // `fork`/`vfork`/`clone`/`clone3` copies parent state to the child.
+                if is_spawn_syscall(guest_arch, nr) {
+                    sync_fp_from_platform(platform, vcpu, tasks, &mut owner)?;
+                }
+
                 let nr_usize = usize::try_from(nr).unwrap_or(usize::MAX);
                 let (outcome, fp_restored, fp_xstate, did_exec) = {
                     let mut ctx = SyscallCtx {
@@ -987,8 +1001,21 @@ fn notify_signal_delivered_hooks<H: RunLoopHooks>(
     }
 }
 
-/// Pull live FP/SIMD state from `vcpu` into `TaskFpState` using the platform's
-/// architecture-native layout (528-byte arm64 FPSIMD or 512-byte x86-64 FXSAVE).
+#[inline]
+fn is_spawn_syscall(arch: ArchKind, nr: u64) -> bool {
+    match arch {
+        ArchKind::Arm64 => nr == SYS_CLONE_ARM64 || nr == SYS_CLONE3_ARM64,
+        ArchKind::X86_64 => {
+            nr == SYS_CLONE_X86_64
+                || nr == SYS_CLONE3_X86_64
+                || nr == SYS_FORK_X86_64
+                || nr == SYS_VFORK_X86_64
+        }
+    }
+}
+
+/// Pull live FP/SIMD state from `vcpu` into `TaskFpState` (and `FpExtState` on
+/// x86-64 XSAVE platforms) using the platform's architecture-native layout.
 #[inline]
 pub(crate) fn sync_fp_from_platform(
     platform: &dyn Platform,
@@ -1024,12 +1051,22 @@ fn fetch_fp_from_platform(
                 let mut buf = [0u8; X86_64FpState::FXSAVE_SIZE];
                 platform.get_fp_state(vcpu, &mut buf)?;
                 store_x86_64_fp_state(tasks, owner, X86_64FpState::from_le_bytes(&buf));
-            } else if sz > X86_64FpState::FXSAVE_SIZE {
+                tasks.clear_fp_ext_state(owner);
+            } else if sz >= X86_64FpState::FXSAVE_SIZE + rvisor_kernel_task::MIN_FP_EXT_TAIL_BYTES
+                && caps.fp_state.feature_mask != 0
+            {
                 let mut buf = vec![0u8; sz];
                 platform.get_fp_state(vcpu, &mut buf)?;
                 let fx: [u8; X86_64FpState::FXSAVE_SIZE] =
                     buf[..X86_64FpState::FXSAVE_SIZE].try_into().unwrap();
                 store_x86_64_fp_state(tasks, owner, X86_64FpState::from_le_bytes(&fx));
+                tasks.set_fp_ext_state(
+                    owner,
+                    Some(FpExtState {
+                        feature_mask: caps.fp_state.feature_mask,
+                        tail: buf[X86_64FpState::FXSAVE_SIZE..].to_vec(),
+                    }),
+                );
                 return Ok(Some(buf));
             }
         }
@@ -1064,8 +1101,18 @@ fn sync_fp_to_platform(
             let fp = load_x86_64_fp_state(tasks, owner);
             if sz == X86_64FpState::FXSAVE_SIZE {
                 platform.set_fp_state(vcpu, &fp.to_le_bytes())?;
-            } else if sz > X86_64FpState::FXSAVE_SIZE {
-                platform.set_fp_state(vcpu, &xsave_image(&fp, x86_64_xstate, sz))?;
+            } else if sz >= X86_64FpState::FXSAVE_SIZE + rvisor_kernel_task::MIN_FP_EXT_TAIL_BYTES
+                && caps.fp_state.feature_mask != 0
+            {
+                if let Some(ext) = x86_64_xstate {
+                    platform.set_fp_state(vcpu, &xsave_image(&fp, Some(ext), sz))?;
+                } else if let Some(ext) = tasks.fp_ext_state(owner) {
+                    let mut full = vec![0u8; X86_64FpState::FXSAVE_SIZE + ext.tail.len()];
+                    full[X86_64FpState::FXSAVE_SIZE..].copy_from_slice(&ext.tail);
+                    platform.set_fp_state(vcpu, &xsave_image(&fp, Some(&full), sz))?;
+                } else {
+                    platform.set_fp_state(vcpu, &xsave_image(&fp, None, sz))?;
+                }
             }
         }
     }

@@ -5,14 +5,15 @@
 //! termination routing, drain handling, and exit outbox delivery.
 
 mod exec;
+mod runtime_io;
 pub use exec::{EXEC_REPLAY_CACHE_CAPACITY, ExecReplayCache, ExecReplayError};
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream, SvidRoleKind};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CONSOLE_PROTOCOL_VERSION, CancelRequest,
     CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
@@ -59,6 +61,8 @@ use crate::journal::{
     ActiveSandboxRecord, CompletedOutcome, CompletedRequestRecord, ExitOutboxRecord, JournalData,
     JournalStore, TombstoneRecord, now_unix_ms,
 };
+use crate::live_upgrade::{HandoverEnvelope, HandoverJobRecord};
+use crate::mtls::WorkerMtlsListener;
 use crate::net::WorkerNet;
 use crate::pager_hook::PagerLifecycleHook;
 use crate::peer_auth::{PeerKey, peer_authorized};
@@ -72,7 +76,10 @@ use crate::telemetry::{
     TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch, remaining_ms,
 };
 use crate::vivid::Monitor;
-use crate::wire::{FrameWriter, read_worker_frame, write_worker_frame_with_version};
+use crate::wire::{
+    FrameWriter, SharedMtlsReader, SharedMtlsStream, read_worker_frame,
+    write_worker_frame_with_version,
+};
 
 /// Initial retry cadence for unacknowledged `ExitReport` outbox entries.
 const EXIT_OUTBOX_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -1004,10 +1011,62 @@ impl WorkerShared {
         }
     }
 
-    fn inbound_peer_authorized(&self, stream: &TcpStream, msg: &WorkerMessage) -> bool {
-        stream
-            .peer_addr()
-            .is_ok_and(|peer| peer_authorized(self.peer_key.as_ref(), peer.ip(), msg))
+    fn inbound_peer_authorized(
+        &self,
+        peer: Peer,
+        peer_addr: Option<SocketAddr>,
+        msg: &WorkerMessage,
+    ) -> bool {
+        match peer {
+            Peer::Mtls(role) => match role {
+                SvidRoleKind::Api | SvidRoleKind::Scheduler => matches!(
+                    msg,
+                    WorkerMessage::TerminateRequest(_)
+                        | WorkerMessage::AuthenticatedTerminateRequest(_)
+                        | WorkerMessage::SnapshotRequest(_)
+                        | WorkerMessage::AuthenticatedSnapshotRequest(_)
+                        | WorkerMessage::ExecRequest(_)
+                        | WorkerMessage::ConsoleAttachRequest(_)
+                        | WorkerMessage::ConsoleReadRequest(_)
+                ),
+                SvidRoleKind::Edge => matches!(
+                    msg,
+                    WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_)
+                ),
+                _ => false,
+            },
+            Peer::ControlPlane => true,
+            Peer::Loopback | Peer::Remote => {
+                peer_addr.is_some_and(|p| peer_authorized(self.peer_key.as_ref(), p.ip(), msg))
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn build_handover_envelope(&self) -> HandoverEnvelope {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs: Vec<HandoverJobRecord> = state
+            .sandboxes
+            .values()
+            .map(|entry| HandoverJobRecord {
+                job_id: entry.record.job_id,
+                attempt: entry.record.attempt.0,
+                epoch: entry.record.epoch.0,
+                runtime_is_bare: entry.record.runtime == JobRuntime::Bare,
+                warden_pid: 0,
+                fd_count: 0,
+            })
+            .collect();
+        jobs.sort_by_key(|j| j.job_id);
+        HandoverEnvelope {
+            worker_id: state.worker_id,
+            lease_term: state.lease_term,
+            highest_leader_term: state.highest_leader_term,
+            worker_binary_version: u64::from(PROTOCOL_VERSION),
+            listen_fd_count: 1,
+            standby_switch_fd_count: 0,
+            jobs,
+        }
     }
 
     fn drain_console(&self, console: Option<&Arc<Console>>) {
@@ -2051,12 +2110,168 @@ pub fn run_with_worker_binary(config: WorkerConfig, worker_binary: PathBuf) -> i
 }
 
 fn run_with(
-    mut config: WorkerConfig,
+    config: WorkerConfig,
     worker_binary: impl Fn() -> io::Result<PathBuf>,
 ) -> io::Result<()> {
     config
         .validate_gpu_broker()
         .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+    let _ = WardenDataConfig::from_options(
+        config.data_socket.clone(),
+        config.data_worker_socket.clone(),
+        config.data_namespace_prefix.clone(),
+    )
+    .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+    let peer_key = config
+        .peer_key_file
+        .as_deref()
+        .map(PeerKey::read)
+        .transpose()?;
+
+    // Bind `--listen` once for the worker's lifetime so its port stays stable across
+    // control-plane reconnects and `--tls-*` / `--upgrade-handover-sock` fail closed
+    // before `--addr-file` is written or the control plane is dialed.
+    let bind_start = Instant::now();
+    let listener = bind_tcp_fast(&config.listen)?;
+    listener.set_nonblocking(true)?;
+    let bound_addr = listener.local_addr()?;
+
+    let mtls_runtime = match config.tls.as_ref() {
+        Some(tls) => Some(runtime_io::WorkerMtlsRuntime::init(
+            tls,
+            listener.try_clone()?,
+        )?),
+        None => {
+            if peer_key.is_none() && !bound_addr.ip().is_loopback() {
+                eprintln!(
+                    "rvisor-worker: no --peer-key-file: requests on --listen {bound_addr} are served to loopback peers only"
+                );
+            }
+            None
+        }
+    };
+
+    #[cfg(unix)]
+    let handover_endpoint = config
+        .upgrade_handover_sock
+        .clone()
+        .map(runtime_io::UpgradeHandoverEndpoint::bind)
+        .transpose()?;
+
+    if let Some(ref addr_file) = config.addr_file {
+        write_addr_file_atomic(addr_file, bound_addr)?;
+    }
+    let bind_us = elapsed_us(bind_start);
+
+    let term_watcher = runtime_io::TermSignalWatcher::install()?;
+
+    let mut session_idx: u64 = 0;
+    loop {
+        if term_watcher.is_requested() {
+            return Ok(());
+        }
+        let session_res = run_session(
+            config.clone(),
+            &worker_binary,
+            &listener,
+            bound_addr,
+            bind_us,
+            peer_key.clone(),
+            mtls_runtime.as_ref(),
+            #[cfg(unix)]
+            handover_endpoint.as_ref(),
+            &term_watcher,
+            session_idx,
+        );
+        if term_watcher.is_requested() {
+            return Ok(());
+        }
+        if mtls_runtime.is_none() {
+            return session_res;
+        }
+        if session_idx == 0 && session_res.is_err() {
+            return session_res;
+        }
+        session_idx = session_idx.saturating_add(1);
+    }
+}
+
+enum ControlPlaneConnect {
+    Plain(TcpStream),
+    Mtls(Box<MtlsClientStream>),
+}
+
+impl ControlPlaneConnect {
+    fn set_nodelay(&self, nodelay: bool) {
+        match self {
+            Self::Plain(s) => {
+                let _ = s.set_nodelay(nodelay);
+            }
+            Self::Mtls(s) => {
+                let _ = s.get_ref().set_nodelay(nodelay);
+            }
+        }
+    }
+
+    fn write_join_request(&mut self, version: u16, msg: &WorkerMessage) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => write_worker_frame_with_version(s, version, msg, 1),
+            Self::Mtls(s) => {
+                write_worker_frame_with_version(&mut **s, version, msg, 1)?;
+                s.flush()
+            }
+        }
+    }
+
+    fn read_join_response(
+        &mut self,
+    ) -> io::Result<Option<(rvisor_protocol::FrameHeader, WorkerMessage)>> {
+        match self {
+            Self::Plain(s) => read_worker_frame(s),
+            Self::Mtls(s) => read_worker_frame(&mut **s),
+        }
+    }
+
+    fn split(
+        self,
+        negotiated_protocol_version: u16,
+    ) -> io::Result<(ConnectionReader, Arc<FrameWriter>)> {
+        match self {
+            Self::Plain(tcp) => {
+                let writer = Arc::new(FrameWriter::with_protocol_version(
+                    tcp.try_clone()?,
+                    negotiated_protocol_version,
+                ));
+                Ok((ConnectionReader::Plain(tcp), writer))
+            }
+            Self::Mtls(mtls) => {
+                let shared = SharedMtlsStream::new(*mtls)?;
+                let writer = Arc::new(FrameWriter::with_mtls_client(
+                    Arc::clone(&shared),
+                    negotiated_protocol_version,
+                ));
+                Ok((
+                    ConnectionReader::MtlsClient(SharedMtlsReader::new(shared)),
+                    writer,
+                ))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session(
+    mut config: WorkerConfig,
+    worker_binary: &impl Fn() -> io::Result<PathBuf>,
+    listener: &TcpListener,
+    bound_addr: SocketAddr,
+    bind_us: u64,
+    peer_key: Option<PeerKey>,
+    mtls_runtime: Option<&runtime_io::WorkerMtlsRuntime>,
+    #[cfg(unix)] handover_endpoint: Option<&runtime_io::UpgradeHandoverEndpoint>,
+    term_watcher: &runtime_io::TermSignalWatcher,
+    session_idx: u64,
+) -> io::Result<()> {
     let total_start = Instant::now();
     let data_config = WardenDataConfig::from_options(
         config.data_socket.clone(),
@@ -2067,11 +2282,6 @@ fn run_with(
     // Taken first: a second worker on this directory stops before it touches a cgroup or warden.
     let journal = JournalStore::open(config.journal_dir.clone())?;
     raise_nofile_soft_limit_to_hard();
-    let peer_key = config
-        .peer_key_file
-        .as_deref()
-        .map(PeerKey::read)
-        .transpose()?;
     let mut job_lifecycle_hooks = std::mem::take(&mut config.job_lifecycle_hooks);
     let mut cgroup_hook: Option<Arc<CgroupV2Hook>> = None;
     if let Some(ref cgroup_root) = config.cgroup_root {
@@ -2285,28 +2495,39 @@ fn run_with(
     let identity = config.identity.clone().unwrap_or_else(default_identity);
     let probe_us = elapsed_us(probe_start);
 
-    // 2. Bind the switch tunnel UDP socket (with `--net`), then `--listen`, without DNS
-    // lookups for IP literals. The tunnel address is then known for `JoinRequest`, and a
-    // worker that cannot bind it exits before it listens or joins.
-    let bind_start = Instant::now();
+    // 2. Bind the switch tunnel UDP socket (with `--net`) so the tunnel address is
+    // known for `JoinRequest`. `--listen` was already bound in `run_with`.
     let bound_net = config.net.as_ref().map(WorkerNet::bind).transpose()?;
-    let listener = bind_tcp_fast(&config.listen)?;
-    listener.set_nonblocking(true)?;
-    let bound_addr = listener.local_addr()?;
-    if peer_key.is_none() && !bound_addr.ip().is_loopback() {
-        eprintln!(
-            "rvisor-worker: no --peer-key-file: requests on --listen {bound_addr} are served to loopback peers only"
-        );
-    }
-    if let Some(ref addr_file) = config.addr_file {
-        write_addr_file_atomic(addr_file, bound_addr)?;
-    }
-    let bind_us = elapsed_us(bind_start);
 
     // 3. Connect to `--control-plane` (TCP_NODELAY) and complete one-round-trip join.
     let connect_start = Instant::now();
-    let mut cp_stream = connect_tcp_fast(&config.control_plane)?;
-    let _ = cp_stream.set_nodelay(true);
+    let mut cp_stream = match mtls_runtime {
+        Some(mtls) => {
+            if session_idx == 0 {
+                ControlPlaneConnect::Mtls(Box::new(mtls.connect_scheduler(&config.control_plane)?))
+            } else {
+                let mut backoff = Duration::from_millis(50);
+                loop {
+                    if term_watcher.is_requested() {
+                        return Ok(());
+                    }
+                    match mtls.connect_scheduler(&config.control_plane) {
+                        Ok(stream) => break ControlPlaneConnect::Mtls(Box::new(stream)),
+                        Err(err) => {
+                            eprintln!(
+                                "rvisor-worker: reconnect to scheduler {} failed: {err}; retrying",
+                                config.control_plane
+                            );
+                            thread::sleep(backoff);
+                            backoff = (backoff * 2).min(Duration::from_millis(250));
+                        }
+                    }
+                }
+            }
+        }
+        None => ControlPlaneConnect::Plain(connect_tcp_fast(&config.control_plane)?),
+    };
+    cp_stream.set_nodelay(true);
     let connect_us = elapsed_us(connect_start);
 
     // Anchor lease grant time BEFORE sending JoinRequest so network RTT never
@@ -2327,9 +2548,9 @@ fn run_with(
     // Frame `JoinRequest` at `PROTOCOL_VERSION` (5); every join carries `tunnel_addr`
     // and `gpu_classes`.
     let join_frame_version = join_request_frame_version(&probe);
-    write_worker_frame_with_version(&mut cp_stream, join_frame_version, &join_req, 1)?;
+    cp_stream.write_join_request(join_frame_version, &join_req)?;
 
-    let join_resp = match read_worker_frame(&mut cp_stream)? {
+    let join_resp = match cp_stream.read_join_response()? {
         Some((_, WorkerMessage::JoinResponse(resp))) => resp,
         Some((_, other)) => {
             return Err(io::Error::new(
@@ -2624,11 +2845,9 @@ fn run_with(
         shared.run_on_exit_committed_hooks(job_id, attempt, epoch);
     }
 
-    let cp_writer = Arc::new(FrameWriter::with_protocol_version(
-        cp_stream.try_clone()?,
-        negotiated_protocol_version,
-    ));
+    let (cp_reader, cp_writer) = cp_stream.split(negotiated_protocol_version)?;
     let _ = cp_writer.set_write_timeout(Some(CP_WRITE_TIMEOUT));
+    term_watcher.register_session(Arc::clone(&shared), Arc::clone(&cp_writer));
 
     let had_reattached = !reattached_wardens.is_empty();
     let reattached_controls: Vec<Arc<SandboxControl>> = reattached_wardens
@@ -2668,18 +2887,55 @@ fn run_with(
     // A peer there negotiated nothing, so it is answered at a version an N-1 caller reads.
     let listener_shared = Arc::clone(&shared);
     let peer_version = negotiated_protocol_version.min(DEFAULT_FRAME_VERSION);
+    let accept_listener = listener.try_clone()?;
+    let mtls_listener = mtls_runtime.map(|m| Arc::clone(m.listener()));
     match thread::Builder::new()
         .name("worker-listen".into())
-        .spawn(move || run_inbound_listener(listener, listener_shared, peer_version))
-    {
+        .spawn(move || {
+            run_inbound_listener(
+                accept_listener,
+                mtls_listener,
+                listener_shared,
+                peer_version,
+            )
+        }) {
         Ok(h) => bg_threads.push(h),
         Err(err) => {
+            term_watcher.clear_session();
             signal_shutdown(&shared, &cp_writer, scrub_thread);
             shared.pool.shutdown();
             for h in bg_threads {
                 let _ = h.join();
             }
             return Err(err);
+        }
+    }
+
+    // Spawn optional `--upgrade-handover-sock` accept loop (Unix).
+    #[cfg(unix)]
+    if let Some(endpoint) = handover_endpoint {
+        let handover_listener = endpoint.try_clone_listener()?;
+        let handover_tcp = listener.try_clone()?;
+        let handover_shared = Arc::clone(&shared);
+        match thread::Builder::new()
+            .name("upgrade-handover".into())
+            .spawn(move || {
+                runtime_io::run_upgrade_handover_loop(
+                    handover_listener,
+                    handover_tcp,
+                    handover_shared,
+                )
+            }) {
+            Ok(h) => bg_threads.push(h),
+            Err(err) => {
+                term_watcher.clear_session();
+                signal_shutdown(&shared, &cp_writer, scrub_thread);
+                shared.pool.shutdown();
+                for h in bg_threads {
+                    let _ = h.join();
+                }
+                return Err(err);
+            }
         }
     }
 
@@ -2702,6 +2958,7 @@ fn run_with(
         {
             Ok(h) => bg_threads.push(h),
             Err(err) => {
+                term_watcher.clear_session();
                 signal_shutdown(&shared, &cp_writer, scrub_thread);
                 shared.pool.shutdown();
                 for h in bg_threads {
@@ -2722,6 +2979,7 @@ fn run_with(
         {
             Ok(h) => bg_threads.push(h),
             Err(err) => {
+                term_watcher.clear_session();
                 signal_shutdown(&shared, &cp_writer, scrub_thread);
                 shared.pool.shutdown();
                 for h in bg_threads {
@@ -2756,7 +3014,7 @@ fn run_with(
 
     // Main bidirectional control-plane read loop.
     let loop_result = run_connection_loop(
-        cp_stream,
+        cp_reader,
         Arc::clone(&cp_writer),
         Arc::clone(&shared),
         Peer::ControlPlane,
@@ -2765,6 +3023,7 @@ fn run_with(
     // Clean shutdown without killing live active wardens (active wardens survive
     // worker process restart for re-attach), while cleanly reaping all idle
     // pre-started wardens in `WardenPool` and joining every background thread.
+    term_watcher.clear_session();
     signal_shutdown(&shared, &cp_writer, scrub_thread);
     shared.pool.shutdown();
     for handle in bg_threads {
@@ -2882,7 +3141,7 @@ fn open_host_gpu_cleanup(
     ))
 }
 
-fn signal_shutdown(
+pub(crate) fn signal_shutdown(
     shared: &WorkerShared,
     cp_writer: &FrameWriter,
     scrub_thread: Option<crate::hooks::ScrubThread>,
@@ -2931,8 +3190,13 @@ fn signal_shutdown(
     drop(scrub_thread);
 }
 
-fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protocol_version: u16) {
-    let mut peers: Vec<(Arc<FrameWriter>, JoinHandle<()>)> = Vec::new();
+fn run_inbound_listener(
+    listener: TcpListener,
+    mtls_listener: Option<Arc<WorkerMtlsListener>>,
+    shared: Arc<WorkerShared>,
+    protocol_version: u16,
+) {
+    let mut peers: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
     let mut next_peer_id: u64 = 0;
 
     loop {
@@ -2944,7 +3208,7 @@ fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protoc
                 if shared.shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let peer = inbound_peer(addr);
+                let plain_peer = inbound_peer(addr);
                 reap_finished_peers(&mut peers);
                 if peers.len() >= MAX_INBOUND_PEERS {
                     // Enforce bounded concurrency by dropping excess connections cleanly.
@@ -2958,23 +3222,54 @@ fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protoc
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(INBOUND_PEER_READ_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(INBOUND_PEER_WRITE_TIMEOUT));
-                let Ok(write_half) = stream.try_clone() else {
+                let Ok(shutdown_handle) = stream.try_clone() else {
                     continue;
                 };
-                let writer = Arc::new(FrameWriter::with_protocol_version(
-                    write_half,
-                    protocol_version,
-                ));
-                let peer_writer = Arc::clone(&writer);
                 let conn_shared = Arc::clone(&shared);
+                let conn_mtls = mtls_listener.clone();
                 next_peer_id = next_peer_id.wrapping_add(1);
                 if let Ok(handle) = thread::Builder::new()
                     .name(format!("worker-peer-{next_peer_id}"))
                     .spawn(move || {
-                        let _ = run_connection_loop(stream, peer_writer, conn_shared, peer);
+                        if let Some(mtls) = conn_mtls {
+                            let Ok((mtls_stream, peer_svid)) = mtls.accept_control_stream(stream)
+                            else {
+                                return;
+                            };
+                            let Ok(role) = peer_svid.role() else {
+                                return;
+                            };
+                            let Ok(shared_mtls) = SharedMtlsStream::new(mtls_stream) else {
+                                return;
+                            };
+                            let peer_writer = Arc::new(FrameWriter::with_mtls_server(
+                                Arc::clone(&shared_mtls),
+                                protocol_version,
+                            ));
+                            let _ = run_connection_loop(
+                                ConnectionReader::MtlsServer(SharedMtlsReader::new(shared_mtls)),
+                                peer_writer,
+                                conn_shared,
+                                Peer::Mtls(role.kind()),
+                            );
+                        } else {
+                            let Ok(write_half) = stream.try_clone() else {
+                                return;
+                            };
+                            let peer_writer = Arc::new(FrameWriter::with_protocol_version(
+                                write_half,
+                                protocol_version,
+                            ));
+                            let _ = run_connection_loop(
+                                ConnectionReader::Plain(stream),
+                                peer_writer,
+                                conn_shared,
+                                plain_peer,
+                            );
+                        }
                     })
                 {
-                    peers.push((writer, handle));
+                    peers.push((shutdown_handle, handle));
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -3008,16 +3303,16 @@ fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protoc
         }
     }
 
-    // Shut down all active peer sockets so blocked reads wake immediately, then join.
-    for (writer, _) in &peers {
-        writer.shutdown();
+    // Shut down all active peer sockets so blocked reads or handshakes wake immediately, then join.
+    for (sock, _) in &peers {
+        let _ = sock.shutdown(Shutdown::Both);
     }
     for (_, handle) in peers {
         let _ = handle.join();
     }
 }
 
-fn reap_finished_peers(peers: &mut Vec<(Arc<FrameWriter>, JoinHandle<()>)>) {
+fn reap_finished_peers(peers: &mut Vec<(TcpStream, JoinHandle<()>)>) {
     let mut i = 0;
     while i < peers.len() {
         if peers[i].1.is_finished() {
@@ -3029,13 +3324,40 @@ fn reap_finished_peers(peers: &mut Vec<(Arc<FrameWriter>, JoinHandle<()>)>) {
     }
 }
 
-/// Who sent a frame: the control-plane session the worker opened, or an unauthenticated
-/// inbound `--listen` peer, on this host or not.
+/// Who sent a frame: the control-plane session the worker opened, an mTLS 1.3
+/// authenticated inbound `--listen` peer, or a plaintext inbound `--listen` peer.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Peer {
     ControlPlane,
+    Mtls(SvidRoleKind),
     Loopback,
     Remote,
+}
+
+enum ConnectionReader {
+    Plain(TcpStream),
+    MtlsClient(SharedMtlsReader<MtlsClientStream>),
+    MtlsServer(SharedMtlsReader<MtlsServerStream>),
+}
+
+impl ConnectionReader {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Plain(s) => s.peer_addr(),
+            Self::MtlsClient(s) => s.shared().raw_tcp().peer_addr(),
+            Self::MtlsServer(s) => s.shared().raw_tcp().peer_addr(),
+        }
+    }
+}
+
+impl Read for ConnectionReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::MtlsClient(s) => s.read(buf),
+            Self::MtlsServer(s) => s.read(buf),
+        }
+    }
 }
 
 fn inbound_peer(addr: SocketAddr) -> Peer {
@@ -3047,12 +3369,13 @@ fn inbound_peer(addr: SocketAddr) -> Peer {
 }
 
 fn run_connection_loop(
-    mut stream: TcpStream,
+    mut stream: ConnectionReader,
     writer: Arc<FrameWriter>,
     shared: Arc<WorkerShared>,
     peer: Peer,
 ) -> io::Result<()> {
     let is_inbound_peer = peer != Peer::ControlPlane;
+    let peer_addr = stream.peer_addr().ok();
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
             return Ok(());
@@ -3066,6 +3389,7 @@ fn run_connection_loop(
                     ErrorKind::ConnectionReset
                         | ErrorKind::BrokenPipe
                         | ErrorKind::ConnectionAborted
+                        | ErrorKind::UnexpectedEof
                 ) =>
             {
                 return Ok(());
@@ -3080,10 +3404,10 @@ fn run_connection_loop(
         };
 
         let (hdr, msg) = frame;
-        // An inbound `--listen` peer may deliver only what the API sends there: direct
-        // terminate, snapshot, exec, and console requests (all gated by `peer_auth`: HMAC-SHA256 when
-        // `--peer-key-file` is set, loopback-only otherwise; issue #419). Everything else arrives
-        // on the outbound control-plane session the worker opened itself.
+        // An inbound `--listen` peer may deliver only what the API/Edge/Scheduler sends
+        // there: direct terminate, snapshot, exec, and console requests (gated by mTLS
+        // SPIFFE role when `--tls-*` is enabled, or `peer_auth` otherwise). Everything
+        // else arrives on the outbound control-plane session the worker opened itself.
         if is_inbound_peer
             && !matches!(
                 msg,
@@ -3100,7 +3424,7 @@ fn run_connection_loop(
         }
         let exec_authorized = is_inbound_peer
             && matches!(msg, WorkerMessage::ExecRequest(_))
-            && shared.inbound_peer_authorized(&stream, &msg);
+            && shared.inbound_peer_authorized(peer, peer_addr, &msg);
         match msg {
             WorkerMessage::ExecRequest(req) if is_inbound_peer => {
                 let job_id = req.job_id;
@@ -3108,8 +3432,7 @@ fn run_connection_loop(
                     job_id,
                     result: exec::run(&shared, req, exec_authorized),
                 };
-                return crate::wire::write_worker_frame_with_version(
-                    &mut stream,
+                return writer.send_with_version(
                     rvisor_protocol::PROTOCOL_VERSION,
                     &WorkerMessage::ExecResponse(response),
                     hdr.correlation_id,
@@ -3131,8 +3454,11 @@ fn run_connection_loop(
             }
             WorkerMessage::TerminateRequest(req) => {
                 if is_inbound_peer
-                    && !shared
-                        .inbound_peer_authorized(&stream, &WorkerMessage::TerminateRequest(req))
+                    && !shared.inbound_peer_authorized(
+                        peer,
+                        peer_addr,
+                        &WorkerMessage::TerminateRequest(req),
+                    )
                 {
                     let resp = WorkerMessage::TerminateResponse(TerminateResponse {
                         job_id: req.job_id,
@@ -3157,7 +3483,8 @@ fn run_connection_loop(
             WorkerMessage::AuthenticatedTerminateRequest(auth_req) => {
                 if is_inbound_peer
                     && !shared.inbound_peer_authorized(
-                        &stream,
+                        peer,
+                        peer_addr,
                         &WorkerMessage::AuthenticatedTerminateRequest(auth_req),
                     )
                 {
@@ -3204,20 +3531,36 @@ fn run_connection_loop(
                 return Ok(());
             }
             WorkerMessage::ConsoleAttachRequest(req) => {
-                let authorized = shared
-                    .inbound_peer_authorized(&stream, &WorkerMessage::ConsoleAttachRequest(req));
-                handle_console_attach(&shared, hdr.correlation_id, req, authorized, stream);
+                let authorized = shared.inbound_peer_authorized(
+                    peer,
+                    peer_addr,
+                    &WorkerMessage::ConsoleAttachRequest(req),
+                );
+                handle_console_attach(
+                    &shared,
+                    hdr.correlation_id,
+                    req,
+                    authorized,
+                    &writer,
+                    stream,
+                );
                 return Ok(());
             }
             WorkerMessage::ConsoleReadRequest(req) => {
-                let authorized = shared
-                    .inbound_peer_authorized(&stream, &WorkerMessage::ConsoleReadRequest(req));
-                handle_console_read(&shared, hdr.correlation_id, req, authorized, &stream);
+                let authorized = shared.inbound_peer_authorized(
+                    peer,
+                    peer_addr,
+                    &WorkerMessage::ConsoleReadRequest(req),
+                );
+                handle_console_read(&shared, hdr.correlation_id, req, authorized, &writer);
             }
             WorkerMessage::SnapshotRequest(req) if writer.protocol_version() >= 2 => {
                 if is_inbound_peer
-                    && !shared
-                        .inbound_peer_authorized(&stream, &WorkerMessage::SnapshotRequest(req))
+                    && !shared.inbound_peer_authorized(
+                        peer,
+                        peer_addr,
+                        &WorkerMessage::SnapshotRequest(req),
+                    )
                 {
                     let resp = WorkerMessage::SnapshotResponse(SnapshotResponse {
                         job_id: req.job_id,
@@ -3245,7 +3588,8 @@ fn run_connection_loop(
             {
                 if is_inbound_peer
                     && !shared.inbound_peer_authorized(
-                        &stream,
+                        peer,
+                        peer_addr,
                         &WorkerMessage::AuthenticatedSnapshotRequest(auth_req),
                     )
                 {
@@ -3936,7 +4280,8 @@ fn handle_console_attach(
     correlation_id: u64,
     req: ConsoleAttachRequest,
     authorized: bool,
-    stream: TcpStream,
+    writer: &FrameWriter,
+    stream: ConnectionReader,
 ) {
     let found = if !authorized {
         Err(ConsoleStatus::NotFound)
@@ -3951,8 +4296,8 @@ fn handle_console_attach(
         (Err(status), _) => Err(status),
     };
     let reply = |status| {
-        send_console_reply(
-            &stream,
+        writer.send_with_version(
+            CONSOLE_PROTOCOL_VERSION,
             &WorkerMessage::ConsoleAttachResponse(ConsoleAttachResponse {
                 job_id: req.job_id,
                 status,
@@ -3963,7 +4308,15 @@ fn handle_console_attach(
     match reserved {
         Ok((hub, console)) => {
             if reply(ConsoleStatus::Ok).is_ok() {
-                hub.attach(&console, stream, req.offset);
+                match stream {
+                    ConnectionReader::Plain(tcp) => hub.attach(&console, tcp, req.offset),
+                    ConnectionReader::MtlsServer(mtls_reader) => {
+                        runtime_io::relay_console_over_mtls(hub, &console, req.offset, mtls_reader);
+                    }
+                    ConnectionReader::MtlsClient(_) => {
+                        hub.release(&console);
+                    }
+                }
             } else {
                 hub.release(&console);
             }
@@ -3979,7 +4332,7 @@ fn handle_console_read(
     correlation_id: u64,
     req: ConsoleReadRequest,
     authorized: bool,
-    stream: &TcpStream,
+    writer: &FrameWriter,
 ) {
     let found = if !authorized {
         Err(ConsoleStatus::NotFound)
@@ -3994,8 +4347,8 @@ fn handle_console_read(
         }
         Err(status) => (status, 0, Vec::new()),
     };
-    let _ = send_console_reply(
-        stream,
+    let _ = writer.send_with_version(
+        CONSOLE_PROTOCOL_VERSION,
         &WorkerMessage::ConsoleReadResponse(ConsoleReadResponse {
             job_id: req.job_id,
             status,
@@ -4004,21 +4357,6 @@ fn handle_console_read(
         }),
         correlation_id,
     );
-}
-
-/// Console replies are version-3 frames on a peer that is otherwise answered at
-/// [`DEFAULT_FRAME_VERSION`].
-fn send_console_reply(
-    stream: &TcpStream,
-    msg: &WorkerMessage,
-    correlation_id: u64,
-) -> io::Result<()> {
-    crate::wire::write_worker_frame_with_version(
-        &mut &*stream,
-        CONSOLE_PROTOCOL_VERSION,
-        msg,
-        correlation_id,
-    )
 }
 
 /// If a racing `Stop`/`Move` already finalized `ExitReason::Moved` into `exit_outbox`
@@ -10455,5 +10793,114 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         shared.outbox_cv.notify_all();
         writer2.shutdown();
         flusher2.join().unwrap();
+    }
+
+    #[test]
+    fn inbound_peer_authorized_enforces_mtls_spiffe_role_matrix() {
+        let tmp = TestTempDir::new("rvisor-worker-mtls-authz");
+        let shared = make_test_shared(
+            &tmp,
+            test_worker_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        );
+
+        let term_req = TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            grace_ms: 100,
+        };
+        let term = WorkerMessage::TerminateRequest(term_req);
+        let auth_term = WorkerMessage::AuthenticatedTerminateRequest(
+            rvisor_protocol::AuthenticatedTerminateRequest {
+                req: term_req,
+                auth: [0u8; 32],
+            },
+        );
+        let snap_req = SnapshotRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            mode: rvisor_protocol::SnapshotMode::Fork,
+            parts: rvisor_protocol::SnapshotParts::FILESYSTEM,
+        };
+        let snap = WorkerMessage::SnapshotRequest(snap_req);
+        let auth_snap = WorkerMessage::AuthenticatedSnapshotRequest(
+            rvisor_protocol::AuthenticatedSnapshotRequest {
+                req: snap_req,
+                auth: [0u8; 32],
+            },
+        );
+        let exec = WorkerMessage::ExecRequest(rvisor_protocol::WorkerExecRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            request_id: [0; 16],
+            issued_unix_ms: 1,
+            exec: rvisor_protocol::WardenExec {
+                argv: vec!["/bin/true".into()],
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: 1000,
+            },
+            auth: [0u8; 32],
+        });
+        let console_attach = WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            offset: 0,
+            auth: [0u8; 32],
+        });
+        let console_read = WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            offset: 0,
+            max_len: 64,
+            auth: [0u8; 32],
+        });
+
+        let control_msgs = [&term, &auth_term, &snap, &auth_snap, &exec];
+        let console_msgs = [&console_attach, &console_read];
+
+        for role in [SvidRoleKind::Api, SvidRoleKind::Scheduler] {
+            for msg in control_msgs.iter().chain(console_msgs.iter()) {
+                assert!(
+                    shared.inbound_peer_authorized(Peer::Mtls(role), None, msg),
+                    "{role:?} must be authorized for {msg:?}"
+                );
+            }
+        }
+        for msg in &console_msgs {
+            assert!(
+                shared.inbound_peer_authorized(Peer::Mtls(SvidRoleKind::Edge), None, msg),
+                "Edge must be authorized for {msg:?}"
+            );
+        }
+        for msg in &control_msgs {
+            assert!(
+                !shared.inbound_peer_authorized(Peer::Mtls(SvidRoleKind::Edge), None, msg),
+                "Edge must be denied {msg:?}"
+            );
+        }
+        for role in [
+            SvidRoleKind::Worker,
+            SvidRoleKind::Log,
+            SvidRoleKind::Autoscaler,
+        ] {
+            for msg in control_msgs.iter().chain(console_msgs.iter()) {
+                assert!(
+                    !shared.inbound_peer_authorized(Peer::Mtls(role), None, msg),
+                    "{role:?} must be denied {msg:?}"
+                );
+            }
+        }
     }
 }

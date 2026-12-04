@@ -5,9 +5,10 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream};
 use rvisor_protocol::{DEFAULT_FRAME_VERSION, FrameHeader, MAX_FRAME_PAYLOAD_LEN, WorkerMessage};
 use rvisor_warden_control::WardenControlMessage;
 
@@ -20,11 +21,167 @@ const INITIAL_FRAME_CAPACITY: usize = 4096;
 /// Bounded chunk size used when reading frame payloads incrementally.
 const READ_CHUNK_SIZE: usize = 8192;
 
-/// Thread-safe serialized writer for a TCP connection carrying [`WorkerMessage`] frames.
+/// Access the underlying `TcpStream` of an mTLS 1.3 stream wrapper.
+pub trait MtlsSocketRef: Read + Write {
+    fn tcp_ref(&self) -> &TcpStream;
+}
+
+impl MtlsSocketRef for MtlsClientStream {
+    fn tcp_ref(&self) -> &TcpStream {
+        self.get_ref()
+    }
+}
+
+impl MtlsSocketRef for MtlsServerStream {
+    fn tcp_ref(&self) -> &TcpStream {
+        self.get_ref()
+    }
+}
+
+/// RAII guard that switches a `TcpStream` to non-blocking mode for a single
+/// lock-held TLS read attempt and unconditionally restores blocking mode on drop
+/// (before the enclosing TLS mutex is released).
+struct NonBlockingGuard<'a> {
+    sock: &'a TcpStream,
+}
+
+impl<'a> NonBlockingGuard<'a> {
+    fn enter(sock: &'a TcpStream) -> io::Result<Self> {
+        sock.set_nonblocking(true)?;
+        Ok(Self { sock })
+    }
+}
+
+impl Drop for NonBlockingGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.sock.set_nonblocking(false);
+    }
+}
+
+/// Shared bidirectional mTLS 1.3 stream allowing one reader thread and multiple
+/// concurrent writer threads without ever holding the TLS mutex across an idle
+/// blocking socket read.
+pub struct SharedMtlsStream<S: MtlsSocketRef> {
+    raw_tcp: TcpStream,
+    tls: Mutex<S>,
+}
+
+impl<S: MtlsSocketRef> SharedMtlsStream<S> {
+    /// Wrap an established mTLS stream for concurrent read/write use.
+    pub fn new(stream: S) -> io::Result<Arc<Self>> {
+        let raw_tcp = stream.tcp_ref().try_clone()?;
+        Ok(Arc::new(Self {
+            raw_tcp,
+            tls: Mutex::new(stream),
+        }))
+    }
+
+    /// Return the cloned underlying `TcpStream` for lock-free socket metadata and
+    /// timeout configuration.
+    pub fn raw_tcp(&self) -> &TcpStream {
+        &self.raw_tcp
+    }
+
+    /// Shut down both halves of the underlying TCP socket without acquiring the
+    /// TLS mutex so blocked readers and writers wake immediately.
+    pub fn shutdown(&self) {
+        let _ = self.raw_tcp.shutdown(Shutdown::Both);
+    }
+
+    /// Write `bytes` completely and flush the TLS stream under the TLS mutex.
+    pub fn write_all_flushed(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut guard = self.tls.lock().unwrap_or_else(|e| e.into_inner());
+        write_all_retry(&mut *guard, bytes)?;
+        loop {
+            match guard.flush() {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Read decrypted bytes without holding the TLS mutex while waiting for
+    /// incoming network data.
+    pub fn read_chunk(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut consecutive_peek_spins: u32 = 0;
+        loop {
+            let res = {
+                let mut guard = self.tls.lock().unwrap_or_else(|e| e.into_inner());
+                let _nb = NonBlockingGuard::enter(&self.raw_tcp)?;
+                guard.read(buf)
+            };
+            match res {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let mut peek_buf = [0u8; 1];
+                    match self.raw_tcp.peek(&mut peek_buf) {
+                        Ok(0) => {
+                            let final_res = {
+                                let mut guard = self.tls.lock().unwrap_or_else(|e| e.into_inner());
+                                let _nb = NonBlockingGuard::enter(&self.raw_tcp)?;
+                                guard.read(buf)
+                            };
+                            return match final_res {
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
+                                other => other,
+                            };
+                        }
+                        Ok(_) => {
+                            consecutive_peek_spins = consecutive_peek_spins.saturating_add(1);
+                            if consecutive_peek_spins > 4 {
+                                std::thread::sleep(Duration::from_millis(1));
+                            } else if consecutive_peek_spins > 1 {
+                                std::thread::yield_now();
+                            }
+                            continue;
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// [`Read`] adapter backed by a [`SharedMtlsStream`].
+pub struct SharedMtlsReader<S: MtlsSocketRef> {
+    shared: Arc<SharedMtlsStream<S>>,
+}
+
+impl<S: MtlsSocketRef> SharedMtlsReader<S> {
+    pub fn new(shared: Arc<SharedMtlsStream<S>>) -> Self {
+        Self { shared }
+    }
+
+    pub fn shared(&self) -> &Arc<SharedMtlsStream<S>> {
+        &self.shared
+    }
+}
+
+impl<S: MtlsSocketRef> Read for SharedMtlsReader<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.shared.read_chunk(buf)
+    }
+}
+
+enum FrameWriterTransport {
+    Plain {
+        stream: TcpStream,
+        write_lock: Mutex<()>,
+    },
+    MtlsClient(Arc<SharedMtlsStream<MtlsClientStream>>),
+    MtlsServer(Arc<SharedMtlsStream<MtlsServerStream>>),
+}
+
+/// Thread-safe serialized writer for a plaintext or mTLS 1.3 TCP connection
+/// carrying [`WorkerMessage`] frames.
 pub struct FrameWriter {
-    stream: TcpStream,
+    transport: FrameWriterTransport,
     protocol_version: u16,
-    write_lock: Mutex<()>,
 }
 
 impl FrameWriter {
@@ -34,9 +191,31 @@ impl FrameWriter {
 
     pub fn with_protocol_version(stream: TcpStream, protocol_version: u16) -> Self {
         Self {
-            stream,
+            transport: FrameWriterTransport::Plain {
+                stream,
+                write_lock: Mutex::new(()),
+            },
             protocol_version,
-            write_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn with_mtls_client(
+        stream: Arc<SharedMtlsStream<MtlsClientStream>>,
+        protocol_version: u16,
+    ) -> Self {
+        Self {
+            transport: FrameWriterTransport::MtlsClient(stream),
+            protocol_version,
+        }
+    }
+
+    pub fn with_mtls_server(
+        stream: Arc<SharedMtlsStream<MtlsServerStream>>,
+        protocol_version: u16,
+    ) -> Self {
+        Self {
+            transport: FrameWriterTransport::MtlsServer(stream),
+            protocol_version,
         }
     }
 
@@ -47,23 +226,51 @@ impl FrameWriter {
 
     /// Configure the underlying socket's write timeout.
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.stream.set_write_timeout(timeout)
+        match &self.transport {
+            FrameWriterTransport::Plain { stream, .. } => stream.set_write_timeout(timeout),
+            FrameWriterTransport::MtlsClient(s) => s.raw_tcp().set_write_timeout(timeout),
+            FrameWriterTransport::MtlsServer(s) => s.raw_tcp().set_write_timeout(timeout),
+        }
     }
 
-    /// Shut down both halves of the underlying socket without acquiring `write_lock`
-    /// so any concurrent blocked read/write unblocks immediately during shutdown.
+    /// Shut down both halves of the underlying socket without acquiring any write
+    /// lock so any concurrent blocked read/write unblocks immediately during shutdown.
     pub fn shutdown(&self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        match &self.transport {
+            FrameWriterTransport::Plain { stream, .. } => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            FrameWriterTransport::MtlsClient(s) => s.shutdown(),
+            FrameWriterTransport::MtlsServer(s) => s.shutdown(),
+        }
     }
 
-    /// Encode `msg` outside the lock and write the complete frame atomically.
+    /// Encode `msg` outside the lock and write the complete frame atomically at
+    /// this writer's negotiated protocol version.
     pub fn send(&self, msg: &WorkerMessage, correlation_id: u64) -> io::Result<()> {
+        self.send_with_version(self.protocol_version, msg, correlation_id)
+    }
+
+    /// Encode `msg` outside the lock and write the complete frame atomically at
+    /// an explicit wire protocol `version`.
+    pub fn send_with_version(
+        &self,
+        version: u16,
+        msg: &WorkerMessage,
+        correlation_id: u64,
+    ) -> io::Result<()> {
         let bytes = msg
-            .encode_frame_with_version(self.protocol_version, correlation_id)
+            .encode_frame_with_version(version, correlation_id)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writer = &self.stream;
-        write_all_retry(&mut writer, &bytes)
+        match &self.transport {
+            FrameWriterTransport::Plain { stream, write_lock } => {
+                let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut writer = stream;
+                write_all_retry(&mut writer, &bytes)
+            }
+            FrameWriterTransport::MtlsClient(s) => s.write_all_flushed(&bytes),
+            FrameWriterTransport::MtlsServer(s) => s.write_all_flushed(&bytes),
+        }
     }
 }
 
