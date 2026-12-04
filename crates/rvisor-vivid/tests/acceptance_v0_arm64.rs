@@ -2361,6 +2361,7 @@ fn linux_guest_maps_a_file_as_persistent_memory() {
             open_disk(&mapped_path, false).into(),
             open_disk(&small_path, false).into(),
         ],
+        ..Default::default()
     };
 
     let text = run_guest_script_with(&image_path, rootfs_file, extra, SCRIPT, b"PM-DONE");

@@ -385,6 +385,7 @@ mod bench {
                             resolve: Box::new(resolve_cold),
                         }),
                     ],
+                    ..Default::default()
                 },
             },
             &mut kernel,

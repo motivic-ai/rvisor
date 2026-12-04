@@ -83,6 +83,14 @@ pub trait VirtioDevice: Send {
         false
     }
 
+    /// Arms host-side wakeup notifications before the device thread blocks in `poll`.
+    ///
+    /// Returns `Ok(true)` if host-side work is already ready so the caller should dispatch
+    /// [`Self::host_event`] immediately without sleeping, and `Ok(false)` otherwise.
+    fn arm_host_wakeup(&mut self, _queues: &[Queue], _mem: &GuestMemory) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Resets device-internal state after the driver writes `0` to `Status`.
     fn reset(&mut self);
 }
