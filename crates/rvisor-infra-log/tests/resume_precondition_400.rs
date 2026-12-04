@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use rvisor_infra_log::rpc::ControlMessage;
 use rvisor_infra_log::{
-    CreateOutcome, ExitOutcome, JobState, LogClient, LogError, LogServer, ReadyReport,
-    SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2, ShardLog, SharedShardLog,
+    CreateOutcome, ExitOutcome, JobState, LogClient, LogError, LogServer, ReadyReport, ShardLog,
+    SharedShardLog,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
@@ -329,28 +329,22 @@ fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
     let term = LeaderTerm(1);
     let m1 = [0xC3; 32];
 
-    for (n, (version, reason)) in [SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2]
-        .into_iter()
-        .flat_map(|version| {
-            [
-                ExitReason::Exited,
-                ExitReason::Signaled,
-                ExitReason::Killed,
-                ExitReason::Failed,
-            ]
-            .map(|reason| (version, reason))
-        })
-        .enumerate()
+    for (n, reason) in [
+        ExitReason::Exited,
+        ExitReason::Signaled,
+        ExitReason::Killed,
+        ExitReason::Failed,
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let mut log = ShardLog::in_memory_with_version(0, term, version);
+        let mut log = ShardLog::in_memory(0, term);
         let job_id = log
             .append_create(term, create_req([0x01; 16], [0u8; 32]), 1_000)
             .unwrap()
             .job_id;
         place(&mut log, term, job_id, 1);
-        if version >= SHARD_SM_VERSION_V2 {
-            log.record_manifest_owner(term, job_id, m1, 1).unwrap();
-        }
+        log.record_manifest_owner(term, job_id, m1, 1).unwrap();
         log.append_exit(term, exit_record(job_id, 1, reason))
             .unwrap();
 

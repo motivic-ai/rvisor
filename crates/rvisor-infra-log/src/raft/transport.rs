@@ -13,13 +13,13 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rvisor_infra_svid::{
-    MtlsClientStream, MtlsServerStream, MtlsTcpAcceptor, MtlsTcpConnector, SvidId,
-    build_mtls_client_config, build_mtls_server_config,
+    MtlsClientStream, MtlsTcpAcceptor, MtlsTcpConnector, SvidId, build_mtls_client_config,
+    build_mtls_server_config,
 };
 
 use crate::mtls::{LogMtlsConfig, LogMtlsError, verify_log_peer};
@@ -163,96 +163,6 @@ impl RaftPeerMtlsConfig {
             Ok(())
         }
     }
-}
-
-/// 4-byte binary magic for lightweight Raft-port shard capability probes (`"RVCP"`).
-///
-/// An older (pre-#401) `TcpTransport` rejects `"RVCP"` as an unknown Raft frame magic
-/// and closes the connection, causing [`probe_peer_capability`] to fail closed (`None`).
-pub(crate) const RAFT_CAP_PROBE_MAGIC: [u8; 4] = *b"RVCP";
-
-fn local_capability_registry() -> &'static Mutex<HashMap<SocketAddr, u16>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<SocketAddr, u16>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Register the shard state-machine capability version advertised by the Raft listener
-/// bound at `local_addr`.
-pub(crate) fn set_local_capability_version(local_addr: SocketAddr, version: u16) {
-    local_capability_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(local_addr, version);
-}
-
-fn clear_local_capability_version(local_addr: SocketAddr) {
-    local_capability_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&local_addr);
-}
-
-fn local_capability_version(local_addr: SocketAddr) -> u16 {
-    local_capability_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&local_addr)
-        .copied()
-        .unwrap_or(crate::log::CURRENT_SHARD_SM_VERSION)
-}
-
-/// Probe a Raft peer's TCP listener for its advertised shard state-machine capability version.
-///
-/// Returns `None` (fail-closed) if the peer is unreachable, partitioned, times out, or runs an
-/// older `TcpTransport` that does not understand [`RAFT_CAP_PROBE_MAGIC`].
-#[allow(dead_code)]
-pub(crate) fn probe_peer_capability(addr: SocketAddr, timeout: Duration) -> Option<u16> {
-    probe_peer_capability_with_mtls(addr, timeout, None)
-}
-
-/// Probe a Raft peer's TCP listener for its advertised shard state-machine capability version,
-/// optionally wrapping the connection in mTLS 1.3 via `mtls`.
-///
-/// Returns `None` (fail-closed) if the peer is unreachable, partitioned, fails TLS handshake
-/// or `peer_verifier`, times out, or does not understand [`RAFT_CAP_PROBE_MAGIC`].
-pub(crate) fn probe_peer_capability_with_mtls(
-    addr: SocketAddr,
-    timeout: Duration,
-    mtls: Option<&RaftPeerMtlsConfig>,
-) -> Option<u16> {
-    let stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    match mtls {
-        Some(cfg) => {
-            let mut tls = cfg.connector.wrap(stream, &cfg.server_name).ok()?;
-            if cfg.verify_peer(tls.peer_svid()).is_err() {
-                let _ = tls.get_ref().shutdown(Shutdown::Both);
-                return None;
-            }
-            probe_capability_over_stream(&mut tls)
-        }
-        None => {
-            let mut plain = stream;
-            probe_capability_over_stream(&mut plain)
-        }
-    }
-}
-
-fn probe_capability_over_stream<S: Read + Write>(stream: &mut S) -> Option<u16> {
-    stream.write_all(&RAFT_CAP_PROBE_MAGIC).ok()?;
-    stream.flush().ok()?;
-    let mut reply = [0u8; 6];
-    stream.read_exact(&mut reply).ok()?;
-    if reply[0..4] != RAFT_CAP_PROBE_MAGIC {
-        return None;
-    }
-    let version = u16::from_le_bytes([reply[4], reply[5]]);
-    if version < crate::log::SHARD_SM_VERSION_V1 {
-        return None;
-    }
-    Some(version)
 }
 
 const PEER_OUTBOUND_QUEUE_CAP: usize = 256;
@@ -427,10 +337,10 @@ impl TcpTransport {
                                 let _ = tls_stream.get_ref().shutdown(Shutdown::Both);
                                 return;
                             }
-                            read_loop(tls_stream, local_addr, cb, stop_r, part_r);
+                            read_loop(tls_stream, cb, stop_r, part_r);
                         }
                         None => {
-                            read_loop(stream, local_addr, cb, stop_r, part_r);
+                            read_loop(stream, cb, stop_r, part_r);
                         }
                     }
                 });
@@ -459,10 +369,6 @@ impl TcpTransport {
     /// Returns `true` if this transport enforces mTLS 1.3 on peer connections.
     pub fn is_mtls(&self) -> bool {
         self.mtls.is_some()
-    }
-
-    pub(crate) fn mtls_config(&self) -> Option<&RaftPeerMtlsConfig> {
-        self.mtls.as_ref()
     }
 
     /// Return a shared handle to the partition flag + active socket map so the
@@ -565,10 +471,7 @@ impl TcpTransport {
 
     /// Immediately tear down the listener, close all active sockets, and join all threads.
     pub fn shutdown(&mut self) {
-        let was_stopped = self.stop.swap(true, Ordering::AcqRel);
-        if !was_stopped {
-            clear_local_capability_version(self.local_addr);
-        }
+        self.stop.store(true, Ordering::Release);
 
         // Close all outbound channel senders first so writer threads unblock on `recv()`.
         let mut peer_handles = Vec::with_capacity(self.peers.len());
@@ -658,69 +561,15 @@ fn wake_connect_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-trait PeerReadStream: Read + Write {
-    fn set_probe_write_timeout(&self, timeout: Duration);
-}
-
-impl PeerReadStream for TcpStream {
-    fn set_probe_write_timeout(&self, timeout: Duration) {
-        let _ = self.set_write_timeout(Some(timeout));
-    }
-}
-
-impl PeerReadStream for MtlsServerStream {
-    fn set_probe_write_timeout(&self, timeout: Duration) {
-        let _ = self.get_ref().set_write_timeout(Some(timeout));
-    }
-}
-
 fn read_loop<S, F>(
     mut stream: S,
-    local_addr: SocketAddr,
     on_msg: Arc<F>,
     stop: Arc<AtomicBool>,
     partitioned: Arc<AtomicBool>,
 ) where
-    S: PeerReadStream,
+    S: Read,
     F: Fn(RaftRpc) -> bool + Send + Sync + 'static,
 {
-    if stop.load(Ordering::Acquire) || partitioned.load(Ordering::Acquire) {
-        return;
-    }
-    let mut prefix = [0u8; 4];
-    if stream.read_exact(&mut prefix).is_err() {
-        return;
-    }
-    if stop.load(Ordering::Acquire) || partitioned.load(Ordering::Acquire) {
-        return;
-    }
-    if prefix == RAFT_CAP_PROBE_MAGIC {
-        let cap = local_capability_version(local_addr);
-        let mut reply = [0u8; 6];
-        reply[0..4].copy_from_slice(&RAFT_CAP_PROBE_MAGIC);
-        reply[4..6].copy_from_slice(&cap.to_le_bytes());
-        stream.set_probe_write_timeout(WRITE_TIMEOUT);
-        let _ = stream.write_all(&reply);
-        let _ = stream.flush();
-        return;
-    }
-
-    // Normal Raft peer stream: feed the already-read 4-byte prefix into the first frame.
-    {
-        let mut first_reader = Read::chain(&prefix[..], &mut stream);
-        match read_raft_frame(&mut first_reader) {
-            Ok(msg) => {
-                if partitioned.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if !on_msg(msg) {
-                    return;
-                }
-            }
-            Err(_) => return,
-        }
-    }
-
     while !stop.load(Ordering::Acquire) && !partitioned.load(Ordering::Acquire) {
         match read_raft_frame(&mut stream) {
             Ok(msg) => {

@@ -20,10 +20,7 @@ use rvisor_infra_api::{
 use rvisor_infra_log::rpc::{
     ControlMessage, WorkerSummary, read_control_frame, write_control_frame,
 };
-use rvisor_infra_log::{
-    CURRENT_SHARD_SM_VERSION, ExitOutcome, JobState, LogServer, ReadyReport, SHARD_SM_VERSION_V1,
-    ShardLog, ShardStateMachineVersion, SharedShardLog,
-};
+use rvisor_infra_log::{ExitOutcome, JobState, LogServer, ReadyReport, ShardLog, SharedShardLog};
 use rvisor_protocol::{
     Attempt, BlobClass, BlobId, BlobTag, CreateMode, ExitReason, ExitRecord, FrameHeader,
     HashAlgorithm, HostArch, JobId, JobTier, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementKind,
@@ -243,11 +240,7 @@ impl Stack {
     }
 
     fn start_with(tenants: bool) -> Self {
-        Self::start_with_version(tenants, CURRENT_SHARD_SM_VERSION)
-    }
-
-    fn start_with_version(tenants: bool, sm_version: ShardStateMachineVersion) -> Self {
-        let log = SharedShardLog::new(ShardLog::in_memory_with_version(0, TERM, sm_version));
+        let log = SharedShardLog::new(ShardLog::in_memory(0, TERM));
         let log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("bind log server");
         let worker = MockWorker::start();
         log.register_worker(WorkerSummary {
@@ -1793,25 +1786,6 @@ fn a_terminal_job_is_not_resumed_on_either_protocol() {
         assert_eq!(status, 201, "{text}: {resp}");
         assert_ne!(job_id_of(&resp), job);
     }
-}
-
-#[test]
-fn snapshot_returns_503_without_touching_worker_when_shard_is_v1() {
-    let stack = Stack::start_with_version(false, SHARD_SM_VERSION_V1);
-    let job = stack.create_running("{}");
-    let path = format!("/v1/sandboxes/{}/snapshot", job);
-
-    for mode in ["fork", "stop"] {
-        let (status, body) = stack.post(&path, &format!(r#"{{"mode":"{mode}"}}"#));
-        assert_eq!(
-            status, 503,
-            "expected 503 for v1 shard ({mode}), got {status}: {body}"
-        );
-    }
-    assert!(
-        stack.worker.snapshots.lock().unwrap().is_empty(),
-        "v1 capability gate must refuse snapshot before contacting the worker"
-    );
 }
 
 enum InterceptAction {

@@ -21,9 +21,7 @@ use rvisor_infra_log::raft::{
     NoopStateMachine, RaftConfig, RaftError, RaftNode, RaftRpc, ReplicatedLog, ReplicatedShardLog,
     ShardStateMachine, StateMachine, WalDurability, read_raft_frame, write_raft_frame,
 };
-use rvisor_infra_log::{
-    ExitOutcome, JobState, LiveJobRoot, SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2,
-};
+use rvisor_infra_log::{ExitOutcome, JobState, LiveJobRoot, SHARD_SM_VERSION_V2};
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, ExitReason,
     ExitRecord, HashAlgorithm, JobCreateRequest, JobId, JobKind, JobTier, LeaderTerm,
@@ -1446,14 +1444,13 @@ fn fresh_voters(
     (nodes, leader, cluster_cfg)
 }
 
-/// The leader's capability probe has a short timeout, so on a busy host it may need another
-/// try, and a leader refuses a membership change until its own first entry has committed.
-fn add_learner_once_probed(leader: &ReplicatedShardLog, id: NodeId, addr: SocketAddr) -> u64 {
+/// A leader refuses a membership change until its own first entry has committed.
+fn add_learner_once_ready(leader: &ReplicatedShardLog, id: NodeId, addr: SocketAddr) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match leader.add_learner(id, addr) {
             Ok(index) => return index,
-            Err(err) if may_pass_on_another_try(&err) && Instant::now() < deadline => {
+            Err(RaftError::ConfChangeInProgress) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
             }
             Err(err) => panic!("a current learner must be admitted: {err:?}"),
@@ -1461,51 +1458,12 @@ fn add_learner_once_probed(leader: &ReplicatedShardLog, id: NodeId, addr: Socket
     }
 }
 
-fn may_pass_on_another_try(err: &RaftError) -> bool {
-    is_unsupported_capability(err) || matches!(err, RaftError::ConfChangeInProgress)
-}
-
-fn is_unsupported_capability(err: &RaftError) -> bool {
-    matches!(err, RaftError::StateMachine(m) if m.contains("shard capability unsupported"))
-}
-
-/// A group starts at its supported version, so from its first index it admits no replica
-/// that supports less, or whose version it cannot learn.
+/// A fresh group admits and promotes a learner and replicates owner records across all four voters.
 #[test]
-fn a_fresh_group_of_current_voters_refuses_a_learner_that_supports_less() {
+fn a_fresh_group_admits_and_promotes_a_learner_and_replicates_owner_records() {
     let temp_dir = TempDirGuard::new("learner-version");
     let shard_id: ShardId = 3;
     let (mut nodes, leader, cluster_cfg) = fresh_voters(&temp_dir, shard_id, None);
-
-    let bound4_v1 = ReplicatedShardLog::bind_ephemeral().expect("bind v1 node 4");
-    let addr4_v1 = bound4_v1.addr;
-    let mut cfg4_v1 = cluster_cfg.clone();
-    cfg4_v1.learners.push(4);
-    cfg4_v1.addrs.push((4, addr4_v1));
-    let node4_v1 = ReplicatedShardLog::spawn_with_version(
-        shard_id,
-        RaftConfig::new(
-            4,
-            cfg4_v1,
-            WalDurability::Fdatasync,
-            Some(temp_dir.path().join("node-4-v1")),
-        ),
-        Some(bound4_v1),
-        SHARD_SM_VERSION_V1,
-    )
-    .expect("spawn v1 learner candidate 4");
-    let err_v1 = leader
-        .add_learner(4, addr4_v1)
-        .expect_err("a replica that supports only version 1 is not admitted");
-    assert!(is_unsupported_capability(&err_v1), "{err_v1:?}");
-    node4_v1.shutdown();
-
-    let silent = TcpListener::bind("127.0.0.1:0").expect("bind a listener that never answers");
-    let err_unknown = leader
-        .add_learner(5, silent.local_addr().unwrap())
-        .expect_err("a replica that does not answer is not admitted");
-    assert!(is_unsupported_capability(&err_unknown), "{err_unknown:?}");
-    drop(silent);
 
     let bound4 = ReplicatedShardLog::bind_ephemeral().expect("bind v2 node 4");
     let addr4 = bound4.addr;
@@ -1524,7 +1482,7 @@ fn a_fresh_group_of_current_voters_refuses_a_learner_that_supports_less() {
     )
     .expect("spawn current learner 4");
     nodes.insert(4, Arc::new(node4));
-    let add_idx = add_learner_once_probed(&leader, 4, addr4);
+    let add_idx = add_learner_once_ready(&leader, 4, addr4);
     leader
         .wait_learner_caught_up(4, add_idx, Duration::from_secs(10))
         .expect("learner 4 caught up");
@@ -1595,7 +1553,7 @@ fn a_group_grown_from_one_voter_holds_the_same_jobs_on_every_voter() {
         joining.learners.push(id);
         joining.addrs.push((id, addr));
         nodes.insert(id, spawn(id, joining, bound));
-        let add_idx = add_learner_once_probed(&leader, id, addr);
+        let add_idx = add_learner_once_ready(&leader, id, addr);
         leader
             .wait_learner_caught_up(id, add_idx, Duration::from_secs(10))
             .expect("learner caught up");
@@ -1678,48 +1636,6 @@ fn a_group_grown_from_one_voter_holds_the_same_jobs_on_every_voter() {
         assert_eq!(encoded(id), encoded(1), "node {id} and node 1 differ");
     }
 
-    for (_, n) in nodes {
-        n.shutdown();
-    }
-}
-
-/// A learner that is in the group's first configuration never went through `add_learner`.
-/// It is still not promoted if it supports less than the group runs at.
-#[test]
-fn promote_learner_refuses_a_learner_that_supports_less() {
-    let temp_dir = TempDirGuard::new("promote-version");
-    let shard_id: ShardId = 13;
-    let bound4 = ReplicatedShardLog::bind_ephemeral().expect("bind v1 learner");
-    let addr4 = bound4.addr;
-    let (nodes, leader, cluster_cfg) = fresh_voters(&temp_dir, shard_id, Some((4, addr4)));
-    let learner4 = ReplicatedShardLog::spawn_with_version(
-        shard_id,
-        RaftConfig::new(
-            4,
-            cluster_cfg,
-            WalDurability::Fdatasync,
-            Some(temp_dir.path().join("node-4-v1")),
-        ),
-        Some(bound4),
-        SHARD_SM_VERSION_V1,
-    )
-    .expect("spawn v1 learner");
-
-    let err = leader
-        .promote_learner(4)
-        .expect_err("a learner that supports only version 1 is not promoted");
-    assert!(is_unsupported_capability(&err), "{err:?}");
-    assert!(
-        !leader
-            .node()
-            .membership()
-            .expect("membership")
-            .voters
-            .contains(&4),
-        "the refused learner must not be a voter"
-    );
-
-    learner4.shutdown();
     for (_, n) in nodes {
         n.shutdown();
     }

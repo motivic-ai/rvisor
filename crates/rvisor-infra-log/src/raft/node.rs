@@ -483,10 +483,6 @@ impl<S: StateMachine> BoundRaftNode<S> {
     pub fn is_mtls(&self) -> bool {
         self.transport.is_mtls()
     }
-
-    pub(crate) fn mtls_config(&self) -> Option<&RaftPeerMtlsConfig> {
-        self.transport.mtls_config()
-    }
 }
 
 /// Thread-safe handle to a running replicated Raft node.

@@ -612,16 +612,24 @@ fn cli_raft_three_process_mtls_rotation_and_leader_kill() {
         );
     }
 
-    // Fail-closed: plaintext RVCP probe must fail against mTLS Raft port.
+    // Fail-closed: plaintext RVRF frame must fail against mTLS Raft port.
+    let probe_frame = rvisor_infra_log::raft::RaftRpc::PreVote {
+        next_term: LeaderTerm(1),
+        candidate_id: 99,
+        last_log_index: 0,
+        last_log_term: LeaderTerm(0),
+    }
+    .encode_frame()
+    .expect("encode RVRF probe frame");
     if let Ok(mut plain_raft) = TcpStream::connect_timeout(&raft_addrs[0], Duration::from_secs(1)) {
         let _ = plain_raft.set_read_timeout(Some(Duration::from_millis(500)));
         let _ = plain_raft.set_write_timeout(Some(Duration::from_millis(500)));
-        let _ = plain_raft.write_all(b"RVCP");
-        let mut reply = [0u8; 6];
+        let _ = plain_raft.write_all(&probe_frame);
+        let mut reply = [0u8; 4];
         let res = plain_raft.read_exact(&mut reply);
         assert!(
-            res.is_err() || &reply[0..4] != b"RVCP",
-            "plaintext RVCP probe against mTLS Raft port must fail closed"
+            res.is_err() || &reply != b"RVRF",
+            "plaintext RVRF frame against mTLS Raft port must fail closed"
         );
     }
 
@@ -646,7 +654,7 @@ fn cli_raft_three_process_mtls_rotation_and_leader_kill() {
             let _ = stream
                 .get_ref()
                 .set_write_timeout(Some(Duration::from_millis(500)));
-            let _ = stream.write_all(b"RVCP");
+            let _ = stream.write_all(&probe_frame);
             let mut reply = [0u8; 4];
             let res = stream.read_exact(&mut reply);
             assert!(
