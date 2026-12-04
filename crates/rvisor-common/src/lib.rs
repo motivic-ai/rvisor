@@ -11,6 +11,7 @@
 //! - [`fs`]: crash-safe atomic file writes and address-file helper.
 //! - [`json`]: bounded RFC 8259 JSON parsing and ergonomic object accessors.
 //! - [`http1`]: strict blocking HTTP/1.1 framing, query parsing, and percent-encoding.
+//! - [`id`]: canonical `#2906` opaque resource IDs (20-char Crockford base32) and `Idempotency-Key` validation.
 //! - [`cli`]: uniform daemon CLI parsing helpers built on `lexopt`.
 
 pub mod base64;
@@ -21,4 +22,5 @@ pub mod crc32c;
 pub mod fs;
 pub mod hex;
 pub mod http1;
+pub mod id;
 pub mod json;

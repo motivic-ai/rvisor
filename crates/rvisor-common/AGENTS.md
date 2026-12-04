@@ -20,6 +20,7 @@ Owned by the `control` swath; shared contract crate (changes go through `[contra
 - `src/fs.rs`: Crash-safe atomic file writes (temp-file + rename) and `--addr-file` writer helper.
 - `src/json.rs`: Bounded RFC 8259 JSON parsing and ergonomic object accessors built on `serde_json`.
 - `src/http1.rs`: Strict blocking HTTP/1.1 request/response framing, query string parsing, and percent-encoding.
+- `src/id.rs`: Canonical `#2906` hyphenated opaque resource ID prefixes, 20-char lowercase Crockford base32 codec, strict parser/validator, and uniform `Idempotency-Key` validation.
 - `src/cli.rs`: Uniform daemon CLI parsing helpers built on `lexopt` (`--flag=value`, `-V`/`--version`, `-h`/`--help`).
 
 ## Verification
