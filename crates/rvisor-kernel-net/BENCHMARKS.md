@@ -8,10 +8,10 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 
 | Package | Scope | Benchmark Command | Kernel / Runs | Commit | Full Report & Raw Logs |
 |---|---|---|---|---|---|
-| **T1** | Stack evaluation (`smoltcp` vs `netstack3-core` vs custom columnar prototype) | `cd crates/rvisor-kernel-net/eval/t1-bench && cargo run --release --quiet` | Linux 6.18.58 (3x) | `f663b51` | [Below](#package-t1-stack-evaluation) & [docs/t1-stack-evaluation.md](docs/t1-stack-evaluation.md) |
+| **T1** | Stack evaluation (`smoltcp` vs `netstack3-core` vs custom columnar prototype) | *(retired in Wave 2A; historically `eval/t1-bench` at `f663b51`)* | Linux 6.18.58 (3x) | `f663b51` | [Below](#package-t1-stack-evaluation) & [docs/t1-stack-evaluation.md](docs/t1-stack-evaluation.md) |
 | **T2 & T8** | Production columnar TCP/IP, 4 KiB CoW extents, 32-shard scaling, egress NAT, snapshots, M8 schema upgrades | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench --quiet` | Linux 6.18.58 (3x) | `5135329` | [docs/t2-t8-benchmarks.md](docs/t2-t8-benchmarks.md) |
-| **T9** | Production TLS 1.3 warden/worker split (`ring 0.17`, remote signer, record layer, lazy vs eager restore) | `cargo bench -p rvisor-kernel-net --bench tls_split` | Linux 6.18.58 (3x) | `3c274f3` | [docs/t9-production-benchmarks.md](docs/t9-production-benchmarks.md) (design eval on Linux 6.6.87: [docs/t9-tls-split-evaluation.md](docs/t9-tls-split-evaluation.md)) |
-| **T3 & T4** | `AF_UNIX` stream throughput, 10,000-socket cycle-collector GC pause, `NETLINK_ROUTE` dump latency | `cargo test -p rvisor-kernel-net --release --test acceptance_t3_t4 bench_t3_t4 -- --nocapture` | Linux 6.18.58 (3x, re-measured from `7a9e433`) | `b9cd313` | [Below](#packages-t3--t4-af_unix-gc--netlink_route-benchmarks) |
+| **T9** | Production TLS 1.3 warden/worker split (`ring 0.17`, remote signer, record layer, lazy vs eager restore) | `cargo bench -p rvisor-kernel-net --bench tls_split` | Linux 6.18.58 (3x) | `3c274f3` | [docs/t9-production-benchmarks.md](docs/t9-production-benchmarks.md) (historical design eval on Linux 6.6.87, `eval/t9-tls` retired in Wave 2A: [docs/t9-tls-split-evaluation.md](docs/t9-tls-split-evaluation.md)) |
+| **T3 & T4** | `AF_UNIX` stream throughput, 10,000-socket cycle-collector GC pause, `NETLINK_ROUTE` dump latency | `cargo bench -p rvisor-kernel-net --bench t3_t4_bench` *(moved from `tests/acceptance_t3_t4` in Wave 2A)* | Linux 6.18.58 (3x, re-measured from `7a9e433`) | `b9cd313` | [Below](#packages-t3--t4-af_unix-gc--netlink_route-benchmarks) |
 | **Step 2** | `NetStack` TX path: frames routed under the emitting lock so `tx_queue` keeps per-flow order (section 6 of `t2_tcp_bench`) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench` (`-- netstack` for section 6 alone) | Linux 6.18.58 (3x A/B interleaved) | `35695e6` | [Below](#network-roadmap-step-2-netstack-tx-path-and-tx_queue-order) |
 | **Window scale + RACK** | Receive window scale sized for the autotuned buffer (section 7: one flow over an emulated bandwidth-delay product), RACK on every ACK (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bdp` (`-- bulk`, `-- netstack` for sections 1 and 6) | Linux 6.18.58 (3x A/B interleaved) | `6118a2f` | [Below](#receive-window-scale-and-rack-on-every-ack) |
 | **Any-destination listener** | `NetStack::tcp_listen_any_destination` for the host-socket uplink: cost on the listener lookup unmatched SYNs take (section 8) and on the established path (section 6) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- accept` (`-- netstack` for section 6) | Linux 6.18.58 (3x A/B interleaved) | `87173f2` | [Below](#any-destination-listener-for-the-host-socket-uplink) |
@@ -144,7 +144,7 @@ This section records the reproducible empirical benchmarks used to decide the TC
 
 ## Benchmark Provenance
 
-- **Benchmark harness:** `crates/rvisor-kernel-net/eval/t1-bench/` (standalone isolated Cargo workspace, `#![forbid(unsafe_code)]`)
+- **Benchmark harness:** `crates/rvisor-kernel-net/eval/t1-bench/` (standalone isolated Cargo workspace, `#![forbid(unsafe_code)]`; retired in Wave 2A once the stack decision settled and production `t2_tcp_bench` superseded it — still reproducible from commit `f663b51`)
 - **Commit measured:** `f663b51b22b6cb15643e56f20b369b61175847ac` (`f663b51`) on branch `net-t1-eval`
 - **Candidates compared in the same invocation:**
   - `smoltcp 0.14.0` (single-lock `SocketSet` and 32-shard RSS-steered `SocketSet`)

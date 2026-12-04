@@ -1,5 +1,7 @@
 # Package T1 — Network Stack Evaluation & Package T2 Architecture Recommendation
 
+> **Historical note (Wave 2A):** The standalone `crates/rvisor-kernel-net/eval/t1-bench/` evaluation workspace was retired in Wave 2A after the stack selection decision settled and the production `t2_tcp_bench` harness superseded it. All settled decisions, kill-criteria tables, and baseline numbers below remain preserved verbatim and reproducible at commit `f663b51`.
+
 ## Executive Summary & Verdict
 
 Package **T1** evaluated three candidate TCP/IP stack foundations for `rvisor-kernel-net` by direct source audit and empirical benchmarking on a 16-core / 32-thread x86-64 Linux 6.18.58 machine:

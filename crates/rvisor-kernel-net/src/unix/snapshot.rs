@@ -467,66 +467,56 @@ fn encode_bindings(out: &mut Vec<u8>, bindings: &[(Vec<u8>, EndpointId)]) {
     }
 }
 
-struct Cursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
+struct Cursor<'a>(rvisor_common::bin::BinReader<'a>);
 
 impl<'a> Cursor<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self(rvisor_common::bin::BinReader::new(buf))
     }
 
     fn read_slice(&mut self, n: usize) -> Result<&'a [u8], SnapshotError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or(SnapshotError::UnexpectedEof)?;
-        if end > self.buf.len() {
-            return Err(SnapshotError::UnexpectedEof);
-        }
-        let s = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(s)
+        self.0
+            .get_slice(n)
+            .map_err(|_| SnapshotError::UnexpectedEof)
     }
 
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], SnapshotError> {
-        let s = self.read_slice(N)?;
-        let mut arr = [0u8; N];
-        arr.copy_from_slice(s);
-        Ok(arr)
+        self.0
+            .get_exact::<N>()
+            .map_err(|_| SnapshotError::UnexpectedEof)
     }
 
     fn read_u8(&mut self) -> Result<u8, SnapshotError> {
-        Ok(self.read_array::<1>()?[0])
+        self.0.get_u8().map_err(|_| SnapshotError::UnexpectedEof)
     }
 
     fn read_u16(&mut self) -> Result<u16, SnapshotError> {
-        Ok(u16::from_le_bytes(self.read_array::<2>()?))
+        self.0.get_u16().map_err(|_| SnapshotError::UnexpectedEof)
     }
 
     fn read_bool(&mut self) -> Result<bool, SnapshotError> {
-        match self.read_u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(SnapshotError::InvalidData("bad bool byte")),
-        }
+        self.0.get_bool().map_err(|e| match e {
+            rvisor_common::bin::BinError::InvalidBool(_) => {
+                SnapshotError::InvalidData("bad bool byte")
+            }
+            _ => SnapshotError::UnexpectedEof,
+        })
     }
 
     fn read_i32(&mut self) -> Result<i32, SnapshotError> {
-        Ok(i32::from_le_bytes(self.read_array::<4>()?))
+        self.0.get_i32().map_err(|_| SnapshotError::UnexpectedEof)
     }
 
     fn read_u32(&mut self) -> Result<u32, SnapshotError> {
-        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+        self.0.get_u32().map_err(|_| SnapshotError::UnexpectedEof)
     }
 
     fn read_i64(&mut self) -> Result<i64, SnapshotError> {
-        Ok(i64::from_le_bytes(self.read_array::<8>()?))
+        self.0.get_i64().map_err(|_| SnapshotError::UnexpectedEof)
     }
 
     fn read_u64(&mut self) -> Result<u64, SnapshotError> {
-        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+        self.0.get_u64().map_err(|_| SnapshotError::UnexpectedEof)
     }
 
     fn read_vec(&mut self) -> Result<Vec<u8>, SnapshotError> {
@@ -863,7 +853,7 @@ fn decode_listening_abstract_record(
     let creator_creds = cur.read_creds()?;
     let listen_creds = cur.read_opt_creds()?;
     let options = decode_unix_sol_options(&mut cur)?;
-    if cur.pos != bytes.len() {
+    if cur.0.position() != bytes.len() {
         return Err(SnapshotError::InvalidData(
             "trailing bytes in listening Unix socket record",
         ));

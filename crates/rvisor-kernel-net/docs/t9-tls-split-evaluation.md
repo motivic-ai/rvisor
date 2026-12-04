@@ -1,5 +1,7 @@
 # Package T9 Evaluation: TLS 1.3 Warden/Worker Split, Secret Extraction, and Record-Layer Benchmarks
 
+> **Historical note (Wave 2A):** The standalone `crates/rvisor-kernel-net/eval/t9-tls/` evaluation workspace was retired in Wave 2A after the Option A2 (`ring 0.17`) decision settled and the production `tls_split` benchmark (`cargo bench -p rvisor-kernel-net --bench tls_split`) superseded it. All settled decisions and baseline tables below remain preserved verbatim.
+
 ## Executive Summary
 
 This report empirically settles the unverified design assumption behind Package T9 (*"the TLS library hands over session secrets after the handshake"*), compares **Option A1** (`rustls 0.23` + remote signer + secret extraction) against **Option A2** (a minimal pure-Rust RFC 8446 TLS 1.3 server handshake + direct serializable record layer), verifies every T9 security and migration hazard end to end (including live interoperability against OpenSSL 3.0.13), and benchmarks handshake latency, AEAD record-layer throughput, and 1,000–10,000 connection snapshot pauses.
