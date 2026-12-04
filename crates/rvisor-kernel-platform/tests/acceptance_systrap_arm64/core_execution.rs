@@ -745,8 +745,8 @@ fn systrap_arm64_precise_esr_fault_access_signals_and_pstate_validation() {
     }
 
     // 6. `SIGBUS`: (a) access truncated file-backed page, (b) unaligned PC alignment fault.
-    let tmp = TempDir::new("sigbus");
-    let bus_path = tmp.0.join("trunc.bin");
+    let tmp = temp_dir("sigbus");
+    let bus_path = tmp.path().join("trunc.bin");
     fs::write(&bus_path, vec![0xABu8; PAGE_SIZE as usize]).expect("write trunc.bin");
     let bus_src = host
         .register_readonly_file(File::open(&bus_path).expect("open trunc.bin"))
@@ -958,8 +958,8 @@ fn systrap_arm64_map_protect_unmap_and_readonly_file_offset() {
     );
 
     // 4. `PrivateFile` with non-zero `fd_offset + run.offset` + `MAP_PRIVATE` CoW protection.
-    let tmp = TempDir::new("ro-file");
-    let file_path = tmp.0.join("ro.bin");
+    let tmp = temp_dir("ro-file");
+    let file_path = tmp.path().join("ro.bin");
     let file_magic = 0x1122_3344_5566_7788u64;
     {
         let mut f = File::create(&file_path).expect("create ro file");

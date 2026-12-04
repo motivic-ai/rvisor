@@ -3,21 +3,21 @@ use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
-use rvisor_kernel_abi::signal::SIGKILL;
+use rvisor_kernel_abi::signal::{KernelSigAction, SIGKILL, SIGSET_SIZE, SIGUSR2, SigSet};
 use rvisor_kernel_core::{
     Access, Exit, GuestRange, MapSource, Platform, PlatformError, Prot, VcpuConfig, VcpuId,
 };
 
 use super::super::super::SeccompTrapConfig;
 use super::super::super::common::{
-    BPF_JMP_JEQ_K, BPF_JMP_JGE_K, BPF_LD_W_ABS, BPF_RET_K, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK,
-    F_SEAL_WRITE, MAX_MM_RANGE_RPC_LEN, MSG_DONTWAIT, MSG_PEEK_DONTWAIT, SECCOMP_DATA_ARCH,
-    SECCOMP_DATA_ARGS0_HI, SECCOMP_DATA_ARGS0_LO, SECCOMP_DATA_ARGS1_HI, SECCOMP_DATA_ARGS1_LO,
-    SECCOMP_DATA_ARGS3_HI, SECCOMP_DATA_ARGS3_LO, SECCOMP_DATA_ARGS4_HI, SECCOMP_DATA_ARGS4_LO,
-    SECCOMP_DATA_IP_HI, SECCOMP_DATA_IP_LO, SECCOMP_DATA_NR, SECCOMP_FILTER_FLAG_NEW_LISTENER,
-    SECCOMP_RET_ALLOW, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
-    ShardedMap, SockFilter, decode_rpc_i64, decode_stub_dead_error, eventfd2_cloexec_nonblock,
-    poll_in,
+    AbiHasher, BPF_JMP_JEQ_K, BPF_JMP_JGE_K, BPF_LD_W_ABS, BPF_RET_K, F_SEAL_GROW, F_SEAL_SEAL,
+    F_SEAL_SHRINK, F_SEAL_WRITE, MAX_MM_RANGE_RPC_LEN, MSG_DONTWAIT, MSG_PEEK_DONTWAIT,
+    SECCOMP_DATA_ARCH, SECCOMP_DATA_ARGS0_HI, SECCOMP_DATA_ARGS0_LO, SECCOMP_DATA_ARGS1_HI,
+    SECCOMP_DATA_ARGS1_LO, SECCOMP_DATA_ARGS3_HI, SECCOMP_DATA_ARGS3_LO, SECCOMP_DATA_ARGS4_HI,
+    SECCOMP_DATA_ARGS4_LO, SECCOMP_DATA_IP_HI, SECCOMP_DATA_IP_LO, SECCOMP_DATA_NR,
+    SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_RET_ALLOW, SECCOMP_RET_KILL_PROCESS,
+    SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF, SPIN_MAX_LEVEL, ShardedMap, SockFilter, SpinBackoff,
+    decode_rpc_i64, decode_stub_dead_error, eventfd2_cloexec_nonblock, ns_to_timespec, poll_in,
 };
 use super::super::abi::{
     AUDIT_ARCH_AARCH64, CLONE_VCPU_FLAGS, FD_CACHE_BASE, KICK_SIG, MAX_VCPU_SLOTS,
@@ -1081,4 +1081,187 @@ fn notif_watcher_fail_and_wake_all_marks_shutdown_and_rejects_new_registrations(
     let efd = Arc::new(eventfd2_cloexec_nonblock().expect("eventfd2"));
     let res = shared.register(efd, std::sync::Weak::new());
     assert_eq!(res, Err(PlatformError::Backend(Errno::EIO.raw())));
+}
+
+#[test]
+fn spin_backoff_tracks_exponential_skip_cap_hit_reset_and_peer_spins() {
+    let b = SpinBackoff::default();
+    assert!(b.try_spin(), "fresh SpinBackoff must allow spinning");
+
+    // Exponential backoff on consecutive misses up to SPIN_MAX_LEVEL.
+    for level in 1..=SPIN_MAX_LEVEL {
+        b.miss();
+        let expected_skips = (1u32 << level) - 1;
+        for _ in 0..expected_skips {
+            assert!(
+                !b.try_spin(),
+                "level {level} must skip {expected_skips} times"
+            );
+        }
+        assert!(b.try_spin(), "level {level} must spin after skip countdown");
+    }
+
+    // Further misses stay capped at SPIN_MAX_LEVEL.
+    let max_skips = (1u32 << SPIN_MAX_LEVEL) - 1;
+    b.miss();
+    for _ in 0..max_skips {
+        assert!(
+            !b.try_spin(),
+            "backoff must stay capped at {max_skips} skips"
+        );
+    }
+    assert!(b.try_spin());
+
+    // `hit` resets the backoff level back to 0.
+    b.hit();
+    b.miss();
+    assert!(!b.try_spin(), "first miss after hit must skip exactly once");
+    assert!(b.try_spin());
+
+    // `done` + `peer_spins`: turnaround within window, boundary, wrapping, and skip suppression.
+    b.done(1_000);
+    assert!(b.peer_spins(1_000, 100));
+    assert!(b.peer_spins(1_099, 100));
+    assert!(!b.peer_spins(1_100, 100));
+    assert!(!b.peer_spins(2_000, 100));
+
+    // Wrapping u64 counter subtraction.
+    b.done(u64::MAX - 10);
+    assert!(b.peer_spins(5, 17)); // 5.wrapping_sub(u64::MAX - 10) == 16 < 17
+    assert!(!b.peer_spins(5, 16));
+
+    // `skip != 0` suppresses `peer_spins` even when turnaround is within `spin_ticks`.
+    // `level` is currently 1 (from the miss above), so this `miss` advances to level 2 (skip = 3).
+    b.done(500);
+    b.miss();
+    for _ in 0..3 {
+        assert!(!b.peer_spins(501, 100));
+        assert!(!b.try_spin());
+    }
+    assert!(b.peer_spins(501, 100));
+}
+
+#[test]
+fn ns_to_timespec_handles_zero_subsecond_multisecond_and_u64_max() {
+    assert_eq!(ns_to_timespec(0), (0, 0));
+    assert_eq!(ns_to_timespec(1), (0, 1));
+    assert_eq!(ns_to_timespec(999_999_999), (0, 999_999_999));
+    assert_eq!(ns_to_timespec(1_000_000_000), (1, 0));
+    assert_eq!(ns_to_timespec(2_500_000_123), (2, 500_000_123));
+
+    let (sec, nsec) = ns_to_timespec(u64::MAX);
+    assert_eq!(sec, (u64::MAX / 1_000_000_000) as i64);
+    assert_eq!(nsec, (u64::MAX % 1_000_000_000) as i64);
+    assert!(sec >= 0);
+    assert!((0..1_000_000_000).contains(&nsec));
+}
+
+#[test]
+fn abi_hasher_update_u32_and_u64_match_le_bytes() {
+    let mut h_typed = AbiHasher::new();
+    h_typed.update(b"hdr");
+    h_typed.update_u32(0x1234_5678);
+    h_typed.update_u64(0x0123_4567_89ab_cdef);
+    let d_typed = h_typed.finalize();
+
+    let mut h_bytes = AbiHasher::new();
+    h_bytes.update(b"hdr");
+    h_bytes.update(&0x1234_5678u32.to_le_bytes());
+    h_bytes.update(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+    let d_bytes = h_bytes.finalize();
+
+    assert_eq!(d_typed, d_bytes);
+
+    let mut h_diff = AbiHasher::new();
+    h_diff.update(b"hdr");
+    h_diff.update_u32(0x1234_5679);
+    h_diff.update_u64(0x0123_4567_89ab_cdef);
+    assert_ne!(d_typed, h_diff.finalize());
+}
+
+#[test]
+fn poll_in_positive_timeout_expires_and_retries_past_eintr() {
+    use core::ffi::c_int;
+    use core::sync::atomic::AtomicU32;
+    use std::time::Duration;
+
+    static SIGUSR2_HITS: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn sigusr2_noop(_sig: c_int) {
+        SIGUSR2_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    struct SigUsr2Guard {
+        old: KernelSigAction,
+    }
+
+    impl Drop for SigUsr2Guard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the exact `KernelSigAction` saved when installing our handler.
+            let _ = unsafe {
+                sys::syscall4(
+                    sys::SYS_RT_SIGACTION,
+                    SIGUSR2 as usize,
+                    (&raw const self.old) as usize,
+                    0,
+                    SIGSET_SIZE,
+                )
+            };
+        }
+    }
+
+    let efd = eventfd2_cloexec_nonblock().expect("eventfd2");
+    // 1. Positive timeout on an unreadable eventfd expires and returns false.
+    assert!(!poll_in(efd.as_raw_fd(), 5_000_000));
+
+    // 2. Install a temporary no-op SIGUSR2 handler without SA_RESTART so `ppoll`
+    //    returns EINTR, and verify `poll_in` retries and observes the subsequent write.
+    //    (SIGUSR1 is owned by `kvm::arm64::machine::ensure_kick_signal_handler`.)
+    let new_act = KernelSigAction {
+        handler: sigusr2_noop as *const () as usize as u64,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    let mut old_act = KernelSigAction {
+        handler: 0,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    // SAFETY: `new_act` and `old_act` match the Linux arm64 `struct sigaction` ABI
+    // (`SIGSET_SIZE == 8`) and `sigusr2_noop` performs only an async-signal-safe atomic add.
+    sys::decode_ret(unsafe {
+        sys::syscall4(
+            sys::SYS_RT_SIGACTION,
+            SIGUSR2 as usize,
+            (&raw const new_act) as usize,
+            (&raw mut old_act) as usize,
+            SIGSET_SIZE,
+        )
+    })
+    .expect("install temporary SIGUSR2 handler");
+    let _sig_guard = SigUsr2Guard { old: old_act };
+
+    let before_hits = SIGUSR2_HITS.load(Ordering::Relaxed);
+    let tgid = sys::getpid();
+    let tid = sys::gettid();
+    let efd_raw = efd.as_raw_fd();
+
+    let readable = std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            sys::tgkill(tgid, tid, SIGUSR2).expect("tgkill SIGUSR2");
+            std::thread::sleep(Duration::from_millis(10));
+            let one: u64 = 1;
+            sys::write_all(efd_raw, &one.to_ne_bytes()).expect("write eventfd");
+        });
+        poll_in(efd_raw, 2_000_000_000)
+    });
+
+    assert!(readable, "poll_in must retry past EINTR and observe POLLIN");
+    assert!(
+        SIGUSR2_HITS.load(Ordering::Relaxed) > before_hits,
+        "SIGUSR2 handler must have fired during poll_in"
+    );
 }

@@ -83,8 +83,8 @@ fn systrap_arm64_forged_mm_ack_never_completes_or_misassociates_a_map() {
     const SECRET: u64 = 0x5EC2_E700_0000_0001;
     const MARKER_W: u64 = 0xBAD0_0000_0000_C0DE;
     const MARKER_F: u64 = 0xF11E_0000_0000_BEEF;
-    let dir = TempDir::new("forged-mm");
-    let path = dir.0.join("src.bin");
+    let dir = temp_dir("forged-mm");
+    let path = dir.path().join("src.bin");
     fs::write(&path, vec![0x11u8; PAGE_SIZE as usize]).expect("write src");
     let file = File::open(&path).expect("open src");
 

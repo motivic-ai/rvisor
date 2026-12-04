@@ -4,36 +4,11 @@
 //! Run on Linux via `cargo xtask linux-test rvisor-kernel-platform acceptance_r3`.
 
 #[cfg(target_os = "linux")]
-mod temp_dir {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    pub struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        pub fn new(prefix: &str) -> Self {
-            let pid = std::process::id();
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rvisor-{prefix}-{pid}-{seq}"));
-            fs::create_dir_all(&path).expect("create unique temp dir");
-            Self { path }
-        }
-
-        pub fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-{prefix}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -143,7 +118,7 @@ fn r3_linux_host_alloc_private_map_and_pagemap_dirty_pages() {
     );
 
     // 2. Create a 4-page read-only file in a fresh temp dir and map it privately (CoW).
-    let tmp = temp_dir::TempDir::new("r3-pagemap");
+    let tmp = temp_dir("r3-pagemap");
     let file_path = tmp.path().join("readonly.bin");
     let mut initial = vec![0u8; page_size * 4];
     for p in 0..4 {

@@ -23,8 +23,6 @@ fn main() {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod arm64_bench {
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -39,30 +37,11 @@ mod arm64_bench {
     const INSN_B_SELF: u32 = 0x1400_0000;
     const INSN_B_BACK1: u32 = 0x17FF_FFFF;
 
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let pid = std::process::id();
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rvisor-{prefix}-{pid}-{seq}"));
-            fs::create_dir_all(&path).expect("create unique temp dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+    fn temp_dir(prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-{prefix}-"))
+            .tempdir()
+            .expect("create unique temp dir")
     }
 
     fn write_insns(region: &HostRegion, insns: &[u32]) {
@@ -230,7 +209,7 @@ mod arm64_bench {
         }
 
         // 6. LinuxHost::dirty_pages throughput over a 16 MiB private file mapping.
-        let tmp = TempDir::new("bench-pagemap");
+        let tmp = temp_dir("bench-pagemap");
         let file_path = tmp.path().join("16m.bin");
         let file_size = 16 * 1024 * 1024;
         fs::write(&file_path, vec![0x5Au8; file_size]).expect("write 16 MiB");

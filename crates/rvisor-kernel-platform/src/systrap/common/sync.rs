@@ -107,8 +107,9 @@ pub(crate) struct VcpuKickState<S> {
 
 // SAFETY: `active` is only dereferenced while holding `VcpuState::kick_mu`, and
 // `ActiveGuard` guarantees it is cleared under `kick_mu` before the backing `Arc<S>`
-// owned by `Platform::run` can be dropped.
-unsafe impl<S> Send for VcpuKickState<S> {}
+// owned by `Platform::run` can be dropped. `S: Sync` permits sharing `&S` across
+// threads while `kick_mu` is held.
+unsafe impl<S: Sync> Send for VcpuKickState<S> {}
 
 const MAP_SHARDS: usize = 64;
 

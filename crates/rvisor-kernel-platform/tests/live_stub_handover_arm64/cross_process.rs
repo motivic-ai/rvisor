@@ -352,20 +352,11 @@ fn cross_process_blue_exit_survives_and_lifeline_kills_orphan() {
 
         // Verify `BackingRegistry::import_device` rejects a non-char-device regular file,
         // and `LinuxHost::import_region` rejects a writable fd for `RegionKind::PrivateFile`.
-        struct ScopedTempDir(std::path::PathBuf);
-        impl Drop for ScopedTempDir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let tmp_dir = ScopedTempDir(std::env::temp_dir().join(format!(
-            "rvisor-handover-import-checks-{}-{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        )));
-        fs::create_dir_all(&tmp_dir.0).expect("create temp dir");
-        let reg_path = tmp_dir.0.join("rw.bin");
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("rvisor-handover-arm64-")
+            .tempdir()
+            .expect("create temp dir");
+        let reg_path = tmp_dir.path().join("rw.bin");
         let rw_file = fs::OpenOptions::new()
             .create(true)
             .truncate(true)

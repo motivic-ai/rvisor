@@ -8,7 +8,6 @@ use rvisor_kernel_platform::{
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -496,30 +495,11 @@ fn machine_arm64_dirty_huge_pages_mapped_before_tracking_report_base_pages() {
     });
 }
 
-static MISSING_TMP_SEQ: AtomicU32 = AtomicU32::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        let seq = MISSING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-{prefix}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-{prefix}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 fn try_watch_missing<F>(ram: &GuestRam, ranges: &[(u64, u64)], on_fault: F) -> Option<MissingWatch>
@@ -577,7 +557,7 @@ fn machine_arm64_missing_guest_read_and_write_fill_and_map_piece_dirty_tracking(
         note("setup backing file and reserved GuestRam".into());
         let ps = dirty_page_size();
         let psu = ps as u64;
-        let tmp = TempDir::new("kvm-arm64-missing-rw-dirty");
+        let tmp = temp_dir("kvm-arm64-missing-rw-dirty");
         let img_path = tmp.path().join("missing.img");
         let mut original = vec![0u8; 2 * ps];
         original[..ps].fill(0x61);
@@ -701,7 +681,7 @@ fn machine_arm64_missing_two_vcpus_fault_one_range_single_supply() {
             note(format!(
                 "start 2-vcpu missing test map_piece={use_map_piece}"
             ));
-            let tmp = TempDir::new("kvm-arm64-missing-2vcpu");
+            let tmp = temp_dir("kvm-arm64-missing-2vcpu");
             let img_path = tmp.path().join("unit.img");
             let mut unit = vec![0u8; 2 * ps];
             unit[..ps].fill(0x73);

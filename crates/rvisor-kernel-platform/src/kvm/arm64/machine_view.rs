@@ -22,8 +22,7 @@ use rvisor_kernel_core::PlatformError;
 
 use super::super::machine::{MachineMismatch, MachineRestoreError};
 use super::machine_state::{
-    Reader, get_device_attr_u32, get_device_attr_u64, get_one_reg_bytes, get_one_reg_u64,
-    get_reg_list, reg_size_bytes, vgic_attr_mpidr,
+    Reader, get_one_reg_bytes, get_one_reg_u64, get_reg_list, reg_size_bytes,
 };
 use super::uapi::{
     GICD_IIDR, GICD_TYPER, GICD_TYPER2, ICC_CTLR_EL1, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
@@ -32,6 +31,7 @@ use super::uapi::{
     KVM_REG_ARM64_SYSREG_MPIDR_EL1, KVM_REG_ARM64_SYSREG_U64, KVM_REG_SIZE_MASK, KVM_REG_SIZE_U64,
     KvmVcpuInit, arm64_sys_reg,
 };
+use super::vgic_state::{get_device_attr_u32, get_device_attr_u64, vgic_attr_mpidr};
 
 const MIDR_EL1: u64 = arm64_sys_reg(3, 0, 0, 0, 0);
 const REVIDR_EL1: u64 = arm64_sys_reg(3, 0, 0, 0, 6);
