@@ -56,15 +56,43 @@ enum SpinPolicy {
     Time(Duration),
 }
 
+/// Parses an optional numeric environment variable value, trimming surrounding
+/// ASCII whitespace and treating empty or whitespace-only strings as unset.
+///
+/// Invokes `on_invalid(raw)` once when a non-empty value fails to parse.
+fn parse_env_number<T: std::str::FromStr>(
+    raw: Option<&str>,
+    on_invalid: impl FnOnce(&str),
+) -> Option<T> {
+    let val = raw?;
+    let trimmed = val.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<T>() {
+        Ok(parsed) => Some(parsed),
+        Err(_) => {
+            on_invalid(val);
+            None
+        }
+    }
+}
+
 /// Measurement knobs read once per process (not a tuning interface):
 /// `RVISOR_GPUIO_SPIN_NS` selects a time budget in nanoseconds (default
 /// [`DEFAULT_SPIN_BUDGET_NS`]); `RVISOR_GPUIO_SPIN` selects an iteration count instead
 /// (`u32::MAX` busy-spins). When both are set, `RVISOR_GPUIO_SPIN_NS` wins.
-fn parse_spin_policy(spin_ns: Option<&str>, spin_iters: Option<&str>) -> SpinPolicy {
-    if let Some(ns) = spin_ns.and_then(|v| v.parse::<u64>().ok()) {
+fn parse_spin_policy_with_warn(
+    spin_ns: Option<&str>,
+    spin_iters: Option<&str>,
+    mut warn: impl FnMut(&str, &str),
+) -> SpinPolicy {
+    let ns = parse_env_number::<u64>(spin_ns, |v| warn("RVISOR_GPUIO_SPIN_NS", v));
+    let iters = parse_env_number::<u32>(spin_iters, |v| warn("RVISOR_GPUIO_SPIN", v));
+    if let Some(ns) = ns {
         return SpinPolicy::Time(Duration::from_nanos(ns));
     }
-    match spin_iters.and_then(|v| v.parse::<u32>().ok()) {
+    match iters {
         Some(iters) => SpinPolicy::Iters(iters),
         None => SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS)),
     }
@@ -75,17 +103,9 @@ fn spin_policy() -> SpinPolicy {
     *POLICY.get_or_init(|| {
         let spin_ns = std::env::var("RVISOR_GPUIO_SPIN_NS").ok();
         let spin_iters = std::env::var("RVISOR_GPUIO_SPIN").ok();
-        if let Some(v) = spin_ns.as_deref().filter(|v| !v.is_empty())
-            && v.parse::<u64>().is_err()
-        {
-            eprintln!("rvisor-warden-gpuio: ignoring invalid RVISOR_GPUIO_SPIN_NS={v:?}");
-        }
-        if let Some(v) = spin_iters.as_deref().filter(|v| !v.is_empty())
-            && v.parse::<u32>().is_err()
-        {
-            eprintln!("rvisor-warden-gpuio: ignoring invalid RVISOR_GPUIO_SPIN={v:?}");
-        }
-        parse_spin_policy(spin_ns.as_deref(), spin_iters.as_deref())
+        parse_spin_policy_with_warn(spin_ns.as_deref(), spin_iters.as_deref(), |name, val| {
+            eprintln!("rvisor-warden-gpuio: ignoring invalid {name}={val:?}");
+        })
     })
 }
 
@@ -1008,37 +1028,74 @@ mod tests {
 
     #[test]
     fn parse_spin_policy_precedence_and_defaults() {
+        let parse = |ns, iters| parse_spin_policy_with_warn(ns, iters, |_, _| {});
         assert_eq!(
-            parse_spin_policy(None, None),
+            parse(None, None),
             SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS))
         );
+        assert_eq!(parse(None, Some("1024")), SpinPolicy::Iters(1024));
         assert_eq!(
-            parse_spin_policy(None, Some("1024")),
-            SpinPolicy::Iters(1024)
-        );
-        assert_eq!(
-            parse_spin_policy(Some("20000"), None),
+            parse(Some("20000"), None),
             SpinPolicy::Time(Duration::from_nanos(20_000))
         );
+        assert_eq!(parse(Some("0"), None), SpinPolicy::Time(Duration::ZERO));
         assert_eq!(
-            parse_spin_policy(Some("0"), None),
-            SpinPolicy::Time(Duration::ZERO)
-        );
-        assert_eq!(
-            parse_spin_policy(Some("15000"), Some("1024")),
+            parse(Some("15000"), Some("1024")),
             SpinPolicy::Time(Duration::from_nanos(15_000))
         );
         assert_eq!(
-            parse_spin_policy(Some("not-a-number"), Some("512")),
+            parse(Some("not-a-number"), Some("512")),
             SpinPolicy::Iters(512)
         );
         assert_eq!(
-            parse_spin_policy(None, Some("not-a-number")),
+            parse(None, Some("not-a-number")),
             SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS))
         );
         assert_eq!(
-            parse_spin_policy(Some("50us"), Some("bad")),
+            parse(Some("50us"), Some("bad")),
             SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS))
+        );
+    }
+
+    #[test]
+    fn parse_env_number_trims_whitespace_and_warns_only_on_malformed() {
+        let mut warnings = Vec::new();
+        assert_eq!(
+            parse_spin_policy_with_warn(Some("  12345 \n"), Some("\t64 "), |k, v| {
+                warnings.push((k.to_owned(), v.to_owned()));
+            }),
+            SpinPolicy::Time(Duration::from_nanos(12_345))
+        );
+        assert!(warnings.is_empty());
+
+        assert_eq!(
+            parse_spin_policy_with_warn(Some("   \t\n"), Some("  256 "), |k, v| {
+                warnings.push((k.to_owned(), v.to_owned()));
+            }),
+            SpinPolicy::Iters(256)
+        );
+        assert!(warnings.is_empty());
+
+        assert_eq!(
+            parse_spin_policy_with_warn(Some(""), Some("  "), |k, v| {
+                warnings.push((k.to_owned(), v.to_owned()));
+            }),
+            SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS))
+        );
+        assert!(warnings.is_empty());
+
+        assert_eq!(
+            parse_spin_policy_with_warn(Some(" 50us "), Some(" nope "), |k, v| {
+                warnings.push((k.to_owned(), v.to_owned()));
+            }),
+            SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS))
+        );
+        assert_eq!(
+            warnings,
+            vec![
+                ("RVISOR_GPUIO_SPIN_NS".to_owned(), " 50us ".to_owned()),
+                ("RVISOR_GPUIO_SPIN".to_owned(), " nope ".to_owned()),
+            ]
         );
     }
 
