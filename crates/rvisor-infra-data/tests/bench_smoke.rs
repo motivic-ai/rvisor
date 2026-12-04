@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// Both `benches/comparator.rs` and `benches/multihost.rs` include `tests/support/nats.rs`.
+#![allow(clippy::duplicate_mod)]
 
 //! Smoke and unit tests exercising the benchmark harnesses in `benches/loopback.rs`,
 //! `benches/comparator.rs`, `benches/multihost.rs`, and `benches/multiraft.rs`.
