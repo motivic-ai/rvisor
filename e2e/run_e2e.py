@@ -35,6 +35,10 @@ Tiers:
   - `perf`:     Create + terminate latency scoreboard (`p50`/`p95`/`p99`/`req/s`) with `--save`/`--compare`
                 regression tracking, plus optional 3-column (`native | runsc | rvisor`) runtime comparison
                 (`--runtime-bench`) per `AGENTS.md` Benchmarks policy.
+  - `fn`:       A deployed Python Function on a real stack (named only): deployed with no replica,
+                then a cold call and a warm call from fresh processes answered by the same guest
+                job, and a call that outlives its deadline. Needs the `ubuntu` image to hold Python
+                and the SDK (`e2e/python_image.py`); clean SKIP without it unless `--strict`.
   - `remote`:   Only when named (not in `all`). Against a stack this run did not start (`--client-env`,
                 the file `rvisor local up --client-env` writes, or `--api-url`, `--api-key-file`, `--spec-digest`):
                 unauthenticated GET -> 401, boot the seeded fixture, SIGTERM it, read exit status,
@@ -54,8 +58,10 @@ import argparse
 import asyncio
 from dataclasses import asdict, dataclass
 import http.client
+import importlib.util
 import json
 import os
+from pathlib import Path
 import platform
 import secrets
 import shutil
@@ -77,6 +83,7 @@ if _SDK_SRC not in sys.path and os.path.isdir(_SDK_SRC):
     sys.path.insert(0, _SDK_SRC)
 
 from rvisor import resolve_api_key, resolve_api_url, resolve_data_url, rvisor  # noqa: E402
+from rvisor.deploy import deploy_function  # noqa: E402
 
 # Monotonic binary version tag matching `rvisor_protocol::BINARY_VERSION_TAG`.
 _BINARY_VERSION = "v1"
@@ -1810,6 +1817,110 @@ class _ManagedDataServer:
         self._tmpdir.cleanup()
 
 
+_FN_MODULE = """import time
+
+
+def work(x, nap=0.0):
+    time.sleep(nap)
+    return x * 2
+"""
+_FN_CALLER = """import json, sys, time, rvisor
+fn = rvisor.DeployedFunction(sys.argv[1], tenant_id=int(sys.argv[2]))
+start = time.monotonic()
+try:
+    r = fn.call(*json.loads(sys.argv[3]), _deadline=float(sys.argv[4]))
+    out = {"value": r.value, "job_id": r.job_id, "attempts": r.attempts}
+except rvisor.FunctionDeadlineError as exc:
+    out = {"deadline": str(exc)}
+out["seconds"] = time.monotonic() - start
+print(json.dumps(out))
+"""
+_FN_TENANT = 1
+
+
+def run_fn_tier(*, strict: bool, python_image: bool) -> list[CaseResult]:
+    """A deployed Python Function on a real stack: deployed by this process, called from fresh
+    ones. Needs the image alias `ubuntu` to hold Python and the SDK (`e2e/python_image.py`)."""
+    why = None
+    if not python_image:
+        why = "needs a stack whose `ubuntu` image holds Python and the SDK (e2e/python_image.py)"
+    elif not _safe_data_url():
+        why = "needs RVISOR_DATA_URL, the data service the stack's guests use"
+    if why:
+        return [CaseResult("fn", "deployed_function", "fail" if strict else "skip", 0.0, why)]
+
+    def call(name: str, args: list, deadline: float) -> dict:
+        """One call from a new Python process, as another program would make it."""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", _FN_CALLER, name, str(_FN_TENANT), json.dumps(args), str(deadline)],
+            capture_output=True, text=True, timeout=deadline + 60,
+            env={**os.environ, "PYTHONPATH": _SDK_SRC},
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"caller process exited {proc.returncode}: {proc.stderr[-400:]}")
+        return json.loads(proc.stdout)
+
+    def case_deployed_function() -> str:
+        client = rvisor.Client()
+        name = f"e2e-fn-{secrets.token_hex(4)}"
+        with rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "60"]) as probe:
+            res = probe.exec("/usr/bin/python3", "-c", "import rvisor.replica", env={"PYTHONPATH": "/app"})
+            if res.exit_code != 0:
+                raise AssertionError(f"the `ubuntu` image cannot import the SDK: {res.stderr[-200:]}")
+        with tempfile.TemporaryDirectory(prefix="rvisor-e2e-fn-") as tmp:
+            path = Path(tmp) / "e2e_fn_app.py"
+            path.write_text(_FN_MODULE, encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("e2e_fn_app", path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["e2e_fn_app"] = module
+            try:
+                spec.loader.exec_module(module)
+                pool = deploy_function(
+                    module.work, name=name, image="ubuntu", python="/usr/bin/python3", env={"PYTHONPATH": "/app"},
+                    tenant_id=_FN_TENANT, min_replicas=0, max_replicas=1,
+                )
+            finally:
+                sys.modules.pop("e2e_fn_app", None)
+        try:
+            status = client.get_function_status(name, tenant_id=_FN_TENANT)
+            before = sum(r.starting + r.ready for r in status.revisions)
+            if before != 0 or not pool.spec_digest:
+                raise AssertionError(f"expected no replica and a composed spec after deploy: {before}, {pool.spec_digest!r}")
+
+            cold = call(name, [21], 120.0)
+            if cold.get("value") != 42 or not cold.get("job_id"):
+                raise AssertionError(f"cold call: {cold}")
+            job = client.get_sandbox(cold["job_id"])
+            if job.state != "running":
+                raise AssertionError(f"the job that answered, {cold['job_id']}, is {job.state}")
+
+            warm = call(name, [4], 30.0)
+            if (warm.get("value"), warm.get("job_id")) != (8, cold["job_id"]):
+                raise AssertionError(f"warm call did not reuse the replica: {warm} after {cold}")
+            status = client.get_function_status(name, tenant_id=_FN_TENANT)
+            replicas = sum(r.starting + r.ready for r in status.revisions)
+            if replicas != 1:
+                raise AssertionError(f"expected one replica, the status says {replicas}")
+
+            late = call(name, [1, 30.0], 2.0)
+            if "deadline" not in late or not 1.9 <= late["seconds"] < 8.0:
+                raise AssertionError(f"a 30 s call with a 2 s deadline: {late}")
+            after = call(name, [5], 20.0)
+            if (after.get("value"), after.get("job_id")) != (10, cold["job_id"]) or after["seconds"] > 15.0:
+                raise AssertionError(f"the replica was not free after the deadline: {after}")
+            return (
+                f"job={cold['job_id']} cold={cold['seconds']:.2f}s warm={warm['seconds']:.3f}s "
+                f"deadline(2s)={late['seconds']:.2f}s next={after['seconds']:.3f}s"
+            )
+        finally:
+            try:
+                client.delete_function(name, tenant_id=_FN_TENANT)
+            finally:
+                client.close()
+
+    return [_run_case("fn", "deployed_function_cold_warm_deadline", case_deployed_function, strict=strict)]
+
+
 def run_data_tier(*, strict: bool) -> list[CaseResult]:
     results: list[CaseResult] = []
     if not _safe_data_url():
@@ -3071,6 +3182,7 @@ _CLIENT_ENV_KEYS = (
     "RVISOR_SPEC_DIGEST",
     "RVISOR_SHELL_SPEC_DIGEST",
     "RVISOR_UBUNTU_IMAGE_ID",
+    "RVISOR_DATA_URL",
 )
 
 
@@ -3899,7 +4011,7 @@ def _format_runtime_table(rc: dict[str, Any]) -> str:
 
 
 _ALL_TIERS = ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "data", "compute", "perf")
-_NAMED_ONLY_TIERS = ("remote", "shell")
+_NAMED_ONLY_TIERS = ("remote", "shell", "fn")
 
 
 def _positive_int(raw: str) -> int:
@@ -4097,7 +4209,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "`--tier shell` / `--shell` with `--local-stack` requires `--worker real` or `--local-mode sim`"
         )
-    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "perf", "remote", "shell"))
+    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "perf", "remote", "shell", "fn"))
     needs_data = any(t in tiers for t in ("data", "compute"))
 
     mock_srv = None
@@ -4163,7 +4275,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             local_api_key = (
                 f"rvk_e2e_{secrets.token_hex(12)}"
-                if ("m5" in tiers or "net" in tiers or "rpc" in tiers or "remote" in tiers or "compute" in tiers)
+                if ("m5" in tiers or "net" in tiers or "rpc" in tiers or "remote" in tiers or "compute" in tiers or "fn" in tiers)
                 else None
             )
             needs_guest_root = "shell" in tiers or ("m2" in tiers and args.worker != "null")
@@ -4223,6 +4335,14 @@ def main(argv: list[str] | None = None) -> int:
             all_results.extend(run_m2_tier(strict=args.strict, ubuntu=ubuntu))
         if "m3" in tiers:
             all_results.extend(run_m3_tier(strict=args.strict, guest=guest, ubuntu=ubuntu))
+        if "fn" in tiers:
+            # The callers are other processes; they find the stack's data service as this one does.
+            data_url = (local_stack.data_url if local_stack else None) or client_env.get("RVISOR_DATA_URL")
+            if data_url and not args.self_test:
+                os.environ["RVISOR_DATA_URL"] = data_url
+            all_results.extend(
+                run_fn_tier(strict=args.strict, python_image=ubuntu and not args.self_test)
+            )
         if "m5" in tiers:
             all_results.extend(run_m5_tier(strict=args.strict))
         if "net" in tiers:

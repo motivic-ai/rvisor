@@ -2551,6 +2551,10 @@ impl BlobStore for S3Store {
         out.sort_by_key(|(id, _)| *id);
         Ok(out)
     }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        self.put_leaf_manifest(id, manifest)
+    }
 }
 
 fn now_unix_ms() -> u64 {

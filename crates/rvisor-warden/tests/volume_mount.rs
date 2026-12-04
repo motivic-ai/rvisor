@@ -392,6 +392,10 @@ impl TestCluster {
     }
 
     fn put_spec(&self, guest_args: &[&str]) -> BlobId {
+        self.put_spec_with_options(guest_args, ColdBootOptions::default())
+    }
+
+    fn put_spec_with_options(&self, guest_args: &[&str], options: ColdBootOptions) -> BlobId {
         let mut argv = Vec::with_capacity(guest_args.len() + 1);
         argv.push("/bin/volume-io".to_owned());
         argv.extend(guest_args.iter().map(|s| (*s).to_owned()));
@@ -400,7 +404,7 @@ impl TestCluster {
             argv,
             env: vec![],
             tty: false,
-            options: Default::default(),
+            options,
         };
         let (spec_id, _) = self
             .store
@@ -1016,25 +1020,48 @@ impl ControlWarden {
     }
 
     fn spawn_with_volumes(cluster: &TestCluster, tag: &str, volume_specs: &[&str]) -> Self {
+        let mut extra = Vec::with_capacity(volume_specs.len() * 2);
+        for spec in volume_specs {
+            extra.push("--volume");
+            extra.push(spec);
+        }
+        Self::spawn_custom(cluster, tag, true, false, &extra)
+    }
+
+    fn spawn_custom(
+        cluster: &TestCluster,
+        tag: &str,
+        with_pager: bool,
+        use_job_dir: bool,
+        extra_args: &[&str],
+    ) -> Self {
         let dir = cluster._tmp.path().join(format!("ctl-{tag}"));
         fs::create_dir_all(&dir).expect("create control job dir");
         let sock = dir.join("warden.sock");
         let exit_journal = dir.join("exit.journal");
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
-        cmd.args([
-            "--control-socket",
-            sock.to_str().unwrap(),
-            "--blob-dir",
-            cluster.blob_dir.to_str().unwrap(),
-            "--exit-journal",
-            exit_journal.to_str().unwrap(),
-            "--pager-socket",
-            cluster.pager_sock.to_str().unwrap(),
-        ]);
-        for spec in volume_specs {
-            cmd.args(["--volume", spec]);
+        if use_job_dir {
+            cmd.args([
+                "--job-dir",
+                dir.to_str().unwrap(),
+                "--blob-dir",
+                cluster.blob_dir.to_str().unwrap(),
+            ]);
+        } else {
+            cmd.args([
+                "--control-socket",
+                sock.to_str().unwrap(),
+                "--blob-dir",
+                cluster.blob_dir.to_str().unwrap(),
+                "--exit-journal",
+                exit_journal.to_str().unwrap(),
+            ]);
         }
+        if with_pager {
+            cmd.args(["--pager-socket", cluster.pager_sock.to_str().unwrap()]);
+        }
+        cmd.args(extra_args);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2022,4 +2049,330 @@ fn control_socket_refuses_a_spec_that_asks_for_a_root_export_with_a_volume() {
     let (hdr, status) = warden.recv();
     assert_eq!(hdr.correlation_id, 2);
     assert_eq!(status, WardenControlMessage::Status(WardenStatus::Idle));
+}
+
+#[test]
+fn control_socket_cold_boot_spec_volume_mounts_rw_ro_and_job_dir() {
+    let cluster = TestCluster::start("ctl-spec-vol", 81);
+    let job_a = JobId::new(1, 2001);
+    let job_b = JobId::new(1, 2002);
+    let job_c = JobId::new(1, 2003);
+    for job in [job_a, job_b, job_c] {
+        cluster.register_job(job, true);
+    }
+
+    let rw_opts = ColdBootOptions {
+        volume_mounts: vec![VolumeMountSpec {
+            volume_id: cluster.volume_id,
+            path: "/mnt/vol".into(),
+            read_only: false,
+        }],
+        ..Default::default()
+    };
+    let ro_opts = ColdBootOptions {
+        volume_mounts: vec![VolumeMountSpec {
+            volume_id: cluster.volume_id,
+            path: "/mnt/vol".into(),
+            read_only: true,
+        }],
+        ..Default::default()
+    };
+    let len_str = PATTERN_LEN.to_string();
+
+    // Warden A: no --volume CLI flag; spec requests RW mount over --pager-socket.
+    let spec_a = cluster.put_spec_with_options(
+        &["write-pattern", "/mnt/vol/sub", "big.bin", &len_str],
+        rw_opts.clone(),
+    );
+    let mut wa = ControlWarden::spawn_custom(&cluster, "spec-write", true, false, &[]);
+    wa.start_cold_boot(job_a, spec_a, 1);
+    let rec_a = wa.recv_exited_and_verify_journal();
+    assert_eq!(rec_a.job_id, job_a);
+    assert_eq!((rec_a.reason, rec_a.exit_code), (ExitReason::Exited, 0));
+    let (st_a, out_a, err_a) = wa.finish();
+    assert!(
+        st_a.success(),
+        "warden A failed: stdout={out_a:?} stderr={err_a:?}"
+    );
+
+    // Warden B: --job-dir + --pager-socket (no --volume) verifies persistence and leaves no export file.
+    let spec_b = cluster.put_spec_with_options(
+        &["verify-pattern", "/mnt/vol/sub", "big.bin", &len_str],
+        rw_opts,
+    );
+    let job_dir_b = cluster._tmp.path().join("ctl-spec-jobdir");
+    let mut wb = ControlWarden::spawn_custom(&cluster, "spec-jobdir", true, true, &[]);
+    wb.start_cold_boot(job_b, spec_b, 1);
+    let rec_b = wb.recv_exited_and_verify_journal();
+    assert_eq!(rec_b.job_id, job_b);
+    assert_eq!((rec_b.reason, rec_b.exit_code), (ExitReason::Exited, 0));
+    let (st_b, out_b, err_b) = wb.finish();
+    assert!(
+        st_b.success(),
+        "warden B failed: stdout={out_b:?} stderr={err_b:?}"
+    );
+    assert!(
+        !job_dir_b.join("root-export.id").exists(),
+        "spec without export_root must not create root-export.id"
+    );
+
+    // Warden C: spec requests RO mount; reads succeed and writes fail with EROFS.
+    let spec_c = cluster.put_spec_with_options(
+        &["check-ro", "/mnt/vol/sub/big.bin", "/mnt/vol/sub/nope.bin"],
+        ro_opts,
+    );
+    let mut wc = ControlWarden::spawn_custom(&cluster, "spec-ro", true, false, &[]);
+    wc.start_cold_boot(job_c, spec_c, 1);
+    let rec_c = wc.recv_exited_and_verify_journal();
+    assert_eq!(rec_c.job_id, job_c);
+    assert_eq!((rec_c.reason, rec_c.exit_code), (ExitReason::Exited, 0));
+    let (st_c, out_c, err_c) = wc.finish();
+    assert!(
+        st_c.success(),
+        "warden C failed: stdout={out_c:?} stderr={err_c:?}"
+    );
+}
+
+#[test]
+fn control_socket_cold_boot_spec_volume_mounts_snapshot_manifest() {
+    let cluster = TestCluster::start("ctl-spec-snap", 82);
+    let job = JobId::new(1, 2101);
+    let job_verify = JobId::new(1, 2102);
+    cluster.register_job_at_epoch(job, PlacementEpoch(1), true);
+    cluster.register_job_at_epoch(job_verify, PlacementEpoch(1), true);
+
+    let boot_spec = cluster.put_spec_with_options(
+        &[
+            "stop-resume",
+            "/mnt/vol/work",
+            "before.bin",
+            "8192",
+            "after.bin",
+            "4096",
+        ],
+        ColdBootOptions {
+            volume_mounts: vec![VolumeMountSpec {
+                volume_id: cluster.volume_id,
+                path: "/mnt/vol".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        },
+    );
+
+    // Boot with NO --volume CLI flag; volume comes solely from ColdBootOptions::volume_mounts.
+    let mut source = ControlWarden::spawn_custom(&cluster, "spec-snap-src", true, false, &[]);
+    source.start_cold_boot(job, boot_spec, 1);
+    source.wait_guest_ready_line();
+
+    let committed = match source.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 2) {
+        WardenControlMessage::SnapshotCommitted(c) => c,
+        other => panic!("expected SnapshotCommitted, got {other:?}"),
+    };
+    let manifest =
+        SnapshotManifest::load(cluster.store.as_ref(), &committed.manifest).expect("load manifest");
+    assert_eq!(
+        manifest.volume_mounts,
+        vec![VolumeMountManifestEntry {
+            volume_id: cluster.volume_id,
+            mount_path: "/mnt/vol".into(),
+            read_only: false,
+            state_blob: None,
+        }]
+    );
+
+    source.terminate(3);
+    let rec = source.recv_exited_and_verify_journal();
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Moved, 0));
+    let (st, _out, err) = source.finish();
+    assert!(st.success(), "source warden failed: {err:?}");
+
+    // Verify before.bin persisted to the backing volume service.
+    let vol_spec = format!("{},/mnt/vol", cluster.volume_id);
+    let out_verify = cluster.run_guest(
+        job_verify,
+        &vol_spec,
+        &["verify-pattern", "/mnt/vol/work", "before.bin", "8192"],
+    );
+    assert_ok(
+        "verify before.bin after spec-mounted Stop snapshot",
+        &out_verify,
+    );
+}
+
+#[test]
+fn control_socket_cold_boot_spec_volume_mounts_refusals() {
+    let cluster = TestCluster::start("ctl-spec-refuse", 83);
+    let job = JobId::new(1, 2201);
+    cluster.register_job(job, true);
+
+    let send_expect_error =
+        |warden: &mut ControlWarden, spec: BlobId, corr: u64| -> (i32, String) {
+            warden.send(
+                &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                    job_id: job,
+                    worker_id: 1,
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    spec_blob: spec,
+                    lease_deadline_ms: 60_000,
+                }),
+                corr,
+            );
+            let (hdr, reply) = warden.recv();
+            assert_eq!(hdr.correlation_id, corr);
+            let err = match reply {
+                WardenControlMessage::Error { code, message } => (code, message),
+                other => panic!("expected Error, got {other:?}"),
+            };
+            warden.send(&WardenControlMessage::QueryStatus, corr + 100);
+            let (hdr, status) = warden.recv();
+            assert_eq!(hdr.correlation_id, corr + 100);
+            assert_eq!(status, WardenControlMessage::Status(WardenStatus::Idle));
+            err
+        };
+
+    let valid_vol_spec = cluster.put_spec_with_options(
+        &["ready-sleep"],
+        ColdBootOptions {
+            volume_mounts: vec![VolumeMountSpec {
+                volume_id: cluster.volume_id,
+                path: "/mnt/vol".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        },
+    );
+
+    // 1. Spec volume_mounts without --pager-socket.
+    let mut no_pager = ControlWarden::spawn_custom(&cluster, "no-pager", false, false, &[]);
+    let (_code, msg) = send_expect_error(&mut no_pager, valid_vol_spec, 1);
+    assert!(
+        msg.contains("--pager-socket"),
+        "expected --pager-socket refusal, got {msg:?}"
+    );
+
+    // 2. Spec volume_mounts combined with CLI --volume.
+    let cli_vol = format!("{},/mnt/cli", cluster.volume_id);
+    let mut both_vols = ControlWarden::spawn(&cluster, "both-vols", &cli_vol);
+    let (_code, msg) = send_expect_error(&mut both_vols, valid_vol_spec, 2);
+    assert!(
+        msg.contains("volume_mounts") && msg.contains("--volume"),
+        "expected mutual-exclusion refusal, got {msg:?}"
+    );
+
+    // 3. Spec volume_mounts combined with spec export_root: true.
+    let export_and_vol_spec = cluster.put_spec_with_options(
+        &["ready-sleep"],
+        ColdBootOptions {
+            export_root: true,
+            volume_mounts: vec![VolumeMountSpec {
+                volume_id: cluster.volume_id,
+                path: "/mnt/vol".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        },
+    );
+    let mut job_dir_w = ControlWarden::spawn_custom(&cluster, "spec-exp-vol", true, true, &[]);
+    let (_code, msg) = send_expect_error(&mut job_dir_w, export_and_vol_spec, 3);
+    assert!(
+        msg.contains("root export") && msg.contains("volume_mounts"),
+        "expected export_root + volume_mounts refusal, got {msg:?}"
+    );
+
+    // 4. Spec volume_mounts combined with explicit --export-root.
+    let export_file = cluster._tmp.path().join("explicit-export.id");
+    let mut explicit_exp = ControlWarden::spawn_custom(
+        &cluster,
+        "explicit-exp",
+        true,
+        false,
+        &["--export-root", export_file.to_str().unwrap()],
+    );
+    let (_code, msg) = send_expect_error(&mut explicit_exp, valid_vol_spec, 4);
+    assert!(
+        msg.contains("--export-root") && msg.contains("volume_mounts"),
+        "expected --export-root + volume_mounts refusal, got {msg:?}"
+    );
+
+    // 5. Spec volume_mounts with reserved paths (/proc/foo, /run/rvisor/x), overlapping paths,
+    //    and refused options (user, net_policy) all fail closed on one idle warden.
+    let mut w = ControlWarden::spawn_custom(&cluster, "invalid-specs", true, false, &[]);
+
+    let proc_spec = cluster.put_spec_with_options(
+        &["ready-sleep"],
+        ColdBootOptions {
+            volume_mounts: vec![VolumeMountSpec {
+                volume_id: cluster.volume_id,
+                path: "/proc/foo".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        },
+    );
+    let (code, msg) = send_expect_error(&mut w, proc_spec, 5);
+    assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+    assert!(
+        msg.contains("reserved path `/proc`"),
+        "expected /proc refusal, got {msg:?}"
+    );
+
+    let rvisor_spec = cluster.put_spec_with_options(
+        &["ready-sleep"],
+        ColdBootOptions {
+            volume_mounts: vec![VolumeMountSpec {
+                volume_id: cluster.volume_id,
+                path: "/run/rvisor/x".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        },
+    );
+    let (code, msg) = send_expect_error(&mut w, rvisor_spec, 6);
+    assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+    assert!(
+        msg.contains("reserved path `/run/rvisor`"),
+        "expected /run/rvisor refusal, got {msg:?}"
+    );
+
+    let overlap_spec = cluster.put_spec_with_options(
+        &["ready-sleep"],
+        ColdBootOptions {
+            volume_mounts: vec![
+                VolumeMountSpec {
+                    volume_id: cluster.volume_id,
+                    path: "/mnt/a".into(),
+                    read_only: false,
+                },
+                VolumeMountSpec {
+                    volume_id: cluster.volume_id,
+                    path: "/mnt/a/b".into(),
+                    read_only: false,
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    let (code, msg) = send_expect_error(&mut w, overlap_spec, 7);
+    assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+    assert!(
+        msg.contains("overlapping"),
+        "expected overlapping paths refusal, got {msg:?}"
+    );
+
+    let user_net_spec = cluster.put_spec_with_options(
+        &["ready-sleep"],
+        ColdBootOptions {
+            user: Some("1000".into()),
+            net_policy: Some(vec![1]),
+            ..Default::default()
+        },
+    );
+    let (code, msg) = send_expect_error(&mut w, user_net_spec, 8);
+    assert_eq!(code, warden_error_codes::IMAGE_RESOLVE_FAILED);
+    assert!(
+        msg.contains("user, net_policy"),
+        "expected user, net_policy refusal, got {msg:?}"
+    );
 }

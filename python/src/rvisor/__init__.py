@@ -100,6 +100,7 @@ from .errors import (
 )
 from .registry import RegistryClient
 from .sdk import App, Image, Sandbox, reset_default_client, rvisor
+from .deploy import CallResult, DeployedCall, DeployedFunction, FunctionCallError, FunctionDeadlineError, deploy_function
 from .types import (
     AcmeChallenge,
     AliasBinding,
@@ -131,6 +132,7 @@ from .types import (
     FrontendSandboxesSummary,
     FrontendWorkersResponse,
     FrontendWorkersSummary,
+    FunctionAdmission,
     FunctionPool,
     FunctionPoolList,
     FunctionQueueSample,
@@ -310,6 +312,13 @@ __all__ = [
     "CertificateMetadata",
     "CertificateList",
     "FunctionPool",
+    "FunctionAdmission",
+    "CallResult",
+    "DeployedCall",
+    "DeployedFunction",
+    "FunctionCallError",
+    "FunctionDeadlineError",
+    "deploy_function",
     "FunctionPoolList",
     "FunctionRevision",
     "FunctionQueueSample",

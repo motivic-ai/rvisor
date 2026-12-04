@@ -19,14 +19,16 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    Consistency, CreateOrOpenReq, DataClient, DataError, DataLog, DataRaftStateMachine, DataServer,
-    DataServerHandle, DataService, DataServiceConfig, DurabilityMode, JobId, ListenEndpoint,
-    LocalWalDataLog, LockMode, ManualClock, ObjectKind, RaftDataLog, RegionHealth, SystemClock,
-    session_holder_id,
+    BinWriter, Consistency, CreateOrOpenReq, DataClient, DataError, DataLog, DataRaftStateMachine,
+    DataServer, DataServerHandle, DataService, DataServiceConfig, DurabilityMode, FLAG_DURABLE,
+    JobFence, JobId, ListenEndpoint, LocalWalDataLog, LockMode, MAX_SINGLE_ITEM_PAYLOAD_LEN,
+    ManualClock, ObjectKind, Opcode, RaftDataLog, RegionHealth, SystemClock, session_holder_id,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
 };
+use rvisor_infra_svid::{DataGrantIssuer, DataGrantKeyPair, DataGrantVerifier};
+use rvisor_protocol::{Attempt, DataGrant, PlacementEpoch};
 
 const SLOW_DISK_CHECK_QUORUM_MS: u64 = 5_000;
 const ELECTION_TIMEOUT_MIN_MS: u64 = 400;
@@ -81,6 +83,7 @@ where
 struct RaftReplica {
     raft: Arc<RaftNode<DataRaftStateMachine>>,
     raft_log: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>,
+    svc: Arc<DataService>,
     server: Option<DataServerHandle>,
     client_addr: String,
     stopped: bool,
@@ -160,6 +163,7 @@ impl RaftCluster {
                 RaftReplica {
                     raft: node,
                     raft_log,
+                    svc,
                     server: Some(srv),
                     client_addr,
                     stopped: false,
@@ -262,6 +266,7 @@ impl RaftCluster {
             RaftReplica {
                 raft: node,
                 raft_log,
+                svc,
                 server: Some(srv),
                 client_addr,
                 stopped: false,
@@ -346,16 +351,16 @@ fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
 
     // Open fenced session for (1, 42) at epoch=1, plus a second connection at the same epoch.
     let (sid1, _exp1) = cli
-        .session_open_fenced(60_000, job, 1)
+        .session_open_fenced(60_000, job, 1, 1)
         .expect("open epoch=1 fenced session");
     let (sid1b, _) = cli
-        .session_open_fenced(60_000, job, 1)
+        .session_open_fenced(60_000, job, 1, 1)
         .expect("same-epoch multi-connection session allowed");
     assert_ne!(sid1, sid1b);
 
     // Unrelated job at epoch=1 must remain unaffected.
     let (other_sid, _) = cli
-        .session_open_fenced(60_000, other_job, 1)
+        .session_open_fenced(60_000, other_job, 1, 1)
         .expect("open unrelated job session");
 
     // Create a shared durable lock and an ephemeral Dict owned by sid1.
@@ -378,9 +383,9 @@ fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
     // Rescheduled sandbox opens fenced session at epoch=2 -> immediately revokes epoch=1 sessions,
     // releases sid1's lock, and deletes sid1's ephemeral Dict!
     let (sid2, _exp2) = cli
-        .session_open_fenced(60_000, job, 2)
+        .session_open_fenced(60_000, job, 1, 2)
         .expect("open epoch=2 fenced session");
-    assert_eq!(svc.highest_placement_epoch(job), Some(2));
+    assert_eq!(svc.highest_fence(job).map(|f| f.epoch), Some(2));
 
     // Ephemeral Dict owned by sid1 is gone.
     let eph_err = cli
@@ -430,10 +435,10 @@ fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
     );
 
     // Late SessionOpenFenced(epoch=1) is rejected with FencingTokenStale.
-    let stale_open = cli.session_open_fenced(60_000, job, 1).unwrap_err();
+    let stale_open = cli.session_open_fenced(60_000, job, 1, 1).unwrap_err();
     assert!(
         matches!(&stale_open, DataError::FencingTokenStale(msg)
-            if msg == "job-000g00000000001a placement_epoch 1 < active epoch 2"),
+            if msg == "job-000g00000000001a incarnation 1 placement_epoch 1 < active incarnation 1 placement_epoch 2"),
         "stale epoch=1 open must fail with FencingTokenStale and name the job, got {stale_open:?}"
     );
 
@@ -473,9 +478,9 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
                 .spawn();
             let mut cli = connect_client(&srv.bound_addr().to_string());
 
-            let _ = cli.session_open_fenced(60_000, job, 1).unwrap();
-            let _ = cli.session_open_fenced(60_000, job, 3).unwrap();
-            assert_eq!(svc.highest_placement_epoch(job), Some(3));
+            let _ = cli.session_open_fenced(60_000, job, 1, 1).unwrap();
+            let _ = cli.session_open_fenced(60_000, job, 1, 3).unwrap();
+            assert_eq!(svc.highest_fence(job).map(|f| f.epoch), Some(3));
             srv.shutdown();
         }
 
@@ -493,25 +498,25 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
                 )
                 .unwrap(),
             );
-            assert_eq!(svc.highest_placement_epoch(job), Some(3));
+            assert_eq!(svc.highest_fence(job).map(|f| f.epoch), Some(3));
             let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc))
                 .unwrap()
                 .spawn();
             let mut cli = connect_client(&srv.bound_addr().to_string());
 
             assert!(matches!(
-                cli.session_open_fenced(60_000, job, 1),
+                cli.session_open_fenced(60_000, job, 1, 1),
                 Err(DataError::FencingTokenStale(_))
             ));
             assert!(matches!(
-                cli.session_open_fenced(60_000, job, 2),
+                cli.session_open_fenced(60_000, job, 1, 2),
                 Err(DataError::FencingTokenStale(_))
             ));
             let _ = cli
-                .session_open_fenced(60_000, job, 3)
+                .session_open_fenced(60_000, job, 1, 3)
                 .expect("equal epoch=3 allowed after restart");
             let _ = cli
-                .session_open_fenced(60_000, job, 4)
+                .session_open_fenced(60_000, job, 1, 4)
                 .expect("higher epoch=4 allowed after restart");
             srv.shutdown();
         }
@@ -525,8 +530,8 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
 
         let (sid5, lock_id, eph_id, token5) = {
             let mut cli = cluster.replicas[&leader1].client();
-            let _ = cli.session_open_fenced(60_000, job, 1).unwrap();
-            let (sid5, _) = cli.session_open_fenced(60_000, job, 5).unwrap();
+            let _ = cli.session_open_fenced(60_000, job, 1, 1).unwrap();
+            let (sid5, _) = cli.session_open_fenced(60_000, job, 1, 5).unwrap();
             let lock = cli
                 .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "ns", "raft-lock"))
                 .unwrap();
@@ -563,7 +568,9 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
             || {
                 cluster.replicas[&learner_id]
                     .raft
-                    .query_state(move |sm| sm.service().highest_placement_epoch(job) == Some(5))
+                    .query_state(move |sm| {
+                        sm.service().highest_fence(job).map(|f| f.epoch) == Some(5)
+                    })
                     .unwrap_or(false)
             },
         );
@@ -575,14 +582,14 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
 
         let mut cli2 = cluster.replicas[&leader2].client();
         // Stale epoch=4 is rejected on the new leader.
-        let stale = cli2.session_open_fenced(60_000, job, 4).unwrap_err();
+        let stale = cli2.session_open_fenced(60_000, job, 1, 4).unwrap_err();
         assert!(
             matches!(stale, DataError::FencingTokenStale(_)),
             "new Raft leader must reject stale epoch=4, got {stale:?}"
         );
 
         // Epoch=6 succeeds on the new leader, revoking epoch=5's session, lock, and ephemeral dict!
-        let (sid6, _) = cli2.session_open_fenced(60_000, job, 6).unwrap();
+        let (sid6, _) = cli2.session_open_fenced(60_000, job, 1, 6).unwrap();
         assert!(matches!(
             cli2.dict_get(eph_id, &[b"phase"], false),
             Err(DataError::NotFound(_))
@@ -744,8 +751,28 @@ fn regional_crdt_blackout_partition_and_recovery_convergence() {
         Some(RegionHealth::Recovering)
     );
 
-    east_svc.sync_cross_region_once();
-    west_svc2.sync_cross_region_once();
+    // A background sync tick may overlap the manual pass and temporarily hold the peer's
+    // durable gate, returning `TxConflict` until the in-flight sync finishes.
+    wait_until(
+        Duration::from_secs(5),
+        "east and west reach Healthy and converge after blackout",
+        || {
+            east_svc.sync_cross_region_once();
+            west_svc2.sync_cross_region_once();
+            east_svc.remote_region_health("us-west") == Some(RegionHealth::Healthy)
+                && west_svc2.remote_region_health("us-east") == Some(RegionHealth::Healthy)
+                && east_cli
+                    .dict_get(east_dict.object_id, &[b"west_after_restart"], false)
+                    .ok()
+                    .and_then(|v| v.into_iter().next().flatten())
+                    .is_some()
+                && west_cli2
+                    .dict_get(west_dict2.object_id, &[b"east_during_blackout"], false)
+                    .ok()
+                    .and_then(|v| v.into_iter().next().flatten())
+                    .is_some()
+        },
+    );
     assert_eq!(
         east_svc.remote_region_health("us-west"),
         Some(RegionHealth::Healthy)
@@ -949,7 +976,7 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
     // Epoch 1 opens fenced session, acquires a durable lock, and creates an ephemeral Dict.
     let (sid1, lock_id, eph_id, token1) = {
         let mut cli = cluster.replicas[&leader1].client();
-        let (sid1, _) = cli.session_open_fenced(60_000, job, 1).unwrap();
+        let (sid1, _) = cli.session_open_fenced(60_000, job, 1, 1).unwrap();
         let lock = cli
             .create_or_open(&CreateOrOpenReq::named(
                 ObjectKind::Lock,
@@ -988,7 +1015,7 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
 
     // Rescheduled sandbox at epoch=2 opens fenced session on leader2 -> supersedes epoch=1!
     let (sid2, _) = cli2
-        .session_open_fenced(60_000, job, 2)
+        .session_open_fenced(60_000, job, 1, 2)
         .expect("epoch=2 fenced session open");
     assert!(matches!(
         cli2.dict_get(eph_id, &[b"state"], false),
@@ -1003,7 +1030,7 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
 
     // Resurrected epoch=1 client attempting any fenced operation is cleanly rejected.
     assert!(matches!(
-        cli2.session_open_fenced(60_000, job, 1),
+        cli2.session_open_fenced(60_000, job, 1, 1),
         Err(DataError::FencingTokenStale(_))
     ));
     assert!(matches!(
@@ -1043,111 +1070,9 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
 //         concurrent session-bound LockAcquire / LockRenew
 // ---------------------------------------------------------------------------
 
-struct PauseOnWalCmdState {
-    armed_cmd: Option<u8>,
-    paused: bool,
-    released: bool,
-}
-
-struct PauseOnWalCmdLog {
-    inner: LocalWalDataLog,
-    state: std::sync::Mutex<PauseOnWalCmdState>,
-    cv: std::sync::Condvar,
-}
-
-impl PauseOnWalCmdLog {
-    fn new() -> Self {
-        Self {
-            inner: LocalWalDataLog::in_memory(),
-            state: std::sync::Mutex::new(PauseOnWalCmdState {
-                armed_cmd: None,
-                paused: false,
-                released: false,
-            }),
-            cv: std::sync::Condvar::new(),
-        }
-    }
-
-    fn arm(&self, cmd: u8) {
-        let mut g = self.state.lock().unwrap();
-        g.armed_cmd = Some(cmd);
-        g.paused = false;
-        g.released = false;
-    }
-
-    fn wait_until_paused(&self, timeout: Duration) {
-        let mut g = self.state.lock().unwrap();
-        let deadline = Instant::now() + timeout;
-        while !g.paused {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("timed out waiting for WAL append pause");
-            let (ng, res) = self.cv.wait_timeout(g, rem).unwrap();
-            g = ng;
-            assert!(
-                !res.timed_out() || g.paused,
-                "timed out waiting for WAL append pause"
-            );
-        }
-    }
-
-    fn release(&self) {
-        let mut g = self.state.lock().unwrap();
-        g.released = true;
-        self.cv.notify_all();
-    }
-}
-
-impl DataLog for PauseOnWalCmdLog {
-    fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
-        if let Some(&cmd) = payload.first() {
-            let mut g = self.state.lock().unwrap();
-            if g.armed_cmd == Some(cmd) {
-                g.armed_cmd = None;
-                g.paused = true;
-                self.cv.notify_all();
-                while !g.released {
-                    g = self.cv.wait(g).unwrap();
-                }
-            }
-        }
-        self.inner.append(payload)
-    }
-
-    fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
-        self.inner.append_batch(payloads)
-    }
-
-    fn replay_from(
-        &self,
-        from_index: u64,
-    ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
-        self.inner.replay_from(from_index)
-    }
-
-    fn leader_term(&self) -> rvisor_protocol::LeaderTerm {
-        self.inner.leader_term()
-    }
-
-    fn advance_leader_term(
-        &self,
-        term: rvisor_protocol::LeaderTerm,
-    ) -> Result<rvisor_protocol::LeaderTerm, DataError> {
-        self.inner.advance_leader_term(term)
-    }
-
-    fn last_index(&self) -> u64 {
-        self.inner.last_index()
-    }
-
-    fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
-        self.inner.compact_up_to(up_to_index)
-    }
-
-    fn flush(&self) -> Result<(), DataError> {
-        self.inner.flush()
-    }
-}
+#[path = "support/pause_on_wal_cmd.rs"]
+mod pause_on_wal_cmd;
+use pause_on_wal_cmd::{LogPause, PauseOnWalCmdLog};
 
 #[test]
 fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() {
@@ -1183,7 +1108,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
     // races concurrently. Without `fenced_session_gate` around LockAcquire, epoch=2 would return
     // while LockAcquire is mid-flight, and LockAcquire would then commit and leave epoch=1 holding
     // the lock (blocking epoch=2 with LockContended).
-    let (sid1, _) = cli_main.session_open_fenced(60_000, job, 1).unwrap();
+    let (sid1, _) = cli_main.session_open_fenced(60_000, job, 1, 1).unwrap();
     let h1 = session_holder_id(sid1);
 
     pause_log.arm(WAL_CMD_LOCK_GRANT);
@@ -1201,7 +1126,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
     let addr_b = addr.clone();
     let t_open2 = thread::spawn(move || {
         let mut cli = connect_client(&addr_b);
-        let res = cli.session_open_fenced(60_000, job, 2);
+        let res = cli.session_open_fenced(60_000, job, 1, 2);
         epoch2_done_bg.store(true, Ordering::Release);
         res
     });
@@ -1264,7 +1189,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
     let addr_b = addr.clone();
     let t_open3 = thread::spawn(move || {
         let mut cli = connect_client(&addr_b);
-        let res = cli.session_open_fenced(60_000, job, 3);
+        let res = cli.session_open_fenced(60_000, job, 1, 3);
         epoch3_done_bg.store(true, Ordering::Release);
         res
     });
@@ -1322,7 +1247,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
     thread::sleep(Duration::from_millis(40));
 
     let (sid4, _) = cli_main
-        .session_open_fenced(60_000, job, 4)
+        .session_open_fenced(60_000, job, 1, 4)
         .expect("SessionOpenFenced(epoch=4) must not deadlock against parked LockAcquire waiter");
     cli_main
         .lock_release(lock.object_id, "external-holder", ext.fencing_token)
@@ -1366,7 +1291,7 @@ fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() 
         let t2 = thread::spawn(move || {
             let mut cli = connect_client(&addr2);
             b2.wait();
-            cli.session_open_fenced(60_000, job, next_epoch)
+            cli.session_open_fenced(60_000, job, 1, next_epoch)
                 .expect("next epoch SessionOpenFenced succeeds")
         });
 
@@ -1546,6 +1471,1291 @@ fn forwarded_write_whose_answer_is_lost_is_timeout_and_was_applied() {
     east_srv.shutdown();
 }
 
+fn direct_dict_put(svc: &DataService, object_id: u64, key: &[u8], value: &[u8], durable: bool) {
+    let mut w = BinWriter::with_capacity(24 + key.len() + value.len());
+    w.write_u64(object_id);
+    w.write_u32(1);
+    w.write_bytes(key);
+    w.write_bytes(value);
+    let flags = if durable { FLAG_DURABLE } else { 0 };
+    let mut out = BinWriter::new();
+    let (res, _) = svc.dispatch_frame(Opcode::DictPut, flags, 1, w.into_vec(), &mut out);
+    res.expect("direct DictPut succeeds");
+}
+
+#[test]
+fn oversized_regional_dict_batches_across_frames_and_converges_on_recovery() {
+    let dir = TempDirGuard::new("oversized-dict-batch");
+    let east_wal = dir.path().join("east-wal");
+    let west_wal = dir.path().join("west-wal");
+    let west_sock = dir.path().join("us-west.sock");
+    let west_uri = format!("unix://{}", west_sock.display());
+
+    let (_west_svc, west_srv) =
+        spawn_wal_region("us-west", 2, &west_wal, &west_sock, HashMap::new(), 3);
+
+    // Open `us-east` without a background reaper so every sync pass is driven explicitly.
+    let east_log = Arc::new(
+        LocalWalDataLog::open(&east_wal, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let east_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "us-east".into(),
+                region_id: 1,
+                remote_regions: HashMap::from([("us-west".into(), west_uri.clone())]),
+                blackout_failure_threshold: 3,
+                ..DataServiceConfig::default()
+            },
+            east_log as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open east DataService"),
+    );
+    east_svc.start_serving().unwrap();
+
+    let mut dict_req = CreateOrOpenReq::named(ObjectKind::Dict, "app", "large-dict");
+    dict_req.consistency = Consistency::Regional;
+    dict_req.durable_default = true;
+    let east_dict = east_svc.create_or_open_internal(dict_req.clone()).unwrap();
+
+    // Two 9 MiB values in one regional dict (> 16 MiB MAX_DATA_FRAME_LEN combined).
+    let val_a = vec![0x11u8; 9 * 1024 * 1024];
+    let val_b = vec![0x22u8; 9 * 1024 * 1024];
+    direct_dict_put(&east_svc, east_dict.object_id, b"k1", &val_a, true);
+    direct_dict_put(&east_svc, east_dict.object_id, b"k2", &val_b, true);
+
+    // Phase A: Full-export anti-entropy sync during `Recovering` must split across frames and
+    // complete recovery to `Healthy`.
+    east_svc.set_remote_region_health("us-west", RegionHealth::Recovering);
+    assert_eq!(east_svc.sync_cross_region_once(), 1);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Healthy)
+    );
+    // Dirty markers were cleared once all batches succeeded.
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+
+    let mut west_cli = connect_client(&west_uri);
+    let west_dict = west_cli.create_or_open(&dict_req).unwrap();
+    let got_a = west_cli
+        .dict_get(west_dict.object_id, &[b"k1"], false)
+        .unwrap();
+    assert_eq!(got_a[0].as_ref().map(|i| &i.value), Some(&val_a));
+    let got_b = west_cli
+        .dict_get(west_dict.object_id, &[b"k2"], false)
+        .unwrap();
+    assert_eq!(got_b[0].as_ref().map(|i| &i.value), Some(&val_b));
+
+    // Phase B: Dirty-delta sync while `Healthy` also batches across frames.
+    let val_c = vec![0x33u8; 9 * 1024 * 1024];
+    let val_d = vec![0x44u8; 9 * 1024 * 1024];
+    direct_dict_put(&east_svc, east_dict.object_id, b"k3", &val_c, true);
+    direct_dict_put(&east_svc, east_dict.object_id, b"k4", &val_d, true);
+    assert_eq!(east_svc.sync_cross_region_once(), 1);
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+
+    let got_c = west_cli
+        .dict_get(west_dict.object_id, &[b"k3"], false)
+        .unwrap();
+    assert_eq!(got_c[0].as_ref().map(|i| &i.value), Some(&val_c));
+    let got_d = west_cli
+        .dict_get(west_dict.object_id, &[b"k4"], false)
+        .unwrap();
+    assert_eq!(got_d[0].as_ref().map(|i| &i.value), Some(&val_d));
+
+    drop(west_cli);
+    west_srv.shutdown();
+}
+
+#[test]
+fn recovering_peer_with_only_local_sync_failures_still_probes_to_blackout() {
+    let dir = TempDirGuard::new("local-fail-probe");
+    let east_wal = dir.path().join("east-wal");
+    let west_wal = dir.path().join("west-wal");
+    let west_sock = dir.path().join("us-west.sock");
+    let west_uri = format!("unix://{}", west_sock.display());
+
+    let (_west_svc, west_srv) =
+        spawn_wal_region("us-west", 2, &west_wal, &west_sock, HashMap::new(), 3);
+
+    // Drive `us-east` directly without a background reaper for deterministic per-pass assertions.
+    let east_log = Arc::new(
+        LocalWalDataLog::open(&east_wal, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let east_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "us-east".into(),
+                region_id: 1,
+                remote_regions: HashMap::from([("us-west".into(), west_uri)]),
+                blackout_failure_threshold: 3,
+                ..DataServiceConfig::default()
+            },
+            east_log as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open east DataService"),
+    );
+    east_svc.start_serving().unwrap();
+
+    // A single entry with value length = MAX_SINGLE_ITEM_PAYLOAD_LEN (16 MiB - 64) and a 100-byte
+    // dict name fits in DictPut, but its SyncDictDelta frame exceeds MAX_DATA_FRAME_LEN locally
+    // before any connection attempt.
+    let long_name = "x".repeat(100);
+    let mut dict_req = CreateOrOpenReq::named(ObjectKind::Dict, "app", long_name);
+    dict_req.consistency = Consistency::Regional;
+    dict_req.durable_default = false;
+    let east_dict = east_svc.create_or_open_internal(dict_req).unwrap();
+    let max_val = vec![0xABu8; MAX_SINGLE_ITEM_PAYLOAD_LEN];
+    direct_dict_put(&east_svc, east_dict.object_id, b"k", &max_val, false);
+
+    // While the peer is online, a local send failure still prevents false completion to `Healthy`.
+    east_svc.set_remote_region_health("us-west", RegionHealth::Recovering);
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Recovering)
+    );
+
+    // Take `us-west` offline. Even though every send fails locally before connecting, Phase 2 must
+    // still probe `us-west` so it transitions `Recovering -> Degraded -> Blackout` instead of
+    // staying `Recovering` forever.
+    west_srv.shutdown();
+    east_svc.set_remote_region_health("us-west", RegionHealth::Recovering);
+
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Degraded)
+    );
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Degraded)
+    );
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Blackout)
+    );
+}
+
+/// A grant's raise is a committed record: the member that takes over reads the fence from the
+/// group's log before it admits a grant, and a member that does not lead raises nothing.
+#[test]
+fn a_fence_raised_by_a_grant_holds_on_the_next_leader() {
+    let mut cluster = RaftCluster::start_3node("grant-fence", 2_000_000);
+    let (job, signed) = signed_grants(&cluster);
+    let leader1 = cluster.wait_for_leader(Duration::from_secs(10));
+    // A member without its server applies nothing in the background, so what it knows of the
+    // fence below is what admitting a grant made it read.
+    for (id, replica) in cluster.replicas.iter_mut() {
+        if *id != leader1
+            && let Some(server) = replica.server.take()
+        {
+            server.shutdown();
+        }
+    }
+    let first = &cluster.replicas[&leader1].svc;
+    first
+        .verify_grant(&signed(1), HOLDER)
+        .expect("the first placement");
+    first
+        .verify_grant(&signed(2), HOLDER)
+        .expect("the second placement");
+
+    cluster.stop_node(leader1);
+    let leader2 = cluster.wait_for_leader(Duration::from_secs(10));
+    assert_ne!(leader2, leader1);
+    let next = &cluster.replicas[&leader2].svc;
+    let err = next.verify_grant(&signed(1), HOLDER).unwrap_err();
+    assert!(matches!(err, DataError::FencingTokenStale(_)), "{err:?}");
+    assert_eq!(
+        next.highest_fence(job),
+        Some(JobFence {
+            incarnation: 1,
+            epoch: 2
+        })
+    );
+    next.verify_grant(&signed(2), HOLDER)
+        .expect("the current placement");
+
+    let follower = cluster
+        .replicas
+        .iter()
+        .find(|(id, _)| **id != leader1 && **id != leader2)
+        .unwrap()
+        .1;
+    for epoch in [1, 2, 3] {
+        assert!(
+            matches!(follower.svc.verify_grant(&signed(epoch), HOLDER), Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == cluster.replicas[&leader2].client_addr)
+        );
+    }
+}
+
+const HOLDER: &str = "spiffe://rvisor.test/region/r/worker/w-1";
+
+fn signed_grants(cluster: &RaftCluster) -> (JobId, impl Fn(u64) -> Vec<u8> + use<>) {
+    placement_grants(
+        &cluster
+            .replicas
+            .values()
+            .map(|r| &*r.svc)
+            .collect::<Vec<_>>(),
+        vec![],
+    )
+}
+
+fn placement_grants(
+    services: &[&DataService],
+    entries: Vec<rvisor_protocol::DataGrantEntry>,
+) -> (JobId, impl Fn(u64) -> Vec<u8> + use<>) {
+    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
+    for svc in services {
+        assert!(svc.require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud"));
+    }
+    let job = JobId::new(2, 9);
+    let signed = move |epoch: u64| {
+        issuer
+            .issue(&DataGrant {
+                kid: 1,
+                job_id: job,
+                incarnation: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(epoch),
+                worker_id: 1,
+                not_after_unix_ms: u64::MAX / 2,
+                ephemeral_kinds: 0,
+                audience: "aud".into(),
+                namespace: "ns".into(),
+                holder: HOLDER.into(),
+                entries: entries.clone(),
+            })
+            .unwrap()
+    };
+
+    (job, signed)
+}
+
+#[test]
+fn grant_admission_on_an_isolated_follower_redirects_even_an_equal_pair() {
+    let cluster = RaftCluster::start_3node("grant-follower", 2_000_000);
+    let (job, signed) = signed_grants(&cluster);
+    let leader = cluster.wait_for_leader(Duration::from_secs(10));
+    let head = &cluster.replicas[&leader];
+    let follower = cluster
+        .replicas
+        .iter()
+        .find(|(id, _)| **id != leader)
+        .unwrap()
+        .1;
+    head.svc.verify_grant(&signed(1), HOLDER).unwrap();
+    wait_until(Duration::from_secs(5), "follower learned epoch one", || {
+        follower.svc.sync_from_log().unwrap();
+        follower
+            .svc
+            .highest_fence(job)
+            .is_some_and(|f| f.epoch == 1)
+    });
+    follower.raft.set_partitioned(true);
+    head.svc.verify_grant(&signed(2), HOLDER).unwrap();
+    for epoch in [1, 3] {
+        assert!(
+            matches!(follower.svc.verify_grant(&signed(epoch), HOLDER), Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == head.client_addr)
+        );
+    }
+}
+
+#[test]
+fn grant_admission_on_a_deposed_leader_requires_a_current_barrier() {
+    let cluster = RaftCluster::start_3node("grant-old-leader", 2_000_000);
+    let (_, signed) = signed_grants(&cluster);
+    let leader = cluster.wait_for_leader(Duration::from_secs(10));
+    let old = &cluster.replicas[&leader];
+    old.svc.verify_grant(&signed(1), HOLDER).unwrap();
+    old.raft.set_partitioned(true);
+    let mut successor = None;
+    wait_until(Duration::from_secs(10), "another majority leader", || {
+        successor = cluster
+            .replicas
+            .iter()
+            .find(|(id, member)| {
+                **id != leader && member.raft.is_leader() && member.raft.read_index().is_ok()
+            })
+            .map(|(_, member)| member);
+        successor.is_some()
+    });
+    successor
+        .unwrap()
+        .svc
+        .verify_grant(&signed(2), HOLDER)
+        .unwrap();
+    assert!(old.raft.is_leader());
+    assert!(!old.raft.has_lease());
+    let refused = old.svc.verify_grant(&signed(1), HOLDER);
+    old.raft.set_partitioned(false);
+    assert!(matches!(
+        refused,
+        Err(DataError::NotLeader { .. } | DataError::Timeout(_))
+    ));
+}
+
+#[test]
+fn grant_ping_on_a_follower_after_the_raise_returns_only_liveness() {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_GRANT, Opcode};
+    let cluster = RaftCluster::start_3node("grant-follower-ping", 2_000_000);
+    let (job, signed) = signed_grants(&cluster);
+    let leader = cluster.wait_for_leader(Duration::from_secs(10));
+    let old = &cluster.replicas[&leader];
+    let low = old.svc.verify_grant(&signed(1), HOLDER).unwrap();
+    let target = *cluster.replicas.keys().find(|id| **id != leader).unwrap();
+    old.raft_log
+        .transfer_leadership(Some(target), Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(cluster.wait_for_leader(Duration::from_secs(10)), target);
+    cluster.replicas[&target]
+        .svc
+        .verify_grant(&signed(2), HOLDER)
+        .unwrap();
+    // The old connection still has its member-local handle after this node becomes a follower.
+    wait_until(
+        Duration::from_secs(10),
+        "follower applied epoch two",
+        || {
+            !old.raft.is_leader()
+                && old
+                    .raft
+                    .query_state(move |sm| sm.service().highest_fence(job))
+                    .unwrap()
+                    .is_some_and(|f| f.epoch == 2)
+        },
+    );
+    let ping = || {
+        let mut out = BinWriter::new();
+        old.svc
+            .dispatch_frame_for_caller(
+                8,
+                Caller::Job(&low),
+                Opcode::Ping,
+                FLAG_GRANT,
+                2,
+                123u64.to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+            .unwrap();
+        assert_eq!(
+            out.as_slice(),
+            [123u64.to_le_bytes(), 2_000_000u64.to_le_bytes()].concat()
+        );
+    };
+    ping();
+    old.svc.sync_from_log().unwrap();
+    assert_eq!(old.svc.highest_fence(job).unwrap().epoch, 2);
+    ping();
+}
+
+#[test]
+fn forced_resync_hides_the_snapshot_fence_until_the_suffix_is_applied() {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_GRANT, Opcode};
+    let log = Arc::new(PauseOnWalCmdLog::new());
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    svc.start_serving().unwrap();
+    let (job, signed) = placement_grants(&[&svc], vec![]);
+    let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
+    let snapshot = svc.encode_snapshot(1, log.leader_term()).unwrap();
+    svc.verify_grant(&signed(2), HOLDER).unwrap();
+    let read = || {
+        svc.dispatch_frame_for_caller(
+            1,
+            Caller::Job(&low),
+            Opcode::DictLen,
+            FLAG_GRANT,
+            1,
+            1u64.to_le_bytes().to_vec(),
+            &mut BinWriter::new(),
+        )
+        .0
+    };
+    assert!(matches!(read(), Err(DataError::FencingTokenStale(_))));
+    *log.snapshot.lock().unwrap() = Some((1, snapshot));
+    log.state.lock().unwrap().pause_at = Some(LogPause::Replay);
+    thread::scope(|scope| {
+        let sync = scope.spawn(|| svc.recover_leadership().unwrap());
+        log.wait_until_paused(Duration::from_secs(5));
+        assert_eq!(svc.highest_fence(job).unwrap().epoch, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (start, started) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            start.send(()).unwrap();
+            tx.send(read()).unwrap()
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = rx.recv_timeout(Duration::from_millis(250));
+        log.release();
+        assert_eq!(sync.join().unwrap(), 2);
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(DataError::FencingTokenStale(_))
+        ));
+    });
+    log.fail_replay.store(true, Ordering::Relaxed);
+    assert!(matches!(svc.recover_leadership(), Err(DataError::Io(_))));
+    assert!(matches!(read(), Err(DataError::Draining(_))));
+    assert!(matches!(
+        svc.verify_grant(&signed(1), HOLDER),
+        Err(DataError::Draining(_))
+    ));
+    svc.sync_from_log().unwrap();
+    assert!(matches!(read(), Err(DataError::FencingTokenStale(_))));
+}
+
+#[test]
+fn a_raise_waits_for_an_old_writers_wal_handoff() {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_DURABLE, FLAG_GRANT, Opcode};
+    let log = Arc::new(PauseOnWalCmdLog::new());
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    svc.start_serving().unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
+        .unwrap()
+        .object_id;
+    let (_, signed) = placement_grants(
+        &[&svc],
+        vec![rvisor_protocol::DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT1,
+        )],
+    );
+    let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
+    let high = signed(2);
+    const COUNTER_ADD: u8 = 12;
+    log.arm(COUNTER_ADD);
+    thread::scope(|scope| {
+        let svc = &svc;
+        let write = scope.spawn(move || {
+            let mut body = BinWriter::new();
+            body.write_u64(oid);
+            body.write_i64(7);
+            svc.dispatch_frame_for_caller(
+                1,
+                Caller::Job(&low),
+                Opcode::CounterAdd,
+                FLAG_GRANT | FLAG_DURABLE,
+                1,
+                body.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+            .unwrap();
+        });
+        log.wait_until_paused(Duration::from_secs(5));
+        let (start, started) = std::sync::mpsc::channel();
+        let (done, reply) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            start.send(()).unwrap();
+            done.send(svc.verify_grant(&high, HOLDER)).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = reply.recv_timeout(Duration::from_millis(250));
+        log.release();
+        write.join().unwrap();
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    });
+    let records = log.replay_from(1).unwrap();
+    let tail = &records[records.len() - 2..];
+    assert_eq!([tail[0].payload[0], tail[1].payload[0]], [COUNTER_ADD, 28]);
+}
+
+#[test]
+fn review_raise_waits_for_serial_counter_set() {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_DURABLE, FLAG_GRANT, Opcode};
+    let log = Arc::new(PauseOnWalCmdLog::new());
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    svc.start_serving().unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
+        .unwrap()
+        .object_id;
+    let (_, signed) = placement_grants(
+        &[&svc],
+        vec![rvisor_protocol::DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT1,
+        )],
+    );
+    let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
+    let high = signed(2);
+    const COUNTER_SET: u8 = 11;
+    log.arm(COUNTER_SET);
+    thread::scope(|scope| {
+        let svc = &svc;
+        let write = scope.spawn(move || {
+            let mut body = BinWriter::new();
+            body.write_u64(oid);
+            body.write_i64(7);
+            svc.dispatch_frame_for_caller(
+                1,
+                Caller::Job(&low),
+                Opcode::CounterSet,
+                FLAG_GRANT | FLAG_DURABLE,
+                1,
+                body.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+            .unwrap();
+        });
+        log.wait_until_paused(Duration::from_secs(5));
+        let (start, started) = std::sync::mpsc::channel();
+        let (done, reply) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            start.send(()).unwrap();
+            done.send(svc.verify_grant(&high, HOLDER)).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = reply.recv_timeout(Duration::from_millis(250));
+        log.release();
+        write.join().unwrap();
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    });
+    let records = log.replay_from(1).unwrap();
+    let tail = &records[records.len() - 2..];
+    assert_eq!([tail[0].payload[0], tail[1].payload[0]], [COUNTER_SET, 28]);
+}
+
+#[test]
+fn review_ambiguous_raise_same_term() {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_DURABLE, FLAG_GRANT, Opcode};
+    use rvisor_protocol::LeaderTerm;
+    const WAL_FENCE_RAISE: u8 = 28;
+    struct ShortDeadline {
+        raft: Arc<RaftNode<DataRaftStateMachine>>,
+        log: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>,
+        arm: AtomicBool,
+    }
+    impl DataLog for ShortDeadline {
+        fn append(&self, bytes: &[u8]) -> Result<u64, DataError> {
+            if bytes.first() == Some(&WAL_FENCE_RAISE) && self.arm.swap(false, Ordering::SeqCst) {
+                self.raft.set_partitioned(true);
+                let r =
+                    self.raft
+                        .propose_with_timeout(bytes.to_vec(), None, Duration::from_millis(25));
+                self.raft.set_partitioned(false);
+                assert!(
+                    matches!(r, Err(rvisor_infra_log::raft::RaftError::Timeout)),
+                    "{r:?}"
+                );
+                return Err(DataError::Timeout("proposal receipt timed out".into()));
+            }
+            self.log.append(bytes)
+        }
+        fn append_enqueue_for_term(
+            &self,
+            payload: &[u8],
+            expected_term: Option<LeaderTerm>,
+            unless_refused_since: Option<u64>,
+        ) -> Result<(u64, u64), DataError> {
+            self.log
+                .append_enqueue_for_term(payload, expected_term, unless_refused_since)
+        }
+        fn append_enqueue_prefixed_for_term(
+            &self,
+            prefix: &[u8],
+            payload: &[u8],
+            expected_term: Option<LeaderTerm>,
+            unless_refused_since: Option<u64>,
+        ) -> Result<(u64, u64), DataError> {
+            self.log.append_enqueue_prefixed_for_term(
+                prefix,
+                payload,
+                expected_term,
+                unless_refused_since,
+            )
+        }
+        fn wait_synced(&self, sync_token: u64) -> Result<(), DataError> {
+            self.log.wait_synced(sync_token)
+        }
+        fn wait_synced_index(&self, sync_token: u64) -> Result<u64, DataError> {
+            self.log.wait_synced_index(sync_token)
+        }
+        fn append_batch(&self, bytes: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+            self.log.append_batch(bytes)
+        }
+        fn replay_from(
+            &self,
+            from: u64,
+        ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
+            self.log.replay_from(from)
+        }
+        fn leader_term(&self) -> LeaderTerm {
+            self.log.leader_term()
+        }
+        fn advance_leader_term(&self, t: LeaderTerm) -> Result<LeaderTerm, DataError> {
+            self.log.advance_leader_term(t)
+        }
+        fn last_index(&self) -> u64 {
+            self.log.last_index()
+        }
+        fn compact_up_to(&self, idx: u64) -> Result<(), DataError> {
+            self.log.compact_up_to(idx)
+        }
+        fn flush(&self) -> Result<(), DataError> {
+            self.log.flush()
+        }
+        fn is_replicated(&self) -> bool {
+            true
+        }
+        fn is_leader(&self) -> bool {
+            self.log.is_leader()
+        }
+        fn check_leader(&self) -> Result<(), DataError> {
+            self.log.check_leader()
+        }
+        fn linearize_barrier(&self) -> Result<u64, DataError> {
+            self.log.linearize_barrier()
+        }
+        fn actor_read_index(&self) -> Result<u64, DataError> {
+            self.log.actor_read_index()
+        }
+        fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
+            self.log.state_snapshot()
+        }
+        fn has_state_snapshot(&self) -> bool {
+            self.log.has_state_snapshot()
+        }
+    }
+
+    let c = RaftCluster::start_3node("review-lost-raise", 2_000_000);
+    let id = c.wait_for_leader(Duration::from_secs(10));
+    let member = &c.replicas[&id];
+    let log = Arc::new(ShortDeadline {
+        raft: member.raft.clone(),
+        log: member.raft_log.clone(),
+        arm: AtomicBool::new(false),
+    });
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        c.clock.clone(),
+    )
+    .unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "counter"))
+        .unwrap()
+        .object_id;
+    let (job, signed) = placement_grants(
+        &[&svc],
+        vec![rvisor_protocol::DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT1,
+        )],
+    );
+    let old = svc.verify_grant(&signed(1), HOLDER).unwrap();
+    let term = log.leader_term();
+    log.arm.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        svc.verify_grant(&signed(2), HOLDER),
+        Err(DataError::Timeout(_))
+    ));
+    wait_until(
+        Duration::from_secs(5),
+        "actor applied timed-out fence",
+        || {
+            member
+                .raft
+                .query_state(move |sm| sm.service().highest_fence(job))
+                .unwrap()
+                .is_some_and(|f| f.epoch == 2)
+        },
+    );
+    let raised = log.replay_from(1).unwrap().last().unwrap().index;
+    let admitted = svc.verify_grant(&signed(1), HOLDER);
+    let mut body = BinWriter::new();
+    body.write_u64(oid);
+    body.write_i64(7);
+    let mut out = BinWriter::new();
+    let result = svc
+        .dispatch_frame_for_caller(
+            1,
+            Caller::Job(&old),
+            Opcode::CounterAdd,
+            FLAG_GRANT | FLAG_DURABLE,
+            1,
+            body.into_vec(),
+            &mut out,
+        )
+        .0;
+    let records: Vec<_> = log
+        .replay_from(raised)
+        .unwrap()
+        .iter()
+        .map(|r| (r.index, r.term, r.payload.first().copied()))
+        .collect();
+    assert_eq!(log.leader_term(), term);
+    assert_eq!(svc.highest_fence(job).unwrap().epoch, 2);
+    assert_eq!(
+        member
+            .raft
+            .query_state(move |sm| sm.service().highest_fence(job))
+            .unwrap()
+            .unwrap()
+            .epoch,
+        2
+    );
+    assert!(matches!(admitted, Err(DataError::FencingTokenStale(_))));
+    assert!(matches!(result, Err(DataError::FencingTokenStale(_))));
+    assert_eq!(records, vec![(raised, term, Some(WAL_FENCE_RAISE))]);
+}
+
+#[test]
+fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_DURABLE, FLAG_GRANT, Opcode};
+    use rvisor_protocol::LeaderTerm;
+    const WAL_SESSION_OPEN_FENCED: u8 = 24;
+    const WAL_FENCE_RAISE: u8 = 28;
+    struct DropOnceOnTagLog {
+        inner: Arc<LocalWalDataLog>,
+        drop_tag: std::sync::atomic::AtomicU8,
+    }
+    impl DropOnceOnTagLog {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(LocalWalDataLog::in_memory()),
+                drop_tag: std::sync::atomic::AtomicU8::new(0),
+            }
+        }
+        fn arm(&self, tag: u8) {
+            self.drop_tag.store(tag, Ordering::SeqCst);
+        }
+    }
+    impl DataLog for DropOnceOnTagLog {
+        fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+            let tag = payload.first().copied().unwrap_or(0);
+            if tag != 0
+                && self
+                    .drop_tag
+                    .compare_exchange(tag, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                return Err(DataError::Timeout(
+                    "ambiguous timeout without commit".into(),
+                ));
+            }
+            self.inner.append(payload)
+        }
+        fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+            self.inner.append_batch(payloads)
+        }
+        fn replay_from(
+            &self,
+            from_index: u64,
+        ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
+            self.inner.replay_from(from_index)
+        }
+        fn leader_term(&self) -> LeaderTerm {
+            self.inner.leader_term()
+        }
+        fn advance_leader_term(&self, term: LeaderTerm) -> Result<LeaderTerm, DataError> {
+            self.inner.advance_leader_term(term)
+        }
+        fn last_index(&self) -> u64 {
+            self.inner.last_index()
+        }
+        fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
+            self.inner.compact_up_to(up_to_index)
+        }
+        fn flush(&self) -> Result<(), DataError> {
+            self.inner.flush()
+        }
+    }
+
+    let log = Arc::new(DropOnceOnTagLog::new());
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    svc.start_serving().unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
+        .unwrap()
+        .object_id;
+    let (job, signed) = placement_grants(
+        &[&svc],
+        vec![rvisor_protocol::DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT1,
+        )],
+    );
+    let old = svc.verify_grant(&signed(1), HOLDER).unwrap();
+    let before = log.last_index();
+
+    // First epoch-2 presentation times out WITHOUT committing to the log.
+    log.arm(WAL_FENCE_RAISE);
+    assert!(matches!(
+        svc.verify_grant(&signed(2), HOLDER),
+        Err(DataError::Timeout(_))
+    ));
+    assert_eq!(log.last_index(), before);
+    assert_eq!(svc.highest_fence(job).unwrap().epoch, 2);
+
+    // Lower pair is immediately refused on both presentation and held handle.
+    assert!(matches!(
+        svc.verify_grant(&signed(1), HOLDER),
+        Err(DataError::FencingTokenStale(_))
+    ));
+    let mut body = BinWriter::new();
+    body.write_u64(oid);
+    body.write_i64(7);
+    assert!(matches!(
+        svc.dispatch_frame_for_caller(
+            1,
+            Caller::Job(&old),
+            Opcode::CounterAdd,
+            FLAG_GRANT | FLAG_DURABLE,
+            1,
+            body.into_vec(),
+            &mut BinWriter::new(),
+        )
+        .0,
+        Err(DataError::FencingTokenStale(_))
+    ));
+    assert_eq!(log.last_index(), before);
+
+    // Retrying epoch 2 MUST NOT take the equal-fence shortcut; it must commit the raise record.
+    svc.verify_grant(&signed(2), HOLDER).unwrap();
+    assert_eq!(log.last_index(), before + 1);
+    let committed = log.replay_from(before + 1).unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].payload[0], WAL_FENCE_RAISE);
+
+    // Now that epoch 2 is confirmed committed, presenting it again takes the equal-fence shortcut.
+    svc.verify_grant(&signed(2), HOLDER).unwrap();
+    assert_eq!(log.last_index(), before + 1);
+
+    // Second site: SessionOpenFenced timing out without committing also marks the fence unconfirmed.
+    let job2 = JobId::new(9, 44);
+    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
+    let svc2 = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    svc2.start_serving().unwrap();
+    assert!(svc2.require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud",));
+    let signed2 = |epoch: u64| {
+        issuer
+            .issue(&rvisor_protocol::DataGrant {
+                kid: 1,
+                job_id: job2,
+                incarnation: 1,
+                attempt: rvisor_protocol::Attempt(1),
+                epoch: rvisor_protocol::PlacementEpoch(epoch),
+                worker_id: 1,
+                not_after_unix_ms: u64::MAX / 2,
+                ephemeral_kinds: 0,
+                audience: "aud".into(),
+                namespace: "ns".into(),
+                holder: "spiffe://rvisor.test/region/r/worker/w-1".into(),
+                entries: Vec::new(),
+            })
+            .unwrap()
+    };
+    svc2.verify_grant(&signed2(1), HOLDER).unwrap();
+    let before2 = log.last_index();
+    let mut fenced_req = BinWriter::new();
+    fenced_req.write_u64(60_000);
+    fenced_req.write_u32(u32::from(job2.shard));
+    fenced_req.write_u64(job2.sequence);
+    fenced_req.write_u64(1);
+    fenced_req.write_u64(2);
+    log.arm(WAL_SESSION_OPEN_FENCED);
+    assert!(matches!(
+        svc2.dispatch_frame_for_caller(
+            2,
+            Caller::None,
+            Opcode::SessionOpenFenced,
+            FLAG_DURABLE,
+            1,
+            fenced_req.into_vec(),
+            &mut BinWriter::new(),
+        )
+        .0,
+        Err(DataError::Timeout(_))
+    ));
+    assert_eq!(log.last_index(), before2);
+    assert!(matches!(
+        svc2.verify_grant(&signed2(1), HOLDER),
+        Err(DataError::FencingTokenStale(_))
+    ));
+    svc2.verify_grant(&signed2(2), HOLDER).unwrap();
+    assert_eq!(log.last_index(), before2 + 1);
+    let committed2 = log.replay_from(before2 + 1).unwrap();
+    assert_eq!(committed2[0].payload[0], WAL_FENCE_RAISE);
+}
+
+#[test]
+fn three_voter_aba_leadership_rejects_paused_old_write() {
+    use rvisor_infra_data::{BinReader, BinWriter, Caller, FLAG_DURABLE, FLAG_GRANT, Opcode};
+    use rvisor_protocol::LeaderTerm;
+    use std::sync::{Condvar, Mutex};
+
+    const COUNTER_ADD: u8 = 12;
+
+    struct PauseBeforeEnqueueLog {
+        log: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>,
+        state: Mutex<(Option<u8>, bool, bool)>, // (armed_tag, paused, released)
+        cv: Condvar,
+    }
+    impl PauseBeforeEnqueueLog {
+        fn new(log: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>) -> Self {
+            Self {
+                log,
+                state: Mutex::new((None, false, false)),
+                cv: Condvar::new(),
+            }
+        }
+        fn arm(&self, tag: u8) {
+            let mut s = self.state.lock().unwrap();
+            *s = (Some(tag), false, false);
+        }
+        fn wait_until_paused(&self, timeout: Duration) {
+            let mut s = self.state.lock().unwrap();
+            let (guard, res) = self.cv.wait_timeout_while(s, timeout, |st| !st.1).unwrap();
+            s = guard;
+            assert!(s.1 && !res.timed_out(), "writer did not reach log handoff");
+        }
+        fn release(&self) {
+            let mut s = self.state.lock().unwrap();
+            s.2 = true;
+            self.cv.notify_all();
+        }
+        fn maybe_pause(&self, payload: &[u8]) {
+            let mut s = self.state.lock().unwrap();
+            if s.0.is_some_and(|tag| payload.first() == Some(&tag)) {
+                s.0 = None;
+                s.1 = true;
+                self.cv.notify_all();
+                let (guard, res) = self
+                    .cv
+                    .wait_timeout_while(s, Duration::from_secs(15), |st| !st.2)
+                    .unwrap();
+                assert!(
+                    !res.timed_out(),
+                    "paused writer timed out waiting for release"
+                );
+                drop(guard);
+            }
+        }
+    }
+    impl DataLog for PauseBeforeEnqueueLog {
+        fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+            self.maybe_pause(payload);
+            self.log.append(payload)
+        }
+        fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
+            self.maybe_pause(payload);
+            self.log.append_for_term(payload, term)
+        }
+        fn append_enqueue_for_term(
+            &self,
+            payload: &[u8],
+            expected_term: Option<LeaderTerm>,
+            unless_refused_since: Option<u64>,
+        ) -> Result<(u64, u64), DataError> {
+            self.maybe_pause(payload);
+            self.log
+                .append_enqueue_for_term(payload, expected_term, unless_refused_since)
+        }
+        fn append_enqueue_prefixed_for_term(
+            &self,
+            prefix: &[u8],
+            payload: &[u8],
+            expected_term: Option<LeaderTerm>,
+            unless_refused_since: Option<u64>,
+        ) -> Result<(u64, u64), DataError> {
+            self.maybe_pause(payload);
+            self.log.append_enqueue_prefixed_for_term(
+                prefix,
+                payload,
+                expected_term,
+                unless_refused_since,
+            )
+        }
+        fn wait_synced(&self, sync_token: u64) -> Result<(), DataError> {
+            self.log.wait_synced(sync_token)
+        }
+        fn wait_synced_index(&self, sync_token: u64) -> Result<u64, DataError> {
+            self.log.wait_synced_index(sync_token)
+        }
+        fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+            self.log.append_batch(payloads)
+        }
+        fn replay_from(
+            &self,
+            from_index: u64,
+        ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
+            self.log.replay_from(from_index)
+        }
+        fn leader_term(&self) -> LeaderTerm {
+            self.log.leader_term()
+        }
+        fn advance_leader_term(&self, term: LeaderTerm) -> Result<LeaderTerm, DataError> {
+            self.log.advance_leader_term(term)
+        }
+        fn last_index(&self) -> u64 {
+            self.log.last_index()
+        }
+        fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
+            self.log.compact_up_to(up_to_index)
+        }
+        fn flush(&self) -> Result<(), DataError> {
+            self.log.flush()
+        }
+        fn is_replicated(&self) -> bool {
+            true
+        }
+        fn is_leader(&self) -> bool {
+            self.log.is_leader()
+        }
+        fn check_leader(&self) -> Result<(), DataError> {
+            self.log.check_leader()
+        }
+        fn linearize_barrier(&self) -> Result<u64, DataError> {
+            self.log.linearize_barrier()
+        }
+        fn actor_read_index(&self) -> Result<u64, DataError> {
+            self.log.actor_read_index()
+        }
+        fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
+            self.log.state_snapshot()
+        }
+        fn has_state_snapshot(&self) -> bool {
+            self.log.has_state_snapshot()
+        }
+    }
+
+    let cluster = RaftCluster::start_3node("aba-grant-fence", 2_000_000);
+    let id_a = cluster.wait_for_leader(Duration::from_secs(10));
+    let id_b = *cluster
+        .replicas
+        .keys()
+        .find(|&&id| id != id_a)
+        .expect("three voters");
+
+    let paused_log_a = Arc::new(PauseBeforeEnqueueLog::new(
+        cluster.replicas[&id_a].raft_log.clone(),
+    ));
+    let svc_a = DataService::open(
+        DataServiceConfig::default(),
+        paused_log_a.clone(),
+        Arc::new(MemoryStore::new()),
+        cluster.clock.clone(),
+    )
+    .unwrap();
+    let oid = svc_a
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "aba"))
+        .unwrap()
+        .object_id;
+
+    let mut all_services: Vec<&DataService> = vec![&svc_a];
+    for replica in cluster.replicas.values() {
+        all_services.push(&replica.svc);
+    }
+    let (job, signed) = placement_grants(
+        &all_services,
+        vec![rvisor_protocol::DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT0 | rvisor_protocol::DATA_GRANT_OP_BIT1,
+        )],
+    );
+
+    // Term T1 on leader A: admit epoch 1 and pause a durable CounterAdd after the fence check,
+    // right before proposing to Raft.
+    let old = svc_a.verify_grant(&signed(1), HOLDER).unwrap();
+    let term_1 = paused_log_a.leader_term();
+    paused_log_a.arm(COUNTER_ADD);
+
+    let old_result = thread::scope(|scope| {
+        let svc_a_ref = &svc_a;
+        let writer = scope.spawn(move || {
+            let mut body = BinWriter::new();
+            body.write_u64(oid);
+            body.write_i64(7);
+            svc_a_ref
+                .dispatch_frame_for_caller(
+                    1,
+                    Caller::Job(&old),
+                    Opcode::CounterAdd,
+                    FLAG_GRANT | FLAG_DURABLE,
+                    1,
+                    body.into_vec(),
+                    &mut BinWriter::new(),
+                )
+                .0
+        });
+
+        paused_log_a.wait_until_paused(Duration::from_secs(5));
+
+        // Move leadership A -> B (term T2) and commit epoch 2 on B.
+        cluster.replicas[&id_a]
+            .raft
+            .transfer_leadership(Some(id_b), Duration::from_secs(10))
+            .unwrap();
+        wait_until(Duration::from_secs(10), "B leads in term > T1", || {
+            let b = &cluster.replicas[&id_b];
+            b.raft.is_leader() && b.raft_log.leader_term() > term_1 && b.raft.read_index().is_ok()
+        });
+        let term_2 = cluster.replicas[&id_b].raft_log.leader_term();
+        assert!(term_2 > term_1);
+        cluster.replicas[&id_b]
+            .svc
+            .verify_grant(&signed(2), HOLDER)
+            .unwrap();
+
+        // Wait for A's Raft actor to apply epoch 2, then move leadership B -> A (term T3).
+        wait_until(Duration::from_secs(5), "A applied epoch 2", || {
+            cluster.replicas[&id_a]
+                .raft
+                .query_state(move |sm| sm.service().highest_fence(job))
+                .unwrap()
+                .is_some_and(|f| f.epoch == 2)
+        });
+        cluster.replicas[&id_b]
+            .raft
+            .transfer_leadership(Some(id_a), Duration::from_secs(10))
+            .unwrap();
+        wait_until(
+            Duration::from_secs(10),
+            "A leads again in term > T2",
+            || {
+                let a = &cluster.replicas[&id_a];
+                a.raft.is_leader()
+                    && a.raft_log.leader_term() > term_2
+                    && a.raft.read_index().is_ok()
+            },
+        );
+        let term_3 = paused_log_a.leader_term();
+        assert!(term_3 > term_2);
+
+        // Release the paused epoch-1 write from T1 on A in T3; it must be rejected.
+        paused_log_a.release();
+        writer.join().unwrap()
+    });
+
+    assert!(
+        matches!(
+            old_result,
+            Err(DataError::NotLeader { .. } | DataError::FencingTokenStale(_))
+        ),
+        "expected paused T1 write to be rejected in T3, got {old_result:?}"
+    );
+
+    // Every replica must have counter == 0 and highest_fence == epoch 2.
+    let read_counter_from = move |svc: &DataService| -> i64 {
+        let mut out = BinWriter::new();
+        svc.dispatch_frame_for_caller(
+            99,
+            Caller::None,
+            Opcode::CounterGet,
+            rvisor_infra_data::FLAG_STALE_OK,
+            1,
+            oid.to_le_bytes().to_vec(),
+            &mut out,
+        )
+        .0
+        .unwrap();
+        BinReader::new(out.as_slice()).read_i64().unwrap()
+    };
+
+    for (&node_id, replica) in &cluster.replicas {
+        wait_until(
+            Duration::from_secs(5),
+            "replica caught up to epoch 2",
+            || {
+                replica
+                    .raft
+                    .query_state(move |sm| sm.service().highest_fence(job))
+                    .unwrap()
+                    .is_some_and(|f| f.epoch == 2)
+            },
+        );
+        let (val, fence) = replica
+            .raft
+            .query_state(move |sm| {
+                (
+                    read_counter_from(sm.service()),
+                    sm.service().highest_fence(job),
+                )
+            })
+            .unwrap();
+        assert_eq!(val, 0, "replica {node_id} applied stale T1 write");
+        assert_eq!(fence.unwrap().epoch, 2);
+    }
+
+    // Replaying the committed log from scratch must contain no CounterAdd and leave counter == 0.
+    let records = cluster.replicas[&id_a].raft_log.replay_from(1).unwrap();
+    assert!(
+        !records
+            .iter()
+            .any(|r| r.payload.first() == Some(&COUNTER_ADD)),
+        "committed log must not contain the rejected T1 CounterAdd"
+    );
+    let replayed = DataService::open(
+        DataServiceConfig::default(),
+        cluster.replicas[&id_a].raft_log.clone(),
+        Arc::new(MemoryStore::new()),
+        cluster.clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(read_counter_from(&replayed), 0);
+    assert_eq!(replayed.highest_fence(job).unwrap().epoch, 2);
+}
+
 mod undecodable {
     use super::*;
     use rvisor_infra_data::BinWriter;
@@ -1574,7 +2784,7 @@ mod undecodable {
         match reopened {
             Ok(svc) => panic!(
                 "opened at {index} with fence {:?}",
-                svc.highest_placement_epoch(JobId::new(2, 9))
+                svc.highest_fence(JobId::new(2, 9))
             ),
             Err(err) => {
                 let message = err.to_string();
@@ -1708,6 +2918,7 @@ mod undecodable {
         fs::remove_file(&root).unwrap();
         fs::rename(backup, &root).unwrap();
         assert_eq!(svc.sync_from_log().unwrap(), index);
+        svc.start_serving().unwrap();
         (dir, svc)
     }
 
@@ -1778,4 +2989,634 @@ mod undecodable {
         assert_eq!(r.read_bytes_slice().unwrap(), b"value");
         r.finish().unwrap();
     }
+
+    fn assert_malformed_record_undecodable_under_broken_store(
+        kind: ObjectKind,
+        expected_reason: &str,
+        prepare: impl FnOnce(&mut BinWriter),
+    ) {
+        let dir = TempDirGuard::new("wal-malformed-broken-store");
+        let root = dir.path().join("blobs");
+        let store = rvisor_blob::LocalDirStore::open(&root).unwrap();
+        let wal = Arc::new(LocalWalDataLog::in_memory());
+        let svc = DataService::open(
+            DataServiceConfig {
+                blob_spill_threshold: 0,
+                ..Default::default()
+            },
+            wal.clone(),
+            Arc::new(store),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        append_create(&wal, 1, kind);
+        svc.sync_from_log().unwrap();
+
+        let mut record = BinWriter::new();
+        prepare(&mut record);
+        let index = wal.append(record.as_slice()).unwrap();
+
+        // Break the blob store so any premature spill fails with a storage error.
+        let backup = dir.path().join("backup");
+        fs::rename(&root, &backup).unwrap();
+        fs::write(&root, []).unwrap();
+
+        let broken_err = svc.sync_from_log().unwrap_err();
+        let broken_msg = broken_err.to_string();
+        assert!(
+            matches!(broken_err, DataError::InvalidFrame(_))
+                && broken_msg.contains(&format!("index {index}:"))
+                && broken_msg.contains(expected_reason),
+            "expected undecodable InvalidFrame at index {index} ({expected_reason}) under broken blob store, got: {broken_err:?}"
+        );
+
+        // Restore the blob store and confirm the exact same decode error is reported.
+        fs::remove_file(&root).unwrap();
+        fs::rename(backup, &root).unwrap();
+        let restored_err = svc.sync_from_log().unwrap_err();
+        assert_eq!(restored_err, broken_err);
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_ring_append() {
+        // Trailing garbage byte after a 1-item inline value that would spill.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "trailing bytes",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(1);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xAA);
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 is truncated.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "truncated",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(0);
+                r.write_u32(10); // claims 10 bytes, provides only 2
+                r.write_raw(b"ab");
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 has an unknown StoredValue tag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "invalid WAL StoredValue tag 99",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(99);
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 has a spilled tag with invalid BlobTag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "invalid WAL StoredValue blob tag 255",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(1); // spilled
+                r.write_u8(255); // invalid BlobTag
+                r.write_raw(&[0u8; 32]);
+                r.write_u32(4);
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_ring_append_inline() {
+        // count == 1 with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "trailing bytes",
+            |r| {
+                r.write_u8(20); // WAL_CMD_RING_APPEND_INLINE
+                r.write_u64(1);
+                r.write_u32(1);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xFF);
+            },
+        );
+
+        // count == 2 where item 1 would spill and item 2 is truncated.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "truncated",
+            |r| {
+                r.write_u8(20); // WAL_CMD_RING_APPEND_INLINE
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u32(8);
+                r.write_raw(b"hi");
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_queue_put_v2() {
+        // Standalone WAL_CMD_QUEUE_PUT_V2 with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Queue,
+            "trailing bytes",
+            |r| {
+                r.write_u8(25); // WAL_CMD_QUEUE_PUT_V2
+                r.write_u64(1);
+                r.write_u64(0);
+                r.write_u64(0);
+                r.write_u32(1);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xEE);
+            },
+        );
+
+        // Wrapped inside WAL_CMD_QUEUE_WITH_EXPIRY with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Queue,
+            "trailing bytes",
+            |r| {
+                r.write_u8(27); // WAL_CMD_QUEUE_WITH_EXPIRY
+                r.write_u32(1);
+                r.write_u64(42);
+                r.write_u8(25); // WAL_CMD_QUEUE_PUT_V2
+                r.write_u64(1);
+                r.write_u64(0);
+                r.write_u64(0);
+                r.write_u32(1);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xDD);
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 has an unknown StoredValue tag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Queue,
+            "invalid WAL StoredValue tag 77",
+            |r| {
+                r.write_u8(25); // WAL_CMD_QUEUE_PUT_V2
+                r.write_u64(1);
+                r.write_u64(0);
+                r.write_u64(0);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(77);
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_dict_records() {
+        // WAL_CMD_DICT_PUT with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "trailing bytes",
+            |r| {
+                r.write_u8(6); // WAL_CMD_DICT_PUT
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(1);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xCC);
+            },
+        );
+
+        // WAL_CMD_DICT_PUT 2-pair batch where pair 1 would spill and pair 2 is truncated.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "truncated",
+            |r| {
+                r.write_u8(6); // WAL_CMD_DICT_PUT
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(2);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_bytes(b"k2");
+                r.write_u8(0);
+                r.write_u32(10);
+                r.write_raw(b"xy");
+            },
+        );
+
+        // WAL_CMD_DICT_MERGE_DELTA with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "trailing bytes",
+            |r| {
+                r.write_u8(9); // WAL_CMD_DICT_MERGE_DELTA
+                r.write_u64(1);
+                r.write_u32(1);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_u64(100);
+                r.write_u32(0);
+                r.write_u32(2);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xBB);
+            },
+        );
+
+        // WAL_CMD_DICT_MERGE_DELTA 2-delta batch where delta 2 is truncated after delta 1.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "truncated",
+            |r| {
+                r.write_u8(9); // WAL_CMD_DICT_MERGE_DELTA
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_u64(100);
+                r.write_u32(0);
+                r.write_u32(2);
+                r.write_bytes(b"would-spill");
+                r.write_bytes(b"k2");
+                r.write_u8(0);
+                r.write_u64(101);
+                r.write_u32(0);
+                r.write_u32(2);
+                r.write_u32(10); // claims 10 bytes, provides only 2
+                r.write_raw(b"xy");
+            },
+        );
+
+        // WAL_CMD_DICT_TX: valid Put op followed by invalid op tag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "invalid WAL_CMD_DICT_TX op 99",
+            |r| {
+                r.write_u8(10); // WAL_CMD_DICT_TX
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(2);
+                r.write_u8(1); // Put
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(99); // invalid op
+                r.write_bytes(b"k2");
+            },
+        );
+
+        // WAL_CMD_DICT_TX: valid Put op followed by trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "trailing bytes",
+            |r| {
+                r.write_u8(10); // WAL_CMD_DICT_TX
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(1);
+                r.write_u8(1); // Put
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xAA);
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_future_resolve() {
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Future,
+            "trailing bytes",
+            |r| {
+                r.write_u8(17); // WAL_CMD_FUTURE_RESOLVE
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u8(0);
+                r.write_u32(0);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0x99);
+            },
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Remote Global create pre-forward session check and post-home local failure (#2345)
+// ---------------------------------------------------------------------------
+
+type CreateAnswerHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// Relays RVDT v2 frames between a forwarding region and its home peer. When a one-shot hook is
+/// armed, it runs right after the home peer sends a complete `CreateOrOpenObject` (opcode `0x0006`)
+/// response frame and before those bytes are delivered back to the forwarding region.
+struct CreateAnswerInterceptRelay {
+    sock_path: PathBuf,
+    on_create_answer: CreateAnswerHook,
+    stop: Arc<AtomicBool>,
+    accept: Option<thread::JoinHandle<Vec<Pump>>>,
+}
+
+impl CreateAnswerInterceptRelay {
+    fn spawn(sock_path: &Path, upstream: &Path) -> Self {
+        let listener = UnixListener::bind(sock_path).expect("bind intercept relay socket");
+        let on_create_answer: CreateAnswerHook = Arc::new(std::sync::Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept = {
+            let on_create_answer = Arc::clone(&on_create_answer);
+            let stop = Arc::clone(&stop);
+            let upstream = upstream.to_path_buf();
+            thread::spawn(move || {
+                let mut pumps = Vec::new();
+                for down in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(down) = down else { break };
+                    let Ok(up) = UnixStream::connect(&upstream) else {
+                        continue;
+                    };
+                    let clone = |s: &UnixStream| s.try_clone().expect("clone relay stream");
+                    let (mut down_read, mut up_write) = (clone(&down), clone(&up));
+                    pumps.push((
+                        clone(&down),
+                        thread::spawn(move || {
+                            let _ = std::io::copy(&mut down_read, &mut up_write);
+                            let _ = up_write.shutdown(Shutdown::Both);
+                        }),
+                    ));
+                    let on_create_answer = Arc::clone(&on_create_answer);
+                    pumps.push((
+                        clone(&up),
+                        thread::spawn(move || {
+                            let (mut up, mut down) = (up, down);
+                            let mut hdr = [0u8; 24];
+                            while up.read_exact(&mut hdr).is_ok() {
+                                let payload_len =
+                                    u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]])
+                                        as usize;
+                                let mut payload = vec![0u8; payload_len];
+                                if up.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                let opcode = u16::from_le_bytes([hdr[8], hdr[9]]);
+                                if opcode == 0x0006 {
+                                    let cb = on_create_answer
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .take();
+                                    if let Some(cb) = cb {
+                                        cb();
+                                    }
+                                }
+                                if down.write_all(&hdr).is_err()
+                                    || down.write_all(&payload).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = down.shutdown(Shutdown::Both);
+                            let _ = up.shutdown(Shutdown::Both);
+                        }),
+                    ));
+                }
+                pumps
+            })
+        };
+        Self {
+            sock_path: sock_path.to_path_buf(),
+            on_create_answer,
+            stop,
+            accept: Some(accept),
+        }
+    }
+
+    fn arm_on_create_answer(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .on_create_answer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+}
+
+impl Drop for CreateAnswerInterceptRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.sock_path);
+        let pumps = self.accept.take().and_then(|accept| accept.join().ok());
+        let pumps: Vec<Pump> = pumps.into_iter().flatten().collect();
+        for (stream, _) in &pumps {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        for (_, pump) in pumps {
+            let _ = pump.join();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+#[test]
+fn remote_global_ephemeral_create_refuses_missing_local_session_before_forwarding() {
+    let dir = TempDirGuard::new("remote-create-missing-session");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), east_uri.clone())]),
+        3,
+    );
+
+    // Session 1 exists at home (us-east) only, not on away (us-west).
+    let mut east_cli = connect_client(&east_uri);
+    let (east_sid, _) = east_cli.open_session(60_000, "home-only").unwrap();
+    assert_eq!(east_sid, 1);
+
+    let mut west_cli = connect_client(&west_uri);
+    let mut ctr_req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "global-ns", east_sid);
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.home_region = "us-east".into();
+
+    // First and repeated attempts must fail locally with definite NotFound and leave zero objects
+    // at home.
+    for attempt in 1..=2 {
+        let err = west_cli.create_or_open(&ctr_req).unwrap_err();
+        assert!(
+            matches!(err, DataError::NotFound(_)) && !err.outcome_unknown(),
+            "attempt {attempt}: expected definite NotFound, got {err:?}"
+        );
+        let home_objs = east_cli.list_objects("global-ns", None).unwrap();
+        assert!(
+            home_objs.is_empty(),
+            "attempt {attempt}: home must not have created any orphan objects, found {home_objs:?}"
+        );
+    }
+
+    assert_eq!(east_cli.close_session(east_sid).unwrap(), 0);
+    west_srv.shutdown();
+    east_srv.shutdown();
+}
+
+#[test]
+fn remote_global_ephemeral_create_returns_timeout_when_local_session_closes_after_home_creates() {
+    let dir = TempDirGuard::new("remote-create-session-race");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let relay_sock = dir.path().join("relay.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+    let relay_uri = format!("unix://{}", relay_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let relay = CreateAnswerInterceptRelay::spawn(&relay_sock, &east_sock);
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), relay_uri)]),
+        u32::MAX,
+    );
+
+    // Open session 1 on both home and away so pre-forward validation succeeds.
+    let mut east_cli = connect_client(&east_uri);
+    let (east_sid, _) = east_cli.open_session(60_000, "shared-session").unwrap();
+    let mut west_cli = connect_client(&west_uri);
+    let (west_sid, _) = west_cli.open_session(60_000, "shared-session").unwrap();
+    assert_eq!(east_sid, 1);
+    assert_eq!(west_sid, 1);
+
+    // Close session 1 on away after home has created the object and answered, before away attaches.
+    let west_uri_cb = west_uri.clone();
+    relay.arm_on_create_answer(move || {
+        let mut killer = connect_client(&west_uri_cb);
+        killer
+            .close_session(west_sid)
+            .expect("close away session before local attach");
+    });
+
+    let mut ctr_req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "global-ns", west_sid);
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.home_region = "us-east".into();
+
+    let err = west_cli.create_or_open(&ctr_req).unwrap_err();
+    assert!(
+        matches!(err, DataError::Timeout(_)) && err.outcome_unknown(),
+        "post-home local attachment failure must be unknown (Timeout), got {err:?}"
+    );
+
+    // Home did create the object before away failed to attach it.
+    let home_objs = east_cli.list_objects("global-ns", None).unwrap();
+    assert_eq!(
+        home_objs.len(),
+        1,
+        "home should hold the created object, found {home_objs:?}"
+    );
+
+    west_srv.shutdown();
+    drop(relay);
+    east_srv.shutdown();
+}
+
+#[test]
+fn remote_global_named_create_returns_timeout_when_local_kind_conflicts_after_home_creates() {
+    let dir = TempDirGuard::new("remote-create-kind-race");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let relay_sock = dir.path().join("relay.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+    let relay_uri = format!("unix://{}", relay_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let relay = CreateAnswerInterceptRelay::spawn(&relay_sock, &east_sock);
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), relay_uri)]),
+        u32::MAX,
+    );
+
+    // After home creates the Global Counter, insert a conflicting local Dict of the same name on
+    // away before away receives home's reply.
+    let west_uri_cb = west_uri.clone();
+    relay.arm_on_create_answer(move || {
+        let mut racer = connect_client(&west_uri_cb);
+        let dict_req = CreateOrOpenReq::named(ObjectKind::Dict, "global-ns", "shared");
+        racer
+            .create_or_open(&dict_req)
+            .expect("create conflicting local Dict before remote reply arrives");
+    });
+
+    let mut west_cli = connect_client(&west_uri);
+    let mut ctr_req = CreateOrOpenReq::named(ObjectKind::Counter, "global-ns", "shared");
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.home_region = "us-east".into();
+
+    let err = west_cli.create_or_open(&ctr_req).unwrap_err();
+    assert!(
+        matches!(err, DataError::Timeout(_)) && err.outcome_unknown(),
+        "post-home local KindMismatch must be unknown (Timeout), got {err:?}"
+    );
+
+    let mut east_cli = connect_client(&east_uri);
+    let home_objs = east_cli
+        .list_objects("global-ns", Some(ObjectKind::Counter))
+        .unwrap();
+    assert_eq!(
+        home_objs.len(),
+        1,
+        "home should hold the created Global Counter, found {home_objs:?}"
+    );
+
+    west_srv.shutdown();
+    drop(relay);
+    east_srv.shutdown();
 }

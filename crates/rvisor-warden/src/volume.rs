@@ -482,12 +482,6 @@ impl MountedVolumesInner {
     ) -> Result<Vec<VolumeMountManifestEntry>, String> {
         let mut entries = Vec::with_capacity(self.mounts.len());
         for m in &self.mounts {
-            if m.volume_fs.has_local_symlinks() {
-                return Err(format!(
-                    "live snapshot refused: local symlink on volume mount {}",
-                    m.path
-                ));
-            }
             if let Err(err) = m.volume_fs.flush_all_and_release_idle() {
                 return Err(format!(
                     "live snapshot refused: failed to publish/release volume mount {}: {err}",

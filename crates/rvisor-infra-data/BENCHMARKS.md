@@ -11023,6 +11023,220 @@ job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
   a new mTLS connection and a Ping                 5116.3 us  [5054.4 to 5144.9]  +7305.8% of the first row's median
 ```
 
+## What a job's fence costs (`job_grant`, #1606)
+
+### Command
+
+```bash
+cargo bench -p rvisor-infra-data --bench job_grant
+```
+
+The benchmark of the section above with two additions, compared the same way (variants inside one invocation, a round at a time in an order that rotates, the median of 30 rounds with the fastest and the slowest):
+
+- **In (a)**, a fourth row: the clock read, the check and the look at the job's fence that every request under a presented grant makes (one atomic load and a compare while the fence has not moved).
+- **(d) What the fence costs a presentation**, on a node whose local log syncs every commit (`WalFdatasyncGroupCommit`, in a fresh directory under the system's temporary directory), over loopback mTLS: a job's first `GrantPresent`, which raises the job's fence and commits one record, 50 a round, each for a different job; the same 50 grants presented again, ten passes a round, which commit nothing; and a durable `DictPut` of 64 bytes by an `api` peer, 50 a round, which is one commit on the same log.
+
+In (c) every grant is a job's first, so since this change each presentation there also raises a fence, on a log kept in memory.
+
+### Environment
+
+- **Commit**: `d1348139` (the tree the three invocations below ran at; this record is the commit after it).
+- **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (the optimised `release` profile).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs, 248 GiB of memory). The log of (d) is on the host's root volume, ext4 on an NVMe-attached cloud volume. The host is shared, so the command was run three times back to back and all three outputs are below.
+
+### Decided
+
+1. **Every request under a grant is compared with its job's fence.** The look adds 0.7 to 0.8 ns to the check (38.4 ns in all three runs against 37.6 to 37.7 ns without it). It is what stops a superseded placement's handle on another connection while its grant has not expired.
+2. **The fence a grant raises is committed, not kept in memory.** A job's first presentation on a shard takes 4.3 to 4.4 ms at the median, and a durable `DictPut` on the same log takes 4.1 to 4.3 ms in the same runs: the difference is between 0.1% and 4.0%, and the ranges of the rounds overlap in all three. So the raise costs one commit and nothing measurable beyond it. It is paid once for each placement of a job on each shard it has a grant for; the same grant presented again commits nothing and takes 0.12 ms at the median. Kept in memory instead, the fence would be gone after a restart or a leader change until the current placement presented again, and the superseded placement's unexpired grant would be accepted in between.
+3. **(c) is unchanged by the raise on a log in memory**: 67 to 75 µs at the median, against 65 to 75 µs in the section above.
+
+### Not measured
+
+- **A Raft group.** There the raise is a quorum commit and not one local `fdatasync`; (d) is a single node. The comparison that carries over is that it costs what any other durable write costs on that deployment.
+- **A disk other than this one.** One commit here is about 4 ms; the raise follows whatever the log's commit costs.
+- **Why the repeated presentation in (d) is slower than a presentation in (c)** (122 µs against 67 to 75 µs at the median, with rounds from 65 to 346 µs), when it does less. The rounds of (d) alternate with ones that sleep in `fdatasync`; I did not separate that effect.
+- **arm64**, a host that is not shared, a real network.
+
+### Raw output
+
+```text
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 1)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.7 ns  [34.5 to 35.0]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.6 ns  [37.4 to 38.0]  +8.2% of the first row's median
+  clock + check, grant of 64 entries                 57.5 ns  [57.1 to 57.9]  +65.5% of the first row's median
+  clock + check + fence, grant of 1 entry            38.4 ns  [38.1 to 38.7]  +10.6% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.1 us  [24.7 to 40.5]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.0 us  [24.5 to 32.3]  -4.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        26.1 us  [24.7 to 32.3]  +0.2% of the first row's median
+  RingAppend, api peer, no grant                     26.7 us  [24.6 to 42.3]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       27.0 us  [24.5 to 38.3]  +1.0% of the first row's median
+  RingAppend, worker under a grant of 64 entries       26.9 us  [24.8 to 35.1]  +0.8% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 71.9 us  [64.8 to 89.8]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5121.5 us  [5067.8 to 5144.8]  +7019.4% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     4328.4 us  [4039.0 to 4635.6]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       122.5 us  [65.5 to 267.9]  -97.2% of the first row's median
+  a durable DictPut, api peer                      4325.8 us  [4052.6 to 4679.8]  -0.1% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 2)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.7 ns  [34.4 to 35.1]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.7 ns  [37.4 to 38.1]  +8.4% of the first row's median
+  clock + check, grant of 64 entries                 57.6 ns  [57.3 to 58.1]  +65.9% of the first row's median
+  clock + check + fence, grant of 1 entry            38.4 ns  [38.2 to 38.9]  +10.5% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.8 us  [24.9 to 31.6]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.8 us  [25.0 to 36.1]  -3.7% of the first row's median
+  DictGet, worker under a grant of 64 entries        25.8 us  [24.5 to 31.8]  -3.7% of the first row's median
+  RingAppend, api peer, no grant                     26.2 us  [24.8 to 33.7]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       27.6 us  [25.0 to 39.1]  +5.4% of the first row's median
+  RingAppend, worker under a grant of 64 entries       25.7 us  [24.9 to 32.8]  -1.7% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 67.3 us  [55.7 to 93.9]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5124.1 us  [5076.2 to 5142.1]  +7508.7% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     4281.4 us  [3849.9 to 4705.7]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       122.7 us  [66.5 to 342.4]  -97.1% of the first row's median
+  a durable DictPut, api peer                      4109.0 us  [3704.3 to 4399.5]  -4.0% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 3)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.7 ns  [34.5 to 35.1]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.6 ns  [37.4 to 38.3]  +8.4% of the first row's median
+  clock + check, grant of 64 entries                 57.6 ns  [57.3 to 58.2]  +65.9% of the first row's median
+  clock + check + fence, grant of 1 entry            38.4 ns  [38.2 to 39.0]  +10.7% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        25.2 us  [24.3 to 34.8]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.0 us  [24.3 to 30.9]  -1.0% of the first row's median
+  DictGet, worker under a grant of 64 entries        25.5 us  [24.7 to 32.0]  +1.1% of the first row's median
+  RingAppend, api peer, no grant                     25.6 us  [24.4 to 38.2]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       26.2 us  [24.8 to 33.2]  +2.3% of the first row's median
+  RingAppend, worker under a grant of 64 entries       27.0 us  [24.9 to 45.7]  +5.5% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 74.7 us  [65.7 to 98.0]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5123.0 us  [5058.8 to 5145.3]  +6760.7% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     4380.8 us  [4194.3 to 4704.8]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       121.9 us  [66.3 to 346.2]  -97.2% of the first row's median
+  a durable DictPut, api peer                      4314.7 us  [4107.6 to 4684.6]  -1.5% of the first row's median
+```
+
+### WAL handoff lock and equal-pair Raft admission (`job_grant`, #1606)
+
+#### Command
+
+```bash
+cargo bench -p rvisor-infra-data --bench job_grant
+```
+
+Extends `job_grant` with two measurements in the same rotating-round invocation:
+
+- **In (b)**, `RingAppend (durable)` over loopback mTLS on the in-memory log, comparing an `api` peer (no grant, skips `order_job_write`) against a `worker` peer under a grant of 2 and 64 entries (acquires `fences_ready.read()`, `grant_fences`, per-job `FenceCell::order.read()`, and `sessions` to re-compare the fence at the WAL handoff).
+- **(e)**, repeated equal-pair `GrantPresent` on a one-voter Raft leader (which runs the leadership barrier before taking the equal-pair path).
+
+#### Environment
+
+- **Tree**: fix-round tree on top of merge `2a8b147d7` (recorded in the same commit).
+- **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (optimised `release` profile).
+- **Machine**: shared Linux `x86_64` host (`Linux 6.18.58.1-microsoft-standard-WSL2`, `AMD Ryzen 9 9950X3D 16-Core Processor`, 32 logical CPUs, 78 GiB memory). Run three times back to back; all three outputs are below.
+
+#### Observed
+
+1. **WAL handoff lock (`RingAppend (durable)` in (b)).** Across the three runs, the medians for `api` vs `worker` (2 entries / 64 entries) are 97.1 vs 98.9 / 100.2 µs (run 1), 92.1 vs 93.3 / 92.0 µs (run 2), and 28.1 vs 43.5 / 61.4 µs (run 3), with round ranges overlapping completely in every run (`[24.6 to 113.7]` vs `[23.7 to 125.7]` in run 1; `[83.9 to 110.4]` vs `[32.4 to 105.7]` in run 2; `[20.6 to 98.7]` vs `[20.3 to 99.6]` in run 3). On this shared host, loopback mTLS scheduling jitter is wider than the uncontended `order_job_write` lock and fence comparison overhead, so no extra latency above the transport noise floor is resolved.
+2. **Equal-pair Raft admission ((e)).** Repeated equal-pair `GrantPresent` on a one-voter in-memory Raft leader takes 169.5 to 263.8 µs at the median across the three runs (`[165.1 to 326.0]` across all rounds).
+
+#### Not measured
+
+- Contended multi-job admission or raise-vs-writer contention on `fenced_session_gate` / `FenceCell::order`.
+- Multi-voter Raft quorum latency for (e), arm64, or a dedicated unshared host.
+
+#### Raw output
+
+```text
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 1) ===
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               27.7 ns  [26.4 to 40.7]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    30.8 ns  [29.4 to 44.7]  +11.1% of the first row's median
+  clock + check, grant of 64 entries                 36.3 ns  [34.6 to 50.8]  +31.0% of the first row's median
+  clock + check + fence, grant of 1 entry            32.0 ns  [30.2 to 50.1]  +15.3% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        23.4 us  [20.0 to 108.0]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         23.9 us  [19.3 to 104.1]  +2.3% of the first row's median
+  DictGet, worker under a grant of 64 entries        24.7 us  [19.2 to 105.7]  +5.7% of the first row's median
+  RingAppend, api peer, no grant                    107.8 us  [80.5 to 131.1]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries      113.6 us  [89.9 to 129.6]  +5.4% of the first row's median
+  RingAppend, worker under a grant of 64 entries      113.4 us  [52.3 to 130.7]  +5.2% of the first row's median
+  RingAppend (durable), api peer, no grant           97.1 us  [24.6 to 113.7]  +0.0% of the first row's median
+  RingAppend (durable), worker under a grant of 2 entries       98.9 us  [23.7 to 125.7]  +1.8% of the first row's median
+  RingAppend (durable), worker under a grant of 64 entries      100.2 us  [33.8 to 126.0]  +3.1% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                135.0 us  [121.1 to 179.2]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5169.6 us  [5099.5 to 5194.4]  +3730.3% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     2247.7 us  [1858.8 to 5296.4]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       168.3 us  [152.9 to 178.3]  -92.5% of the first row's median
+  a durable DictPut, api peer                      2261.1 us  [1760.4 to 21405.4]  +0.6% of the first row's median
+(e) repeated equal-pair presentation on a one-voter Raft leader
+  equal GrantPresent on the Raft leader             263.8 us  [229.1 to 326.0]  +0.0% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 2) ===
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               29.3 ns  [27.3 to 44.5]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    33.1 ns  [30.6 to 59.6]  +13.1% of the first row's median
+  clock + check, grant of 64 entries                 40.7 ns  [36.1 to 98.7]  +39.1% of the first row's median
+  clock + check + fence, grant of 1 entry            34.1 ns  [31.5 to 67.3]  +16.6% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        93.0 us  [88.3 to 125.2]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         92.8 us  [56.7 to 119.0]  -0.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        94.2 us  [65.6 to 120.8]  +1.3% of the first row's median
+  RingAppend, api peer, no grant                     89.2 us  [85.8 to 106.4]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       90.2 us  [84.5 to 105.9]  +1.1% of the first row's median
+  RingAppend, worker under a grant of 64 entries       92.1 us  [87.0 to 107.4]  +3.2% of the first row's median
+  RingAppend (durable), api peer, no grant           92.1 us  [83.9 to 110.4]  +0.0% of the first row's median
+  RingAppend (durable), worker under a grant of 2 entries       93.3 us  [32.4 to 105.7]  +1.3% of the first row's median
+  RingAppend (durable), worker under a grant of 64 entries       92.0 us  [42.2 to 107.3]  -0.2% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                126.3 us  [115.9 to 150.9]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5153.1 us  [5093.1 to 5180.3]  +3978.7% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     1177.8 us  [1067.7 to 1316.8]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       117.5 us  [115.2 to 121.5]  -90.0% of the first row's median
+  a durable DictPut, api peer                      1158.1 us  [1060.9 to 1378.1]  -1.7% of the first row's median
+(e) repeated equal-pair presentation on a one-voter Raft leader
+  equal GrantPresent on the Raft leader             174.2 us  [167.2 to 191.6]  +0.0% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 3) ===
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               26.3 ns  [25.9 to 29.5]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    29.1 ns  [28.7 to 31.8]  +10.6% of the first row's median
+  clock + check, grant of 64 entries                 34.6 ns  [33.9 to 43.4]  +31.3% of the first row's median
+  clock + check + fence, grant of 1 entry            30.0 ns  [29.6 to 35.6]  +14.0% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        88.0 us  [76.4 to 101.7]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         88.3 us  [86.5 to 92.8]  +0.3% of the first row's median
+  DictGet, worker under a grant of 64 entries        87.9 us  [85.8 to 95.3]  -0.1% of the first row's median
+  RingAppend, api peer, no grant                     94.5 us  [87.7 to 113.2]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       92.4 us  [69.2 to 107.0]  -2.2% of the first row's median
+  RingAppend, worker under a grant of 64 entries       93.2 us  [24.5 to 117.0]  -1.3% of the first row's median
+  RingAppend (durable), api peer, no grant           28.1 us  [20.6 to 98.7]  +0.0% of the first row's median
+  RingAppend (durable), worker under a grant of 2 entries       43.5 us  [20.3 to 99.6]  +55.0% of the first row's median
+  RingAppend (durable), worker under a grant of 64 entries       61.4 us  [20.4 to 103.4]  +118.7% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                121.8 us  [62.1 to 146.0]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5304.6 us  [5107.7 to 6197.4]  +4255.1% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     1241.1 us  [1105.7 to 1859.3]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       120.2 us  [115.2 to 138.8]  -90.3% of the first row's median
+  a durable DictPut, api peer                      1200.7 us  [1061.8 to 2533.7]  -3.2% of the first row's median
+(e) repeated equal-pair presentation on a one-voter Raft leader
+  equal GrantPresent on the Raft leader             169.5 us  [165.1 to 179.6]  +0.0% of the first row's median
+```
+
 ## One object, many clients: a write whose wait ran out keeps its place (#1991)
 
 The change this measures: a durable write whose wait for the Raft commit runs out is parked in its object's apply queue instead of dropped, and the reaper's tick asks the log what became of it. On the acknowledged path that adds one status comparison per drained slot and `PendingProposal::wait_or_keep` in place of `wait`. The question is whether writes that do not time out pay for it.
@@ -12075,4 +12289,165 @@ this change, round 4 (load average 8.19, 6.51, 5.64)
   CounterAdd 16c P=16 fdatasync          RVRP                 31985-31985       ops/s   ratio 0.98-0.98 (median 0.98) ahead 0/1
   CounterAdd 16c P=16 fdatasync          RVRP-worker          30205-30205       ops/s   ratio 0.92-0.92 (median 0.92) ahead 0/1
   exit 0
+```
+
+
+## Enforce `DataService::start_serving` handoff on direct dispatch and `DataRpcHandler::new` (#2416)
+
+What the change puts on the dispatch hot path: one `AtomicBool::load(Ordering::Acquire)` (`serving_ready`, stored next to the read-mostly `shutdown` and `any_durable_default` flags) at the top of `DataService::dispatch_frame_for_caller` (and `dispatch_durable_burst` / `try_ring_fetch_or_park`), with a `#[cold] #[inline(never)]` error path. `DataRpcHandler::new` runs `start_serving()?` once at construction time.
+
+- **Command**, run for each tree: `cargo bench -p rvisor-infra-data --bench shared_object`.
+- **Commits**: base `e273043a5` and this change `d0f1a4581` (before this `BENCHMARKS.md` update). Four invocations, alternated in ABBA order: base round 1, this change round 1, this change round 2, base round 2.
+- **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Cargo's `bench` profile (`--release` / optimized).
+- **Machine**: shared x86_64 Linux 6.18.58.1-microsoft-standard-WSL2 host, AMD Ryzen 9 9950X3D 16-Core Processor, 32 logical CPUs. Load average before each invocation is recorded in the raw output below.
+
+Summary (`clients=1` `rest_us` and `clients=64` `ops/s`, two runs each):
+
+| workload | base `c=1` `rest_us` | this change `c=1` `rest_us` | base `c=64` `ops/s` | this change `c=64` `ops/s` |
+|---|---|---|---|---|
+| `counter_add` | 121 / 131 | 115 / 114 | 10,160 / 12,328 | 16,419 / 17,316 |
+| `counter_add_own_object` | 113 / 120 | 123 / 120 | 25,087 / 18,811 | 12,868 / 24,650 |
+| `dict_put` | 128 / 159 | 131 / 115 | 10,960 / 12,879 | 13,602 / 13,378 |
+| `queue_put` | 154 / 163 | 119 / 120 | 10,465 / 13,580 | 17,513 / 11,222 |
+| `queue_get_ack` | 615 / 602 | 586 / 610 | 5,701 / 6,421 | 5,067 / 6,067 |
+| `queue_get_one_call` | 165 / 118 | 164 / 154 | 16,841 / 16,412 | 16,441 / 17,341 |
+
+**Decided**: keep the `serving_ready: AtomicBool` guard in `dispatch_frame_for_caller`, `dispatch_durable_burst`, and `try_ring_fetch_or_park`. Across all six workloads, the two runs overlap within the shared host's run-to-run spread and show no measurable cost from the single read-mostly `Acquire` load (on x86-64, a plain load from the same cache line as `shutdown` and `any_durable_default`).
+
+```text
+=== base round 1 (e273043a5) (load 22.81 14.76 12.07) ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     889 client mean_us=    1124 p50_us=   1101 p99_us=   1547 | gate_us=       0 commit_us=   1003 rest_us=    121 | commits=1779 gate_waits=1779 errors=0
+counter_add        clients=4   ops/s=    2458 client mean_us=    1627 p50_us=   1532 p99_us=   3831 | gate_us=       8 commit_us=   1484 rest_us=    134 | commits=4917 gate_waits=4917 errors=0
+counter_add        clients=8   ops/s=    4143 client mean_us=    1930 p50_us=   1734 p99_us=   5958 | gate_us=      10 commit_us=   1760 rest_us=    160 | commits=8315 gate_waits=8315 errors=0
+counter_add        clients=16  ops/s=    5343 client mean_us=    2994 p50_us=   2165 p99_us=  11442 | gate_us=      22 commit_us=   2571 rest_us=    401 | commits=10694 gate_waits=10694 errors=0
+counter_add        clients=64  ops/s=   10160 client mean_us=    6298 p50_us=   5306 p99_us=  19011 | gate_us=     441 commit_us=   4135 rest_us=   1722 | commits=20363 gate_waits=20363 errors=0
+counter_add_own_object clients=1   ops/s=     648 client mean_us=    1543 p50_us=   1153 p99_us=   7358 | gate_us=       0 commit_us=   1429 rest_us=    113 | commits=1296 gate_waits=1296 errors=0
+counter_add_own_object clients=4   ops/s=    1920 client mean_us=    2082 p50_us=   1669 p99_us=   7698 | gate_us=       0 commit_us=   1962 rest_us=    120 | commits=3843 gate_waits=3843 errors=0
+counter_add_own_object clients=8   ops/s=    3456 client mean_us=    2314 p50_us=   1859 p99_us=   8246 | gate_us=       0 commit_us=   2202 rest_us=    112 | commits=6925 gate_waits=6925 errors=0
+counter_add_own_object clients=16  ops/s=    5686 client mean_us=    2813 p50_us=   2000 p99_us=   9835 | gate_us=       0 commit_us=   2694 rest_us=    120 | commits=11404 gate_waits=11404 errors=0
+counter_add_own_object clients=64  ops/s=   25087 client mean_us=    2550 p50_us=   2306 p99_us=   7887 | gate_us=       0 commit_us=   2424 rest_us=    126 | commits=50204 gate_waits=50204 errors=0
+dict_put           clients=1   ops/s=     845 client mean_us=    1183 p50_us=   1169 p99_us=   1487 | gate_us=       0 commit_us=   1055 rest_us=    128 | commits=1691 gate_waits=1691 errors=0
+dict_put           clients=4   ops/s=    2505 client mean_us=    1596 p50_us=   1512 p99_us=   3666 | gate_us=       9 commit_us=   1450 rest_us=    137 | commits=5010 gate_waits=5010 errors=0
+dict_put           clients=8   ops/s=    5192 client mean_us=    1540 p50_us=   1462 p99_us=   2269 | gate_us=      10 commit_us=   1398 rest_us=    132 | commits=10386 gate_waits=10386 errors=0
+dict_put           clients=16  ops/s=    8971 client mean_us=    1783 p50_us=   1646 p99_us=   4877 | gate_us=      18 commit_us=   1622 rest_us=    143 | commits=17950 gate_waits=17950 errors=0
+dict_put           clients=64  ops/s=   10960 client mean_us=    5839 p50_us=   3914 p99_us=  84868 | gate_us=     926 commit_us=   4300 rest_us=    612 | commits=21939 gate_waits=21939 errors=0
+queue_put          clients=1   ops/s=     671 client mean_us=    1490 p50_us=   1243 p99_us=   5744 | gate_us=       0 commit_us=   1336 rest_us=    154 | commits=1342 gate_waits=1342 errors=0
+queue_put          clients=4   ops/s=    1909 client mean_us=    2094 p50_us=   1779 p99_us=   7943 | gate_us=       6 commit_us=   1928 rest_us=    160 | commits=3820 gate_waits=3820 errors=0
+queue_put          clients=8   ops/s=    3986 client mean_us=    2006 p50_us=   1854 p99_us=   5536 | gate_us=      13 commit_us=   1819 rest_us=    174 | commits=7975 gate_waits=7975 errors=0
+queue_put          clients=16  ops/s=    6544 client mean_us=    2444 p50_us=   2033 p99_us=   8515 | gate_us=      24 commit_us=   2114 rest_us=    307 | commits=13094 gate_waits=13094 errors=0
+queue_put          clients=64  ops/s=   10465 client mean_us=    6115 p50_us=   5246 p99_us=  17857 | gate_us=     402 commit_us=   4067 rest_us=   1645 | commits=20976 gate_waits=20976 errors=0
+queue_get_ack      clients=1   ops/s=     554 client mean_us=    1804 p50_us=   1698 p99_us=   3777 | gate_us=       0 commit_us=   1189 rest_us=    615 | commits=1109 gate_waits=1109 errors=0
+queue_get_ack      clients=4   ops/s=    1358 client mean_us=    2945 p50_us=   2272 p99_us=   9469 | gate_us=       7 commit_us=   1871 rest_us=   1067 | commits=2718 gate_waits=2718 errors=0
+queue_get_ack      clients=8   ops/s=    1771 client mean_us=    4517 p50_us=   3602 p99_us=  13339 | gate_us=       4 commit_us=   2595 rest_us=   1917 | commits=3545 gate_waits=3545 errors=0
+queue_get_ack      clients=16  ops/s=    3910 client mean_us=    4091 p50_us=   3955 p99_us=   8855 | gate_us=      22 commit_us=   1839 rest_us=   2230 | commits=7828 gate_waits=7828 errors=0
+queue_get_ack      clients=64  ops/s=    5701 client mean_us=   11226 p50_us=  11308 p99_us=  21247 | gate_us=    3129 commit_us=   1821 rest_us=   6275 | commits=11425 gate_waits=11425 errors=0
+queue_get_one_call clients=1   ops/s=     609 client mean_us=    1641 p50_us=   1397 p99_us=   5591 | gate_us=       0 commit_us=   1475 rest_us=    165 | commits=1219 gate_waits=1219 errors=0
+queue_get_one_call clients=4   ops/s=    2323 client mean_us=    1721 p50_us=   1662 p99_us=   2698 | gate_us=       8 commit_us=   1583 rest_us=    130 | commits=4649 gate_waits=4649 errors=0
+queue_get_one_call clients=8   ops/s=    4901 client mean_us=    1632 p50_us=   1568 p99_us=   2865 | gate_us=      10 commit_us=   1495 rest_us=    126 | commits=9805 gate_waits=9805 errors=0
+queue_get_one_call clients=16  ops/s=    9983 client mean_us=    1602 p50_us=   1494 p99_us=   2184 | gate_us=      16 commit_us=   1455 rest_us=    131 | commits=19974 gate_waits=19974 errors=0
+queue_get_one_call clients=64  ops/s=   16841 client mean_us=    3800 p50_us=   3688 p99_us=   8391 | gate_us=    1087 commit_us=   2052 rest_us=    661 | commits=33720 gate_waits=33720 errors=0
+
+=== head round 1 (d0f1a4581) (load 25.39 18.36 13.70) ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     911 client mean_us=    1097 p50_us=   1092 p99_us=   1312 | gate_us=       0 commit_us=    982 rest_us=    115 | commits=1822 gate_waits=1822 errors=0
+counter_add        clients=4   ops/s=    2558 client mean_us=    1563 p50_us=   1399 p99_us=   2479 | gate_us=       7 commit_us=   1436 rest_us=    120 | commits=5126 gate_waits=5126 errors=0
+counter_add        clients=8   ops/s=    4966 client mean_us=    1610 p50_us=   1493 p99_us=   1947 | gate_us=       8 commit_us=   1480 rest_us=    122 | commits=9937 gate_waits=9937 errors=0
+counter_add        clients=16  ops/s=    9559 client mean_us=    1673 p50_us=   1599 p99_us=   2252 | gate_us=      14 commit_us=   1533 rest_us=    127 | commits=19123 gate_waits=19123 errors=0
+counter_add        clients=64  ops/s=   16419 client mean_us=    3897 p50_us=   3594 p99_us=   8399 | gate_us=    1050 commit_us=   2200 rest_us=    647 | commits=32886 gate_waits=32886 errors=0
+counter_add_own_object clients=1   ops/s=     673 client mean_us=    1485 p50_us=   1139 p99_us=   8588 | gate_us=       0 commit_us=   1361 rest_us=    123 | commits=1347 gate_waits=1347 errors=0
+counter_add_own_object clients=4   ops/s=    1825 client mean_us=    2191 p50_us=   1498 p99_us=   9990 | gate_us=       0 commit_us=   2060 rest_us=    131 | commits=3653 gate_waits=3653 errors=0
+counter_add_own_object clients=8   ops/s=    3166 client mean_us=    2526 p50_us=   1785 p99_us=   8932 | gate_us=       0 commit_us=   2393 rest_us=    133 | commits=6337 gate_waits=6337 errors=0
+counter_add_own_object clients=16  ops/s=    6870 client mean_us=    2328 p50_us=   1615 p99_us=   5762 | gate_us=       0 commit_us=   2201 rest_us=    127 | commits=13746 gate_waits=13746 errors=0
+counter_add_own_object clients=64  ops/s=   12868 client mean_us=    4973 p50_us=   2481 p99_us=  36143 | gate_us=       0 commit_us=   4850 rest_us=    122 | commits=25781 gate_waits=25781 errors=0
+dict_put           clients=1   ops/s=     780 client mean_us=    1281 p50_us=   1186 p99_us=   3364 | gate_us=       0 commit_us=   1150 rest_us=    131 | commits=1560 gate_waits=1560 errors=0
+dict_put           clients=4   ops/s=    1389 client mean_us=    2878 p50_us=   1800 p99_us=   8303 | gate_us=       6 commit_us=   2723 rest_us=    150 | commits=2781 gate_waits=2781 errors=0
+dict_put           clients=8   ops/s=    3247 client mean_us=    2463 p50_us=   1905 p99_us=   8324 | gate_us=       9 commit_us=   2264 rest_us=    190 | commits=6497 gate_waits=6497 errors=0
+dict_put           clients=16  ops/s=    4998 client mean_us=    3201 p50_us=   2185 p99_us=  10980 | gate_us=      11 commit_us=   2833 rest_us=    357 | commits=10007 gate_waits=10007 errors=0
+dict_put           clients=64  ops/s=   13602 client mean_us=    4704 p50_us=   4296 p99_us=  14249 | gate_us=    1073 commit_us=   2653 rest_us=    978 | commits=27236 gate_waits=27236 errors=0
+queue_put          clients=1   ops/s=     834 client mean_us=    1198 p50_us=   1113 p99_us=   2187 | gate_us=       0 commit_us=   1079 rest_us=    119 | commits=1669 gate_waits=1669 errors=0
+queue_put          clients=4   ops/s=    2662 client mean_us=    1502 p50_us=   1429 p99_us=   2516 | gate_us=       8 commit_us=   1372 rest_us=    122 | commits=5325 gate_waits=5325 errors=0
+queue_put          clients=8   ops/s=    4397 client mean_us=    1819 p50_us=   1437 p99_us=   4216 | gate_us=      10 commit_us=   1683 rest_us=    126 | commits=8798 gate_waits=8798 errors=0
+queue_put          clients=16  ops/s=    7284 client mean_us=    2196 p50_us=   1781 p99_us=   8653 | gate_us=      36 commit_us=   1905 rest_us=    255 | commits=14574 gate_waits=14574 errors=0
+queue_put          clients=64  ops/s=   17513 client mean_us=    3654 p50_us=   3476 p99_us=   9578 | gate_us=    1045 commit_us=   1972 rest_us=    637 | commits=35056 gate_waits=35056 errors=0
+queue_get_ack      clients=1   ops/s=     563 client mean_us=    1777 p50_us=   1718 p99_us=   2604 | gate_us=       0 commit_us=   1190 rest_us=    586 | commits=1126 gate_waits=1126 errors=0
+queue_get_ack      clients=4   ops/s=    2311 client mean_us=    1731 p50_us=   1535 p99_us=   2735 | gate_us=       5 commit_us=   1042 rest_us=    684 | commits=4624 gate_waits=4624 errors=0
+queue_get_ack      clients=8   ops/s=    2955 client mean_us=    2707 p50_us=   2478 p99_us=   6280 | gate_us=      10 commit_us=   1526 rest_us=   1171 | commits=5918 gate_waits=5918 errors=0
+queue_get_ack      clients=16  ops/s=    3951 client mean_us=    4049 p50_us=   3654 p99_us=   8570 | gate_us=      17 commit_us=   1999 rest_us=   2033 | commits=7908 gate_waits=7908 errors=0
+queue_get_ack      clients=64  ops/s=    5067 client mean_us=   12630 p50_us=  11795 p99_us=  30942 | gate_us=    1669 commit_us=   3261 rest_us=   7700 | commits=10148 gate_waits=10148 errors=0
+queue_get_one_call clients=1   ops/s=     598 client mean_us=    1671 p50_us=   1481 p99_us=   2528 | gate_us=       0 commit_us=   1507 rest_us=    164 | commits=1197 gate_waits=1197 errors=0
+queue_get_one_call clients=4   ops/s=    1778 client mean_us=    2249 p50_us=   2197 p99_us=   3455 | gate_us=      10 commit_us=   2086 rest_us=    153 | commits=3557 gate_waits=3557 errors=0
+queue_get_one_call clients=8   ops/s=    3929 client mean_us=    2036 p50_us=   1968 p99_us=   3304 | gate_us=      13 commit_us=   1878 rest_us=    145 | commits=7866 gate_waits=7866 errors=0
+queue_get_one_call clients=16  ops/s=    7734 client mean_us=    2068 p50_us=   2012 p99_us=   3299 | gate_us=      31 commit_us=   1878 rest_us=    159 | commits=15477 gate_waits=15477 errors=0
+queue_get_one_call clients=64  ops/s=   16441 client mean_us=    3892 p50_us=   3725 p99_us=   8396 | gate_us=    1040 commit_us=   2200 rest_us=    651 | commits=32915 gate_waits=32915 errors=0
+
+=== head round 2 (d0f1a4581) (load 16.37 17.04 13.72) ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     825 client mean_us=    1212 p50_us=   1086 p99_us=   3982 | gate_us=       0 commit_us=   1097 rest_us=    114 | commits=1650 gate_waits=1650 errors=0
+counter_add        clients=4   ops/s=    2475 client mean_us=    1615 p50_us=   1372 p99_us=   4949 | gate_us=       7 commit_us=   1493 rest_us=    116 | commits=4951 gate_waits=4951 errors=0
+counter_add        clients=8   ops/s=    2315 client mean_us=    3455 p50_us=   1839 p99_us=  22157 | gate_us=      11 commit_us=   3303 rest_us=    140 | commits=4636 gate_waits=4636 errors=0
+counter_add        clients=16  ops/s=    4853 client mean_us=    3296 p50_us=   1876 p99_us=  16112 | gate_us=      30 commit_us=   3109 rest_us=    158 | commits=9711 gate_waits=9711 errors=0
+counter_add        clients=64  ops/s=   17316 client mean_us=    3695 p50_us=   3564 p99_us=   8317 | gate_us=    1042 commit_us=   2000 rest_us=    653 | commits=34661 gate_waits=34661 errors=0
+counter_add_own_object clients=1   ops/s=     894 client mean_us=    1118 p50_us=   1085 p99_us=   1455 | gate_us=       0 commit_us=    998 rest_us=    120 | commits=1788 gate_waits=1788 errors=0
+counter_add_own_object clients=4   ops/s=    2586 client mean_us=    1546 p50_us=   1404 p99_us=   4949 | gate_us=       0 commit_us=   1421 rest_us=    125 | commits=5174 gate_waits=5174 errors=0
+counter_add_own_object clients=8   ops/s=    5393 client mean_us=    1483 p50_us=   1386 p99_us=   2915 | gate_us=       0 commit_us=   1361 rest_us=    121 | commits=10791 gate_waits=10791 errors=0
+counter_add_own_object clients=16  ops/s=    9641 client mean_us=    1659 p50_us=   1571 p99_us=   3247 | gate_us=       0 commit_us=   1533 rest_us=    125 | commits=19292 gate_waits=19292 errors=0
+counter_add_own_object clients=64  ops/s=   24650 client mean_us=    2596 p50_us=   2258 p99_us=   9927 | gate_us=       0 commit_us=   2479 rest_us=    116 | commits=49322 gate_waits=49322 errors=0
+dict_put           clients=1   ops/s=     789 client mean_us=    1267 p50_us=   1118 p99_us=   4569 | gate_us=       0 commit_us=   1152 rest_us=    115 | commits=1578 gate_waits=1578 errors=0
+dict_put           clients=4   ops/s=    2167 client mean_us=    1846 p50_us=   1480 p99_us=   5222 | gate_us=       7 commit_us=   1714 rest_us=    124 | commits=4355 gate_waits=4355 errors=0
+dict_put           clients=8   ops/s=    3319 client mean_us=    2410 p50_us=   1552 p99_us=  10289 | gate_us=       9 commit_us=   2275 rest_us=    126 | commits=6642 gate_waits=6642 errors=0
+dict_put           clients=16  ops/s=    6799 client mean_us=    2352 p50_us=   1684 p99_us=   7965 | gate_us=      21 commit_us=   2196 rest_us=    136 | commits=13652 gate_waits=13652 errors=0
+dict_put           clients=64  ops/s=   13378 client mean_us=    4783 p50_us=   4152 p99_us=  18512 | gate_us=     962 commit_us=   3168 rest_us=    653 | commits=26777 gate_waits=26777 errors=0
+queue_put          clients=1   ops/s=     792 client mean_us=    1262 p50_us=   1103 p99_us=   4138 | gate_us=       0 commit_us=   1142 rest_us=    120 | commits=1584 gate_waits=1584 errors=0
+queue_put          clients=4   ops/s=    1966 client mean_us=    2034 p50_us=   1498 p99_us=   8815 | gate_us=       7 commit_us=   1904 rest_us=    123 | commits=3933 gate_waits=3933 errors=0
+queue_put          clients=8   ops/s=    2587 client mean_us=    3092 p50_us=   2047 p99_us=  10505 | gate_us=      12 commit_us=   2949 rest_us=    131 | commits=5183 gate_waits=5183 errors=0
+queue_put          clients=16  ops/s=    7036 client mean_us=    2273 p50_us=   1770 p99_us=   7607 | gate_us=      20 commit_us=   2118 rest_us=    136 | commits=14080 gate_waits=14080 errors=0
+queue_put          clients=64  ops/s=   11222 client mean_us=    5702 p50_us=   5122 p99_us=  15121 | gate_us=    1009 commit_us=   3154 rest_us=   1539 | commits=22458 gate_waits=22458 errors=0
+queue_get_ack      clients=1   ops/s=     547 client mean_us=    1828 p50_us=   1806 p99_us=   4418 | gate_us=       0 commit_us=   1217 rest_us=    610 | commits=1094 gate_waits=1094 errors=0
+queue_get_ack      clients=4   ops/s=     992 client mean_us=    4033 p50_us=   2433 p99_us=  17091 | gate_us=       0 commit_us=   2481 rest_us=   1552 | commits=1990 gate_waits=1990 errors=0
+queue_get_ack      clients=8   ops/s=    1811 client mean_us=    4417 p50_us=   3394 p99_us=  14444 | gate_us=      11 commit_us=   2548 rest_us=   1858 | commits=3631 gate_waits=3631 errors=0
+queue_get_ack      clients=16  ops/s=    4710 client mean_us=    3396 p50_us=   3394 p99_us=   5505 | gate_us=      15 commit_us=   1532 rest_us=   1850 | commits=9430 gate_waits=9430 errors=0
+queue_get_ack      clients=64  ops/s=    6067 client mean_us=   10548 p50_us=  10640 p99_us=  20985 | gate_us=    3011 commit_us=   1802 rest_us=   5735 | commits=12155 gate_waits=12155 errors=0
+queue_get_one_call clients=1   ops/s=     550 client mean_us=    1817 p50_us=   1354 p99_us=   6497 | gate_us=       0 commit_us=   1663 rest_us=    154 | commits=1101 gate_waits=1101 errors=0
+queue_get_one_call clients=4   ops/s=    1565 client mean_us=    2554 p50_us=   1655 p99_us=   8131 | gate_us=       2 commit_us=   2414 rest_us=    139 | commits=3132 gate_waits=3132 errors=0
+queue_get_one_call clients=8   ops/s=    3195 client mean_us=    2503 p50_us=   1848 p99_us=  10242 | gate_us=       6 commit_us=   2294 rest_us=    203 | commits=6393 gate_waits=6393 errors=0
+queue_get_one_call clients=16  ops/s=    9665 client mean_us=    1655 p50_us=   1613 p99_us=   2351 | gate_us=      18 commit_us=   1499 rest_us=    137 | commits=19336 gate_waits=19336 errors=0
+queue_get_one_call clients=64  ops/s=   17341 client mean_us=    3690 p50_us=   3526 p99_us=   8848 | gate_us=    1074 commit_us=   1967 rest_us=    649 | commits=34782 gate_waits=34782 errors=0
+
+=== base round 2 (e273043a5) (load 21.50 17.95 14.39) ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     823 client mean_us=    1215 p50_us=   1185 p99_us=   2147 | gate_us=       0 commit_us=   1084 rest_us=    131 | commits=1646 gate_waits=1646 errors=0
+counter_add        clients=4   ops/s=    2310 client mean_us=    1730 p50_us=   1506 p99_us=   5209 | gate_us=       8 commit_us=   1590 rest_us=    132 | commits=4623 gate_waits=4623 errors=0
+counter_add        clients=8   ops/s=    4794 client mean_us=    1668 p50_us=   1615 p99_us=   3222 | gate_us=      10 commit_us=   1521 rest_us=    136 | commits=9589 gate_waits=9589 errors=0
+counter_add        clients=16  ops/s=    8537 client mean_us=    1873 p50_us=   1738 p99_us=   3964 | gate_us=      18 commit_us=   1714 rest_us=    141 | commits=17079 gate_waits=17079 errors=0
+counter_add        clients=64  ops/s=   12328 client mean_us=    5191 p50_us=   4673 p99_us=  13502 | gate_us=     860 commit_us=   3625 rest_us=    706 | commits=24670 gate_waits=24670 errors=0
+counter_add_own_object clients=1   ops/s=     463 client mean_us=    2161 p50_us=   1352 p99_us=   9359 | gate_us=       0 commit_us=   2040 rest_us=    120 | commits=927 gate_waits=927 errors=0
+counter_add_own_object clients=4   ops/s=    1279 client mean_us=    3127 p50_us=   2602 p99_us=   9878 | gate_us=       0 commit_us=   3003 rest_us=    124 | commits=2558 gate_waits=2558 errors=0
+counter_add_own_object clients=8   ops/s=    1529 client mean_us=    5231 p50_us=   2178 p99_us=  17348 | gate_us=       0 commit_us=   5100 rest_us=    131 | commits=3064 gate_waits=3064 errors=0
+counter_add_own_object clients=16  ops/s=    2996 client mean_us=    5340 p50_us=   3789 p99_us=  27896 | gate_us=       0 commit_us=   5195 rest_us=    145 | commits=5999 gate_waits=5999 errors=0
+counter_add_own_object clients=64  ops/s=   18811 client mean_us=    3401 p50_us=   2605 p99_us=   6788 | gate_us=       0 commit_us=   3271 rest_us=    130 | commits=37652 gate_waits=37652 errors=0
+dict_put           clients=1   ops/s=     605 client mean_us=    1652 p50_us=   1612 p99_us=   2405 | gate_us=       0 commit_us=   1492 rest_us=    159 | commits=1211 gate_waits=1211 errors=0
+dict_put           clients=4   ops/s=    1691 client mean_us=    2364 p50_us=   2291 p99_us=   3657 | gate_us=       9 commit_us=   2198 rest_us=    157 | commits=3386 gate_waits=3386 errors=0
+dict_put           clients=8   ops/s=    3367 client mean_us=    2375 p50_us=   2314 p99_us=   3778 | gate_us=      13 commit_us=   2199 rest_us=    163 | commits=6738 gate_waits=6738 errors=0
+dict_put           clients=16  ops/s=    6619 client mean_us=    2417 p50_us=   2339 p99_us=   4112 | gate_us=      32 commit_us=   2207 rest_us=    178 | commits=13253 gate_waits=13253 errors=0
+dict_put           clients=64  ops/s=   12879 client mean_us=    4968 p50_us=   4598 p99_us=  13369 | gate_us=    1258 commit_us=   2707 rest_us=   1004 | commits=25788 gate_waits=25788 errors=0
+queue_put          clients=1   ops/s=     391 client mean_us=    2558 p50_us=   1612 p99_us=  18904 | gate_us=       0 commit_us=   2395 rest_us=    163 | commits=782 gate_waits=782 errors=0
+queue_put          clients=4   ops/s=    1771 client mean_us=    2258 p50_us=   2006 p99_us=   7385 | gate_us=      10 commit_us=   2081 rest_us=    167 | commits=3544 gate_waits=3544 errors=0
+queue_put          clients=8   ops/s=    3425 client mean_us=    2335 p50_us=   2027 p99_us=   8079 | gate_us=      10 commit_us=   2152 rest_us=    173 | commits=6852 gate_waits=6852 errors=0
+queue_put          clients=16  ops/s=    7009 client mean_us=    2282 p50_us=   2140 p99_us=   5092 | gate_us=      33 commit_us=   2042 rest_us=    207 | commits=14029 gate_waits=14029 errors=0
+queue_put          clients=64  ops/s=   13580 client mean_us=    4712 p50_us=   4528 p99_us=  10473 | gate_us=    1327 commit_us=   2547 rest_us=    838 | commits=27180 gate_waits=27180 errors=0
+queue_get_ack      clients=1   ops/s=     559 client mean_us=    1789 p50_us=   1697 p99_us=   3511 | gate_us=       0 commit_us=   1186 rest_us=    602 | commits=1118 gate_waits=1118 errors=0
+queue_get_ack      clients=4   ops/s=    1967 client mean_us=    2033 p50_us=   1715 p99_us=   5149 | gate_us=       7 commit_us=   1210 rest_us=    816 | commits=3936 gate_waits=3936 errors=0
+queue_get_ack      clients=8   ops/s=    2601 client mean_us=    3075 p50_us=   2784 p99_us=   7552 | gate_us=      10 commit_us=   1748 rest_us=   1317 | commits=5209 gate_waits=5209 errors=0
+queue_get_ack      clients=16  ops/s=    4699 client mean_us=    3405 p50_us=   3443 p99_us=   5021 | gate_us=      23 commit_us=   1480 rest_us=   1902 | commits=9403 gate_waits=9403 errors=0
+queue_get_ack      clients=64  ops/s=    6421 client mean_us=    9966 p50_us=  10114 p99_us=  18552 | gate_us=    2722 commit_us=   1674 rest_us=   5570 | commits=12869 gate_waits=12869 errors=0
+queue_get_one_call clients=1   ops/s=     887 client mean_us=    1127 p50_us=   1102 p99_us=   1342 | gate_us=       0 commit_us=   1008 rest_us=    118 | commits=1775 gate_waits=1775 errors=0
+queue_get_one_call clients=4   ops/s=    2167 client mean_us=    1845 p50_us=   1464 p99_us=   4777 | gate_us=       7 commit_us=   1713 rest_us=    125 | commits=4337 gate_waits=4337 errors=0
+queue_get_one_call clients=8   ops/s=    4442 client mean_us=    1800 p50_us=   1400 p99_us=   4364 | gate_us=       9 commit_us=   1669 rest_us=    122 | commits=8889 gate_waits=8889 errors=0
+queue_get_one_call clients=16  ops/s=    9575 client mean_us=    1670 p50_us=   1493 p99_us=   3210 | gate_us=      18 commit_us=   1523 rest_us=    129 | commits=19159 gate_waits=19159 errors=0
+queue_get_one_call clients=64  ops/s=   16412 client mean_us=    3899 p50_us=   3718 p99_us=   8267 | gate_us=     988 commit_us=   2287 rest_us=    624 | commits=32860 gate_waits=32860 errors=0
 ```

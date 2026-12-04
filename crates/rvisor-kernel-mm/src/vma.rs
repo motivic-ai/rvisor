@@ -343,11 +343,14 @@ impl VmaIndex {
         out
     }
 
-    /// Attach `origin` to the VMA matching exact `[start, end)` (snapshot restore).
+    /// Attach `origin` to the VMA matching exact `[start, end)` (snapshot restore),
+    /// recording any additive `offset_bias` needed when the restored backing starts at a
+    /// smaller offset than `saved_file_offset` (e.g. a lazy private snapshot backing at 0).
     pub(crate) fn set_origin_exact(
         &mut self,
         start: u64,
         end: u64,
+        saved_file_offset: u64,
         origin: Arc<VmaOrigin>,
     ) -> bool {
         let pos = self.entries.partition_point(|e| e.start < start);
@@ -355,6 +358,14 @@ impl VmaIndex {
             && e.start == start
             && e.end == end
         {
+            let bias = saved_file_offset.saturating_sub(e.file_offset);
+            let origin = if bias != 0 && origin.offset_bias != bias {
+                let mut adjusted = (*origin).clone();
+                adjusted.offset_bias = bias;
+                Arc::new(adjusted)
+            } else {
+                origin
+            };
             self.origins[pos] = Some(origin);
             return true;
         }
@@ -534,5 +545,62 @@ mod tests {
             validate_user_range(&l, l.user_mappable.start, 4096),
             Ok(GuestRange::new(l.user_mappable.start, 4096))
         );
+    }
+
+    #[test]
+    fn elf_load_trimmed_advances_file_offset_and_restore_bias() {
+        let h1 = Handle::from_raw_parts(1, 1);
+        let h2 = Handle::from_raw_parts(2, 1);
+        let h3 = Handle::from_raw_parts(3, 1);
+        let entry = VmaEntry::new_file(
+            0x40_0000,
+            0x40_3000,
+            h1,
+            Prot::READ.union(Prot::EXEC),
+            MappingKind::ElfLoad,
+            MappingFlags::PRIVATE,
+            Handle::INVALID,
+            0x2000,
+        );
+        let mid = entry.trimmed(0x40_1000, 0x40_2000, h2);
+        let right = entry.trimmed(0x40_2000, 0x40_3000, h3);
+        assert_eq!(mid.file_offset, 0x3000);
+        assert_eq!(right.file_offset, 0x4000);
+
+        // Device mappings also advance file_offset when split.
+        let dev = VmaEntry::new_file(
+            0x50_0000,
+            0x50_3000,
+            h1,
+            Prot::READ.union(Prot::WRITE),
+            MappingKind::Device,
+            MappingFlags::SHARED.union(MappingFlags::DEVICE),
+            Handle::INVALID,
+            0x5000,
+        );
+        assert_eq!(dev.trimmed(0x50_1000, 0x50_2000, h2).file_offset, 0x6000);
+
+        // Anonymous mappings keep file_offset == 0 when split.
+        let anon = make_entry(0x60_0000, 0x3000, 4);
+        assert_eq!(anon.trimmed(0x60_1000, 0x60_2000, h2).file_offset, 0);
+
+        // Restoring an origin with a non-zero saved_file_offset onto a 0-offset lazy backing
+        // records offset_bias without mutating the backing's file_offset.
+        let mut idx = VmaIndex::new();
+        let restored_lazy = VmaEntry::new_file(
+            0x70_0000,
+            0x70_3000,
+            h1,
+            Prot::READ,
+            MappingKind::File,
+            MappingFlags::PRIVATE,
+            Handle::from_raw_parts(7, 1),
+            0,
+        );
+        idx.insert_at(0, restored_lazy, None);
+        let orig = Arc::new(VmaOrigin::path_only("/tmp/file.bin"));
+        assert!(idx.set_origin_exact(0x70_0000, 0x70_3000, 0x4000, orig));
+        assert_eq!(idx.entries()[0].file_offset, 0);
+        assert_eq!(idx.origin_at(0).unwrap().offset_bias, 0x4000);
     }
 }

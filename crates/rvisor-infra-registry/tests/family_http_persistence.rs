@@ -117,6 +117,8 @@ fn job_create_req(
         .expect("at least one of manifest/spec")
         .tag;
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: tag,
         kind: JobKind::Sandbox,

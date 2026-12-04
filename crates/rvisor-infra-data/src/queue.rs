@@ -16,6 +16,7 @@ use crate::proto::{
     QueuePeekState, QueuePutResp, QueueStatsResp,
 };
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
+use crate::service::MutationCheck;
 use crate::util::{Clock, FastBuildHasher};
 
 /// Default queue visibility timeout when client specifies `0` (30 seconds).
@@ -1028,17 +1029,28 @@ impl QueueObject {
         max_wait_ms: u64,
         clock: &dyn Clock,
     ) -> QueuePutResp {
-        self.try_put_batch(items, max_wait_ms, clock)
+        self.put_batch_checked(MutationCheck::default(), items, max_wait_ms, clock)
             .expect("queue sequence range exhausted")
     }
 
+    #[allow(dead_code)]
     pub(crate) fn try_put_batch(
         &self,
         items: Vec<StoredValue>,
         max_wait_ms: u64,
         clock: &dyn Clock,
     ) -> Result<QueuePutResp, DataError> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.put_batch_checked(MutationCheck::default(), items, max_wait_ms, clock)
+    }
+
+    pub(crate) fn put_batch_checked(
+        &self,
+        check: MutationCheck<'_>,
+        items: Vec<StoredValue>,
+        max_wait_ms: u64,
+        clock: &dyn Clock,
+    ) -> Result<QueuePutResp, DataError> {
+        let mut g = check.locked(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
         let now_ms = clock.now_ms();
         g.maybe_drop_idle_peek_index(now_ms);
         if items.is_empty() {
@@ -1360,7 +1372,8 @@ impl QueueObject {
         cancel: Option<&AtomicBool>,
         out: &mut BinWriter,
     ) -> Result<Vec<u64>, DataError> {
-        self.get_tracking_sweep(
+        self.get_tracking_sweep_checked(
+            MutationCheck::default(),
             consumer_id,
             max_items,
             0,
@@ -1376,9 +1389,77 @@ impl QueueObject {
         )
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_into_writer_checked(
+        &self,
+        check: MutationCheck<'_>,
+        consumer_id: &str,
+        max_items: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+        clock: &dyn Clock,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+    ) -> Result<Vec<u64>, DataError> {
+        self.get_tracking_sweep_checked(
+            check,
+            consumer_id,
+            max_items,
+            0,
+            wait_ms,
+            visibility_timeout_ms,
+            auto_ack,
+            clock,
+            spiller,
+            shutdown,
+            cancel,
+            out,
+            &mut false,
+        )
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_tracking_sweep(
         &self,
+        consumer_id: &str,
+        max_items: u32,
+        max_bytes: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+        clock: &dyn Clock,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+        swept: &mut bool,
+    ) -> Result<Vec<u64>, DataError> {
+        self.get_tracking_sweep_checked(
+            MutationCheck::default(),
+            consumer_id,
+            max_items,
+            max_bytes,
+            wait_ms,
+            visibility_timeout_ms,
+            auto_ack,
+            clock,
+            spiller,
+            shutdown,
+            cancel,
+            out,
+            swept,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_tracking_sweep_checked(
+        &self,
+        check: MutationCheck<'_>,
         consumer_id: &str,
         max_items: u32,
         max_bytes: u32,
@@ -1406,9 +1487,10 @@ impl QueueObject {
             let peeked_spilled: Option<(bool, Vec<(u64, StoredValue)>)>;
 
             {
-                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let mut g =
-                    self.wait_until_available_locked(g, deadline, clock, shutdown, cancel, swept)?;
+                let mut g = check.locked(|| {
+                    let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    self.wait_until_available_locked(g, deadline, clock, shutdown, cancel, swept)
+                })??;
                 let fast_path = g.single_reader || auto_ack;
                 if g.available_ready_len() == 0 {
                     out.write_u32(0);
@@ -1488,7 +1570,8 @@ impl QueueObject {
                 let mut claimed: Vec<(u64, u64, u32, Vec<u8>)> =
                     Vec::with_capacity(resolved_order.len());
                 {
-                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut g =
+                        check.locked(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
                     let now_ms = clock.now_ms();
                     g.maybe_drop_idle_peek_index(now_ms);
                     *swept |= g.reap_if_needed_at(now_ms);
@@ -1681,7 +1764,16 @@ impl QueueObject {
     /// Acknowledge in-flight deliveries, permanently removing them. Skips deliveries currently
     /// pinned by an in-flight durable `QueueAck` WAL commit so the committing ACK owns them.
     pub fn ack(&self, delivery_ids: &[u64]) -> (u32, Vec<u64>) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ack_checked(MutationCheck::default(), delivery_ids)
+            .expect("unrestricted mutation")
+    }
+
+    pub(crate) fn ack_checked(
+        &self,
+        check: MutationCheck<'_>,
+        delivery_ids: &[u64],
+    ) -> Result<(u32, Vec<u64>), DataError> {
+        let mut g = check.locked(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
         let mut acked = 0u32;
         let mut acked_seqs = Vec::with_capacity(delivery_ids.len());
         for &did in delivery_ids {
@@ -1695,22 +1787,38 @@ impl QueueObject {
                 acked_seqs.push(inf.entry.seq);
             }
         }
-        (acked, acked_seqs)
+        Ok((acked, acked_seqs))
     }
 
     /// Negatively acknowledge in-flight deliveries, returning unexpired ones to the front of the
     /// queue for immediate redelivery and dropping any whose wait has already expired. Skips
     /// deliveries currently pinned by an in-flight durable `QueueAck` WAL commit.
     pub fn nack(&self, delivery_ids: &[u64], now_ms: u64) -> u32 {
-        self.nack_deliveries(delivery_ids, now_ms, false)
+        self.nack_deliveries_checked(MutationCheck::default(), delivery_ids, now_ms, false)
+            .expect("unrestricted mutation")
+    }
+
+    pub(crate) fn nack_checked(
+        &self,
+        check: MutationCheck<'_>,
+        delivery_ids: &[u64],
+        now_ms: u64,
+    ) -> Result<u32, DataError> {
+        self.nack_deliveries_checked(check, delivery_ids, now_ms, false)
     }
 
     pub(crate) fn give_back_refused(&self, delivery_ids: &[u64], now_ms: u64) {
-        self.nack_deliveries(delivery_ids, now_ms, true);
+        let _ = self.nack_deliveries_checked(MutationCheck::default(), delivery_ids, now_ms, true);
     }
 
-    fn nack_deliveries(&self, delivery_ids: &[u64], now_ms: u64, refused: bool) -> u32 {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    fn nack_deliveries_checked(
+        &self,
+        check: MutationCheck<'_>,
+        delivery_ids: &[u64],
+        now_ms: u64,
+        refused: bool,
+    ) -> Result<u32, DataError> {
+        let mut g = check.locked(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
         g.maybe_drop_idle_peek_index(now_ms);
         let eff_now_ms = g.effective_now_ms(now_ms);
         let mut requeued = 0u32;
@@ -1729,7 +1837,7 @@ impl QueueObject {
         if requeued > 0 && g.waiters > 0 {
             self.cv.notify_all();
         }
-        requeued
+        Ok(requeued)
     }
 
     /// Reap waiting wait-expired messages and expired in-flight deliveries at `now_ms`,
@@ -3634,7 +3742,6 @@ mod tests {
             self.inner.list(class)
         }
     }
-
     #[test]
     fn closed_fast_path_peek_leaves_ready_items_unpinned() {
         let f = Fixture::new(true, 1000);
@@ -3676,15 +3783,7 @@ mod tests {
     #[test]
     fn fast_path_peek_rechecks_expiry_after_resolving_spilled_blobs() {
         let clock = Arc::new(ManualClock::new(1_000));
-        let store = Arc::new(OnReadBlobStore {
-            inner: MemoryStore::new(),
-            on_read: Box::new({
-                let clock = clock.clone();
-                move || {
-                    clock.advance_ms(200);
-                }
-            }),
-        });
+        let store = crate::test_support::advancing_blob_store(&clock, 200);
         let spiller = BlobSpiller::new(store, 8);
         let queue = QueueObject::new(true, 500, 0);
 

@@ -657,6 +657,8 @@ impl ControlPlane {
         request_id[..8].copy_from_slice(&job_id.sequence.to_le_bytes());
         request_id[8..10].copy_from_slice(&job_id.shard.to_le_bytes());
         let item = SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id,
             job_id,
             attempt: Attempt(1),
@@ -748,6 +750,8 @@ impl Worker {
             peer_key_file: None,
             net,
             vivid: None,
+            tls: None,
+            upgrade_handover_sock: None,
             spec_validator: None,
             snapshot_committed_hook: None,
             cgroup_root: None,
@@ -764,7 +768,6 @@ impl Worker {
             gpu_scrub_adapter: None,
             gpu_scrub_command: None,
             gpu_scrub_timeout_ms: 60_000,
-            gpu_every_job: false,
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);
@@ -981,18 +984,29 @@ fn copy_rootfs(src: &Path, dst: &Path) {
     let _ = fs::copy("/etc/resolv.conf", dst.join("etc/resolv.conf"));
 }
 
-fn runsc_version_string() -> String {
-    let out = Command::new("runsc")
-        .arg("--version")
-        .output()
-        .expect("spawn runsc --version");
-    assert!(out.status.success(), "runsc --version failed");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .unwrap_or("unknown")
-        .trim()
-        .to_string()
+fn try_runsc_version_string(test_name: &str) -> Option<String> {
+    let out = match Command::new("runsc").arg("--version").output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            eprintln!("SKIP {test_name}: runsc not found in PATH");
+            return None;
+        }
+        Err(err) => panic!("spawn runsc --version: {err}"),
+    };
+    assert!(
+        out.status.success(),
+        "runsc --version failed ({:?}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("unknown")
+            .trim()
+            .to_string(),
+    )
 }
 
 fn run_native_ubuntu_script(rootfs_template: &Path, script: &str) -> Duration {
@@ -1159,7 +1173,9 @@ fn bench_m6_demo1_hermetic_3col() {
         return;
     };
     let trials = bench_trials();
-    let runsc_ver = runsc_version_string();
+    let Some(runsc_ver) = try_runsc_version_string("bench_m6_demo1_hermetic_3col") else {
+        return;
+    };
 
     let http_repo = build_apt_repo("hello-rvisor", "hello-rvisor", "RVISOR_M6_DEMO1_PKG_OK");
     let http_server = LocalRepoServer::start(host_ip, http_repo, None);
@@ -1254,7 +1270,9 @@ apt-get -o APT::Sandbox::User=root \
 fn bench_m6_demo1_real_internet_3col() {
     let Some(root) = ubuntu_root() else { return };
     let trials = bench_trials();
-    let runsc_ver = runsc_version_string();
+    let Some(runsc_ver) = try_runsc_version_string("bench_m6_demo1_real_internet_3col") else {
+        return;
+    };
 
     let guest_script = r#"set -euo pipefail
 apt-get -o APT::Sandbox::User=root \

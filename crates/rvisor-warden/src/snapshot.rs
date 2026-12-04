@@ -126,6 +126,10 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
     fn lineage(&self) -> SnapshotLineage;
 
     fn guest_cpu(&self) -> Option<GuestCpuFeatures>;
+
+    fn fatal_error(&self) -> Option<String>;
+
+    fn has_mounted_volumes(&self) -> bool;
 }
 
 /// Concrete platform-typed live snapshot state attached to a [`crate::runtime::RunningSandbox`].
@@ -454,7 +458,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     })
                     .map_err(|err| {
                         SnapshotError::InvalidArgument(format!(
-                            "live snapshot RVPT0002 capture failed: {err}"
+                            "live snapshot RVPT0003 capture failed: {err}"
                         ))
                     })?;
 
@@ -490,7 +494,6 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                         &fs_contexts,
                         &fd_table_refs,
                         &live_tgids,
-                        false,
                     )?
                 {
                     if let Some(root_blob) = image_root {
@@ -645,6 +648,15 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
 
     fn guest_cpu(&self) -> Option<GuestCpuFeatures> {
         self.guest_cpu
+    }
+
+    fn fatal_error(&self) -> Option<String> {
+        let kernel = self.kernel.upgrade()?;
+        kernel.fatal_error().map(|err| format!("{err:?}"))
+    }
+
+    fn has_mounted_volumes(&self) -> bool {
+        self.fs_guard.has_volumes()
     }
 }
 

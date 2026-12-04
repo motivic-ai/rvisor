@@ -126,13 +126,14 @@ fn make_base_worker_config(
         data_namespace_prefix: None,
         gpu_scrub_command: None,
         gpu_scrub_timeout_ms: 60_000,
-        gpu_every_job: false,
         gpu_broker_cgroup_parent: None,
         gpu_broker_uid: None,
         gpu_broker_gid: None,
         nvidia_driver_layer: None,
         net: None,
         vivid: None,
+        tls: None,
+        upgrade_handover_sock: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
@@ -203,6 +204,8 @@ fn accept_and_join_with_version(listener: &TcpListener, negotiated_version: u16)
 
 fn make_cold_boot_item(job_id: JobId, req_byte: u8, tenant_id: TenantId) -> SpawnItem {
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [req_byte; 16],
         job_id,
         attempt: Attempt(1),
@@ -795,6 +798,8 @@ fn bare_runtime_receives_no_data_flags() {
 
     let job_id = JobId::new(3, 30);
     let item = SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [0x33; 16],
         job_id,
         attempt: Attempt(1),

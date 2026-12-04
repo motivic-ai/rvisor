@@ -12,7 +12,7 @@ use rvisor_kernel_core::kind::{Dentry, FileContent, FileDescription, FsContext, 
 use rvisor_kernel_core::{HostError, host};
 use rvisor_kernel_mm::VmaOrigin;
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableSet};
-use rvisor_kernel_task::{Deadline, SignalFdNotifier, TaskTables, WaitTable};
+use rvisor_kernel_task::{Deadline, EpollWakeDrainer, TaskTables, WaitTable};
 
 use crate::abi::{
     Dirent, MAXSYMLINKS, MountFlags, O_ACCMODE, O_APPEND, O_DIRECT, O_NONBLOCK, O_RDONLY, O_WRONLY,
@@ -146,7 +146,7 @@ impl Vfs {
         let signalfds = SignalFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
         let ptys = PtyRegistry::new(Arc::clone(&tasks), Arc::clone(&epoll));
 
-        tasks.set_signalfd_notifier(Arc::downgrade(&signalfds) as Weak<dyn SignalFdNotifier>);
+        tasks.set_epoll_wake_drainer(Arc::downgrade(&epoll) as Weak<dyn EpollWakeDrainer>);
 
         let locks = FileLocks::new(Arc::clone(&tasks));
 
@@ -2754,19 +2754,19 @@ impl Vfs {
                     .then(|| fs.stat_inode(ctx.inode).ok())?
             });
             let (dev, ino) = st.map_or((0, 0), |s| (s.dev, s.ino));
+            let has_dentry = ctx.mount.is_valid() && ctx.dentry.is_valid();
+            let resolved_path = override_path.map(str::to_string).or_else(|| {
+                has_dentry
+                    .then(|| {
+                        self.mounts
+                            .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
+                    })
+                    .flatten()
+            });
 
             if ctx.kind == FileKind::MEMFD {
-                let path = override_path
-                    .map(str::to_string)
-                    .or_else(|| {
-                        (ctx.mount.is_valid() && ctx.dentry.is_valid())
-                            .then(|| {
-                                self.mounts
-                                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
-                            })
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| format!("/memfd:anon-{}", ctx.backend_id));
+                let path =
+                    resolved_path.unwrap_or_else(|| format!("/memfd:anon-{}", ctx.backend_id));
                 return Ok(Some(VmaOrigin::new(
                     path,
                     dev,
@@ -2777,51 +2777,32 @@ impl Vfs {
                 )));
             }
 
-            if ctx.kind == FileKind::CHAR_DEV && ctx.backend_id == CHAR_DEV_ZERO {
-                let path = override_path
-                    .map(str::to_string)
-                    .or_else(|| {
-                        (ctx.mount.is_valid() && ctx.dentry.is_valid())
-                            .then(|| {
-                                self.mounts
-                                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
-                            })
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| "/dev/zero".to_string());
-                if shared {
-                    return Ok(Some(VmaOrigin::new(
-                        path,
-                        dev,
-                        ino,
-                        Handle::INVALID,
-                        Handle::INVALID,
-                        true,
-                    )));
-                }
-                let deleted = ctx.fs.is_some_and(|fs| {
-                    let pin = thread.pin();
-                    fs.dentry_pin_word(&pin, ctx.dentry)
-                        .is_none_or(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
-                });
+            let is_dev_zero = ctx.kind == FileKind::CHAR_DEV && ctx.backend_id == CHAR_DEV_ZERO;
+            if is_dev_zero && shared {
+                let path = resolved_path.unwrap_or_else(|| "/dev/zero".to_string());
                 return Ok(Some(VmaOrigin::new(
-                    path, dev, ino, ctx.mount, ctx.dentry, deleted,
+                    path,
+                    dev,
+                    ino,
+                    Handle::INVALID,
+                    Handle::INVALID,
+                    true,
                 )));
             }
 
-            let path = override_path.map(str::to_string).or_else(|| {
-                (ctx.mount.is_valid() && ctx.dentry.is_valid())
-                    .then(|| {
-                        self.mounts
-                            .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
-                    })
-                    .flatten()
-            });
-            let Some(path) = path else {
-                return Ok(None);
+            let path = if is_dev_zero {
+                resolved_path.unwrap_or_else(|| "/dev/zero".to_string())
+            } else {
+                let Some(path) = resolved_path else {
+                    return Ok(None);
+                };
+                path
             };
-            let has_dentry = ctx.mount.is_valid() && ctx.dentry.is_valid();
-            let deleted = has_dentry
+
+            // Only track live `(mount, dentry)` when `override_path` was not used, so
+            // live path reconstruction on rename never clobbers an explicit `DeviceMapping::path`.
+            let track_dentry = has_dentry && override_path.is_none();
+            let deleted = track_dentry
                 && ctx.fs.is_some_and(|fs| {
                     let pin = thread.pin();
                     fs.dentry_pin_word(&pin, ctx.dentry)
@@ -2831,12 +2812,12 @@ impl Vfs {
                 path,
                 dev,
                 ino,
-                if has_dentry {
+                if track_dentry {
                     ctx.mount
                 } else {
                     Handle::INVALID
                 },
-                if has_dentry {
+                if track_dentry {
                     ctx.dentry
                 } else {
                     Handle::INVALID
@@ -3087,7 +3068,7 @@ impl Vfs {
                 .task_meta(thread, task)
                 .ok_or(Errno::ESRCH)?
                 .thread_group;
-            let id = self.signalfds.create(thread, task, tg, mask)?;
+            let id = self.signalfds.create(task, tg, mask);
             let mut open_flags = OpenFlags::RDWR;
             if (flags & SFD_NONBLOCK) != 0 {
                 open_flags |= OpenFlags::NONBLOCK;
@@ -3098,7 +3079,7 @@ impl Vfs {
             match self.create_anon_fd(thread, fd_table, FileKind::SIGNALFD, open_flags, id, 0) {
                 Ok(new_fd) => Ok(new_fd),
                 Err(e) => {
-                    self.signalfds.destroy(id, thread);
+                    self.signalfds.destroy(id);
                     Err(e)
                 }
             }

@@ -293,20 +293,52 @@ impl BlobSpiller {
 
     /// Decode a [`StoredValue`] written by [`Self::encode_wal_value`].
     pub fn decode_wal_value(&self, r: &mut BinReader<'_>) -> Result<StoredValue, DataError> {
+        let parsed = ParsedWalValue::decode(r)?;
+        self.materialize_wal_value(parsed)
+    }
+
+    /// Materialize a previously validated [`ParsedWalValue`] into a [`StoredValue`], spilling
+    /// inline payloads above `self.threshold` to the blob store.
+    #[inline]
+    pub fn materialize_wal_value(&self, val: ParsedWalValue<'_>) -> Result<StoredValue, DataError> {
+        match val {
+            ParsedWalValue::Inline(bytes) => self.store_slice(bytes),
+            ParsedWalValue::Spilled { blob_id, len } => Ok(StoredValue::Spilled { blob_id, len }),
+        }
+    }
+}
+
+/// Borrowed, syntax-validated representation of a WAL-encoded [`StoredValue`].
+///
+/// Decoded via [`ParsedWalValue::decode`] without touching the blob store so WAL decoders can
+/// validate the entire enclosing record (every field, tag, count, and trailing-bytes check)
+/// before spilling any inline value via [`BlobSpiller::materialize_wal_value`].
+#[derive(Clone, Copy, Debug)]
+pub enum ParsedWalValue<'a> {
+    Inline(&'a [u8]),
+    Spilled { blob_id: BlobId, len: u32 },
+}
+
+impl<'a> ParsedWalValue<'a> {
+    /// Parse and validate a WAL-encoded [`StoredValue`] without writing to any blob store.
+    #[inline]
+    pub fn decode(r: &mut BinReader<'a>) -> Result<Self, DataError> {
         match r.read_u8()? {
-            0 => {
-                let bytes = r.read_bytes_slice()?;
-                self.store_slice(bytes)
-            }
+            0 => Ok(Self::Inline(r.read_bytes_slice()?)),
             1 => {
                 let tag = BlobTag(r.read_u8()?);
-                tag.algorithm()?;
+                tag.algorithm().map_err(|err| {
+                    DataError::InvalidFrame(format!(
+                        "invalid WAL StoredValue blob tag {}: {err}",
+                        tag.0
+                    ))
+                })?;
                 let mut digest = [0u8; 32];
                 for b in &mut digest {
                     *b = r.read_u8()?;
                 }
                 let len = r.read_u32()?;
-                Ok(StoredValue::Spilled {
+                Ok(Self::Spilled {
                     blob_id: BlobId::new(tag, digest),
                     len,
                 })
@@ -343,6 +375,23 @@ pub fn parse_session_holder_id(holder_id: &str) -> Option<u64> {
     id_part.parse::<u64>().ok()
 }
 
+/// What fences a job's superseded placements, compared as `(incarnation, epoch)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobFence {
+    pub incarnation: u64,
+    pub epoch: u64,
+}
+
+impl std::fmt::Display for JobFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "incarnation {} placement_epoch {}",
+            self.incarnation, self.epoch
+        )
+    }
+}
+
 /// Active client session owning ephemeral objects and session-bound locks.
 #[derive(Clone, Debug)]
 pub struct SessionEntry {
@@ -351,9 +400,8 @@ pub struct SessionEntry {
     pub ttl_ms: u64,
     pub expires_at_ms: u64,
     pub ephemeral_objects: HashSet<u64, FastBuildHasher>,
-    /// Optional `(job_id, placement_epoch)` fencing binding for sessions opened via
-    /// `SessionOpenFenced`.
-    pub fencing: Option<(JobId, u64)>,
+    /// The job and fence of a session opened via `SessionOpenFenced`.
+    pub fencing: Option<(JobId, JobFence)>,
     /// Active session-bound locks held by this session: `(object_id, holder_id) -> fencing_token`.
     pub held_locks: HashMap<(u64, String), u64>,
 }
@@ -363,8 +411,14 @@ pub struct SessionEntry {
 #[derive(Debug)]
 pub struct SessionTable {
     next_session_id: u64,
+    /// Exclusive upper bound of session IDs durably covered by a committed
+    /// `WAL_CMD_SESSION_ID_FLOOR` record in this boot (local WAL only; `0` until reserved).
+    local_id_ceiling: u64,
     sessions: HashMap<u64, SessionEntry, FastBuildHasher>,
-    highest_placement_epoch: HashMap<JobId, u64, FastBuildHasher>,
+    highest_fence: HashMap<JobId, JobFence, FastBuildHasher>,
+    /// Local serving floor raised by a timed-out fence proposal whose commit outcome is unknown.
+    /// Never encoded in snapshots; cleared once a committed raise reaches it or on snapshot restore.
+    unconfirmed_fence: HashMap<JobId, JobFence, FastBuildHasher>,
     /// Session IDs explicitly revoked by a higher `placement_epoch` for the same `JobId`,
     /// bounded at [`MAX_REVOKED_SESSIONS`] via FIFO eviction in `revoked_sessions_order`.
     revoked_sessions: HashSet<u64, FastBuildHasher>,
@@ -381,8 +435,10 @@ impl SessionTable {
     pub fn new() -> Self {
         Self {
             next_session_id: 1,
+            local_id_ceiling: 0,
             sessions: HashMap::with_hasher(FastBuildHasher::new()),
-            highest_placement_epoch: HashMap::with_hasher(FastBuildHasher::new()),
+            highest_fence: HashMap::with_hasher(FastBuildHasher::new()),
+            unconfirmed_fence: HashMap::with_hasher(FastBuildHasher::new()),
             revoked_sessions: HashSet::with_hasher(FastBuildHasher::new()),
             revoked_sessions_order: VecDeque::new(),
         }
@@ -422,18 +478,18 @@ impl SessionTable {
         );
     }
 
-    /// Insert a session bound to `(job_id, placement_epoch)` and advance `highest_placement_epoch`.
+    /// Insert a session bound to `job_id` at `fence` and raise the job's fence to it.
     pub fn insert_fenced(
         &mut self,
         session_id: u64,
         ttl_ms: u64,
         expires_at_ms: u64,
         job_id: JobId,
-        placement_epoch: u64,
+        fence: JobFence,
     ) {
         self.next_session_id = self.next_session_id.max(session_id.saturating_add(1));
-        self.set_highest_placement_epoch(job_id, placement_epoch);
-        let label = format!("{job_id}:epoch:{placement_epoch}");
+        self.raise_fence(job_id, fence);
+        let label = format!("{job_id}:epoch:{}", fence.epoch);
         self.sessions.insert(
             session_id,
             SessionEntry {
@@ -442,43 +498,77 @@ impl SessionTable {
                 ttl_ms,
                 expires_at_ms,
                 ephemeral_objects: HashSet::with_hasher(FastBuildHasher::new()),
-                fencing: Some((job_id, placement_epoch)),
+                fencing: Some((job_id, fence)),
                 held_locks: HashMap::new(),
             },
         );
     }
 
     /// Set the fencing binding on an already-inserted session (used during snapshot restore).
-    pub fn set_session_fencing(&mut self, session_id: u64, job_id: JobId, placement_epoch: u64) {
+    pub fn set_session_fencing(&mut self, session_id: u64, job_id: JobId, fence: JobFence) {
         if let Some(entry) = self.sessions.get_mut(&session_id) {
-            entry.fencing = Some((job_id, placement_epoch));
+            entry.fencing = Some((job_id, fence));
         }
     }
 
-    /// Return the highest `placement_epoch` ever observed for `job_id`, if any.
-    pub fn highest_placement_epoch(&self, job_id: JobId) -> Option<u64> {
-        self.highest_placement_epoch.get(&job_id).copied()
+    /// The highest serving fence for `job_id`, including any unconfirmed local raise.
+    pub fn highest_fence(&self, job_id: JobId) -> Option<JobFence> {
+        match (
+            self.highest_fence.get(&job_id).copied(),
+            self.unconfirmed_fence.get(&job_id).copied(),
+        ) {
+            (Some(c), Some(u)) => Some(c.max(u)),
+            (Some(c), None) => Some(c),
+            (None, Some(u)) => Some(u),
+            (None, None) => None,
+        }
     }
 
-    /// Advance `highest_placement_epoch[job_id]` monotonically.
-    pub fn set_highest_placement_epoch(&mut self, job_id: JobId, epoch: u64) {
-        self.highest_placement_epoch
-            .entry(job_id)
-            .and_modify(|e| {
-                if epoch > *e {
-                    *e = epoch;
-                }
-            })
-            .or_insert(epoch);
+    /// The highest committed fence recorded for `job_id`, excluding unconfirmed local raises.
+    pub fn committed_fence(&self, job_id: JobId) -> Option<JobFence> {
+        self.highest_fence.get(&job_id).copied()
     }
 
-    /// All tracked `(job_id, highest_placement_epoch)` pairs sorted deterministically by `JobId`.
-    pub fn highest_placement_epochs(&self) -> Vec<(JobId, u64)> {
-        let mut out: Vec<(JobId, u64)> = self
-            .highest_placement_epoch
-            .iter()
-            .map(|(&j, &e)| (j, e))
-            .collect();
+    /// Raise `job_id`'s committed fence to `fence` if that is above it, clearing any unconfirmed
+    /// local floor at or below `fence`. Returns `true` when the fence moved.
+    pub fn raise_fence(&mut self, job_id: JobId, fence: JobFence) -> bool {
+        let serving_moved = self.highest_fence(job_id).is_none_or(|cur| fence > cur);
+        let committed_moved = match self.highest_fence.get_mut(&job_id) {
+            Some(cur) if fence > *cur => {
+                *cur = fence;
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.highest_fence.insert(job_id, fence);
+                true
+            }
+        };
+        if self
+            .unconfirmed_fence
+            .get(&job_id)
+            .is_some_and(|&u| fence >= u)
+        {
+            self.unconfirmed_fence.remove(&job_id);
+        }
+        serving_moved || committed_moved
+    }
+
+    /// Raise `job_id`'s local serving fence without marking it committed, after an ambiguous
+    /// fence-raise append error (`Timeout`). Returns `true` when the serving fence moved.
+    pub fn raise_fence_unconfirmed(&mut self, job_id: JobId, fence: JobFence) -> bool {
+        if self.highest_fence(job_id).is_none_or(|cur| fence > cur) {
+            self.unconfirmed_fence.insert(job_id, fence);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Every job's fence, sorted by `JobId`.
+    pub fn highest_fences(&self) -> Vec<(JobId, JobFence)> {
+        let mut out: Vec<(JobId, JobFence)> =
+            self.highest_fence.iter().map(|(&j, &e)| (j, e)).collect();
         out.sort_unstable_by_key(|(j, _)| (j.shard, j.sequence));
         out
     }
@@ -499,20 +589,31 @@ impl SessionTable {
         }
     }
 
-    /// Revoke all active sessions owned by `job_id` whose `placement_epoch < new_epoch`.
+    /// Ephemeral object IDs currently owned by sessions of `job_id` whose fence is below `new_fence`.
+    pub fn superseded_ephemeral_objects(&self, job_id: JobId, new_fence: JobFence) -> Vec<u64> {
+        let mut oids = Vec::new();
+        for entry in self.sessions.values() {
+            if matches!(entry.fencing, Some((j, fence)) if j == job_id && fence < new_fence) {
+                oids.extend(entry.ephemeral_objects.iter().copied());
+            }
+        }
+        oids
+    }
+
+    /// Revoke all active sessions owned by `job_id` whose fence is below `new_fence`.
     ///
     /// Returns `(ephemeral_object_ids, held_locks)` where each held lock is
     /// `(object_id, holder_id, fencing_token)`.
     pub fn revoke_superseded_sessions(
         &mut self,
         job_id: JobId,
-        new_epoch: u64,
+        new_fence: JobFence,
     ) -> (Vec<u64>, Vec<(u64, String, u64)>) {
         let mut to_revoke: Vec<u64> = self
             .sessions
             .iter()
             .filter_map(|(&sid, entry)| match entry.fencing {
-                Some((j, ep)) if j == job_id && ep < new_epoch => Some(sid),
+                Some((j, fence)) if j == job_id && fence < new_fence => Some(sid),
                 _ => None,
             })
             .collect();
@@ -544,12 +645,12 @@ impl SessionTable {
             .sessions
             .get(&session_id)
             .ok_or_else(|| DataError::NotFound(format!("session {session_id} not found")))?;
-        if let Some((job_id, epoch)) = entry.fencing
-            && let Some(&highest) = self.highest_placement_epoch.get(&job_id)
-            && epoch < highest
+        if let Some((job_id, fence)) = entry.fencing
+            && let Some(highest) = self.highest_fence(job_id)
+            && fence < highest
         {
             return Err(DataError::FencingTokenStale(format!(
-                "session {session_id} placement epoch {epoch} < active epoch {highest}"
+                "session {session_id} {fence} < active {highest}"
             )));
         }
         if entry.expires_at_ms <= now_ms {
@@ -613,6 +714,14 @@ impl SessionTable {
 
     pub fn raise_next_session_id(&mut self, next: u64) {
         self.next_session_id = self.next_session_id.max(next);
+    }
+
+    pub fn local_id_ceiling(&self) -> u64 {
+        self.local_id_ceiling
+    }
+
+    pub fn raise_local_id_ceiling(&mut self, ceiling: u64) {
+        self.local_id_ceiling = self.local_id_ceiling.max(ceiling);
     }
 
     /// All sessions in ascending ID order.
@@ -680,12 +789,20 @@ impl SessionTable {
         object_id: u64,
         holder_id: String,
         fencing_token: u64,
-    ) {
-        if let Some(entry) = self.sessions.get_mut(&session_id) {
-            entry
-                .held_locks
-                .insert((object_id, holder_id), fencing_token);
+    ) -> Result<(), DataError> {
+        if self.revoked_sessions.contains(&session_id) {
+            return Err(DataError::FencingTokenStale(format!(
+                "session {session_id} was revoked by a higher placement epoch"
+            )));
         }
+        let entry = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| DataError::NotFound(format!("session {session_id} not found")))?;
+        entry
+            .held_locks
+            .insert((object_id, holder_id), fencing_token);
+        Ok(())
     }
 
     /// Remove a session-bound lock record after full release.
@@ -730,8 +847,32 @@ mod tests {
     fn a_fenced_session_is_labelled_with_its_job_id_text_and_epoch() {
         let mut table = SessionTable::new();
         let (sid, ttl_ms, exp) = table.reserve(60_000, 1_000);
-        table.insert_fenced(sid, ttl_ms, exp, JobId::new(1, 7), 3);
+        table.insert_fenced(sid, ttl_ms, exp, JobId::new(1, 7), at_epoch(3));
         assert_eq!(table.sessions[&sid].label, "job-000g000000000007:epoch:3");
+    }
+
+    fn at_epoch(epoch: u64) -> JobFence {
+        JobFence {
+            incarnation: 1,
+            epoch,
+        }
+    }
+
+    #[test]
+    fn a_fence_rises_by_incarnation_first_and_never_falls() {
+        let mut table = SessionTable::new();
+        let job = JobId::new(1, 7);
+        assert!(table.raise_fence(job, at_epoch(9)));
+        assert!(!table.raise_fence(job, at_epoch(9)));
+        assert!(!table.raise_fence(job, at_epoch(8)));
+        let next = JobFence {
+            incarnation: 2,
+            epoch: 1,
+        };
+        assert!(table.raise_fence(job, next));
+        assert!(!table.raise_fence(job, at_epoch(10)));
+        assert_eq!(table.highest_fence(job), Some(next));
+        assert_eq!(table.highest_fence(JobId::new(1, 8)), None);
     }
 
     #[test]
@@ -746,8 +887,8 @@ mod tests {
         for i in 0..total {
             let epoch = (i as u64) + 1;
             let (sid, ttl_ms, exp) = table.reserve(60_000, now_ms);
-            table.insert_fenced(sid, ttl_ms, exp, job, epoch);
-            let _ = table.revoke_superseded_sessions(job, epoch + 1);
+            table.insert_fenced(sid, ttl_ms, exp, job, at_epoch(epoch));
+            let _ = table.revoke_superseded_sessions(job, at_epoch(epoch + 1));
             revoked_ids.push(sid);
         }
 

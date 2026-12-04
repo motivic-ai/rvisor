@@ -1088,6 +1088,7 @@ version = "0.1.0"
 dependencies = [
  "crc32c",
  "flate2",
+ "rotary-sha256",
  "rustix",
  "rustls",
  "rvisor-blob",
@@ -1122,6 +1123,7 @@ dependencies = [
  "rvisor-infra-svid",
  "rvisor-protocol",
  "rvisor-rpc",
+ "signal-hook",
  "socket2",
 ]
 
@@ -1202,6 +1204,7 @@ version = "0.1.0"
 dependencies = [
  "rvisor-infra-svid",
  "rvisor-protocol",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1239,6 +1242,7 @@ dependencies = [
  "rvisor-infra-svid",
  "rvisor-protocol",
  "sha2 0.11.2",
+ "signal-hook",
  "wasmtime",
 ]
 
@@ -1262,6 +1266,9 @@ dependencies = [
  "rvisor-blob",
  "rvisor-infra-log",
  "rvisor-infra-svid",
+ "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-table",
  "rvisor-lease",
  "rvisor-protocol",
  "rvisor-ring",
@@ -1612,6 +1619,7 @@ dependencies = [
  "rvisor-worker-data",
  "rvisor-worker-pager",
  "rvisor-worker-switch",
+ "signal-hook",
  "socket2",
 ]
 
@@ -1620,6 +1628,7 @@ name = "rvisor-worker-data"
 version = "0.1.0"
 dependencies = [
  "mio",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",

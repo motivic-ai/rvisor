@@ -22,6 +22,8 @@ pub mod ring;
 pub mod rpc;
 pub mod server;
 pub mod service;
+#[cfg(test)]
+mod test_support;
 pub mod tls;
 pub mod util;
 
@@ -30,20 +32,20 @@ pub use rvisor_lease::FencingToken;
 pub use rvisor_protocol::{JobId, PlacementEpoch, WireError};
 
 pub use auth::{
-    Caller, GrantRule, JobGrant, RESERVED_NAMESPACE_PREFIX, RESERVED_ROLE_RULES, ReservedAccess,
-    authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
+    Caller, FenceCell, GrantRule, JobGrant, RESERVED_NAMESPACE_PREFIX, RESERVED_ROLE_RULES,
+    ReservedAccess, authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
     can_read_reserved, grant_rule, is_read_opcode, is_reserved_namespace, role_name,
 };
 pub use catalog::{
-    BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredValue, parse_session_holder_id,
-    session_holder_id,
+    BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, JobFence, ObjectMeta, StoredValue,
+    parse_session_holder_id, session_holder_id,
 };
 pub use client::DataClient;
 pub use dict::{DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DictScanIndexStats, PreparedDictTxWrite};
 pub use error::{DataError, StatusCode};
 pub use log::{
-    CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD,
-    UnresolvedSync,
+    BatchEnqueueError, CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog,
+    MAX_WAL_RECORD_PAYLOAD, UnresolvedSync,
 };
 pub use proto::{
     BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq,
@@ -70,7 +72,7 @@ pub use server::{
 pub use service::{
     DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_RAFT_COMPACT_ENTRIES,
     DEFAULT_RAFT_COMPACT_TRAILING_ENTRIES, DataService, DataServiceConfig, DurableTiming,
-    FrozenDataSnapshot, ReaperCoverageReport,
+    FrozenDataSnapshot, GrantRefusals, ReaperCoverageReport,
 };
 pub use tls::{
     DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD, DEFAULT_SVID_RELOAD_INTERVAL_MS,

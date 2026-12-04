@@ -145,36 +145,9 @@ pub trait GuestMm: Send + Sync {
         _file_content: Handle<FileContent>,
         _file_offset: u64,
         _may_write: bool,
-    ) -> Result<u64, MmError> {
-        Err(MmError::Unsupported)
-    }
-
-    /// Like [`Self::mmap_file_abi`], attaching optional `/proc/<pid>/maps` [`VmaOrigin`].
-    #[allow(clippy::too_many_arguments)]
-    fn mmap_file_abi_with_origin(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot_bits: u32,
-        flags: u32,
-        file_content: Handle<FileContent>,
-        file_offset: u64,
-        may_write: bool,
         _origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
-        self.mmap_file_abi(
-            thread,
-            as_handle,
-            addr,
-            len,
-            prot_bits,
-            flags,
-            file_content,
-            file_offset,
-            may_write,
-        )
+        Err(MmError::Unsupported)
     }
 
     /// `MAP_SHARED` mapping of a host device descriptor (see [`MmManager::mmap_device`]).
@@ -189,27 +162,9 @@ pub trait GuestMm: Send + Sync {
         _flags: u32,
         _may_write: bool,
         _map: DeviceMapping,
-    ) -> Result<u64, MmError> {
-        Err(MmError::Unsupported)
-    }
-
-    /// Like [`Self::mmap_device_abi`], attaching optional `/proc/<pid>/maps` [`VmaOrigin`].
-    #[allow(clippy::too_many_arguments)]
-    fn mmap_device_abi_with_origin(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot_bits: u32,
-        flags: u32,
-        may_write: bool,
-        map: DeviceMapping,
         _origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
-        self.mmap_device_abi(
-            thread, as_handle, addr, len, prot_bits, flags, may_write, map,
-        )
+        Err(MmError::Unsupported)
     }
 
     /// Linux `madvise(2)` range operations (see [`MmManager::madvise`]).
@@ -487,8 +442,15 @@ impl<P: Platform> GuestMm for MmManager<P> {
         flags: u32,
         origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
-        MmManager::mmap_anonymous_abi_with_origin(
-            self, thread, as_handle, addr, len, prot_bits, flags, origin,
+        MmManager::mmap_anonymous_with_origin(
+            self,
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot_from_abi(prot_bits)?,
+            flags,
+            origin,
         )
     }
 
@@ -527,33 +489,6 @@ impl<P: Platform> GuestMm for MmManager<P> {
         file_content: Handle<FileContent>,
         file_offset: u64,
         may_write: bool,
-    ) -> Result<u64, MmError> {
-        self.mmap_file_abi_with_origin(
-            thread,
-            as_handle,
-            addr,
-            len,
-            prot_bits,
-            flags,
-            file_content,
-            file_offset,
-            may_write,
-            None,
-        )
-    }
-
-    #[inline]
-    fn mmap_file_abi_with_origin(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot_bits: u32,
-        flags: u32,
-        file_content: Handle<FileContent>,
-        file_offset: u64,
-        may_write: bool,
         origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError> {
         let extra = if may_write {
@@ -578,31 +513,6 @@ impl<P: Platform> GuestMm for MmManager<P> {
 
     #[inline]
     fn mmap_device_abi(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot_bits: u32,
-        flags: u32,
-        may_write: bool,
-        map: DeviceMapping,
-    ) -> Result<u64, MmError> {
-        MmManager::mmap_device(
-            self,
-            thread,
-            as_handle,
-            addr,
-            len,
-            prot_from_abi(prot_bits)?,
-            flags,
-            may_write,
-            map,
-        )
-    }
-
-    #[inline]
-    fn mmap_device_abi_with_origin(
         &self,
         thread: &RegisteredThread,
         as_handle: Handle<AddressSpace>,

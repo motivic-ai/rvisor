@@ -13,8 +13,9 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,15 +23,30 @@ use rvisor_infra_scheduler::{SchedulerConfig, SchedulerServer};
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, BlobClass, BlobId, BlobTag, CreateFlags, CreateMode, ExitReason,
     ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch, HostProbe, JobCreateRequest,
-    JobId, JobKind, JobRuntime, JobTier, JoinRequest, PreemptionOutcome, RECORD_VERSION,
-    ReadyOutcome, SpawnAdmitReply, SpawnItem, SpawnReadyEvent, TerminateResponse, TerminateStatus,
-    WorkerMessage,
+    JobId, JobKind, JobRuntime, JobTier, JoinRequest, LeaseRenewRequest, PreemptionOutcome,
+    RECORD_VERSION, ReadyOutcome, SpawnAdmitReply, SpawnItem, SpawnReadyEvent, TerminateResponse,
+    TerminateStatus, WorkerMessage,
 };
 
 const EXITS: usize = 2_000;
 const TRIALS: usize = 6;
-/// After the last ready event is sent, for the session thread to have handled them all.
-const SETTLE: Duration = Duration::from_secs(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: String) -> Self {
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Arm {
@@ -104,18 +120,19 @@ fn create(tag: u64) -> JobCreateRequest {
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
         origin_request_id: [0; 16],
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
     }
 }
 
 /// How long the burst took to be acknowledged, and the WAL syncs the log made meanwhile.
 fn run(arm: Arm, trial: usize, serial: bool) -> (Duration, u64) {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = TempDir::new(format!(
         "rvisor-bench-exit-drain-{}-{trial}-{serial}-{}",
         std::process::id(),
         arm as u8
     ));
-    fs::create_dir_all(&dir).unwrap();
-    let sched = SchedulerServer::start(SchedulerConfig::embedded("127.0.0.1:0", dir.clone()))
+    let sched = SchedulerServer::start(SchedulerConfig::embedded("127.0.0.1:0", dir.0.clone()))
         .expect("start scheduler");
     sched.set_serial_exits(serial);
     let log = sched.shared_log().expect("embedded log").clone();
@@ -159,6 +176,41 @@ fn run(arm: Arm, trial: usize, serial: bool) -> (Duration, u64) {
     let writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
     let placed: Arc<Mutex<Vec<SpawnItem>>> = Arc::default();
     let acked = Arc::new(AtomicUsize::new(0));
+    let stop_renew = Arc::new((Mutex::new(false), Condvar::new()));
+    let renew_failed = Arc::new(AtomicBool::new(false));
+
+    let renewer = {
+        let writer = Arc::clone(&writer);
+        let stop_renew = Arc::clone(&stop_renew);
+        let renew_failed = Arc::clone(&renew_failed);
+        let interval = Duration::from_millis((joined.lease_duration_ms / 3).max(250));
+        let worker_id = joined.worker_id;
+        let lease_term = joined.lease_term;
+        thread::spawn(move || {
+            let (lock, cv) = &*stop_renew;
+            let mut corr = 1u64 << 60;
+            let mut stopped = lock.lock().unwrap();
+            while !*stopped {
+                let (guard, _) = cv.wait_timeout(stopped, interval).unwrap();
+                stopped = guard;
+                if *stopped {
+                    break;
+                }
+                let renew = WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
+                    worker_id,
+                    current_lease_term: lease_term,
+                    draining: false,
+                    drain_until_ms: 0,
+                });
+                let bytes = renew.encode_frame(corr).expect("encode renew");
+                corr += 1;
+                if writer.lock().unwrap().write_all(&bytes).is_err() {
+                    renew_failed.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        })
+    };
 
     let reader = {
         let (writer, placed, acked) =
@@ -206,10 +258,26 @@ fn run(arm: Arm, trial: usize, serial: bool) -> (Duration, u64) {
         assert!(Instant::now() < deadline, "the jobs were not all placed");
         thread::sleep(Duration::from_millis(1));
     }
-    thread::sleep(SETTLE);
+    let placed_snapshot = placed.lock().unwrap().clone();
+    for item in &placed_snapshot {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        assert!(
+            remaining > 0,
+            "timed out waiting for job {:?} readiness barrier",
+            item.job_id
+        );
+        let status = log.wait_ready(item.job_id, remaining);
+        assert!(
+            status.ready,
+            "job {:?} did not reach ready before exit burst: {status:?}",
+            item.job_id
+        );
+    }
 
     let mut burst = Vec::new();
-    for (corr, item) in (1u64..).zip(placed.lock().unwrap().iter()) {
+    for (corr, item) in (1u64..).zip(placed_snapshot.iter()) {
         if arm == Arm::RepliesBetween {
             let reply = TerminateResponse {
                 job_id: item.job_id,
@@ -252,10 +320,20 @@ fn run(arm: Arm, trial: usize, serial: bool) -> (Duration, u64) {
     }
     let took = start.elapsed();
     let syncs = log.wal_sync_count() - syncs;
+    {
+        let (lock, cv) = &*stop_renew;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    renewer.join().unwrap();
     let _ = writer.lock().unwrap().shutdown(Shutdown::Both);
+    assert!(
+        !renew_failed.load(Ordering::Relaxed),
+        "lease renewer write failed before shutdown"
+    );
     reader.join().unwrap();
     drop(sched);
-    let _ = fs::remove_dir_all(&dir);
+    drop(dir);
     (took, syncs)
 }
 

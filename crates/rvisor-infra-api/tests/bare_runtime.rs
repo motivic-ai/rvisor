@@ -2,12 +2,18 @@
 
 //! `runtime: bare` on the create route: admin key only, fail closed for everyone else.
 
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hash_index};
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
+    ApiBackend, ApiConfig, ApiServer, SpecStore, TenantQuotaMode, TenantRecord, TenantRegistry,
+    format_blob_id_hex,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
 use rvisor_protocol::{
@@ -472,7 +478,6 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
     for (field, value) in [
         ("spec", digest.as_str()),
         ("spec_digest", &digest),
-        ("image", r#""missing""#),
         ("image_digest", &digest),
         ("argv", "[]"),
         ("env", "{}"),
@@ -482,7 +487,7 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
             field,
             value,
             &format!(
-                "runtime `vivid` boots the worker's configured image in this slice and does not take `{field}`"
+                "runtime `vivid` selects its root only with `image` in this slice and does not take `{field}`"
             ),
         );
     }
@@ -862,4 +867,192 @@ fn vivid_aliases_and_ingress_refused_for_tenant_and_admin() {
             );
         }
     }
+}
+
+struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-api-vivid-img-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn vivid_image_admission_composes_spec_and_enforces_dedup_and_store_presence() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let (no_store_api, no_store_tenant) = start(&log, true);
+    let (status, body) = post_json(
+        no_store_api.local_addr(),
+        no_store_tenant.as_deref(),
+        r#"{"runtime":"vivid","image":"img-a"}"#,
+    );
+    assert_eq!(status, 501, "{body}");
+    assert!(body.contains("inline_spec_unavailable"), "{body}");
+    let (status, body) = post_json(
+        no_store_api.local_addr(),
+        no_store_tenant.as_deref(),
+        r#"{"runtime":"vivid"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+
+    let tmp = TestTempDir::new("admission");
+    let store = Arc::new(LocalDirStore::open(&tmp.0).expect("open blob store"));
+    let img_a_bytes = b"vivid-image-a";
+    let img_b_bytes = b"vivid-image-b";
+    let img_a = hash_index(img_a_bytes);
+    let img_b = hash_index(img_b_bytes);
+    store.put(&img_a, img_a_bytes).expect("put img_a");
+    store.put(&img_b, img_b_bytes).expect("put img_b");
+    let expected_spec_a = ColdBootSpec {
+        image: img_a,
+        argv: Vec::new(),
+        env: Vec::new(),
+        tty: false,
+        options: Default::default(),
+    };
+    let expected_spec_a_id = hash_index(&expected_spec_a.encode().unwrap());
+
+    let spec_store = SpecStore::new(store.clone())
+        .with_image_alias("img-a", img_a)
+        .unwrap()
+        .with_image_alias("img-b", img_b)
+        .unwrap();
+
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let reg = TenantRegistry::new();
+    reg.create_tenant(TenantRecord::new(1, "tenant-a", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let tenant_key = reg.issue_api_key(1, "default").unwrap().plaintext_key;
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_api_key(Some("fleet-admin".into()))
+        .with_tenants(reg)
+        .with_spec_store(spec_store),
+    )
+    .unwrap();
+    let addr = api.local_addr();
+
+    // JSON create with named image composes and stores ColdBootSpec.
+    let req_img =
+        r#"{"runtime":"vivid","image":"img-a","request_id":"aa0102030405060708090a0b0c0d0e0f"}"#;
+    let (status, body) = post_json(addr, Some(&tenant_key), req_img);
+    assert_eq!(status, 201, "{body}");
+    let id_json = job_id_of(&body);
+    let rec = log.query_job(id_json).create_request.unwrap();
+    assert_eq!(rec.runtime, JobRuntime::Vivid);
+    assert_eq!(rec.spec_digest, expected_spec_a_id.digest);
+    assert_eq!(
+        store.get_cold_boot_spec(&expected_spec_a_id).unwrap(),
+        expected_spec_a
+    );
+
+    // Idempotent retry with the same image succeeds (200) and returns the same job.
+    let (status, body) = post_json(addr, Some(&tenant_key), req_img);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(job_id_of(&body), id_json);
+
+    // Retry with a different image or with zero-spec conflicts (409).
+    let (status, body) = post_json(
+        addr,
+        Some(&tenant_key),
+        r#"{"runtime":"vivid","image":"img-b","request_id":"aa0102030405060708090a0b0c0d0e0f"}"#,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("request_id_conflict"), "{body}");
+    let (status, body) = post_json(
+        addr,
+        Some(&tenant_key),
+        r#"{"runtime":"vivid","request_id":"aa0102030405060708090a0b0c0d0e0f"}"#,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("request_id_conflict"), "{body}");
+
+    // Zero-spec create followed by named-image retry with the same request_id conflicts (409).
+    let (status, body) = post_json(
+        addr,
+        Some(&tenant_key),
+        r#"{"runtime":"vivid","image":null,"request_id":"bb0102030405060708090a0b0c0d0e0f"}"#,
+    );
+    assert_eq!(status, 201, "{body}");
+    let id_zero = job_id_of(&body);
+    assert_eq!(
+        log.query_job(id_zero).create_request.unwrap().spec_digest,
+        [0u8; 32]
+    );
+    let (status, body) = post_json(
+        addr,
+        Some(&tenant_key),
+        r#"{"runtime":"vivid","image":"img-a","request_id":"bb0102030405060708090a0b0c0d0e0f"}"#,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("request_id_conflict"), "{body}");
+
+    // Text/KV form also resolves `image` and records the exact same ColdBootSpec digest.
+    let (status, body) = post(
+        addr,
+        Some(&tenant_key),
+        "text/plain",
+        "runtime=vivid\nimage=img-a\n",
+    );
+    assert_eq!(status, 201, "{body}");
+    let id_kv: JobId = body
+        .lines()
+        .find_map(|line| line.strip_prefix("job_id="))
+        .unwrap_or_else(|| panic!("job_id line in text body: {body}"))
+        .parse()
+        .expect("job id text");
+    assert_eq!(
+        log.query_job(id_kv).create_request.unwrap().spec_digest,
+        expected_spec_a_id.digest
+    );
+
+    // Unknown image alias, empty KV image, and non-string JSON image are refused (400).
+    let (status, body) = post_json(
+        addr,
+        Some(&tenant_key),
+        r#"{"runtime":"vivid","image":"missing"}"#,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("unknown_image"), "{body}");
+    let (status, body) = post(
+        addr,
+        Some(&tenant_key),
+        "text/plain",
+        "runtime=vivid\nimage=\n",
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("unknown_image"), "{body}");
+    let (status, body) = post_json(addr, Some(&tenant_key), r#"{"runtime":"vivid","image":42}"#);
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid_request"), "{body}");
+
+    // Raw 66-hex blob id is refused for a tenant key and accepted for the admin key.
+    let raw_hex = format_blob_id_hex(&img_a);
+    let raw_body = format!(r#"{{"runtime":"vivid","image":"{raw_hex}"}}"#);
+    let (status, body) = post_json(addr, Some(&tenant_key), &raw_body);
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid_request"), "{body}");
+    let (status, body) = post_json(addr, Some("fleet-admin"), &raw_body);
+    assert_eq!(status, 201, "{body}");
+    let id_admin = job_id_of(&body);
+    assert_eq!(
+        log.query_job(id_admin).create_request.unwrap().spec_digest,
+        expected_spec_a_id.digest
+    );
 }

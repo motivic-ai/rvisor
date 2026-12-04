@@ -51,6 +51,7 @@ from .types import (
     FrontendSandboxResponse,
     FrontendSandboxesResponse,
     FrontendWorkersResponse,
+    FunctionAdmission,
     FunctionPool,
     FunctionPoolList,
     FunctionQueueSample,
@@ -462,11 +463,11 @@ class Client(WorkflowsMixin):
         # the guest could not start the command.
         if code == "exec_failed" and resp.status == 422:
             raise ExecFailedError(resp.status, message, code=code, body=raw_text)
+        raw_retry_after = resp.header("retry-after")
+        retry_after_s = _parse_ascii_uint(
+            raw_retry_after.strip() if raw_retry_after is not None else None
+        )
         if code == "exec_busy":
-            raw_retry_after = resp.header("retry-after")
-            retry_after_s = _parse_ascii_uint(
-                raw_retry_after.strip() if raw_retry_after is not None else None
-            )
             raise ExecBusyError(
                 resp.status,
                 message,
@@ -490,7 +491,7 @@ class Client(WorkflowsMixin):
             raise ExecLimitError(resp.status, message, code=code, body=raw_text)
         if resp.status == 501:
             raise UnsupportedOperationError(resp.status, message, code=code, body=raw_text)
-        raise ApiError(resp.status, message, code=code, body=raw_text)
+        raise ApiError(resp.status, message, code=code, body=raw_text, retry_after_s=retry_after_s)
 
     def health(self) -> HealthStatus:
         """Call `GET /healthz` (an RVRP `PING` when the client has no HTTP endpoint)."""
@@ -1733,6 +1734,8 @@ class Client(WorkflowsMixin):
         *,
         image: str | None = None,
         spec_digest: str | None = None,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
         tenant_id: int | None = None,
         shape_class: int | None = None,
         cpu_millis: int | None = None,
@@ -1749,7 +1752,12 @@ class Client(WorkflowsMixin):
         stale_after_ms: int | None = None,
         queue_age_target_ms: int | None = None,
     ) -> FunctionPool:
-        """Create a tenant-scoped function pool (`POST /v1/functions`)."""
+        """Create a tenant-scoped function pool (`POST /v1/functions`).
+
+        With `argv` (and optionally `env`, a mapping of names to values) the API composes the
+        replica's cold-boot spec from `image` and records its digest; `spec_digest` names a
+        stored spec.
+        """
         validated_name = validate_function_name(name)
         qid = self._validate_u64(queue_object_id, "queue_object_id", non_zero=True)
         if image is None and spec_digest is None:
@@ -1758,6 +1766,7 @@ class Client(WorkflowsMixin):
         payload: dict[str, Any] = {
             "name": validated_name,
             "queue_object_id": qid,
+            **self._inline_function_spec(image, spec_digest, argv, env),
         }
         if image is not None:
             payload["image"] = self._validate_non_empty_no_ctrl(image, "image")
@@ -1830,6 +1839,22 @@ class Client(WorkflowsMixin):
         return self._require_public_function_pool(FunctionPool.from_dict(parsed))
 
     @staticmethod
+    def _inline_function_spec(image: Any, spec_digest: Any, argv: Any, env: Any) -> dict[str, Any]:
+        """`argv` and `env` of a function create or update, checked as the API checks them."""
+        if argv is None and env is None:
+            return {}
+        if not isinstance(image, str) or isinstance(spec_digest, str):
+            raise ValueError("`argv` and `env` go with `image` and without `spec_digest`")
+        if argv is None or isinstance(argv, (str, bytes)) or not argv or not all(isinstance(a, str) for a in argv):
+            raise ValueError("`argv` must be the command the replica runs, as a sequence of strings")
+        out: dict[str, Any] = {"argv": list(argv)}
+        if env is not None:
+            if not isinstance(env, Mapping) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+                raise ValueError("`env` must map names to string values")
+            out["env"] = dict(env)
+        return out
+
+    @staticmethod
     def _require_public_function_pool(pool: FunctionPool) -> FunctionPool:
         if pool.next_revision is None or pool.revisions is None:
             raise ValueError("public function pool response missing 'next_revision' or 'revisions'")
@@ -1892,6 +1917,8 @@ class Client(WorkflowsMixin):
         *,
         image: str | None = _UNSET,
         spec_digest: str | None = _UNSET,
+        argv: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
         queue_object_id: int | None = None,
         expected_revision: int | None = None,
         shape_class: int | None = None,
@@ -1918,7 +1945,9 @@ class Client(WorkflowsMixin):
         seg = validate_path_segment(name, "name")
         path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id, allow_zero=True)
 
-        payload: dict[str, Any] = {}
+        payload: dict[str, Any] = self._inline_function_spec(
+            None if image is _UNSET else image, None if spec_digest is _UNSET else spec_digest, argv, env
+        )
         if image is not _UNSET:
             payload["image"] = (
                 None if image is None else self._validate_non_empty_no_ctrl(image, "image")
@@ -1997,6 +2026,22 @@ class Client(WorkflowsMixin):
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from PATCH /v1/functions/<name>")
         return self._require_public_function_pool(FunctionPool.from_dict(parsed))
+
+    def admit_function(self, name: str, *, count: int = 1, tenant_id: int | None = None) -> FunctionAdmission:
+        """Ask to send `count` calls to a function (`POST /v1/functions/<name>/admissions`).
+
+        The answer names the revision and the queue to push to. With no replica ready or
+        starting, the API starts the first one. `429 queue_full` and
+        `503 replica_spawn_exhausted` are raised as `ApiError` with `retry_after_s`.
+        """
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}/admissions", tenant_id, allow_zero=True)
+        payload = {"count": self._validate_u32(count, "count", non_zero=True)}
+        resp = self._request("POST", path, json_body=payload, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/functions/<name>/admissions")
+        return FunctionAdmission.from_dict(parsed)
 
     def rollback_function(
         self,

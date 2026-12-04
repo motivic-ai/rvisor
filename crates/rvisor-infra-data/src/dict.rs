@@ -14,6 +14,7 @@ use crate::proto::{
     BinReader, BinWriter, Consistency, DictCasResp, DictDeltaEntry, DictKeysResp, DictTxWrite,
     MAX_DATA_FRAME_LEN, MAX_DICT_SCAN_LIMIT, MAX_DICT_SCAN_PREVIEW_BYTES,
 };
+use crate::service::MutationCheck;
 use crate::util::FastBuildHasher;
 
 /// Default idle period before a dictionary drops its derived ordered `DictScan` key index (60 s).
@@ -756,11 +757,21 @@ impl DictObject {
 
     /// Batched `DictPut`. Returns `(new_version, written_count)`.
     pub fn put_batch(&self, pairs: Vec<(Vec<u8>, StoredValue)>, now_ms: u64) -> (u64, u32) {
+        self.put_batch_checked(MutationCheck::default(), pairs, now_ms)
+            .expect("unrestricted mutation")
+    }
+
+    pub(crate) fn put_batch_checked(
+        &self,
+        check: MutationCheck<'_>,
+        pairs: Vec<(Vec<u8>, StoredValue)>,
+        now_ms: u64,
+    ) -> Result<(u64, u32), DataError> {
         #[cfg(test)]
         let _unwind = crate::service::parked_export::AfterDictUnlock;
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
         if pairs.is_empty() {
-            return (g.version, 0);
+            return Ok((g.version, 0));
         }
         let ver = g.bump_version();
         let hlc = g.next_hlc(now_ms);
@@ -772,14 +783,24 @@ impl DictObject {
                 panic!("injected fault after first dict key");
             }
         }
-        (ver, written)
+        Ok((ver, written))
     }
 
     /// Batched `DictDelete`. Returns `(deleted_count, version)`.
     pub fn delete_batch(&self, keys: &[Vec<u8>], now_ms: u64) -> (u32, u64) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.delete_batch_checked(MutationCheck::default(), keys, now_ms)
+            .expect("unrestricted mutation")
+    }
+
+    pub(crate) fn delete_batch_checked(
+        &self,
+        check: MutationCheck<'_>,
+        keys: &[Vec<u8>],
+        now_ms: u64,
+    ) -> Result<(u32, u64), DataError> {
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
         if keys.is_empty() {
-            return (0, g.version);
+            return Ok((0, g.version));
         }
         let ver = g.bump_version();
         let hlc = g.next_hlc(now_ms);
@@ -789,7 +810,7 @@ impl DictObject {
                 deleted += 1;
             }
         }
-        (deleted, ver)
+        Ok((deleted, ver))
     }
 
     /// Validate a `DictCas` precondition WITHOUT mutating the dictionary (caller holds
@@ -871,14 +892,39 @@ impl DictObject {
         now_ms: u64,
         spiller: &BlobSpiller,
     ) -> Result<DictCasResp, DataError> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let (cur_bytes, cur_ver) = match g.store.map().get(&key) {
-            Some(entry) if entry.value.is_some() => {
-                let bytes = spiller.resolve_to_vec(entry.value.as_ref().unwrap())?;
-                (Some(bytes), entry.version)
-            }
-            _ => (None, 0),
-        };
+        self.cas_with_stored_checked(
+            MutationCheck::default(),
+            key,
+            expected,
+            stored_new,
+            new_value,
+            now_ms,
+            spiller,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cas_with_stored_checked(
+        &self,
+        check: MutationCheck<'_>,
+        key: Vec<u8>,
+        expected: Option<&[u8]>,
+        stored_new: Option<StoredValue>,
+        new_value: Option<Vec<u8>>,
+        now_ms: u64,
+        spiller: &BlobSpiller,
+    ) -> Result<DictCasResp, DataError> {
+        let (mut g, cur_bytes, cur_ver) = check.locked(|| {
+            let g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let (cur_bytes, cur_ver) = match g.store.map().get(&key) {
+                Some(entry) if entry.value.is_some() => {
+                    let bytes = spiller.resolve_to_vec(entry.value.as_ref().unwrap())?;
+                    (Some(bytes), entry.version)
+                }
+                _ => (None, 0),
+            };
+            Ok::<_, DataError>((g, cur_bytes, cur_ver))
+        })??;
 
         let matches = match (cur_bytes.as_deref(), expected) {
             (None, None) => true,
@@ -953,7 +999,17 @@ impl DictObject {
         prepared: Vec<PreparedDictTxWrite>,
         now_ms: u64,
     ) -> Result<u64, DataError> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.tx_prepared_checked(MutationCheck::default(), read_checks, prepared, now_ms)
+    }
+
+    pub(crate) fn tx_prepared_checked(
+        &self,
+        check: MutationCheck<'_>,
+        read_checks: &[(Vec<u8>, u64)],
+        prepared: Vec<PreparedDictTxWrite>,
+        now_ms: u64,
+    ) -> Result<u64, DataError> {
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
         for (key, expected_ver) in read_checks {
             let actual_ver = g
                 .store
@@ -1298,11 +1354,20 @@ impl DictObject {
 
     /// Clear all live keys (recording tombstones in `Regional` mode so deletes converge).
     pub fn clear(&self, now_ms: u64) -> (u64, u64) {
+        self.clear_checked(MutationCheck::default(), now_ms)
+            .expect("unrestricted mutation")
+    }
+
+    pub(crate) fn clear_checked(
+        &self,
+        check: MutationCheck<'_>,
+        now_ms: u64,
+    ) -> Result<(u64, u64), DataError> {
         let (cleared, ver, old_index) = {
-            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
             let cleared = g.store.live_len();
             if cleared == 0 {
-                return (0, g.version);
+                return Ok((0, g.version));
             }
             let ver = g.bump_version();
             let hlc = g.next_hlc(now_ms);
@@ -1321,7 +1386,7 @@ impl DictObject {
             (cleared, ver, old_index)
         };
         drop(old_index);
-        (cleared, ver)
+        Ok((cleared, ver))
     }
 
     /// Update local cached state for a remote-homed `Global` dict after a forwarded read/write.

@@ -688,6 +688,18 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                             job_id: entry.job_id,
                             tenant_id: entry.create_request.tenant_id,
                             runtime: entry.create_request.runtime,
+                            tier: entry
+                                .create_request
+                                .flags
+                                .tier()
+                                .unwrap_or(rvisor_protocol::JobTier::OnDemand),
+                            preemption_outcome: entry
+                                .create_request
+                                .flags
+                                .preemption_outcome()
+                                .unwrap_or(rvisor_protocol::PreemptionOutcome::Move),
+                            cpu_millis: entry.create_request.cpu_millis,
+                            memory_mib: entry.create_request.memory_mib,
                             state: entry.state,
                             worker_id,
                             attempt,
@@ -990,6 +1002,8 @@ fn make_placement_req(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> BatchPlace
     let mut request_id = [0u8; 16];
     request_id[0..8].copy_from_slice(&seq.to_le_bytes());
     let req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -1028,6 +1042,8 @@ fn find_request_id_for_shard(
         rid[0..8].copy_from_slice(&tenant_id.to_le_bytes());
         rid[8..16].copy_from_slice(&nonce.to_le_bytes());
         let probe_req = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag(0),
             kind: JobKind::Sandbox,

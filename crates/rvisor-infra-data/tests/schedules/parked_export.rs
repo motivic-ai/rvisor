@@ -597,7 +597,64 @@ fn snapshot_after_the_last_parked_put_can_pass_a_waiting_put() {
 
 #[test]
 fn recovering_peer_gets_a_key_committed_during_the_steady_send() {
-    let (steady, steady_id) = peer();
+    struct PauseNextAppend {
+        inner: LocalWalDataLog,
+        hook: Mutex<Option<Hook>>,
+    }
+    impl DataLog for PauseNextAppend {
+        fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.inner.append(payload)
+        }
+        fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+            self.inner.append_batch(payloads)
+        }
+        fn replay_from(&self, from_index: u64) -> Result<Vec<crate::DataLogEntry>, DataError> {
+            self.inner.replay_from(from_index)
+        }
+        fn leader_term(&self) -> LeaderTerm {
+            self.inner.leader_term()
+        }
+        fn advance_leader_term(&self, min_term: LeaderTerm) -> Result<LeaderTerm, DataError> {
+            self.inner.advance_leader_term(min_term)
+        }
+        fn last_index(&self) -> u64 {
+            self.inner.last_index()
+        }
+        fn compact_up_to(&self, index: u64) -> Result<(), DataError> {
+            self.inner.compact_up_to(index)
+        }
+        fn flush(&self) -> Result<(), DataError> {
+            self.inner.flush()
+        }
+        fn is_replicated(&self) -> bool {
+            self.inner.is_replicated()
+        }
+        fn is_leader(&self) -> bool {
+            self.inner.is_leader()
+        }
+    }
+
+    let steady_log = Arc::new(PauseNextAppend {
+        inner: LocalWalDataLog::in_memory(),
+        hook: Mutex::new(None),
+    });
+    let steady_svc = DataService::open(
+        DataServiceConfig {
+            region_name: "away".into(),
+            region_id: 2,
+            ..Default::default()
+        },
+        steady_log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(1000)),
+    )
+    .unwrap();
+    let (steady, mut steady_client) = serve_without_reaper(steady_svc);
+    let steady_id = steady_client.create_or_open(&dict_req()).unwrap().object_id;
     let (recovering, recovering_id) = peer();
     let mut cfg = source_config(&steady.bound_addr().to_string());
     cfg.remote_regions
@@ -615,28 +672,17 @@ fn recovering_peer_gets_a_key_committed_during_the_steady_send() {
     client.dict_put(id, &[("seed", "S")], true).unwrap();
     let service = source.service();
     service.set_remote_region_health("recovering", RegionHealth::Recovering);
-    // The incoming merge holds a reference to the steady peer's entry while waiting for its gate.
-    let entry = steady.service().lookup_object_unchecked(steady_id).unwrap();
-    let gate = entry.durable_gate.lock().unwrap();
-    let idle_refs = Arc::strong_count(&entry);
+    // Pause the incoming merge while it commits on the steady peer.
+    let (hook, at_peer, release) = pause();
+    *steady_log.hook.lock().unwrap() = Some(hook);
     let sync = thread::spawn({
         let service = service.clone();
         move || service.sync_cross_region_once()
     });
-    let until = Instant::now() + WAIT;
-    let at_peer = loop {
-        if Arc::strong_count(&entry) > idle_refs {
-            break true;
-        }
-        if Instant::now() >= until {
-            break false;
-        }
-        thread::sleep(Duration::from_millis(1));
-    };
+    at_peer.recv_timeout(WAIT).unwrap();
     let put = client.dict_put(id, &[("later", "value")], true);
-    drop(gate);
+    release.send(()).unwrap();
     let sent = sync.join().unwrap();
-    assert!(at_peer);
     put.unwrap();
     assert_eq!(sent, 2);
     assert_eq!(keys(steady.service(), steady_id), [b"seed"]);

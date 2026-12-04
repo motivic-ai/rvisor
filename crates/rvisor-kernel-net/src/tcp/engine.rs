@@ -31,6 +31,7 @@ use crate::tcp::columns::{
 use crate::tcp::flow_map::CacheAligned;
 use crate::tcp::shard::{
     LossEvent, RecoveryStats, SegmentOutcome, ShardSnapshot, TcpConfig, TcpProcEntry, TcpShard,
+    addrs_overlap,
 };
 use crate::tcp::syn_cookie::SynCookieSecret;
 use crate::wire::ip::{IpAddrBytes, flow_hash_from_tuple};
@@ -144,6 +145,8 @@ pub struct ControlSocketState {
     pub sandbox_epoch: u64,
     /// Once `connect()` succeeds in placing the socket into its flow-hash shard, redirects here.
     pub promoted: Option<ConnHandle>,
+    /// VFS socket inode (`FileDescription` handle) exposed in `/proc/net/tcp{,6}` (`0` = unset).
+    pub inode: u64,
 }
 
 impl ControlSocketState {
@@ -332,13 +335,17 @@ impl ControlTable {
         }
     }
 
-    fn alloc_ephemeral_port(&mut self, ip: &IpAddrBytes) -> Result<u16, Errno> {
+    fn alloc_ephemeral_port(
+        &mut self,
+        ip: &IpAddrBytes,
+        shard_ports: &[(IpAddrBytes, u16)],
+    ) -> Result<u16, Errno> {
         let (lo, hi) = self.port_range;
         let span = (hi.saturating_sub(lo) as usize) + 1;
         for _ in 0..span {
             let candidate = self.ephemeral_cursor;
             self.ephemeral_cursor = if candidate >= hi { lo } else { candidate + 1 };
-            let in_use = self.is_port_bound_any_addr(ip.version, ip, candidate);
+            let in_use = self.is_port_bound_any_addr(ip.version, ip, candidate, shard_ports);
             if !in_use {
                 return Ok(candidate);
             }
@@ -346,9 +353,23 @@ impl ControlTable {
         Err(net_errno::EADDRNOTAVAIL)
     }
 
-    fn is_port_bound_any_addr(&self, ip_version: u8, ip: &IpAddrBytes, port: u16) -> bool {
-        for &(ver, addr, p) in self.bound_ports.keys() {
+    fn is_port_bound_any_addr(
+        &self,
+        ip_version: u8,
+        ip: &IpAddrBytes,
+        port: u16,
+        shard_ports: &[(IpAddrBytes, u16)],
+    ) -> bool {
+        for (&(ver, addr, p), holders) in &self.bound_ports {
             if p != port {
+                continue;
+            }
+            // Promoted sockets are checked via `shard_ports` using their live TCP state so
+            // dead/reset promoted sockets do not block ephemeral port allocation.
+            let has_unpromoted = holders
+                .iter()
+                .any(|hid| self.sockets.get(hid).is_some_and(|s| s.promoted.is_none()));
+            if !has_unpromoted {
                 continue;
             }
             if ver == ip_version && (addr == ip.bytes || addr == [0u8; 16] || ip.is_unspecified()) {
@@ -356,6 +377,11 @@ impl ControlTable {
             }
             // Dual-stack wildcard :: overlaps IPv4 ports when IPV6_V6ONLY == false.
             if ver == 6 && ip_version == 4 && addr == [0u8; 16] {
+                return true;
+            }
+        }
+        for &(ex_ip, p) in shard_ports {
+            if p == port && addrs_overlap(ip, false, &ex_ip) {
                 return true;
             }
         }
@@ -548,6 +574,43 @@ impl TcpEngine {
             .expect("shard mutex poisoned")
     }
 
+    /// Check whether any active shard has a live connection (including `TIME_WAIT` and
+    /// `FIN_WAIT2`) conflicting with binding `(ip, port)`. MUST be called with NO `control` lock held.
+    fn has_shard_port_conflict(
+        &self,
+        ip: &IpAddrBytes,
+        port: u16,
+        reuse_addr: bool,
+        reuse_port: bool,
+        v6only: bool,
+    ) -> bool {
+        for i in 0..self.shards.len() {
+            if !self.shard_active[i].load(Ordering::Acquire) {
+                continue;
+            }
+            if self
+                .lock_shard(i)
+                .has_port_conflict(ip, port, reuse_addr, reuse_port, v6only)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collect all `(local_ip, local_port)` pairs currently held by live non-closed connections
+    /// across active shards. MUST be called with NO `control` lock held.
+    fn collect_shard_local_ports(&self) -> Vec<(IpAddrBytes, u16)> {
+        let mut out = Vec::new();
+        for i in 0..self.shards.len() {
+            if !self.shard_active[i].load(Ordering::Acquire) {
+                continue;
+            }
+            self.lock_shard(i).collect_local_ports(&mut out);
+        }
+        out
+    }
+
     pub fn set_local_port_range(&self, lo: u16, hi: u16) {
         let mut ctrl = self.control.write().unwrap();
         ctrl.port_range = (lo.max(1024), hi.max(lo.max(1024)));
@@ -631,45 +694,92 @@ impl TcpEngine {
                 force_syn_cookies: false,
                 sandbox_epoch: self.sandbox_epoch.load(Ordering::Acquire),
                 promoted: None,
+                inode: 0,
             },
         );
         Ok(TcpSocketId::Control(id))
+    }
+
+    /// Record the VFS socket inode (`FileDescription` handle) for `/proc/net/tcp{,6}`.
+    pub fn set_inode(&self, sock: TcpSocketId, inode: u64) {
+        match sock {
+            TcpSocketId::Control(id) => {
+                let promoted = {
+                    let mut ctrl = self.control.write().unwrap();
+                    let Some(s) = ctrl.sockets.get_mut(&id) else {
+                        return;
+                    };
+                    s.inode = inode;
+                    s.promoted
+                };
+                if let Some(h) = promoted {
+                    self.lock_shard(h.shard as usize).set_inode(h, inode);
+                }
+            }
+            TcpSocketId::Conn(h) => {
+                self.lock_shard(h.shard as usize).set_inode(h, inode);
+            }
+        }
     }
 
     pub fn bind(&self, sock: TcpSocketId, addr: SocketAddr) -> Result<SocketAddr, Errno> {
         let TcpSocketId::Control(id) = sock else {
             return Err(Errno::EINVAL);
         };
-        let mut ctrl = self.control.write().unwrap();
-        let (domain, reuse_addr, reuse_port, v6only) = {
+        // Step 1: Validate socket state & family under control read lock, then drop lock so
+        // shard checks never nest with `self.control`.
+        let (reuse_addr, reuse_port, v6only) = {
+            let ctrl = self.control.read().unwrap();
             let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
             if s.promoted.is_some() || s.bound_port != 0 || s.any_destination {
                 return Err(Errno::EINVAL);
             }
+            if s.domain == AF_INET as u8 && addr.ip.version != 4 {
+                return Err(Errno::EINVAL);
+            }
+            if s.domain == AF_INET6 as u8 && addr.ip.version != 6 {
+                return Err(Errno::EINVAL);
+            }
+            if s.domain == AF_INET6 as u8
+                && s.sockopts.ipv6_v6only
+                && addr.ip.to_v4_mapped().is_some()
+            {
+                return Err(net_errno::EADDRNOTAVAIL);
+            }
             (
-                s.domain,
                 s.sockopts.reuse_addr,
                 s.sockopts.reuse_port,
                 s.sockopts.ipv6_v6only,
             )
         };
 
-        // Validate family / dual-stack rules.
-        if domain == AF_INET as u8 && addr.ip.version != 4 {
-            return Err(Errno::EINVAL);
-        }
-        if domain == AF_INET6 as u8 && addr.ip.version != 6 {
-            return Err(Errno::EINVAL);
-        }
-        if domain == AF_INET6 as u8 && v6only && addr.ip.to_v4_mapped().is_some() {
-            return Err(net_errno::EADDRNOTAVAIL);
-        }
+        // Step 2: Check live shard connections (TIME_WAIT, FIN_WAIT2, ESTABLISHED, etc.)
+        // without holding `self.control`.
+        let shard_ports = if addr.port == 0 {
+            self.collect_shard_local_ports()
+        } else {
+            if self.has_shard_port_conflict(&addr.ip, addr.port, reuse_addr, reuse_port, v6only) {
+                return Err(net_errno::EADDRINUSE);
+            }
+            Vec::new()
+        };
+
+        // Step 3: Commit binding under `self.control` write lock.
+        let mut ctrl = self.control.write().unwrap();
+        let (reuse_addr, reuse_port) = {
+            let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
+            if s.promoted.is_some() || s.bound_port != 0 || s.any_destination {
+                return Err(Errno::EINVAL);
+            }
+            (s.sockopts.reuse_addr, s.sockopts.reuse_port)
+        };
 
         let port = if addr.port == 0 {
-            ctrl.alloc_ephemeral_port(&addr.ip)
+            ctrl.alloc_ephemeral_port(&addr.ip, &shard_ports)
                 .map_err(|_| net_errno::EADDRINUSE)?
         } else {
-            // Check port conflicts.
+            // Check port conflicts against unpromoted control sockets (promoted sockets were
+            // checked against their live TCP state in Step 2).
             let key = (addr.ip.version, addr.ip.bytes, addr.port);
             if let Some(holders) = ctrl.bound_ports.get(&key)
                 && !holders.is_empty()
@@ -678,7 +788,8 @@ impl TcpEngine {
                     ctrl.sockets
                         .get(&hid)
                         .map(|h| {
-                            (reuse_port && h.sockopts.reuse_port)
+                            h.promoted.is_some()
+                                || (reuse_port && h.sockopts.reuse_port)
                                 || (reuse_addr && h.sockopts.reuse_addr && !h.listening)
                         })
                         .unwrap_or(true)
@@ -706,6 +817,21 @@ impl TcpEngine {
         };
         let max_backlog = self.somaxconn.load(Ordering::Relaxed);
         let eff_backlog = backlog.clamp(1, max_backlog);
+
+        let needs_port_hint = {
+            let ctrl = self.control.read().unwrap();
+            let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
+            if s.promoted.is_some() || s.any_destination {
+                return Err(Errno::EINVAL);
+            }
+            s.bound_port == 0
+        };
+        let shard_ports = if needs_port_hint {
+            self.collect_shard_local_ports()
+        } else {
+            Vec::new()
+        };
+
         let mut ctrl = self.control.write().unwrap();
 
         let (needs_port, ip) = {
@@ -722,7 +848,7 @@ impl TcpEngine {
         };
 
         if needs_port {
-            let port = ctrl.alloc_ephemeral_port(&ip)?;
+            let port = ctrl.alloc_ephemeral_port(&ip, &shard_ports)?;
             ctrl.bound_ports
                 .entry((ip.version, ip.bytes, port))
                 .or_default()
@@ -805,8 +931,32 @@ impl TcpEngine {
             return Err(net_errno::EISCONN);
         };
 
+        // Snapshot live shard local ports before acquiring `self.control` when an ephemeral
+        // port will be allocated, preserving the strict control/shard lock non-nesting rule.
+        let needs_ephemeral = {
+            let ctrl = self.control.read().unwrap();
+            let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
+            !s.listening && s.promoted.is_none() && s.bound_port == 0
+        };
+        let shard_ports = if needs_ephemeral {
+            self.collect_shard_local_ports()
+        } else {
+            Vec::new()
+        };
+
         // Step 1: Validate dual-stack addressing & allocate ephemeral port under control lock.
-        let (local_ip, local_port, wire_remote_ip, domain, opts_row, rcvbuf, sndbuf, cc_algo, ttl) = {
+        let (
+            local_ip,
+            local_port,
+            wire_remote_ip,
+            domain,
+            opts_row,
+            rcvbuf,
+            sndbuf,
+            cc_algo,
+            ttl,
+            inode,
+        ) = {
             let mut ctrl = self.control.write().unwrap();
             let (domain, bound_ip, bound_port, v6only, listening, promoted) = {
                 let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
@@ -905,7 +1055,7 @@ impl TcpEngine {
             let local_port = if bound_port != 0 {
                 bound_port
             } else {
-                let p = ctrl.alloc_ephemeral_port(&resolved_local_ip)?;
+                let p = ctrl.alloc_ephemeral_port(&resolved_local_ip, &shard_ports)?;
                 ctrl.bound_ports
                     .entry((resolved_local_ip.version, resolved_local_ip.bytes, p))
                     .or_default()
@@ -932,6 +1082,7 @@ impl TcpEngine {
                 s.sockopts.sndbuf,
                 s.cc_algo,
                 ttl,
+                s.inode,
             )
         };
 
@@ -945,6 +1096,9 @@ impl TcpEngine {
             // load) can never observe `shard_active == false` after `arm_timer` runs.
             self.shard_active[shard_idx].store(true, Ordering::SeqCst);
             let h = shard.alloc_slot(rcvbuf, sndbuf);
+            if inode != 0 {
+                shard.set_inode(h, inode);
+            }
             let _ = shard.set_opts_row(h, opts_row, now_us, sink);
             let _ = shard.set_congestion_algo(h, cc_algo);
             let _ = shard.set_ttl(h, ttl);
@@ -1053,8 +1207,17 @@ impl TcpEngine {
                 return Ok(actions);
             }
             s.shutdown_rd = true;
+            let accept_queue = std::mem::take(&mut s.accept_queue);
             let syn_children = std::mem::take(&mut s.syn_children);
             drop(ctrl);
+            for child in accept_queue {
+                self.lock_shard(child.shard as usize).abort_with_rst(
+                    child,
+                    now_us,
+                    sink,
+                    &mut actions,
+                );
+            }
             for child in syn_children {
                 self.lock_shard(child.shard as usize).abort_with_rst(
                     child,
@@ -1139,14 +1302,15 @@ impl TcpEngine {
                     }
                     s
                 };
-                // Close promoted connection or any unaccepted / half-open listener children (control lock dropped!).
+                // Close promoted connection or abort any unaccepted / half-open listener children
+                // with RST (control lock dropped!).
                 if let Some(h) = removed.promoted {
                     let _ = self
                         .lock_shard(h.shard as usize)
                         .close(h, now_us, sink, &mut actions);
                 }
                 for child in removed.accept_queue {
-                    let _ = self.lock_shard(child.shard as usize).close(
+                    self.lock_shard(child.shard as usize).abort_with_rst(
                         child,
                         now_us,
                         sink,
@@ -1154,7 +1318,7 @@ impl TcpEngine {
                     );
                 }
                 for child in removed.syn_children {
-                    let _ = self.lock_shard(child.shard as usize).close(
+                    self.lock_shard(child.shard as usize).abort_with_rst(
                         child,
                         now_us,
                         sink,
@@ -1808,10 +1972,13 @@ impl TcpEngine {
                     } else {
                         self.listen_drops.fetch_add(1, Ordering::Relaxed);
                         drop(ctrl);
-                        let _ = self
-                            .lock_shard(child.shard as usize)
-                            .close(child, now_us, sink, actions);
+                        self.lock_shard(child.shard as usize)
+                            .abort_with_rst(child, now_us, sink, actions);
                     }
+                } else {
+                    drop(ctrl);
+                    self.lock_shard(child.shard as usize)
+                        .abort_with_rst(child, now_us, sink, actions);
                 }
             }
             SegmentOutcome::NoMatchingFlow | SegmentOutcome::TimeWaitReused => {
@@ -2007,10 +2174,13 @@ impl TcpEngine {
                         actions.push_wake(TcpSocketId::Control(lid).wait_token(), Readiness::IN);
                     } else {
                         drop(ctrl);
-                        let _ = self
-                            .lock_shard(child.shard as usize)
-                            .close(child, now_us, sink, actions);
+                        self.lock_shard(child.shard as usize)
+                            .abort_with_rst(child, now_us, sink, actions);
                     }
+                } else {
+                    drop(ctrl);
+                    self.lock_shard(child.shard as usize)
+                        .abort_with_rst(child, now_us, sink, actions);
                 }
                 return;
             }
@@ -2230,6 +2400,7 @@ impl TcpEngine {
                     });
                     out.push(TcpProcEntry {
                         handle: ConnHandle::new(0, s.id, 1),
+                        inode: s.inode,
                         ip_version: ip.version,
                         local_ip: ip,
                         local_port: s.bound_port,

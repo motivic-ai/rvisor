@@ -98,6 +98,9 @@ impl DataRaftStateMachine {
             Arc::new(ManualClock::new(0)),
         )
         .expect("in-memory state machine DataService init cannot fail");
+        state
+            .start_serving()
+            .expect("in-memory state machine start_serving cannot fail");
         let stopped = Arc::default();
         state.actor_stop = Some(Arc::clone(&stopped));
         Self {
@@ -107,6 +110,36 @@ impl DataRaftStateMachine {
             applied_bytes: Arc::new(AtomicU64::new(0)),
             stopped,
             #[cfg(test)]
+            truncate_record: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_blob_store_for_test(
+        blob_store: Arc<dyn rvisor_blob::BlobStore>,
+        blob_spill_threshold: usize,
+    ) -> Self {
+        let cfg = DataServiceConfig {
+            region_name: "local".into(),
+            region_id: 1,
+            blob_spill_threshold,
+            ..DataServiceConfig::default()
+        };
+        let mut state = DataService::open(
+            cfg,
+            Arc::new(LocalWalDataLog::in_memory()),
+            blob_store,
+            Arc::new(ManualClock::new(0)),
+        )
+        .expect("in-memory state machine DataService init cannot fail");
+        let stopped = Arc::default();
+        state.actor_stop = Some(Arc::clone(&stopped));
+        Self {
+            state,
+            last_applied_index: 0,
+            last_applied_term: LeaderTerm(0),
+            applied_bytes: Arc::new(AtomicU64::new(0)),
+            stopped,
             truncate_record: None,
         }
     }
@@ -160,7 +193,11 @@ impl StateMachine for DataRaftStateMachine {
             payload
         };
         let new_term = (term > self.last_applied_term).then_some(term);
-        let response = match self.state.apply_wal_command(payload, new_term, None) {
+        let response = match self.state.apply_wal_command(
+            payload,
+            new_term,
+            crate::service::SessionReplayMode::Strict,
+        ) {
             Ok(()) => Vec::new(),
             Err(WalApplyError::Decode(err)) => {
                 let stop = self.stopped.get_or_init(|| {
@@ -531,9 +568,11 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                 && let Some(entry) = entries.into_iter().find(|e| e.index == idx)
             {
                 let scratch = DataService::in_memory();
-                if let Err(WalApplyError::Decode(err)) =
-                    scratch.apply_wal_command(&entry.payload, None, None)
-                {
+                if let Err(WalApplyError::Decode(err)) = scratch.apply_wal_command(
+                    &entry.payload,
+                    None,
+                    crate::service::SessionReplayMode::Strict,
+                ) {
                     return DataError::Draining(wal_decode_message(idx, &err));
                 }
             }
@@ -698,7 +737,10 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         Ok((0, tok))
     }
 
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), crate::log::BatchEnqueueError> {
         self.append_batch_enqueue_for_term(payloads, None, None)
     }
 
@@ -707,7 +749,7 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         payloads: &[Vec<u8>],
         expected_term: Option<LeaderTerm>,
         unless_refused_since: Option<u64>,
-    ) -> Result<(Vec<u64>, u64), DataError> {
+    ) -> Result<(Vec<u64>, u64), crate::log::BatchEnqueueError> {
         if payloads.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -938,7 +980,8 @@ mod tests {
             log.append_enqueue(&big).unwrap_err(),
             log.append_enqueue_prefixed(b"p", &big[1..]).unwrap_err(),
             log.append_batch_enqueue(std::slice::from_ref(&big))
-                .unwrap_err(),
+                .unwrap_err()
+                .into_data_error(),
         ] {
             assert!(
                 matches!(err, DataError::InvalidArgument(_)),

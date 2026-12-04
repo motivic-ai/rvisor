@@ -4,6 +4,7 @@ Reproducible benchmarks for:
 1. Direct shared-memory single-reader `Queue` (`LocalShmQueue*` over `rvisor_ring::ShmRing`, unbatched vs packed batch=64 using `default_shm_queue_ring_config()`) compared directly against competing multi-reader broker `Queue` (`LocalMultiReaderQueue` with claim + `ack` and exact `BTreeSet` expiry tracking).
 2. Cross-thread and real cross-process (`rvisor-worker-data` binary) `WardenDataClient` <-> `WorkerDataDaemon` bounded `Ring` throughput and RTT latency over Unix socket `SCM_RIGHTS` + `rvisor_ring::RingPair` (`RVDR` binary framing with reusable TX/RX scratch buffers and up-front batch validation).
 3. `LeaseGuardian` local monotonic deadline check latency (`ns/op`) across 1, 16, and 64 active distributed leases.
+4. One request through `SocketDataUpstreamRelay::forward` to an upstream on the same host, and the check the relay makes on a pooled connection before it reuses it. Recorded in its own section at the end; the run set below is from before it existed.
 
 ## Command
 
@@ -1394,3 +1395,56 @@ ring_spin (full) finished in 89.24s
       1000 | time=50us  |  1138.87 [ 1119.91.. 1143.19] |  1154.99 [ 1138.61.. 1175.25] |   72.48 [  69.70..  73.97] | 1.0000 [1.0000..1.0000]
 ring_spin (full) finished in 87.67s
 ```
+
+---
+
+## Upstream forward round trip and the pooled-connection check (#1704 item 37)
+
+Benchmark 4 of [`tests/bench.rs`](tests/bench.rs), alone:
+
+```sh
+cargo test --release -p rvisor-worker-data --test bench bench_upstream_forward_and_pooled_connection_check -- --ignored --nocapture --test-threads=1
+```
+
+Commit `b06972e7`, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, release profile. x86-64 Linux `7.0.0-1014-aws`, Intel Xeon Platinum 8488C cloud VM, 64 logical CPUs, shared with other builds. Three invocations back to back.
+
+**What the columns are.** `forward`: 200,000 `CounterAdd` frames, one at a time, through `SocketDataUpstreamRelay::forward` on one pooled connection to a thread in the same process that answers each with an `Ok` frame. There is no data service, no TLS and no commit behind it, so this is the cheapest round trip the relay can make; it includes the check, as shipped. `check alone`: the same call the relay makes when a connection leaves the pool, `recv` with `MSG_PEEK | MSG_DONTWAIT`, 200,000 times on an idle connected socket of the same kind. `share` is the second over the first.
+
+### Raw output
+
+```
+=== 4. Upstream forward round trip and the pooled-connection check (release, n=200000) ===
+  transport |        forward ns/op |  check alone ns/op |      share
+        tcp |                23493 |                177 |      0.75%
+       unix |                 6988 |                155 |      2.22%
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 6.16s
+
+=== 4. Upstream forward round trip and the pooled-connection check (release, n=200000) ===
+  transport |        forward ns/op |  check alone ns/op |      share
+        tcp |                23402 |                171 |      0.73%
+       unix |                 6123 |                157 |      2.56%
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 5.97s
+
+=== 4. Upstream forward round trip and the pooled-connection check (release, n=200000) ===
+  transport |        forward ns/op |  check alone ns/op |      share
+        tcp |                23250 |                173 |      0.74%
+       unix |                 6634 |                155 |      2.33%
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 6.04s
+```
+
+### Decided
+
+- **The relay checks every pooled connection it reuses, for reads as well as mutations.** The check costs 155 to 177 ns: 0.73 to 0.75 % of a loopback TCP round trip to an upstream that does nothing, and 2.2 to 2.6 % over a Unix socket. Checking only before a mutation would save that on reads and need a second path through the pool; a read sent on a dead connection also marks a restarted member as one to avoid for a second.
+- The benchmark does not compare `forward` with and without the check. Over TCP the three `forward` figures spread by 243 ns, more than the check costs, so that comparison would decide nothing here; the cost is measured directly instead.
+
+### Not measured
+
+- A real upstream: TLS, the data service's own work and a network between hosts. On a TLS connection the check also asks rustls for plaintext it has already decrypted, which is not measured here. No number, share or bound is claimed for such a deployment.
+- arm64, and any host other than the one above.
+- A pool that holds several dead connections to one endpoint (after a restart): each costs one check before a fresh connection is made, at most 16.

@@ -26,14 +26,14 @@ use rvisor_protocol::{
 };
 use rvisor_ring::{RingConfig, RingPair, RingPairConfig};
 use rvisor_warden_volume::{
-    BlobReader, BlobUploader, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseConfig, DirLeaseEpoch,
-    DirRecallOutcome, EXTENT_ALIGN, Extent, ExtentBacking, ExtentConflictPolicy, ExtentDelta,
-    FileKind, FileRecallOutcome, HeldLease, InodeAttr, InodeId, LeaseEpoch, LeaseMode,
-    LocalLockTable, LockKind, LockResult, MountConfig, OpenFlags, ROOT_INODE, RecallNotice,
-    RecallOutcome, RecallReason, RingVolumePeer, RingVolumeTransport, SessionId,
-    SharedMmapRecallPolicy, SharedVolumeMount, VolumeClientError, VolumeFsyncMode, VolumeId,
-    VolumeMountSnapshot, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeSession,
-    VolumeTransport, wire_code,
+    BlobReader, BlobSlice, BlobUploader, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseConfig,
+    DirLeaseEpoch, DirRecallOutcome, EXTENT_ALIGN, Extent, ExtentBacking, ExtentConflictPolicy,
+    ExtentDelta, ExternalExtentRef, FileKind, FileRecallOutcome, HeldLease, InodeAttr, InodeId,
+    LeaseEpoch, LeaseMode, LocalLockTable, LockKind, LockResult, MountConfig, OpenFlags,
+    ROOT_INODE, RecallNotice, RecallOutcome, RecallReason, RingVolumePeer, RingVolumeTransport,
+    SessionId, SharedMmapRecallPolicy, SharedVolumeMount, VolumeClientError, VolumeFsyncMode,
+    VolumeId, VolumeMessage, VolumeMountSnapshot, VolumeRequest, VolumeRequestEnvelope,
+    VolumeResponse, VolumeSession, VolumeTransport, wire_code,
 };
 
 // ---------------------------------------------------------------------------
@@ -244,20 +244,97 @@ impl MockVolumeState {
             .collect()
     }
 
+    fn slice_backing(
+        backing: &ExtentBacking,
+        rel_offset: u64,
+        new_len: u64,
+    ) -> Option<ExtentBacking> {
+        if new_len == 0 {
+            return None;
+        }
+        match backing {
+            ExtentBacking::Blob(slice) => {
+                let rel_u32 = u32::try_from(rel_offset).ok()?;
+                let len_u32 = u32::try_from(new_len).ok()?;
+                let new_off = slice.offset.checked_add(rel_u32)?;
+                if rel_u32.checked_add(len_u32)? > slice.len {
+                    return None;
+                }
+                Some(ExtentBacking::Blob(BlobSlice {
+                    blob_id: slice.blob_id,
+                    offset: new_off,
+                    len: len_u32,
+                }))
+            }
+            ExtentBacking::External(ext) => {
+                let new_off = ext.offset.checked_add(rel_offset)?;
+                if rel_offset.checked_add(new_len)? > ext.len {
+                    return None;
+                }
+                Some(ExtentBacking::External(ExternalExtentRef {
+                    grant_id: ext.grant_id,
+                    bucket: ext.bucket.clone(),
+                    key: ext.key.clone(),
+                    offset: new_off,
+                    len: new_len,
+                    pin: ext.pin.clone(),
+                }))
+            }
+        }
+    }
+
     fn apply_extent_delta(extents: &mut BTreeMap<u64, Extent>, delta: ExtentDelta) -> (u64, u64) {
-        let prev_ver = Self::extent_version_at(extents, delta.file_offset);
-        let new_ver = prev_ver + 1;
-        let off = delta.file_offset;
+        let d_start = delta.file_offset;
+        let d_end = d_start.saturating_add(delta.len);
+        let overlapping: Vec<u64> = extents
+            .iter()
+            .filter(|(_, e)| e.file_offset < d_end && e.file_offset + e.len > d_start)
+            .map(|(&k, _)| k)
+            .collect();
+
+        let mut max_prev_ver = 0u64;
+        let mut reinserts = Vec::new();
+        for k in overlapping {
+            let e = extents.remove(&k).expect("key collected from map");
+            max_prev_ver = max_prev_ver.max(e.version);
+            let e_start = e.file_offset;
+            let e_end = e_start.saturating_add(e.len);
+            if e_start < d_start
+                && let Some(left_backing) = Self::slice_backing(&e.backing, 0, d_start - e_start)
+            {
+                reinserts.push(Extent {
+                    file_offset: e_start,
+                    len: d_start - e_start,
+                    backing: left_backing,
+                    version: e.version,
+                });
+            }
+            if e_end > d_end
+                && let Some(right_backing) =
+                    Self::slice_backing(&e.backing, d_end - e_start, e_end - d_end)
+            {
+                reinserts.push(Extent {
+                    file_offset: d_end,
+                    len: e_end - d_end,
+                    backing: right_backing,
+                    version: e.version,
+                });
+            }
+        }
+        for r in reinserts {
+            extents.insert(r.file_offset, r);
+        }
+        let new_ver = max_prev_ver.saturating_add(1);
         extents.insert(
-            off,
+            d_start,
             Extent {
-                file_offset: delta.file_offset,
+                file_offset: d_start,
                 len: delta.len,
                 backing: delta.backing,
                 version: new_ver,
             },
         );
-        (off, new_ver)
+        (d_start, new_ver)
     }
 
     fn remove_dir_lease(&mut self, dir_inode: InodeId) {
@@ -302,6 +379,7 @@ impl MockVolumeState {
 struct MockVolumeServer {
     state: Mutex<MockVolumeState>,
     rpc_count: AtomicUsize,
+    max_frame_len: AtomicUsize,
 }
 
 impl MockVolumeServer {
@@ -309,7 +387,12 @@ impl MockVolumeServer {
         Arc::new(Self {
             state: Mutex::new(MockVolumeState::new(volume_id)),
             rpc_count: AtomicUsize::new(0),
+            max_frame_len: AtomicUsize::new(rvisor_warden_volume::transport::MAX_RELAY_FRAME_LEN),
         })
+    }
+
+    fn set_max_frame_len(&self, limit: usize) {
+        self.max_frame_len.store(limit, Ordering::Release);
     }
 
     fn rpc_count(&self) -> usize {
@@ -890,7 +973,11 @@ impl MockVolumeServer {
                 }
                 st.inodes.get_mut(&parent).unwrap().children.remove(&name);
                 st.inodes.remove(&child_ino);
-                Ok(VolumeResponse::Unit)
+                st.file_leases.remove(&child_ino);
+                st.dir_leases.remove(&child_ino);
+                Ok(VolumeResponse::Unlinked {
+                    deleted_inode: child_ino,
+                })
             }
             VolumeRequest::Rename {
                 old_parent,
@@ -951,20 +1038,23 @@ impl MockVolumeServer {
                     .unwrap()
                     .children
                     .remove(&old_name);
-                if let Some(replaced) = st
+                let replaced = st
                     .inodes
                     .get_mut(&new_parent)
                     .unwrap()
                     .children
                     .insert(new_name, moved_ino)
-                    && replaced != moved_ino
-                {
-                    st.inodes.remove(&replaced);
+                    .filter(|&r| r != moved_ino);
+                if let Some(replaced_ino) = replaced {
+                    st.inodes.remove(&replaced_ino);
+                    st.file_leases.remove(&replaced_ino);
+                    st.dir_leases.remove(&replaced_ino);
                 }
                 let node = st.inodes.get_mut(&moved_ino).unwrap();
                 node.attr.parent = new_parent;
-                Ok(VolumeResponse::Attr {
+                Ok(VolumeResponse::Renamed {
                     attr: node.attr.clone(),
+                    replaced_inode: replaced,
                 })
             }
             VolumeRequest::Truncate {
@@ -1485,7 +1575,7 @@ impl MockVolumeServer {
 
 impl VolumeTransport for MockVolumeServer {
     fn max_frame_len(&self) -> usize {
-        rvisor_warden_volume::transport::MAX_RELAY_FRAME_LEN
+        self.max_frame_len.load(Ordering::Acquire)
     }
 
     fn send_request(
@@ -2942,8 +3032,8 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
         VolumeFrameHeader, VolumeMessage, WireVolumeError, negotiate_volume_version,
     };
 
-    assert_eq!(MIN_VOLUME_PROTO_VERSION, 4);
-    assert_eq!(VOLUME_PROTO_VERSION, 4);
+    assert_eq!(MIN_VOLUME_PROTO_VERSION, 5);
+    assert_eq!(VOLUME_PROTO_VERSION, 5);
     assert_eq!(
         negotiate_volume_version(MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION),
         Some(VOLUME_PROTO_VERSION)
@@ -2951,7 +3041,8 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
     assert_eq!(negotiate_volume_version(1, 1), None);
     assert_eq!(negotiate_volume_version(2, 2), None);
     assert_eq!(negotiate_volume_version(3, 3), None);
-    assert_eq!(negotiate_volume_version(5, 2), None);
+    assert_eq!(negotiate_volume_version(4, 4), None);
+    assert_eq!(negotiate_volume_version(6, 2), None);
     assert_eq!(negotiate_volume_version(99, 100), None);
 
     let blob_id = BlobId::new(
@@ -3109,6 +3200,23 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
                 mode: LeaseMode::Exclusive,
                 epoch: 9,
             }],
+        })),
+        VolumeMessage::Response(Ok(VolumeResponse::Unlinked { deleted_inode: 42 })),
+        VolumeMessage::Response(Ok(VolumeResponse::Renamed {
+            attr: InodeAttr {
+                inode: 10,
+                parent: ROOT_INODE,
+                kind: FileKind::Regular,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                size: 16,
+                nlink: 1,
+                mtime_unix_ms: 1000,
+                atime_unix_ms: 1000,
+                symlink_target: None,
+            },
+            replaced_inode: Some(20),
         })),
         VolumeMessage::Response(Err(WireVolumeError {
             code: rvisor_warden_volume::wire_code::STALE_LEASE_EPOCH,
@@ -4553,6 +4661,7 @@ struct FaultHookState {
     on_before_truncate: Option<Box<dyn FnOnce() + Send>>,
     on_before_release_file: Option<Box<dyn FnOnce() + Send>>,
     on_before_release_dir: Option<Box<dyn FnOnce() + Send>>,
+    on_before_handover_locks: Option<Box<dyn FnOnce() + Send>>,
     pushed_recalls: Vec<RecallNotice>,
 }
 
@@ -4604,6 +4713,10 @@ impl FaultHookTransport {
 }
 
 impl VolumeTransport for FaultHookTransport {
+    fn max_frame_len(&self) -> usize {
+        self.inner.max_frame_len()
+    }
+
     fn send_request(
         &self,
         envelope: VolumeRequestEnvelope,
@@ -4615,6 +4728,7 @@ impl VolumeTransport for FaultHookTransport {
         let mut before_release_file_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_release_dir_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_getattr_hook: Option<Box<dyn FnOnce() + Send>> = None;
+        let mut before_handover_locks_hook: Option<Box<dyn FnOnce() + Send>> = None;
 
         {
             let mut st = self.state.lock().unwrap();
@@ -4640,6 +4754,9 @@ impl VolumeTransport for FaultHookTransport {
                 VolumeRequest::Getattr { .. } => {
                     before_getattr_hook = st.on_before_getattr.take();
                 }
+                VolumeRequest::HandoverLocks { .. } => {
+                    before_handover_locks_hook = st.on_before_handover_locks.take();
+                }
                 _ => {}
             }
         }
@@ -4663,6 +4780,9 @@ impl VolumeTransport for FaultHookTransport {
             hook();
         }
         if let Some(hook) = before_getattr_hook {
+            hook();
+        }
+        if let Some(hook) = before_handover_locks_hook {
             hook();
         }
 
@@ -14803,6 +14923,8 @@ fn recall_splits_file_only_suffix_after_publishing_a_long_link() {
 #[test]
 fn oversized_single_file_batch_preserves_pending_data_without_sending_a_frame() {
     let server = MockVolumeServer::new(1);
+    // Small enough that even a 0-extent `CreateFile` with a 40-byte name (151 bytes) cannot fit.
+    server.set_max_frame_len(128);
     let blobs = MockBlobStore::new();
     let mount = SharedVolumeMount::mount(
         MountConfig::new(1, JobId::new(0, 1), PlacementEpoch(1)),
@@ -14812,12 +14934,10 @@ fn oversized_single_file_batch_preserves_pending_data_without_sending_a_frame() 
     )
     .unwrap();
     mount.acquire_dir_lease(ROOT_INODE).unwrap();
-    let ino = mount
-        .create(ROOT_INODE, "large", 0o644, 0, 0)
-        .unwrap()
-        .inode;
+    let name = "oversized_filename_exceeding_frame_limit";
+    let ino = mount.create(ROOT_INODE, name, 0o644, 0, 0).unwrap().inode;
     let h = mount.open(ino, OpenFlags::WRITE_ONLY).unwrap();
-    mount.write(h, 0, &vec![5; 2200 * 4096]).unwrap();
+    mount.write(h, 0, &[5; 4096]).unwrap();
     assert!(matches!(
         mount.flush_dir_batch(ROOT_INODE),
         Err(VolumeClientError::Wire(
@@ -14825,14 +14945,14 @@ fn oversized_single_file_batch_preserves_pending_data_without_sending_a_frame() 
         ))
     ));
     assert_eq!(mount.pending_dir_ops(ROOT_INODE), 1);
-    assert!(server.lookup_child(ROOT_INODE, "large").is_none());
+    assert!(server.lookup_child(ROOT_INODE, name).is_none());
     assert!(
         server
             .rpc_log()
             .iter()
             .all(|call| !matches!(call.request, VolumeRequest::PublishDirBatch { .. }))
     );
-    mount.truncate(ino, 4096).unwrap();
+    server.set_max_frame_len(rvisor_warden_volume::transport::MAX_RELAY_FRAME_LEN);
     assert_eq!(mount.flush_dir_batch(ROOT_INODE).unwrap(), 1);
     mount.close(h).unwrap();
     let reader = mount.open(ino, OpenFlags::READ_ONLY).unwrap();
@@ -14876,6 +14996,9 @@ fn checkpoint_decode_rejects_invalid_pending_symlink_targets() {
 #[test]
 fn oversized_directory_operation_is_reported_as_discarded_on_recall_exhaustion() {
     let server = MockVolumeServer::new(1);
+    // Fits `symlink("first", b"s")` (109 bytes) and `symlink("last", b"s")`, while rejecting
+    // even a 0-extent `CreateFile` with a 33-byte name (144 bytes).
+    server.set_max_frame_len(140);
     let blobs = MockBlobStore::new();
     let job = JobId::new(0, 1);
     let config = MountConfig::new(1, job, PlacementEpoch(1))
@@ -14889,9 +15012,10 @@ fn oversized_directory_operation_is_reported_as_discarded_on_recall_exhaustion()
     mount
         .symlink(ROOT_INODE, "first", b"s", 0o777, 0, 0)
         .unwrap();
-    let file = mount.create(ROOT_INODE, "large", 0o644, 0, 0).unwrap();
+    let large_name = "large_unsplittable_dir_entry_name";
+    let file = mount.create(ROOT_INODE, large_name, 0o644, 0, 0).unwrap();
     let handle = mount.open(file.inode, OpenFlags::WRITE_ONLY).unwrap();
-    mount.write(handle, 0, &vec![5; 2200 * 4096]).unwrap();
+    mount.write(handle, 0, &[5; 4096]).unwrap();
     let last = mount
         .symlink(ROOT_INODE, "last", b"s", 0o777, 0, 0)
         .unwrap();
@@ -14913,10 +15037,10 @@ fn oversized_directory_operation_is_reported_as_discarded_on_recall_exhaustion()
     assert_eq!(mount.pending_dir_ops(ROOT_INODE), 2);
     assert!(mount.discarded_data_error().is_none());
     assert!(server.lookup_child(ROOT_INODE, "first").is_some());
-    assert!(server.lookup_child(ROOT_INODE, "large").is_none());
+    assert!(server.lookup_child(ROOT_INODE, large_name).is_none());
     assert!(server.lookup_child(ROOT_INODE, "last").is_none());
     assert_eq!(mount.lookup(ROOT_INODE, "last").unwrap(), last);
-    assert_eq!(mount.getattr(file.inode).unwrap().size, 2200 * 4096);
+    assert_eq!(mount.getattr(file.inode).unwrap().size, 4096);
     assert_eq!(
         mount.poll_and_handle_recalls(true).unwrap(),
         vec![RecallOutcome::Dir(DirRecallOutcome::Revoked {
@@ -14933,7 +15057,7 @@ fn oversized_directory_operation_is_reported_as_discarded_on_recall_exhaustion()
         error
     );
     assert!(mount.take_discarded_data_error().is_none());
-    for (name, inode) in [("large", file.inode), ("last", last.inode)] {
+    for (name, inode) in [(large_name, file.inode), ("last", last.inode)] {
         assert!(server.lookup_child(ROOT_INODE, name).is_none());
         assert!(matches!(
             mount.lookup(ROOT_INODE, name),
@@ -15000,4 +15124,1440 @@ fn published_root_getattr_accepts_reply_overlapping_flush() {
         "one Getattr and one PublishDirBatch"
     );
     assert_eq!(attr, before);
+}
+
+#[test]
+fn publish_ephemeral_lease_released_on_upload_error_and_unexpected_response() {
+    // (a) Dirty-snapshot upload failure after acquiring an ephemeral lease releases the lease,
+    //     while a pre-existing lease held before publish is NOT released on upload failure.
+    {
+        let srv = MockVolumeServer::new(470);
+        let blobs = MockBlobStore::new();
+        let uploader = FailingBlobUploader::new(Arc::clone(&blobs));
+
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(470, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&uploader),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let f = mount_a
+            .create(ROOT_INODE, "ephemeral_upload_fail.bin", 0o644, 0, 0)
+            .unwrap();
+        let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount_a.write(ha, 0, b"ephemeral-dirty-payload").unwrap();
+
+        // Snapshot dirty state into a clone mount (which holds NO lease for `f.inode`).
+        let snap = mount_a.export_mount_state();
+        let clone = SharedVolumeMount::restore_clone(
+            &snap,
+            JobId::new(2, 1),
+            PlacementEpoch(2),
+            Arc::clone(&srv),
+            Arc::clone(&uploader),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        // First verify that when `mount_a` ALREADY holds a lease, an upload failure during
+        // `publish_dirty` does NOT release `mount_a`'s existing lease.
+        let held_before = mount_a
+            .file_lease(f.inode)
+            .expect("mount_a must hold write lease");
+        uploader.set_fail_uploads(true);
+        let err_existing = mount_a.publish_dirty(f.inode).unwrap_err();
+        assert!(matches!(err_existing, VolumeClientError::BlobIo(_)));
+        assert_eq!(
+            mount_a.file_lease(f.inode),
+            Some(held_before),
+            "pre-existing lease must not be released on upload error"
+        );
+
+        // Revoke `mount_a`'s lease on the service without publishing (so extent version stays 0)
+        // so `clone` can acquire an ephemeral lease and reach `upload_dirty_snapshots`.
+        srv.force_revoke_file_lease(f.inode, JobId::new(1, 1));
+
+        // Attempt an unleased publish from `clone` while uploads fail.
+        let log_start = srv.rpc_log().len();
+        let err = clone.publish_dirty(f.inode).unwrap_err();
+        assert!(
+            matches!(err, VolumeClientError::BlobIo(_)),
+            "expected BlobIo error, got {err:?}"
+        );
+
+        let rpcs = &srv.rpc_log()[log_start..];
+        assert!(
+            rpcs.iter()
+                .any(|r| matches!(r.request, VolumeRequest::AcquireLease { inode, .. } if inode == f.inode)),
+            "expected ephemeral AcquireLease RPC, got {rpcs:?}"
+        );
+        assert!(
+            rpcs.iter()
+                .any(|r| matches!(r.request, VolumeRequest::ReleaseLease { inode, .. } if inode == f.inode)),
+            "ephemeral lease must be released when dirty upload fails, got {rpcs:?}"
+        );
+        assert!(
+            clone.file_lease(f.inode).is_none(),
+            "clone must not retain ephemeral lease after upload failure"
+        );
+        assert!(
+            !clone.may_hold_any_lease(),
+            "clone session must not keep tracking released ephemeral lease"
+        );
+
+        // Service must immediately grant a fresh lease to another mount with no conflict/recall.
+        uploader.set_fail_uploads(false);
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(470, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let hb = mount_b
+            .open(f.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .expect("service must grant lease immediately after ephemeral release");
+        mount_b.close(hb).unwrap();
+    }
+
+    // (b) Unexpected `VolumeResponse` variant for `Publish` after acquiring an ephemeral lease
+    //     also releases the ephemeral lease instead of leaking it until recall expiry.
+    {
+        struct UnexpectedPublishTransport {
+            inner: Arc<MockVolumeServer>,
+            inject_unexpected: AtomicBool,
+        }
+
+        impl VolumeTransport for UnexpectedPublishTransport {
+            fn send_request(
+                &self,
+                envelope: VolumeRequestEnvelope,
+            ) -> Result<VolumeResponse, VolumeClientError> {
+                if self.inject_unexpected.load(Ordering::Acquire)
+                    && matches!(envelope.request, VolumeRequest::Publish { .. })
+                {
+                    return Ok(VolumeResponse::Unit);
+                }
+                self.inner.send_request(envelope)
+            }
+        }
+
+        let srv = MockVolumeServer::new(471);
+        let blobs = MockBlobStore::new();
+        let transport = Arc::new(UnexpectedPublishTransport {
+            inner: Arc::clone(&srv),
+            inject_unexpected: AtomicBool::new(false),
+        });
+
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(471, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let f = mount_a
+            .create(ROOT_INODE, "ephemeral_unexpected_resp.bin", 0o644, 0, 0)
+            .unwrap();
+        let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount_a.write(ha, 0, b"unexpected-resp-dirty").unwrap();
+
+        let snap = mount_a.export_mount_state();
+        srv.force_revoke_file_lease(f.inode, JobId::new(1, 1));
+
+        let clone = SharedVolumeMount::restore_clone(
+            &snap,
+            JobId::new(2, 1),
+            PlacementEpoch(2),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        transport.inject_unexpected.store(true, Ordering::Release);
+        let log_start = srv.rpc_log().len();
+        let err = clone.publish_dirty(f.inode).unwrap_err();
+        assert!(
+            matches!(err, VolumeClientError::UnexpectedResponse("Publish")),
+            "expected UnexpectedResponse(\"Publish\"), got {err:?}"
+        );
+
+        let rpcs = &srv.rpc_log()[log_start..];
+        assert!(
+            rpcs.iter()
+                .any(|r| matches!(r.request, VolumeRequest::AcquireLease { inode, .. } if inode == f.inode)),
+            "expected ephemeral AcquireLease RPC, got {rpcs:?}"
+        );
+        assert!(
+            rpcs.iter()
+                .any(|r| matches!(r.request, VolumeRequest::ReleaseLease { inode, .. } if inode == f.inode)),
+            "ephemeral lease must be released on unexpected Publish response, got {rpcs:?}"
+        );
+        assert!(clone.file_lease(f.inode).is_none());
+        assert!(!clone.may_hold_any_lease());
+
+        // Another mount can immediately acquire the lease without conflict/recall.
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(471, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let hb = mount_b
+            .open(f.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .expect("service must grant lease immediately after ephemeral release");
+        mount_b.close(hb).unwrap();
+    }
+}
+
+#[test]
+fn rename_evicts_replaced_destination_inode_and_tracked_lease() {
+    // (a) Replacing a cached & leased file (with no open handles) evicts its cached attributes
+    //     and untracks its file lease so `getattr(dst)` returns `NotFound` and recall polling stops.
+    {
+        let srv = MockVolumeServer::new(472);
+        let blobs = MockBlobStore::new();
+        let transport = FaultHookTransport::new(Arc::clone(&srv));
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(472, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let dst = mount.create(ROOT_INODE, "dst.txt", 0o644, 0, 0).unwrap();
+        let src = mount.create(ROOT_INODE, "src.txt", 0o644, 0, 0).unwrap();
+
+        let h = mount.open(dst.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount.write(h, 0, b"stale-dst-data").unwrap();
+
+        // Fail `close(h)` during `Publish` so `dst` remains cached with an active exclusive lease
+        // and zero open handles.
+        let fail_publish = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_publish);
+        transport.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+            if fail_flag.load(Ordering::Acquire) && matches!(req, VolumeRequest::Publish { .. }) {
+                return Some((
+                    FaultMode::BeforeApply,
+                    VolumeClientError::Disconnected("publish failed".into()),
+                ));
+            }
+            None
+        }));
+        assert!(matches!(
+            mount.close(h),
+            Err(VolumeClientError::Disconnected(_))
+        ));
+        fail_publish.store(false, Ordering::Release);
+
+        assert!(mount.cached_attr(dst.inode).is_some());
+        assert!(mount.file_lease(dst.inode).is_some());
+        assert!(mount.may_hold_any_lease());
+
+        // Rename `src.txt` over `dst.txt`.
+        let moved = mount
+            .rename(ROOT_INODE, "src.txt", ROOT_INODE, "dst.txt")
+            .unwrap();
+        assert_eq!(moved.inode, src.inode);
+
+        assert!(
+            mount.cached_attr(dst.inode).is_none(),
+            "replaced destination must be evicted from inode cache"
+        );
+        assert!(
+            mount.file_lease(dst.inode).is_none(),
+            "replaced destination lease must be cleared"
+        );
+        assert!(
+            !mount.may_hold_any_lease(),
+            "replaced destination lease must be untracked from session"
+        );
+        assert!(mount.export_mount_state().held_file_leases.is_empty());
+        assert!(
+            matches!(
+                mount.getattr(dst.inode),
+                Err(VolumeClientError::NotFound(_))
+            ),
+            "getattr on replaced destination must hit service and return NotFound"
+        );
+
+        let poll_start = srv.rpc_log().len();
+        mount.poll_and_handle_recalls(true).unwrap();
+        assert!(
+            !srv.rpc_log()[poll_start..]
+                .iter()
+                .any(|r| matches!(r.request, VolumeRequest::PollRecalls { .. })),
+            "must not send spurious PollRecalls for deleted destination lease"
+        );
+
+        // Self-rename must NOT evict `src`.
+        let same = mount
+            .rename(ROOT_INODE, "dst.txt", ROOT_INODE, "dst.txt")
+            .unwrap();
+        assert_eq!(same.inode, src.inode);
+        assert!(mount.cached_attr(src.inode).is_some());
+    }
+
+    // (b) Replacing an empty directory that held its own root dir lease evicts its cached attr
+    //     and untracks its directory lease.
+    {
+        let srv = MockVolumeServer::new(473);
+        let blobs = MockBlobStore::new();
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(473, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let dst_dir = mount.mkdir(ROOT_INODE, "dst_dir", 0o755, 0, 0).unwrap();
+        let src_dir = mount.mkdir(ROOT_INODE, "src_dir", 0o755, 0, 0).unwrap();
+        mount.acquire_dir_lease(dst_dir.inode).unwrap();
+        assert!(mount.dir_lease(dst_dir.inode).is_some());
+        assert!(mount.may_hold_any_lease());
+
+        let moved = mount
+            .rename(ROOT_INODE, "src_dir", ROOT_INODE, "dst_dir")
+            .unwrap();
+        assert_eq!(moved.inode, src_dir.inode);
+
+        assert!(mount.cached_attr(dst_dir.inode).is_none());
+        assert!(mount.dir_lease(dst_dir.inode).is_none());
+        assert!(!mount.may_hold_any_lease());
+        assert!(mount.export_mount_state().held_dir_leases.is_empty());
+        assert!(matches!(
+            mount.getattr(dst_dir.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+
+        let poll_start = srv.rpc_log().len();
+        mount.poll_and_handle_recalls(true).unwrap();
+        assert!(
+            !srv.rpc_log()[poll_start..]
+                .iter()
+                .any(|r| matches!(r.request, VolumeRequest::PollRecalls { .. })),
+            "must not send spurious PollRecalls for deleted destination dir lease"
+        );
+    }
+}
+
+#[test]
+fn unlink_evicts_unreferenced_inode_and_lease_while_preserving_open_handle() {
+    // (a) Unlinking a cached & leased file with no open handles evicts its cache entry and
+    //     untracks its lease so `getattr` returns `NotFound` and recall polling stops.
+    {
+        let srv = MockVolumeServer::new(474);
+        let blobs = MockBlobStore::new();
+        let transport = FaultHookTransport::new(Arc::clone(&srv));
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(474, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let victim = mount.create(ROOT_INODE, "victim.txt", 0o644, 0, 0).unwrap();
+        let h = mount
+            .open(victim.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount.write(h, 0, b"unlinked-stale").unwrap();
+
+        let fail_publish = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_publish);
+        transport.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+            if fail_flag.load(Ordering::Acquire) && matches!(req, VolumeRequest::Publish { .. }) {
+                return Some((
+                    FaultMode::BeforeApply,
+                    VolumeClientError::Disconnected("publish failed".into()),
+                ));
+            }
+            None
+        }));
+        assert!(matches!(
+            mount.close(h),
+            Err(VolumeClientError::Disconnected(_))
+        ));
+        fail_publish.store(false, Ordering::Release);
+
+        assert!(mount.cached_attr(victim.inode).is_some());
+        assert!(mount.file_lease(victim.inode).is_some());
+        assert!(mount.may_hold_any_lease());
+
+        mount.unlink(ROOT_INODE, "victim.txt", false).unwrap();
+
+        assert!(mount.cached_attr(victim.inode).is_none());
+        assert!(mount.file_lease(victim.inode).is_none());
+        assert!(!mount.may_hold_any_lease());
+        assert!(mount.export_mount_state().held_file_leases.is_empty());
+        assert!(matches!(
+            mount.getattr(victim.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+
+        let poll_start = srv.rpc_log().len();
+        mount.poll_and_handle_recalls(true).unwrap();
+        assert!(
+            !srv.rpc_log()[poll_start..]
+                .iter()
+                .any(|r| matches!(r.request, VolumeRequest::PollRecalls { .. })),
+            "must not send spurious PollRecalls for unlinked file lease"
+        );
+    }
+
+    // (b) Unlinking an empty directory that held a root dir lease evicts it and untracks the lease.
+    {
+        let srv = MockVolumeServer::new(475);
+        let blobs = MockBlobStore::new();
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(475, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let dir = mount.mkdir(ROOT_INODE, "victim_dir", 0o755, 0, 0).unwrap();
+        mount.acquire_dir_lease(dir.inode).unwrap();
+        assert!(mount.dir_lease(dir.inode).is_some());
+
+        mount.unlink(ROOT_INODE, "victim_dir", true).unwrap();
+
+        assert!(mount.cached_attr(dir.inode).is_none());
+        assert!(mount.dir_lease(dir.inode).is_none());
+        assert!(!mount.may_hold_any_lease());
+        assert!(matches!(
+            mount.getattr(dir.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+    }
+
+    // (c) Unlinking a file that still has an open handle keeps the handle, dirty overlay, and
+    //     lease intact until `close`, while suppressing `Publish` on flush/close.
+    {
+        let srv = MockVolumeServer::new(476);
+        let blobs = MockBlobStore::new();
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(476, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let f = mount
+            .create(ROOT_INODE, "open_victim.txt", 0o644, 0, 0)
+            .unwrap();
+        let h = mount.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount.write(h, 0, b"still-open-after-unlink").unwrap();
+
+        mount.unlink(ROOT_INODE, "open_victim.txt", false).unwrap();
+
+        assert!(
+            mount.file_lease(f.inode).is_some(),
+            "lease must stay held while open handle remains"
+        );
+        assert_eq!(
+            mount.read(h, 0, 64).unwrap(),
+            b"still-open-after-unlink",
+            "dirty data must remain readable on open handle after unlink"
+        );
+
+        let log_start = srv.rpc_log().len();
+        mount.flush_all_and_release_idle().unwrap();
+        assert!(
+            !srv.rpc_log()[log_start..].iter().any(
+                |r| matches!(r.request, VolumeRequest::Publish { inode, .. } if inode == f.inode)
+            ),
+            "unlinked open inode must not publish on flush"
+        );
+
+        mount.close(h).unwrap();
+        assert_eq!(mount.dirty_bytes(f.inode), 0);
+        assert!(mount.file_lease(f.inode).is_none());
+        assert!(!mount.may_hold_any_lease());
+    }
+}
+
+#[test]
+fn concurrent_mount_rename_and_unlink_evicts_only_server_deleted_inode() {
+    // (a) Open write handle with dirty data on `"foo"` (ino A):
+    //     mount_b renames `"foo"` -> `"bar"` and creates a new `"foo"` (ino B).
+    //     mount_a renames `"src"` -> `"foo"` (replacing ino B) and then unlinks `"foo"` (deleting
+    //     `"src"`). mount_a must NOT mark ino A unlinked or discard its dirty writes, and MUST
+    //     evict the actually deleted inodes (ino B and `"src"`).
+    {
+        let srv = MockVolumeServer::new(477);
+        let blobs = MockBlobStore::new();
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(477, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(477, JobId::new(2, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let foo_a = mount_a.create(ROOT_INODE, "foo", 0o644, 0, 0).unwrap();
+        let h_a = mount_a
+            .open(foo_a.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount_a.write(h_a, 0, b"live-data-at-bar").unwrap();
+
+        // mount_b moves `"foo"` (foo_a) to `"bar"` and creates a brand-new `"foo"` (foo_b).
+        let moved_bar = mount_b
+            .rename(ROOT_INODE, "foo", ROOT_INODE, "bar")
+            .unwrap();
+        assert_eq!(moved_bar.inode, foo_a.inode);
+        let foo_b = mount_b.create(ROOT_INODE, "foo", 0o644, 0, 0).unwrap();
+        assert_ne!(foo_b.inode, foo_a.inode);
+
+        // Cache foo_b on mount_a too so we also verify foo_b gets evicted when replaced.
+        let looked_up_b = mount_a.lookup(ROOT_INODE, "foo").unwrap();
+        assert_eq!(looked_up_b.inode, foo_b.inode);
+        assert!(mount_a.cached_attr(foo_b.inode).is_some());
+
+        // mount_a creates `"src"` and renames `"src"` -> `"foo"`, replacing foo_b on the service.
+        let src_a = mount_a.create(ROOT_INODE, "src", 0o644, 0, 0).unwrap();
+        let renamed_src = mount_a
+            .rename(ROOT_INODE, "src", ROOT_INODE, "foo")
+            .unwrap();
+        assert_eq!(renamed_src.inode, src_a.inode);
+
+        assert!(
+            mount_a.cached_attr(foo_b.inode).is_none(),
+            "replaced inode foo_b must be evicted"
+        );
+        assert!(matches!(
+            mount_a.getattr(foo_b.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+        assert!(
+            mount_a.file_lease(foo_a.inode).is_some(),
+            "live renamed inode foo_a must keep its file lease"
+        );
+        assert!(
+            mount_a.dirty_bytes(foo_a.inode) > 0,
+            "live renamed inode foo_a must keep its dirty data"
+        );
+
+        // mount_a unlinks `"foo"` (now src_a).
+        mount_a.unlink(ROOT_INODE, "foo", false).unwrap();
+        assert!(
+            mount_a.cached_attr(src_a.inode).is_none(),
+            "unlinked inode src_a must be evicted"
+        );
+        assert!(matches!(
+            mount_a.getattr(src_a.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+        assert!(
+            mount_a.file_lease(foo_a.inode).is_some(),
+            "live renamed inode foo_a must still hold its file lease after unlink of new foo"
+        );
+
+        // Closing h_a must publish foo_a's dirty writes, visible to mount_b at `"bar"`.
+        mount_a.close(h_a).unwrap();
+        let bar_attr = mount_b.lookup(ROOT_INODE, "bar").unwrap();
+        assert_eq!(bar_attr.inode, foo_a.inode);
+        let h_b = mount_b.open(bar_attr.inode, OpenFlags::READ_ONLY).unwrap();
+        assert_eq!(
+            mount_b.read(h_b, 0, 64).unwrap(),
+            b"live-data-at-bar",
+            "dirty writes on foo_a must be published and readable at bar"
+        );
+        mount_b.close(h_b).unwrap();
+    }
+
+    // (b) Cached file lease with no open handle (after a failed close) on `"foo2"` (ino A):
+    //     mount_b renames `"foo2"` -> `"bar2"` and creates a new `"foo2"` (ino B).
+    //     mount_a unlinks `"foo2"` (deleting ino B). mount_a must keep its live lease and dirty
+    //     data for ino A so a subsequent flush publishes them to `"bar2"`.
+    {
+        let srv = MockVolumeServer::new(478);
+        let blobs = MockBlobStore::new();
+        let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(478, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(478, JobId::new(2, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let foo2_a = mount_a.create(ROOT_INODE, "foo2", 0o644, 0, 0).unwrap();
+        let h_a = mount_a
+            .open(foo2_a.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount_a.write(h_a, 0, b"deferred-flush-at-bar2").unwrap();
+
+        let fail_publish = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_publish);
+        transport_a.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+            if fail_flag.load(Ordering::Acquire) && matches!(req, VolumeRequest::Publish { .. }) {
+                return Some((
+                    FaultMode::BeforeApply,
+                    VolumeClientError::Disconnected("publish failed".into()),
+                ));
+            }
+            None
+        }));
+        assert!(matches!(
+            mount_a.close(h_a),
+            Err(VolumeClientError::Disconnected(_))
+        ));
+        fail_publish.store(false, Ordering::Release);
+
+        assert!(mount_a.file_lease(foo2_a.inode).is_some());
+        assert!(mount_a.may_hold_any_lease());
+
+        mount_b
+            .rename(ROOT_INODE, "foo2", ROOT_INODE, "bar2")
+            .unwrap();
+        let foo2_b = mount_b.create(ROOT_INODE, "foo2", 0o644, 0, 0).unwrap();
+        assert_ne!(foo2_b.inode, foo2_a.inode);
+
+        mount_a.unlink(ROOT_INODE, "foo2", false).unwrap();
+
+        assert!(
+            mount_a.cached_attr(foo2_a.inode).is_some(),
+            "live renamed inode foo2_a must remain cached"
+        );
+        assert!(
+            mount_a.file_lease(foo2_a.inode).is_some(),
+            "live renamed inode foo2_a must keep its active lease"
+        );
+        assert!(
+            mount_a.may_hold_any_lease(),
+            "session must keep tracking foo2_a's live lease"
+        );
+        assert!(
+            mount_a
+                .export_mount_state()
+                .held_file_leases
+                .iter()
+                .any(|l| l.inode == foo2_a.inode),
+            "held_file_leases must still include foo2_a"
+        );
+
+        mount_a.flush_all_and_release_idle().unwrap();
+
+        let bar2_attr = mount_b.lookup(ROOT_INODE, "bar2").unwrap();
+        assert_eq!(bar2_attr.inode, foo2_a.inode);
+        let h_b = mount_b.open(bar2_attr.inode, OpenFlags::READ_ONLY).unwrap();
+        assert_eq!(
+            mount_b.read(h_b, 0, 64).unwrap(),
+            b"deferred-flush-at-bar2",
+            "deferred dirty writes on foo2_a must be published and readable at bar2"
+        );
+        mount_b.close(h_b).unwrap();
+    }
+}
+
+#[test]
+fn contiguous_2200_page_leased_create_coalesces_to_single_extent_and_splits_on_overwrite() {
+    let server = MockVolumeServer::new(10);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(10, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(10, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let ino = mount_a
+        .create(ROOT_INODE, "contig_9m.bin", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    let h = mount_a.open(ino, OpenFlags::WRITE_ONLY).unwrap();
+    let mut payload = vec![0u8; 2200 * 4096];
+    for (page, chunk) in payload.chunks_mut(4096).enumerate() {
+        chunk.fill((page % 251) as u8);
+    }
+    mount_a.write(h, 0, &payload).unwrap();
+    assert_eq!(mount_a.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    mount_a.close(h).unwrap();
+
+    // Must have coalesced all 2,200 contiguous pages into 2 blob-cap-bounded ExtentDeltas in 1 PublishDirBatch frame.
+    let batch_rpcs: Vec<_> = server
+        .rpc_log()
+        .into_iter()
+        .filter(|r| matches!(r.request, VolumeRequest::PublishDirBatch { .. }))
+        .collect();
+    assert_eq!(batch_rpcs.len(), 1);
+    let encoded_len = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: 1,
+        seq: 1,
+        request: batch_rpcs[0].request.clone(),
+    })
+    .encode_frame(1)
+    .unwrap()
+    .len();
+    assert!(
+        encoded_len <= rvisor_warden_volume::transport::MAX_RELAY_FRAME_LEN,
+        "PublishDirBatch frame {encoded_len} exceeded relay limit"
+    );
+    match &batch_rpcs[0].request {
+        VolumeRequest::PublishDirBatch { ops, .. } => {
+            assert_eq!(ops.len(), 1);
+            match &ops[0] {
+                DirBatchOp::CreateFile { extents, size, .. } => {
+                    let blob_cap = rvisor_warden_volume::cache::MAX_EXTENT_UPLOAD_BYTES as u64;
+                    assert_eq!(blob_cap, rvisor_blob::DEFAULT_BLOB_CAP as u64);
+                    assert_eq!(
+                        extents.len(),
+                        2,
+                        "2200 contiguous pages (9,011,200 B) must coalesce to 2 blob-cap-bounded extents"
+                    );
+                    assert_eq!(extents[0].file_offset, 0);
+                    assert_eq!(extents[0].len, blob_cap);
+                    assert_eq!(extents[1].file_offset, blob_cap);
+                    assert_eq!(extents[1].len, (2200 * 4096) as u64 - blob_cap);
+                    assert_eq!(*size, (2200 * 4096) as u64);
+                }
+                other => panic!("expected CreateFile, got {other:?}"),
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    // Release dir lease so mount_b can look up and read back identically.
+    mount_a.release_idle_leases().unwrap();
+    let attr_b = mount_b.lookup(ROOT_INODE, "contig_9m.bin").unwrap();
+    assert_eq!(attr_b.size, (2200 * 4096) as u64);
+    let hb = mount_b.open(attr_b.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hb, 0, payload.len()).unwrap(), payload);
+    mount_b.close(hb).unwrap();
+    mount_b.release_idle_leases().unwrap();
+
+    // Single-page mid-file overwrite must split the coalesced extent cleanly on both client and server.
+    let mid_page = 1100usize;
+    let mid_offset = (mid_page * 4096) as u64;
+    let replacement = vec![0xEEu8; 4096];
+    let hw = mount_a.open(ino, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount_a.write(hw, mid_offset, &replacement).unwrap();
+    mount_a.close(hw).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    payload[mid_page * 4096..(mid_page + 1) * 4096].copy_from_slice(&replacement);
+    let hb2 = mount_b.open(attr_b.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hb2, 0, payload.len()).unwrap(), payload);
+    mount_b.close(hb2).unwrap();
+}
+
+#[test]
+fn sparse_2200_page_leased_create_with_trailing_truncate_splits_and_publishes_within_relay_limit() {
+    let server = MockVolumeServer::new(11);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(11, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(11, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let ino = mount_a
+        .create(ROOT_INODE, "sparse_leased.bin", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    let h = mount_a.open(ino, OpenFlags::WRITE_ONLY).unwrap();
+    let num_pages = 2200usize;
+    for i in 0..num_pages {
+        let off = (i as u64) * 8192;
+        let page = vec![(i % 251) as u8; 4096];
+        mount_a.write(h, off, &page).unwrap();
+    }
+    let last_dirty_end = ((num_pages - 1) as u64) * 8192 + 4096;
+    let trailing_size = last_dirty_end + 16384;
+    mount_a.truncate(ino, trailing_size).unwrap();
+
+    assert_eq!(mount_a.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    assert!(!mount_a.has_unpublished_state(ino));
+    mount_a.close(h).unwrap();
+
+    // Every wire frame sent to the server must stay <= MAX_RELAY_FRAME_LEN.
+    let mut dir_batch_count = 0usize;
+    let mut publish_count = 0usize;
+    let mut truncate_count = 0usize;
+    for call in server.rpc_log() {
+        let frame_len = VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 1,
+            seq: 1,
+            request: call.request.clone(),
+        })
+        .encode_frame(1)
+        .unwrap()
+        .len();
+        assert!(
+            frame_len <= rvisor_warden_volume::transport::MAX_RELAY_FRAME_LEN,
+            "RPC {:?} frame length {frame_len} exceeded MAX_RELAY_FRAME_LEN",
+            call.request
+        );
+        match call.request {
+            VolumeRequest::PublishDirBatch { .. } => dir_batch_count += 1,
+            VolumeRequest::Publish { .. } => publish_count += 1,
+            VolumeRequest::Truncate { new_size, .. } if new_size == trailing_size => {
+                truncate_count += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(dir_batch_count, 1);
+    assert!(publish_count >= 1, "expected continuation Publish RPC(s)");
+    assert_eq!(truncate_count, 1, "expected trailing Truncate RPC");
+
+    // Verify full size and spot-check pages across prefix, continuation, sparse holes, and tail.
+    mount_a.release_idle_leases().unwrap();
+    let attr_b = mount_b.lookup(ROOT_INODE, "sparse_leased.bin").unwrap();
+    assert_eq!(attr_b.size, trailing_size);
+    let hb = mount_b.open(attr_b.inode, OpenFlags::READ_ONLY).unwrap();
+    for i in [0usize, 1, 1000, 2000, 2115, 2116, 2150, 2199] {
+        let off = (i as u64) * 8192;
+        assert_eq!(
+            mount_b.read(hb, off, 4096).unwrap(),
+            vec![(i % 251) as u8; 4096],
+            "mismatch at sparse page {i}"
+        );
+        assert_eq!(
+            mount_b.read(hb, off + 4096, 4096).unwrap(),
+            vec![0u8; 4096],
+            "expected zero hole after sparse page {i}"
+        );
+    }
+    assert_eq!(
+        mount_b.read(hb, last_dirty_end, 16384).unwrap(),
+        vec![0u8; 16384]
+    );
+    mount_b.close(hb).unwrap();
+}
+
+#[test]
+fn sparse_2200_page_leased_create_mid_continuation_failure_retries_with_zero_data_loss() {
+    let server = MockVolumeServer::new(12);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&server));
+    let failed_once = Arc::new(AtomicBool::new(false));
+    let failed_once_cb = Arc::clone(&failed_once);
+    transport_a.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+        if matches!(req, VolumeRequest::Publish { .. })
+            && !failed_once_cb.swap(true, Ordering::SeqCst)
+        {
+            Some((
+                FaultMode::BeforeApply,
+                VolumeClientError::Remote {
+                    code: wire_code::IO,
+                    message: "injected continuation publish failure".into(),
+                },
+            ))
+        } else {
+            None
+        }
+    }));
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(12, JobId::new(0, 1), PlacementEpoch(1)).with_max_reconnect_retries(0),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(12, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let ino = mount_a
+        .create(ROOT_INODE, "sparse_retry.bin", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    let h = mount_a.open(ino, OpenFlags::WRITE_ONLY).unwrap();
+    let num_pages = 2200usize;
+    for i in 0..num_pages {
+        let off = (i as u64) * 8192;
+        mount_a.write(h, off, &[(i % 241) as u8; 4096]).unwrap();
+    }
+    let last_dirty_end = ((num_pages - 1) as u64) * 8192 + 4096;
+    let trailing_size = last_dirty_end + 8192;
+    mount_a.truncate(ino, trailing_size).unwrap();
+
+    // First flush commits the empty CreateFile, then fails on the first continuation Publish.
+    assert!(matches!(
+        mount_a.flush_dir_batch(ROOT_INODE),
+        Err(VolumeClientError::Remote {
+            code: wire_code::IO,
+            ..
+        })
+    ));
+    assert!(failed_once.load(Ordering::SeqCst));
+    assert_eq!(mount_a.pending_dir_ops(ROOT_INODE), 0);
+    assert!(
+        mount_a.has_unpublished_state(ino),
+        "remaining dirty pages and unpublished_size must be preserved after mid-continuation error"
+    );
+
+    // Retry via sync_mount completes remaining dirty pages + trailing truncate with zero data loss.
+    mount_a.sync_mount().unwrap();
+    assert!(!mount_a.has_unpublished_state(ino));
+    mount_a.close(h).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    let attr_b = mount_b.lookup(ROOT_INODE, "sparse_retry.bin").unwrap();
+    assert_eq!(attr_b.size, trailing_size);
+    let hb = mount_b.open(attr_b.inode, OpenFlags::READ_ONLY).unwrap();
+    for i in [0usize, 1024, 2115, 2116, 2199] {
+        let off = (i as u64) * 8192;
+        assert_eq!(
+            mount_b.read(hb, off, 4096).unwrap(),
+            vec![(i % 241) as u8; 4096]
+        );
+    }
+    assert_eq!(
+        mount_b.read(hb, last_dirty_end, 8192).unwrap(),
+        vec![0u8; 8192]
+    );
+    mount_b.close(hb).unwrap();
+}
+
+#[test]
+fn sparse_2200_page_unleased_publish_with_expected_base_versions_chunks_within_relay_limit() {
+    let server = MockVolumeServer::new(13);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(13, JobId::new(0, 1), PlacementEpoch(1))
+            .with_extent_conflict_policy(ExtentConflictPolicy::FailClosed),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(13, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let ino = mount_a
+        .create(ROOT_INODE, "sparse_unleased.bin", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    let h = mount_a.open(ino, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let num_pages = 2200usize;
+    for i in 0..num_pages {
+        let off = (i as u64) * 8192;
+        mount_a.write(h, off, &[(i % 239) as u8; 4096]).unwrap();
+    }
+    let published_bytes = mount_a.publish_dirty(ino).unwrap();
+    assert_eq!(published_bytes, (num_pages * 4096) as u64);
+    assert!(!mount_a.has_unpublished_state(ino));
+    mount_a.close(h).unwrap();
+
+    let mut publish_rpcs = 0usize;
+    for call in server.rpc_log() {
+        let frame_len = VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: 1,
+            seq: 1,
+            request: call.request.clone(),
+        })
+        .encode_frame(1)
+        .unwrap()
+        .len();
+        assert!(
+            frame_len <= rvisor_warden_volume::transport::MAX_RELAY_FRAME_LEN,
+            "RPC frame {frame_len} exceeded MAX_RELAY_FRAME_LEN"
+        );
+        if let VolumeRequest::Publish {
+            expected_base_versions,
+            ..
+        } = &call.request
+        {
+            publish_rpcs += 1;
+            assert!(
+                expected_base_versions.is_some(),
+                "FailClosed policy must send expected_base_versions"
+            );
+        }
+    }
+    assert!(
+        publish_rpcs >= 2,
+        "2,200 non-coalescible pages with expected_base_versions must chunk into >= 2 Publish RPCs, got {publish_rpcs}"
+    );
+
+    let attr_b = mount_b.lookup(ROOT_INODE, "sparse_unleased.bin").unwrap();
+    assert_eq!(attr_b.size, ((num_pages - 1) as u64) * 8192 + 4096);
+    let hb = mount_b.open(attr_b.inode, OpenFlags::READ_ONLY).unwrap();
+    for i in [0usize, 500, 1600, 1650, 2199] {
+        let off = (i as u64) * 8192;
+        assert_eq!(
+            mount_b.read(hb, off, 4096).unwrap(),
+            vec![(i % 239) as u8; 4096]
+        );
+    }
+    mount_b.close(hb).unwrap();
+}
+
+#[test]
+fn dir_lease_lost_size_only_file_returns_inconsistent_state_without_rpcs() {
+    let server = MockVolumeServer::new(14);
+    let blobs = MockBlobStore::new();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(14, JobId::new(0, 1), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let ino = mount
+        .create(ROOT_INODE, "size_only_lost.bin", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    // Extend local_size > attr.size (4096 > 0) with zero dirty pages, setting unpublished_size.
+    mount.truncate(ino, 4096).unwrap();
+
+    // Force-revoke the directory lease on the server before CreateFile ever publishes, then
+    // trigger stale-epoch detection via flush_dir_batch.
+    server.force_revoke_dir_lease(ROOT_INODE);
+    assert!(matches!(
+        mount.flush_dir_batch(ROOT_INODE),
+        Err(VolumeClientError::StaleLeaseEpoch { .. })
+    ));
+
+    let rpcs_before = server.rpc_log().len();
+    assert!(matches!(
+        mount.publish_dirty(ino),
+        Err(VolumeClientError::InconsistentState(_))
+    ));
+    let new_rpcs = &server.rpc_log()[rpcs_before..];
+    assert!(
+        new_rpcs.iter().all(|c| !matches!(
+            c.request,
+            VolumeRequest::AcquireLease { .. } | VolumeRequest::Truncate { .. }
+        )),
+        "dir-lease-lost size-only inode must not send AcquireLease or Truncate RPCs: {new_rpcs:?}"
+    );
+}
+
+#[test]
+fn sparse_2200_page_leased_create_trailing_truncate_failure_retries_via_sync_mount() {
+    let server = MockVolumeServer::new(15);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&server));
+    let failed_trunc = Arc::new(AtomicBool::new(false));
+    let failed_trunc_cb = Arc::clone(&failed_trunc);
+    transport_a.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+        if matches!(req, VolumeRequest::Truncate { .. })
+            && !failed_trunc_cb.swap(true, Ordering::SeqCst)
+        {
+            Some((
+                FaultMode::BeforeApply,
+                VolumeClientError::Remote {
+                    code: wire_code::IO,
+                    message: "injected trailing truncate failure".into(),
+                },
+            ))
+        } else {
+            None
+        }
+    }));
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(15, JobId::new(0, 1), PlacementEpoch(1)).with_max_reconnect_retries(0),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(15, JobId::new(0, 2), PlacementEpoch(1)),
+        Arc::clone(&server),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let ino = mount_a
+        .create(ROOT_INODE, "sparse_trunc_retry.bin", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    let h = mount_a.open(ino, OpenFlags::WRITE_ONLY).unwrap();
+    let num_pages = 2200usize;
+    for i in 0..num_pages {
+        let off = (i as u64) * 8192;
+        mount_a.write(h, off, &[(i % 233) as u8; 4096]).unwrap();
+    }
+    let last_dirty_end = ((num_pages - 1) as u64) * 8192 + 4096;
+    let trailing_size = last_dirty_end + 12288;
+    mount_a.truncate(ino, trailing_size).unwrap();
+
+    // CreateFile + all continuation Publish chunks commit; only the final trailing Truncate fails.
+    assert!(matches!(
+        mount_a.flush_dir_batch(ROOT_INODE),
+        Err(VolumeClientError::Remote {
+            code: wire_code::IO,
+            ..
+        })
+    ));
+    assert!(failed_trunc.load(Ordering::SeqCst));
+    assert_eq!(mount_a.pending_dir_ops(ROOT_INODE), 0);
+    assert!(
+        mount_a.has_unpublished_state(ino),
+        "pending trailing truncate must keep inode marked unpublished"
+    );
+
+    // Retry via sync_mount issues the trailing Truncate without re-publishing clean extents.
+    let publish_count_before = server
+        .rpc_log()
+        .iter()
+        .filter(|c| matches!(c.request, VolumeRequest::Publish { .. }))
+        .count();
+    mount_a.sync_mount().unwrap();
+    assert!(!mount_a.has_unpublished_state(ino));
+    let publish_count_after = server
+        .rpc_log()
+        .iter()
+        .filter(|c| matches!(c.request, VolumeRequest::Publish { .. }))
+        .count();
+    assert_eq!(
+        publish_count_after, publish_count_before,
+        "retry should only send trailing Truncate, not re-publish already-clean extents"
+    );
+    mount_a.close(h).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    let attr_b = mount_b
+        .lookup(ROOT_INODE, "sparse_trunc_retry.bin")
+        .unwrap();
+    assert_eq!(attr_b.size, trailing_size);
+    let hb = mount_b.open(attr_b.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        mount_b.read(hb, last_dirty_end, 12288).unwrap(),
+        vec![0u8; 12288]
+    );
+    assert_eq!(
+        mount_b
+            .read(hb, ((num_pages - 1) as u64) * 8192, 4096)
+            .unwrap(),
+        vec![((num_pages - 1) % 233) as u8; 4096]
+    );
+    mount_b.close(hb).unwrap();
+}
+
+#[test]
+fn rename_dir_with_own_root_lease_preserves_dir_to_root() {
+    let srv = MockVolumeServer::new(479);
+    let blobs = MockBlobStore::new();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(479, JobId::new(1, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let parent_a = mount.mkdir(ROOT_INODE, "parent_a", 0o755, 0, 0).unwrap();
+    let child_own = mount
+        .mkdir(parent_a.inode, "child_own", 0o755, 0, 0)
+        .unwrap();
+    let outside = mount.mkdir(ROOT_INODE, "outside", 0o755, 0, 0).unwrap();
+
+    let ep_parent = mount.acquire_dir_lease(parent_a.inode).unwrap();
+    let ep_child = mount.acquire_dir_lease(child_own.inode).unwrap();
+    assert_ne!(ep_parent, ep_child);
+
+    // Create a nested directory under `parent_a`'s lease as well.
+    let nested_in_parent = mount
+        .mkdir(parent_a.inode, "nested_in_parent", 0o755, 0, 0)
+        .unwrap();
+    assert_eq!(mount.dir_lease(nested_in_parent.inode), Some(ep_parent));
+
+    // Move `child_own` (which holds its own root lease) out of `parent_a` into `outside`.
+    mount
+        .rename(parent_a.inode, "child_own", outside.inode, "child_moved")
+        .unwrap();
+
+    // `child_own`'s own root lease must still be tracked in `dir_to_root` and usable locally.
+    assert_eq!(
+        mount.dir_lease(child_own.inode),
+        Some(ep_child),
+        "moving a directory that holds its own root lease must preserve dir_to_root"
+    );
+    let rpcs_before = srv.rpc_count();
+    let local_file = mount
+        .create(child_own.inode, "under_moved.txt", 0o644, 0, 0)
+        .unwrap();
+    assert_eq!(
+        srv.rpc_count(),
+        rpcs_before,
+        "child_own's own dir lease must still batch local creates with zero RPCs"
+    );
+    assert_eq!(
+        mount
+            .lookup(child_own.inode, "under_moved.txt")
+            .unwrap()
+            .inode,
+        local_file.inode
+    );
+
+    // Moving `nested_in_parent` (owned by `parent_a`) out of `parent_a` must detach it.
+    mount
+        .rename(
+            parent_a.inode,
+            "nested_in_parent",
+            outside.inode,
+            "nested_moved",
+        )
+        .unwrap();
+    assert_eq!(
+        mount.dir_lease(nested_in_parent.inode),
+        None,
+        "moving a nested directory out of its leased root must detach it from dir_to_root"
+    );
+}
+
+#[test]
+fn unlock_waits_for_in_flight_handover_locks_during_file_recall() {
+    let srv = MockVolumeServer::new(480);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(480, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(480, JobId::new(2, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let f = mount_a
+        .create(ROOT_INODE, "locked.txt", 0o644, 0, 0)
+        .unwrap();
+    let _h = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, ep) = mount_a.file_lease(f.inode).unwrap();
+    assert_eq!(
+        mount_a
+            .lock(f.inode, 77, LockKind::Exclusive, 0, 64)
+            .unwrap(),
+        LockResult::Acquired
+    );
+
+    let handover_entered = SyncTestLatch::new();
+    let allow_handover = SyncTestLatch::new();
+    {
+        let entered = Arc::clone(&handover_entered);
+        let allow = Arc::clone(&allow_handover);
+        transport_a.state.lock().unwrap().on_before_handover_locks = Some(Box::new(move || {
+            entered.signal();
+            allow.wait("allow HandoverLocks to proceed");
+        }));
+    }
+
+    let mount_a_recall = Arc::clone(&mount_a);
+    let recall_thread = thread::spawn(move || mount_a_recall.handle_file_recall(f.inode, ep));
+
+    handover_entered.wait("handle_file_recall paused before HandoverLocks");
+
+    let unlock_finished = Arc::new(AtomicBool::new(false));
+    let unlock_finished_bg = Arc::clone(&unlock_finished);
+    let mount_a_unlock = Arc::clone(&mount_a);
+    let unlock_thread = thread::spawn(move || {
+        let res = mount_a_unlock.unlock(f.inode, 77, 0, 64);
+        unlock_finished_bg.store(true, Ordering::Release);
+        res
+    });
+
+    // Give `unlock` time to reach `recall_done_cv.wait(...)` and verify it does NOT
+    // send `Lock(Unlock)` ahead of the in-flight `HandoverLocks`.
+    thread::sleep(Duration::from_millis(25));
+    assert!(
+        !unlock_finished.load(Ordering::Acquire),
+        "unlock must wait for active recall (in-flight HandoverLocks) to finish"
+    );
+
+    allow_handover.signal();
+
+    let recall_outcome = recall_thread.join().unwrap().unwrap();
+    assert!(matches!(
+        recall_outcome,
+        FileRecallOutcome::Released {
+            locks_handed_over: 1,
+            ..
+        }
+    ));
+    unlock_thread.join().unwrap().unwrap();
+
+    assert!(
+        srv.server_locks(f.inode).is_empty(),
+        "service must have zero locks remaining after HandoverLocks + Unlock"
+    );
+    assert_eq!(
+        mount_b
+            .lock(f.inode, 88, LockKind::Exclusive, 0, 64)
+            .unwrap(),
+        LockResult::Acquired,
+        "another mount must immediately acquire an exclusive lock on the unlocked range"
+    );
+}
+
+#[test]
+fn concurrent_failing_opens_on_uncached_inode_release_orphaned_session_epoch() {
+    let srv = MockVolumeServer::new(481);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(481, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(481, JobId::new(2, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Create the file from `mount_b` so `f.inode` is uncached on `mount_a`.
+    let f = mount_b
+        .create(ROOT_INODE, "uncached.txt", 0o644, 0, 0)
+        .unwrap();
+    assert!(mount_a.cached_attr(f.inode).is_none());
+
+    let a_in_getattr = SyncTestLatch::new();
+    let allow_a_getattr_fail = SyncTestLatch::new();
+    {
+        let entered = Arc::clone(&a_in_getattr);
+        let allow = Arc::clone(&allow_a_getattr_fail);
+        let mut st = transport_a.state.lock().unwrap();
+        st.on_before_getattr = Some(Box::new(move || {
+            entered.signal();
+            allow.wait("allow Open A Getattr failure");
+        }));
+        st.getattr_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::PermissionDenied("injected getattr failure for Open A".into()),
+        ));
+    }
+
+    let mount_a_1 = Arc::clone(&mount_a);
+    let open_a = thread::spawn(move || mount_a_1.open(f.inode, OpenFlags::EXCLUSIVE_WRITE));
+
+    // Wait until Open A has acquired epoch E (tracked in session) and entered Getattr.
+    a_in_getattr.wait("Open A entered Getattr after acquiring write lease");
+    assert!(
+        srv.has_file_lease(f.inode, JobId::new(1, 1)),
+        "Open A must have acquired a file lease on the service before Getattr"
+    );
+
+    let b_in_acquire = SyncTestLatch::new();
+    let allow_b_acquire_fail = SyncTestLatch::new();
+    {
+        let entered = Arc::clone(&b_in_acquire);
+        let allow = Arc::clone(&allow_b_acquire_fail);
+        let mut st = transport_a.state.lock().unwrap();
+        st.on_before_acquire_file = Some(Box::new(move || {
+            entered.signal();
+            allow.wait("allow Open B AcquireLease failure");
+        }));
+        st.acquire_file_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::PermissionDenied("injected acquire failure for Open B".into()),
+        ));
+    }
+
+    let mount_a_2 = Arc::clone(&mount_a);
+    let open_b = thread::spawn(move || mount_a_2.open(f.inode, OpenFlags::EXCLUSIVE_WRITE));
+
+    // Wait until Open B is also inside `InFlightAcquireGuard` (`in_flight_acquires == 2`).
+    b_in_acquire.wait("Open B entered AcquireLease while Open A is in flight");
+
+    // Let Open A fail first: its `release_file_lease_if_idle(Some(E))` sees `in_flight_acquires == 1`
+    // and skips release.
+    allow_a_getattr_fail.signal();
+    assert!(
+        open_a.join().unwrap().is_err(),
+        "Open A must fail on injected Getattr error"
+    );
+
+    // Now let Open B fail: its `maybe_release_idle_lease` must fall back to the session's
+    // tracked file lease epoch for the uncached inode and release E!
+    allow_b_acquire_fail.signal();
+    assert!(
+        open_b.join().unwrap().is_err(),
+        "Open B must fail on injected AcquireLease error"
+    );
+
+    assert!(
+        !mount_a.may_hold_any_lease(),
+        "session must not retain an orphaned file lease epoch after both opens fail"
+    );
+    assert!(
+        mount_a.export_mount_state().held_file_leases.is_empty(),
+        "held_file_leases must be empty"
+    );
+    assert!(
+        !srv.has_file_lease(f.inode, JobId::new(1, 1)),
+        "service must not retain an orphaned file lease after both opens fail"
+    );
 }

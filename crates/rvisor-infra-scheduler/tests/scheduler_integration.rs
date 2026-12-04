@@ -180,6 +180,8 @@ fn join_worker(
 
 fn make_create(req_id: RequestId, tier: JobTier, deadline_unix_ms: u64) -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
@@ -957,6 +959,8 @@ fn manifest_resume_drain_and_terminate_forwarding() {
 
     let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
     let resume_req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: tag,
         kind: JobKind::Sandbox,
@@ -1422,6 +1426,8 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
         let mut req_id = [0x80; 16];
         req_id[15] = round;
         let resume = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: tag,
             kind: JobKind::Sandbox,
@@ -4733,4 +4739,102 @@ fn join_negotiates_the_current_protocol_version_end_to_end_and_refuses_older_ver
         other => panic!("expected JoinResponse, got {other:?}"),
     }
     wait_for_worker_count(&sched, 1, Duration::from_secs(2));
+}
+
+#[test]
+fn gpu_request_placement_tracks_models_until_exit() {
+    use rvisor_protocol::{GpuClass, GpuKind, GpuSlotClass, SpawnItem};
+
+    for mixed in [false, true] {
+        let sched =
+            SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0")).unwrap();
+        let log = sched.shared_log().unwrap().clone();
+        let probe = |models: &[&str]| {
+            let mut p = default_probe(HostArch::X86_64, false);
+            p.gpu_count = models.len() as u16;
+            p.gpu_classes = models
+                .iter()
+                .enumerate()
+                .map(|(idx, model)| GpuSlotClass {
+                    class: GpuClass {
+                        pci_device_id: idx as u16,
+                        ..Default::default()
+                    },
+                    model: model.to_string(),
+                    count: 1,
+                })
+                .collect();
+            p
+        };
+        let (mut a, ja) = join_worker(
+            sched.local_addr(),
+            "a",
+            probe(if mixed { &["H100", "L40S"] } else { &["H100"] }),
+        );
+        let (mut b, jb) = join_worker(
+            sched.local_addr(),
+            "b",
+            probe(if mixed { &["L40S"] } else { &[] }),
+        );
+        wait_for_worker_count(&sched, 2, Duration::from_secs(2));
+        let submit = |seq, kind: &str, preferred| {
+            let now = now_unix_ms();
+            let mut req = make_create([seq; 16], JobTier::OnDemand, now + 60_000);
+            req.cpu_millis = 125;
+            req.affinity_hint.worker_id = preferred;
+            if !kind.is_empty() {
+                req.gpu_count = 1;
+                req.gpu_kind = GpuKind::new(kind).unwrap();
+            }
+            log.append_create(None, req, now).unwrap().job_id
+        };
+        let receive = |stream: &mut TcpStream, id, kind: &str| -> SpawnItem {
+            let WorkerMessage::SpawnBatch(batch) = read_frame(stream) else {
+                panic!("expected spawn")
+            };
+            assert_eq!(batch.items.len(), 1);
+            let item = batch.items[0];
+            assert_eq!(item.job_id, id);
+            assert_eq!(item.gpu_count, u16::from(!kind.is_empty()));
+            assert_eq!(item.gpu_kind.as_str(), kind);
+            item
+        };
+
+        let first = receive(&mut a, submit(1, "h100", jb.worker_id), "h100");
+        let waiting = submit(2, "h100", jb.worker_id);
+        submit(3, "unknown", ja.worker_id);
+        if mixed {
+            receive(&mut a, submit(4, "l40s", ja.worker_id), "l40s");
+            receive(&mut b, submit(5, "l40s", ja.worker_id), "l40s");
+        }
+        receive(&mut a, submit(6, "", ja.worker_id), "");
+        receive(&mut b, submit(7, "", jb.worker_id), "");
+        for stream in [&mut a, &mut b] {
+            assert!(try_read_frame(stream, Duration::from_millis(60)).is_none());
+        }
+        send_frame(
+            &mut a,
+            &WorkerMessage::ExitReport(ExitReport {
+                lease_term: ja.lease_term,
+                record: ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: first.job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: ja.worker_id,
+                    epoch: first.epoch,
+                    attempt: first.attempt,
+                    exit_code: 0,
+                    exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                },
+                result: BlobId::ZERO,
+            }),
+            9,
+        );
+        assert!(
+            matches!(read_frame(&mut a), WorkerMessage::ExitAck { job_id, .. } if job_id == first.job_id)
+        );
+        receive(&mut a, waiting, "h100");
+    }
 }

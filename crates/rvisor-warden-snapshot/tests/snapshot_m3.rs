@@ -248,6 +248,7 @@ struct MockPlatform {
     caps: PlatformCaps,
     layout: AddressSpaceLayout,
     next_space_id: AtomicU64,
+    map_calls: AtomicU64,
     spaces: RwLock<HashMap<SpaceId, RwLock<BTreeMap<u64, Prot>>>>,
 }
 
@@ -265,8 +266,13 @@ impl MockPlatform {
             },
             layout: ARM64_LAYOUT,
             next_space_id: AtomicU64::new(1),
+            map_calls: AtomicU64::new(0),
             spaces: RwLock::new(HashMap::new()),
         })
+    }
+
+    fn map_calls(&self) -> u64 {
+        self.map_calls.load(Ordering::Relaxed)
     }
 }
 
@@ -313,6 +319,7 @@ impl Platform for MockPlatform {
         prot: Prot,
     ) -> Result<(), PlatformError> {
         let _ = src;
+        self.map_calls.fetch_add(1, Ordering::Relaxed);
         let spaces = self.spaces.read().unwrap();
         let s = spaces.get(&space).ok_or(PlatformError::InvalidArgument)?;
         let mut pages = s.write().unwrap();
@@ -6278,4 +6285,422 @@ fn fetch_from_the_fault_reads_bytes_again_on_a_descending_scan() {
     let (_, down) = lazy_read_in_order(&store, &manifest_id, 16, false, &descending);
     assert_eq!(up, FETCH_DATA_PAGES * PAGE_SIZE_U64);
     assert!(down > up, "descending read {down} bytes, ascending {up}");
+}
+
+/// Regression test for issue #2699: restoring a 70,000-page (~274 MiB, exceeding Linux's
+/// default `vm.max_map_count = 65530`) private anonymous VMA with interspersed non-zero
+/// pages and touching every page sequentially must coalesce zero runs directly into
+/// `ActiveState` (skipping `FileContent`), keeping `page_in_calls`, `zero_faults`, and
+/// `platform.map` calls O(N/512) instead of O(N), while preserving non-zero pages and
+/// supporting incremental re-snapshot round-trip.
+#[test]
+fn lazy_zero_fault_70k_pages_coalesces_direct_private_vmas_and_preserves_data() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    const TOTAL_PAGES: u64 = 70_000;
+    let va = 0x4000_0000u64;
+    let nonzero_pages = [0u64, 100, 10_000, 35_000, 69_999];
+
+    let manifest_id = capture_one_space(&store, |mm, reg, as_h| {
+        mm.mmap_anonymous(
+            reg,
+            as_h,
+            va,
+            TOTAL_PAGES * PAGE_SIZE_U64,
+            rw_prot(),
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+        )
+        .unwrap();
+        for &p in &nonzero_pages {
+            mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &page_pattern(269, p))
+                .unwrap();
+        }
+        Vec::new()
+    });
+
+    let pool2 = Arc::new(ExtentPool::new());
+    let platform2 = MockPlatform::new();
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let mm2 = MmManager::new(
+        &ts2,
+        Arc::clone(&pool2),
+        Arc::clone(&platform2),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg2 = q2.register();
+    let sr = SchemaRegistry::new();
+    let clk = ClockRebase::new();
+    let mut empty_targets: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut r_in = RestoreInput {
+        schema_registry: &sr,
+        clock_rebase: &clk,
+        tasks: Some(&tasks2),
+        mm: Some(&mm2),
+        thread: Some(&reg2),
+        deferred: None,
+        tables: &mut empty_targets,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let mut res = SnapshotEngine::restore_snapshot(
+        &store,
+        &manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in,
+    )
+    .unwrap();
+    let ras = res.restored_spaces[0].1;
+
+    // Touch every page sequentially via demand faults (reads + writes on zero runs).
+    let mut word = [0u8; 8];
+    let mut buf = [0u8; PAGE_SIZE];
+    let write_targets = [50u64, 5_000, 50_000, 69_000];
+    for p in 0..TOTAL_PAGES {
+        let pva = va + p * PAGE_SIZE_U64;
+        if nonzero_pages.contains(&p) {
+            mm2.copy_in(ras, pva, &mut buf).unwrap();
+            assert_eq!(buf, page_pattern(269, p), "non-zero page {p} corrupted");
+        } else {
+            mm2.copy_in(ras, pva, &mut word).unwrap();
+            assert_eq!(word, [0u8; 8], "zero page {p} not zero");
+            if write_targets.contains(&p) {
+                mm2.copy_out(ras, pva, &page_pattern(77, p)).unwrap();
+            }
+        }
+    }
+
+    let page_in_calls: u64 = res.backings.iter().map(|b| b.stats().page_in_calls).sum();
+    let zero_faults: u64 = res.backings.iter().map(|b| b.stats().zero_faults).sum();
+    let map_calls = platform2.map_calls();
+
+    assert!(
+        page_in_calls < 500,
+        "expected coalesced page_in_calls < 500 for {TOTAL_PAGES} pages, got {page_in_calls}"
+    );
+    assert!(
+        zero_faults < 500,
+        "expected coalesced zero_faults < 500 for {TOTAL_PAGES} pages, got {zero_faults}"
+    );
+    assert!(
+        map_calls < 500,
+        "expected coalesced platform.map calls < 500 for {TOTAL_PAGES} pages (must stay far below vm.max_map_count=65530), got {map_calls}"
+    );
+
+    // Direct-private zero runs must NOT populate FileContent's page cache.
+    let lazy_fc = res.lazy_backing_files[0];
+    let fc_info = mm2.file_content_info(lazy_fc).unwrap();
+    assert!(
+        fc_info.cached_pages <= (nonzero_pages.len() as u64) * 64,
+        "direct-private zero runs must not populate FileContent, cached_pages={}",
+        fc_info.cached_pages
+    );
+
+    // Incremental re-snapshot after writes across zero runs -> restore -> verify exact bytes!
+    let stw = StopTheWorldCoordinator::new();
+    let mut delta_opts = CaptureOptions::durable_delta(JobId::new(2699, 1), HostArch::Arm64);
+    delta_opts.parts = SnapshotParts::MEMORY;
+    let spaces2 = [(1u64, ras)];
+    let empty_tables: [&dyn rvisor_warden_snapshot::SnapshotTableSource; 0] = [];
+    let cap_in2 = CaptureInput {
+        tasks: &tasks2,
+        stw: &stw,
+        quiescence: &q2,
+        clock_rebase: Some(&clk),
+        mm: Some(&mm2),
+        address_spaces: &spaces2,
+        file_contents: &[],
+        tables: &empty_tables,
+        secrets_provider: None,
+    };
+    let delta =
+        SnapshotEngine::capture_snapshot(&cap_in2, &store, delta_opts, &mut res.lineage, |_| {})
+            .unwrap();
+
+    mm2.destroy_address_space(&reg2, ras).unwrap();
+    for fc in res.lazy_backing_files {
+        mm2.destroy_file_content(&reg2, fc).unwrap();
+    }
+    assert_eq!(pool2.live_frames(), 1, "zero frame leaks after teardown");
+
+    // Restore from the incremental delta and verify non-zero, written, and untouched zero pages.
+    let pool3 = Arc::new(ExtentPool::new());
+    let platform3 = MockPlatform::new();
+    let q3 = QuiescenceDomain::new();
+    let ts3 = TableSet::new(Arc::clone(&q3));
+    let tasks3 = TaskTables::new(Arc::clone(&q3)).unwrap();
+    let mm3 = MmManager::new(
+        &ts3,
+        Arc::clone(&pool3),
+        Arc::clone(&platform3),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg3 = q3.register();
+    let mut empty_targets3: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut r_in3 = RestoreInput {
+        schema_registry: &sr,
+        clock_rebase: &clk,
+        tasks: Some(&tasks3),
+        mm: Some(&mm3),
+        thread: Some(&reg3),
+        deferred: None,
+        tables: &mut empty_targets3,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let res3 = SnapshotEngine::restore_snapshot(
+        &store,
+        &delta.manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in3,
+    )
+    .unwrap();
+    let ras3 = res3.restored_spaces[0].1;
+    for &p in &nonzero_pages {
+        mm3.copy_in(ras3, va + p * PAGE_SIZE_U64, &mut buf).unwrap();
+        assert_eq!(buf, page_pattern(269, p));
+    }
+    for &p in &write_targets {
+        mm3.copy_in(ras3, va + p * PAGE_SIZE_U64, &mut buf).unwrap();
+        assert_eq!(buf, page_pattern(77, p));
+    }
+    for &p in &[1u64, 51, 9_999, 25_000, 69_998] {
+        mm3.copy_in(ras3, va + p * PAGE_SIZE_U64, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; PAGE_SIZE], "untouched page {p} must stay zero");
+    }
+    mm3.destroy_address_space(&reg3, ras3).unwrap();
+    for fc in res3.lazy_backing_files {
+        mm3.destroy_file_content(&reg3, fc).unwrap();
+    }
+    assert_eq!(pool3.live_frames(), 1);
+}
+
+/// ExplicitZero entries overriding a non-zero fallback FileContent stay zero (never leak
+/// fallback bytes), while adjacent fallback pages read exact original file bytes, and
+/// missing gaps in both objects coalesce cleanly.
+#[test]
+fn lazy_zero_run_respects_explicit_zero_over_fallback_and_adjacent_fallback_data() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let va = 0x5200_0000u64;
+    let total_pages = 48u64;
+
+    let manifest_id = capture_one_space(&store, |mm, reg, as_h| {
+        let fc = mm.create_file_content(reg).unwrap();
+        mm.truncate_file(fc, total_pages * PAGE_SIZE_U64).unwrap();
+        // Populate [0..16) and [32..48) in fallback FileContent; leave [16..32) as sparse hole.
+        for p in (0..16u64).chain(32..48u64) {
+            mm.write_file(fc, p * PAGE_SIZE_U64, &page_pattern(42, p))
+                .unwrap();
+        }
+        mm.mmap_file(
+            reg,
+            as_h,
+            va,
+            total_pages * PAGE_SIZE_U64,
+            rw_prot(),
+            MAP_PRIVATE | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+        // Privately overwrite [4..12) with zeros -> captured as ExplicitZero in address space!
+        let zeros = [0u8; PAGE_SIZE];
+        for p in 4..12u64 {
+            mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &zeros).unwrap();
+        }
+        vec![(1, fc)]
+    });
+
+    let pool2 = Arc::new(ExtentPool::new());
+    let platform2 = MockPlatform::new();
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let mm2 = MmManager::new(
+        &ts2,
+        Arc::clone(&pool2),
+        Arc::clone(&platform2),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg2 = q2.register();
+    let sr = SchemaRegistry::new();
+    let clk = ClockRebase::new();
+    let mut empty_targets: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut r_in = RestoreInput {
+        schema_registry: &sr,
+        clock_rebase: &clk,
+        tasks: Some(&tasks2),
+        mm: Some(&mm2),
+        thread: Some(&reg2),
+        deferred: None,
+        tables: &mut empty_targets,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let res = SnapshotEngine::restore_snapshot(
+        &store,
+        &manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in,
+    )
+    .unwrap();
+    let ras = res.restored_spaces[0].1;
+    let mut buf = [0u8; PAGE_SIZE];
+
+    // Touch ExplicitZero [4..12) first, then sparse hole [16..32), then fallback data [0..4), [12..16), [32..48).
+    for p in 4..12u64 {
+        mm2.copy_in(ras, va + p * PAGE_SIZE_U64, &mut buf).unwrap();
+        assert_eq!(
+            buf, [0u8; PAGE_SIZE],
+            "ExplicitZero page {p} leaked fallback bytes"
+        );
+    }
+    for p in 16..32u64 {
+        mm2.copy_in(ras, va + p * PAGE_SIZE_U64, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; PAGE_SIZE], "sparse hole page {p} not zero");
+    }
+    for p in (0..4u64).chain(12..16u64).chain(32..48u64) {
+        mm2.copy_in(ras, va + p * PAGE_SIZE_U64, &mut buf).unwrap();
+        assert_eq!(buf, page_pattern(42, p), "fallback page {p} corrupted");
+    }
+
+    let zero_faults: u64 = res.backings.iter().map(|b| b.stats().zero_faults).sum();
+    assert!(
+        zero_faults <= 4,
+        "expected coalesced zero_faults <= 4 across [4..12) and [16..32), got {zero_faults}"
+    );
+
+    mm2.destroy_address_space(&reg2, ras).unwrap();
+    for fc in res.lazy_backing_files {
+        mm2.destroy_file_content(&reg2, fc).unwrap();
+    }
+    for (_, fc) in res.restored_files {
+        mm2.destroy_file_content(&reg2, fc).unwrap();
+    }
+    assert_eq!(pool2.live_frames(), 1);
+}
+
+/// MAP_SHARED restored zero runs batch into FileContent and remain coherent across two
+/// shared mappings of the same FileContent.
+#[test]
+fn lazy_zero_run_shared_file_batches_and_stays_coherent_across_two_mappings() {
+    let _h = test_host();
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let va_a = 0x5400_0000u64;
+    let va_b = 0x5500_0000u64;
+    let total_pages = 64u64;
+
+    let manifest_id = capture_one_space(&store, |mm, reg, as_h| {
+        let fc = mm.create_file_content(reg).unwrap();
+        mm.truncate_file(fc, total_pages * PAGE_SIZE_U64).unwrap();
+        // Write only the last page so [0..63) is a 63-page sparse zero run.
+        mm.write_file(fc, 63 * PAGE_SIZE_U64, &page_pattern(55, 63))
+            .unwrap();
+        mm.mmap_file(
+            reg,
+            as_h,
+            va_a,
+            total_pages * PAGE_SIZE_U64,
+            rw_prot(),
+            MAP_SHARED | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+        mm.mmap_file(
+            reg,
+            as_h,
+            va_b,
+            total_pages * PAGE_SIZE_U64,
+            rw_prot(),
+            MAP_SHARED | MAP_FIXED,
+            fc,
+            0,
+        )
+        .unwrap();
+        vec![(1, fc)]
+    });
+
+    let pool2 = Arc::new(ExtentPool::new());
+    let platform2 = MockPlatform::new();
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let mm2 = MmManager::new(
+        &ts2,
+        Arc::clone(&pool2),
+        Arc::clone(&platform2),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg2 = q2.register();
+    let sr = SchemaRegistry::new();
+    let clk = ClockRebase::new();
+    let mut empty_targets: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+    let mut r_in = RestoreInput {
+        schema_registry: &sr,
+        clock_rebase: &clk,
+        tasks: Some(&tasks2),
+        mm: Some(&mm2),
+        thread: Some(&reg2),
+        deferred: None,
+        tables: &mut empty_targets,
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let res = SnapshotEngine::restore_snapshot(
+        &store,
+        &manifest_id,
+        RestoreOptions::resume(1),
+        &mut r_in,
+    )
+    .unwrap();
+    let ras = res.restored_spaces[0].1;
+    let mut buf = [0u8; PAGE_SIZE];
+
+    // Read all 63 zero pages via mapping A -> batched zero population into FileContent!
+    for p in 0..63u64 {
+        mm2.copy_in(ras, va_a + p * PAGE_SIZE_U64, &mut buf)
+            .unwrap();
+        assert_eq!(buf, [0u8; PAGE_SIZE]);
+    }
+    let zero_faults: u64 = res.backings.iter().map(|b| b.stats().zero_faults).sum();
+    assert!(
+        zero_faults <= 8,
+        "MAP_SHARED zero run must batch into FileContent (expected <= 8 zero_faults, got {zero_faults})"
+    );
+
+    // Write via mapping A and verify immediate visibility via mapping B.
+    let marker = page_pattern(88, 17);
+    mm2.copy_out(ras, va_a + 17 * PAGE_SIZE_U64, &marker)
+        .unwrap();
+    mm2.copy_in(ras, va_b + 17 * PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf, marker,
+        "MAP_SHARED write through A must be visible in B"
+    );
+
+    // Non-zero tail page 63 still reads exact snapshot bytes.
+    mm2.copy_in(ras, va_b + 63 * PAGE_SIZE_U64, &mut buf)
+        .unwrap();
+    assert_eq!(buf, page_pattern(55, 63));
+
+    mm2.destroy_address_space(&reg2, ras).unwrap();
+    for fc in res.lazy_backing_files {
+        mm2.destroy_file_content(&reg2, fc).unwrap();
+    }
+    for (_, fc) in res.restored_files {
+        mm2.destroy_file_content(&reg2, fc).unwrap();
+    }
+    assert_eq!(pool2.live_frames(), 1);
 }

@@ -27,7 +27,9 @@ use crate::log::{
     ShardStateMachineVersion,
 };
 use crate::raft::core::RaftError;
-use crate::raft::node::{BoundRaftNode, RaftConfig, RaftNode, ReplicatedLog, StateMachine};
+use crate::raft::node::{
+    BoundRaftNode, CommitReceipt, RaftConfig, RaftNode, ReplicatedLog, StateMachine,
+};
 use crate::raft::transport::{
     RaftPeerMtlsConfig, probe_peer_capability_with_mtls, set_local_capability_version,
 };
@@ -1272,9 +1274,37 @@ impl ReplicatedShardLog {
         self.node.kill();
     }
 
+    fn propose_in_term(
+        &self,
+        payload: Vec<u8>,
+        expected_term: Option<LeaderTerm>,
+    ) -> Result<CommitReceipt, RaftError> {
+        match expected_term {
+            Some(term) => self
+                .node
+                .submit_batch(vec![payload], term)?
+                .wait()?
+                .pop()
+                .ok_or(RaftError::NodeStopped),
+            None => self.node.propose(payload),
+        }
+    }
+
     /// Replicate and apply a batch of [`JobCreateRequest`]s evaluated at `now_unix_ms`.
     pub fn append_creates(
         &self,
+        now_unix_ms: u64,
+        requests: Vec<JobCreateRequest>,
+    ) -> Result<CreateBatchOutcome, RaftError> {
+        self.append_creates_in_term(None, now_unix_ms, requests)
+    }
+
+    /// Replicate and apply a batch of [`JobCreateRequest`]s, rejecting pre-append with
+    /// [`RaftError::StaleLeaderTerm`] if `expected_term` is `Some` and does not match the
+    /// leader's Raft term on the actor thread.
+    pub fn append_creates_in_term(
+        &self,
+        expected_term: Option<LeaderTerm>,
         now_unix_ms: u64,
         requests: Vec<JobCreateRequest>,
     ) -> Result<CreateBatchOutcome, RaftError> {
@@ -1283,7 +1313,7 @@ impl ReplicatedShardLog {
             requests,
         }
         .encode()?;
-        let receipt = self.node.propose(payload)?;
+        let receipt = self.propose_in_term(payload, expected_term)?;
         decode_create_batch_reply(receipt.index, receipt.term, &receipt.response)
     }
 
@@ -1301,8 +1331,19 @@ impl ReplicatedShardLog {
 
     /// Replicate and apply a [`PlacementRecord`].
     pub fn append_placement(&self, record: PlacementRecord) -> Result<PlacementOutcome, RaftError> {
+        self.append_placement_in_term(None, record)
+    }
+
+    /// Replicate and apply a [`PlacementRecord`], rejecting pre-append with
+    /// [`RaftError::StaleLeaderTerm`] if `expected_term` is `Some` and does not match the
+    /// leader's Raft term on the actor thread.
+    pub fn append_placement_in_term(
+        &self,
+        expected_term: Option<LeaderTerm>,
+        record: PlacementRecord,
+    ) -> Result<PlacementOutcome, RaftError> {
         let payload = ShardCommand::Placement(record).encode()?;
-        let receipt = self.node.propose(payload)?;
+        let receipt = self.propose_in_term(payload, expected_term)?;
         decode_placement_reply(&receipt.response)
     }
 
@@ -1322,6 +1363,18 @@ impl ReplicatedShardLog {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> Result<ExitOutcome, RaftError> {
+        self.append_exit_with_result_in_term(None, record, result)
+    }
+
+    /// Replicate and apply an [`ExitRecord`] together with an optional result blob, rejecting
+    /// pre-append with [`RaftError::StaleLeaderTerm`] if `expected_term` is `Some` and does
+    /// not match the leader's Raft term on the actor thread.
+    pub fn append_exit_with_result_in_term(
+        &self,
+        expected_term: Option<LeaderTerm>,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<ExitOutcome, RaftError> {
         if record.reason == ExitReason::Moved {
             let eff = self.ensure_effective_version_activated()?;
             if eff < SHARD_SM_VERSION_V2 {
@@ -1335,7 +1388,7 @@ impl ReplicatedShardLog {
             }
         }
         let payload = ShardCommand::Exit { record, result }.encode()?;
-        let receipt = self.node.propose(payload)?;
+        let receipt = self.propose_in_term(payload, expected_term)?;
         decode_exit_reply(&receipt.response)
     }
 
@@ -1796,6 +1849,8 @@ mod tests {
         request_id[0..2].copy_from_slice(&shard.to_le_bytes());
         request_id[2..10].copy_from_slice(&seq.to_le_bytes());
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag(0),
             kind: JobKind::Sandbox,

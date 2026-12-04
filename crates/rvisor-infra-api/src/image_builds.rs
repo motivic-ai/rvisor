@@ -695,6 +695,8 @@ fn handle_submit_image_build(
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
         origin_request_id: [0; 16],
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
     };
     if let Some(ref constraints) = parsed.scheduling_constraints
         && let Err(msg) = apply_constraints_selective(

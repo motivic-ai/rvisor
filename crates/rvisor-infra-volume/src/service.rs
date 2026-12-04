@@ -377,6 +377,60 @@ impl VolumeState {
         }
     }
 
+    /// Clean up directory lease bookkeeping for a directory inode that has been
+    /// deleted (unlinked or replaced as an empty destination in `Rename`).
+    ///
+    /// If `dir_inode` holds its own root lease, removes that lease (and any nested
+    /// dirs). Otherwise, if `dir_inode` is a nested directory belonging to an
+    /// enclosing root lease, detaches it from `nested_dirs` and
+    /// `dir_lease_owner_by_inode`.
+    fn remove_deleted_dir_lease(&mut self, dir_inode: InodeId) {
+        if self.dir_leases.contains_key(&dir_inode) {
+            self.remove_dir_lease(dir_inode);
+        } else if let Some(owner_root) = self.dir_lease_owner_by_inode.remove(&dir_inode)
+            && let Some(dl) = self.dir_leases.get_mut(&owner_root)
+        {
+            dl.nested_dirs.remove(&dir_inode);
+        }
+    }
+
+    /// Detach `start_dir` and any descendant directories belonging to `old_root`
+    /// from `old_root`'s `nested_dirs` and `dir_lease_owner_by_inode` (cycle-safe),
+    /// leaving any directory that holds its own separate root lease intact.
+    fn detach_dir_subtree_from_lease(&mut self, start_dir: InodeId, old_root: InodeId) {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![start_dir];
+        let mut to_detach = Vec::new();
+        while let Some(dir_ino) = stack.pop() {
+            if !visited.insert(dir_ino) {
+                continue;
+            }
+            if dir_ino != old_root && self.dir_lease_owner_by_inode.get(&dir_ino) == Some(&old_root)
+            {
+                to_detach.push(dir_ino);
+            }
+            if let Some(node) = self.inodes.get(&dir_ino) {
+                for &child_ino in node.entries.values() {
+                    if self
+                        .inodes
+                        .get(&child_ino)
+                        .is_some_and(|c| c.attr.kind == FileKind::Directory)
+                    {
+                        stack.push(child_ino);
+                    }
+                }
+            }
+        }
+        if let Some(dl) = self.dir_leases.get_mut(&old_root) {
+            for &d in &to_detach {
+                dl.nested_dirs.remove(&d);
+            }
+        }
+        for d in to_detach {
+            self.dir_lease_owner_by_inode.remove(&d);
+        }
+    }
+
     fn dir_lease_for(&self, dir_inode: InodeId) -> Option<&DirLeaseState> {
         let &root_dir = self.dir_lease_owner_by_inode.get(&dir_inode)?;
         self.dir_leases.get(&root_dir)
@@ -3159,7 +3213,7 @@ impl VolumeService {
 
         let mut paths = Vec::with_capacity(resolved_objs.len());
         let mut conflicts = BTreeMap::new();
-        let mut file_conflicts = BTreeMap::new();
+        let mut file_conflicts: BTreeMap<InodeId, Vec<JobId>> = BTreeMap::new();
 
         for obj in resolved_objs {
             let stripped = obj
@@ -3204,14 +3258,26 @@ impl VolumeService {
                 let Some(child) = child else { break };
                 if last
                     && child.attr.kind == FileKind::Regular
-                    && let Some(holder) = vol.exclusive_file_holder(child.attr.inode)
+                    && let Some(leases) = vol.file_leases.get(&child.attr.inode)
+                    && !leases.is_empty()
                 {
-                    file_conflicts.insert(child.attr.inode, holder);
+                    file_conflicts
+                        .entry(child.attr.inode)
+                        .or_insert_with(|| leases.keys().copied().collect());
                 }
                 node = child;
             }
 
             paths.push((obj, rel_path));
+        }
+        // An empty target directory can have a pending rmdir under the lease
+        // covering its parent entry; recall that lease before populating it.
+        if !paths.is_empty()
+            && target_dir != ROOT_INODE
+            && dir.entries.is_empty()
+            && let Some(lease) = vol.dir_lease_for(dir.attr.parent)
+        {
+            conflicts.insert(lease.dir_inode, lease.job_id);
         }
         if let Some((&dir_inode, &holder_job_id)) = conflicts.first_key_value() {
             let now = self.clock.now_unix_ms();
@@ -3230,14 +3296,17 @@ impl VolumeService {
             });
         }
 
-        if let Some((&inode, &holder_job_id)) = file_conflicts.first_key_value() {
+        if let Some((inode, holder_job_id)) = file_conflicts
+            .first_key_value()
+            .map(|(&inode, holders)| (inode, holders[0]))
+        {
             let now = self.clock.now_unix_ms();
-            for (&ino, &holder) in &file_conflicts {
+            for (ino, targets) in file_conflicts {
                 self.issue_file_recall_locked(
                     state,
                     volume_id,
                     ino,
-                    vec![holder],
+                    targets,
                     RecallReason::TruncateConflict,
                     now,
                 )?;
@@ -4495,10 +4564,12 @@ fn apply_volume_mutation(
             vol.inodes.remove(&child_ino);
             vol.file_leases.remove(&child_ino);
             vol.locks.remove(&child_ino);
-            vol.remove_dir_lease(child_ino);
+            vol.remove_deleted_dir_lease(child_ino);
             vol.mark_dirty_inode(*parent);
             vol.mark_dirty_inode(child_ino);
-            Ok(VolumeResponse::Unit)
+            Ok(VolumeResponse::Unlinked {
+                deleted_inode: child_ino,
+            })
         }
         VolumeRequest::Rename {
             old_parent,
@@ -4538,7 +4609,10 @@ fn apply_volume_mutation(
                     .ok_or_else(|| VolumeError::NotFound(format!("inode {src_ino}")))?
                     .attr
                     .clone();
-                return Ok(VolumeResponse::Attr { attr });
+                return Ok(VolumeResponse::Renamed {
+                    attr,
+                    replaced_inode: None,
+                });
             }
 
             let src_kind = vol
@@ -4595,8 +4669,18 @@ fn apply_volume_mutation(
                 vol.inodes.remove(&dst_ino);
                 vol.file_leases.remove(&dst_ino);
                 vol.locks.remove(&dst_ino);
-                vol.remove_dir_lease(dst_ino);
+                vol.remove_deleted_dir_lease(dst_ino);
                 vol.mark_dirty_inode(dst_ino);
+            }
+
+            if src_kind == FileKind::Directory {
+                let old_owner = vol.dir_lease_owner_by_inode.get(old_parent).copied();
+                let new_owner = vol.dir_lease_owner_by_inode.get(new_parent).copied();
+                if old_owner != new_owner
+                    && let Some(old_root) = old_owner
+                {
+                    vol.detach_dir_subtree_from_lease(src_ino, old_root);
+                }
             }
 
             if let Some(op) = vol.inodes.get_mut(old_parent) {
@@ -4630,7 +4714,10 @@ fn apply_volume_mutation(
             vol.mark_dirty_inode(*old_parent);
             vol.mark_dirty_inode(*new_parent);
             vol.mark_dirty_inode(src_ino);
-            Ok(VolumeResponse::Attr { attr })
+            Ok(VolumeResponse::Renamed {
+                attr,
+                replaced_inode: dst_existing,
+            })
         }
         VolumeRequest::Setattr {
             inode,
@@ -5300,10 +5387,7 @@ fn apply_volume_mutation(
                         vol.inodes.remove(&child_ino);
                         vol.file_leases.remove(&child_ino);
                         vol.locks.remove(&child_ino);
-                        if let Some(dl) = vol.dir_leases.get_mut(dir_inode) {
-                            dl.nested_dirs.remove(&child_ino);
-                        }
-                        vol.dir_lease_owner_by_inode.remove(&child_ino);
+                        vol.remove_deleted_dir_lease(child_ino);
                         vol.mark_dirty_inode(*parent);
                         vol.mark_dirty_inode(child_ino);
                         applied += 1;
@@ -5527,7 +5611,7 @@ fn apply_volume_mutation(
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 5;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 6;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
@@ -7223,8 +7307,560 @@ mod tests {
         )
         .unwrap();
         match resp {
-            VolumeResponse::Attr { attr } => assert_eq!(attr, created),
-            other => panic!("expected Attr on same-inode no-op rename, got {other:?}"),
+            VolumeResponse::Renamed {
+                attr,
+                replaced_inode,
+            } => {
+                assert_eq!(attr, created);
+                assert_eq!(replaced_inode, None);
+            }
+            other => panic!("expected Renamed on same-inode no-op rename, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rename_nested_dir_out_of_leased_root_detaches_from_old_lease() {
+        let store = Arc::new(MemoryStore::new());
+        let log = Arc::new(ToggleLeaderLog::new());
+        let clock = Arc::new(ManualClock::new(1_000));
+        let svc = VolumeService::open(
+            store,
+            log.clone(),
+            clock,
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap();
+        svc.create_volume(1, VolumeConfig::default()).unwrap();
+        let job_a = JobId::new(1, 1);
+        let job_b = JobId::new(1, 2);
+        let (sa, _, _) = svc
+            .open_session(1, 0, job_a, PlacementEpoch(1), vec![])
+            .unwrap();
+        let (sb, _, _) = svc
+            .open_session(1, 0, job_b, PlacementEpoch(1), vec![])
+            .unwrap();
+
+        let exec = |session_id, seq, request| {
+            svc.execute(VolumeRequestEnvelope {
+                session_id,
+                seq,
+                request,
+            })
+        };
+
+        let old_root = match exec(
+            sa,
+            1,
+            VolumeRequest::Mkdir {
+                parent: ROOT_INODE,
+                name: "old_root".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+        let outside = match exec(
+            sa,
+            2,
+            VolumeRequest::Mkdir {
+                parent: ROOT_INODE,
+                name: "outside".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+
+        let (old_ep, ino_start) = match exec(
+            sa,
+            3,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: old_root,
+                reserved_ino_count: 8,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::DirLeaseGranted {
+                epoch, ino_start, ..
+            } => (epoch, ino_start),
+            other => panic!("expected DirLeaseGranted, got {other:?}"),
+        };
+        let nested = ino_start;
+        let grandchild = ino_start + 1;
+        exec(
+            sa,
+            4,
+            VolumeRequest::PublishDirBatch {
+                dir_inode: old_root,
+                epoch: old_ep,
+                ops: vec![
+                    DirBatchOp::Mkdir {
+                        parent: old_root,
+                        inode: nested,
+                        name: "nested".into(),
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        mtime_unix_ms: 1_001,
+                    },
+                    DirBatchOp::Mkdir {
+                        parent: nested,
+                        inode: grandchild,
+                        name: "grandchild".into(),
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        mtime_unix_ms: 1_002,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        {
+            let guard = svc.state.lock().unwrap();
+            let vol = &guard.volumes[&1];
+            assert!(vol.dir_leases[&old_root].nested_dirs.contains(&nested));
+            assert!(vol.dir_leases[&old_root].nested_dirs.contains(&grandchild));
+            assert_eq!(vol.dir_lease_owner_by_inode.get(&nested), Some(&old_root));
+            assert_eq!(
+                vol.dir_lease_owner_by_inode.get(&grandchild),
+                Some(&old_root)
+            );
+        }
+
+        // Move `nested` (containing `grandchild`) out of `old_root` into `outside`.
+        exec(
+            sa,
+            5,
+            VolumeRequest::Rename {
+                old_parent: old_root,
+                old_name: "nested".into(),
+                new_parent: outside,
+                new_name: "moved".into(),
+            },
+        )
+        .unwrap();
+
+        {
+            let guard = svc.state.lock().unwrap();
+            let vol = &guard.volumes[&1];
+            assert!(!vol.dir_leases[&old_root].nested_dirs.contains(&nested));
+            assert!(!vol.dir_leases[&old_root].nested_dirs.contains(&grandchild));
+            assert_eq!(vol.dir_lease_owner_by_inode.get(&nested), None);
+            assert_eq!(vol.dir_lease_owner_by_inode.get(&grandchild), None);
+        }
+
+        // Operations by Job B on the moved subtree must NOT cause a spurious recall on `old_root`.
+        assert!(exec(sb, 1, VolumeRequest::Readdir { dir: nested }).is_ok());
+        assert!(exec(sb, 2, VolumeRequest::Readdir { dir: grandchild }).is_ok());
+        assert!(svc.poll_recalls(1, job_a).is_empty());
+
+        // Acquiring a fresh lease on `nested` and then releasing `old_root` preserves `nested`'s lease.
+        exec(
+            sa,
+            6,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: nested,
+                reserved_ino_count: 4,
+            },
+        )
+        .unwrap();
+        exec(
+            sa,
+            7,
+            VolumeRequest::ReleaseDirLease {
+                dir_inode: old_root,
+                epoch: old_ep,
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            exec(sb, 3, VolumeRequest::Readdir { dir: nested }),
+            Err(VolumeError::DirLeasePendingRecall { dir_inode, holder_job_id })
+                if dir_inode == nested && holder_job_id == job_a
+        ));
+
+        // Snapshot encode/decode round-trip must succeed cleanly.
+        let snap = {
+            let guard = svc.state.lock().unwrap();
+            encode_service_snapshot(&guard, guard.last_applied_index, log.leader_term()).unwrap()
+        };
+        let (_idx, _term, restored) = decode_service_snapshot(&snap).unwrap();
+        assert!(restored.volumes[&1].dir_leases.contains_key(&nested));
+        assert!(!restored.volumes[&1].dir_leases.contains_key(&old_root));
+    }
+
+    #[test]
+    fn rename_replacing_empty_nested_dir_and_unlink_clean_dir_lease_bookkeeping() {
+        let store = Arc::new(MemoryStore::new());
+        let log = Arc::new(ToggleLeaderLog::new());
+        let clock = Arc::new(ManualClock::new(1_000));
+        let svc = VolumeService::open(
+            store,
+            log.clone(),
+            clock,
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap();
+        svc.create_volume(1, VolumeConfig::default()).unwrap();
+        let job_a = JobId::new(1, 1);
+        let (sa, _, _) = svc
+            .open_session(1, 0, job_a, PlacementEpoch(1), vec![])
+            .unwrap();
+
+        let exec = |seq, request| {
+            svc.execute(VolumeRequestEnvelope {
+                session_id: sa,
+                seq,
+                request,
+            })
+        };
+
+        let root_a = match exec(
+            1,
+            VolumeRequest::Mkdir {
+                parent: ROOT_INODE,
+                name: "root_a".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+        let _src_dir = match exec(
+            2,
+            VolumeRequest::Mkdir {
+                parent: ROOT_INODE,
+                name: "src_dir".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+
+        let (ep, ino_start) = match exec(
+            3,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: root_a,
+                reserved_ino_count: 8,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::DirLeaseGranted {
+                epoch, ino_start, ..
+            } => (epoch, ino_start),
+            other => panic!("expected DirLeaseGranted, got {other:?}"),
+        };
+        let victim_rename = ino_start;
+        let victim_unlink = ino_start + 1;
+        exec(
+            4,
+            VolumeRequest::PublishDirBatch {
+                dir_inode: root_a,
+                epoch: ep,
+                ops: vec![
+                    DirBatchOp::Mkdir {
+                        parent: root_a,
+                        inode: victim_rename,
+                        name: "victim_rename".into(),
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        mtime_unix_ms: 1_001,
+                    },
+                    DirBatchOp::Mkdir {
+                        parent: root_a,
+                        inode: victim_unlink,
+                        name: "victim_unlink".into(),
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        mtime_unix_ms: 1_002,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        // Replace empty nested directory via Rename.
+        exec(
+            5,
+            VolumeRequest::Rename {
+                old_parent: ROOT_INODE,
+                old_name: "src_dir".into(),
+                new_parent: root_a,
+                new_name: "victim_rename".into(),
+            },
+        )
+        .unwrap();
+
+        // Delete empty nested directory via Unlink.
+        exec(
+            6,
+            VolumeRequest::Unlink {
+                parent: root_a,
+                name: "victim_unlink".into(),
+                is_dir: true,
+            },
+        )
+        .unwrap();
+
+        {
+            let guard = svc.state.lock().unwrap();
+            let vol = &guard.volumes[&1];
+            assert!(!vol.dir_leases[&root_a].nested_dirs.contains(&victim_rename));
+            assert!(!vol.dir_leases[&root_a].nested_dirs.contains(&victim_unlink));
+            assert_eq!(vol.dir_lease_owner_by_inode.get(&victim_rename), None);
+            assert_eq!(vol.dir_lease_owner_by_inode.get(&victim_unlink), None);
+        }
+
+        let snap = {
+            let guard = svc.state.lock().unwrap();
+            encode_service_snapshot(&guard, guard.last_applied_index, log.leader_term()).unwrap()
+        };
+        let (_idx, _term, restored) = decode_service_snapshot(&snap).unwrap();
+        let vol = &restored.volumes[&1];
+        assert!(!vol.dir_leases[&root_a].nested_dirs.contains(&victim_rename));
+        assert!(!vol.dir_leases[&root_a].nested_dirs.contains(&victim_unlink));
+        assert_eq!(vol.dir_lease_owner_by_inode.get(&victim_rename), None);
+        assert_eq!(vol.dir_lease_owner_by_inode.get(&victim_unlink), None);
+    }
+
+    #[test]
+    fn rename_dir_with_own_root_lease_out_of_leased_parent_preserves_own_lease() {
+        let store = Arc::new(MemoryStore::new());
+        let log = Arc::new(ToggleLeaderLog::new());
+        let clock = Arc::new(ManualClock::new(1_000));
+        let svc = VolumeService::open(
+            store,
+            log.clone(),
+            clock,
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap();
+        svc.create_volume(1, VolumeConfig::default()).unwrap();
+        let job_a = JobId::new(1, 1);
+        let job_b = JobId::new(1, 2);
+        let (sa, _, _) = svc
+            .open_session(1, 0, job_a, PlacementEpoch(1), vec![])
+            .unwrap();
+        let (sb, _, _) = svc
+            .open_session(1, 0, job_b, PlacementEpoch(1), vec![])
+            .unwrap();
+
+        let exec = |session_id, seq, request| {
+            svc.execute(VolumeRequestEnvelope {
+                session_id,
+                seq,
+                request,
+            })
+        };
+
+        let old_root = match exec(
+            sa,
+            1,
+            VolumeRequest::Mkdir {
+                parent: ROOT_INODE,
+                name: "old_root".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+        let own_leased = match exec(
+            sa,
+            2,
+            VolumeRequest::Mkdir {
+                parent: old_root,
+                name: "own_leased".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+        let outside = match exec(
+            sa,
+            3,
+            VolumeRequest::Mkdir {
+                parent: ROOT_INODE,
+                name: "outside".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+
+        let (old_ep, old_ino_start) = match exec(
+            sa,
+            4,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: old_root,
+                reserved_ino_count: 8,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::DirLeaseGranted {
+                epoch, ino_start, ..
+            } => (epoch, ino_start),
+            other => panic!("expected DirLeaseGranted, got {other:?}"),
+        };
+        let (own_ep, own_ino_start) = match exec(
+            sa,
+            5,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: own_leased,
+                reserved_ino_count: 8,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::DirLeaseGranted {
+                epoch, ino_start, ..
+            } => (epoch, ino_start),
+            other => panic!("expected DirLeaseGranted, got {other:?}"),
+        };
+
+        let nested_sib = old_ino_start;
+        exec(
+            sa,
+            6,
+            VolumeRequest::PublishDirBatch {
+                dir_inode: old_root,
+                epoch: old_ep,
+                ops: vec![DirBatchOp::Mkdir {
+                    parent: old_root,
+                    inode: nested_sib,
+                    name: "nested_sib".into(),
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    mtime_unix_ms: 1_001,
+                }],
+            },
+        )
+        .unwrap();
+        let own_nested = own_ino_start;
+        exec(
+            sa,
+            7,
+            VolumeRequest::PublishDirBatch {
+                dir_inode: own_leased,
+                epoch: own_ep,
+                ops: vec![DirBatchOp::Mkdir {
+                    parent: own_leased,
+                    inode: own_nested,
+                    name: "own_nested".into(),
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    mtime_unix_ms: 1_002,
+                }],
+            },
+        )
+        .unwrap();
+
+        // Move `own_leased` (which holds its own root lease) out of `old_root`.
+        exec(
+            sa,
+            8,
+            VolumeRequest::Rename {
+                old_parent: old_root,
+                old_name: "own_leased".into(),
+                new_parent: outside,
+                new_name: "own_leased_moved".into(),
+            },
+        )
+        .unwrap();
+        // Move `nested_sib` (which belongs to `old_root`) out of `old_root`.
+        exec(
+            sa,
+            9,
+            VolumeRequest::Rename {
+                old_parent: old_root,
+                old_name: "nested_sib".into(),
+                new_parent: outside,
+                new_name: "nested_sib_moved".into(),
+            },
+        )
+        .unwrap();
+
+        {
+            let guard = svc.state.lock().unwrap();
+            let vol = &guard.volumes[&1];
+            assert_eq!(
+                vol.dir_lease_owner_by_inode.get(&own_leased),
+                Some(&own_leased)
+            );
+            assert_eq!(
+                vol.dir_lease_owner_by_inode.get(&own_nested),
+                Some(&own_leased)
+            );
+            assert!(vol.dir_leases.contains_key(&own_leased));
+            assert!(!vol.dir_leases[&old_root].nested_dirs.contains(&nested_sib));
+            assert_eq!(vol.dir_lease_owner_by_inode.get(&nested_sib), None);
+        }
+
+        // Job B sees conflict on `own_leased` (preserved) and NO conflict on `nested_sib` (detached).
+        assert!(matches!(
+            exec(sb, 1, VolumeRequest::Readdir { dir: own_leased }),
+            Err(VolumeError::DirLeasePendingRecall { dir_inode, holder_job_id })
+                if dir_inode == own_leased && holder_job_id == job_a
+        ));
+        assert!(exec(sb, 2, VolumeRequest::Readdir { dir: nested_sib }).is_ok());
+
+        let snap = {
+            let guard = svc.state.lock().unwrap();
+            encode_service_snapshot(&guard, guard.last_applied_index, log.leader_term()).unwrap()
+        };
+        let (_idx, _term, restored) = decode_service_snapshot(&snap).unwrap();
+        let vol = &restored.volumes[&1];
+        assert!(vol.dir_leases.contains_key(&own_leased));
+        assert_eq!(
+            vol.dir_lease_owner_by_inode.get(&own_leased),
+            Some(&own_leased)
+        );
+        assert_eq!(vol.dir_lease_owner_by_inode.get(&nested_sib), None);
     }
 }

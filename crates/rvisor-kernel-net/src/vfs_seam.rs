@@ -1500,17 +1500,27 @@ impl NetSubsystem {
                         domain: domain_u16 as u8,
                     }
                     .encode();
-                    match vfs.create_anon_fd(
+                    let file = match vfs.create_anon_file(
                         thread,
-                        fd_table,
                         FileKind::INET_SOCKET,
                         open_flags,
                         bid,
                         baux,
                     ) {
-                        Ok(fd) => Ok(fd),
+                        Ok(f) => f,
                         Err(e) => {
                             let _ = self.stack.tcp_close(sock, self.now_us());
+                            return Err(e);
+                        }
+                    };
+                    let fh = file.handle();
+                    self.stack.tcp_set_inode(sock, fh.to_u64().max(1));
+                    match fd_table.alloc_fd(fh, decoded.cloexec) {
+                        Ok(fd) => Ok(fd),
+                        Err(e) => {
+                            // `unpin_file` invokes `InetSocketFileOps::release`, which closes
+                            // `sock` in `TcpEngine`.
+                            vfs.unpin_file(thread, file);
                             Err(e)
                         }
                     }
@@ -1523,17 +1533,27 @@ impl NetSubsystem {
                             domain: domain_u16 as u8,
                         }
                         .encode();
-                        match vfs.create_anon_fd(
+                        let file = match vfs.create_anon_file(
                             thread,
-                            fd_table,
                             FileKind::INET_SOCKET,
                             open_flags,
                             bid,
                             baux,
                         ) {
-                            Ok(fd) => Ok(fd),
+                            Ok(f) => f,
                             Err(e) => {
                                 let _ = self.stack.udp_close(id);
+                                return Err(e);
+                            }
+                        };
+                        let fh = file.handle();
+                        self.stack.udp_set_inode(id, fh.to_u64().max(1));
+                        match fd_table.alloc_fd(fh, decoded.cloexec) {
+                            Ok(fd) => Ok(fd),
+                            Err(e) => {
+                                // `unpin_file` invokes `InetSocketFileOps::release`, which closes
+                                // `id` in `UdpTable`.
+                                vfs.unpin_file(thread, file);
                                 Err(e)
                             }
                         }
@@ -1896,9 +1916,8 @@ impl NetSubsystem {
                         return Err(Errno::EINVAL);
                     };
                     let (bid, baux) = InetSocketKey::TcpConn { handle, domain }.encode();
-                    let child_fd = match vfs.create_anon_fd(
+                    let file = match vfs.create_anon_file(
                         thread,
-                        fd_table,
                         FileKind::INET_SOCKET,
                         open_flags,
                         bid,
@@ -1912,6 +1931,17 @@ impl NetSubsystem {
                                 .unwrap_or_default();
                             self.execute_deferred(actions, Some(vfs), Some(thread));
                             self.maybe_wake_tx();
+                            return Err(e);
+                        }
+                    };
+                    let fh = file.handle();
+                    self.stack.tcp_set_inode(child_sock, fh.to_u64().max(1));
+                    let child_fd = match fd_table.alloc_fd(fh, cloexec) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            // `unpin_file` invokes `InetSocketFileOps::release`, which closes
+                            // `child_sock` in `TcpEngine`.
+                            vfs.unpin_file(thread, file);
                             return Err(e);
                         }
                     };

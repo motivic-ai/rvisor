@@ -2827,6 +2827,10 @@ impl<'a> StagedBatch<'a> {
         }
     }
 
+    pub(crate) fn has_records(&self) -> bool {
+        !self.records.is_empty()
+    }
+
     pub(crate) fn into_records(self) -> Vec<WalRecord> {
         self.records
     }
@@ -3317,6 +3321,8 @@ mod tests {
 
     fn test_create_request(kind: JobKind, seed: u8) -> JobCreateRequest {
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: SNAPSHOT_MANIFEST_BLOB_TAG,
             kind,

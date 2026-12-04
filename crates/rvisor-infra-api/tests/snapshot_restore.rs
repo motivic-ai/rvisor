@@ -3358,6 +3358,8 @@ fn stop_and_delayed_live_snapshot_all_twelve_orders_converge_to_stop_manifest() 
     for (idx, order) in orders.iter().enumerate() {
         let log = SharedShardLog::new(ShardLog::in_memory(0, TERM));
         let req = rvisor_protocol::JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: rvisor_protocol::JobKind::Sandbox,
@@ -3489,7 +3491,7 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
         r#"{"runtime":"vivid"}"#,
     );
     assert_eq!(status, 400, "{body}");
-    assert!(body.contains("invalid_request") && body.contains("runtime `vivid` boots the worker's configured image in this slice and does not take `stream_shell`"), "{body}");
+    assert!(body.contains("invalid_request") && body.contains("runtime `vivid` selects its root only with `image` in this slice and does not take `stream_shell`"), "{body}");
     assert!(stack.log.list_jobs().is_empty());
     let (status, body) = stack.post_as(KEY_A, "/v1/sandboxes", r#"{"runtime":"vivid"}"#);
     assert_eq!(status, 201, "{body}");

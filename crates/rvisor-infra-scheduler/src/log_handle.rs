@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use crate::diagnostics::Diagnostics;
 use rvisor_infra_log::rpc::{RpcError, WorkerSummary};
 use rvisor_infra_log::{
-    ExitOutcome, JobQueryStatus, JobState, LogClient, LogError, PendingCreatesBatch,
-    PlacementOutcome, ReadyReport, SharedShardLog, SlowWriteTimer,
+    DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobQueryStatus, JobState, LogClient, LogError,
+    LogMtlsConnector, PendingCreatesBatch, PlacementOutcome, ReadyReport, SharedShardLog,
+    SlowWriteTimer,
 };
 use rvisor_protocol::{
     BlobId, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch, PlacementRecord,
@@ -71,6 +72,7 @@ pub enum PlacementAppendResult {
 /// so a blocking `poll_pending_creates` never stalls worker events or exits.
 pub struct RemoteLogHandle {
     addr: SocketAddr,
+    mtls: Option<Box<LogMtlsConnector>>,
     stop: Arc<AtomicBool>,
     poll_client: Mutex<Option<LogClient>>,
     ops_client: Mutex<Option<LogClient>>,
@@ -79,13 +81,47 @@ pub struct RemoteLogHandle {
 impl RemoteLogHandle {
     /// Resolve `addr` and verify initial connectivity via `ping()`.
     pub fn connect(addr: &str) -> io::Result<(Self, (ShardId, LeaderTerm, u64))> {
+        Self::connect_inner(addr, None)
+    }
+
+    /// Resolve `addr` and verify initial mTLS 1.3 connectivity via `ping()` using `connector`.
+    ///
+    /// Reconnects automatically pick up rotated leaves and trust bundles from `connector`'s
+    /// shared rotating stores.
+    pub fn connect_with_mtls(
+        addr: &str,
+        connector: LogMtlsConnector,
+    ) -> io::Result<(Self, (ShardId, LeaderTerm, u64))> {
+        Self::connect_inner(addr, Some(Box::new(connector)))
+    }
+
+    fn dial_client(
+        addr: SocketAddr,
+        mtls: Option<&LogMtlsConnector>,
+    ) -> Result<LogClient, RpcError> {
+        match mtls {
+            Some(connector) => LogClient::connect_with_mtls(
+                addr,
+                REMOTE_RPC_TIMEOUT,
+                connector,
+                DEFAULT_LOG_TLS_SERVER_NAME,
+            ),
+            None => LogClient::connect(addr, REMOTE_RPC_TIMEOUT),
+        }
+    }
+
+    fn connect_inner(
+        addr: &str,
+        mtls: Option<Box<LogMtlsConnector>>,
+    ) -> io::Result<(Self, (ShardId, LeaderTerm, u64))> {
         let mut last_err = None;
         for sa in addr.to_socket_addrs()? {
-            match LogClient::connect(sa, REMOTE_RPC_TIMEOUT) {
+            match Self::dial_client(sa, mtls.as_deref()) {
                 Ok(mut client) => match client.ping() {
                     Ok(pong) => {
                         let handle = Self {
                             addr: sa,
+                            mtls,
                             stop: Arc::new(AtomicBool::new(false)),
                             poll_client: Mutex::new(None),
                             ops_client: Mutex::new(Some(client)),
@@ -141,7 +177,7 @@ impl RemoteLogHandle {
                 )));
             }
             if guard.is_none() {
-                *guard = Some(LogClient::connect(self.addr, REMOTE_RPC_TIMEOUT)?);
+                *guard = Some(Self::dial_client(self.addr, self.mtls.as_deref())?);
             }
             let client = guard.as_mut().expect("client populated above");
             match f(client) {
@@ -267,9 +303,12 @@ impl LogHandle {
     }
 
     pub(crate) fn with_diagnostics(mut self, diagnostics: Diagnostics) -> Self {
-        self.slow = self
-            .slow
-            .with_sink(Arc::new(move |line| diagnostics.send(line.to_owned())));
+        let sink: rvisor_infra_log::SlowWriteSink =
+            Arc::new(move |line| diagnostics.send(line.to_owned()));
+        self.slow = self.slow.with_sink(Arc::clone(&sink));
+        if let Some(embedded) = self.embedded() {
+            embedded.set_diagnostic_sink(Some(sink));
+        }
         self
     }
 
@@ -792,5 +831,17 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn with_diagnostics_installs_sink_on_embedded_shard_log() {
+        use rvisor_infra_log::ShardLog;
+
+        let shared = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        assert!(!shared.has_diagnostic_sink());
+        let (diagnostics, _rx) = Diagnostics::channel();
+        let handle = LogHandle::embedded_log(shared.clone()).with_diagnostics(diagnostics);
+        assert!(shared.has_diagnostic_sink());
+        assert!(handle.embedded().unwrap().has_diagnostic_sink());
     }
 }

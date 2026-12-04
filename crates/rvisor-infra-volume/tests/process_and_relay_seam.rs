@@ -23,8 +23,8 @@ use rvisor_infra_volume::{
 use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
 use rvisor_ring::MemfdRegion;
 use rvisor_warden_volume::{
-    BlobReader, BlobUploader, FileKind, LockKind, LockResult, MountConfig, OpenFlags,
-    RelayVolumeTransport, SharedVolumeMount, VolumeClientError, wire_code,
+    BlobReader, BlobUploader, ExtentConflictPolicy, FileKind, LockKind, LockResult, MountConfig,
+    OpenFlags, RelayVolumeTransport, SharedVolumeMount, VolumeClientError, wire_code,
 };
 use rvisor_worker_pager::{
     PagerClient, PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
@@ -520,6 +520,235 @@ fn warden_volume_rename_through_pager_relay_to_real_volume_process() {
     assert!(matches!(missing_err, Err(VolumeClientError::NotFound(_))));
     assert!(matches!(
         mount2.lookup(ROOT_INODE, "never.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    pager.shutdown();
+}
+
+#[test]
+fn warden_volume_rename_edge_cases_through_pager_relay_to_real_volume_process() {
+    let tmp = TempDir::new("e2e-rename-edges");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    let cache_dir = tmp.path().join("pager-cache");
+    let addr_file = tmp.path().join("volume.addr");
+    let pager_sock = tmp.path().join("pager.sock");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let _guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let announced = line
+        .trim()
+        .strip_prefix("listening=")
+        .expect("stdout must start with listening=");
+    let vol_addr: SocketAddr = announced.parse().expect("valid SocketAddr");
+
+    let volume_id = 44u64;
+    let mut admin_vol = VolumeClient::connect_tcp(vol_addr).unwrap();
+    let create_resp = admin_vol
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id,
+                config: VolumeConfig {
+                    tenant_id: 5,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+        .unwrap();
+    assert!(matches!(create_resp, VolumeResponse::VolumeCreated { .. }));
+
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+        .unwrap()
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).unwrap(),
+        ));
+    let job1 = JobId::new(1, 211);
+    let job2 = JobId::new(1, 212);
+    for job in [job1, job2] {
+        pager
+            .register_sandbox(
+                SandboxRegistration::new(job, 5, PlacementEpoch(1))
+                    .with_volume_allowlist(vec![volume_id]),
+            )
+            .unwrap();
+    }
+    pager.bind_unix(&pager_sock).unwrap();
+
+    let make_mount = |job: JobId| {
+        let client = Arc::new(Mutex::new(
+            PagerClient::connect_unix(job, &pager_sock).unwrap(),
+        ));
+        let c_tx = Arc::clone(&client);
+        let transport = RelayVolumeTransport::new(volume_id, move |vid, seq, frame| {
+            let mut c = c_tx.lock().unwrap_or_else(|e| e.into_inner());
+            c.volume_relay_call(vid, seq, frame)
+                .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+        });
+        assert_eq!(
+            transport.handshake().unwrap(),
+            rvisor_warden_volume::VOLUME_PROTO_VERSION
+        );
+        let blobs = Arc::new(PagerBlobBridge { client });
+        SharedVolumeMount::mount(
+            MountConfig::new(volume_id, job, PlacementEpoch(1)),
+            transport,
+            Arc::clone(&blobs),
+            blobs,
+        )
+        .unwrap()
+    };
+
+    let mount1 = make_mount(job1);
+    let mount2 = make_mount(job2);
+
+    // Edge case 1: Renaming a directory onto a non-empty directory returns NotEmpty and leaves both intact.
+    let src_dir = mount1.mkdir(ROOT_INODE, "src_dir", 0o755, 0, 0).unwrap();
+    let non_empty_dst = mount1
+        .mkdir(ROOT_INODE, "non_empty_dst", 0o755, 0, 0)
+        .unwrap();
+    let keep = mount1
+        .create(non_empty_dst.inode, "keep.txt", 0o644, 0, 0)
+        .unwrap();
+    let err = mount1.rename(ROOT_INODE, "src_dir", ROOT_INODE, "non_empty_dst");
+    assert!(
+        matches!(err, Err(VolumeClientError::NotEmpty(_))),
+        "expected NotEmpty, got {err:?}"
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "src_dir").unwrap().inode,
+        src_dir.inode
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "non_empty_dst").unwrap().inode,
+        non_empty_dst.inode
+    );
+    assert_eq!(
+        mount2
+            .lookup(non_empty_dst.inode, "keep.txt")
+            .unwrap()
+            .inode,
+        keep.inode
+    );
+
+    // Edge case 2: Renaming a directory into its own subtree returns LoopDetected and leaves tree intact.
+    let ancestor = mount1.mkdir(ROOT_INODE, "ancestor", 0o755, 0, 0).unwrap();
+    let child = mount1.mkdir(ancestor.inode, "child", 0o755, 0, 0).unwrap();
+    let err = mount1.rename(ROOT_INODE, "ancestor", child.inode, "into_self");
+    assert!(
+        matches!(err, Err(VolumeClientError::LoopDetected { .. })),
+        "expected LoopDetected, got {err:?}"
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "ancestor").unwrap().inode,
+        ancestor.inode
+    );
+    assert_eq!(
+        mount2.lookup(ancestor.inode, "child").unwrap().inode,
+        child.inode
+    );
+    assert!(matches!(
+        mount2.lookup(child.inode, "into_self"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+
+    // Edge case 3: Renaming a file onto a directory returns IsDir.
+    let plain_file = mount1
+        .create(ROOT_INODE, "plain_file.txt", 0o644, 0, 0)
+        .unwrap();
+    let target_dir = mount1.mkdir(ROOT_INODE, "target_dir", 0o755, 0, 0).unwrap();
+    let err = mount1.rename(ROOT_INODE, "plain_file.txt", ROOT_INODE, "target_dir");
+    assert!(
+        matches!(err, Err(VolumeClientError::IsDir(_))),
+        "expected IsDir, got {err:?}"
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "plain_file.txt").unwrap().inode,
+        plain_file.inode
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "target_dir").unwrap().inode,
+        target_dir.inode
+    );
+
+    // Edge case 4: Renaming a directory onto a file returns NotDir.
+    let err = mount1.rename(ROOT_INODE, "target_dir", ROOT_INODE, "plain_file.txt");
+    assert!(
+        matches!(err, Err(VolumeClientError::NotDir(_))),
+        "expected NotDir, got {err:?}"
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "target_dir").unwrap().inode,
+        target_dir.inode
+    );
+    assert_eq!(
+        mount2.lookup(ROOT_INODE, "plain_file.txt").unwrap().inode,
+        plain_file.inode
+    );
+
+    // Edge case 5: Rename of a file created under an active directory lease and NOT yet flushed
+    // succeeds and its written contents are visible at the destination (and absent at source) from mount2.
+    let leased_src = mount1.mkdir(ROOT_INODE, "leased_src", 0o755, 0, 0).unwrap();
+    let dst_dir = mount1.mkdir(ROOT_INODE, "dst_dir", 0o755, 0, 0).unwrap();
+    let dir_ep = mount1.acquire_dir_lease(leased_src.inode).unwrap();
+
+    let unflushed = mount1
+        .create(leased_src.inode, "unflushed.txt", 0o644, 0, 0)
+        .unwrap();
+    let h = mount1.open(unflushed.inode, OpenFlags::READ_WRITE).unwrap();
+    let payload = b"unflushed-dir-lease-payload";
+    mount1.write(h, 0, payload).unwrap();
+    mount1.close(h).unwrap();
+
+    // Rename without manually flushing `leased_src` first: `rename` flushes the leased dir batch
+    // and then performs the atomic service rename.
+    let moved = mount1
+        .rename(
+            leased_src.inode,
+            "unflushed.txt",
+            dst_dir.inode,
+            "published_after_rename.txt",
+        )
+        .unwrap();
+    assert_eq!(moved.inode, unflushed.inode);
+    assert_eq!(moved.parent, dst_dir.inode);
+
+    let m2_dst = mount2
+        .lookup(dst_dir.inode, "published_after_rename.txt")
+        .unwrap();
+    assert_eq!(m2_dst.inode, unflushed.inode);
+    let h2 = mount2.open(m2_dst.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount2.read(h2, 0, payload.len()).unwrap(), payload);
+    mount2.close(h2).unwrap();
+
+    // Release `leased_src`'s dir lease so `mount2` can verify absence at the source path directly.
+    mount1.handle_dir_recall(leased_src.inode, dir_ep).unwrap();
+    assert!(matches!(
+        mount2.lookup(leased_src.inode, "unflushed.txt"),
         Err(VolumeClientError::NotFound(_))
     ));
 
@@ -1476,13 +1705,17 @@ fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once(
     let swallowed_rename = transport.take_swallowed_replies();
     assert_eq!(swallowed_rename.len(), 1);
     match &swallowed_rename[0] {
-        rvisor_warden_volume::VolumeResponse::Attr { attr } => {
+        rvisor_warden_volume::VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
             assert_eq!(*attr, moved);
+            assert_eq!(*replaced_inode, None);
             assert_eq!(moved.inode, created.inode);
             assert_eq!(moved.parent, dir_b.inode);
             assert_eq!(moved.nlink, 1);
         }
-        other => panic!("expected swallowed Attr for Rename, got {other:?}"),
+        other => panic!("expected swallowed Renamed for Rename, got {other:?}"),
     }
     assert!(matches!(
         mount.lookup(ROOT_INODE, "only_once.txt"),
@@ -1510,7 +1743,8 @@ fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once(
     assert_eq!(swallowed_unlink.len(), 1);
     assert!(matches!(
         swallowed_unlink[0],
-        rvisor_warden_volume::VolumeResponse::Unit
+        rvisor_warden_volume::VolumeResponse::Unlinked { deleted_inode }
+            if deleted_inode == created.inode
     ));
     assert!(matches!(
         mount.lookup(dir_b.inode, "moved_once.txt"),
@@ -1519,4 +1753,676 @@ fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once(
     assert!(mount.readdir(dir_b.inode).unwrap().is_empty());
     let dir_b_attr = mount.getattr(dir_b.inode).unwrap();
     assert_eq!(dir_b_attr.nlink, 2);
+}
+
+#[test]
+fn oversized_extents_publish_and_readback_through_pager_relay() {
+    let tmp = TempDir::new("oversized-extents");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    let cache_dir = tmp.path().join("pager-cache");
+    let pager_sock = tmp.path().join("pager.sock");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    // 1. Spawn real `rvisor-infra-volume` binary.
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let _guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let vol_addr: SocketAddr = line
+        .trim()
+        .strip_prefix("listening=")
+        .expect("stdout must start with listening=")
+        .parse()
+        .expect("valid SocketAddr");
+
+    let vol_id = 2264u64;
+    let mut admin = VolumeClient::connect_tcp(vol_addr).unwrap();
+    admin
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id: vol_id,
+                config: VolumeConfig {
+                    tenant_id: 42,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // 2. Start real `PagerDaemon` with `SocketVolumeRelayBackend` (120 KiB relay frame limit).
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+        .unwrap()
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).unwrap(),
+        ));
+
+    let job_a = JobId::new(1, 22641);
+    let job_b = JobId::new(1, 22642);
+    for job in [job_a, job_b] {
+        pager
+            .register_sandbox(
+                SandboxRegistration::new(job, 42, PlacementEpoch(1))
+                    .with_volume_allowlist(vec![vol_id]),
+            )
+            .unwrap();
+    }
+    pager.bind_unix(&pager_sock).unwrap();
+
+    let make_mount = |job: JobId, policy: ExtentConflictPolicy| {
+        let client = Arc::new(Mutex::new(
+            PagerClient::connect_unix(job, &pager_sock).unwrap(),
+        ));
+        let tx_client = Arc::clone(&client);
+        let transport = RelayVolumeTransport::new(vol_id, move |vid, seq, frame| {
+            let mut c = tx_client.lock().unwrap_or_else(|e| e.into_inner());
+            c.volume_relay_call(vid, seq, frame)
+                .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+        });
+        let blobs = Arc::new(PagerBlobBridge { client });
+        SharedVolumeMount::mount(
+            MountConfig::new(vol_id, job, PlacementEpoch(1)).with_extent_conflict_policy(policy),
+            transport,
+            Arc::clone(&blobs),
+            blobs,
+        )
+        .expect("mount volume through pager relay")
+    };
+
+    let mount_a = make_mount(job_a, ExtentConflictPolicy::FailClosed);
+    let mount_b = make_mount(job_b, ExtentConflictPolicy::FailClosed);
+
+    // Case 1: 2,200-page contiguous leased create (coalesces to 2 blob-cap-bounded ExtentDeltas).
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let contig_attr = mount_a
+        .create(ROOT_INODE, "contig_2200.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_contig = mount_a
+        .open(contig_attr.inode, OpenFlags::WRITE_ONLY)
+        .unwrap();
+    let mut contig_data = vec![0u8; 2200 * 4096];
+    for (page, chunk) in contig_data.chunks_mut(4096).enumerate() {
+        chunk.fill((page % 251) as u8);
+    }
+    assert_eq!(
+        mount_a.write(h_contig, 0, &contig_data).unwrap(),
+        contig_data.len()
+    );
+    assert_eq!(mount_a.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    mount_a.close(h_contig).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    let b_contig = mount_b.lookup(ROOT_INODE, "contig_2200.bin").unwrap();
+    assert_eq!(b_contig.size, contig_data.len() as u64);
+    let hb_contig = mount_b.open(b_contig.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        mount_b.read(hb_contig, 0, contig_data.len()).unwrap(),
+        contig_data
+    );
+    mount_b.close(hb_contig).unwrap();
+    mount_b.release_idle_leases().unwrap();
+
+    // Case 2: 2,200-page sparse non-coalescible leased create + trailing truncate.
+    // Publish passes completely through the 120 KiB pager relay (empty CreateFile + frame-bounded
+    // continuation Publish RPCs + trailing Truncate, with 8 MiB blob upload batching).
+    mount_a.acquire_dir_lease(ROOT_INODE).unwrap();
+    let sparse_leased_attr = mount_a
+        .create(ROOT_INODE, "sparse_leased_2200.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_sl = mount_a
+        .open(sparse_leased_attr.inode, OpenFlags::WRITE_ONLY)
+        .unwrap();
+    let num_pages = 2200usize;
+    for i in 0..num_pages {
+        let off = (i as u64) * 8192;
+        mount_a.write(h_sl, off, &[(i % 241) as u8; 4096]).unwrap();
+    }
+    let last_dirty_end = ((num_pages - 1) as u64) * 8192 + 4096;
+    let trailing_size = last_dirty_end + 8192;
+    mount_a
+        .truncate(sparse_leased_attr.inode, trailing_size)
+        .unwrap();
+    assert_eq!(mount_a.flush_dir_batch(ROOT_INODE).unwrap(), 1);
+    mount_a.close(h_sl).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    // Verify all 2,200 sparse extents + trailing size on the real VolumeService and read back
+    // every extent's bytes through the real PagerDaemon blob store. (A 2,200-extent Getattr /
+    // LeaseGranted reply itself exceeds the 120 KiB relay reply ceiling, tracked separately.)
+    let verify_pager_blobs = PagerBlobBridge {
+        client: Arc::new(Mutex::new(
+            PagerClient::connect_unix(job_b, &pager_sock).unwrap(),
+        )),
+    };
+    let mut admin_session_client = VolumeClient::connect_tcp(vol_addr).unwrap();
+    let admin_sid = match admin_session_client
+        .call(
+            0,
+            1,
+            VolumeRequest::OpenSession {
+                volume_id: vol_id,
+                tenant_id: 42,
+                job_id: JobId::new(1, 22649),
+                placement_epoch: PlacementEpoch(1),
+                client_instance: 1,
+                held_leases: Vec::new(),
+            },
+        )
+        .unwrap()
+    {
+        VolumeResponse::SessionOpened { session_id, .. } => session_id,
+        other => panic!("unexpected OpenSession response: {other:?}"),
+    };
+    let mut admin_seq = 2u64;
+    let mut verify_sparse_inode = |inode: u64, expected_size: u64, modulus: usize| {
+        let (attr, extents) = match admin_session_client
+            .call(admin_sid, admin_seq, VolumeRequest::Getattr { inode })
+            .unwrap()
+        {
+            VolumeResponse::Getattr { attr, extents } => (attr, extents),
+            other => panic!("unexpected Getattr response: {other:?}"),
+        };
+        admin_seq += 1;
+        assert_eq!(attr.size, expected_size);
+        assert_eq!(extents.len(), num_pages);
+        for (i, ext) in extents.iter().enumerate() {
+            assert_eq!(ext.file_offset, (i as u64) * 8192);
+            assert_eq!(ext.len, 4096);
+            match &ext.backing {
+                rvisor_infra_volume::proto::ExtentBacking::Blob(slice) => {
+                    let data = verify_pager_blobs
+                        .read_extent(&slice.blob_id, slice.offset, slice.len)
+                        .unwrap();
+                    assert_eq!(
+                        data,
+                        vec![(i % modulus) as u8; 4096],
+                        "sparse extent {i} bytes mismatch"
+                    );
+                }
+                other => panic!("expected Blob backing, got {other:?}"),
+            }
+        }
+    };
+    verify_sparse_inode(sparse_leased_attr.inode, trailing_size, 241);
+
+    // Case 3: 2,200-page sparse non-coalescible unleased `publish_dirty` (with expected_base_versions).
+    assert!(mount_a.dir_lease(ROOT_INODE).is_none());
+    let sparse_unleased_attr = mount_a
+        .create(ROOT_INODE, "sparse_unleased_2200.bin", 0o644, 0, 0)
+        .unwrap();
+    let h_su = mount_a
+        .open(sparse_unleased_attr.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    for i in 0..num_pages {
+        let off = (i as u64) * 8192;
+        mount_a.write(h_su, off, &[(i % 239) as u8; 4096]).unwrap();
+    }
+    assert_eq!(
+        mount_a.publish_dirty(sparse_unleased_attr.inode).unwrap(),
+        (num_pages * 4096) as u64
+    );
+    mount_a.close(h_su).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    verify_sparse_inode(sparse_unleased_attr.inode, last_dirty_end, 239);
+
+    drop(mount_b);
+    drop(mount_a);
+    pager.shutdown();
+}
+
+#[repr(C, align(4096))]
+#[derive(Clone)]
+struct SeamAlignedPage([u8; 4096]);
+
+struct SeamTestHost {
+    next_id: AtomicU64,
+    monotonic_ns: AtomicU64,
+    regions: Mutex<std::collections::HashMap<rvisor_kernel_core::RegionId, Box<[SeamAlignedPage]>>>,
+}
+
+impl SeamTestHost {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            monotonic_ns: AtomicU64::new(1_000_000_000),
+            regions: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+impl rvisor_kernel_core::Host for SeamTestHost {
+    fn page_size(&self) -> usize {
+        4096
+    }
+
+    fn alloc_region(
+        &self,
+        len: usize,
+    ) -> Result<rvisor_kernel_core::HostRegion, rvisor_kernel_core::HostError> {
+        if len == 0 {
+            return Err(rvisor_kernel_core::HostError::InvalidArgument);
+        }
+        let pages = len.div_ceil(4096);
+        let actual_len = pages * 4096;
+        let backing = vec![SeamAlignedPage([0u8; 4096]); pages].into_boxed_slice();
+        let base = backing.as_ptr() as usize;
+        let id = rvisor_kernel_core::RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        self.regions.lock().unwrap().insert(id, backing);
+        Ok(rvisor_kernel_core::HostRegion {
+            id,
+            base,
+            len: actual_len,
+        })
+    }
+
+    fn alloc_backing(
+        &self,
+        len: usize,
+    ) -> Result<rvisor_kernel_core::HostRegion, rvisor_kernel_core::HostError> {
+        self.alloc_region(len)
+    }
+
+    fn map_readonly_private(
+        &self,
+        _source_id: u64,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<rvisor_kernel_core::HostRegion, rvisor_kernel_core::HostError> {
+        Err(rvisor_kernel_core::HostError::Unsupported)
+    }
+
+    fn release_region(
+        &self,
+        region: rvisor_kernel_core::RegionId,
+    ) -> Result<(), rvisor_kernel_core::HostError> {
+        self.regions
+            .lock()
+            .unwrap()
+            .remove(&region)
+            .ok_or(rvisor_kernel_core::HostError::NotFound)?;
+        Ok(())
+    }
+
+    fn discard_pages(
+        &self,
+        _region: rvisor_kernel_core::RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+    ) -> Result<(), rvisor_kernel_core::HostError> {
+        Ok(())
+    }
+
+    fn dirty_pages(
+        &self,
+        _region: rvisor_kernel_core::RegionId,
+        _page_offset: usize,
+        _page_count: usize,
+        _bitmap_out: &mut [u64],
+    ) -> Result<usize, rvisor_kernel_core::HostError> {
+        Err(rvisor_kernel_core::HostError::Unsupported)
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), rvisor_kernel_core::HostError> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        Ok(())
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        self.monotonic_ns.fetch_add(1_000_000, Ordering::AcqRel)
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        self.monotonic_nanos()
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        1_750_000_000_000_000_000u64.saturating_add(self.monotonic_nanos())
+    }
+
+    fn write_console(&self, _bytes: &[u8]) {}
+}
+
+fn ensure_seam_test_host() {
+    static HOST: std::sync::OnceLock<SeamTestHost> = std::sync::OnceLock::new();
+    let h = HOST.get_or_init(SeamTestHost::new);
+    let _ = rvisor_kernel_core::init_host(h);
+}
+
+#[test]
+fn volume_fs_recall_retry_end_to_end_through_pager_relay_and_real_volume_process() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
+
+    use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags as FsOpenFlags, Vfs};
+    use rvisor_kernel_table::QuiescenceDomain;
+    use rvisor_warden_volume::{VolumeFs, VolumeFsConfig, VolumeFsRegistry};
+
+    ensure_seam_test_host();
+
+    let tmp = TempDir::new("vfs-recall-retry");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    let cache_dir = tmp.path().join("pager-cache");
+    let addr_file = tmp.path().join("volume.addr");
+    let pager_sock = tmp.path().join("pager.sock");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    // 1. Spawn the real `rvisor-infra-volume` binary.
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let _child_guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let announced = line
+        .trim()
+        .strip_prefix("listening=")
+        .expect("stdout must start with listening=");
+    let vol_addr: SocketAddr = announced.parse().expect("valid SocketAddr");
+
+    let volume_id = 420u64;
+    let mut admin_vol = VolumeClient::connect_tcp(vol_addr).unwrap();
+    let create_resp = admin_vol
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id,
+                config: VolumeConfig {
+                    tenant_id: 9,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+        .unwrap();
+    assert!(matches!(create_resp, VolumeResponse::VolumeCreated { .. }));
+
+    // 2. Start PagerDaemon wired to the real volume service.
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+        .unwrap()
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).unwrap(),
+        ));
+    let job_a = JobId::new(4, 201);
+    let job_b = JobId::new(4, 202);
+    pager
+        .register_sandbox(
+            SandboxRegistration::new(job_a, 9, PlacementEpoch(1))
+                .with_volume_allowlist(vec![volume_id]),
+        )
+        .unwrap();
+    pager
+        .register_sandbox(
+            SandboxRegistration::new(job_b, 9, PlacementEpoch(1))
+                .with_volume_allowlist(vec![volume_id]),
+        )
+        .unwrap();
+    pager.bind_unix(&pager_sock).unwrap();
+
+    // 3. Connect two SharedVolumeMounts through PagerDaemon relay and mount both as VolumeFs.
+    let make_mount = |job_id: JobId| {
+        let client = Arc::new(Mutex::new(
+            PagerClient::connect_unix(job_id, &pager_sock).unwrap(),
+        ));
+        let tx_client = Arc::clone(&client);
+        let transport = RelayVolumeTransport::new(volume_id, move |vid, seq, frame| {
+            let mut c = tx_client.lock().unwrap_or_else(|e| e.into_inner());
+            c.volume_relay_call(vid, seq, frame)
+                .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+        });
+        let uploader = PagerBlobBridge {
+            client: Arc::clone(&client),
+        };
+        let reader_bridge = PagerBlobBridge { client };
+        Arc::new(
+            SharedVolumeMount::mount(
+                MountConfig::new(volume_id, job_id, PlacementEpoch(1)),
+                transport,
+                uploader,
+                reader_bridge,
+            )
+            .unwrap(),
+        )
+    };
+
+    let mount_a = make_mount(job_a);
+    let mount_b = make_mount(job_b);
+
+    let make_vfs = || {
+        let domain = QuiescenceDomain::new();
+        let thread = domain.register();
+        let vfs = Vfs::new(Arc::clone(&domain)).unwrap();
+        let root_mem =
+            MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+        vfs.mount_root(&thread, root_mem.filesystem(), MountFlags::EMPTY)
+            .unwrap();
+        let ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+        let fds = FdTable::with_default_limit();
+        vfs.mkdir(&thread, ctx, b"/vol", 0o755).unwrap();
+        (domain, thread, vfs, root_mem, ctx, fds)
+    };
+
+    let (_dom_a, thread_a, vfs_a, _mem_a, ctx_a, fds_a) = make_vfs();
+    let (_dom_b, thread_b, vfs_b, _mem_b, ctx_b, fds_b) = make_vfs();
+
+    let handle_a = VolumeFs::mount_shared_at(
+        &vfs_a,
+        &thread_a,
+        ctx_a,
+        b"/vol",
+        Arc::clone(&mount_a),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        VolumeFsRegistry::global(),
+    )
+    .unwrap();
+    let _handle_b = VolumeFs::mount_shared_at(
+        &vfs_b,
+        &thread_b,
+        ctx_b,
+        b"/vol",
+        Arc::clone(&mount_b),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        VolumeFsRegistry::global(),
+    )
+    .unwrap();
+
+    // 4. Spawn a 25 ms recall poll loop on Mount A with RAII stop+join guard.
+    struct PollerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for PollerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let handled = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let handled_bg = Arc::clone(&handled);
+    let vol_fs_a = Arc::clone(handle_a.volume_fs());
+    let _poller = PollerGuard {
+        stop,
+        handle: Some(std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Ok(outcomes) = vol_fs_a.poll_and_handle_recalls(true)
+                    && !outcomes.is_empty()
+                {
+                    handled_bg.fetch_add(outcomes.len(), Ordering::AcqRel);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })),
+    };
+
+    // 5. File lease contention: Mount A opens and writes `/vol/contend.txt` (holding Exclusive),
+    //    Mount B opens for WRONLY with ZERO EAGAIN errors.
+    let fd_a = vfs_a
+        .open(
+            &thread_a,
+            ctx_a,
+            &fds_a,
+            b"/vol/contend.txt",
+            FsOpenFlags::CREAT | FsOpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    vfs_a
+        .write(&thread_a, &fds_a, fd_a, b"payload-from-a")
+        .unwrap();
+
+    let fd_b = vfs_b
+        .open(
+            &thread_b,
+            ctx_b,
+            &fds_b,
+            b"/vol/contend.txt",
+            FsOpenFlags::WRONLY,
+            0,
+        )
+        .expect("Mount B open(WRONLY) must retry transparently across real file lease recall");
+    vfs_b
+        .write(&thread_b, &fds_b, fd_b, b"updated-by-b!!")
+        .unwrap();
+    vfs_b.close(&thread_b, &fds_b, fd_b).unwrap();
+
+    let rfd_b = vfs_b
+        .open(
+            &thread_b,
+            ctx_b,
+            &fds_b,
+            b"/vol/contend.txt",
+            FsOpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let n = vfs_b.read(&thread_b, &fds_b, rfd_b, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"updated-by-b!!");
+    vfs_b.close(&thread_b, &fds_b, rfd_b).unwrap();
+
+    // 6. Dir lease contention: Mount A holds a dir lease on `/vol/work` with a buffered file;
+    //    Mount B performs create, mkdir, rename, and unlink with ZERO EAGAIN errors.
+    vfs_a.mkdir(&thread_a, ctx_a, b"/vol/work", 0o755).unwrap();
+    let work_ino = handle_a
+        .resolve_vol_ino(vfs_a.stat(&thread_a, ctx_a, b"/vol/work").unwrap().ino)
+        .unwrap();
+    mount_a.acquire_dir_lease(work_ino).unwrap();
+    let fd_dir_a = vfs_a
+        .open(
+            &thread_a,
+            ctx_a,
+            &fds_a,
+            b"/vol/work/from_a.txt",
+            FsOpenFlags::CREAT | FsOpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    vfs_a
+        .write(&thread_a, &fds_a, fd_dir_a, b"from-a-dir-lease")
+        .unwrap();
+    vfs_a.close(&thread_a, &fds_a, fd_dir_a).unwrap();
+
+    let fd_create_b = vfs_b
+        .open(
+            &thread_b,
+            ctx_b,
+            &fds_b,
+            b"/vol/work/from_b.txt",
+            FsOpenFlags::CREAT | FsOpenFlags::WRONLY,
+            0o644,
+        )
+        .expect("Mount B create must retry transparently across real dir lease recall");
+    vfs_b
+        .write(&thread_b, &fds_b, fd_create_b, b"b-data")
+        .unwrap();
+    vfs_b.close(&thread_b, &fds_b, fd_create_b).unwrap();
+
+    mount_a.acquire_dir_lease(work_ino).unwrap();
+    vfs_b
+        .mkdir(&thread_b, ctx_b, b"/vol/work/sub", 0o755)
+        .expect("Mount B mkdir must retry transparently across real dir lease recall");
+
+    mount_a.acquire_dir_lease(work_ino).unwrap();
+    vfs_b
+        .rename(
+            &thread_b,
+            ctx_b,
+            b"/vol/work/from_b.txt",
+            b"/vol/work/renamed_b.txt",
+            0,
+        )
+        .expect("Mount B rename must retry transparently across real dir lease recall");
+
+    mount_a.acquire_dir_lease(work_ino).unwrap();
+    vfs_b
+        .unlink(&thread_b, ctx_b, b"/vol/work/renamed_b.txt")
+        .expect("Mount B unlink must retry transparently across real dir lease recall");
+
+    // Verify Mount B observes Mount A's flushed dir-lease file.
+    let rfd_dir = vfs_b
+        .open(
+            &thread_b,
+            ctx_b,
+            &fds_b,
+            b"/vol/work/from_a.txt",
+            FsOpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let n2 = vfs_b.read(&thread_b, &fds_b, rfd_dir, &mut buf).unwrap();
+    assert_eq!(&buf[..n2], b"from-a-dir-lease");
+    vfs_b.close(&thread_b, &fds_b, rfd_dir).unwrap();
+
+    assert!(
+        handled.load(Ordering::Acquire) >= 2,
+        "Mount A recall poller must have handled file and dir recalls against real service"
+    );
+
+    let _ = vfs_a.close(&thread_a, &fds_a, fd_a);
 }

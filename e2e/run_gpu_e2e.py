@@ -12,6 +12,7 @@ import argparse
 import array
 from dataclasses import asdict, dataclass
 import errno
+import hashlib
 import json
 import mmap
 import os
@@ -89,6 +90,46 @@ ELF_ET_EXEC = 2
 ELF_ET_DYN = 3
 ELF_EM_X86_64 = 62
 ELF_EM_AARCH64 = 183
+
+# rvisor-protocol warden control socket constants (crates/rvisor-protocol)
+WARDEN_FRAME_MAGIC = b"RVSP"
+WARDEN_PROTOCOL_VERSION = 6
+WARDEN_FRAME_HEADER_FMT = "<4sHHIQ"
+WARDEN_FRAME_HEADER_LEN = struct.calcsize(WARDEN_FRAME_HEADER_FMT)
+assert WARDEN_FRAME_HEADER_LEN == 20
+
+WARDEN_MSG_START_COLD_BOOT = 101
+WARDEN_MSG_READY = 102
+WARDEN_MSG_TERMINATE = 103
+WARDEN_MSG_EXITED = 106
+WARDEN_MSG_ERROR = 107
+WARDEN_MSG_SNAPSHOT = 112
+
+WARDEN_SNAPSHOT_MODE_FORK = 0
+WARDEN_SNAPSHOT_PARTS_FILESYSTEM = 1 << 0
+WARDEN_SNAPSHOT_PARTS_MEMORY = 1 << 1
+WARDEN_SNAPSHOT_PARTS_GPU = 1 << 2
+WARDEN_SNAPSHOT_PARTS_FULL_GPU = (
+    WARDEN_SNAPSHOT_PARTS_FILESYSTEM | WARDEN_SNAPSHOT_PARTS_MEMORY | WARDEN_SNAPSHOT_PARTS_GPU
+)
+
+WARDEN_RECORD_VERSION = 2
+WARDEN_EXIT_RECORD_FMT = "<HHB3sQQQIiQQQ"
+WARDEN_EXIT_RECORD_LEN = struct.calcsize(WARDEN_EXIT_RECORD_FMT)
+assert WARDEN_EXIT_RECORD_LEN == 64
+WARDEN_EXIT_REASON_KILLED = 3
+
+# rvisor-blob LocalDirStore + ColdBootSpec constants (crates/rvisor-blob)
+BLOB_DEFAULT_LEAF_SIZE = 64 * 1024
+BLOB_ROOT_DOMAIN_PREFIX = b"rvisor-blob-v1\x00"
+BLOB_CLASS_DATA = 0
+BLOB_CLASS_INDEX = 1
+BLOB_TAG_DATA = 0x01
+BLOB_TAG_INDEX = 0x81
+INDEX_ENVELOPE_MAGIC = b"RVIX"
+INDEX_ENVELOPE_VERSION = 1
+INDEX_KIND_SPEC = 2
+COLD_BOOT_SPEC_VERSION = 3
 
 
 @dataclass
@@ -518,7 +559,12 @@ def _synthetic_elf64(e_type: int, e_machine: int, tag: bytes) -> bytes:
     return hdr + tag
 
 
-def _stage_mock_driver_layer(layer_dir: str, driver_version: str = SCRIPTED_DRIVER_VERSION) -> dict[str, str]:
+def _stage_mock_driver_layer(
+    layer_dir: str,
+    driver_version: str = SCRIPTED_DRIVER_VERSION,
+    *,
+    include_checkpoint_helper: bool = True,
+) -> dict[str, str]:
     """Stage a host-arch-matched mock NVIDIA driver layer matching `rvisor-warden-gpu::driver_layer`."""
     _, e_machine, multiarch, _ = _host_arch_info()
     lib_dir = os.path.join(layer_dir, "usr", "lib", multiarch)
@@ -530,21 +576,28 @@ def _stage_mock_driver_layer(layer_dir: str, driver_version: str = SCRIPTED_DRIV
     libnvml = os.path.join(lib_dir, f"libnvidia-ml.so.{driver_version}")
     smi = os.path.join(bin_dir, "nvidia-smi")
 
-    for path, e_type, tag in (
+    entries: list[tuple[str, int, bytes]] = [
         (libcuda, ELF_ET_DYN, b"mock-libcuda-e2e"),
         (libnvml, ELF_ET_DYN, b"mock-libnvml-e2e"),
         (smi, ELF_ET_EXEC, b"mock-nvidia-smi-e2e"),
-    ):
-        with open(path, "wb") as fh:
-            fh.write(_synthetic_elf64(e_type, e_machine, tag))
-        os.chmod(path, 0o755)
-
-    return {
+    ]
+    staged = {
         "multiarch": multiarch,
         "libcuda": libcuda,
         "libnvml": libnvml,
         "nvidia_smi": smi,
     }
+    if include_checkpoint_helper:
+        helper = os.path.join(bin_dir, "rvisor-gpu-checkpoint")
+        entries.append((helper, ELF_ET_EXEC, b"mock-rvisor-gpu-checkpoint-e2e"))
+        staged["checkpoint_helper"] = helper
+
+    for path, e_type, tag in entries:
+        with open(path, "wb") as fh:
+            fh.write(_synthetic_elf64(e_type, e_machine, tag))
+        os.chmod(path, 0o755)
+
+    return staged
 
 
 def _build_probe_guest_elf_x86_64(checks: list[tuple[bytes, int, bool, int]], ok_msg: bytes) -> bytes:
@@ -734,7 +787,7 @@ def _build_probe_guest_elf_aarch64(checks: list[tuple[bytes, int, bool, int]], o
     return ehdr + phdr + code
 
 
-def build_gpu_probe_guest_elf() -> bytes:
+def build_gpu_probe_guest_elf(expect_checkpoint_helper: bool = True) -> bytes:
     """Build a minimal static ELF64 guest for the current host arch that probes GPU nodes & driver layer."""
     arch, _, multiarch, _ = _host_arch_info()
     o_rdonly = 0
@@ -746,11 +799,331 @@ def build_gpu_probe_guest_elf() -> bytes:
         (b"/dev/nvidia1", o_rdonly, False, 14),
         (b"/usr/bin/nvidia-smi", o_rdonly, True, 15),
         (f"/usr/lib/{multiarch}/libcuda.so.1".encode("ascii"), o_rdonly, True, 16),
+        (b"/usr/bin/rvisor-gpu-checkpoint", o_rdonly, expect_checkpoint_helper, 17),
     ]
     ok_msg = b"gpu_e2e_ok\n"
     if arch == "x86_64":
         return _build_probe_guest_elf_x86_64(checks, ok_msg)
     return _build_probe_guest_elf_aarch64(checks, ok_msg)
+
+
+def _build_hold_guest_elf_x86_64() -> bytes:
+    """Build a tiny static x86_64 ELF64 that prints `held\\n` and sleeps in a `nanosleep` loop."""
+    vaddr = 0x400000
+    code_off = 64 + 56
+    msg = b"held\n"
+
+    code = bytearray()
+    # write(1, msg, len(msg))
+    code += b"\xb8" + struct.pack("<I", 1)  # SYS_write
+    code += b"\xbf" + struct.pack("<I", 1)  # stdout
+    code += b"\x48\x8d\x35"  # lea rsi, [rip + disp_msg]
+    msg_disp_pos = len(code)
+    code += b"\x00\x00\x00\x00"
+    code += b"\xba" + struct.pack("<I", len(msg))
+    code += b"\x0f\x05"
+
+    # loop: nanosleep(&ts, NULL); jmp loop
+    loop_off = len(code)
+    code += b"\xb8" + struct.pack("<I", 35)  # SYS_nanosleep
+    code += b"\x48\x8d\x3d"  # lea rdi, [rip + disp_ts]
+    ts_disp_pos = len(code)
+    code += b"\x00\x00\x00\x00"
+    code += b"\x31\xf6"  # xor esi, esi
+    code += b"\x0f\x05"  # syscall
+    rel = loop_off - (len(code) + 2)
+    code += b"\xeb" + struct.pack("<b", rel)
+
+    # Align timespec to 8 bytes (code_off=120 is already 8-byte aligned).
+    while len(code) % 8 != 0:
+        code += b"\x90"
+    ts_off = len(code)
+    code += struct.pack("<qq", 1, 0)
+    msg_off = len(code)
+    code += msg
+
+    struct.pack_into("<i", code, msg_disp_pos, msg_off - (msg_disp_pos + 4))
+    struct.pack_into("<i", code, ts_disp_pos, ts_off - (ts_disp_pos + 4))
+
+    total_size = code_off + len(code)
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        ELF_ET_EXEC,
+        ELF_EM_X86_64,
+        1,
+        vaddr + code_off,
+        64,
+        0,
+        0,
+        64,
+        56,
+        1,
+        0,
+        0,
+        0,
+    )
+    phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, vaddr, vaddr, total_size, total_size, 0x1000)
+    return ehdr + phdr + bytes(code)
+
+
+def _build_hold_guest_elf_aarch64() -> bytes:
+    """Build a tiny static aarch64 ELF64 that prints `held\\n` and sleeps in a `nanosleep` loop."""
+    vaddr = 0x400000
+    code_off = 64 + 56
+    msg = b"held\n"
+
+    def movz(rd: int, imm16: int) -> int:
+        return 0xD2800000 | ((imm16 & 0xFFFF) << 5) | rd
+
+    def svc0() -> int:
+        return 0xD4000001
+
+    def adr(rd: int, pc_rel_bytes: int) -> int:
+        immlo = pc_rel_bytes & 0x3
+        immhi = (pc_rel_bytes >> 2) & 0x7FFFF
+        return (immlo << 29) | (0x10 << 24) | (immhi << 5) | rd
+
+    insns: list[int] = []
+    # write(1, msg, len(msg))
+    insns.append(movz(0, 1))
+    msg_adr_idx = len(insns)
+    insns.append(0)  # placeholder for `adr x1, msg`
+    insns.append(movz(2, len(msg)))
+    insns.append(movz(8, 64))  # SYS_write
+    insns.append(svc0())
+
+    # loop: nanosleep(&ts, NULL); b loop
+    loop_idx = len(insns)
+    ts_adr_idx = len(insns)
+    insns.append(0)  # placeholder for `adr x0, ts`
+    insns.append(movz(1, 0))
+    insns.append(movz(8, 101))  # SYS_nanosleep
+    insns.append(svc0())
+    branch_off = (loop_idx - len(insns)) & 0x03FFFFFF
+    insns.append(0x14000000 | branch_off)  # b loop
+
+    if len(insns) % 2 != 0:
+        insns.append(0xD503201F)  # nop (align timespec to 8 bytes)
+
+    ts_off = len(insns) * 4
+    msg_off = ts_off + 16
+    insns[msg_adr_idx] = adr(1, msg_off - msg_adr_idx * 4)
+    insns[ts_adr_idx] = adr(0, ts_off - ts_adr_idx * 4)
+
+    code = b"".join(struct.pack("<I", w) for w in insns) + struct.pack("<qq", 1, 0) + msg
+    total_size = code_off + len(code)
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        ELF_ET_EXEC,
+        ELF_EM_AARCH64,
+        1,
+        vaddr + code_off,
+        64,
+        0,
+        0,
+        64,
+        56,
+        1,
+        0,
+        0,
+        0,
+    )
+    phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, vaddr, vaddr, total_size, total_size, 0x1000)
+    return ehdr + phdr + code
+
+
+def build_gpu_hold_guest_elf() -> bytes:
+    """Build a minimal static ELF64 guest for the current host arch that prints `held\\n` and sleeps."""
+    arch, _, _, _ = _host_arch_info()
+    if arch == "x86_64":
+        return _build_hold_guest_elf_x86_64()
+    return _build_hold_guest_elf_aarch64()
+
+
+# ---------------------------------------------------------------------------
+# rvisor-blob LocalDirStore + rvisor-protocol warden control socket helpers
+# ---------------------------------------------------------------------------
+
+
+def _hash_blob(blob_class: int, data: bytes, leaf_size: int = BLOB_DEFAULT_LEAF_SIZE) -> tuple[int, bytes]:
+    """Compute `(blob_tag, 32-byte digest)` matching `rvisor_blob::hash_blob`."""
+    tag = BLOB_TAG_DATA if blob_class == BLOB_CLASS_DATA else BLOB_TAG_INDEX
+    root = hashlib.sha256()
+    root.update(BLOB_ROOT_DOMAIN_PREFIX)
+    root.update(bytes([blob_class]))
+    root.update(struct.pack("<IQ", leaf_size, len(data)))
+    for off in range(0, len(data), leaf_size):
+        root.update(hashlib.sha256(data[off : off + leaf_size]).digest())
+    return tag, root.digest()
+
+
+def _put_local_blob(blob_dir: str, blob_class: int, data: bytes) -> bytes:
+    """Write `data` into a `LocalDirStore` directory layout and return its 33-byte `BlobId`."""
+    for sub in ("d", "i", "locks"):
+        os.makedirs(os.path.join(blob_dir, sub), exist_ok=True)
+    tag, digest = _hash_blob(blob_class, data)
+    prefix = "d" if blob_class == BLOB_CLASS_DATA else "i"
+    path = os.path.join(blob_dir, prefix, digest.hex())
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return bytes([tag]) + digest
+
+
+def _encode_cold_boot_spec(image_blob_id: bytes, argv: list[str], env: list[str] | None = None) -> bytes:
+    """Encode a `ColdBootSpec` v3 wrapped in an `IndexEnvelope` (`RVIX` v1, `IndexKind::Spec`)."""
+    if len(image_blob_id) != 33:
+        raise ValueError(f"expected 33-byte BlobId, got {len(image_blob_id)}")
+    env = env or []
+    payload = bytearray()
+    payload += struct.pack("<HI", COLD_BOOT_SPEC_VERSION, 0)  # version=3, image_ref_index=0
+    for items in (argv, env):
+        payload += struct.pack("<I", len(items))
+        for item in items:
+            raw = item.encode("utf-8")
+            payload += struct.pack("<I", len(raw)) + raw
+    payload += struct.pack("<IH", 0, 0)  # flags=0, section_count=0
+    header = struct.pack(
+        "<4sHHII",
+        INDEX_ENVELOPE_MAGIC,
+        INDEX_ENVELOPE_VERSION,
+        INDEX_KIND_SPEC,
+        1,  # ref_count
+        0,  # reserved flags
+    )
+    return header + image_blob_id + bytes(payload)
+
+
+def _pack_warden_frame(
+    msg_type: int,
+    payload: bytes,
+    correlation_id: int,
+    *,
+    version: int = WARDEN_PROTOCOL_VERSION,
+) -> bytes:
+    hdr = struct.pack(
+        WARDEN_FRAME_HEADER_FMT,
+        WARDEN_FRAME_MAGIC,
+        version,
+        msg_type,
+        len(payload),
+        correlation_id,
+    )
+    return hdr + payload
+
+
+def _unpack_warden_frame(data: bytes) -> tuple[int, int, int, bytes]:
+    """Return `(version, msg_type, correlation_id, payload)` from a complete `RVSP` frame."""
+    if len(data) < WARDEN_FRAME_HEADER_LEN:
+        raise ValueError(f"short RVSP frame: {len(data)} bytes")
+    magic, version, msg_type, payload_len, corr_id = struct.unpack_from(WARDEN_FRAME_HEADER_FMT, data, 0)
+    if magic != WARDEN_FRAME_MAGIC:
+        raise ValueError(f"bad RVSP magic: {magic!r}")
+    if len(data) != WARDEN_FRAME_HEADER_LEN + payload_len:
+        raise ValueError(
+            f"RVSP frame length mismatch: header declares {payload_len} payload bytes, got {len(data) - WARDEN_FRAME_HEADER_LEN}"
+        )
+    return version, msg_type, corr_id, data[WARDEN_FRAME_HEADER_LEN:]
+
+
+def _recv_exact(sock: socket.socket, nbytes: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < nbytes:
+        chunk = sock.recv(nbytes - len(buf))
+        if not chunk:
+            raise EOFError(f"unexpected EOF reading {nbytes} bytes (got {len(buf)})")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _recv_warden_frame(sock: socket.socket) -> tuple[int, int, int, bytes]:
+    hdr_bytes = _recv_exact(sock, WARDEN_FRAME_HEADER_LEN)
+    magic, version, msg_type, payload_len, corr_id = struct.unpack(WARDEN_FRAME_HEADER_FMT, hdr_bytes)
+    if magic != WARDEN_FRAME_MAGIC:
+        raise ValueError(f"bad RVSP magic: {magic!r}")
+    payload = _recv_exact(sock, payload_len) if payload_len else b""
+    return version, msg_type, corr_id, payload
+
+
+def _encode_warden_start_cold_boot(
+    *,
+    job_shard: int,
+    job_sequence: int,
+    worker_id: int,
+    attempt: int,
+    epoch: int,
+    spec_blob_id: bytes,
+    lease_deadline_ms: int,
+    correlation_id: int,
+) -> bytes:
+    if len(spec_blob_id) != 33:
+        raise ValueError(f"expected 33-byte spec_blob_id, got {len(spec_blob_id)}")
+    payload = (
+        struct.pack("<HQQIQ", job_shard, job_sequence, worker_id, attempt, epoch)
+        + spec_blob_id
+        + struct.pack("<Q", lease_deadline_ms)
+    )
+    return _pack_warden_frame(WARDEN_MSG_START_COLD_BOOT, payload, correlation_id)
+
+
+def _encode_warden_snapshot(
+    *,
+    epoch: int,
+    mode: int,
+    parts: int,
+    correlation_id: int,
+) -> bytes:
+    payload = struct.pack("<QBB", epoch, mode, parts)
+    return _pack_warden_frame(WARDEN_MSG_SNAPSHOT, payload, correlation_id)
+
+
+def _encode_warden_terminate(*, grace_ms: int, correlation_id: int) -> bytes:
+    payload = struct.pack("<I", grace_ms)
+    return _pack_warden_frame(WARDEN_MSG_TERMINATE, payload, correlation_id)
+
+
+def _decode_warden_error_payload(payload: bytes) -> tuple[int, str]:
+    if len(payload) < 6:
+        raise ValueError(f"short WardenControlMessage::Error payload: {len(payload)} bytes")
+    code, msg_len = struct.unpack_from("<iH", payload, 0)
+    if len(payload) != 6 + msg_len:
+        raise ValueError(f"WardenControlMessage::Error length mismatch: {len(payload)} != {6 + msg_len}")
+    return code, payload[6:].decode("utf-8")
+
+
+def _decode_warden_exited_payload(payload: bytes) -> dict[str, int]:
+    if len(payload) != WARDEN_EXIT_RECORD_LEN:
+        raise ValueError(f"expected {WARDEN_EXIT_RECORD_LEN}-byte ExitRecord, got {len(payload)}")
+    (
+        record_version,
+        job_shard,
+        reason,
+        reserved,
+        job_sequence,
+        worker_id,
+        epoch,
+        attempt,
+        exit_code,
+        exited_at_unix_ms,
+        cpu_usec_total,
+        mem_byte_ms_total,
+    ) = struct.unpack(WARDEN_EXIT_RECORD_FMT, payload)
+    if reserved != b"\x00\x00\x00":
+        raise ValueError(f"non-zero reserved bytes in ExitRecord: {reserved!r}")
+    return {
+        "record_version": record_version,
+        "job_shard": job_shard,
+        "reason": reason,
+        "job_sequence": job_sequence,
+        "worker_id": worker_id,
+        "epoch": epoch,
+        "attempt": attempt,
+        "exit_code": exit_code,
+        "exited_at_unix_ms": exited_at_unix_ms,
+        "cpu_usec_total": cpu_usec_total,
+        "mem_byte_ms_total": mem_byte_ms_total,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1133,6 +1506,159 @@ def case_warden_live_broker_and_driver_layer(
     )
 
 
+def case_warden_gpu_snapshot_refuses_missing_checkpoint_helper(
+    warden_bin: str | None,
+    timeout: float,
+    self_test: bool,
+) -> str:
+    if not warden_bin:
+        if self_test:
+            raise SkipCase("rvisor-warden binary not built")
+        raise RuntimeError("rvisor-warden binary not found (build with `cargo build --bin rvisor-warden`)")
+
+    with tempfile.TemporaryDirectory(prefix="rvisor-gpu-e2e-snap-refuse-") as tmpdir:
+        layer_dir = os.path.join(tmpdir, "driver-layer")
+        _stage_mock_driver_layer(layer_dir, SCRIPTED_DRIVER_VERSION, include_checkpoint_helper=False)
+        dev_dir = os.path.join(tmpdir, "dev")
+        os.makedirs(dev_dir, exist_ok=True)
+        broker_sock = os.path.join(tmpdir, "broker.sock")
+        control_sock = os.path.join(tmpdir, "warden.sock")
+        blob_dir = os.path.join(tmpdir, "blobs")
+        exit_journal = os.path.join(tmpdir, "exit.journal")
+
+        image_blob_id = _put_local_blob(blob_dir, BLOB_CLASS_DATA, build_gpu_hold_guest_elf())
+        spec_bytes = _encode_cold_boot_spec(image_blob_id, argv=["/gpu_hold"], env=[])
+        spec_blob_id = _put_local_blob(blob_dir, BLOB_CLASS_INDEX, spec_bytes)
+
+        broker = ScriptedGpuBroker(broker_sock, dev_dir)
+        broker.start()
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            gpu_spec = (
+                f"minor=0,id=0x100,uuid={SCRIPTED_HOST_UUID},pci={SCRIPTED_HOST_PCI},"
+                f"pci-id=10de:2b85,guest-uuid={SCRIPTED_GUEST_UUID},guest-pci={SCRIPTED_GUEST_PCI}"
+            )
+            cmd = [
+                warden_bin,
+                "--control-socket",
+                control_sock,
+                "--blob-dir",
+                blob_dir,
+                "--exit-journal",
+                exit_journal,
+                "--gpu-broker",
+                broker_sock,
+                "--nvidia-driver",
+                SCRIPTED_DRIVER_VERSION,
+                "--nvidia-gpu",
+                gpu_spec,
+                "--nvidia-dev-dir",
+                dev_dir,
+                "--nvidia-driver-layer",
+                layer_dir,
+            ]
+            env = os.environ.copy()
+            env.pop("RVISOR_PLATFORM", None)
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+
+            connect_deadline = time.monotonic() + min(timeout, 10.0)
+            ctrl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                while True:
+                    try:
+                        ctrl.connect(control_sock)
+                        break
+                    except OSError as exc:
+                        if proc.poll() is not None:
+                            stderr_text = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                            raise AssertionError(
+                                f"rvisor-warden exited {proc.returncode} before binding control socket: {stderr_text!r}"
+                            ) from exc
+                        if time.monotonic() >= connect_deadline:
+                            raise TimeoutError(f"control socket {control_sock} never bound: {exc}") from exc
+                        time.sleep(0.02)
+                ctrl.settimeout(timeout)
+
+                ctrl.sendall(
+                    _encode_warden_start_cold_boot(
+                        job_shard=4,
+                        job_sequence=2,
+                        worker_id=1,
+                        attempt=1,
+                        epoch=1,
+                        spec_blob_id=spec_blob_id,
+                        lease_deadline_ms=60_000,
+                        correlation_id=1,
+                    )
+                )
+                ver, mtype, corr, payload = _recv_warden_frame(ctrl)
+                if ver != WARDEN_PROTOCOL_VERSION or mtype != WARDEN_MSG_READY or corr != 1:
+                    extra = ""
+                    if mtype == WARDEN_MSG_ERROR:
+                        extra = f" error={_decode_warden_error_payload(payload)!r}"
+                    raise AssertionError(
+                        f"expected Ready v{WARDEN_PROTOCOL_VERSION} corr=1, got ver={ver} mtype={mtype} corr={corr}{extra}"
+                    )
+
+                assert proc.stdout is not None
+                held_line = _readline_with_timeout(proc.stdout, timeout).strip()
+                if held_line != "held":
+                    raise AssertionError(f"expected guest to print 'held', got {held_line!r}")
+
+                ctrl.sendall(
+                    _encode_warden_snapshot(
+                        epoch=1,
+                        mode=WARDEN_SNAPSHOT_MODE_FORK,
+                        parts=WARDEN_SNAPSHOT_PARTS_FULL_GPU,
+                        correlation_id=2,
+                    )
+                )
+                ver, mtype, corr, payload = _recv_warden_frame(ctrl)
+                if ver != WARDEN_PROTOCOL_VERSION or mtype != WARDEN_MSG_ERROR or corr != 2:
+                    raise AssertionError(
+                        f"expected Error refusal for GPU snapshot without helper, got ver={ver} mtype={mtype} corr={corr}"
+                    )
+                err_code, err_msg = _decode_warden_error_payload(payload)
+                if "rvisor-gpu-checkpoint" not in err_msg or "missing" not in err_msg:
+                    raise AssertionError(
+                        f"expected refusal naming 'rvisor-gpu-checkpoint' and 'missing', got code={err_code} msg={err_msg!r}"
+                    )
+
+                ctrl.sendall(_encode_warden_terminate(grace_ms=0, correlation_id=3))
+                while True:
+                    _ver, mtype, _corr, payload = _recv_warden_frame(ctrl)
+                    if mtype == WARDEN_MSG_EXITED:
+                        exit_rec = _decode_warden_exited_payload(payload)
+                        if exit_rec["reason"] != WARDEN_EXIT_REASON_KILLED:
+                            raise AssertionError(
+                                f"expected ExitReason::Killed ({WARDEN_EXIT_REASON_KILLED}), got {exit_rec!r}"
+                            )
+                        break
+            finally:
+                ctrl.close()
+
+            rc = proc.wait(timeout=timeout)
+            if rc != 0:
+                stderr_text = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                raise AssertionError(f"rvisor-warden exited {rc} after Terminate: stderr={stderr_text!r}")
+            if not broker.disconnected.wait(timeout=2.0):
+                raise AssertionError("warden did not disconnect from scripted broker on exit")
+            if broker.errors:
+                raise AssertionError(f"scripted broker recorded errors: {broker.errors}")
+        finally:
+            if proc is not None:
+                _terminate_process(proc)
+            broker.close()
+
+    return f"refused live GPU snapshot without rvisor-gpu-checkpoint (code={err_code})"
+
+
 def case_bench_scoreboard_self_test(bench_bin: str | None, timeout: float, self_test: bool) -> str:
     if not bench_bin:
         if self_test:
@@ -1259,6 +1785,12 @@ def main(argv: list[str] | None = None) -> int:
             "warden_live_broker_and_driver_layer",
             lambda: case_warden_live_broker_and_driver_layer(
                 warden_bin, explicit_fixture, args.timeout, args.self_test
+            ),
+        ),
+        _run_case(
+            "warden_gpu_snapshot_refuses_missing_checkpoint_helper",
+            lambda: case_warden_gpu_snapshot_refuses_missing_checkpoint_helper(
+                warden_bin, args.timeout, args.self_test
             ),
         ),
         _run_case(

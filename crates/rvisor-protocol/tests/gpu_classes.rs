@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! `HostProbe::gpu_classes` on `JoinRequest`: always carried at `PROTOCOL_VERSION` (6);
-//! any version below 6 is refused with `WireError::UnsupportedVersion`.
+//! `HostProbe::gpu_classes` on `JoinRequest`: always carried at `PROTOCOL_VERSION` (7);
+//! any version below 7 is refused with `WireError::UnsupportedVersion`.
 
 use rvisor_protocol::{
     FrameHeader, GpuClass, GpuSlotClass, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION,
@@ -108,7 +108,7 @@ fn raw_class(count: u16, model: &[u8], driver_version: &[u8], mig_profile: &[u8]
 
 #[test]
 fn join_round_trips_gpu_classes() {
-    assert_eq!(V, 6);
+    assert_eq!(V, 7);
     for classes in [Vec::new(), mixed_host()] {
         let msg = join(classes);
         let frame = msg.encode_frame_with_version(V, 9).unwrap();
@@ -122,9 +122,9 @@ fn join_round_trips_gpu_classes() {
     );
 }
 
-/// Every version below `PROTOCOL_VERSION` (6) is refused on both encode and decode.
+/// Every version below `PROTOCOL_VERSION` (7) is refused on both encode and decode.
 #[test]
-fn join_below_protocol_version_6_is_refused() {
+fn join_below_protocol_version_7_is_refused() {
     let current_payload = payload(&join(Vec::new()), V);
     for version in 0..V {
         assert_eq!(

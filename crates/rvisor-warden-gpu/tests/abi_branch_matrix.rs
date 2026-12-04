@@ -752,6 +752,27 @@ fn all_six_branches_handle_drifted_rm_alloc_and_uvm_layouts() {
             uvm_ioctl(&rig, c::UVM_UNREGISTER_CHANNEL, &good.to_bytes())
                 .expect("assigned UUID accepted");
 
+            // `uvm_api_unregister_channel` on R550..R580 ignores `gpuUuid`, and `libcuda` leaves
+            // it zeroed when tearing down channels during `cuCheckpointProcessCheckpoint`.
+            let zero_uuid = UvmUnregisterChannelParams {
+                gpu_uuid: NvUuid::default(),
+                h_client: NvHandle(client),
+                h_channel: NvHandle(ch),
+                rm_status: 0,
+            };
+            uvm_ioctl(&rig, c::UVM_UNREGISTER_CHANNEL, &zero_uuid.to_bytes())
+                .expect("zeroed gpuUuid accepted for R550..R580 UVM_UNREGISTER_CHANNEL");
+            assert_eq!(
+                &rig.last_seen().block[..16],
+                &[0u8; 16],
+                "branch {ver} must forward zeroed gpuUuid unchanged on UVM_UNREGISTER_CHANNEL"
+            );
+            assert_eq!(
+                &rig.get(A, UvmUnregisterChannelParams::SIZE)[..16],
+                &[0u8; 16],
+                "branch {ver} must preserve zeroed gpuUuid on copy-out for UVM_UNREGISTER_CHANNEL"
+            );
+
             let bad = UvmUnregisterChannelParams {
                 gpu_uuid: NvUuid {
                     uuid: HOST_GPUS[0].uuid,

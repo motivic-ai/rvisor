@@ -48,6 +48,7 @@ use crate::tenancy::{
     AuthIdentity, QuotaDenial, QuotaReservation, TenantRegistry, constant_time_eq, encode_hex,
     fill_random_bytes, salted_key_hash, scope_request_id_for_tenant,
 };
+use crate::tunnels;
 use crate::worker_rpc::{send_snapshot_request, send_terminate_request};
 
 pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
@@ -122,6 +123,7 @@ pub(crate) struct ApiState {
     pub(crate) membership: Option<MembershipApiBridge>,
     pub(crate) spec_store: Option<SpecStore>,
     pub(crate) worker_rpc_timeout: Duration,
+    pub(crate) worker_mtls: Option<std::sync::Arc<crate::mtls::ApiMtlsConnector>>,
     pub(crate) terminate_wait_timeout: Duration,
     pub(crate) default_wait_timeout_ms: u64,
     pub(crate) enable_batch_tier: bool,
@@ -130,6 +132,10 @@ pub(crate) struct ApiState {
     pub(crate) execs: crate::exec::ExecSlots,
     /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
     pub(crate) peer_key: Option<ring::hmac::Key>,
+    /// HMAC-SHA256 key deriving sandbox tunnel tokens (`--tunnel-token-key-file` or random).
+    pub(crate) tunnel_token_key: ring::hmac::Key,
+    /// Number of completed background tunnel reconciliation rounds.
+    pub(crate) tunnel_watch_rounds: AtomicU64,
     /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
     pub(crate) attach_ticket_issuer: Option<std::sync::Arc<AttachTicketIssuer>>,
     /// TTL (in ms) for issued attach tickets.
@@ -337,6 +343,11 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
             return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
         }
         if let Some((id_str, action)) = rest.split_once('/') {
+            if action == "tunnels" || action.starts_with("tunnels/") {
+                return tunnels::dispatch_sandbox_tunnels(
+                    id_str, action, req, auth, state, wants_json,
+                );
+            }
             if action.contains('/') {
                 return HttpResponse::error(
                     wants_json,
@@ -559,9 +570,10 @@ struct ParsedCreate {
     job_id: Option<JobId>,
     spec_digest: Digest,
     manifest_digest: Digest,
-    /// `image` is always kept; it names what to run only when `inline_given`.
+    /// `image` is always kept; it names what to run when `inline_given` (for `rvisor` when
+    /// `argv`, `env` or `tty` is present; for `vivid` whenever `image` is present).
     inline: InlineSpec,
-    /// `argv`, `env` or `tty` was present.
+    /// Inline spec composition is requested (`argv`/`env`/`tty` on `rvisor`, or `image` on `vivid`).
     inline_given: bool,
     tier: JobTier,
     within_ms: Option<Result<u64, String>>,
@@ -894,10 +906,10 @@ pub(crate) fn validate_sandbox_create<'a>(
                 }
                 "gpu" | "gpus" => "runtime `vivid` does not support gpu requests",
                 "volumes" | "volume_mounts" => "runtime `vivid` does not support volumes",
-                "spec" | "spec_digest" | "image" | "image_digest" | "argv" | "env" | "tty"
+                "spec" | "spec_digest" | "image_digest" | "argv" | "env" | "tty"
                 | "stream_shell" => {
                     return Err(format!(
-                        "runtime `vivid` boots the worker's configured image in this slice and does not take `{key}`"
+                        "runtime `vivid` selects its root only with `image` in this slice and does not take `{key}`"
                     ));
                 }
                 "manifest" | "snapshot_digest" | "preemption" => {
@@ -918,7 +930,7 @@ pub(crate) fn validate_sandbox_create<'a>(
                     }
                     continue;
                 }
-                "runtime" | "kind" | "request_id" | "tenant_id" | "mode" | "job_id"
+                "runtime" | "kind" | "request_id" | "tenant_id" | "mode" | "job_id" | "image"
                 | "manifest_digest" | "tier" | "within_ms" | "deadline_unix_ms"
                 | "preemption_outcome" | "cpu_millis" | "memory_mib" | "shape_class"
                 | "wait_ready" | "wait" | "wait_timeout_ms" | "sensitive" | "policy_id"
@@ -942,6 +954,23 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .as_str()
             .ok_or_else(|| "`runtime` must be a string (`rvisor`, `bare` or `vivid`)".to_owned())?;
         out.runtime = parse_job_runtime(s)?;
+    }
+    if get_non_null(obj, constraint_fields::GPU).is_some() {
+        if out.runtime == JobRuntime::Vivid {
+            return Err("runtime `vivid` does not support gpu requests"
+                .to_owned()
+                .into());
+        }
+        for (field, allowed) in [
+            ("runtime", &["rvisor"][..]),
+            ("kind", &["sandbox", "function"][..]),
+        ] {
+            if let Some(value) = get_non_null(obj, field).and_then(JsonValue::as_str)
+                && !allowed.iter().any(|s| s.eq_ignore_ascii_case(value.trim()))
+            {
+                return Err(format!("gpu requires {field} to be {}", allowed.join(" or ")).into());
+            }
+        }
     }
     if let Some(v) = get_non_null(obj, "kind") {
         let Some(s) = v.as_str() else {
@@ -998,12 +1027,16 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .ok_or_else(|| "`manifest_digest` must be a 64-char hex string".to_owned())?;
         out.manifest_digest = parse_digest(s, "manifest_digest")?;
     }
-    // `image_digest` is accepted and ignored; so is `image` without `argv`, `env` or `tty`.
+    // `image_digest` is accepted and ignored; on `rvisor`, `image` without `argv`, `env` or `tty`
+    // is also ignored. On `vivid`, `image` selects the job's root image.
     if let Some(v) = get_non_null(obj, "image") {
         let s = v
             .as_str()
             .ok_or_else(|| "`image` must be a string".to_owned())?;
         out.inline.image = Some(s.to_owned());
+        if out.runtime == JobRuntime::Vivid {
+            out.inline_given = true;
+        }
     }
     if let Some(v) = get_non_null(obj, "argv") {
         out.inline.argv = parse_argv(v)?;
@@ -1159,9 +1192,15 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     {
         out.manifest_digest = parse_digest(s, "manifest_digest")?;
     }
-    // `image_digest` is accepted and ignored; so is `image` without `argv`, `env` or `tty`.
+    // `image_digest` is accepted and ignored; on `rvisor`, `image` without `argv`, `env` or `tty`
+    // is also ignored. On `vivid`, `image` selects the job's root image.
     // `argv` and `env` take the JSON forms: `argv=["/bin/sh","-c","true"]`, `env={"K":"V"}`.
-    out.inline.image = kv.get("image").cloned();
+    if let Some(s) = kv.get("image") {
+        out.inline.image = Some(s.clone());
+        if out.runtime == JobRuntime::Vivid {
+            out.inline_given = true;
+        }
+    }
     if let Some(s) = kv.get("argv") {
         let v = parse_json(s).map_err(|e| format!("invalid `argv`: {e}"))?;
         out.inline.argv = parse_argv(&v)?;
@@ -1269,15 +1308,26 @@ pub(crate) struct RoutedCreateResult {
     pub(crate) verified_dedup_status: Option<JobQueryStatus>,
 }
 
+pub(crate) const RESUME_MISSING_SNAPSHOT_MSG: &str =
+    "manifest_digest is required to resume a stopped sandbox with no current snapshot";
+
+pub(crate) fn is_resume_missing_manifest_error(msg: &str) -> bool {
+    msg.starts_with("resume precondition failed")
+        && msg.ends_with("a resume must name its manifest")
+}
+
 pub(crate) enum RoutedCreateError {
     RequestExpired(HttpResponse),
+    ResumeMissingManifest(HttpResponse),
     Response(HttpResponse),
 }
 
 impl RoutedCreateError {
     pub(crate) fn into_response(self) -> HttpResponse {
         match self {
-            Self::RequestExpired(resp) | Self::Response(resp) => resp,
+            Self::RequestExpired(resp)
+            | Self::ResumeMissingManifest(resp)
+            | Self::Response(resp) => resp,
         }
     }
 }
@@ -1407,7 +1457,11 @@ where
                 let other_create = queried.create_request.is_some_and(|r| {
                     r.runtime != job_req.runtime
                         || (r.request_id == log_request_id
-                            && names_other_spec(r.spec_digest, requested_spec_digest))
+                            && spec_conflicts(
+                                job_req.runtime,
+                                r.spec_digest,
+                                requested_spec_digest,
+                            ))
                 });
                 if other_tenant || other_create {
                     return Err(RoutedCreateError::Response(request_id_conflict(wants_json)));
@@ -1426,6 +1480,8 @@ where
             let resp = map_log_create_error(&log_msg, wants_json);
             if log_msg.starts_with("request expired:") {
                 Err(RoutedCreateError::RequestExpired(resp))
+            } else if is_resume_missing_manifest_error(&log_msg) {
+                Err(RoutedCreateError::ResumeMissingManifest(resp))
             } else {
                 Err(RoutedCreateError::Response(resp))
             }
@@ -1682,18 +1738,25 @@ fn create_sandbox(
         (false, _) => None,
         (true, Some(specs)) => Some(specs),
         (true, None) => {
+            let msg = if parsed.runtime == JobRuntime::Vivid {
+                "this API has no blob store (`--blob-dir`): cannot resolve `image`"
+            } else {
+                "this API has no blob store (`--blob-dir`): create with `spec_digest`"
+            };
             return HttpResponse::error(
                 wants_json,
                 501,
                 "Not Implemented",
                 "inline_spec_unavailable",
-                "this API has no blob store (`--blob-dir`): create with `spec_digest`",
+                msg,
             );
         }
     };
 
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
     let mut job_req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: parsed.kind,
@@ -1727,7 +1790,9 @@ fn create_sandbox(
     {
         return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
     }
+    let mut missing_snapshot = false;
     if let Some(t) = resumed {
+        missing_snapshot = t.missing_current_snapshot(&job_req);
         job_req = match t.apply(job_req) {
             Ok(req) => req,
             Err(refusal) => return not_resumable_response(refusal, wants_json),
@@ -1823,7 +1888,9 @@ fn create_sandbox(
                             .map_err(|err| backend_unavailable_response(&err, wants_json))?
                             .create_request
                             .map(|r| r.spec_digest);
-                        if recorded.is_some_and(|d| names_other_spec(d, parsed.spec_digest)) {
+                        if recorded
+                            .is_some_and(|d| spec_conflicts(job_req.runtime, d, parsed.spec_digest))
+                        {
                             return Err(request_id_conflict(wants_json));
                         }
                     }
@@ -1845,6 +1912,9 @@ fn create_sandbox(
         },
     ) {
         Ok(res) => res,
+        Err(RoutedCreateError::ResumeMissingManifest(_)) if missing_snapshot => {
+            return not_resumable_response(RESUME_MISSING_SNAPSHOT_MSG, wants_json);
+        }
         Err(err) => return err.into_response(),
     };
     let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
@@ -1971,6 +2041,18 @@ pub(crate) fn names_other_spec(recorded: Digest, requested: Digest) -> bool {
     recorded != [0u8; 32] && requested != [0u8; 32] && recorded != requested
 }
 
+/// Whether a deduplicated retry conflicts with the recorded spec digest.
+///
+/// For `vivid`, zero-spec (worker-configured image) and named-image creates select different roots,
+/// so any mismatch between `recorded` and `requested` is a conflict.
+fn spec_conflicts(runtime: JobRuntime, recorded: Digest, requested: Digest) -> bool {
+    if runtime == JobRuntime::Vivid {
+        recorded != requested
+    } else {
+        names_other_spec(recorded, requested)
+    }
+}
+
 pub(crate) fn request_id_conflict(wants_json: bool) -> HttpResponse {
     HttpResponse::error(
         wants_json,
@@ -1981,7 +2063,7 @@ pub(crate) fn request_id_conflict(wants_json: bool) -> HttpResponse {
     )
 }
 
-fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
+pub(crate) fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
     match err {
         ComposeError::Invalid(msg) => {
             HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg)
@@ -1997,7 +2079,10 @@ fn compose_error_response(err: ComposeError, wants_json: bool) -> HttpResponse {
     }
 }
 
-fn spec_store_unavailable(err: &rvisor_blob::BlobError, wants_json: bool) -> HttpResponse {
+pub(crate) fn spec_store_unavailable(
+    err: &rvisor_blob::BlobError,
+    wants_json: bool,
+) -> HttpResponse {
     HttpResponse::error(
         wants_json,
         503,
@@ -2624,6 +2709,7 @@ fn snapshot_job(
         req,
         SNAPSHOT_RPC_TIMEOUT,
         state.peer_key.as_ref(),
+        state.worker_mtls.as_deref(),
     )
     .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
     if resp.status != SnapshotStatus::Committed {
@@ -3603,6 +3689,7 @@ fn deliver_terminate_to_worker(
         term_req,
         rpc_timeout,
         state.peer_key.as_ref(),
+        state.worker_mtls.as_deref(),
     ) {
         Ok(reply) => match reply.status {
             TerminateStatus::Delivered => TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
@@ -3697,6 +3784,14 @@ fn not_resumable_response(msg: &str, wants_json: bool) -> HttpResponse {
 }
 
 impl ResumeTarget {
+    /// True when the job was observed stopped with no current-incarnation snapshot and the
+    /// caller omitted `manifest_digest`. Letting the create reach the log with a zero digest
+    /// allows an accepted retry to replay from dedup while a fresh request is refused by the
+    /// log and mapped back to `RESUME_MISSING_SNAPSHOT_MSG`.
+    pub(crate) fn missing_current_snapshot(&self, req: &JobCreateRequest) -> bool {
+        self.stopped && self.last_snapshot.is_none() && req.manifest_digest == [0; 32]
+    }
+
     /// A resume keeps the job's owner, kind, tier and limits, and asks the scheduler for the
     /// worker it last ran on first (then that worker's AZ, then its region).
     pub(crate) fn apply(
@@ -3705,15 +3800,18 @@ impl ResumeTarget {
     ) -> Result<JobCreateRequest, &'static str> {
         let prev = self.prev;
         runtime_resumable(prev.runtime)?;
-        if self.stopped && req.manifest_digest == [0; 32] {
-            req.manifest_digest = self.last_snapshot.ok_or(
-                "manifest_digest is required to resume a stopped sandbox with no current snapshot",
-            )?;
+        if self.stopped
+            && req.manifest_digest == [0; 32]
+            && let Some(digest) = self.last_snapshot
+        {
+            req.manifest_digest = digest;
         }
         Ok(JobCreateRequest {
             kind: prev.kind,
             runtime: prev.runtime,
             shape_class: prev.shape_class,
+            gpu_count: prev.gpu_count,
+            gpu_kind: prev.gpu_kind,
             tenant_id: prev.tenant_id,
             spec_digest: if req.spec_digest == [0u8; 32] {
                 prev.spec_digest
@@ -4566,6 +4664,22 @@ mod tests {
             &make_req(vec![("Authorization", "Bearer secret-key extra")]),
             "secret-key"
         ));
+    }
+
+    #[test]
+    fn gpu_create_rejects_incompatible_fields_before_generic_route_errors() {
+        for field in [
+            r#""runtime":"bare""#,
+            r#""runtime":"vivid""#,
+            r#""kind":"workflow""#,
+            r#""kind":"image-build""#,
+        ] {
+            let body = format!(r#"{{{field},"gpu":{{"kind":"L40s","count":1}}}}"#);
+            assert!(
+                matches!(parse_create_json(&body, &mut ParsedCreate::default()),
+                Err(CreateParseError::InvalidRequest(message)) if message.contains("gpu"))
+            );
+        }
     }
 
     #[test]

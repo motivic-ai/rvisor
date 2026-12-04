@@ -758,14 +758,19 @@ pub trait GpuScrubAdapter: fmt::Debug + Send + Sync {
     /// Record assignment of GPU device minors to `job_id`.
     fn on_job_assign(&self, job_id: JobId, device_minors: &[u32]) -> Result<(), String>;
 
-    fn clean_slot_count(&self) -> usize {
+    fn clean_slot_count(&self, _eligible: &dyn Fn(&GpuSlotKey) -> bool) -> usize {
         0
     }
 
     /// Atomically acquire `count` `Clean` GPU slots for `job_id`, transitioning them
     /// to `Assigned` (and durably invalidating persisted clean marks before leasing).
-    fn acquire_clean_slots(&self, job_id: JobId, count: u16) -> Result<Vec<GpuSlotKey>, String> {
-        let _ = (job_id, count);
+    fn acquire_clean_slots(
+        &self,
+        job_id: JobId,
+        count: u16,
+        eligible: &dyn Fn(&GpuSlotKey) -> bool,
+    ) -> Result<Vec<GpuSlotKey>, String> {
+        let _ = (job_id, count, eligible);
         Err("GPU slot acquisition is not supported by this adapter".into())
     }
 
@@ -918,14 +923,22 @@ impl DefaultGpuCleanupAdapter {
     }
 }
 
+fn minor_slot(minor: u32) -> GpuSlotKey {
+    let mut bytes = [0; 16];
+    bytes[12..].copy_from_slice(&minor.to_be_bytes());
+    GpuSlotKey::whole_gpu(minor, GpuUuid::from_bytes(bytes))
+}
+
 impl GpuScrubAdapter for DefaultGpuCleanupAdapter {
-    fn clean_slot_count(&self) -> usize {
+    fn clean_slot_count(&self, eligible: &dyn Fn(&GpuSlotKey) -> bool) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .slots
-            .values()
-            .filter(|state| matches!(state, GpuSlotState::Clean))
+            .iter()
+            .filter(|(minor, state)| {
+                matches!(state, GpuSlotState::Clean) && eligible(&minor_slot(**minor))
+            })
             .count()
     }
 
@@ -948,7 +961,12 @@ impl GpuScrubAdapter for DefaultGpuCleanupAdapter {
         Ok(())
     }
 
-    fn acquire_clean_slots(&self, job_id: JobId, count: u16) -> Result<Vec<GpuSlotKey>, String> {
+    fn acquire_clean_slots(
+        &self,
+        job_id: JobId,
+        count: u16,
+        eligible: &dyn Fn(&GpuSlotKey) -> bool,
+    ) -> Result<Vec<GpuSlotKey>, String> {
         let needed = usize::from(count);
         if needed == 0 {
             return Ok(Vec::new());
@@ -957,7 +975,10 @@ impl GpuScrubAdapter for DefaultGpuCleanupAdapter {
         let minors: Vec<u32> = guard
             .slots
             .iter()
-            .filter_map(|(&minor, state)| matches!(state, GpuSlotState::Clean).then_some(minor))
+            .filter_map(|(&minor, state)| {
+                (matches!(state, GpuSlotState::Clean) && eligible(&minor_slot(minor)))
+                    .then_some(minor)
+            })
             .take(needed)
             .collect();
         if minors.len() < needed {
@@ -969,12 +990,7 @@ impl GpuScrubAdapter for DefaultGpuCleanupAdapter {
         let mut slots = Vec::with_capacity(needed);
         for minor in minors {
             guard.slots.insert(minor, GpuSlotState::Assigned(job_id));
-            let mut uuid_bytes = [0u8; 16];
-            uuid_bytes[12..16].copy_from_slice(&minor.to_be_bytes());
-            slots.push(GpuSlotKey::whole_gpu(
-                minor,
-                GpuUuid::from_bytes(uuid_bytes),
-            ));
+            slots.push(minor_slot(minor));
         }
         Ok(slots)
     }
@@ -1998,8 +2014,8 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
         Ok(HashSet::new())
     }
 
-    fn clean_slot_count(&self) -> usize {
-        self.assignable_slots().len()
+    fn clean_slot_count(&self, eligible: &dyn Fn(&GpuSlotKey) -> bool) -> usize {
+        self.assignable_slots().into_iter().filter(eligible).count()
     }
 
     fn on_job_assign(&self, job_id: JobId, device_minors: &[u32]) -> Result<(), String> {
@@ -2025,21 +2041,31 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
         guard.assign(&chosen, job_id).map_err(|e| e.to_string())
     }
 
-    fn acquire_clean_slots(&self, job_id: JobId, count: u16) -> Result<Vec<GpuSlotKey>, String> {
+    fn acquire_clean_slots(
+        &self,
+        job_id: JobId,
+        count: u16,
+        eligible: &dyn Fn(&GpuSlotKey) -> bool,
+    ) -> Result<Vec<GpuSlotKey>, String> {
         let needed = usize::from(count);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.check_acquisition(job_id)?;
         if needed == 0 {
             return Ok(Vec::new());
         }
-        let assignable = guard.manager.assignable_slots();
-        if assignable.len() < needed {
+        let chosen: Vec<_> = guard
+            .manager
+            .assignable_slots()
+            .into_iter()
+            .filter(eligible)
+            .take(needed)
+            .collect();
+        if chosen.len() < needed {
             return Err(format!(
                 "only {} clean GPU slot(s) available for {job_id}, need {needed}",
-                assignable.len()
+                chosen.len()
             ));
         }
-        let chosen: Vec<GpuSlotKey> = assignable.into_iter().take(needed).collect();
         guard.assign(&chosen, job_id).map_err(|e| e.to_string())?;
         Ok(chosen)
     }
@@ -2116,6 +2142,7 @@ fn unfinished_cleanup(job: JobId) -> String {
 /// [`GpuBrokerCleaner`] for confined `gpuio` broker + device cgroup teardown.
 #[derive(Clone, Debug)]
 pub struct GpuCleanupHook {
+    models: Arc<HashMap<GpuUuid, String>>,
     adapter: Arc<dyn GpuScrubAdapter>,
     broker_cleaner: Option<Arc<dyn GpuBrokerCleaner>>,
     broker_teardown: Arc<Mutex<()>>,
@@ -2146,6 +2173,7 @@ impl GpuCleanupHook {
     pub fn new(adapter: Arc<dyn GpuScrubAdapter>) -> Self {
         Self {
             adapter,
+            models: Arc::default(),
             broker_teardown: Arc::default(),
             failed_cleanups: Arc::default(),
             pending_cleanups: Arc::default(),
@@ -2201,6 +2229,7 @@ impl GpuCleanupHook {
         )?);
         let hook = Self {
             adapter: Arc::clone(&adapter) as Arc<dyn GpuScrubAdapter>,
+            models: Arc::default(),
             broker_teardown: Arc::default(),
             failed_cleanups: Arc::default(),
             pending_cleanups: Arc::default(),
@@ -2218,6 +2247,7 @@ impl GpuCleanupHook {
     ) -> Self {
         Self {
             adapter: adapter as Arc<dyn GpuScrubAdapter>,
+            models: Arc::default(),
             broker_teardown: Arc::default(),
             failed_cleanups: Arc::default(),
             pending_cleanups: Arc::default(),
@@ -2272,18 +2302,34 @@ impl GpuCleanupHook {
         self.adapter.on_job_assign(job_id, device_minors)
     }
 
-    pub(crate) fn clean_slot_count(&self) -> usize {
-        self.check_injected_recovery()
-            .map_or(0, |()| self.adapter.clean_slot_count())
+    pub(crate) fn set_models(&mut self, models: HashMap<GpuUuid, String>) {
+        self.models = Arc::new(models);
+    }
+
+    fn eligible(&self, kind: rvisor_protocol::GpuKind, slot: &GpuSlotKey) -> bool {
+        kind == rvisor_protocol::GpuKind::ANY
+            || self
+                .models
+                .get(&slot.uuid)
+                .is_some_and(|model| kind.matches(model))
+    }
+
+    pub(crate) fn clean_slot_count(&self, kind: rvisor_protocol::GpuKind) -> usize {
+        self.check_injected_recovery().map_or(0, |()| {
+            self.adapter
+                .clean_slot_count(&|slot| self.eligible(kind, slot))
+        })
     }
 
     pub fn acquire_clean_slots(
         &self,
         job_id: JobId,
         count: u16,
+        kind: rvisor_protocol::GpuKind,
     ) -> Result<Vec<GpuSlotKey>, String> {
         self.check_acquisition(job_id)?;
-        self.adapter.acquire_clean_slots(job_id, count)
+        self.adapter
+            .acquire_clean_slots(job_id, count, &|slot| self.eligible(kind, slot))
     }
 
     pub fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {
@@ -2671,6 +2717,8 @@ mod tests {
         let validator = BlobSpecValidator::new(Arc::clone(&store) as Arc<dyn BlobStore>);
 
         let mk_item = |source: SpawnSource| SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [0x11; 16],
             job_id: JobId::new(1, 1),
             attempt: Attempt(1),
@@ -2828,6 +2876,8 @@ mod tests {
             [0x55; 32],
         );
         let item = SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [0x22; 16],
             job_id: JobId::new(1, 7),
             attempt: Attempt(1),

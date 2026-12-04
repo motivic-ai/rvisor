@@ -2508,6 +2508,55 @@ fn m1_inflight_streams_scoped_by_conn_id() {
 }
 
 #[test]
+fn forward_raw_strips_the_grant_flag_and_preserves_stale_ok() {
+    use rvisor_infra_data::proto::{
+        FLAG_GRANT, FLAG_STALE_OK, FrameHeader, read_raw_frame, write_frame,
+    };
+    use rvisor_infra_data::replication::RemoteRegionPool;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = thread::spawn(move || {
+        let timeout = Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out accepting peer request"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        let request = read_raw_frame(&mut stream, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let reply = FrameHeader::response(Opcode::CounterGet, StatusCode::Ok, request.stream_id, 8);
+        write_frame(&mut stream, &reply, &0i64.to_le_bytes()).unwrap();
+        request.flags
+    });
+
+    let pool = RemoteRegionPool::new(HashMap::from([("home".into(), addr)]));
+    pool.forward_raw(
+        "home",
+        Opcode::CounterGet,
+        FLAG_GRANT | FLAG_STALE_OK,
+        &1u64.to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(peer.join().unwrap(), FLAG_STALE_OK);
+}
+
+#[test]
 fn m2_remote_region_pool_no_non_idempotent_retry_and_concurrent_pooling() {
     use rvisor_infra_data::proto::{FrameHeader, read_raw_frame, write_frame};
     use rvisor_infra_data::replication::{RemoteRegionPool, read_timeout_for_request};
@@ -3744,9 +3793,14 @@ fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
             }
             self.inner.append_enqueue(payload)
         }
-        fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+        fn append_batch_enqueue(
+            &self,
+            payloads: &[Vec<u8>],
+        ) -> Result<(Vec<u64>, u64), rvisor_infra_data::BatchEnqueueError> {
             if self.fail.load(Ordering::SeqCst) {
-                return Err(DataError::Io("injected burst WAL batch failure".into()));
+                return Err(rvisor_infra_data::BatchEnqueueError::all(DataError::Io(
+                    "injected burst WAL batch failure".into(),
+                )));
             }
             self.inner.append_batch_enqueue(payloads)
         }

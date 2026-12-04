@@ -40,18 +40,19 @@ mod rpc_edge;
 pub mod service_auth;
 pub mod spec;
 pub mod tenancy;
+mod tunnels;
 mod worker_rpc;
 pub mod workflows;
 
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub use backend::{ApiBackend, BackendError, probe_remote_log};
+pub use backend::{ApiBackend, BackendError, probe_remote_log, probe_remote_log_with_mtls};
 pub use cron::{
     CronError, CronExpr, CronTriggerPatch, CronTriggerRecord, CronTriggerSpec, CronTriggerStore,
     MAX_CATCHUP_FIRINGS, MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_CRON_TRIGGERS_PER_TENANT,
@@ -62,8 +63,9 @@ pub use directory::{
     CertificateMetadata, CustomDomainRecord, DEFAULT_APPS_DOMAIN, DirectoryError, DomainKind,
     DomainOwnership, ExposureMode, IngressDirectory, IngressLookupOutcome, IngressLookupRecord,
     IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
-    MAX_RELEASED_LABELS_PER_TENANT, PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID,
-    PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
+    MAX_RELEASED_LABELS_PER_TENANT, MAX_TUNNELS_PER_JOB, MAX_TUNNELS_TOTAL,
+    PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, RELEASED_LABEL_HOLD,
+    ReplicaAddress, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
 };
 pub use function_store::{
     FUNCTION_CACHE_AGE_HEADER, FUNCTION_STORE_DICT, FUNCTION_STORE_NAMESPACE,
@@ -124,6 +126,10 @@ pub use spec::{
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
     TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry, TierQuota, TierQuotaUsage,
+};
+pub use tunnels::{
+    DEFAULT_TUNNEL_WATCH_BUDGET, MIN_TUNNEL_TOKEN_KEY_LEN, TUNNEL_TOKEN_DOMAIN,
+    TUNNEL_WATCH_INTERVAL,
 };
 pub use workflows::{
     CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
@@ -215,6 +221,9 @@ pub struct ApiConfig {
     pub log_rpc_timeout: Duration,
     /// Connect/read/write timeout when delivering direct `TerminateRequest` frames to workers.
     pub worker_rpc_timeout: Duration,
+    /// Optional SPIFFE X.509-SVID mTLS 1.3 connector for outbound worker RPCs
+    /// (`terminate`, `snapshot`, `exec`, and console `/output` & `/attach`).
+    pub worker_mtls: Option<Arc<mtls::ApiMtlsConnector>>,
     /// Maximum time `POST /v1/sandboxes/<id>/terminate` waits for a `Pending` job to be placed.
     pub terminate_wait_timeout: Duration,
     /// Default wait timeout (ms) for `POST /v1/sandboxes?wait=true` when caller omits `wait_timeout_ms`.
@@ -247,6 +256,13 @@ pub struct ApiConfig {
     /// Optional edge address advertised in issued attach tickets (`target_kind = "edge"`).
     /// When `None`, tickets target the sandbox's placed worker address (`target_kind = "worker"`).
     pub attach_ticket_edge_addr: Option<String>,
+    /// Interval between background tunnel reconciliation rounds (default [`TUNNEL_WATCH_INTERVAL`]).
+    pub tunnel_watch_interval: Duration,
+    /// Maximum tunnel-owning jobs reconciled per watcher round (default [`DEFAULT_TUNNEL_WATCH_BUDGET`]).
+    pub tunnel_watch_budget: usize,
+    /// Optional HMAC-SHA256 key bytes deriving sandbox tunnel tokens (`--tunnel-token-key-file`);
+    /// must be at least [`MIN_TUNNEL_TOKEN_KEY_LEN`] bytes when set. Drawn randomly at start if `None`.
+    pub tunnel_token_key: Option<Vec<u8>>,
     /// Optional `rvisor-infra-data` endpoints for durable, shared function pool persistence.
     /// When empty, function pools use the default in-memory backing.
     pub data_addrs: Vec<String>,
@@ -308,6 +324,7 @@ impl fmt::Debug for ApiConfig {
             .field("request_read_timeout", &self.request_read_timeout)
             .field("log_rpc_timeout", &self.log_rpc_timeout)
             .field("worker_rpc_timeout", &self.worker_rpc_timeout)
+            .field("worker_mtls", &self.worker_mtls)
             .field("terminate_wait_timeout", &self.terminate_wait_timeout)
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
             .field("peer_key", &self.peer_key.as_ref().map(|_| "<redacted>"))
@@ -319,6 +336,12 @@ impl fmt::Debug for ApiConfig {
             .field("attach_ticket_ttl_ms", &self.attach_ticket_ttl_ms)
             .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
+            .field("tunnel_watch_interval", &self.tunnel_watch_interval)
+            .field("tunnel_watch_budget", &self.tunnel_watch_budget)
+            .field(
+                "tunnel_token_key",
+                &self.tunnel_token_key.as_ref().map(|_| "<redacted>"),
+            )
             .field("data_addrs", &self.data_addrs)
             .field("admission_hold", &self.admission_hold)
             .field("admission_valid_ms", &self.admission_valid_ms)
@@ -360,6 +383,7 @@ impl ApiConfig {
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
+            worker_mtls: None,
             terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
             peer_key: None,
@@ -367,12 +391,33 @@ impl ApiConfig {
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
+            tunnel_watch_interval: TUNNEL_WATCH_INTERVAL,
+            tunnel_watch_budget: DEFAULT_TUNNEL_WATCH_BUDGET,
+            tunnel_token_key: None,
             data_addrs: Vec::new(),
             admission_hold: ADMISSION_HOLD,
             admission_valid_ms: ADMISSION_VALID,
             admission_sample_stale: ADMISSION_SAMPLE_STALE,
             clock: None,
         }
+    }
+
+    /// Override the background tunnel reconciliation interval (primarily for tests).
+    pub fn with_tunnel_watch_interval(mut self, interval: Duration) -> Self {
+        self.tunnel_watch_interval = interval;
+        self
+    }
+
+    /// Override the maximum jobs examined per background tunnel reconciliation round.
+    pub fn with_tunnel_watch_budget(mut self, budget: usize) -> Self {
+        self.tunnel_watch_budget = budget;
+        self
+    }
+
+    /// Configure the HMAC-SHA256 key used to derive sandbox tunnel tokens.
+    pub fn with_tunnel_token_key(mut self, key: Option<Vec<u8>>) -> Self {
+        self.tunnel_token_key = key;
+        self
     }
 
     /// Configure one or more `rvisor-infra-data` endpoints for durable function pool persistence.
@@ -577,6 +622,12 @@ impl ApiConfig {
         self
     }
 
+    /// Enable SPIFFE X.509-SVID mTLS 1.3 on all outbound worker RPCs.
+    pub fn with_worker_mtls(mut self, connector: Arc<mtls::ApiMtlsConnector>) -> Self {
+        self.worker_mtls = Some(connector);
+        self
+    }
+
     /// Override the maximum time `terminate` waits for a newly created job to be placed.
     pub fn with_terminate_wait_timeout(mut self, timeout: Duration) -> Self {
         self.terminate_wait_timeout = timeout;
@@ -658,6 +709,8 @@ pub struct ApiServer {
     stop: Arc<AtomicBool>,
     state: Arc<ApiState>,
     accept_thread: Option<JoinHandle<()>>,
+    tunnel_watch_wake: Arc<(Mutex<bool>, Condvar)>,
+    tunnel_watch_thread: Option<JoinHandle<()>>,
     active_clients: Arc<(Mutex<usize>, Condvar)>,
     rpc_server: Option<rvisor_rpc::RvrpServer>,
 }
@@ -714,6 +767,29 @@ impl ApiServer {
             }
         };
 
+        let tunnel_token_key = match config.tunnel_token_key {
+            Some(ref bytes) => {
+                if bytes.len() < MIN_TUNNEL_TOKEN_KEY_LEN {
+                    backend.shutdown();
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "tunnel_token_key must be at least {MIN_TUNNEL_TOKEN_KEY_LEN} bytes"
+                        ),
+                    ));
+                }
+                ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes)
+            }
+            None => {
+                let mut key = [0u8; MIN_TUNNEL_TOKEN_KEY_LEN];
+                if let Err(msg) = tenancy::fill_random_bytes(&mut key) {
+                    backend.shutdown();
+                    return Err(io::Error::other(msg));
+                }
+                ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key)
+            }
+        };
+
         let start_function_poll = !config.data_addrs.is_empty();
         let functions = if config.data_addrs.is_empty() {
             Arc::new(FunctionPoolStore::default())
@@ -757,6 +833,7 @@ impl ApiServer {
             membership: config.membership,
             spec_store: config.spec_store,
             worker_rpc_timeout: config.worker_rpc_timeout,
+            worker_mtls: config.worker_mtls,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
             enable_batch_tier: config.enable_batch_tier,
@@ -767,6 +844,8 @@ impl ApiServer {
                 .peer_key
                 .as_deref()
                 .map(|k| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k)),
+            tunnel_token_key,
+            tunnel_watch_rounds: AtomicU64::new(0),
             attach_ticket_issuer: config.attach_ticket_issuer,
             attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
             attach_ticket_edge_addr: config.attach_ticket_edge_addr,
@@ -815,6 +894,22 @@ impl ApiServer {
             }
         } else {
             None
+        };
+
+        let tunnel_watch_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let tunnel_watch_thread = match tunnels::spawn_tunnel_watcher(
+            Arc::clone(&state),
+            Arc::clone(&tunnel_watch_wake),
+            config.tunnel_watch_interval,
+            config.tunnel_watch_budget,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                drop(rpc_server);
+                state.functions.shutdown();
+                state.backend.shutdown();
+                return Err(err);
+            }
         };
 
         let accept_stop = Arc::clone(&stop);
@@ -886,7 +981,16 @@ impl ApiServer {
             }) {
             Ok(h) => h,
             Err(err) => {
+                stop.store(true, Ordering::Release);
+                {
+                    let (lock, cv) = &*tunnel_watch_wake;
+                    let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *stopped = true;
+                    cv.notify_all();
+                }
+                let _ = tunnel_watch_thread.join();
                 drop(rpc_server);
+                state.functions.shutdown();
                 state.backend.shutdown();
                 return Err(err);
             }
@@ -897,6 +1001,8 @@ impl ApiServer {
             stop,
             state,
             accept_thread: Some(accept_thread),
+            tunnel_watch_wake,
+            tunnel_watch_thread: Some(tunnel_watch_thread),
             active_clients,
             rpc_server,
         })
@@ -982,6 +1088,11 @@ impl ApiServer {
         self.state.version_waiters.active()
     }
 
+    /// Return the number of completed background tunnel reconciliation rounds.
+    pub fn tunnel_watch_rounds(&self) -> u64 {
+        self.state.tunnel_watch_rounds.load(Ordering::Acquire)
+    }
+
     /// Return the number of currently active streaming `POST /v1/image-builds/contexts` uploads.
     pub fn active_context_uploads(&self) -> usize {
         self.state.context_upload_slots.active()
@@ -998,7 +1109,16 @@ impl ApiServer {
     /// per-shard batching submitters to finish.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &*self.tunnel_watch_wake;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
         self.state.ingress.notify_waiters();
+        if let Some(handle) = self.tunnel_watch_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(mut rpc) = self.rpc_server.take() {
             rpc.shutdown();
         }

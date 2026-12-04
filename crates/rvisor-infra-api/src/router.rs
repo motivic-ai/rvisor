@@ -19,7 +19,7 @@
 //!   errors.
 
 use std::collections::BTreeMap;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -30,9 +30,10 @@ use rvisor_infra_log::rpc::{
     ControlMessage, JobSummary, RpcError, WorkerSummary, read_control_frame,
 };
 use rvisor_infra_log::{
-    CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
-    MAX_LONG_POLL_WAIT_MS, SharedShardLog,
+    CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobQueryStatus, JobReadyStatus,
+    JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog,
 };
+use rvisor_infra_svid::MtlsClientStream;
 use rvisor_protocol::{
     BlobId, CreateMode, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, RequestId,
     ShardId, TenantId, WorkerId,
@@ -212,7 +213,7 @@ impl ShardEndpoint {
 }
 
 /// Configuration for [`MultiShardBackend`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct MultiShardConfig {
     /// Configured shards and their replica addresses.
     pub shards: Vec<ShardEndpoint>,
@@ -226,6 +227,10 @@ pub struct MultiShardConfig {
     pub max_leader_retries: usize,
     /// Base backoff between retries when rotating or re-probing a shard leader.
     pub retry_backoff: Duration,
+    /// Optional base mTLS 1.3 connector for remote log shards. When `Some`, each shard `id`
+    /// derives a per-shard [`LogMtlsConnector`] sharing the same rotating leaf and trust-bundle
+    /// stores while enforcing `expected_shard = Some(format!("shard-{id}"))`.
+    pub log_mtls: Option<Arc<LogMtlsConnector>>,
 }
 
 impl MultiShardConfig {
@@ -238,7 +243,15 @@ impl MultiShardConfig {
             max_batch_size: DEFAULT_MAX_BATCH_SIZE,
             max_leader_retries: DEFAULT_MAX_LEADER_RETRIES,
             retry_backoff: DEFAULT_LEADER_RETRY_BACKOFF,
+            log_mtls: None,
         }
+    }
+
+    /// Enable SPIFFE X.509-SVID mTLS 1.3 on all remote shard connections using `connector`'s
+    /// trust domain, region, rotating leaf store, and trust bundle store.
+    pub fn with_log_mtls(mut self, connector: Arc<LogMtlsConnector>) -> Self {
+        self.log_mtls = Some(connector);
+        self
     }
 
     /// Override the per-RPC timeout.
@@ -320,14 +333,16 @@ pub fn extract_redirect_addr(msg: &str) -> Option<SocketAddr> {
 struct ReplicaPool {
     addr: SocketAddr,
     timeout: Duration,
+    mtls: Option<Arc<LogMtlsConnector>>,
     idle: Mutex<Vec<LogClient>>,
 }
 
 impl ReplicaPool {
-    fn new(addr: SocketAddr, timeout: Duration) -> Self {
+    fn new(addr: SocketAddr, timeout: Duration, mtls: Option<Arc<LogMtlsConnector>>) -> Self {
         Self {
             addr,
             timeout,
+            mtls,
             idle: Mutex::new(Vec::new()),
         }
     }
@@ -366,7 +381,16 @@ impl ReplicaPool {
             }
         }
 
-        let mut fresh = LogClient::connect(self.addr, self.timeout).map_err(|err| {
+        let mut fresh = match &self.mtls {
+            Some(connector) => LogClient::connect_with_mtls(
+                self.addr,
+                self.timeout,
+                connector,
+                DEFAULT_LOG_TLS_SERVER_NAME,
+            ),
+            None => LogClient::connect(self.addr, self.timeout),
+        }
+        .map_err(|err| {
             BackendError::new(format!("failed to connect to log at {}: {err}", self.addr))
         })?;
         match op(&mut fresh) {
@@ -404,6 +428,7 @@ struct ShardReplicas {
     active_leader: AtomicUsize,
     rpc_timeout: Duration,
     max_retries: usize,
+    mtls: Option<Arc<LogMtlsConnector>>,
 }
 
 impl ShardReplicas {
@@ -412,11 +437,12 @@ impl ShardReplicas {
         addrs: Vec<SocketAddr>,
         rpc_timeout: Duration,
         max_retries: usize,
+        mtls: Option<Arc<LogMtlsConnector>>,
     ) -> Self {
         let static_len = addrs.len();
         let pools = addrs
             .into_iter()
-            .map(|a| Arc::new(ReplicaPool::new(a, rpc_timeout)))
+            .map(|a| Arc::new(ReplicaPool::new(a, rpc_timeout, mtls.clone())))
             .collect();
         Self {
             shard_id,
@@ -425,6 +451,7 @@ impl ShardReplicas {
             active_leader: AtomicUsize::new(0),
             rpc_timeout,
             max_retries,
+            mtls,
         }
     }
 
@@ -477,7 +504,11 @@ impl ShardReplicas {
             guard.remove(self.static_len);
         }
         let pos = guard.len();
-        guard.push(Arc::new(ReplicaPool::new(addr, self.rpc_timeout)));
+        guard.push(Arc::new(ReplicaPool::new(
+            addr,
+            self.rpc_timeout,
+            self.mtls.clone(),
+        )));
         self.active_leader.store(pos, Ordering::Release);
         pos
     }
@@ -564,19 +595,70 @@ impl BatchMetricsAtomic {
     }
 }
 
-/// Persistent pipelined TCP connection used exclusively by one shard's flusher thread.
+enum PipelinedStream {
+    Plain(TcpStream),
+    Mtls(Box<MtlsClientStream>),
+}
+
+impl Read for PipelinedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Mtls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PipelinedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Mtls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Mtls(s) => s.flush(),
+        }
+    }
+}
+
+/// Persistent pipelined TCP/mTLS connection used exclusively by one shard's flusher thread.
 struct PipelinedLeaderConn {
     addr: SocketAddr,
-    stream: TcpStream,
+    stream: PipelinedStream,
     next_corr_id: u64,
 }
 
 impl PipelinedLeaderConn {
-    fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<Self> {
-        let stream = TcpStream::connect_timeout(&addr, timeout)?;
-        let _ = stream.set_nodelay(true);
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+    fn connect(
+        addr: SocketAddr,
+        timeout: Duration,
+        mtls: Option<&LogMtlsConnector>,
+    ) -> io::Result<Self> {
+        let stream = match mtls {
+            Some(connector) => {
+                let (tls, _peer) = connector
+                    .clone()
+                    .with_connect_timeout(timeout)
+                    .with_handshake_timeout(timeout)
+                    .connect_with_server_name(addr, DEFAULT_LOG_TLS_SERVER_NAME)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                let _ = tls.get_ref().set_nodelay(true);
+                tls.get_ref().set_read_timeout(Some(timeout))?;
+                tls.get_ref().set_write_timeout(Some(timeout))?;
+                PipelinedStream::Mtls(Box::new(tls))
+            }
+            None => {
+                let tcp = TcpStream::connect_timeout(&addr, timeout)?;
+                let _ = tcp.set_nodelay(true);
+                tcp.set_read_timeout(Some(timeout))?;
+                tcp.set_write_timeout(Some(timeout))?;
+                PipelinedStream::Plain(tcp)
+            }
+        };
         Ok(Self {
             addr,
             stream,
@@ -864,7 +946,11 @@ fn flush_remote_batch(
         let reused_conn = !need_reconnect;
         if need_reconnect {
             *conn_slot = None;
-            match PipelinedLeaderConn::connect(target_addr, replicas.rpc_timeout) {
+            match PipelinedLeaderConn::connect(
+                target_addr,
+                replicas.rpc_timeout,
+                replicas.mtls.as_deref(),
+            ) {
                 Ok(c) => *conn_slot = Some(c),
                 Err(io_err) => {
                     if attempt < max_leader_retries && !is_queue_stopped(queue) {
@@ -1088,7 +1174,13 @@ fn write_all_retry<W: Write>(writer: &mut W, mut buf: &[u8]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    loop {
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 enum ShardClientKind {
@@ -1247,11 +1339,32 @@ impl MultiShardBackend {
                     ep.shard_id
                 )));
             }
+            let shard_mtls = match &config.log_mtls {
+                Some(base) => {
+                    let expected_shard = format!("shard-{}", ep.shard_id);
+                    let conn = LogMtlsConnector::from_rotating_stores(
+                        base.trust_domain(),
+                        base.region(),
+                        Some(expected_shard),
+                        Arc::clone(base.resolver()),
+                        base.trust_bundle().clone(),
+                    )
+                    .map_err(|e| {
+                        BackendError::new(format!(
+                            "failed to configure mTLS for shard {}: {e}",
+                            ep.shard_id
+                        ))
+                    })?;
+                    Some(Arc::new(conn))
+                }
+                None => None,
+            };
             let replicas = Arc::new(ShardReplicas::new(
                 ep.shard_id,
                 ep.addrs,
                 config.rpc_timeout,
                 config.max_leader_retries,
+                shard_mtls,
             ));
             let batcher = ShardBatcher::start(
                 ep.shard_id,
@@ -1695,6 +1808,8 @@ mod tests {
         req_id[0] = req_byte;
         req_id[15] = req_byte.wrapping_mul(17);
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
@@ -2024,7 +2139,7 @@ mod tests {
     #[test]
     fn dynamic_redirect_pools_are_bounded() {
         let base: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-        let replicas = ShardReplicas::new(0, vec![base], Duration::from_secs(1), 1);
+        let replicas = ShardReplicas::new(0, vec![base], Duration::from_secs(1), 1, None);
         for port in 40001u16..40100u16 {
             let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
             replicas.redirect_to(addr);
