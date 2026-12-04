@@ -426,14 +426,8 @@ pub(crate) fn info_from_record(r: &SandboxRecord) -> Result<SandboxInfo> {
         tier: Some(from_rpc_tier(r.tier)),
         preemption_outcome: Some(from_rpc_preemption(r.preemption)),
         exit,
-        last_snapshot_id: (r.last_snapshot != [0; 32]).then(|| {
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&r.last_snapshot[..16]);
-            rvisor_common::id::format_opaque_id_from_bytes(
-                rvisor_common::id::ID_PREFIX_SNAP,
-                &bytes,
-            )
-        }),
+        last_snapshot_id: (r.last_snapshot != [0; 32])
+            .then(|| crate::types::ids::format_snapshot_id(&r.last_snapshot)),
         ..placement(r.worker_id, r.attempt, r.epoch)
     })
 }
@@ -548,10 +542,9 @@ mod tests {
         let info = info_from_record(&r).unwrap();
         assert!(info.is_stopped());
         assert_eq!(info.exit.unwrap().reason, ExitReason::Moved);
-        assert!(
-            info.last_snapshot_id
-                .as_deref()
-                .is_some_and(|s| s.starts_with("snap-"))
+        assert_eq!(
+            info.last_snapshot_id.as_deref(),
+            Some(crate::types::ids::format_snapshot_id(&[0xab; 32]).as_str())
         );
     }
 }

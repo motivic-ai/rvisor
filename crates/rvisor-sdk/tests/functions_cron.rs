@@ -1473,3 +1473,42 @@ fn live_api_cron_triggers_crud_isolation_and_internal_discovery() {
             .is_not_found()
     );
 }
+
+#[test]
+fn admit_function_posts_count_to_admissions_endpoint() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new((String::new(), String::new())));
+    let captured_srv = Arc::clone(&captured);
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let first_line = head.lines().next().unwrap_or("").to_owned();
+        *captured_srv.lock().unwrap() = (first_line, body.to_owned());
+        let resp_body = r#"{"revision":1,"queue_name":"fn/infer/rev/1","ready_replicas":1,"starting_replicas":0,"valid_for_ms":5000}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let client = Client::connect(format!("http://{addr}")).unwrap();
+    assert!(client.admit_function("infer", 0, None).is_err());
+    let admission = client.admit_function("infer", 2, None).unwrap();
+    handle.join().unwrap();
+
+    let (line, body) = captured.lock().unwrap().clone();
+    assert_eq!(line, "POST /v1/functions/infer/admissions HTTP/1.1");
+    assert_eq!(body, r#"{"count":2}"#);
+    assert_eq!(admission.revision, 1);
+    assert_eq!(admission.queue_name, "fn/infer/rev/1");
+    assert_eq!(admission.ready_replicas, 1);
+    assert_eq!(admission.starting_replicas, 0);
+    assert_eq!(admission.valid_for_ms, 5000);
+}

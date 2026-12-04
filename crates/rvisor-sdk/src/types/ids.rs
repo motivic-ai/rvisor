@@ -234,6 +234,18 @@ pub fn validate_path_segment(value: &str, field: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
+/// Deterministically derive the canonical opaque snapshot ID (`snap-<20 Crockford base32>`)
+/// from a 32-byte manifest digest, matching `rvisor-infra-api`'s `format_snapshot_id`.
+pub(crate) fn format_snapshot_id(digest: &[u8; 32]) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.snapshot-id.v1\0");
+    ctx.update(digest);
+    let hash = ctx.finish();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_ref()[..16]);
+    rvisor_common::id::format_opaque_id_from_bytes(rvisor_common::id::ID_PREFIX_SNAP, &bytes)
+}
+
 // ---------------------------------------------------------------------------
 // M5 Control-Plane Types: Aliases (`/v1/aliases*`), Tenants (`/v1/tenants*`),
 // and Shared-Address Ingress (`/v1/ingress/*`)

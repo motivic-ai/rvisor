@@ -416,12 +416,7 @@ impl Client {
                 .encode();
                 let raw = rpc.call(METHOD_SNAPSHOT_SANDBOX, &body, "SnapshotSandbox")?;
                 let resp = edge::SnapshotSandboxResponse::decode(&raw).map_err(proto_error)?;
-                let mut bytes = [0u8; 16];
-                bytes.copy_from_slice(&resp.manifest_digest[..16]);
-                let snapshot_id = rvisor_common::id::format_opaque_id_from_bytes(
-                    rvisor_common::id::ID_PREFIX_SNAP,
-                    &bytes,
-                );
+                let snapshot_id = crate::types::ids::format_snapshot_id(&resp.manifest_digest);
                 return Ok(Snapshot {
                     job_id: Some(crate::types::parse_job_id(&resp.job_id)?),
                     mode: Some(req.mode),

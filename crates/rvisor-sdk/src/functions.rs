@@ -1772,15 +1772,26 @@ impl Client {
         FunctionStatus::from_json_value(&val)
     }
 
-    /// `POST /v1/functions/<name>/admit[?tenant_id=<id>]` — admit a function invocation.
+    /// `POST /v1/functions/<name>/admissions[?tenant_id=<id>]` — admit `count` function invocations.
     pub fn admit_function(
         &self,
         name: &str,
+        count: u64,
         tenant_id: Option<u64>,
     ) -> Result<FunctionAdmissionResponse> {
+        if count == 0 {
+            return Err(Error::InvalidInput("`count` must be >= 1".into()));
+        }
         let seg = validate_path_segment(name, "name")?;
-        let path = append_tenant_query_allow_zero(format!("/v1/functions/{seg}/admit"), tenant_id);
-        let resp = self.http()?.request("POST", &path, &[], None)?;
+        let path =
+            append_tenant_query_allow_zero(format!("/v1/functions/{seg}/admissions"), tenant_id);
+        let mut body_obj = JsonObject::new();
+        body_obj.insert("count".into(), JsonValue::from(count));
+        let body = JsonValue::Object(body_obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", &path, &headers, Some(body.as_bytes()))?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         FunctionAdmissionResponse::from_json_value(&val)
