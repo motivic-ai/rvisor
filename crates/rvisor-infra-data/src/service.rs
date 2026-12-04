@@ -6837,7 +6837,7 @@ impl DataService {
             let raised_at = grant.raised_at();
             if entry.settled_through.load(Ordering::Acquire) < raised_at {
                 match self.settle_before(&entry, raised_at) {
-                    Ok(()) => {}
+                    Ok(()) => self.recheck_grant(caller)?,
                     Err(DataError::NotFound(_)) => return Err(not_found()),
                     Err(err) => return Err(err),
                 }
