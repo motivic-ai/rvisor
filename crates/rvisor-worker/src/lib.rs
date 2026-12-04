@@ -54,7 +54,8 @@ pub use cli::{
 pub use exposure::{
     DEFAULT_INITIAL_DRAIN_RATE_BPS, ExposureConfig, ExposureTracker, JobExposureEntry,
     LocalSnapshotBackend, SnapshotBackend, SnapshotExecution, SnapshotTask,
-    WARDEN_SNAPSHOT_TIMEOUT, WardenSnapshotBackend, is_not_checkpointable_error,
+    WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT, WARDEN_GPU_SNAPSHOT_MS_PER_MIB, WARDEN_SNAPSHOT_TIMEOUT,
+    WardenSnapshotBackend, is_not_checkpointable_error, warden_snapshot_timeout,
 };
 pub use family_hook::{DEFAULT_SNAPSHOT_LEASE_TTL_MS, FamilyHookStats, FamilyRegistrySnapshotHook};
 pub use gpu_broker::{

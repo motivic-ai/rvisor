@@ -46,7 +46,7 @@ use crate::cli::WorkerConfig;
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
-    is_not_checkpointable_error,
+    is_not_checkpointable_error, warden_snapshot_timeout,
 };
 use crate::gpu_broker::{GpuBrokerConfig, GpuBrokerManager};
 use crate::hooks::{
@@ -350,6 +350,9 @@ struct ActiveSandboxEntry {
     is_checkpointable: bool,
     /// Whether this sandbox has one or more attached GPUs (`gpu_count > 0` or adopted GPU broker).
     has_gpu: bool,
+    /// Total attached GPU device memory (MiB) reported by host inventory (`0` for CPU
+    /// sandboxes or when VRAM could not be determined, e.g. adopted/stub brokers).
+    gpu_vram_mib: u64,
 }
 
 type ExitOutboxKey = (JobId, Attempt, PlacementEpoch);
@@ -1169,6 +1172,15 @@ impl WorkerShared {
         }
     }
 
+    /// Record total attached GPU VRAM (MiB) for `job_id` so snapshot timeouts scale
+    /// with device memory (Issue #1951).
+    pub fn set_job_gpu_vram_mib(&self, job_id: JobId, vram_mib: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.sandboxes.get_mut(&job_id) {
+            entry.gpu_vram_mib = vram_mib;
+        }
+    }
+
     /// Return the current tracked [`PreemptionOutcome`] for `job_id`, if registered.
     pub fn job_preemption_outcome(&self, job_id: JobId) -> Option<PreemptionOutcome> {
         self.state
@@ -1321,6 +1333,7 @@ impl WorkerShared {
                 tenant_id: 0,
                 is_checkpointable,
                 has_gpu,
+                gpu_vram_mib: 0,
             },
         );
     }
@@ -1346,6 +1359,7 @@ impl WorkerShared {
             epoch: PlacementEpoch,
             dirty_bytes: u64,
             has_gpu: bool,
+            gpu_vram_mib: u64,
             is_checkpointable: bool,
             outcome: PreemptionOutcome,
             control: Arc<SandboxControl>,
@@ -1377,6 +1391,7 @@ impl WorkerShared {
                         epoch: entry.record.epoch,
                         dirty_bytes: state.exposure.job_exposure_bytes(jid),
                         has_gpu: entry.has_gpu,
+                        gpu_vram_mib: entry.gpu_vram_mib,
                         is_checkpointable: entry.is_checkpointable,
                         outcome,
                         control: Arc::clone(&entry.control),
@@ -1408,6 +1423,7 @@ impl WorkerShared {
                         epoch: entry.record.epoch,
                         dirty_bytes: state.exposure.job_exposure_bytes(jid),
                         has_gpu: entry.has_gpu,
+                        gpu_vram_mib: entry.gpu_vram_mib,
                         is_checkpointable: entry.is_checkpointable,
                         outcome,
                         control: Arc::clone(&entry.control),
@@ -1451,6 +1467,7 @@ impl WorkerShared {
                 dirty_bytes: item.dirty_bytes,
                 blob_dir: &self.blob_dir,
                 warden: &item.control,
+                timeout: warden_snapshot_timeout(item.has_gpu, item.gpu_vram_mib),
             }) {
                 Ok(exec)
                     if is_valid_snapshot_manifest(exec.manifest)
@@ -1537,7 +1554,8 @@ impl WorkerShared {
                 req,
                 dirty_bytes,
                 control,
-            }) => execute_snapshot_fenced(self, worker_id, req, dirty_bytes, &control),
+                timeout,
+            }) => execute_snapshot_fenced(self, worker_id, req, dirty_bytes, &control, timeout),
             Err(err) => SnapshotResponse {
                 job_id: req.job_id,
                 epoch: req.epoch,
@@ -2600,6 +2618,7 @@ fn run_session(
                         tenant_id: 0,
                         is_checkpointable,
                         has_gpu: false,
+                        gpu_vram_mib: 0,
                     },
                 );
                 reattached_wardens.push(reattached);
@@ -4336,6 +4355,7 @@ fn admit_fresh_item(
             tenant_id: item.tenant_id,
             is_checkpointable: warden,
             has_gpu: gpu_count > 0,
+            gpu_vram_mib: 0,
         },
     );
     state.request_index.insert(key, RequestOutcome::Starting);
@@ -4937,6 +4957,7 @@ enum SnapshotLookup {
         req: SnapshotRequest,
         dirty_bytes: u64,
         control: Arc<SandboxControl>,
+        timeout: Duration,
     },
 }
 
@@ -5014,11 +5035,13 @@ fn lookup_snapshot_request(
                     req.parts = req.parts.union(SnapshotParts::FULL_GPU);
                 }
                 let dirty_bytes = state.exposure.job_exposure_bytes(req.job_id);
+                let timeout = warden_snapshot_timeout(entry.has_gpu, entry.gpu_vram_mib);
                 Ok(SnapshotLookup::Execute {
                     worker_id: state.worker_id,
                     req,
                     dirty_bytes,
                     control: Arc::clone(&entry.control),
+                    timeout,
                 })
             }
         } else if let Some(&exited_epoch) = state.exited_sandboxes.get(&req.job_id) {
@@ -5069,6 +5092,7 @@ fn handle_snapshot_request(
             req,
             dirty_bytes,
             control,
+            timeout,
         } => {
             let Some(slot_guard) = try_acquire_snapshot_slot(shared) else {
                 let resp = SnapshotResponse {
@@ -5091,8 +5115,14 @@ fn handle_snapshot_request(
             let thread_name = format!("snap-{}-{}", req.job_id.shard, req.job_id.sequence);
             match thread::Builder::new().name(thread_name).spawn(move || {
                 let _slot = slot_guard;
-                let resp =
-                    execute_snapshot_fenced(&exec_shared, worker_id, req, dirty_bytes, &control);
+                let resp = execute_snapshot_fenced(
+                    &exec_shared,
+                    worker_id,
+                    req,
+                    dirty_bytes,
+                    &control,
+                    timeout,
+                );
                 let _ = exec_writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
             }) {
                 Ok(handle) => shared.track_session_thread(handle),
@@ -5134,6 +5164,7 @@ fn execute_snapshot_fenced(
     req: SnapshotRequest,
     dirty_bytes: u64,
     control: &SandboxControl,
+    timeout: Duration,
 ) -> SnapshotResponse {
     if !control.is_alive() {
         return SnapshotResponse {
@@ -5156,6 +5187,7 @@ fn execute_snapshot_fenced(
         dirty_bytes,
         blob_dir: &shared.blob_dir,
         warden: control,
+        timeout,
     }) {
         Ok(exec) => {
             // Reject malformed backend results before mutating exposure or notifying hooks.
@@ -5642,6 +5674,7 @@ fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
         epoch: PlacementEpoch,
         dirty_bytes: u64,
         has_gpu: bool,
+        gpu_vram_mib: u64,
         is_checkpointable: bool,
         control: Arc<SandboxControl>,
     }
@@ -5666,6 +5699,7 @@ fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
                         epoch: entry.record.epoch,
                         dirty_bytes: dirty,
                         has_gpu: entry.has_gpu,
+                        gpu_vram_mib: entry.gpu_vram_mib,
                         is_checkpointable: entry.is_checkpointable,
                         control: Arc::clone(&entry.control),
                     }
@@ -5709,6 +5743,7 @@ fn run_pass_scheduler_once(shared: &Arc<WorkerShared>) {
                         target.epoch,
                         target.dirty_bytes,
                         target.has_gpu,
+                        target.gpu_vram_mib,
                         target.is_checkpointable,
                         &target.control,
                     );
@@ -5728,6 +5763,7 @@ fn run_pass(
     epoch: PlacementEpoch,
     dirty_bytes: u64,
     has_gpu: bool,
+    gpu_vram_mib: u64,
     is_checkpointable: bool,
     control: &SandboxControl,
 ) {
@@ -5748,6 +5784,7 @@ fn run_pass(
         dirty_bytes,
         blob_dir: &shared.blob_dir,
         warden: control,
+        timeout: warden_snapshot_timeout(has_gpu, gpu_vram_mib),
     }) {
         Ok(exec) => {
             if exec.manifest.is_zero() || exec.captured_parts.validate().is_err() {
@@ -6348,6 +6385,7 @@ mod tests {
                 tenant_id: 0,
                 is_checkpointable: true,
                 has_gpu: false,
+                gpu_vram_mib: 0,
             },
         );
         let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
@@ -6428,6 +6466,7 @@ mod tests {
                 tenant_id: 0,
                 is_checkpointable: true,
                 has_gpu: false,
+                gpu_vram_mib: 0,
             },
         );
         let initial_dirty = 64 * 1024 * 1024;
@@ -6469,6 +6508,7 @@ mod tests {
             },
             initial_dirty,
             &control,
+            crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
         );
         assert_eq!(resp.status, SnapshotStatus::StaleTerm);
         assert_eq!(resp.captured_parts, SnapshotParts::NONE);
@@ -6542,6 +6582,7 @@ mod tests {
                 tenant_id: 0,
                 is_checkpointable: true,
                 has_gpu: false,
+                gpu_vram_mib: 0,
             },
         );
         let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
@@ -6565,6 +6606,7 @@ mod tests {
             },
             1024,
             &control,
+            crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
         );
         assert_eq!(resp.status, SnapshotStatus::Failed);
         assert_eq!(resp.captured_parts, SnapshotParts::NONE);
@@ -6638,6 +6680,7 @@ mod tests {
                     tenant_id: 0,
                     is_checkpointable: true,
                     has_gpu: false,
+                    gpu_vram_mib: 0,
                 },
             );
             st.exposure
@@ -6678,6 +6721,7 @@ mod tests {
                 },
                 4096,
                 &control,
+                crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
             );
             assert_eq!(resp.status, SnapshotStatus::Failed);
             assert_eq!(hook.0.load(Ordering::Relaxed), 0);
@@ -6722,6 +6766,7 @@ mod tests {
             },
             4096,
             &control,
+            crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
         );
         assert_eq!(resp.status, SnapshotStatus::StaleTerm);
         assert_eq!(hook.0.load(Ordering::Relaxed), 0);
@@ -6774,6 +6819,7 @@ mod tests {
             },
             4096,
             &control,
+            crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
         );
         assert_eq!(resp_stop.status, SnapshotStatus::Committed);
         assert!(
@@ -6781,6 +6827,100 @@ mod tests {
             "SnapshotMode::Stop must still terminate sandbox even if SnapshotCommittedHook panics"
         );
         assert_eq!(supervisor.join().unwrap(), ExitReason::Moved);
+    }
+
+    #[test]
+    fn handle_snapshot_request_sizes_timeout_from_gpu_vram() {
+        struct RecordingBackend {
+            timeouts: Mutex<Vec<Duration>>,
+        }
+        impl SnapshotBackend for RecordingBackend {
+            fn execute_snapshot(
+                &self,
+                task: SnapshotTask<'_>,
+            ) -> Result<crate::exposure::SnapshotExecution, String> {
+                self.timeouts.lock().unwrap().push(task.timeout);
+                LocalSnapshotBackend.execute_snapshot(task)
+            }
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-gpu-snap-timeout");
+        let backend = Arc::new(RecordingBackend {
+            timeouts: Mutex::new(Vec::new()),
+        });
+        let state = test_worker_state(30_000, 5_000);
+        let shared = make_test_shared(&tmp, state, backend.clone(), None);
+
+        let make_rec = |seq: u64| ActiveSandboxRecord {
+            job_id: JobId::new(1, seq),
+            request_id: [seq as u8; 16],
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            worker_id: 1,
+            limits: JobLimits {
+                cpu_millis: 100,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: 4_000_000_000_000,
+            control_socket_path: tmp.0.join(format!("s{seq}.sock")),
+            exit_journal_path: tmp.0.join(format!("s{seq}.exit")),
+            runtime: JobRuntime::Rvisor,
+            is_image_build: false,
+            process_pid: 0,
+            process_start_ticks: 0,
+        };
+
+        let cpu_job = JobId::new(1, 1);
+        let gpu_32g_job = JobId::new(1, 2);
+        let gpu_unknown_job = JobId::new(1, 3);
+
+        shared.register_live_sandbox(
+            make_rec(1),
+            Arc::new(SandboxControl::new()),
+            PreemptionOutcome::Move,
+            1024,
+            false,
+            true,
+        );
+        shared.register_live_sandbox(
+            make_rec(2),
+            Arc::new(SandboxControl::new()),
+            PreemptionOutcome::Move,
+            1024,
+            true,
+            true,
+        );
+        shared.set_job_gpu_vram_mib(gpu_32g_job, 32 * 1024);
+        shared.register_live_sandbox(
+            make_rec(3),
+            Arc::new(SandboxControl::new()),
+            PreemptionOutcome::Move,
+            1024,
+            true,
+            true,
+        );
+
+        for jid in [cpu_job, gpu_32g_job, gpu_unknown_job] {
+            let resp = shared.handle_snapshot_request_sync(SnapshotRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                job_id: jid,
+                epoch: PlacementEpoch(1),
+                mode: SnapshotMode::Fork,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            });
+            assert_eq!(resp.status, SnapshotStatus::Committed, "{resp:?}");
+        }
+
+        let recorded = backend.timeouts.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                crate::exposure::WARDEN_SNAPSHOT_TIMEOUT,
+                Duration::from_millis(30_000 + 32 * 1024 * 3),
+                crate::exposure::WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT,
+            ]
+        );
     }
 
     #[test]
@@ -6832,6 +6972,7 @@ mod tests {
                     tenant_id: 0,
                     is_checkpointable: true,
                     has_gpu: false,
+                    gpu_vram_mib: 0,
                 },
             );
             st.exposure.register_job(
@@ -6981,6 +7122,7 @@ mod tests {
             console: None,
             is_checkpointable: true,
             has_gpu: false,
+            gpu_vram_mib: 0,
         }
     }
 
@@ -9215,6 +9357,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                     tenant_id: 1,
                     is_checkpointable: true,
                     has_gpu: false,
+                    gpu_vram_mib: 0,
                 },
             );
         };

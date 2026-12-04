@@ -24,8 +24,39 @@ use rvisor_protocol::{
 
 use crate::supervisor::SandboxControl;
 
-/// Longest a worker waits for its warden to commit one live snapshot.
+/// Longest a worker waits for its warden to commit one CPU-only live snapshot.
 pub const WARDEN_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Per-MiB device-memory allowance added to [`WARDEN_SNAPSHOT_TIMEOUT`] for GPU
+/// sandbox snapshots (Issue #1951). Sized from the slower measured card (L40S:
+/// ~2.3 ms/MiB live, ~3 ms/MiB at small sizes; RTX 5090: ~0.83 ms/MiB).
+pub const WARDEN_GPU_SNAPSHOT_MS_PER_MIB: u64 = 3;
+
+/// Upper bound on worker wait for a GPU sandbox snapshot: the warden's 180 s GPU
+/// checkpoint helper timeout plus [`WARDEN_SNAPSHOT_TIMEOUT`] (30 s) for host
+/// memory checkpoint commit.
+pub const WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT: Duration = Duration::from_secs(210);
+
+/// Compute the worker's warden snapshot wait timeout for a sandbox (Issue #1951).
+///
+/// - CPU sandboxes (`!has_gpu`) keep [`WARDEN_SNAPSHOT_TIMEOUT`] (30 s).
+/// - GPU sandboxes with known attached device memory get
+///   `30 s + gpu_vram_mib * 3 ms`, capped at [`WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT`] (210 s).
+/// - GPU sandboxes whose device memory could not be determined (`gpu_vram_mib == 0`,
+///   for example after adoption or under a mock broker) use
+///   [`WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT`] (210 s).
+pub fn warden_snapshot_timeout(has_gpu: bool, gpu_vram_mib: u64) -> Duration {
+    if !has_gpu {
+        return WARDEN_SNAPSHOT_TIMEOUT;
+    }
+    if gpu_vram_mib == 0 {
+        return WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT;
+    }
+    let extra_ms = gpu_vram_mib.saturating_mul(WARDEN_GPU_SNAPSHOT_MS_PER_MIB);
+    WARDEN_SNAPSHOT_TIMEOUT
+        .saturating_add(Duration::from_millis(extra_ms))
+        .min(WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT)
+}
 
 /// Default initial drain rate seed (100 MiB/s) before real uploads refine EWMA.
 pub const DEFAULT_INITIAL_DRAIN_RATE_BPS: u64 = 100 * 1024 * 1024;
@@ -420,6 +451,8 @@ pub struct SnapshotTask<'a> {
     pub blob_dir: &'a Path,
     /// Control channel of the job's running warden.
     pub warden: &'a SandboxControl,
+    /// Warden wait timeout sized for the job (Issue #1951).
+    pub timeout: Duration,
 }
 
 /// Result produced by a successful [`SnapshotBackend::execute_snapshot`] call.
@@ -451,13 +484,18 @@ pub struct WardenSnapshotBackend;
 impl SnapshotBackend for WardenSnapshotBackend {
     fn execute_snapshot(&self, task: SnapshotTask<'_>) -> Result<SnapshotExecution, String> {
         let start = Instant::now();
+        let timeout = if task.timeout.is_zero() {
+            WARDEN_SNAPSHOT_TIMEOUT
+        } else {
+            task.timeout
+        };
         let committed = task.warden.request_snapshot(
             WardenSnapshot {
                 epoch: task.epoch,
                 mode: task.mode,
                 parts: task.parts,
             },
-            WARDEN_SNAPSHOT_TIMEOUT,
+            timeout,
         )?;
         Ok(SnapshotExecution {
             manifest: committed.manifest,
@@ -659,6 +697,7 @@ mod tests {
                 dirty_bytes: dirty,
                 blob_dir: &tmp.0,
                 warden: &SandboxControl::new(),
+                timeout: WARDEN_SNAPSHOT_TIMEOUT,
             })
             .unwrap();
         assert!(!exec.manifest.is_zero());
@@ -688,5 +727,43 @@ mod tests {
         let raw = store.get(&exec.manifest).unwrap();
         let decoded = IndexEnvelope::decode(&raw).unwrap();
         assert_eq!(decoded.kind, IndexKind::Manifest);
+    }
+
+    #[test]
+    fn warden_snapshot_timeout_scales_with_gpu_vram_and_keeps_cpu_at_30s() {
+        assert_eq!(warden_snapshot_timeout(false, 0), WARDEN_SNAPSHOT_TIMEOUT);
+        assert_eq!(
+            warden_snapshot_timeout(false, 81_920),
+            WARDEN_SNAPSHOT_TIMEOUT
+        );
+        // 16 GiB card: 30 s + 16_384 * 3 ms = 79.152 s.
+        assert_eq!(
+            warden_snapshot_timeout(true, 16 * 1024),
+            Duration::from_millis(30_000 + 16 * 1024 * 3)
+        );
+        // 32 GiB card (RTX 5090): 30 s + 32_768 * 3 ms = 128.304 s.
+        assert_eq!(
+            warden_snapshot_timeout(true, 32 * 1024),
+            Duration::from_millis(30_000 + 32 * 1024 * 3)
+        );
+        // 46 GiB card (L40S): 30 s + 47_104 * 3 ms = 171.312 s.
+        assert_eq!(
+            warden_snapshot_timeout(true, 46 * 1024),
+            Duration::from_millis(30_000 + 46 * 1024 * 3)
+        );
+        // 80 GiB card (H100) and overflow cap at 210 s.
+        assert_eq!(
+            warden_snapshot_timeout(true, 80 * 1024),
+            WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT
+        );
+        assert_eq!(
+            warden_snapshot_timeout(true, u64::MAX),
+            WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT
+        );
+        // Unknown VRAM on a GPU job falls back to the 210 s cap rather than 30 s.
+        assert_eq!(
+            warden_snapshot_timeout(true, 0),
+            WARDEN_GPU_SNAPSHOT_MAX_TIMEOUT
+        );
     }
 }
