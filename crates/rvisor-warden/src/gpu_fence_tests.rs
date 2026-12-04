@@ -144,10 +144,18 @@ struct StandinGpuEnv {
 
 impl StandinGpuEnv {
     fn spawn_broker(tmp: &Path, dev: &Path, sock_name: &str) -> StandinBroker {
+        // Give each stand-in broker a distinct fixed arena base (matching `tests/gpu_snapshot.rs`
+        // and `tests/gpu_handover.rs`) so sequential in-process brokers never collide at
+        // `DEFAULT_ARENA_BASE` on arm64/x86_64.
+        static NEXT_ARENA_BASE: AtomicU64 = AtomicU64::new(0x0000_3100_0000_0000);
+        let arena_base = NEXT_ARENA_BASE.fetch_add(4 << 20, Ordering::Relaxed);
+        let arena_base_str = arena_base.to_string();
         let sock = tmp.join(sock_name);
         let opts = parse_cli_args([
             "--socket",
             sock.to_str().unwrap(),
+            "--arena-base",
+            &arena_base_str,
             "--arena-size",
             "4194304",
             "--workers",
@@ -559,8 +567,14 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
         let committed = reply_slot
             .expect("take_snapshot must reply")
             .expect("Stop GPU snapshot must succeed");
+        let gpus_weak = sandbox.installed_gpus_weak().expect("installed_gpus");
         let _ = sandbox.send_sigkill();
+        drop(snapshotter);
         drop(sandbox);
+        assert!(
+            gpus_weak.upgrade().is_none(),
+            "InstalledSandboxGpus leaked after drop(sandbox) in capture_manifest({tag})"
+        );
         drop(broker);
         committed.manifest
     };
@@ -676,8 +690,13 @@ fn gpu_restore_defers_guestfs_events_until_resume_succeeds() {
             events.cloned, expected_cloned,
             "{label}: unexpected cloned counter: {events:?}"
         );
+        let gpus_weak = sandbox.installed_gpus_weak().expect("installed_gpus");
         let _ = sandbox.send_sigkill();
         drop(sandbox);
+        assert!(
+            gpus_weak.upgrade().is_none(),
+            "InstalledSandboxGpus leaked after drop(sandbox) in {label}"
+        );
         server.shutdown();
         drop(broker);
     }
