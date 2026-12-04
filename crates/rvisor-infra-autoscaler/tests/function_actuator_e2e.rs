@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -32,29 +32,13 @@ const ADMIN_KEY: &str = "fn-actuator-e2e-admin-key";
 const SPEC_HEX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SPEC_HEX_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-struct TempDirGuard(PathBuf);
+use tempfile::TempDir;
 
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-fn-actuator-e2e-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create unique temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-fn-actuator-e2e-{label}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 struct ChildGuard {
@@ -347,7 +331,7 @@ fn json_u64(obj: &JsonValue, field: &str) -> u64 {
 
 #[test]
 fn real_api_scales_up_on_backlog_stops_when_idle_and_retires_draining_revision() {
-    let dir = TempDirGuard::new("scale-and-retire");
+    let dir = temp_dir("scale-and-retire");
     let addr_file = dir.path().join("api.addr");
 
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));

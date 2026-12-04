@@ -8,9 +8,9 @@ use std::time::Duration;
 
 #[allow(deprecated)]
 use ring::constant_time::verify_slices_are_equal;
+use rvisor_infra_svid::service::{ServiceMtlsError, ServicePemBootstrap};
 use rvisor_infra_svid::{
-    MtlsTcpAcceptor, PeerPolicy, PemSvidReloader, SvidPemPaths, SvidRole, SvidRoleKind,
-    build_mtls_server_config, load_svid_from_pem_files,
+    MtlsTcpAcceptor, PeerPolicy, SvidPemPaths, SvidRole, SvidRoleKind, build_mtls_server_config,
 };
 
 #[cfg(unix)]
@@ -127,33 +127,35 @@ pub(crate) fn build_mtls_runtime(tls: &TlsCliConfig) -> Result<DaemonMtlsRuntime
         trust_bundle: tls.ca_path.clone(),
         trust_domain: tls.trust_domain.clone(),
     };
-    let loaded = load_svid_from_pem_files(&paths).map_err(|err| {
-        AutoscalerError::InvalidInput(format!("failed to load TLS SVID PEMs: {err}"))
-    })?;
-    let parsed_role = loaded.svid_id.role().map_err(|err| {
+    let loaded =
+        ServicePemBootstrap::load_from_paths(paths, &tls.trust_domain, &tls.region).map_err(
+            |err| match err {
+                ServiceMtlsError::RegionMismatch { expected, actual } => {
+                    AutoscalerError::InvalidInput(format!(
+                        "loaded TLS leaf SVID region '{actual}' does not match --tls-region '{expected}'"
+                    ))
+                }
+                other => {
+                    AutoscalerError::InvalidInput(format!("failed to load TLS SVID PEMs: {other}"))
+                }
+            },
+        )?;
+    let parsed_role = loaded.local_svid.role().map_err(|err| {
         AutoscalerError::InvalidInput(format!(
             "loaded TLS leaf SVID {} has invalid SPIFFE role: {err}",
-            loaded.svid_id
+            loaded.local_svid
         ))
     })?;
-    match &parsed_role {
-        SvidRole::Autoscaler { region, .. } if region == &tls.region => {}
-        SvidRole::Autoscaler { region, .. } => {
-            return Err(AutoscalerError::InvalidInput(format!(
-                "loaded TLS leaf SVID region '{region}' does not match --tls-region '{}'",
-                tls.region
-            )));
-        }
-        other => {
-            return Err(AutoscalerError::InvalidInput(format!(
-                "loaded TLS leaf SVID has role {:?}; expected Autoscaler in region '{}'",
-                other.kind(),
-                tls.region
-            )));
-        }
+    if !matches!(parsed_role, SvidRole::Autoscaler { .. }) {
+        return Err(AutoscalerError::InvalidInput(format!(
+            "loaded TLS leaf SVID has role {:?}; expected Autoscaler in region '{}'",
+            parsed_role.kind(),
+            tls.region
+        )));
     }
-    let reloader =
-        PemSvidReloader::from_loaded(paths, &loaded).with_expected_role(SvidRoleKind::Autoscaler);
+    let reloader = loaded
+        .reloader()
+        .with_expected_role(SvidRoleKind::Autoscaler);
 
     let status_policy = PeerPolicy::roles_in_region(
         &tls.trust_domain,
@@ -178,16 +180,16 @@ pub(crate) fn build_mtls_runtime(tls: &TlsCliConfig) -> Result<DaemonMtlsRuntime
     );
 
     let status_cfg = build_mtls_server_config(
-        reloader.resolver().clone(),
-        reloader.trust_bundle().clone(),
+        Arc::clone(&loaded.resolver),
+        loaded.trust_bundle.clone(),
         status_policy,
     )
     .map_err(|err| {
         AutoscalerError::InvalidInput(format!("failed to build status mTLS server config: {err}"))
     })?;
     let notice_cfg = build_mtls_server_config(
-        reloader.resolver().clone(),
-        reloader.trust_bundle().clone(),
+        Arc::clone(&loaded.resolver),
+        loaded.trust_bundle.clone(),
         notice_policy,
     )
     .map_err(|err| {

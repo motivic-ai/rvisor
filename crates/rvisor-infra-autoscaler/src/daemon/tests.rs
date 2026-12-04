@@ -3,8 +3,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,28 +20,13 @@ use super::*;
 use crate::http_util::read_http_request;
 use crate::json::{JsonValue, parse_json};
 
-static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+use tempfile::TempDir;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-autoscaler-unit-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-autoscaler-unit-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn send_http_with_auth(
@@ -305,9 +289,9 @@ fn fail_closed_by_default_and_bearer_token_enforcement() {
     let _ = handle.join().unwrap();
 
     // 2. Bearer token files configured: missing/wrong token -> 401, valid token -> 200/202.
-    let tmp = TempDir::new("bearer-auth");
-    let ctrl_tok = tmp.path.join("ctrl.token");
-    let notice_tok = tmp.path.join("notice.token");
+    let tmp = temp_dir("bearer-auth");
+    let ctrl_tok = tmp.path().join("ctrl.token");
+    let notice_tok = tmp.path().join("notice.token");
     fs::write(&ctrl_tok, "super-secret-control-token\n").unwrap();
     fs::write(&notice_tok, "super-secret-notice-token\n").unwrap();
 
@@ -415,7 +399,7 @@ fn fail_closed_by_default_and_bearer_token_enforcement() {
 
 #[test]
 fn mtls_listener_accepts_authorized_spiffe_peers_and_rejects_unauthorized_or_plaintext() {
-    let tmp = TempDir::new("mtls");
+    let tmp = temp_dir("mtls");
     let now_s = now_unix_secs();
     let authority = TwoLoopAuthority::new(
         "cluster.local",
@@ -432,9 +416,9 @@ fn mtls_listener_accepts_authorized_spiffe_peers_and_rejects_unauthorized_or_pla
         .unwrap();
 
     let pem_paths = SvidPemPaths {
-        cert_chain: tmp.path.join("autoscaler.crt"),
-        private_key: tmp.path.join("autoscaler.key"),
-        trust_bundle: tmp.path.join("ca.crt"),
+        cert_chain: tmp.path().join("autoscaler.crt"),
+        private_key: tmp.path().join("autoscaler.key"),
+        trust_bundle: tmp.path().join("ca.crt"),
         trust_domain: "cluster.local".to_owned(),
     };
     let trust_store = authority.trust_bundle_store();
@@ -700,7 +684,7 @@ fn server_http_parser_rejects_smuggling_and_oversized_headers() {
 
 #[test]
 fn mtls_startup_rejects_wrong_role_and_wrong_region_leaf_svid() {
-    let tmp = TempDir::new("mtls-startup-validate");
+    let tmp = temp_dir("mtls-startup-validate");
     let now_s = now_unix_secs();
     let authority = TwoLoopAuthority::new(
         "cluster.local",
@@ -718,9 +702,9 @@ fn mtls_startup_rejects_wrong_role_and_wrong_region_leaf_svid() {
         .issue_leaf(&worker_id, now_s, DEFAULT_LEAF_TTL_SECS)
         .unwrap();
     let wrong_role_paths = SvidPemPaths {
-        cert_chain: tmp.path.join("worker.crt"),
-        private_key: tmp.path.join("worker.key"),
-        trust_bundle: tmp.path.join("ca.crt"),
+        cert_chain: tmp.path().join("worker.crt"),
+        private_key: tmp.path().join("worker.key"),
+        trust_bundle: tmp.path().join("ca.crt"),
         trust_domain: "cluster.local".to_owned(),
     };
     write_svid_pem_files(&wrong_role_paths, &worker_leaf, &trust_store.current()).unwrap();
@@ -747,9 +731,9 @@ fn mtls_startup_rejects_wrong_role_and_wrong_region_leaf_svid() {
         .issue_leaf(&wrong_region_id, now_s, DEFAULT_LEAF_TTL_SECS)
         .unwrap();
     let wrong_region_paths = SvidPemPaths {
-        cert_chain: tmp.path.join("eu.crt"),
-        private_key: tmp.path.join("eu.key"),
-        trust_bundle: tmp.path.join("ca2.crt"),
+        cert_chain: tmp.path().join("eu.crt"),
+        private_key: tmp.path().join("eu.key"),
+        trust_bundle: tmp.path().join("ca2.crt"),
         trust_domain: "cluster.local".to_owned(),
     };
     write_svid_pem_files(

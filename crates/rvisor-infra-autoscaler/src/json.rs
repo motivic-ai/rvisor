@@ -1,9 +1,11 @@
-//! Minimal, zero-dependency, `#![forbid(unsafe_code)]` RFC 8259 JSON and RFC 3339 timestamp parser.
+//! Thin wrapper over [`rvisor_common::json`] plus RFC 3339 timestamp parsing/formatting.
 //!
-//! Used by [`crate::cloud::AwsDriver`] to parse IMDSv2 metadata payloads, EventBridge events,
-//! and EC2 API responses without introducing external dependencies.
+//! Preserves exact `u64` precision (`JsonValue::Uint`), custom nesting-depth bounds, and
+//! ergonomic object accessors used by cloud drivers and daemon HTTP endpoints.
 
 use std::collections::BTreeMap;
+
+use rvisor_common::json::{self as common_json, Value};
 
 use crate::error::AutoscalerError;
 
@@ -113,370 +115,57 @@ pub fn parse_json_with_max_depth(
     input: &str,
     max_depth: usize,
 ) -> Result<JsonValue, AutoscalerError> {
-    let mut parser = JsonParser {
-        src: input,
-        bytes: input.as_bytes(),
-        pos: 0,
-        max_depth,
-    };
-    parser.skip_ws();
-    let value = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(AutoscalerError::Parse(format!(
-            "unexpected trailing JSON bytes at offset {}",
-            parser.pos
-        )));
-    }
-    Ok(value)
+    let value = common_json::parse_str(input, usize::MAX)
+        .map_err(|err| AutoscalerError::Parse(err.to_string()))?;
+    convert_value(value, 0, max_depth)
 }
 
 /// Escape a string as a JSON string literal (including surrounding quotes).
 pub fn json_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    common_json::to_string(&Value::String(s.to_owned()))
 }
 
-struct JsonParser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
+fn convert_value(
+    value: Value,
+    depth: usize,
     max_depth: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+) -> Result<JsonValue, AutoscalerError> {
+    if depth > max_depth {
+        return Err(AutoscalerError::Parse(
+            "JSON nesting depth limit exceeded".to_owned(),
+        ));
     }
-
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
+    match value {
+        Value::Null => Ok(JsonValue::Null),
+        Value::Bool(b) => Ok(JsonValue::Bool(b)),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(JsonValue::Uint(u))
+            } else if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    return Err(AutoscalerError::Parse(format!(
+                        "non-finite JSON number `{n}`"
+                    )));
+                }
+                Ok(JsonValue::Number(f))
             } else {
-                break;
+                Err(AutoscalerError::Parse(format!("invalid JSON number `{n}`")))
             }
         }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, AutoscalerError> {
-        if depth > self.max_depth {
-            return Err(AutoscalerError::Parse(
-                "JSON nesting depth limit exceeded".to_owned(),
-            ));
-        }
-        self.skip_ws();
-        let Some(b) = self.peek() else {
-            return Err(AutoscalerError::Parse(
-                "unexpected end of JSON input".to_owned(),
-            ));
-        };
-        match b {
-            b'n' => self.parse_literal(b"null", JsonValue::Null),
-            b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
-            b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
-            b'"' => self.parse_string().map(JsonValue::String),
-            b'[' => self.parse_array(depth + 1),
-            b'{' => self.parse_object(depth + 1),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(AutoscalerError::Parse(format!(
-                "unexpected JSON byte 0x{other:02x} at offset {}",
-                self.pos
-            ))),
-        }
-    }
-
-    fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, AutoscalerError> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(AutoscalerError::Parse(format!(
-                "invalid JSON literal at offset {}",
-                self.pos
-            )))
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, AutoscalerError> {
-        if self.peek() != Some(b'"') {
-            return Err(AutoscalerError::Parse(format!(
-                "expected '\"' at offset {}",
-                self.pos
-            )));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        loop {
-            // Bulk-copy contiguous unescaped UTF-8 runs in O(N) total time.
-            // Because `self.src` is already valid UTF-8 and `"`, `\`, and `0x00..=0x1F`
-            // are single-byte ASCII delimiters, both `run_start` and `self.pos` are
-            // guaranteed UTF-8 character boundaries.
-            let run_start = self.pos;
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    break;
-                }
-                self.pos += 1;
+        Value::String(s) => Ok(JsonValue::String(s)),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(convert_value(item, depth + 1, max_depth)?);
             }
-            if self.pos > run_start {
-                out.push_str(&self.src[run_start..self.pos]);
-            }
-
-            let Some(b) = self.peek() else {
-                return Err(AutoscalerError::Parse(
-                    "unterminated JSON string".to_owned(),
-                ));
-            };
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let Some(esc) = self.peek() else {
-                        return Err(AutoscalerError::Parse(
-                            "unterminated JSON string escape".to_owned(),
-                        ));
-                    };
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err(AutoscalerError::Parse(
-                                        "missing low surrogate in JSON string".to_owned(),
-                                    ));
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(AutoscalerError::Parse(
-                                        "invalid low surrogate in JSON string".to_owned(),
-                                    ));
-                                }
-                                let scalar = 0x10000
-                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                let ch = char::from_u32(scalar).ok_or_else(|| {
-                                    AutoscalerError::Parse(
-                                        "invalid Unicode scalar in JSON string".to_owned(),
-                                    )
-                                })?;
-                                out.push(ch);
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(AutoscalerError::Parse(
-                                    "unexpected lone low surrogate in JSON string".to_owned(),
-                                ));
-                            } else {
-                                let ch = char::from_u32(code as u32).ok_or_else(|| {
-                                    AutoscalerError::Parse(
-                                        "invalid Unicode escape in JSON string".to_owned(),
-                                    )
-                                })?;
-                                out.push(ch);
-                            }
-                        }
-                        other => {
-                            return Err(AutoscalerError::Parse(format!(
-                                "invalid JSON escape '\\{}' at offset {}",
-                                other as char, self.pos
-                            )));
-                        }
-                    }
-                }
-                0x00..=0x1F => {
-                    return Err(AutoscalerError::Parse(format!(
-                        "unescaped control character in JSON string at offset {}",
-                        self.pos
-                    )));
-                }
-                _ => unreachable!("bulk run stops only on '\"', '\\\\', or 0x00..=0x1F"),
-            }
+            Ok(JsonValue::Array(out))
         }
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, AutoscalerError> {
-        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
-            AutoscalerError::Parse("truncated \\uXXXX escape in JSON string".to_owned())
-        })?;
-        self.pos += 4;
-        if !slice.iter().all(u8::is_ascii_hexdigit) {
-            return Err(AutoscalerError::Parse(
-                "invalid hex digits in \\uXXXX escape".to_owned(),
-            ));
-        }
-        let mut val = 0u16;
-        for &b in slice {
-            let nibble = match b {
-                b'0'..=b'9' => u16::from(b - b'0'),
-                b'a'..=b'f' => u16::from(b - b'a') + 10,
-                b'A'..=b'F' => u16::from(b - b'A') + 10,
-                _ => unreachable!("verified ascii hexdigit"),
-            };
-            val = (val << 4) | nibble;
-        }
-        Ok(val)
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, AutoscalerError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
+        Value::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k, convert_value(v, depth + 1, max_depth)?);
             }
-            _ => {
-                return Err(AutoscalerError::Parse(format!(
-                    "invalid JSON number at offset {start}"
-                )));
-            }
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(AutoscalerError::Parse(format!(
-                    "missing fractional digits in JSON number at offset {}",
-                    self.pos
-                )));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(AutoscalerError::Parse(format!(
-                    "missing exponent digits in JSON number at offset {}",
-                    self.pos
-                )));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let s = &self.src[start..self.pos];
-        // Preserve exact 64-bit precision for non-negative integer literals.
-        if !s.starts_with('-')
-            && !s.contains('.')
-            && !s.contains('e')
-            && !s.contains('E')
-            && let Ok(u) = s.parse::<u64>()
-        {
-            return Ok(JsonValue::Uint(u));
-        }
-        let num: f64 = s
-            .parse()
-            .map_err(|_| AutoscalerError::Parse(format!("invalid JSON number `{s}`")))?;
-        if !num.is_finite() {
-            return Err(AutoscalerError::Parse(format!(
-                "non-finite JSON number `{s}`"
-            )));
-        }
-        Ok(JsonValue::Number(num))
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, AutoscalerError> {
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => {
-                    return Err(AutoscalerError::Parse(format!(
-                        "expected ',' or ']' in JSON array at offset {}",
-                        self.pos
-                    )));
-                }
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, AutoscalerError> {
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(AutoscalerError::Parse(format!(
-                    "expected ':' after JSON object key at offset {}",
-                    self.pos
-                )));
-            }
-            self.pos += 1;
-            let value = self.parse_value(depth)?;
-            map.insert(key, value);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => {
-                    return Err(AutoscalerError::Parse(format!(
-                        "expected ',' or '}}' in JSON object at offset {}",
-                        self.pos
-                    )));
-                }
-            }
+            Ok(JsonValue::Object(out))
         }
     }
 }

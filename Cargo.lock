@@ -1163,6 +1163,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-infra-ami",
  "rvisor-infra-data",
  "rvisor-infra-log",
@@ -1172,6 +1173,7 @@ dependencies = [
  "rvisor-protocol",
  "sha2 0.11.2",
  "signal-hook",
+ "tempfile",
  "webpki-roots",
 ]
 

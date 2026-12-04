@@ -23,32 +23,13 @@ use rvisor_infra_data::{
     DurabilityMode, ListenEndpoint, LocalWalDataLog, ObjectKind, SystemClock as DataSystemClock,
 };
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+use tempfile::TempDir;
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-autoscaler-cli-{prefix}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-autoscaler-cli-{prefix}-"))
+        .tempdir()
+        .expect("create temp test dir")
 }
 
 struct ChildGuard {
@@ -314,7 +295,7 @@ fn parse_args_rejects_invalid_inputs() {
 
 #[test]
 fn black_box_sim_shadow_status_spot_notices_and_shutdown() {
-    let tmp = TempDirGuard::new("sim-shadow");
+    let tmp = temp_dir("sim-shadow");
     let status_addr_file = tmp.path().join("status.addr");
     let spot_addr_file = tmp.path().join("spot.addr");
 
@@ -748,13 +729,13 @@ impl Drop for StubFunctionApi {
 }
 
 struct LocalDataServer {
-    _tmp: TempDirGuard,
+    _tmp: TempDir,
     handle: DataServerHandle,
 }
 
 impl LocalDataServer {
     fn start(tag: &str) -> Self {
-        let tmp = TempDirGuard::new(tag);
+        let tmp = temp_dir(tag);
         let log = Arc::new(
             LocalWalDataLog::open(tmp.path().join("wal"), DurabilityMode::WalBuffered)
                 .expect("open wal"),
@@ -793,7 +774,7 @@ fn daemon_function_loop_reports_status_honours_shadow_key_file_and_max_ticks() {
         .queue_put_batch(queue_id, &[b"a".as_slice(), b"b".as_slice()], false)
         .expect("enqueue 2 items");
 
-    let tmp = TempDirGuard::new("fn-keys");
+    let tmp = temp_dir("fn-keys");
     let key_file = tmp.path().join("admin.key");
     fs::write(&key_file, "secret-admin-token\n").expect("write key file");
 

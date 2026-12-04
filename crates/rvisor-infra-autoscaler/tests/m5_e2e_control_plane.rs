@@ -54,27 +54,13 @@ use rvisor_protocol::{
 // Isolation, condition waiting, and binary helpers
 // ============================================================================
 
-struct TempDirGuard(PathBuf);
+use tempfile::TempDir;
 
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-m5-e2e-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create unique temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-m5-e2e-{label}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
@@ -222,12 +208,12 @@ fn wait_for_addr_file(path: &Path, child: &mut ChildGuard, timeout: Duration) ->
 struct MembershipClusterGuard {
     nodes: HashMap<NodeId, Arc<MembershipNode>>,
     servers: HashMap<NodeId, MembershipServer>,
-    _temp_dir: TempDirGuard,
+    _temp_dir: TempDir,
 }
 
 impl MembershipClusterGuard {
     fn start_3node(label: &str, cfg: MembershipConfig) -> Self {
-        let temp_dir = TempDirGuard::new(label);
+        let temp_dir = temp_dir(label);
         let ids: [NodeId; 3] = [1, 2, 3];
         let mut bounds: Vec<BoundRaftNode<MembershipStateMachine>> = Vec::with_capacity(3);
         let mut addrs: Vec<(NodeId, SocketAddr)> = Vec::with_capacity(3);
@@ -769,12 +755,12 @@ struct ReplicatedShardClusterGuard {
     shard_id: ShardId,
     nodes: HashMap<NodeId, Arc<ReplicatedShardLog>>,
     rpc_servers: HashMap<NodeId, ShardRpcServer>,
-    _temp_dir: TempDirGuard,
+    _temp_dir: TempDir,
 }
 
 impl ReplicatedShardClusterGuard {
     fn start_3node(label: &str, shard_id: ShardId) -> Self {
-        let temp_dir = TempDirGuard::new(label);
+        let temp_dir = temp_dir(label);
         let ids: [NodeId; 3] = [1, 2, 3];
         let mut bounds: Vec<BoundRaftNode<ShardStateMachine>> = Vec::with_capacity(3);
         let mut raft_addrs: Vec<(NodeId, SocketAddr)> = Vec::with_capacity(3);
@@ -1098,7 +1084,7 @@ fn e2e_multishard_raft_c0_discovery_api_wasm_live_swap_and_leader_failover() {
 
     // 3. Boot real rvisor-infra-api binary discovering both shards via --membership-addr
     //    (MembershipApiBridge::discover_shard_configs) and wired for live C0 worker listing.
-    let api_tmp = TempDirGuard::new("t1-api");
+    let api_tmp = temp_dir("t1-api");
     let addr_file = api_tmp.path().join("api.addr");
     let admin_key = "e2e-admin-master-key-0001";
     let c0_addrs = c0.all_rpc_addrs();
