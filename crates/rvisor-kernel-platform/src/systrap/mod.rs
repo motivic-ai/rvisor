@@ -7,7 +7,13 @@
 //! `ptrace` involvement on the hot path.
 //!
 //! Architecture-specific implementations live beside one another (`x86_64.rs`
-//! and `arm64.rs`) while sharing [`SeccompTrapConfig`].
+//! and `arm64/`) while sharing [`SeccompTrapConfig`] and `common`.
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(super) mod common;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod arm64;
