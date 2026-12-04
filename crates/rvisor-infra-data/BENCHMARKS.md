@@ -379,3 +379,37 @@ All entries below run `cargo bench -p rvisor-infra-data --bench shared_object` (
 | First read after handoff (`30709a44`) | **+19–20 ns** on first read per object (`159–161 ns` vs `139–142 ns` on 2nd/3rd); written vs idle counter after `fdatasync` raise: 3.3–3.8 µs vs 2.8–3.4 µs (overlapping) | Enforce handoff visibility on the read side (verified by `tests/region_blackout/`), avoiding write-side wait on raises |
 
 - **Not measured:** arm64, unshared dedicated host, multi-voter Raft quorum latency for `(e)`, real cross-host network RTT.
+
+---
+
+## Batched Atomic Heartbeat Quota Debit (`benches/quota_debit.rs`, #2903)
+
+- **Command:** `cargo bench -p rvisor-infra-data --bench quota_debit`
+- **Commit:** `b282d368b` (`rustc 1.100.0`, `bench` profile, `opt-level = 3`, single-node loopback TCP).
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86-64, 78 GiB RAM, WSL2 Linux).
+
+```text
+mode           | clients | batch |  rpc_ops/s |      debits/s |   p50_us |   p99_us
+-------------------------------------------------------------------------------
+in-memory      |       1 |     1 |      11350 |         11350 |       80 |      143
+in-memory      |       1 |    16 |       9978 |        159650 |       91 |      161
+in-memory      |       1 |    64 |       7508 |        480522 |      112 |      264
+in-memory      |       8 |     1 |      73884 |         73884 |      101 |      168
+in-memory      |       8 |    16 |      35142 |        562264 |      142 |      807
+in-memory      |       8 |    64 |      14649 |        937533 |      530 |     2031
+wal-buffered   |       1 |     1 |      10976 |         10976 |       84 |      143
+wal-buffered   |       1 |    16 |       9692 |        155072 |       94 |      172
+wal-buffered   |       1 |    64 |       6948 |        444686 |      123 |      252
+wal-buffered   |       8 |     1 |      52467 |         52467 |      121 |      422
+wal-buffered   |       8 |    16 |      27243 |        435889 |      150 |     1249
+wal-buffered   |       8 |    64 |      12371 |        791724 |      575 |     2375
+wal-fdatasync  |       1 |     1 |        887 |           887 |     1106 |     1292
+wal-fdatasync  |       1 |    16 |        835 |         13359 |     1099 |     1650
+wal-fdatasync  |       1 |    64 |        748 |         47880 |     1194 |     1801
+wal-fdatasync  |       8 |     1 |        928 |           928 |     8479 |     9758
+wal-fdatasync  |       8 |    16 |        949 |         15179 |     8292 |     9124
+wal-fdatasync  |       8 |    64 |        843 |         53926 |     9303 |    10118
+```
+
+- **Takeaway:** Batching worker heartbeat tenant debits (`B=64`) into one `Opcode::DictDebit` (`0x030B`) RPC scales durable `fdatasync` throughput from `887` to **`47,880–53,926 debits/s`** (`54×–61×` per `fdatasync`), while `wal-buffered` reaches **`791,724 debits/s`** and `in-memory` reaches **`937,533 debits/s`**.
+- **Not measured:** 3-node multi-host Raft quorum `fdatasync` latency, bare-metal NVMe, and arm64.
