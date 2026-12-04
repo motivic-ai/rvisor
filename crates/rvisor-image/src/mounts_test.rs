@@ -155,4 +155,19 @@ fn rejects_malformed_and_conflicting_mount_specs() {
             "expected BuildPlan error for {case:?}, got {err:?}"
         );
     }
+
+    // Reject option-smuggling commas, whitespace, and control bytes in mount specs.
+    assert!(BindMountSpec::new("app.txt,rw", "/mnt").validate().is_err());
+    assert!(
+        BindMountSpec::new("app.txt", "/mnt/a b")
+            .validate()
+            .is_err()
+    );
+    assert!(
+        BindMountSpec::new("app.txt", "/mnt\nRUN id")
+            .validate()
+            .is_err()
+    );
+    assert!(CacheMountSpec::new("id\x07", "/cache").validate().is_err());
+    assert!(TmpfsMountSpec::new("/tmp,size=1g").validate().is_err());
 }

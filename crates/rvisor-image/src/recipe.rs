@@ -405,9 +405,14 @@ impl ImageRecipe {
             )));
         }
 
+        validate_platform(&self.platform, "recipe platform")?;
+
         // Second pass: validate bases, forward/cyclic refs, and every step.
         let mut prior_stages: HashMap<String, usize> = HashMap::with_capacity(self.stages.len());
         for (idx, stage) in self.stages.iter().enumerate() {
+            if let Some(ref plat) = stage.platform {
+                validate_platform(plat, &format!("stage {idx} platform"))?;
+            }
             validate_base(&stage.base, idx, &stage.name, &prior_stages, &all_stages)?;
             for (step_idx, step) in stage.steps.iter().enumerate() {
                 validate_step(step, idx, step_idx, &prior_stages, &all_stages)?;
@@ -759,17 +764,25 @@ fn validate_command(
 ) -> Result<(), ImageError> {
     match cmd {
         CommandForm::Shell(s) => {
-            if s.trim().is_empty() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
                 return Err(ImageError::BuildPlan(format!(
                     "stage {stage_idx} step {step_idx} {label} shell command cannot be empty"
                 )));
             }
-            if s.as_bytes()
-                .iter()
-                .any(|&b| b == 0 || b == b'\n' || b == b'\r')
-            {
+            if s.bytes().any(|b| b == 0 || b.is_ascii_control()) {
                 return Err(ImageError::BuildPlan(format!(
-                    "stage {stage_idx} step {step_idx} {label} shell command must not contain NUL or raw newlines"
+                    "stage {stage_idx} step {step_idx} {label} shell command must not contain NUL or control characters"
+                )));
+            }
+            if s.trim_end_matches([' ', '\t']).ends_with('\\') {
+                return Err(ImageError::BuildPlan(format!(
+                    "stage {stage_idx} step {step_idx} {label} shell command must not end with trailing backslash"
+                )));
+            }
+            if label == "RUN" && trimmed.starts_with("--") {
+                return Err(ImageError::BuildPlan(format!(
+                    "stage {stage_idx} step {step_idx} RUN shell command must not start with `--` (use exec form instead)"
                 )));
             }
             Ok(())
@@ -835,14 +848,36 @@ fn validate_single_line_non_empty(
             "stage {stage_idx} step {step_idx} {label} cannot be empty"
         )));
     }
-    if val
-        .as_bytes()
-        .iter()
-        .any(|&b| b == 0 || b == b'\n' || b == b'\r')
-    {
+    if val.bytes().any(|b| b == 0 || b.is_ascii_control()) {
         return Err(ImageError::BuildPlan(format!(
-            "stage {stage_idx} step {step_idx} {label} {val:?} must not contain NUL or raw newlines"
+            "stage {stage_idx} step {step_idx} {label} {val:?} must not contain NUL or control characters"
         )));
+    }
+    if val.trim_end_matches([' ', '\t']).ends_with('\\') {
+        return Err(ImageError::BuildPlan(format!(
+            "stage {stage_idx} step {step_idx} {label} {val:?} must not end with trailing backslash"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_platform(plat: &TargetPlatform, label: &str) -> Result<(), ImageError> {
+    let check_part = |part: &str, field: &str| -> Result<(), ImageError> {
+        if part.is_empty()
+            || part
+                .bytes()
+                .any(|b| b == 0 || b == b'/' || b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(ImageError::BuildPlan(format!(
+                "{label} {field} {part:?} must be non-empty without `/`, whitespace, or control bytes"
+            )));
+        }
+        Ok(())
+    };
+    check_part(&plat.os, "os")?;
+    check_part(&plat.arch, "arch")?;
+    if let Some(ref variant) = plat.variant {
+        check_part(variant, "variant")?;
     }
     Ok(())
 }

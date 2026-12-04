@@ -631,9 +631,12 @@ pub(crate) fn normalize_abs_mount_path(raw: &str, field: &str) -> Result<String,
             "RUN --mount `{field}` path cannot be empty"
         )));
     }
-    if raw.as_bytes().contains(&0) {
+    if raw
+        .bytes()
+        .any(|b| b == 0 || b == b',' || b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         return Err(ImageError::BuildPlan(format!(
-            "RUN --mount `{field}` path must not contain NUL bytes"
+            "RUN --mount `{field}` path {raw:?} must not contain NUL, commas, whitespace, or control bytes"
         )));
     }
     if !raw.starts_with('/') {
@@ -666,10 +669,13 @@ pub(crate) fn normalize_source_path(raw: &str) -> Result<String, ImageError> {
             "RUN --mount `source` path cannot be empty".into(),
         ));
     }
-    if raw.as_bytes().contains(&0) {
-        return Err(ImageError::BuildPlan(
-            "RUN --mount `source` path must not contain NUL bytes".into(),
-        ));
+    if raw
+        .bytes()
+        .any(|b| b == 0 || b == b',' || b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(ImageError::BuildPlan(format!(
+            "RUN --mount `source` path {raw:?} must not contain NUL, commas, whitespace, or control bytes"
+        )));
     }
     let abs = raw.starts_with('/');
     let mut segs: Vec<&str> = Vec::new();
@@ -705,10 +711,10 @@ fn validate_mount_token(val: &str, field: &str) -> Result<(), ImageError> {
     }
     if val
         .bytes()
-        .any(|b| b == 0 || b == b',' || b.is_ascii_whitespace())
+        .any(|b| b == 0 || b == b',' || b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return Err(ImageError::BuildPlan(format!(
-            "RUN --mount `{field}` value {val:?} must not contain NUL, commas, or whitespace"
+            "RUN --mount `{field}` value {val:?} must not contain NUL, commas, whitespace, or control bytes"
         )));
     }
     Ok(())

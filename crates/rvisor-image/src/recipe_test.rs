@@ -194,4 +194,45 @@ fn validate_rejects_invalid_dags_and_operands() {
             vec![CacheMountSpec::new("c", "relative/path")],
         );
     assert!(bad_mount.validate().is_err());
+
+    // Trailing backslash line-continuation injection in WORKDIR, USER, and RUN shell form.
+    assert!(
+        ImageRecipe::new()
+            .stage("only", ImageBase::Scratch)
+            .workdir("/app\\")
+            .validate()
+            .is_err()
+    );
+    assert!(
+        ImageRecipe::new()
+            .stage("only", ImageBase::Scratch)
+            .user("root\\  ")
+            .validate()
+            .is_err()
+    );
+    assert!(
+        ImageRecipe::new()
+            .stage("only", ImageBase::Scratch)
+            .run_shell("echo hi \\")
+            .validate()
+            .is_err()
+    );
+
+    // Leading `--` flag-smuggling in RUN shell form.
+    assert!(
+        ImageRecipe::new()
+            .stage("only", ImageBase::Scratch)
+            .run_shell("--network=host id")
+            .validate()
+            .is_err()
+    );
+
+    // Unvalidated platform injection in FROM --platform=.
+    assert!(
+        ImageRecipe::new()
+            .stage("only", ImageBase::Scratch)
+            .with_platform(TargetPlatform::new("linux", "amd64\nRUN id", None))
+            .validate()
+            .is_err()
+    );
 }
