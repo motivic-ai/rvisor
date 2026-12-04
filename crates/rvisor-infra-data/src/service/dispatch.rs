@@ -779,7 +779,7 @@ impl Drop for StreamCancelGuard<'_> {
 }
 
 #[inline]
-const fn is_replicated_mutating_opcode(opcode: Opcode) -> bool {
+pub(super) const fn is_replicated_mutating_opcode(opcode: Opcode) -> bool {
     matches!(
         opcode,
         Opcode::OpenSession
@@ -813,7 +813,7 @@ const fn is_replicated_mutating_opcode(opcode: Opcode) -> bool {
 }
 
 #[inline]
-const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
+pub(super) const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
     matches!(
         opcode,
         Opcode::ListObjects

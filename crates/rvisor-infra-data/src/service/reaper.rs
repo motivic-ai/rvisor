@@ -114,7 +114,7 @@ impl ReaperRegistry {
         }
     }
 
-    fn unregister_leader_if_idle(&self, entry: &Arc<ObjectEntry>) {
+    pub(super) fn unregister_leader_if_idle(&self, entry: &Arc<ObjectEntry>) {
         if Self::remove_in(&self.leader, entry, REAPER_IDLE) && entry.needs_leader_tick() {
             self.register_leader(entry);
         }

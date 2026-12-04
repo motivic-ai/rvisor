@@ -81,13 +81,14 @@ pub use snapshot::FrozenDataSnapshot;
 
 use apply::{
     ApplyQueues, ApplyReservation, DurableApplyQueue, OwnedAckPin, OwnedExpireFlushGuard,
-    OwnedFastPathPin, PipelinedEnqueue, PipelinedWalPayload, SyncSendOutcome,
+    OwnedFastPathPin, PipelinedEnqueue, PipelinedWalPayload, SyncSendOutcome, apply_or_abort,
 };
 use burst::StoredBatchWithWire;
 #[cfg(test)]
 use burst::{BurstOpAction, PreparedBurstItem};
 use counter::encode_counter_add_wal;
 use ctx::{JobCallerInfo, RequestCtx};
+use dispatch::{is_replicated_mutating_opcode, is_replicated_read_opcode};
 use entry::{
     CatalogState, DurableGate, ObjectEntry, PrimitiveBody, Retirement, build_primitive_body,
     encode_wal_create_object,

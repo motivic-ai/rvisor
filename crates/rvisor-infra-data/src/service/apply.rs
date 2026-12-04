@@ -71,7 +71,7 @@ pub(super) struct ApplyQueueInner {
     watched: bool,
 }
 
-fn apply_or_abort<R>(target: impl FnOnce() -> String, apply: impl FnOnce() -> R) -> R {
+pub(super) fn apply_or_abort<R>(target: impl FnOnce() -> String, apply: impl FnOnce() -> R) -> R {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(apply)).unwrap_or_else(|_| {
         use std::io::Write;
         let _ = writeln!(
@@ -583,7 +583,7 @@ impl ApplyQueues {
             .remove(&std::ptr::from_ref(queue).addr());
     }
 
-    fn queues(&self) -> Vec<Arc<DurableApplyQueue>> {
+    pub(super) fn queues(&self) -> Vec<Arc<DurableApplyQueue>> {
         self.queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
