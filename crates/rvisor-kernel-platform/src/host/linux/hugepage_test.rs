@@ -158,7 +158,9 @@ fn hugepage_validation_errors_and_private_file_rejection() {
 
     // PrivateFile CoW mappings must be rejected with Unsupported.
     let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
-    tmp.as_file().set_len(HUGE_PAGE_SIZE as u64).expect("set_len");
+    tmp.as_file()
+        .set_len(HUGE_PAGE_SIZE as u64)
+        .expect("set_len");
     tmp.write_all(&[0x3C; GUEST_PAGE_SIZE]).expect("write");
     tmp.flush().expect("flush");
     let src = host

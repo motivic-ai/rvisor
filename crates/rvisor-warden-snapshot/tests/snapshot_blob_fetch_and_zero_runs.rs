@@ -488,6 +488,12 @@ fn a_fault_served_by_the_file_brings_in_no_file_page_before_it() {
     lazy_read_pages(&store, &manifest_id, &pages, |opts| {
         opts.fetch_unit_pages = 4;
     });
+    // Also verify 2 MiB (512-page) non-blob-aligned GPU restore settings never walk
+    // backward across a MAP_PRIVATE fallback into earlier CoW private pages.
+    lazy_read_pages(&store, &manifest_id, &pages, |opts| {
+        opts.fetch_unit_pages = 512;
+        opts.blob_aligned_fetch = false;
+    });
 }
 
 #[test]

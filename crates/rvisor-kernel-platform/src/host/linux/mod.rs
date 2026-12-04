@@ -497,6 +497,14 @@ impl Host for LinuxHost {
         })
     }
 
+    fn alloc_backing_hugepage(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_dense_backing(len)
+    }
+
+    fn advise_hugepage(&self, region: RegionId, offset: usize, len: usize) {
+        let _ = self.advise_hugepage_subrange(region, offset, len);
+    }
+
     fn map_readonly_private(
         &self,
         source_id: u64,

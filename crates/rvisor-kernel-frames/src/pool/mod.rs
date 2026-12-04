@@ -147,6 +147,11 @@ pub struct ExtentPool {
     /// `min_slab_pages`, each new anonymous slab grows logarithmically with total live
     /// anonymous slab capacity (`min -> min -> 2*min -> 4*min -> ...`) up to this cap.
     max_slab_pages: u32,
+    /// Optional minimum slab size (in 4 KiB pages, clamped to `>= 512` = 2 MiB) at which
+    /// newly allocated anonymous slabs opt into [`rvisor_kernel_core::Host::alloc_backing_hugepage`]
+    /// and 512-page-aligned multi-MiB carving. `None` by default so sparse 4 KiB workloads
+    /// keep standard 4 KiB backing granularity.
+    hugepage_slab_min_pages: Option<u32>,
     /// Dirty pages flushed from backing regions that were fully released before `drain_dirty`.
     /// Lock ordering: always acquired strictly after `state` (or alone), never before `state`.
     detached_dirty: Mutex<DirtyPageSet>,
@@ -188,8 +193,21 @@ impl ExtentPool {
             state: RwLock::new(PoolState::new()),
             min_slab_pages,
             max_slab_pages,
+            hugepage_slab_min_pages: None,
             detached_dirty: Mutex::new(DirtyPageSet::new()),
         }
+    }
+
+    /// Opts large anonymous backing slabs (`>= min_pages`, clamped to `>= 512` = 2 MiB) into
+    /// [`rvisor_kernel_core::Host::alloc_backing_hugepage`] and 512-page (2 MiB) aligned
+    /// carving for 2 MiB-multiple allocations.
+    ///
+    /// Intended for known-dense workloads such as multi-GiB GPU checkpoint backing so the
+    /// initial small/control slab stays 4 KiB-granular while dense multi-MiB slabs can map
+    /// 2 MiB PMDs end-to-end.
+    pub fn with_hugepage_slab_min_pages(mut self, min_pages: u32) -> Self {
+        self.hugepage_slab_min_pages = Some(min_pages.max(512));
+        self
     }
 
     /// Target slab size (in 4 KiB pages) for the next anonymous backing allocation given
@@ -251,9 +269,17 @@ impl ExtentPool {
         let byte_len = checked_page_bytes(page_count)?;
 
         // Fast path: check if a reclaimed anonymous subrange can satisfy this allocation.
+        let align_pages = if self.hugepage_slab_min_pages.is_some()
+            && page_count >= 512
+            && page_count.is_multiple_of(512)
+        {
+            512
+        } else {
+            1
+        };
         let (reused, live_anon_slab_pages) = {
             let mut state = self.state.write().expect("ExtentPool lock poisoned");
-            match state.take_free_range(page_count) {
+            match state.take_free_range_aligned(page_count, align_pages) {
                 Some(r) => (Some(r), 0),
                 None => (None, state.live_anon_slab_pages),
             }
@@ -292,7 +318,14 @@ impl ExtentPool {
         let target_slab_pages = self.next_slab_pages(live_anon_slab_pages);
         let alloc_pages = page_count.max(target_slab_pages);
         let alloc_bytes = checked_page_bytes(alloc_pages)?;
-        let host_region = host().alloc_backing(alloc_bytes)?;
+        let use_hugepage = self
+            .hugepage_slab_min_pages
+            .is_some_and(|min| alloc_pages >= min);
+        let host_region = if use_hugepage {
+            host().alloc_backing_hugepage(alloc_bytes)?
+        } else {
+            host().alloc_backing(alloc_bytes)?
+        };
         if let Err(err) = validate_host_region(host_region, alloc_bytes) {
             let _ = host().release_region(host_region.id);
             return Err(err);

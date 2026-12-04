@@ -733,3 +733,59 @@ fn private_anon_pagemap_scan_accurate_across_thp_collapse_and_pageout() {
     live_host.release_region(reg_live.id).expect("release live");
     fallback_host.release_region(reg_fb.id).expect("release fb");
 }
+
+#[test]
+fn alloc_backing_hugepage_aligns_2m_and_preserves_sparse_alloc_backing() {
+    let host = LinuxHost::new();
+    let two_mib = 2 * 1024 * 1024;
+    let four_mib = 2 * two_mib;
+
+    let huge = host
+        .alloc_backing_hugepage(four_mib)
+        .expect("alloc_backing_hugepage 4 MiB");
+    assert_eq!(huge.len, four_mib);
+    assert_eq!(
+        huge.base % two_mib,
+        0,
+        "hugepage backing base must be 2 MiB-aligned (got {:#x})",
+        huge.base
+    );
+    // Write first and last page to verify mapping is fully backed and writable.
+    // SAFETY: `huge` is a live 4 MiB writable mapping owned by this test.
+    unsafe {
+        *(huge.base as *mut u8) = 0xA5;
+        *((huge.base + four_mib - 1) as *mut u8) = 0x5A;
+        assert_eq!(*(huge.base as *const u8), 0xA5);
+        assert_eq!(*((huge.base + four_mib - 1) as *const u8), 0x5A);
+    }
+
+    // Sub-2 MiB request falls back cleanly to standard page-aligned backing.
+    let small_hp = host
+        .alloc_backing_hugepage(GUEST_PAGE_SIZE)
+        .expect("alloc_backing_hugepage 4 KiB");
+    assert_eq!(small_hp.len, host.page_size());
+
+    // Standard `alloc_backing` stays 4 KiB-granular in `dirty_pages`.
+    let sparse = host
+        .alloc_backing(four_mib)
+        .expect("alloc_backing 4 MiB sparse");
+    let page_idx = 37usize;
+    // SAFETY: `sparse` is a live 4 MiB writable mapping owned by this test.
+    unsafe {
+        *((sparse.base + page_idx * GUEST_PAGE_SIZE) as *mut u8) = 0x77;
+    }
+    let total_pages = four_mib / GUEST_PAGE_SIZE;
+    let mut bitmap = vec![0u64; total_pages.div_ceil(64)];
+    let dirty = host
+        .dirty_pages(sparse.id, 0, total_pages, &mut bitmap)
+        .expect("dirty_pages on sparse alloc_backing");
+    let expected_host_pages = host.page_size() / GUEST_PAGE_SIZE;
+    assert_eq!(
+        dirty, expected_host_pages,
+        "sparse alloc_backing must keep base page granularity"
+    );
+
+    host.release_region(huge.id).expect("release huge");
+    host.release_region(small_hp.id).expect("release small_hp");
+    host.release_region(sparse.id).expect("release sparse");
+}

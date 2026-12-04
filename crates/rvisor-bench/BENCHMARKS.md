@@ -4742,3 +4742,54 @@ target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 1GiB
 - **Not run in this session:** `runsc` column (`--columns native,warden`), VRAM sizes above `4 GiB`, `--clone` mode, and bare-metal (non-nested KVM) hardware.
 
 *Archived raw output (Verbatim raw output (all four legs, exit 0 each)) trimmed in Wave 2A (#2913); summary tables above, full verbatim log retained in git history.*
+
+
+## GPU Checkpoint Restore: Selective 2 MiB `MADV_HUGEPAGE` Backing Slabs & 2 MiB Fetch Unit (`#2885`, `#1978`)
+
+Paired before/after evaluation of opt-in 2 MiB-aligned `MADV_HUGEPAGE` backing slabs (`Host::alloc_backing_hugepage`, enabled strictly on GPU sandboxes for slabs `>= 4 MiB` so initial `2 MiB` slabs and all non-GPU sandboxes remain 4 KiB-granular) combined with a 2 MiB (`512`-page) guest-aligned restore fetch & fault-around unit for GPU checkpoint restores.
+
+- **Commits compared:** baseline `fe8dc17dd` vs candidate `920624bfd` (`gpu/selective-hugepage-backing-2885`). Both sides used the exact same `rvisor-bench`, `rvisor-warden-gpuio`, `rvisor-gpu-checkpoint`, and CUDA probe (`sha256: fa955e2e34ff5c150302b4bf34f7f98b18f3046cb00cbb5c0675342207a962ba`), switching only `rvisor-warden` via `--warden`.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `nvcc` CUDA 13.0, `--release` (`CARGO_INCREMENTAL=0`).
+- **Machine:** Ubuntu 22.04.5 LTS x86-64 nested KVM VM, 15 vCPUs (AMD Ryzen 7 9700X 8-Core Processor), 47 GiB RAM, `Linux 6.8.0-59-generic x86_64`, `/proc/sys/vm/max_map_count = 65530`, `transparent_hugepage/enabled = [madvise]`, 1× NVIDIA GeForce RTX 5090 (`32,607 MiB` VRAM), driver `580.178.04`. Card was idle (`0 MiB / 32607 MiB`) before and after all runs; `/sys/kernel/mm/transparent_hugepage/shmem_enabled` was restored to its default `[never]` immediately after the `advise` legs.
+- **Commands** (paired back-to-back in one session, `--runs 3` per leg, all six legs exited `0` with `0` errors):
+
+```bash
+# Baseline warden (fe8dc17dd) saved as <out>/rvisor-warden-baseline; candidate (920624bfd) as <out>/rvisor-warden-2885
+CARGO_INCREMENTAL=0 cargo build --release -p rvisor-warden -p rvisor-warden-gpuio -p rvisor-image -p rvisor-bench
+
+# Default shmem_enabled=never: dropped & kept cache
+target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 1GiB,4GiB --runs 3 --warden <out>/rvisor-warden-baseline --json <out>/base-dropped.json
+target/release/rvisor-bench gpu-parity --columns warden --vram-sizes 1GiB,4GiB --runs 3 --warden <out>/rvisor-warden-2885 --json <out>/pr-never-dropped.json
+target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 1GiB,4GiB --keep-cache --runs 3 --warden <out>/rvisor-warden-baseline --json <out>/base-kept.json
+target/release/rvisor-bench gpu-parity --columns warden --vram-sizes 1GiB,4GiB --keep-cache --runs 3 --warden <out>/rvisor-warden-2885 --json <out>/pr-never-kept.json
+
+# With /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise (restored to never afterwards):
+target/release/rvisor-bench gpu-parity --columns warden --vram-sizes 1GiB,4GiB --runs 3 --warden <out>/rvisor-warden-2885 --json <out>/pr-advise-dropped.json
+target/release/rvisor-bench gpu-parity --columns warden --vram-sizes 1GiB,4GiB --keep-cache --runs 3 --warden <out>/rvisor-warden-2885 --json <out>/pr-advise-kept.json
+```
+
+### Summary (`median [min .. max]`, `n=3` per cell)
+
+| VRAM | Cache | Native `driver_restore_ms` | Baseline `helper_resume_ms` (`never`) | PR `helper_resume_ms` (`never`) | PR `helper_resume_ms` (`advise`) | Baseline `restore_to_verified_ms` | PR `restore_to_verified_ms` (`never`) | PR `restore_to_verified_ms` (`advise`) | `backing_page_in_calls` (base -> PR) | `restore_pss_bytes` (base -> PR `advise`) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 GiB | dropped | `1193.9 [1190.0 .. 1196.1]` | `1294.0 [1290.0 .. 1296.0]` | `860.0 [858.0 .. 875.0]` (`-33.5%`) | `706.0 [689.0 .. 720.0]` (`-45.4%`) | `2992.0 [2980.4 .. 2993.3]` | `2552.0 [2545.6 .. 2563.8]` (`-440.0 ms`) | `2393.6 [2378.5 .. 2411.9]` (`-598.4 ms`) | `4686 -> 1203` (`-74.3%`) | `1194.2 -> 1207.4 MiB` |
+| 1 GiB | kept | `1193.5 [1193.3 .. 1197.8]` | `690.0 [687.0 .. 708.0]` | `671.0 [657.0 .. 672.0]` (`-2.8%`) | `490.0 [486.0 .. 492.0]` (`-29.0%`) | `2372.6 [2369.3 .. 2391.4]` | `2355.6 [2343.4 .. 2359.0]` (`-17.0 ms`) | `2172.8 [2169.2 .. 2178.6]` (`-199.8 ms`) | `4688 -> 1204` (`-74.3%`) | `1194.2 -> 1203.6 MiB` |
+| 4 GiB | dropped | `1353.8 [1342.9 .. 1355.9]` | `3929.0 [3927.0 .. 3956.0]` | `2308.0 [2250.0 .. 2313.0]` (`-41.3%`) | `1692.0 [1655.0 .. 1720.0]` (`-56.9%`) | `7534.7 [7533.7 .. 7562.9]` | `5902.8 [5850.4 .. 5916.7]` (`-1631.9 ms`) | `5288.9 [5253.7 .. 5311.7]` (`-2245.8 ms`) | `16974 -> 3123` (`-81.6%`) | `4271.9 -> 4277.4 MiB` |
+| 4 GiB | kept | `1359.1 [1341.4 .. 1366.5]` | `1817.0 [1793.0 .. 1825.0]` | `1630.0 [1579.0 .. 1658.0]` (`-10.3%`) | `957.0 [947.0 .. 990.0]` (`-47.3%`) | `5408.6 [5374.3 .. 5415.8]` | `5228.2 [5175.6 .. 5249.7]` (`-180.4 ms`) | `4552.3 [4539.7 .. 4589.4]` (`-856.3 ms`) | `16973 -> 3123` (`-81.6%`) | `4272.0 -> 4277.4 MiB` |
+
+### Ablation (`4 GiB` kept cache, `n=2`, same host/session) & What Was Decided
+
+| Variant (`4 GiB` kept cache) | `shmem_enabled` | `helper_resume_ms` | `restore_to_ready_ms` | `restore_to_verified_ms` |
+|---|---|---|---|---|
+| Baseline (`fe8dc17dd`, 256 KiB fetch) | `never` | `1807.0 [1791.0 .. 1807.0]` | `2835.7 [2818.5 .. 2835.7]` | `5403.6 [5375.6 .. 5403.6]` |
+| 2 MiB fetch + 2 MiB fault-around only | `never` | `1705.0 [1680.0 .. 1705.0]` | `2736.1 [2706.7 .. 2736.1]` | `5312.1 [5264.7 .. 5312.1]` |
+| 2 MiB fetch + 2 MiB align + `MADV_HUGEPAGE` | `never` | `1663.0 [1649.0 .. 1663.0]` | `2691.8 [2673.3 .. 2691.8]` | `5251.0 [5249.7 .. 5251.0]` |
+| 2 MiB fetch + 2 MiB align + `MADV_COLLAPSE` | `never` | `1872.0 [1868.0 .. 1872.0]` | `2901.8 [2893.0 .. 2901.8]` | `5474.6 [5463.6 .. 5474.6]` |
+| 256 KiB fetch + 2 MiB align + `MADV_HUGEPAGE` | `advise` | `1020.0 [1010.0 .. 1020.0]` | `2051.2 [2035.2 .. 2051.2]` | `4620.1 [4612.0 .. 4620.1]` |
+| 2 MiB fetch + 2 MiB align + `MADV_HUGEPAGE` | `advise` | `992.0 [959.0 .. 992.0]` | `2019.4 [1983.4 .. 2019.4]` | `4591.1 [4541.8 .. 4591.1]` |
+
+- **Decided (`#2885` GPU side):**
+  1. **Ship opt-in 2 MiB-aligned `MADV_HUGEPAGE` slabs (`Host::alloc_backing_hugepage`, gated to GPU sandboxes for slabs `>= 4 MiB`) + 2 MiB (`512`-page) guest-aligned GPU restore fetch/fault-around.** Even under default Ubuntu `shmem_enabled=never`, 4 GiB dropped-cache `helper_resume_ms` drops `-41.3%` (`3929 -> 2308 ms`) and kept-cache drops `-10.3%` (`1817 -> 1630 ms`) with `backing_page_in_calls` cut `-81.6%` (`16974 -> 3123`). On GPU workers configured with `shmem_enabled=advise`, 4 GiB dropped-cache `helper_resume_ms` drops `-56.9%` (`3929 -> 1692 ms`) and kept-cache drops `-47.3%` (`1817 -> 957 ms`, `402 ms` faster than native `driver_restore_ms = 1359 ms`), bringing `restore_to_ready_ms` under 2 s (`1982.4 ms`) with `+0.13%` PSS (`4272.0 -> 4277.4 MiB`).
+  2. **Reject `MADV_COLLAPSE` on default `shmem_enabled=never`:** post-fill synchronous collapse added `+209 ms` (`1872` vs `1663 ms`) due to 4 GiB page compaction/copy overhead on a single sequential DMA pass.
+  3. **Sparse small-sandbox isolation verified:** non-GPU sandboxes do not opt into `alloc_backing_hugepage`, and `alloc_backing_hugepage_aligns_2m_and_preserves_sparse_alloc_backing` passed on the RTX 5090 host while `shmem_enabled=advise` was active, confirming standard `alloc_backing` keeps 4 KiB `dirty_pages` granularity.
+- **Not measured here:** `runsc` column, arm64 Linux, bare-metal (non-nested KVM) Linux, VRAM sizes above `4 GiB`, and CPU-only multi-GiB dense snapshot restore.

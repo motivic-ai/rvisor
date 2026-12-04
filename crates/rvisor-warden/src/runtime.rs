@@ -76,6 +76,12 @@ const WARDEN_EXTENT_SLAB_PAGES: u32 = 512;
 /// zero RSS overhead for untouched tail pages (see `BENCHMARKS.md`, `slab_growth`).
 const WARDEN_EXTENT_MAX_SLAB_PAGES: u32 = 262_144;
 
+/// Minimum slab size (4 MiB = 1,024 x 4 KiB pages) at which GPU sandboxes opt large
+/// dense anonymous slabs into 2 MiB `MADV_HUGEPAGE` backing (`Host::alloc_backing_hugepage`).
+/// Kept strictly above `WARDEN_EXTENT_SLAB_PAGES` (2 MiB) so initial small/control slabs
+/// stay 4 KiB-granular while multi-GiB GPU checkpoint slabs map 2 MiB PMDs (#2885).
+const WARDEN_GPU_HUGEPAGE_SLAB_MIN_PAGES: u32 = 1024;
+
 /// Mask stripping the 4-bit extent-tree object namespace prefix to recover a raw object ID.
 const OBJECT_ID_RAW_MASK: u64 = (1u64 << 60) - 1;
 
@@ -836,10 +842,14 @@ impl RunningSandbox {
         }
 
         let quiescence = QuiescenceDomain::new();
-        let pool = Arc::new(ExtentPool::with_slab_pages_range(
+        let mut pool = ExtentPool::with_slab_pages_range(
             WARDEN_EXTENT_SLAB_PAGES,
             WARDEN_EXTENT_MAX_SLAB_PAGES,
-        ));
+        );
+        if fs_config.gpus.is_some() {
+            pool = pool.with_hugepage_slab_min_pages(WARDEN_GPU_HUGEPAGE_SLAB_MIN_PAGES);
+        }
+        let pool = Arc::new(pool);
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
         let mm = Arc::new(MmManager::new(
             tasks.table_set(),
@@ -1070,16 +1080,24 @@ impl RunningSandbox {
         let _ = ensure_host_initialized();
 
         let quiescence = QuiescenceDomain::new();
-        let pool = Arc::new(ExtentPool::with_slab_pages_range(
+        let mut pool = ExtentPool::with_slab_pages_range(
             WARDEN_EXTENT_SLAB_PAGES,
             WARDEN_EXTENT_MAX_SLAB_PAGES,
-        ));
+        );
+        if fs_override.gpus.is_some() {
+            pool = pool.with_hugepage_slab_min_pages(WARDEN_GPU_HUGEPAGE_SLAB_MIN_PAGES);
+        }
+        let pool = Arc::new(pool);
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
+        let mut mm_config = crate::vdso::mm_config();
+        if options.fetch_unit_pages > mm_config.file_fault_around_pages {
+            mm_config.file_fault_around_pages = options.fetch_unit_pages;
+        }
         let mm = Arc::new(MmManager::new(
             tasks.table_set(),
             Arc::clone(&pool),
             Arc::clone(&platform),
-            crate::vdso::mm_config(),
+            mm_config,
         )?);
         let schema_registry = SchemaRegistry::new();
 

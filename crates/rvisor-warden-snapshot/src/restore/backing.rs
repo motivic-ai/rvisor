@@ -389,6 +389,17 @@ enum PageInLookup {
     Missing { next_entry_start: Option<u64> },
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FetchAlign {
+    /// Never walk backward before `logical_page` (required for `MAP_PRIVATE` fallback loads).
+    None,
+    /// Align to `fetch_unit_pages` from byte zero of the backing blob.
+    BlobUnit,
+    /// Align to `fetch_unit_pages` on the guest VMA's `file_page` boundary (used for >= 2 MiB
+    /// dense GPU restore windows so 2 MiB fault-around matches 2 MiB backing slabs 1:1).
+    FilePageUnit,
+}
+
 impl SnapshotExtentBacking {
     fn clamp_zero_run_to_warm_cache(
         &self,
@@ -454,7 +465,7 @@ impl SnapshotExtentBacking {
         logical_page: u64,
         file_page: u64,
         max_batch: u32,
-        blob_aligned: bool,
+        align: FetchAlign,
         pool: &ExtentPool,
     ) -> Result<PageInLookup, MmError> {
         // Fast path: check BlobProfile warm preload cache (0 BlobStore reads!).
@@ -537,11 +548,21 @@ impl SnapshotExtentBacking {
         );
         // A unit that starts at a multiple of the fetch unit from byte zero of the blob is
         // the same bytes whichever of its pages faults first, so no read overlaps another.
-        let (sub_start, sub_end) = match entry.backing {
-            ExtentBacking::Blob { blob_offset, .. } if blob_aligned => {
+        let (sub_start, sub_end) = match (align, entry.backing) {
+            (FetchAlign::BlobUnit, ExtentBacking::Blob { blob_offset, .. }) => {
                 let unit = u64::from(self.fetch_unit_pages);
                 let in_entry = logical_page - entry.page_start;
                 let into_unit = (u64::from(blob_offset) / PAGE_SIZE as u64 + in_entry) % unit;
+                let back = into_unit.min(in_entry).min(file_page);
+                let unit_end = logical_page
+                    .checked_add(unit - into_unit)
+                    .ok_or(MmError::BackingIo)?;
+                (logical_page - back, forward_end.min(unit_end))
+            }
+            (FetchAlign::FilePageUnit, _) if max_batch > 1 => {
+                let unit = u64::from(self.fetch_unit_pages);
+                let into_unit = file_page % unit;
+                let in_entry = logical_page - entry.page_start;
                 let back = into_unit.min(in_entry).min(file_page);
                 let unit_end = logical_page
                     .checked_add(unit - into_unit)
@@ -616,12 +637,19 @@ impl FileBacking for SnapshotExtentBacking {
             .ok_or(MmError::BackingIo)?;
         let vma_logical_end = self.base_page_offset.saturating_add(self.max_file_pages);
 
+        let primary_align = if self.blob_aligned {
+            FetchAlign::BlobUnit
+        } else if self.fetch_unit_pages >= 512 {
+            FetchAlign::FilePageUnit
+        } else {
+            FetchAlign::None
+        };
         let self_next_entry = match self.page_in_for_object(
             self.object_id,
             logical_page,
             file_page,
             max_batch,
-            self.blob_aligned,
+            primary_align,
             pool,
         )? {
             PageInLookup::Found(ext) => return Ok(PageInOutcome::Loaded(ext)),
@@ -661,7 +689,7 @@ impl FileBacking for SnapshotExtentBacking {
         if let Some((fb_oid, fb_base)) = self.fallback {
             let fb_page = fb_base.checked_add(file_page).ok_or(MmError::BackingIo)?;
             let fb_logical_end = fb_base.saturating_add(self.max_file_pages);
-            match self.page_in_for_object(fb_oid, fb_page, file_page, 1, false, pool)? {
+            match self.page_in_for_object(fb_oid, fb_page, file_page, 1, FetchAlign::None, pool)? {
                 PageInLookup::Found(ext) => return Ok(PageInOutcome::Loaded(ext)),
                 PageInLookup::ExplicitZero {
                     zero_start,
