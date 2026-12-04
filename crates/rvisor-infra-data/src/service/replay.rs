@@ -37,7 +37,7 @@ impl DataService {
                 )));
             }
         }
-        let header = r;
+        let header = r.clone();
         apply_or_abort(
             || {
                 let mut header = header;
