@@ -1710,6 +1710,32 @@ impl WorkerShared {
         self.job_series.record_samples_batch(samples_buf, now_ms);
     }
 
+    /// Persist the OS process identity (`pid`, `/proc/<pid>/stat` start ticks) of a
+    /// supervised child so restart recovery can verify and terminate an unresponsive
+    /// process before reporting it killed (#2551).
+    pub(crate) fn record_sandbox_process_identity(
+        &self,
+        job_id: JobId,
+        attempt: Attempt,
+        epoch: PlacementEpoch,
+        pid: u32,
+        start_ticks: u64,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.sandboxes.get_mut(&job_id) else {
+            return;
+        };
+        if entry.record.attempt != attempt || entry.record.epoch != epoch {
+            return;
+        }
+        if entry.record.process_pid == pid && entry.record.process_start_ticks == start_ticks {
+            return;
+        }
+        entry.record.process_pid = pid;
+        entry.record.process_start_ticks = start_ticks;
+        let _ = self.persist_locked(&state);
+    }
+
     /// Atomically transition a starting sandbox to `RequestOutcome::Running`
     /// ONLY if the worker has not self-fenced and the sandbox is still registered.
     /// Returns `false` if the worker self-fenced concurrently, instructing the
@@ -2399,6 +2425,12 @@ fn run_session(
         watermarks.record_applied(active.job_id);
         match probe_and_reattach_with_version(&active, MIN_SUPPORTED_PROTOCOL_VERSION) {
             RecoveryOutcome::StillAlive(reattached) => {
+                if reattached.record.process_pid != active.process_pid
+                    || reattached.record.process_start_ticks != active.process_start_ticks
+                {
+                    journal_dirty = true;
+                }
+                let recovered_record = reattached.record.clone();
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
                 let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
@@ -2422,7 +2454,7 @@ fn run_session(
                 recovered_sandboxes.insert(
                     active.job_id,
                     ActiveSandboxEntry {
-                        record: active,
+                        record: recovered_record,
                         control: Arc::clone(&reattached.control),
                         console: None,
                         tenant_id: 0,
@@ -4094,6 +4126,8 @@ fn admit_fresh_item(
         exit_journal_path: exit_journal_path.clone(),
         runtime,
         is_image_build,
+        process_pid: 0,
+        process_start_ticks: 0,
     };
 
     if leader_term_advanced {
@@ -6091,6 +6125,8 @@ mod tests {
                     exit_journal_path: tmp.0.join("s.exit"),
                     runtime: JobRuntime::Rvisor,
                     is_image_build: false,
+                    process_pid: 0,
+                    process_start_ticks: 0,
                 },
                 control: Arc::new(SandboxControl::new()),
                 console: None,
@@ -6169,6 +6205,8 @@ mod tests {
                     exit_journal_path: tmp.0.join("s.exit"),
                     runtime: JobRuntime::Rvisor,
                     is_image_build: false,
+                    process_pid: 0,
+                    process_start_ticks: 0,
                 },
                 control: Arc::clone(&control),
                 console: None,
@@ -6281,6 +6319,8 @@ mod tests {
                     exit_journal_path: tmp.0.join("s.exit"),
                     runtime: JobRuntime::Rvisor,
                     is_image_build: false,
+                    process_pid: 0,
+                    process_start_ticks: 0,
                 },
                 control: Arc::clone(&control),
                 console: None,
@@ -6375,6 +6415,8 @@ mod tests {
                         exit_journal_path: tmp.0.join("s.exit"),
                         runtime: JobRuntime::Rvisor,
                         is_image_build: false,
+                        process_pid: 0,
+                        process_start_ticks: 0,
                     },
                     control: Arc::clone(&control),
                     console: None,
@@ -6567,6 +6609,8 @@ mod tests {
                         exit_journal_path: tmp.0.join("s.exit"),
                         runtime: JobRuntime::Rvisor,
                         is_image_build: false,
+                        process_pid: 0,
+                        process_start_ticks: 0,
                     },
                     control: Arc::clone(&control),
                     console: None,
@@ -6714,6 +6758,8 @@ mod tests {
                 exit_journal_path: PathBuf::from("/nonexistent/exit"),
                 runtime: JobRuntime::Rvisor,
                 is_image_build: false,
+                process_pid: 0,
+                process_start_ticks: 0,
             },
             tenant_id: 1,
             control: Arc::new(SandboxControl::new()),
@@ -8946,6 +8992,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                         exit_journal_path: tmp.0.join(format!("exit-{}.bin", job_id.sequence)),
                         runtime: JobRuntime::Rvisor,
                         is_image_build: false,
+                        process_pid: 0,
+                        process_start_ticks: 0,
                     },
                     control,
                     console: None,
@@ -9160,6 +9208,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                 exit_journal_path: tmp.0.join("j.exit"),
                 runtime: JobRuntime::Rvisor,
                 is_image_build: false,
+                process_pid: 0,
+                process_start_ticks: 0,
             },
             Arc::clone(&control),
             PreemptionOutcome::Stop,
@@ -9325,6 +9375,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                     exit_journal_path: ep,
                     runtime,
                     is_image_build: false,
+                    process_pid: 0,
+                    process_start_ticks: 0,
                 },
                 ctrl,
                 PreemptionOutcome::Move,
@@ -9742,6 +9794,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                 exit_journal_path,
                 runtime,
                 is_image_build: false,
+                process_pid: 0,
+                process_start_ticks: 0,
             };
             let listener = UnixListener::bind(&sock_path).expect("bind fake warden socket");
             let (tx, rx) = mpsc::channel::<ExitRecord>();
@@ -9934,6 +9988,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
             exit_journal_path: rb_exit,
             runtime: JobRuntime::Rvisor,
             is_image_build: false,
+            process_pid: 0,
+            process_start_ticks: 0,
         };
         shared.register_live_sandbox(
             rb_rec.clone(),
@@ -10337,6 +10393,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                 exit_journal_path: exit_journal_path.clone(),
                 runtime: JobRuntime::Rvisor,
                 is_image_build: false,
+                process_pid: 0,
+                process_start_ticks: 0,
             },
             Arc::clone(&control),
             PreemptionOutcome::Terminate,
@@ -10642,6 +10700,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                 exit_journal_path: exit_journal_path.clone(),
                 runtime,
                 is_image_build: false,
+                process_pid: 0,
+                process_start_ticks: 0,
             },
             Arc::clone(&control),
             PreemptionOutcome::Terminate,
