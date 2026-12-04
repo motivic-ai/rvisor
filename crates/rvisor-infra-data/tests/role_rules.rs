@@ -2791,7 +2791,7 @@ fn sync_opcodes_restricted_to_data_node_and_unauthenticated() {
     let worker_uri = SvidId::from_role(TRUST_DOMAIN, &worker_role)
         .unwrap()
         .to_spiffe_uri();
-    let not_after_unix_ms = now_unix_secs().saturating_mul(1000) + 3_600_000;
+    let not_after_unix_ms = (now_unix_secs() as u64).saturating_mul(1000) + 3_600_000;
     let grant = DataGrant {
         kid: 11,
         job_id: JobId::new(0, 77),
