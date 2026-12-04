@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_bench::parse_byte_size;
 use rvisor_bench::snapshot::{
-    DensityColumnSample, DensityRow, RvisorScalingSample, ScalingRow, SnapshotBenchReport,
+    CacheResidencySample, DensityColumnSample, DensityRow, RunscScalingSample, RvisorScalingSample,
+    ScalingRow, SnapshotBenchReport, parse_mountinfo_fs,
 };
 
 fn bench_bin() -> &'static str {
@@ -251,6 +252,8 @@ fn snapshot_compare_matches_density_only_when_size_bytes_matches() {
         runsc_release: None,
         runsc_platform: "systrap".to_owned(),
         rvisor_platform: "systrap".to_owned(),
+        verify_scan: false,
+        work_dir_fs: "ext4 (/)".to_owned(),
         density_size_bytes,
         scaling: vec![ScalingRow {
             size_bytes: 4 * 1024 * 1024,
@@ -259,9 +262,13 @@ fn snapshot_compare_matches_density_only_when_size_bytes_matches() {
             runsc: Err("skipped".to_owned()),
             rvisor: Ok(RvisorScalingSample {
                 snapshot_ms: 10.0,
-                stw_ms: 0.5,
+                stw_ms: Some(0.5),
                 restore_ms: 2.0,
+                restore_verified_ms: None,
+                scan_ms: None,
                 data_kib: 4096,
+                pre_restore_residency: None,
+                restore_read_bytes: None,
             }),
         }],
         density: vec![DensityRow {
@@ -317,4 +324,125 @@ fn snapshot_compare_matches_density_only_when_size_bytes_matches() {
         !cmp_mismatch.contains("avg_pss_per_clone_kib"),
         "expected no avg_pss_per_clone_kib diff when size_bytes differs, got:\n{cmp_mismatch}"
     );
+}
+
+#[test]
+fn parse_mountinfo_fs_selects_longest_prefix_and_handles_tmpfs_vs_disk() {
+    let sample = "\
+22 1 8:32 / / rw,relatime shared:1 - ext4 /dev/sdd rw,discard,errors=remount-ro
+28 22 0:24 / /dev/shm rw,nosuid,nodev shared:7 - tmpfs none rw,size=40960000k
+35 22 0:31 / /tmp/my\\040bench rw,relatime - tmpfs tmpfs rw
+";
+    assert_eq!(
+        parse_mountinfo_fs(sample, Path::new("/tmp/rvisor-snapshot-bench-1")).as_deref(),
+        Some("ext4 (/)")
+    );
+    assert_eq!(
+        parse_mountinfo_fs(sample, Path::new("/dev/shm/rvisor-snapshot-bench-1")).as_deref(),
+        Some("tmpfs (/dev/shm)")
+    );
+    assert_eq!(
+        parse_mountinfo_fs(sample, Path::new("/dev/shm-other")).as_deref(),
+        Some("ext4 (/)")
+    );
+    assert_eq!(
+        parse_mountinfo_fs(sample, Path::new("/tmp/my bench/run")).as_deref(),
+        Some("tmpfs (/tmp/my bench)")
+    );
+}
+
+#[test]
+fn snapshot_verified_report_formats_residency_and_compares_verified_metrics() {
+    let make_report = |runsc_ver_ms: f64, rvisor_ver_ms: f64| SnapshotBenchReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
+        host_os: "linux",
+        host_arch: "x86_64",
+        host_cpus: 32,
+        workload_kind: "freestanding-static-elf (`probe snapshot-verify <pages>`)".to_owned(),
+        runsc_release: Some("runsc version release-20261123.2".to_owned()),
+        runsc_platform: "systrap".to_owned(),
+        rvisor_platform: "systrap".to_owned(),
+        verify_scan: true,
+        work_dir_fs: "ext4 (/)".to_owned(),
+        density_size_bytes: 16 * 1024 * 1024,
+        scaling: vec![ScalingRow {
+            size_bytes: 1024 * 1024 * 1024,
+            pages: 262_144,
+            native_note: "n/a".to_owned(),
+            runsc: Ok(RunscScalingSample {
+                checkpoint_ms: 850.0,
+                checkpoint_kib: 1_048_640,
+                restore_ms: 42.0,
+                restore_verified_ms: Some(runsc_ver_ms),
+                scan_ms: Some(runsc_ver_ms - 50.0),
+                pre_restore_residency: Some(CacheResidencySample {
+                    resident_pages: 262_160,
+                    total_pages: 262_160,
+                    total_bytes: 1_073_807_360,
+                    files: 3,
+                    residency_pct: 100.0,
+                }),
+            }),
+            rvisor: Ok(RvisorScalingSample {
+                snapshot_ms: 1400.0,
+                stw_ms: None,
+                restore_ms: 12.0,
+                restore_verified_ms: Some(rvisor_ver_ms),
+                scan_ms: Some(rvisor_ver_ms - 12.5),
+                data_kib: 1_048_600,
+                pre_restore_residency: Some(CacheResidencySample {
+                    resident_pages: 262_150,
+                    total_pages: 262_150,
+                    total_bytes: 1_073_766_400,
+                    files: 514,
+                    residency_pct: 100.0,
+                }),
+                restore_read_bytes: Some(0),
+            }),
+        }],
+        density: Vec::new(),
+    };
+
+    let base = make_report(1200.0, 900.0);
+    let md = base.format_table();
+    assert!(md.contains("mode: full-scan-verified"), "md={md}");
+    assert!(md.contains("storage: ext4 (/)"), "md={md}");
+    assert!(
+        md.contains("restore-ready 42.00 ms, restore+verify 1200.00 ms"),
+        "md={md}"
+    );
+    assert!(
+        md.contains(
+            "snap 1400.00 ms (stop), lazy restore-ready 12.00 ms, restore+verify 900.00 ms"
+        ),
+        "md={md}"
+    );
+    assert!(md.contains("cache 100.0% (262150/262150p)"), "md={md}");
+    assert!(md.contains("io_read 0 KiB"), "md={md}");
+
+    let json = base.format_json();
+    assert!(json.contains("\"verify_scan\":true"), "json={json}");
+    assert!(json.contains("\"work_dir_fs\":\"ext4 (/)\""), "json={json}");
+    assert!(
+        json.contains("\"restore_verified_ms\":900.000"),
+        "json={json}"
+    );
+    assert!(json.contains("\"pre_restore_residency\":{"), "json={json}");
+
+    let tmp = TestTempDir::new("rvisor-snap-verified-cmp");
+    let baseline_path = tmp.path().join("base.json");
+    base.save_json(&baseline_path).expect("save baseline");
+    let cur = make_report(1250.0, 800.0);
+    let cmp = cur
+        .compare_baseline_file(&baseline_path)
+        .expect("compare verified baseline");
+    assert!(
+        cmp.contains("scaling[1 GiB].runsc.restore_verified_ms"),
+        "cmp={cmp}"
+    );
+    assert!(
+        cmp.contains("scaling[1 GiB].rvisor.restore_verified_ms"),
+        "cmp={cmp}"
+    );
+    assert!(cmp.contains("scaling[1 GiB].rvisor.scan_ms"), "cmp={cmp}");
 }

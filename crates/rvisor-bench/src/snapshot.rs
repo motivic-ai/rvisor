@@ -29,13 +29,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
+use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
+use rvisor_protocol::{
+    Attempt, ExitReason, ExitRecord, FrameHeader, JobId, MIN_SUPPORTED_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, PlacementEpoch, SnapshotMode, SnapshotParts as ProtoParts, SpawnMode,
+    WardenControlMessage, WardenSnapshot, WardenStartColdBoot, WardenStartFromManifest,
+    WardenTerminate,
+};
 
 use crate::drain::{
-    escape_json, extract_json_f64, extract_json_object, extract_json_u64, percentile, write_atomic,
+    ChildGuard, escape_json, extract_json_f64, extract_json_object, extract_json_u64, percentile,
+    write_atomic,
 };
 use crate::runtime::{
     ProbeArtifact, RuntimeBenchConfig, parse_kv_f64, prepare_probe_binary, probe_runsc_version,
@@ -124,6 +132,13 @@ pub struct SnapshotBenchConfig {
     pub density_size: u64,
     /// Skip Part B (multi-clone density).
     pub skip_density: bool,
+    /// When `true`, Part A runs full-scan verified restore (`probe snapshot-verify <pages>`),
+    /// measuring both restore-to-ready and restore-to-full-scan-verified, and samples
+    /// pre-restore page-cache residency via `mincore(2)` (#2097, #2886).
+    pub verify_scan: bool,
+    /// Optional base working directory for temporary bundles, checkpoints, and blob stores
+    /// (defaults to `std::env::temp_dir()`; e.g. `/dev/shm` for tmpfs vs disk).
+    pub work_dir: Option<PathBuf>,
     /// `RVISOR_PLATFORM` for rvisor wardens (default `"systrap"` on x86-64, `"auto"` on arm64/other).
     pub platform: String,
     /// Path to `runsc` binary (auto-detected from PATH if None).
@@ -149,6 +164,8 @@ impl Default for SnapshotBenchConfig {
             clones: vec![1, 4, 8],
             density_size: 16 * 1024 * 1024,
             skip_density: false,
+            verify_scan: false,
+            work_dir: None,
             platform: if cfg!(target_arch = "x86_64") {
                 "systrap"
             } else {
@@ -166,21 +183,39 @@ impl Default for SnapshotBenchConfig {
     }
 }
 
+/// Page-cache residency of the snapshot/checkpoint files sampled immediately before
+/// restore via `mincore(2)` (per #2097).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CacheResidencySample {
+    pub resident_pages: u64,
+    pub total_pages: u64,
+    pub total_bytes: u64,
+    pub files: usize,
+    pub residency_pct: f64,
+}
+
 /// Part A `runsc` scaling measurement for one dirty memory size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunscScalingSample {
     pub checkpoint_ms: f64,
     pub checkpoint_kib: u64,
     pub restore_ms: f64,
+    pub restore_verified_ms: Option<f64>,
+    pub scan_ms: Option<f64>,
+    pub pre_restore_residency: Option<CacheResidencySample>,
 }
 
 /// Part A `rvisor` scaling measurement for one dirty memory size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RvisorScalingSample {
     pub snapshot_ms: f64,
-    pub stw_ms: f64,
+    pub stw_ms: Option<f64>,
     pub restore_ms: f64,
+    pub restore_verified_ms: Option<f64>,
+    pub scan_ms: Option<f64>,
     pub data_kib: u64,
+    pub pre_restore_residency: Option<CacheResidencySample>,
+    pub restore_read_bytes: Option<u64>,
 }
 
 /// One row of Part A (Snapshot & Restore Scaling by Dirty Memory Size).
@@ -230,6 +265,8 @@ pub struct SnapshotBenchReport {
     pub runsc_release: Option<String>,
     pub runsc_platform: String,
     pub rvisor_platform: String,
+    pub verify_scan: bool,
+    pub work_dir_fs: String,
     pub density_size_bytes: u64,
     pub scaling: Vec<ScalingRow>,
     pub density: Vec<DensityRow>,
@@ -244,17 +281,24 @@ impl SnapshotBenchReport {
             None => format!("runsc (--platform={})", self.runsc_platform),
         };
         let rvisor_hdr = format!("rvisor (RVISOR_PLATFORM={})", self.rvisor_platform);
+        let mode_lbl = if self.verify_scan {
+            "full-scan-verified"
+        } else {
+            "ready-only"
+        };
         let _ = writeln!(
             out,
             "=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ==="
         );
         let _ = writeln!(
             out,
-            "host: {}/{} ({} CPUs) | binary_version: {} | workload: {} | {} | {}\n",
+            "host: {}/{} ({} CPUs) | binary_version: {} | mode: {} | storage: {} | workload: {} | {} | {}\n",
             self.host_os,
             self.host_arch,
             self.host_cpus,
             self.binary_version,
+            mode_lbl,
+            self.work_dir_fs,
             self.workload_kind,
             runsc_hdr,
             rvisor_hdr
@@ -272,17 +316,62 @@ impl SnapshotBenchReport {
         for row in &self.scaling {
             let size_lbl = format!("{} ({} pages)", format_byte_size(row.size_bytes), row.pages);
             let runsc_cell = match &row.runsc {
-                Ok(s) => format!(
-                    "ckpt {:.2} ms, restore {:.2} ms, img {} KiB",
-                    s.checkpoint_ms, s.restore_ms, s.checkpoint_kib
-                ),
+                Ok(s) => {
+                    let mut txt = if let (Some(v_ms), Some(sc_ms)) =
+                        (s.restore_verified_ms, s.scan_ms)
+                    {
+                        format!(
+                            "ckpt {:.2} ms, restore-ready {:.2} ms, restore+verify {:.2} ms (scan {:.2} ms), img {} KiB",
+                            s.checkpoint_ms, s.restore_ms, v_ms, sc_ms, s.checkpoint_kib
+                        )
+                    } else {
+                        format!(
+                            "ckpt {:.2} ms, restore {:.2} ms, img {} KiB",
+                            s.checkpoint_ms, s.restore_ms, s.checkpoint_kib
+                        )
+                    };
+                    if let Some(ref res) = s.pre_restore_residency {
+                        let _ = write!(
+                            txt,
+                            ", cache {:.1}% ({}/{}p)",
+                            res.residency_pct, res.resident_pages, res.total_pages
+                        );
+                    }
+                    txt
+                }
                 Err(e) => format!("({e})"),
             };
             let rvisor_cell = match &row.rvisor {
-                Ok(s) => format!(
-                    "snap {:.2} ms (stw {:.2} ms), lazy restore {:.2} ms, data {} KiB",
-                    s.snapshot_ms, s.stw_ms, s.restore_ms, s.data_kib
-                ),
+                Ok(s) => {
+                    let stw_part = match s.stw_ms {
+                        Some(stw) => format!(" (stw {stw:.2} ms)"),
+                        None => " (stop)".to_owned(),
+                    };
+                    let mut txt = if let (Some(v_ms), Some(sc_ms)) =
+                        (s.restore_verified_ms, s.scan_ms)
+                    {
+                        format!(
+                            "snap {:.2} ms{stw_part}, lazy restore-ready {:.2} ms, restore+verify {:.2} ms (scan {:.2} ms), data {} KiB",
+                            s.snapshot_ms, s.restore_ms, v_ms, sc_ms, s.data_kib
+                        )
+                    } else {
+                        format!(
+                            "snap {:.2} ms{stw_part}, lazy restore {:.2} ms, data {} KiB",
+                            s.snapshot_ms, s.restore_ms, s.data_kib
+                        )
+                    };
+                    if let Some(ref res) = s.pre_restore_residency {
+                        let _ = write!(
+                            txt,
+                            ", cache {:.1}% ({}/{}p)",
+                            res.residency_pct, res.resident_pages, res.total_pages
+                        );
+                    }
+                    if let Some(rb) = s.restore_read_bytes {
+                        let _ = write!(txt, ", io_read {} KiB", rb / 1024);
+                    }
+                    txt
+                }
                 Err(e) => format!("({e})"),
             };
             let _ = writeln!(
@@ -352,19 +441,54 @@ impl SnapshotBenchReport {
             None => "null".to_owned(),
         };
         let mut scaling_entries = Vec::with_capacity(self.scaling.len());
+        let fmt_residency_json = |opt: &Option<CacheResidencySample>| -> String {
+            match opt {
+                Some(r) => format!(
+                    ",\"pre_restore_residency\":{{\"resident_pages\":{},\"total_pages\":{},\"total_bytes\":{},\"files\":{},\"residency_pct\":{:.2}}}",
+                    r.resident_pages, r.total_pages, r.total_bytes, r.files, r.residency_pct
+                ),
+                None => String::new(),
+            }
+        };
         for row in &self.scaling {
             let runsc_json = match &row.runsc {
-                Ok(s) => format!(
-                    "{{\"status\":\"measured\",\"checkpoint_ms\":{:.3},\"checkpoint_kib\":{},\"restore_ms\":{:.3}}}",
-                    s.checkpoint_ms, s.checkpoint_kib, s.restore_ms
-                ),
+                Ok(s) => {
+                    let mut extra = String::new();
+                    if let Some(v) = s.restore_verified_ms {
+                        let _ = write!(extra, ",\"restore_verified_ms\":{v:.3}");
+                    }
+                    if let Some(sc) = s.scan_ms {
+                        let _ = write!(extra, ",\"scan_ms\":{sc:.3}");
+                    }
+                    extra.push_str(&fmt_residency_json(&s.pre_restore_residency));
+                    format!(
+                        "{{\"status\":\"measured\",\"checkpoint_ms\":{:.3},\"checkpoint_kib\":{},\"restore_ms\":{:.3}{extra}}}",
+                        s.checkpoint_ms, s.checkpoint_kib, s.restore_ms
+                    )
+                }
                 Err(e) => format!("{{\"status\":\"empty\",\"reason\":\"{}\"}}", escape_json(e)),
             };
             let rvisor_json = match &row.rvisor {
-                Ok(s) => format!(
-                    "{{\"status\":\"measured\",\"snapshot_ms\":{:.3},\"stw_ms\":{:.3},\"restore_ms\":{:.3},\"data_kib\":{}}}",
-                    s.snapshot_ms, s.stw_ms, s.restore_ms, s.data_kib
-                ),
+                Ok(s) => {
+                    let mut extra = String::new();
+                    if let Some(stw) = s.stw_ms {
+                        let _ = write!(extra, ",\"stw_ms\":{stw:.3}");
+                    }
+                    if let Some(v) = s.restore_verified_ms {
+                        let _ = write!(extra, ",\"restore_verified_ms\":{v:.3}");
+                    }
+                    if let Some(sc) = s.scan_ms {
+                        let _ = write!(extra, ",\"scan_ms\":{sc:.3}");
+                    }
+                    extra.push_str(&fmt_residency_json(&s.pre_restore_residency));
+                    if let Some(rb) = s.restore_read_bytes {
+                        let _ = write!(extra, ",\"restore_read_bytes\":{rb}");
+                    }
+                    format!(
+                        "{{\"status\":\"measured\",\"snapshot_ms\":{:.3},\"restore_ms\":{:.3},\"data_kib\":{}{extra}}}",
+                        s.snapshot_ms, s.restore_ms, s.data_kib
+                    )
+                }
                 Err(e) => format!("{{\"status\":\"empty\",\"reason\":\"{}\"}}", escape_json(e)),
             };
             scaling_entries.push(format!(
@@ -421,7 +545,7 @@ impl SnapshotBenchReport {
         }
 
         format!(
-            "{{\"scoreboard\":\"snapshot\",\"binary_version\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"workload_kind\":\"{}\",\"runsc_release\":{},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"density_size_bytes\":{},\"scaling\":{{{}}},\"density\":{{{}}}}}",
+            "{{\"scoreboard\":\"snapshot\",\"binary_version\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},\"workload_kind\":\"{}\",\"runsc_release\":{},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"verify_scan\":{},\"work_dir_fs\":\"{}\",\"density_size_bytes\":{},\"scaling\":{{{}}},\"density\":{{{}}}}}",
             escape_json(&self.binary_version),
             self.host_os,
             self.host_arch,
@@ -430,6 +554,8 @@ impl SnapshotBenchReport {
             rel_json,
             escape_json(&self.runsc_platform),
             escape_json(&self.rvisor_platform),
+            self.verify_scan,
+            escape_json(&self.work_dir_fs),
             self.density_size_bytes,
             scaling_entries.join(","),
             density_entries.join(","),
@@ -479,6 +605,24 @@ impl SnapshotBenchReport {
                     extract_json_f64(col_obj, "\"restore_ms\":"),
                     "ms",
                 );
+                if let Some(v) = cur.restore_verified_ms {
+                    compare_metric(
+                        &mut out,
+                        &format!("scaling[{lbl}].runsc.restore_verified_ms"),
+                        v,
+                        extract_json_f64(col_obj, "\"restore_verified_ms\":"),
+                        "ms",
+                    );
+                }
+                if let Some(sc) = cur.scan_ms {
+                    compare_metric(
+                        &mut out,
+                        &format!("scaling[{lbl}].runsc.scan_ms"),
+                        sc,
+                        extract_json_f64(col_obj, "\"scan_ms\":"),
+                        "ms",
+                    );
+                }
             }
             if let Ok(cur) = &row.rvisor
                 && let Some(col_obj) = extract_json_object(row_obj, "\"rvisor\":")
@@ -491,13 +635,15 @@ impl SnapshotBenchReport {
                     extract_json_f64(col_obj, "\"snapshot_ms\":"),
                     "ms",
                 );
-                compare_metric(
-                    &mut out,
-                    &format!("scaling[{lbl}].rvisor.stw_ms"),
-                    cur.stw_ms,
-                    extract_json_f64(col_obj, "\"stw_ms\":"),
-                    "ms",
-                );
+                if let Some(stw) = cur.stw_ms {
+                    compare_metric(
+                        &mut out,
+                        &format!("scaling[{lbl}].rvisor.stw_ms"),
+                        stw,
+                        extract_json_f64(col_obj, "\"stw_ms\":"),
+                        "ms",
+                    );
+                }
                 compare_metric(
                     &mut out,
                     &format!("scaling[{lbl}].rvisor.restore_ms"),
@@ -505,6 +651,24 @@ impl SnapshotBenchReport {
                     extract_json_f64(col_obj, "\"restore_ms\":"),
                     "ms",
                 );
+                if let Some(v) = cur.restore_verified_ms {
+                    compare_metric(
+                        &mut out,
+                        &format!("scaling[{lbl}].rvisor.restore_verified_ms"),
+                        v,
+                        extract_json_f64(col_obj, "\"restore_verified_ms\":"),
+                        "ms",
+                    );
+                }
+                if let Some(sc) = cur.scan_ms {
+                    compare_metric(
+                        &mut out,
+                        &format!("scaling[{lbl}].rvisor.scan_ms"),
+                        sc,
+                        extract_json_f64(col_obj, "\"scan_ms\":"),
+                        "ms",
+                    );
+                }
             }
         }
         if let Some(density_obj) = density_obj {
@@ -599,26 +763,32 @@ pub fn run_snapshot_scoreboard(cfg: &SnapshotBenchConfig) -> Result<SnapshotBenc
         }
     }
 
-    let tmp = TempDir::new("rvisor-snapshot-bench")?;
+    let tmp = TempDir::new_in(cfg.work_dir.as_deref(), "rvisor-snapshot-bench")?;
+    let work_dir_fs = detect_mount_fs(&tmp.0);
     let rt_cfg = RuntimeBenchConfig {
         probe_bin: cfg.probe_bin.clone(),
         ..RuntimeBenchConfig::default()
     };
     let probe = prepare_probe_binary(&rt_cfg, &tmp.0)?;
+    let probe_cmd_desc = if cfg.verify_scan {
+        "probe snapshot-verify <pages>"
+    } else {
+        "probe snapshot <pages> <naps>"
+    };
     let (probe_path, workload_kind) = match &probe {
         ProbeArtifact::FullStatic {
             path,
             freestanding: true,
         } => (
             path.clone(),
-            "freestanding-static-elf (`probe snapshot <pages> <naps>`)".to_owned(),
+            format!("freestanding-static-elf (`{probe_cmd_desc}`)"),
         ),
         ProbeArtifact::FullStatic {
             path,
             freestanding: false,
         } => (
             path.clone(),
-            "static-elf-probe (`probe snapshot <pages> <naps>`)".to_owned(),
+            format!("static-elf-probe (`{probe_cmd_desc}`)"),
         ),
         ProbeArtifact::NoopOnly(_) => {
             return Err("snapshot scoreboard requires a static C compiler (`gcc`/`cc`/`clang`) to build the probe".to_owned());
@@ -659,26 +829,40 @@ pub fn run_snapshot_scoreboard(cfg: &SnapshotBenchConfig) -> Result<SnapshotBenc
         let runsc_col = match &runsc_res {
             Ok(runsc_path) => {
                 let runsc_dir = size_dir.join("runsc");
-                let res = runsc_checkpoint_restore_samples_with_timeout(
-                    runsc_path,
-                    &cfg.runsc_platform,
-                    &probe_path,
-                    pages,
-                    SNAPSHOT_NAPS,
-                    1,
-                    &runsc_dir,
-                    timeout,
-                )
-                .and_then(|v| {
-                    v.into_iter()
-                        .next()
-                        .map(|s| RunscScalingSample {
-                            checkpoint_ms: s.checkpoint_ms,
-                            checkpoint_kib: s.checkpoint_bytes / 1024,
-                            restore_ms: s.restore_ms,
-                        })
-                        .ok_or_else(|| "runsc returned no samples".to_owned())
-                });
+                let res = if cfg.verify_scan {
+                    measure_runsc_scaling_verified(
+                        runsc_path,
+                        &cfg.runsc_platform,
+                        &probe_path,
+                        pages,
+                        &runsc_dir,
+                        timeout,
+                    )
+                } else {
+                    runsc_checkpoint_restore_samples_with_timeout(
+                        runsc_path,
+                        &cfg.runsc_platform,
+                        &probe_path,
+                        pages,
+                        SNAPSHOT_NAPS,
+                        1,
+                        &runsc_dir,
+                        timeout,
+                    )
+                    .and_then(|v| {
+                        v.into_iter()
+                            .next()
+                            .map(|s| RunscScalingSample {
+                                checkpoint_ms: s.checkpoint_ms,
+                                checkpoint_kib: s.checkpoint_bytes / 1024,
+                                restore_ms: s.restore_ms,
+                                restore_verified_ms: None,
+                                scan_ms: None,
+                                pre_restore_residency: None,
+                            })
+                            .ok_or_else(|| "runsc returned no samples".to_owned())
+                    })
+                };
                 let _ = fs::remove_dir_all(&runsc_dir);
                 res
             }
@@ -688,15 +872,27 @@ pub fn run_snapshot_scoreboard(cfg: &SnapshotBenchConfig) -> Result<SnapshotBenc
         let rvisor_col = match &warden_res {
             Ok(warden_path) => {
                 let blob_dir = size_dir.join("warden-blobs");
-                let res = measure_warden_scaling_once(
-                    warden_path,
-                    &cfg.platform,
-                    &probe_path,
-                    pages,
-                    SNAPSHOT_NAPS,
-                    &blob_dir,
-                    timeout,
-                );
+                let res = if cfg.verify_scan {
+                    measure_rvisor_scaling_verified(
+                        warden_path,
+                        &cfg.platform,
+                        &probe_path,
+                        pages,
+                        &size_dir,
+                        &blob_dir,
+                        timeout,
+                    )
+                } else {
+                    measure_warden_scaling_once(
+                        warden_path,
+                        &cfg.platform,
+                        &probe_path,
+                        pages,
+                        SNAPSHOT_NAPS,
+                        &blob_dir,
+                        timeout,
+                    )
+                };
                 let _ = fs::remove_dir_all(&blob_dir);
                 res
             }
@@ -786,6 +982,8 @@ pub fn run_snapshot_scoreboard(cfg: &SnapshotBenchConfig) -> Result<SnapshotBenc
         runsc_release,
         runsc_platform: cfg.runsc_platform.clone(),
         rvisor_platform: cfg.platform.clone(),
+        verify_scan: cfg.verify_scan,
+        work_dir_fs,
         density_size_bytes: cfg.density_size,
         scaling,
         density,
@@ -825,10 +1023,883 @@ fn measure_warden_scaling_once(
     let data_bytes = parse_kv_f64(&stdout, "data_bytes=").unwrap_or(0.0) as u64;
     Ok(RvisorScalingSample {
         snapshot_ms,
-        stw_ms,
+        stw_ms: Some(stw_ms),
         restore_ms,
+        restore_verified_ms: None,
+        scan_ms: None,
         data_kib: data_bytes / 1024,
+        pre_restore_residency: None,
+        restore_read_bytes: None,
     })
+}
+
+/// Detect the filesystem type and mount point backing `path` from `/proc/self/mountinfo`.
+pub fn detect_mount_fs(path: &Path) -> String {
+    if !cfg!(target_os = "linux") {
+        return format!("{} (non-linux)", env::consts::OS);
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return "unknown (mountinfo unreadable)".to_owned();
+    };
+    parse_mountinfo_fs(&mountinfo, &canon).unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Parse `/proc/self/mountinfo` to find the longest-prefix mount for `canonical_path`.
+pub fn parse_mountinfo_fs(mountinfo: &str, canonical_path: &Path) -> Option<String> {
+    let target = canonical_path.to_str()?;
+    let mut best_len = 0usize;
+    let mut best: Option<String> = None;
+    for line in mountinfo.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let pre_fields: Vec<&str> = pre.split_whitespace().collect();
+        if pre_fields.len() < 5 {
+            continue;
+        }
+        let mount_point = pre_fields[4]
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\134", "\\");
+        let fs_type = post.split_whitespace().next()?;
+        let matches = if mount_point == "/" {
+            target.starts_with('/')
+        } else {
+            target == mount_point
+                || target
+                    .strip_prefix(&mount_point)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if matches && mount_point.len() >= best_len {
+            best_len = mount_point.len();
+            best = Some(format!("{fs_type} ({mount_point})"));
+        }
+    }
+    best
+}
+
+fn collect_regular_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("read_dir `{}` for residency: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry in `{}`: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat `{}` for residency: {e}", path.display()))?;
+        if meta.file_type().is_dir() {
+            collect_regular_files(&path, out)?;
+        } else if meta.file_type().is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Sample page-cache residency of all regular files under `dir` using `probe residency`
+/// (`mincore(2)` in 64 MiB windows, per #2097).
+pub fn sample_dir_residency(probe: &Path, dir: &Path) -> Result<CacheResidencySample, String> {
+    let mut files = Vec::new();
+    collect_regular_files(dir, &mut files)?;
+    files.sort();
+    let mut stdin_payload = String::new();
+    for f in &files {
+        let s = f
+            .to_str()
+            .ok_or_else(|| format!("non-UTF8 path in residency scan: {}", f.display()))?;
+        stdin_payload.push_str(s);
+        stdin_payload.push('\n');
+    }
+
+    let mut child = Command::new(probe)
+        .arg("residency")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn probe residency: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_payload.as_bytes())
+            .map_err(|e| format!("write paths to probe residency stdin: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("wait probe residency: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        return Err(format!(
+            "probe residency exited with {} (stdout={}, stderr={})",
+            output.status,
+            stdout.trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_residency_line(&stdout)
+}
+
+fn parse_residency_line(line: &str) -> Result<CacheResidencySample, String> {
+    let resident_pages = parse_kv_u64(line, "residency_pages=")
+        .ok_or_else(|| format!("missing residency_pages in `{}`", line.trim()))?;
+    let total_pages = parse_kv_u64(line, "total_pages=")
+        .ok_or_else(|| format!("missing total_pages in `{}`", line.trim()))?;
+    let total_bytes = parse_kv_u64(line, "total_bytes=")
+        .ok_or_else(|| format!("missing total_bytes in `{}`", line.trim()))?;
+    let files = parse_kv_u64(line, "files=")
+        .ok_or_else(|| format!("missing files in `{}`", line.trim()))? as usize;
+    let errors = parse_kv_u64(line, "errors=").unwrap_or(0);
+    if errors != 0 {
+        return Err(format!(
+            "probe residency reported {errors} errors: {}",
+            line.trim()
+        ));
+    }
+    let residency_pct = if total_pages > 0 {
+        (resident_pages as f64 / total_pages as f64) * 100.0
+    } else {
+        0.0
+    };
+    Ok(CacheResidencySample {
+        resident_pages,
+        total_pages,
+        total_bytes,
+        files,
+        residency_pct,
+    })
+}
+
+fn parse_kv_u64(text: &str, prefix: &str) -> Option<u64> {
+    for line in text.lines() {
+        for tok in line.split_whitespace() {
+            if let Some(val) = tok.strip_prefix(prefix)
+                && let Ok(parsed) = val.parse::<u64>()
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn parse_kv_str<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    for line in text.lines() {
+        for tok in line.split_whitespace() {
+            if let Some(val) = tok.strip_prefix(prefix) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn runsc_verify_oci_config(pages: usize) -> String {
+    format!(
+        concat!(
+            "{{\n",
+            "  \"ociVersion\": \"1.0.0\",\n",
+            "  \"process\": {{\n",
+            "    \"terminal\": false,\n",
+            "    \"user\": {{ \"uid\": 0, \"gid\": 0 }},\n",
+            "    \"args\": [\"/probe\", \"snapshot-verify\", \"{pages}\"],\n",
+            "    \"env\": [\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"],\n",
+            "    \"cwd\": \"/\",\n",
+            "    \"capabilities\": {{ \"bounding\": [], \"effective\": [], \"inheritable\": [], \"permitted\": [] }},\n",
+            "    \"rlimits\": [{{ \"type\": \"RLIMIT_NOFILE\", \"hard\": 1024, \"soft\": 1024 }}],\n",
+            "    \"noNewPrivileges\": true\n",
+            "  }},\n",
+            "  \"root\": {{ \"path\": \"rootfs\", \"readonly\": false }},\n",
+            "  \"hostname\": \"rvisor-bench\",\n",
+            "  \"mounts\": [\n",
+            "    {{ \"destination\": \"/proc\", \"type\": \"proc\", \"source\": \"proc\" }},\n",
+            "    {{ \"destination\": \"/dev\", \"type\": \"tmpfs\", \"source\": \"tmpfs\" }},\n",
+            "    {{ \"destination\": \"/tmp\", \"type\": \"tmpfs\", \"source\": \"tmpfs\" }}\n",
+            "  ],\n",
+            "  \"linux\": {{\n",
+            "    \"namespaces\": [\n",
+            "      {{ \"type\": \"pid\" }},\n",
+            "      {{ \"type\": \"ipc\" }},\n",
+            "      {{ \"type\": \"uts\" }},\n",
+            "      {{ \"type\": \"mount\" }}\n",
+            "    ]\n",
+            "  }}\n",
+            "}}\n"
+        ),
+        pages = pages
+    )
+}
+
+/// Measure `runsc` checkpoint, pre-restore cache residency, restore-to-ready, and
+/// restore-to-full-scan-verified using `probe snapshot-verify <pages>` inside `unshare -Urm`.
+fn measure_runsc_scaling_verified(
+    runsc_path: &Path,
+    platform: &str,
+    probe_path: &Path,
+    pages: usize,
+    dir: &Path,
+    timeout: Duration,
+) -> Result<RunscScalingSample, String> {
+    let oci_config = runsc_verify_oci_config(pages);
+    let wait_iters_ready = (timeout.as_secs().max(10) * 200).max(2500);
+    let wait_iters_verify = (timeout.as_secs().max(10) * 1000).max(10000);
+
+    let bundle_dir = dir.join("bundle");
+    let rootfs_dir = bundle_dir.join("rootfs");
+    let root_dir = dir.join("root");
+    let ckpt_dir = dir.join("ckpt");
+    let out1 = dir.join("out1.log");
+    let out2 = dir.join("out2.log");
+    let errf = dir.join("err.log");
+
+    fs::create_dir_all(&rootfs_dir).map_err(|e| format!("create rootfs dir: {e}"))?;
+    fs::create_dir_all(&root_dir).map_err(|e| format!("create root dir: {e}"))?;
+    fs::create_dir_all(&ckpt_dir).map_err(|e| format!("create ckpt dir: {e}"))?;
+    fs::copy(probe_path, rootfs_dir.join("probe"))
+        .map_err(|e| format!("copy probe into bundle: {e}"))?;
+    fs::write(bundle_dir.join("config.json"), &oci_config)
+        .map_err(|e| format!("write OCI config.json: {e}"))?;
+
+    const SCRIPT: &str = r#"
+set -eu
+RUNSC="$1"
+PLAT="$2"
+ROOT="$3"
+BUNDLE="$4"
+CKPT="$5"
+OUT1="$6"
+OUT2="$7"
+ERRF="$8"
+PROBE="$9"
+WAIT_READY="${10}"
+WAIT_VERIFY="${11}"
+C1="rvb-src"
+C2="rvb-dst"
+cleanup() {
+  "$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none delete -force "$C1" >/dev/null 2>&1 || true
+  "$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none delete -force "$C2" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none create --bundle "$BUNDLE" "$C1" >"$OUT1" 2>"$ERRF"
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none start "$C1" >>"$ERRF" 2>&1
+
+READY=0
+i=0
+while [ "$i" -lt "$WAIT_READY" ]; do
+  if grep -q "^ready " "$OUT1" 2>/dev/null; then
+    READY=1
+    break
+  fi
+  sleep 0.005
+  i=$((i + 1))
+done
+if [ "$READY" -ne 1 ]; then
+  echo "guest did not print ready within timeout" >&2
+  cat "$ERRF" >&2 || true
+  exit 1
+fi
+READY_LINE=$(grep "^ready " "$OUT1" | head -n 1)
+
+T0=$(date +%s%N)
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none checkpoint --image-path="$CKPT" "$C1" >>"$ERRF" 2>&1
+T1=$(date +%s%N)
+
+CKPT_BYTES=0
+for f in "$CKPT"/*; do
+  if [ -f "$f" ]; then
+    SZ=$(wc -c < "$f")
+    CKPT_BYTES=$((CKPT_BYTES + SZ))
+  fi
+done
+
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none delete -force "$C1" >>"$ERRF" 2>&1
+
+RES_LINE=$(find "$CKPT" -type f | sort | "$PROBE" residency)
+
+T2=$(date +%s%N)
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none restore --bundle "$BUNDLE" --image-path="$CKPT" --background=true --detach "$C2" >"$OUT2" 2>>"$ERRF"
+T3=$(date +%s%N)
+
+"$RUNSC" --root="$ROOT" --platform="$PLAT" --ignore-cgroups --network=none kill "$C2" USR1 >>"$ERRF" 2>&1
+
+VERIFIED=0
+i=0
+while [ "$i" -lt "$WAIT_VERIFY" ]; do
+  if tr -d '\0' < "$OUT2" 2>/dev/null | grep -q "^verified "; then
+    T4=$(date +%s%N)
+    VERIFIED=1
+    break
+  fi
+  sleep 0.001
+  i=$((i + 1))
+done
+if [ "$VERIFIED" -ne 1 ]; then
+  echo "restored guest did not print verified within timeout" >&2
+  tr -d '\0' < "$OUT2" >&2 || true
+  cat "$ERRF" >&2 || true
+  exit 1
+fi
+VER_LINE=$(tr -d '\0' < "$OUT2" | grep "^verified " | head -n 1)
+
+CKPT_NS=$((T1 - T0))
+REST_NS=$((T3 - T2))
+REST_VER_NS=$((T4 - T2))
+echo "ckpt_ns=$CKPT_NS restore_ns=$REST_NS restore_verified_ns=$REST_VER_NS ckpt_bytes=$CKPT_BYTES"
+echo "$READY_LINE"
+echo "$VER_LINE"
+echo "$RES_LINE"
+"#;
+
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-Urm", "--", "sh", "-c", SCRIPT, "_"])
+        .arg(runsc_path)
+        .arg(platform)
+        .arg(&root_dir)
+        .arg(&bundle_dir)
+        .arg(&ckpt_dir)
+        .arg(&out1)
+        .arg(&out2)
+        .arg(&errf)
+        .arg(probe_path)
+        .arg(wait_iters_ready.to_string())
+        .arg(wait_iters_verify.to_string());
+
+    let (stdout, _) = run_cmd_capture(cmd, timeout).map_err(|err| {
+        let err_detail = fs::read_to_string(&errf)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let full = match err_detail {
+            Some(d) => format!("{err}; {d}"),
+            None => err,
+        };
+        let short = full.lines().next().unwrap_or(&full);
+        format!("unshare -Urm OCI verified checkpoint unavailable: {short}")
+    })?;
+
+    let ckpt_ns = parse_kv_f64(&stdout, "ckpt_ns=")
+        .ok_or_else(|| format!("missing ckpt_ns in runsc output: {}", stdout.trim()))?;
+    let rest_ns = parse_kv_f64(&stdout, "restore_ns=")
+        .ok_or_else(|| format!("missing restore_ns in runsc output: {}", stdout.trim()))?;
+    let rest_ver_ns = parse_kv_f64(&stdout, "restore_verified_ns=").ok_or_else(|| {
+        format!(
+            "missing restore_verified_ns in runsc output: {}",
+            stdout.trim()
+        )
+    })?;
+    let ckpt_bytes = parse_kv_u64(&stdout, "ckpt_bytes=").unwrap_or(0);
+
+    let expected = parse_kv_str(&stdout, "expected=").ok_or_else(|| {
+        format!(
+            "missing expected checksum in runsc output: {}",
+            stdout.trim()
+        )
+    })?;
+    let verified_line = stdout
+        .lines()
+        .find(|l| l.starts_with("verified "))
+        .ok_or_else(|| format!("missing verified line in runsc output: {}", stdout.trim()))?;
+    let got_pages = parse_kv_u64(verified_line, "pages=").unwrap_or(0) as usize;
+    let mismatches = parse_kv_u64(verified_line, "mismatches=").unwrap_or(u64::MAX);
+    let checksum = parse_kv_str(verified_line, "checksum=").unwrap_or("");
+    let scan_ns = parse_kv_f64(verified_line, "scan_ns=")
+        .ok_or_else(|| format!("missing scan_ns in `{verified_line}`"))?;
+    if got_pages != pages || mismatches != 0 || checksum != expected {
+        return Err(format!(
+            "runsc full-scan verification mismatch: pages={got_pages} (want {pages}), mismatches={mismatches}, checksum={checksum} (want {expected})"
+        ));
+    }
+
+    let res_line = stdout
+        .lines()
+        .find(|l| l.starts_with("residency_pages="))
+        .ok_or_else(|| format!("missing residency line in runsc output: {}", stdout.trim()))?;
+    let residency = parse_residency_line(res_line)?;
+
+    Ok(RunscScalingSample {
+        checkpoint_ms: ckpt_ns / 1_000_000.0,
+        checkpoint_kib: ckpt_bytes / 1024,
+        restore_ms: rest_ns / 1_000_000.0,
+        restore_verified_ms: Some(rest_ver_ns / 1_000_000.0),
+        scan_ms: Some(scan_ns / 1_000_000.0),
+        pre_restore_residency: Some(residency),
+    })
+}
+
+fn read_proc_io_read_bytes(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("read_bytes:") {
+            return rest.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+struct CpuControlWardenSession {
+    child: ChildGuard,
+    conn: std::os::unix::net::UnixStream,
+    stdin: Option<std::process::ChildStdin>,
+    stdout_rx: Receiver<String>,
+    stderr_lines: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl CpuControlWardenSession {
+    fn spawn(
+        warden: &Path,
+        platform: &str,
+        control_sock: &Path,
+        blob_dir: &Path,
+        exit_journal: &Path,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(warden);
+        if platform == "auto" {
+            cmd.env_remove("RVISOR_PLATFORM");
+        } else {
+            cmd.env("RVISOR_PLATFORM", platform);
+        }
+        cmd.args([
+            "--control-socket",
+            control_sock.to_str().ok_or("non-UTF8 control_sock")?,
+            "--blob-dir",
+            blob_dir.to_str().ok_or("non-UTF8 blob_dir")?,
+            "--exit-journal",
+            exit_journal.to_str().ok_or("non-UTF8 exit_journal")?,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn `{}`: {e}", warden.display()))?;
+        let mut guard = ChildGuard::new(child);
+        let stdin = guard.inner_mut().stdin.take();
+        let stdout = guard
+            .inner_mut()
+            .stdout
+            .take()
+            .ok_or("missing warden stdout")?;
+        let stderr = guard
+            .inner_mut()
+            .stderr
+            .take()
+            .ok_or("missing warden stderr")?;
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let stderr_lines = Arc::new(Mutex::new(Vec::new()));
+        let stderr_clone = Arc::clone(&stderr_lines);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut g) = stderr_clone.lock()
+                    && g.len() < 128
+                {
+                    g.push(line);
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let conn = loop {
+            match std::os::unix::net::UnixStream::connect(control_sock) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => {
+                    if let Ok(Some(st)) = guard.inner_mut().try_wait() {
+                        guard.mark_reaped();
+                        let err_tail = stderr_lines
+                            .lock()
+                            .map(|g| g.join(" | "))
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "rvisor-warden exited before control socket ready ({st}): {err_tail}"
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "connect to control socket `{}` failed: {e}",
+                        control_sock.display()
+                    ));
+                }
+            }
+        };
+        let _ = conn.set_read_timeout(Some(timeout));
+        let _ = conn.set_write_timeout(Some(timeout));
+
+        let mut session = Self {
+            child: guard,
+            conn,
+            stdin,
+            stdout_rx: rx,
+            stderr_lines,
+        };
+        session.send(
+            &WardenControlMessage::Hello {
+                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
+            },
+            0,
+        )?;
+        match session.recv()? {
+            WardenControlMessage::HelloAck { .. } => Ok(session),
+            other => Err(format!("control Hello expected HelloAck, got {other:?}")),
+        }
+    }
+
+    fn pid(&mut self) -> u32 {
+        self.child.inner_mut().id()
+    }
+
+    fn stderr_summary(&self) -> String {
+        self.stderr_lines
+            .lock()
+            .map(|g| g.join(" | "))
+            .unwrap_or_default()
+    }
+
+    fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
+        let frame = msg
+            .encode_frame_with_version(PROTOCOL_VERSION, seq)
+            .map_err(|e| format!("encode control frame: {e}"))?;
+        self.conn
+            .write_all(&frame)
+            .map_err(|e| format!("write control frame: {e}"))
+    }
+
+    fn recv(&mut self) -> Result<WardenControlMessage, String> {
+        let mut hdr = [0u8; FrameHeader::WIRE_LEN];
+        self.conn.read_exact(&mut hdr).map_err(|e| {
+            format!(
+                "read control header failed: {e} (stderr: {})",
+                self.stderr_summary()
+            )
+        })?;
+        let len = FrameHeader::decode(&hdr)
+            .map_err(|e| format!("decode control header: {e}"))?
+            .payload_len as usize;
+        if len > 16 * 1024 * 1024 {
+            return Err(format!("control frame payload too large: {len} bytes"));
+        }
+        let mut full = hdr.to_vec();
+        full.resize(FrameHeader::WIRE_LEN + len, 0);
+        self.conn
+            .read_exact(&mut full[FrameHeader::WIRE_LEN..])
+            .map_err(|e| {
+                format!(
+                    "read control payload failed: {e} (stderr: {})",
+                    self.stderr_summary()
+                )
+            })?;
+        WardenControlMessage::decode_frame(&full)
+            .map(|(_, message)| message)
+            .map_err(|e| format!("decode control message: {e}"))
+    }
+
+    fn wait_stdout_line<F>(&self, pred: F, timeout: Duration) -> Result<String, String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!(
+                    "timed out waiting for warden stdout line; saw={seen:?}; stderr={}",
+                    self.stderr_summary()
+                ));
+            }
+            match self.stdout_rx.recv_timeout(rem) {
+                Ok(line) => {
+                    if pred(&line) {
+                        return Ok(line);
+                    }
+                    seen.push(line);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "timed out waiting for warden stdout line; saw={seen:?}; stderr={}",
+                        self.stderr_summary()
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "warden stdout closed before expected line; saw={seen:?}; stderr={}",
+                        self.stderr_summary()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn write_stdin_line(&mut self) -> Result<(), String> {
+        let Some(ref mut stdin) = self.stdin else {
+            return Err("warden stdin unavailable".to_owned());
+        };
+        stdin
+            .write_all(b"\n")
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("write trigger to warden stdin: {e}"))
+    }
+
+    fn wait_exited(&mut self) -> Result<ExitRecord, String> {
+        loop {
+            match self.recv()? {
+                WardenControlMessage::Exited(rec) => return Ok(rec),
+                WardenControlMessage::GuestReady => continue,
+                WardenControlMessage::Error { code, message } => {
+                    return Err(format!(
+                        "warden error ({code}) waiting for Exited: {message} (stderr: {})",
+                        self.stderr_summary()
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected control message while waiting for Exited: {other:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match self.child.inner_mut().try_wait() {
+                Ok(Some(_)) => {
+                    self.child.mark_reaped();
+                    return Ok(());
+                }
+                Err(e) => return Err(format!("wait warden exit: {e}")),
+                Ok(None) => {}
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill_and_wait_for(Duration::from_secs(5));
+                return Err("warden did not exit within 30s".to_owned());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Measure `rvisor-warden` stop-snapshot, pre-restore cache residency, lazy restore-to-ready,
+/// and restore-to-full-scan-verified via the warden control socket (`StartColdBoot` ->
+/// `Snapshot(Stop)` -> `StartFromManifest(Resume)` -> stdin wake -> `verified`).
+#[cfg(unix)]
+fn measure_rvisor_scaling_verified(
+    warden_bin: &Path,
+    platform: &str,
+    probe: &Path,
+    pages: usize,
+    work_dir: &Path,
+    blob_dir: &Path,
+    timeout: Duration,
+) -> Result<RvisorScalingSample, String> {
+    fs::create_dir_all(blob_dir).map_err(|e| format!("create blob dir: {e}"))?;
+    let store = LocalDirStore::open(blob_dir).map_err(|e| format!("open blob store: {e}"))?;
+    let elf = fs::read(probe).map_err(|e| format!("read probe ELF: {e}"))?;
+    let (image, _) = store
+        .put_data(&elf)
+        .map_err(|e| format!("store probe ELF: {e}"))?;
+    let spec = ColdBootSpec {
+        image,
+        argv: vec![
+            "probe".to_owned(),
+            "snapshot-verify".to_owned(),
+            pages.to_string(),
+        ],
+        env: Vec::new(),
+        tty: false,
+        options: Default::default(),
+    };
+    let (spec_blob, _) = store
+        .put_cold_boot_spec(&spec)
+        .map_err(|e| format!("store ColdBootSpec: {e}"))?;
+
+    let lease_ms = u64::try_from(timeout.as_millis())
+        .unwrap_or(900_000)
+        .max(120_000);
+    let job_id = JobId::new(1, pages as u64 + 1);
+
+    let sock1 = work_dir.join("warden-src.sock");
+    let journal1 = work_dir.join("warden-src.journal");
+    let sock2 = work_dir.join("warden-dst.sock");
+    let journal2 = work_dir.join("warden-dst.journal");
+
+    let (manifest_id, snapshot_ms, bytes_written, expected_checksum) = {
+        let mut s1 = CpuControlWardenSession::spawn(
+            warden_bin, platform, &sock1, blob_dir, &journal1, timeout,
+        )?;
+        s1.send(
+            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+                spec_blob,
+                lease_deadline_ms: lease_ms,
+            }),
+            1,
+        )?;
+        match s1.recv()? {
+            WardenControlMessage::Ready => {}
+            other => {
+                return Err(format!(
+                    "source StartColdBoot expected Ready, got {other:?} (stderr: {})",
+                    s1.stderr_summary()
+                ));
+            }
+        }
+        let ready_line = s1.wait_stdout_line(|l| l.starts_with("ready "), timeout)?;
+        let expected = parse_kv_str(&ready_line, "expected=")
+            .ok_or_else(|| format!("missing expected checksum in `{ready_line}`"))?
+            .to_owned();
+
+        let t_snap = Instant::now();
+        s1.send(
+            &WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch: PlacementEpoch(1),
+                mode: SnapshotMode::Stop,
+                parts: ProtoParts::FS_AND_MEMORY,
+            }),
+            2,
+        )?;
+        let committed = match s1.recv()? {
+            WardenControlMessage::SnapshotCommitted(c) => c,
+            WardenControlMessage::Error { code, message } => {
+                return Err(format!(
+                    "Stop snapshot failed ({code}): {message} (stderr: {})",
+                    s1.stderr_summary()
+                ));
+            }
+            other => return Err(format!("unexpected Stop snapshot reply: {other:?}")),
+        };
+        let snapshot_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
+
+        s1.send(
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+            3,
+        )?;
+        let exit1 = s1.wait_exited()?;
+        if exit1.reason != ExitReason::Moved {
+            return Err(format!(
+                "source warden after Stop snapshot expected Moved, got {:?}",
+                exit1.reason
+            ));
+        }
+        s1.finish()?;
+        (
+            committed.manifest,
+            snapshot_ms,
+            committed.bytes_written,
+            expected,
+        )
+    };
+
+    // Sample page-cache residency of the blob store immediately before restore (#2097).
+    let residency = sample_dir_residency(probe, blob_dir)?;
+
+    let mut s2 =
+        CpuControlWardenSession::spawn(warden_bin, platform, &sock2, blob_dir, &journal2, timeout)?;
+    let io_before = read_proc_io_read_bytes(s2.pid());
+
+    let t_restore = Instant::now();
+    s2.send(
+        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id,
+            worker_id: 2,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(2),
+            manifest: manifest_id,
+            spec_blob: BlobId::ZERO,
+            mode: SpawnMode::Resume,
+            lease_deadline_ms: lease_ms,
+        }),
+        1,
+    )?;
+    match s2.recv()? {
+        WardenControlMessage::Ready => {}
+        WardenControlMessage::Error { code, message } => {
+            return Err(format!(
+                "StartFromManifest restore failed ({code}): {message} (stderr: {})",
+                s2.stderr_summary()
+            ));
+        }
+        other => {
+            return Err(format!(
+                "StartFromManifest expected Ready, got {other:?} (stderr: {})",
+                s2.stderr_summary()
+            ));
+        }
+    }
+    let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+
+    s2.write_stdin_line()?;
+    let verified_line = s2.wait_stdout_line(|l| l.starts_with("verified "), timeout)?;
+    let restore_verified_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
+    let io_after = read_proc_io_read_bytes(s2.pid());
+    let restore_read_bytes = match (io_before, io_after) {
+        (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+        _ => None,
+    };
+
+    let got_pages = parse_kv_u64(&verified_line, "pages=").unwrap_or(0) as usize;
+    let mismatches = parse_kv_u64(&verified_line, "mismatches=").unwrap_or(u64::MAX);
+    let checksum = parse_kv_str(&verified_line, "checksum=").unwrap_or("");
+    let scan_ns = parse_kv_f64(&verified_line, "scan_ns=")
+        .ok_or_else(|| format!("missing scan_ns in `{verified_line}`"))?;
+    if got_pages != pages || mismatches != 0 || checksum != expected_checksum {
+        return Err(format!(
+            "rvisor full-scan verification mismatch: pages={got_pages} (want {pages}), mismatches={mismatches}, checksum={checksum} (want {expected_checksum})"
+        ));
+    }
+
+    let exit2 = s2.wait_exited()?;
+    if exit2.reason != ExitReason::Exited || exit2.exit_code != 0 {
+        return Err(format!(
+            "restored warden expected Exited(0), got {:?} ({})",
+            exit2.reason, exit2.exit_code
+        ));
+    }
+    s2.finish()?;
+
+    let _ = fs::remove_file(&sock1);
+    let _ = fs::remove_file(&journal1);
+    let _ = fs::remove_file(&sock2);
+    let _ = fs::remove_file(&journal2);
+
+    Ok(RvisorScalingSample {
+        snapshot_ms,
+        stw_ms: None,
+        restore_ms,
+        restore_verified_ms: Some(restore_verified_ms),
+        scan_ms: Some(scan_ns / 1_000_000.0),
+        data_kib: bytes_written / 1024,
+        pre_restore_residency: Some(residency),
+        restore_read_bytes,
+    })
+}
+
+#[cfg(not(unix))]
+fn measure_rvisor_scaling_verified(
+    _warden_bin: &Path,
+    _platform: &str,
+    _probe: &Path,
+    _pages: usize,
+    _work_dir: &Path,
+    _blob_dir: &Path,
+    _timeout: Duration,
+) -> Result<RvisorScalingSample, String> {
+    Err("rvisor verified snapshot scaling requires Unix".to_owned())
 }
 
 /// Spawn `n` concurrent native `probe snapshot <pages> <naps>` processes, wait for all
@@ -1891,11 +2962,13 @@ fn splitmix64(mut x: u64) -> u64 {
 struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(prefix: &str) -> Result<Self, String> {
+    fn new_in(base: Option<&Path>, prefix: &str) -> Result<Self, String> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let root = base.map_or_else(env::temp_dir, Path::to_path_buf);
+        let dir = root.join(format!("{prefix}-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("create temp dir `{}`: {e}", dir.display()))?;
         Ok(Self(dir))
     }
 }
@@ -2015,5 +3088,88 @@ mod tests {
         assert!(parse_byte_size("-4m").is_err());
         assert!(parse_byte_size("99999999999999999999g").is_err());
         assert!(parse_byte_size("4tb").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_residency_and_snapshot_verify_work_natively() {
+        let tmp = TempDir::new_in(None, "rvisor-probe-res-ver").expect("temp dir");
+        let probe =
+            prepare_probe_binary(&RuntimeBenchConfig::default(), &tmp.0).expect("compile probe");
+        let ProbeArtifact::FullStatic {
+            path: probe_path, ..
+        } = probe
+        else {
+            panic!("expected FullStatic probe on Linux");
+        };
+
+        // 1. Test `probe residency` via sample_dir_residency on a freshly written 64 KiB file.
+        let data_dir = tmp.0.join("res-data");
+        fs::create_dir_all(&data_dir).expect("mkdir");
+        fs::write(data_dir.join("a.bin"), vec![0xABu8; 65_536]).expect("write a.bin");
+        let res = sample_dir_residency(&probe_path, &data_dir).expect("sample_dir_residency");
+        assert_eq!(res.files, 1);
+        assert_eq!(res.total_bytes, 65_536);
+        assert_eq!(res.total_pages, 16);
+        assert!(
+            res.resident_pages > 0 && res.resident_pages <= 16,
+            "unexpected residency: {res:?}"
+        );
+
+        // 2. Test `probe snapshot-verify 64` woken via stdin newline.
+        let mut child = Command::new(&probe_path)
+            .args(["snapshot-verify", "64"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn probe snapshot-verify");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(b"\n").expect("write trigger");
+        drop(stdin);
+        let out = child.wait_with_output().expect("wait probe");
+        assert!(
+            out.status.success(),
+            "probe snapshot-verify failed: status={:?} stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("ready pages=64 expected="),
+            "stdout={stdout}"
+        );
+        assert!(
+            stdout.contains("verified pages=64 mismatches=0 checksum="),
+            "stdout={stdout}"
+        );
+
+        // 3. Test `probe snapshot-verify 64` woken via SIGUSR1 with stdin=/dev/null.
+        let mut child2 = Command::new(&probe_path)
+            .args(["snapshot-verify", "64"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn probe snapshot-verify usr1");
+        let pid2 = child2.id();
+        let stdout2 = child2.stdout.take().expect("stdout2");
+        let mut reader = BufReader::new(stdout2);
+        let mut ready_line = String::new();
+        reader.read_line(&mut ready_line).expect("read ready");
+        assert!(
+            ready_line.starts_with("ready pages=64 expected="),
+            "ready_line={ready_line:?}"
+        );
+        signal(pid2, "-USR1");
+        let mut ver_line = String::new();
+        reader.read_line(&mut ver_line).expect("read verified");
+        let status2 = child2.wait().expect("wait child2");
+        assert!(status2.success(), "child2 status={status2:?}");
+        assert!(
+            ver_line.starts_with("verified pages=64 mismatches=0 checksum="),
+            "ver_line={ver_line:?}"
+        );
     }
 }

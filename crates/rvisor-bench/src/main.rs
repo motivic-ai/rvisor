@@ -140,6 +140,8 @@ fn print_snapshot_usage() {
          \x20 --clones <csv>            Comma-separated concurrent clone counts for density (default: 1,4,8)\n\
          \x20 --density-size <size>     Dirty memory size per clone for density (default: 16m)\n\
          \x20 --skip-density            Skip Part B (multi-clone density)\n\
+         \x20 --verify-scan             Run full-scan verified restore (ready + full-scan + mincore residency)\n\
+         \x20 --work-dir <dir>          Base directory for temporary checkpoints/blobs (default: system temp; e.g. /dev/shm for tmpfs)\n\
          \x20 --platform <name>         RVISOR_PLATFORM for rvisor wardens (default: systrap on x86-64, auto on arm64)\n\
          \x20 --runsc-bin <path>        Path to runsc binary (auto-detected from PATH)\n\
          \x20 --runsc-platform <name>   runsc --platform value (default: systrap)\n\
@@ -541,6 +543,10 @@ fn cmd_snapshot(args: &[String]) {
                 });
             }
             "--skip-density" => cfg.skip_density = true,
+            "--verify-scan" => cfg.verify_scan = true,
+            "--work-dir" => {
+                cfg.work_dir = Some(PathBuf::from(next_arg(args, &mut i, "--work-dir")));
+            }
             "--platform" => cfg.platform = next_arg(args, &mut i, "--platform").to_owned(),
             "--runsc-bin" => {
                 cfg.runsc_bin = Some(PathBuf::from(next_arg(args, &mut i, "--runsc-bin")));
