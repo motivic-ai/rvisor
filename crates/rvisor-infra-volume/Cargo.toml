@@ -37,3 +37,23 @@ harness = false
 [[bench]]
 name = "volume_saturation"
 harness = false
+
+[[bench]]
+name = "lease_eval_bench"
+harness = false
+
+[[bench]]
+name = "volume_workload_bench"
+harness = false
+
+[[bench]]
+name = "nvme_durability_bench"
+harness = false
+
+[[bench]]
+name = "raft_failover_bench"
+harness = false
+
+[[bench]]
+name = "live_move_bench"
+harness = false

@@ -6,11 +6,10 @@
 //!
 //! Run in release mode for authoritative numbers:
 //! ```sh
-//! cargo test --release -p rvisor-infra-volume --test lease_eval_bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-infra-volume --bench lease_eval_bench
 //! ```
 //!
-//! Under `cfg!(debug_assertions)`, iteration counts scale down so `cargo xtask test rvisor-infra-volume`
-//! (`--include-ignored`) verifies every path in < 1 second without bitrot.
+//! Under `cfg!(debug_assertions)`, iteration counts scale down for fast smoke execution.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -775,8 +774,6 @@ fn volume_lease_config() -> LeaseConfig {
 //      1,000 inodes x 100 rounds = 100,000 cycles (3 trials)
 // ===========================================================================
 
-#[test]
-#[ignore = "bench: run via cargo test --release -p rvisor-infra-volume --test lease_eval_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_w1_uncontended_file_lease_lifecycle() {
     let trials = scale(3, 1);
     let n_inodes = scale(1_000, 50);
@@ -1007,8 +1004,6 @@ fn bench_w1_uncontended_file_lease_lifecycle() {
 // W2 — Hot write-path lease check (1,000,000 active-lease validations)
 // ===========================================================================
 
-#[test]
-#[ignore = "bench: run via cargo test --release -p rvisor-infra-volume --test lease_eval_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_w2_hot_write_path_lease_check() {
     let trials = scale(3, 1);
     let checks = scale(1_000_000, 5_000);
@@ -1187,8 +1182,6 @@ fn bench_w2_hot_write_path_lease_check() {
 //      pause 20 jobs; leader change; 100 no-op ticks; 3-wave expiry sweep
 // ===========================================================================
 
-#[test]
-#[ignore = "bench: run via cargo test --release -p rvisor-infra-volume --test lease_eval_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_w3_contended_recall_progress_pause_leader_tick() {
     let trials = scale(3, 1);
     let n_leases = scale(10_000, 500);
@@ -1545,8 +1538,6 @@ fn bench_w3_contended_recall_progress_pause_leader_tick() {
 // W4 — Directory lease + nested dir conflicts + snapshot quiesce + WAL/snapshot
 // ===========================================================================
 
-#[test]
-#[ignore = "bench: run via cargo test --release -p rvisor-infra-volume --test lease_eval_bench -- --ignored --nocapture --test-threads=1"]
 fn bench_w4_dir_lease_quiesce_and_wal_codec() {
     let trials = scale(3, 1);
     let n_dirs = scale(100, 10);
@@ -1869,4 +1860,11 @@ fn bench_w4_dir_lease_quiesce_and_wal_codec() {
         lse_snap_bytes as f64 / 1024.0,
         nat_snap_bytes as f64 / 1024.0,
     );
+}
+
+fn main() {
+    bench_w1_uncontended_file_lease_lifecycle();
+    bench_w2_hot_write_path_lease_check();
+    bench_w3_contended_recall_progress_pause_leader_tick();
+    bench_w4_dir_lease_quiesce_and_wal_codec();
 }
