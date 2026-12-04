@@ -16,21 +16,23 @@
 //!   authorizing `SvidRoleKind::Log` servers in the configured trust domain, region, and exact
 //!   data shard — default `"data"`).
 
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rvisor_blob::{BlobId, hash_data};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use rvisor_infra_log::LogMtlsConnector;
+use rvisor_infra_svid::pem::{
+    LoadedSvidPem, PemReloadOutcome, PemSvidError, PemSvidReloader, SvidPemPaths,
+};
+#[cfg(unix)]
+use rvisor_infra_svid::pem::{PemSvidReloadHandle, spawn_sighup_reloader_with_hook};
 use rvisor_infra_svid::{
-    Ed25519KeyMaterial, LeafSvid, ParsedCert, PeerPolicy, RotatingSvidStore, SvidId, SvidRole,
-    SvidRoleKind, SvidRotationWorker, SvidServerCertVerifier, TrustBundle, TrustBundleStore,
-    build_mtls_client_config, build_mtls_server_config, extract_peer_svid, now_unix_secs,
+    PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, SvidRotationWorker,
+    SvidServerCertVerifier, TrustBundleStore, build_mtls_client_config, build_mtls_server_config,
+    extract_peer_svid,
 };
 
 use crate::error::RegistryError;
@@ -63,12 +65,6 @@ pub const DEFAULT_REGISTRY_CLIENT_ROLES: &[SvidRoleKind] = &[
     SvidRoleKind::Autoscaler,
 ];
 
-#[derive(Debug, Default)]
-struct PemReloadState {
-    last_fp: Option<[BlobId; 3]>,
-    last_err: Option<String>,
-}
-
 /// Loaded, verified X.509-SVID identity material ready to wire into `rvisor-infra-registry`
 /// mTLS 1.3 servers and clients.
 #[derive(Clone)]
@@ -79,47 +75,25 @@ pub struct RegistrySvidPemMaterial {
     pub resolver: Arc<RotatingSvidStore>,
     /// Verified trust-anchor bundle store for peer certificate verification.
     pub trust_bundle: TrustBundleStore,
-    reload_state: Arc<Mutex<PemReloadState>>,
+    loaded: LoadedSvidPem,
+    reloader: PemSvidReloader,
 }
 
 /// Background Unix `SIGHUP` handler that immediately reloads on-disk X.509-SVID PEM
 /// credentials without restarting listeners or connectors.
 ///
-/// Dropping this handle closes the signal iterator and joins the background thread cleanly.
+/// Dropping this handle unregisters the signal handler and joins the background thread cleanly.
 #[cfg(unix)]
+#[derive(Debug)]
 pub struct SvidSighupReloader {
-    signal_handle: signal_hook::iterator::Handle,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl std::fmt::Debug for SvidSighupReloader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SvidSighupReloader")
-            .field("running", &self.thread.is_some())
-            .finish()
-    }
+    handle: PemSvidReloadHandle,
 }
 
 #[cfg(unix)]
 impl SvidSighupReloader {
     /// Stop the background `SIGHUP` listener and join its thread.
-    pub fn stop(mut self) {
-        self.shutdown();
-    }
-
-    fn shutdown(&mut self) {
-        self.signal_handle.close();
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for SvidSighupReloader {
-    fn drop(&mut self) {
-        self.shutdown();
+    pub fn stop(self) {
+        self.handle.stop();
     }
 }
 
@@ -131,137 +105,50 @@ impl std::fmt::Debug for RegistrySvidPemMaterial {
     }
 }
 
-fn read_pem_file_bytes(path: &Path, label: &str) -> Result<Vec<u8>, RegistryError> {
-    fs::read(path).map_err(|e| {
-        RegistryError::InvalidInput(format!("failed to read {label} {}: {e}", path.display()))
+fn map_pem_error(err: PemSvidError) -> RegistryError {
+    match err {
+        PemSvidError::ChainVerificationFailed(msg) => RegistryError::InvalidInput(format!(
+            "SVID leaf certificate failed trust-bundle verification: {msg}"
+        )),
+        other => RegistryError::InvalidInput(other.to_string()),
+    }
+}
+
+fn build_identity_reloader(
+    paths: SvidPemPaths,
+    loaded: &LoadedSvidPem,
+    expected_svid_id: SvidId,
+) -> PemSvidReloader {
+    PemSvidReloader::from_loaded(paths, loaded).with_validator(move |leaf, _bundle| {
+        if leaf.svid_id != expected_svid_id {
+            return Err(format!(
+                "reloaded leaf SPIFFE ID `{}` does not match startup identity `{}`",
+                leaf.svid_id, expected_svid_id
+            ));
+        }
+        Ok(())
     })
 }
 
-fn parse_svid_pem_bytes(
-    cert_pem: &[u8],
-    cert_chain_path: &Path,
-    key_pem: &[u8],
-    private_key_path: &Path,
-    bundle_pem: &[u8],
-    trust_bundle_path: &Path,
-    trust_domain: &str,
-) -> Result<(LeafSvid, TrustBundle), RegistryError> {
-    if trust_domain.is_empty() {
-        return Err(RegistryError::InvalidInput(
-            "mTLS trust_domain must be non-empty".into(),
-        ));
-    }
-
-    let cert_chain_der: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            RegistryError::InvalidInput(format!(
-                "invalid PEM certificate in {}: {e}",
-                cert_chain_path.display()
-            ))
-        })?;
-    if cert_chain_der.is_empty() {
-        return Err(RegistryError::InvalidInput(format!(
-            "SVID cert chain {} contains no certificates",
-            cert_chain_path.display()
-        )));
-    }
-
-    let key_der = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
-        RegistryError::InvalidInput(format!(
-            "invalid PEM private key in {}: {e}",
-            private_key_path.display()
-        ))
-    })?;
-    let pkcs8_der: PrivatePkcs8KeyDer<'static> = match key_der {
-        PrivateKeyDer::Pkcs8(k) => k,
-        _ => {
-            return Err(RegistryError::InvalidInput(format!(
-                "SVID private key {} must be PKCS#8-encoded",
-                private_key_path.display()
-            )));
-        }
-    };
-    let private_key_pkcs8_der = pkcs8_der.secret_pkcs8_der().to_vec();
-    let key_mat =
-        Ed25519KeyMaterial::from_pkcs8_der(private_key_pkcs8_der.clone()).map_err(|e| {
-            RegistryError::InvalidInput(format!(
-                "SVID private key {} is not a valid Ed25519 PKCS#8 key: {e}",
-                private_key_path.display()
-            ))
-        })?;
-
-    let anchor_ders: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(bundle_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            RegistryError::InvalidInput(format!(
-                "invalid PEM anchor in {}: {e}",
-                trust_bundle_path.display()
-            ))
-        })?;
-    if anchor_ders.is_empty() {
-        return Err(RegistryError::InvalidInput(format!(
-            "SVID trust bundle {} contains no certificates",
-            trust_bundle_path.display()
-        )));
-    }
-
-    let leaf_parsed = ParsedCert::from_der(cert_chain_der[0].as_ref()).map_err(|e| {
-        RegistryError::InvalidInput(format!(
-            "failed to parse leaf X.509-SVID certificate in {}: {e}",
-            cert_chain_path.display()
-        ))
-    })?;
-    if key_mat.public_key() != &leaf_parsed.public_key {
-        return Err(RegistryError::InvalidInput(format!(
-            "SVID private key {} does not match leaf certificate public key in {}",
-            private_key_path.display(),
-            cert_chain_path.display()
-        )));
-    }
-    let svid_id = leaf_parsed.spiffe_id().map_err(|e| {
-        RegistryError::InvalidInput(format!(
-            "leaf certificate in {} lacks a valid SPIFFE URI SAN: {e}",
-            cert_chain_path.display()
-        ))
-    })?;
-    if svid_id.trust_domain != trust_domain {
-        return Err(RegistryError::InvalidInput(format!(
-            "leaf SVID trust domain {:?} does not match configured trust domain {trust_domain:?}",
-            svid_id.trust_domain
-        )));
-    }
-
-    let bundle = TrustBundle::from_der_anchors(trust_domain, &anchor_ders).map_err(|e| {
-        RegistryError::InvalidInput(format!(
-            "failed to construct SVID trust bundle from {}: {e}",
-            trust_bundle_path.display()
-        ))
-    })?;
-    let intermediates: Vec<&[u8]> = cert_chain_der[1..].iter().map(|c| c.as_ref()).collect();
-    bundle
-        .verify_leaf_chain(cert_chain_der[0].as_ref(), &intermediates, now_unix_secs())
-        .map_err(|e| {
-            RegistryError::InvalidInput(format!(
-                "SVID leaf certificate {} failed trust-bundle verification: {e}",
-                cert_chain_path.display()
-            ))
-        })?;
-
-    let leaf = LeafSvid {
-        svid_id,
-        cert_chain_der,
-        private_key_pkcs8_der,
-        not_before_unix_secs: leaf_parsed.not_before_unix_secs,
-        not_after_unix_secs: leaf_parsed.not_after_unix_secs,
-    };
-    let _ = leaf.to_certified_key().map_err(|e| {
-        RegistryError::InvalidInput(format!("failed to construct TLS CertifiedKey: {e}"))
-    })?;
-    Ok((leaf, bundle))
-}
-
 impl RegistrySvidPemMaterial {
+    fn reloader_for(
+        &self,
+        cert_chain_path: PathBuf,
+        private_key_path: PathBuf,
+        trust_bundle_path: PathBuf,
+    ) -> PemSvidReloader {
+        let paths = SvidPemPaths::new(
+            cert_chain_path,
+            private_key_path,
+            trust_bundle_path,
+            self.svid_id.trust_domain.clone(),
+        );
+        if self.reloader.paths() == &paths {
+            return self.reloader.clone();
+        }
+        build_identity_reloader(paths, &self.loaded, self.svid_id.clone())
+    }
+
     /// Re-read and validate the PEM certificate chain, private key, and trust bundle from disk,
     /// atomically swapping [`Self::trust_bundle`] and [`Self::resolver`] without restarting any
     /// listeners or connectors.
@@ -274,37 +161,12 @@ impl RegistrySvidPemMaterial {
         private_key_path: &Path,
         trust_bundle_path: &Path,
     ) -> Result<(), RegistryError> {
-        let mut state = self.reload_state.lock().unwrap_or_else(|p| p.into_inner());
-        let cert_pem = read_pem_file_bytes(cert_chain_path, "SVID cert chain")?;
-        let key_pem = read_pem_file_bytes(private_key_path, "SVID private key")?;
-        let bundle_pem = read_pem_file_bytes(trust_bundle_path, "SVID trust bundle")?;
-        let fp = [
-            hash_data(&cert_pem),
-            hash_data(&key_pem),
-            hash_data(&bundle_pem),
-        ];
-        let (leaf, bundle) = parse_svid_pem_bytes(
-            &cert_pem,
-            cert_chain_path,
-            &key_pem,
-            private_key_path,
-            &bundle_pem,
-            trust_bundle_path,
-            &self.svid_id.trust_domain,
-        )?;
-        if leaf.svid_id != self.svid_id {
-            return Err(RegistryError::InvalidInput(format!(
-                "reloaded leaf SPIFFE ID `{}` does not match startup identity `{}`",
-                leaf.svid_id, self.svid_id
-            )));
-        }
-        self.trust_bundle.update(bundle);
-        self.resolver.update(&leaf).map_err(|e| {
-            RegistryError::InvalidInput(format!("failed to update SVID resolver: {e}"))
-        })?;
-        state.last_fp = Some(fp);
-        state.last_err = None;
-        Ok(())
+        let reloader = self.reloader_for(
+            cert_chain_path.to_path_buf(),
+            private_key_path.to_path_buf(),
+            trust_bundle_path.to_path_buf(),
+        );
+        reloader.reload_now().map(|_| ()).map_err(map_pem_error)
     }
 
     /// Spawn a background [`SvidRotationWorker`] polling `cert_chain_path`, `private_key_path`,
@@ -322,74 +184,20 @@ impl RegistrySvidPemMaterial {
                 "SVID PEM reload interval must be > 0".into(),
             ));
         }
-        let expected_svid_id = self.svid_id.clone();
-        let resolver = Arc::clone(&self.resolver);
-        let trust_bundle = self.trust_bundle.clone();
-        // Share `reload_state` so periodic ticks, SIGHUP reloads, and manual reloads are strictly
-        // serialized; `last_fp` starts as `None` so a rotation landing before the first tick is
-        // never masked by a premature fingerprint.
-        let reload_state = Arc::clone(&self.reload_state);
+        let reloader = self.reloader_for(cert_chain_path, private_key_path, trust_bundle_path);
+        let mut last_err: Option<String> = None;
 
-        SvidRotationWorker::spawn(interval, move || {
-            let mut state = reload_state.lock().unwrap_or_else(|p| p.into_inner());
-            let attempt = || -> Result<Option<[BlobId; 3]>, RegistryError> {
-                let cert_pem = read_pem_file_bytes(&cert_chain_path, "SVID cert chain")?;
-                let key_pem = read_pem_file_bytes(&private_key_path, "SVID private key")?;
-                let bundle_pem = read_pem_file_bytes(&trust_bundle_path, "SVID trust bundle")?;
-                let fp = [
-                    hash_data(&cert_pem),
-                    hash_data(&key_pem),
-                    hash_data(&bundle_pem),
-                ];
-                if state.last_fp == Some(fp) {
-                    return Ok(None);
-                }
-                let (leaf, bundle) = parse_svid_pem_bytes(
-                    &cert_pem,
-                    &cert_chain_path,
-                    &key_pem,
-                    &private_key_path,
-                    &bundle_pem,
-                    &trust_bundle_path,
-                    &expected_svid_id.trust_domain,
-                )?;
-                if leaf.svid_id != expected_svid_id {
-                    return Err(RegistryError::InvalidInput(format!(
-                        "reloaded leaf SPIFFE ID `{}` does not match startup identity `{}`",
-                        leaf.svid_id, expected_svid_id
-                    )));
-                }
-                let bundle_changed = state.last_fp.is_none_or(|prev| prev[2] != fp[2]);
-                let leaf_changed = state
-                    .last_fp
-                    .is_none_or(|prev| prev[0] != fp[0] || prev[1] != fp[1]);
-                if bundle_changed {
-                    trust_bundle.update(bundle);
-                }
-                if leaf_changed {
-                    resolver.update(&leaf).map_err(|e| {
-                        RegistryError::InvalidInput(format!("failed to update SVID resolver: {e}"))
-                    })?;
-                }
-                Ok(Some(fp))
-            };
-
-            match attempt() {
-                Ok(Some(fp)) => {
-                    state.last_fp = Some(fp);
-                    state.last_err = None;
-                }
-                Ok(None) => {
-                    state.last_err = None;
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    if state.last_err.as_deref() != Some(msg.as_str()) {
-                        eprintln!(
-                            "rvisor-infra-registry: SVID PEM hot-reload skipped (keeping active credentials): {msg}"
-                        );
-                        state.last_err = Some(msg);
-                    }
+        SvidRotationWorker::spawn(interval, move || match reloader.reload_if_changed() {
+            Ok(PemReloadOutcome::Swapped(_)) | Ok(PemReloadOutcome::Unchanged) => {
+                last_err = None;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if last_err.as_deref() != Some(msg.as_str()) {
+                    eprintln!(
+                        "rvisor-infra-registry: SVID PEM hot-reload skipped (keeping active credentials): {msg}"
+                    );
+                    last_err = Some(msg);
                 }
             }
         })
@@ -410,83 +218,21 @@ impl RegistrySvidPemMaterial {
         private_key_path: PathBuf,
         trust_bundle_path: PathBuf,
     ) -> Result<SvidSighupReloader, RegistryError> {
-        let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP])
-            .map_err(|e| {
-                RegistryError::InvalidInput(format!("failed to register SIGHUP handler: {e}"))
-            })?;
-        let signal_handle = signals.handle();
-        let expected_svid_id = self.svid_id.clone();
-        let resolver = Arc::clone(&self.resolver);
-        let trust_bundle = self.trust_bundle.clone();
-        let reload_state = Arc::clone(&self.reload_state);
-
-        let thread = std::thread::Builder::new()
-            .name("registry-svid-sighup".into())
-            .spawn(move || {
-                for _sig in signals.forever() {
-                    let mut state = reload_state.lock().unwrap_or_else(|p| p.into_inner());
-                    let attempt = || -> Result<[BlobId; 3], RegistryError> {
-                        let cert_pem = read_pem_file_bytes(&cert_chain_path, "SVID cert chain")?;
-                        let key_pem = read_pem_file_bytes(&private_key_path, "SVID private key")?;
-                        let bundle_pem =
-                            read_pem_file_bytes(&trust_bundle_path, "SVID trust bundle")?;
-                        let fp = [
-                            hash_data(&cert_pem),
-                            hash_data(&key_pem),
-                            hash_data(&bundle_pem),
-                        ];
-                        let (leaf, bundle) = parse_svid_pem_bytes(
-                            &cert_pem,
-                            &cert_chain_path,
-                            &key_pem,
-                            &private_key_path,
-                            &bundle_pem,
-                            &trust_bundle_path,
-                            &expected_svid_id.trust_domain,
-                        )?;
-                        if leaf.svid_id != expected_svid_id {
-                            return Err(RegistryError::InvalidInput(format!(
-                                "reloaded leaf SPIFFE ID `{}` does not match startup identity `{}`",
-                                leaf.svid_id, expected_svid_id
-                            )));
-                        }
-                        trust_bundle.update(bundle);
-                        resolver.update(&leaf).map_err(|e| {
-                            RegistryError::InvalidInput(format!(
-                                "failed to update SVID resolver: {e}"
-                            ))
-                        })?;
-                        Ok(fp)
-                    };
-
-                    match attempt() {
-                        Ok(fp) => {
-                            state.last_fp = Some(fp);
-                            state.last_err = None;
-                            eprintln!(
-                                "rvisor-infra-registry: reloaded SVID PEM on SIGHUP (identity={})",
-                                expected_svid_id
-                            );
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "rvisor-infra-registry: SIGHUP SVID PEM reload failed (keeping active credentials): {err}"
-                            );
-                        }
-                    }
-                }
-            })
-            .map_err(|e| {
-                signal_handle.close();
-                RegistryError::InvalidInput(format!(
-                    "failed to spawn SIGHUP SVID PEM reloader thread: {e}"
-                ))
-            })?;
-
-        Ok(SvidSighupReloader {
-            signal_handle,
-            thread: Some(thread),
+        let reloader = self.reloader_for(cert_chain_path, private_key_path, trust_bundle_path);
+        let handle = spawn_sighup_reloader_with_hook(reloader, |res| match res {
+            Ok(svid_id) => {
+                eprintln!(
+                    "rvisor-infra-registry: reloaded SVID PEM on SIGHUP (identity={svid_id})"
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "rvisor-infra-registry: SIGHUP SVID PEM reload failed (keeping active credentials): {err}"
+                );
+            }
         })
+        .map_err(map_pem_error)?;
+        Ok(SvidSighupReloader { handle })
     }
 }
 
@@ -504,29 +250,24 @@ pub fn load_svid_from_pem_files(
     trust_bundle_path: &Path,
     trust_domain: &str,
 ) -> Result<RegistrySvidPemMaterial, RegistryError> {
-    let cert_pem = read_pem_file_bytes(cert_chain_path, "SVID cert chain")?;
-    let key_pem = read_pem_file_bytes(private_key_path, "SVID private key")?;
-    let bundle_pem = read_pem_file_bytes(trust_bundle_path, "SVID trust bundle")?;
-    let (leaf, bundle) = parse_svid_pem_bytes(
-        &cert_pem,
+    let paths = SvidPemPaths::new(
         cert_chain_path,
-        &key_pem,
         private_key_path,
-        &bundle_pem,
         trust_bundle_path,
         trust_domain,
-    )?;
-    let svid_id = leaf.svid_id.clone();
-    let resolver = Arc::new(RotatingSvidStore::new(&leaf).map_err(|e| {
-        RegistryError::InvalidInput(format!("failed to initialize SVID resolver: {e}"))
-    })?);
-    let trust_bundle = TrustBundleStore::new(bundle);
+    );
+    let loaded = rvisor_infra_svid::load_svid_from_pem_files(&paths).map_err(map_pem_error)?;
+    let svid_id = loaded.svid_id.clone();
+    let resolver = Arc::clone(&loaded.resolver);
+    let trust_bundle = loaded.trust_bundle.clone();
+    let reloader = build_identity_reloader(paths, &loaded, svid_id.clone());
 
     Ok(RegistrySvidPemMaterial {
         svid_id,
         resolver,
         trust_bundle,
-        reload_state: Arc::new(Mutex::new(PemReloadState::default())),
+        loaded,
+        reloader,
     })
 }
 
