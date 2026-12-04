@@ -11,14 +11,14 @@
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_infra_log::rpc::{JobSummary, RpcError, WorkerSummary};
 use rvisor_infra_log::{
-    CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
-    MAX_LONG_POLL_WAIT_MS, SharedShardLog, SlowWriteTimer,
+    CreateOutcome, DEFAULT_LOG_TLS_SERVER_NAME, ExitOutcome, JobQueryStatus, JobReadyStatus,
+    JobState, LogClient, LogMtlsConnector, MAX_LONG_POLL_WAIT_MS, SharedShardLog, SlowWriteTimer,
 };
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
@@ -38,6 +38,11 @@ const SLOW_LOG_PREFIX: &str = "rvisor-infra-api";
 pub enum ApiBackend {
     /// Connect to a single remote `LogServer` (standalone or scheduler-multiplexed) over `"RVSC"` TCP.
     RemoteLog(SocketAddr),
+    /// Connect to a single remote `LogServer` over SPIFFE X.509-SVID mTLS 1.3 (`"RVSC"`).
+    RemoteLogMtls {
+        addr: SocketAddr,
+        connector: Arc<LogMtlsConnector>,
+    },
     /// Serve directly against a single in-process [`SharedShardLog`].
     EmbeddedLog(SharedShardLog),
     /// Connect to multiple remote request-log shards with deterministic routing and batched
@@ -51,6 +56,11 @@ impl fmt::Debug for ApiBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RemoteLog(addr) => f.debug_tuple("RemoteLog").field(addr).finish(),
+            Self::RemoteLogMtls { addr, connector } => f
+                .debug_struct("RemoteLogMtls")
+                .field("addr", addr)
+                .field("connector", connector)
+                .finish(),
             Self::EmbeddedLog(_) => f.write_str("EmbeddedLog(SharedShardLog)"),
             Self::MultiShard(cfg) => f.debug_tuple("MultiShard").field(cfg).finish(),
             Self::EmbeddedMultiShard(shards) => {
@@ -92,19 +102,36 @@ pub fn probe_remote_log(addr: SocketAddr, timeout: Duration) -> bool {
     client.ping().is_ok()
 }
 
+/// Probe whether a live mTLS `"RVSC"` `LogServer` is listening at `addr` and answers
+/// `Ping` with `Pong` within `timeout` using `connector`.
+pub fn probe_remote_log_with_mtls(
+    addr: SocketAddr,
+    timeout: Duration,
+    connector: &LogMtlsConnector,
+) -> bool {
+    let Ok(mut client) =
+        LogClient::connect_with_mtls(addr, timeout, connector, DEFAULT_LOG_TLS_SERVER_NAME)
+    else {
+        return false;
+    };
+    client.ping().is_ok()
+}
+
 /// Connection-pooled remote [`LogClient`] wrapper so concurrent HTTP handlers and
 /// `wait_ready` long-polls never serialize behind a single TCP connection.
 struct RemoteLogPool {
     addr: SocketAddr,
     timeout: Duration,
+    mtls: Option<Arc<LogMtlsConnector>>,
     idle: Mutex<Vec<LogClient>>,
 }
 
 impl RemoteLogPool {
-    fn new(addr: SocketAddr, timeout: Duration) -> Self {
+    fn new(addr: SocketAddr, timeout: Duration, mtls: Option<Arc<LogMtlsConnector>>) -> Self {
         Self {
             addr,
             timeout,
+            mtls,
             idle: Mutex::new(Vec::new()),
         }
     }
@@ -143,7 +170,16 @@ impl RemoteLogPool {
             }
         }
 
-        let mut fresh = LogClient::connect(self.addr, self.timeout).map_err(|err| {
+        let mut fresh = match &self.mtls {
+            Some(connector) => LogClient::connect_with_mtls(
+                self.addr,
+                self.timeout,
+                connector,
+                DEFAULT_LOG_TLS_SERVER_NAME,
+            ),
+            None => LogClient::connect(self.addr, self.timeout),
+        }
+        .map_err(|err| {
             BackendError::new(format!("failed to connect to log at {}: {err}", self.addr))
         })?;
         match op(&mut fresh) {
@@ -238,7 +274,10 @@ impl LogBackend {
     pub(crate) fn from_config(backend: ApiBackend, rpc_timeout: Duration) -> io::Result<Self> {
         let inner = match backend {
             ApiBackend::RemoteLog(addr) => {
-                LogBackendInner::Remote(RemoteLogPool::new(addr, rpc_timeout))
+                LogBackendInner::Remote(RemoteLogPool::new(addr, rpc_timeout, None))
+            }
+            ApiBackend::RemoteLogMtls { addr, connector } => {
+                LogBackendInner::Remote(RemoteLogPool::new(addr, rpc_timeout, Some(connector)))
             }
             ApiBackend::EmbeddedLog(shared) => LogBackendInner::Embedded(shared),
             ApiBackend::MultiShard(mut cfg) => {

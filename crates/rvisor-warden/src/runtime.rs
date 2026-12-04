@@ -288,6 +288,7 @@ pub struct RunningSandbox {
     host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
     data_file: Option<WardenDataFile>,
     exited: Arc<AtomicBool>,
+    fatal_error: Arc<Mutex<Option<String>>>,
     control: TaskControl,
     signal_delivery_lock: Arc<Mutex<()>>,
     done_rx: Option<mpsc::Receiver<SandboxCompletion>>,
@@ -909,6 +910,24 @@ impl RunningSandbox {
 
         let is_clone = matches!(options.mode, RestoreMode::Clone { .. });
         let manifest = rvisor_warden_snapshot::SnapshotManifest::load(store.as_ref(), manifest_id)?;
+        if manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "proc_meta_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported proc_meta_v1 blob (expected proc_meta_v2)".into(),
+            )));
+        }
+        if manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "console_fds_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported console_fds_v1 blob (expected console_fds_v2)".into(),
+            )));
+        }
         if is_clone && (!manifest.volume_mounts.is_empty() || !fs_override.volume_mounts.is_empty())
         {
             return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
@@ -1352,16 +1371,6 @@ impl RunningSandbox {
             Vec::new()
         };
         // 2. Load optional `/proc` metadata and `console_fds_v2` blobs from `manifest.fs_roots`.
-        if restored
-            .manifest
-            .fs_roots
-            .iter()
-            .any(|r| r.fs_kind == "proc_meta_v1")
-        {
-            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                "unsupported proc_meta_v1 blob (expected proc_meta_v2)".into(),
-            )));
-        }
         let proc_meta = match restored
             .manifest
             .fs_roots
@@ -1376,16 +1385,6 @@ impl RunningSandbox {
             }
             None => None,
         };
-        if restored
-            .manifest
-            .fs_roots
-            .iter()
-            .any(|r| r.fs_kind == "console_fds_v1")
-        {
-            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                "unsupported console_fds_v1 blob (expected console_fds_v2)".into(),
-            )));
-        }
         let console_fds = match restored
             .manifest
             .fs_roots
@@ -1615,7 +1614,7 @@ impl RunningSandbox {
                 let Some(space) = space else {
                     continue;
                 };
-                let origins: Vec<(u64, u64, Arc<VmaOrigin>)> = entry
+                let origins: Vec<(u64, u64, u64, Arc<VmaOrigin>)> = entry
                     .vmas
                     .iter()
                     .map(|v| {
@@ -1645,7 +1644,7 @@ impl RunningSandbox {
                                 v.deleted,
                             ))
                         };
-                        (v.start, v.end, orig)
+                        (v.start, v.end, v.file_offset, orig)
                     })
                     .collect();
                 let _ = mm.restore_vma_origins(space, &origins);
@@ -1857,6 +1856,8 @@ impl RunningSandbox {
         let runner_quiescence = Arc::clone(&quiescence);
         let runner_tasks = Arc::clone(&tasks);
         let runner_exited = Arc::clone(&exited);
+        let fatal_error = Arc::new(Mutex::new(None));
+        let runner_fatal_error = Arc::clone(&fatal_error);
         let runner_gate = Arc::clone(&teardown_gate);
         let runner_commit_gate = Arc::clone(&commit_gate);
         let runner_mm_weak = Arc::downgrade(&mm);
@@ -1984,6 +1985,10 @@ impl RunningSandbox {
                         Some(err) => Err(err),
                         None => Ok(kernel.init_exit().unwrap_or(exit)),
                     });
+                    if let Err(ref err) = result {
+                        *runner_fatal_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("{err:?}"));
+                    }
                     let stats = result.is_ok().then(|| kernel.stats());
                     if let Ok(exit) = result {
                         runner_control.notify_exited(exit);
@@ -2106,6 +2111,7 @@ impl RunningSandbox {
             host_cgroup_bridge,
             data_file,
             exited,
+            fatal_error,
             control,
             signal_delivery_lock,
             done_rx: Some(done_rx),
@@ -2181,6 +2187,17 @@ impl RunningSandbox {
     /// `SnapshotExtentBacking` attached to this sandbox (zeroes for cold boots).
     pub fn backing_stats(&self) -> BackingStatsSnapshot {
         self.live_snapshot.backing_stats()
+    }
+
+    /// Return the formatted kernel fatal error (e.g. `Fault(OutOfMemory)`) if any guest
+    /// task terminated the sandbox with an unrecoverable kernel/fault error.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.live_snapshot.fatal_error().or_else(|| {
+            self.fatal_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
     }
 
     /// Finalize and return the [`BlobProfile`] recorded during this restored sandbox's

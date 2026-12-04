@@ -1321,8 +1321,9 @@ impl StandbySwitch {
     }
 
     /// Sample this standby's clock before telling the active switch to commit. The sample
-    /// precedes the sender's snapshot, so imported lease and allowance deadlines fall
-    /// at or before their deadlines on the sender, to the clocks' millisecond precision.
+    /// precedes the sender's snapshot, so imported lease, allowance, and location-cache
+    /// deadlines fall at or before their deadlines on the sender, to the clocks' millisecond
+    /// precision.
     pub fn import_anchor(&self) -> ImportAnchor {
         ImportAnchor(self.clock.now_ms())
     }
@@ -1339,9 +1340,10 @@ impl StandbySwitch {
     /// omitted job's error.
     ///
     /// Pass this standby's [`Self::import_anchor`] taken before telling the active switch
-    /// to commit. Using that pre-snapshot sample for every lease and allowance makes
-    /// each imported deadline equal to or earlier than the sender's, to millisecond
-    /// precision. Process-relative clocks can round on different millisecond boundaries.
+    /// to commit. Using that pre-snapshot sample for every lease, allowance, and
+    /// location-cache entry makes each imported deadline equal to or earlier than the
+    /// sender's, to millisecond precision. Process-relative clocks can round on different
+    /// millisecond boundaries.
     pub fn commit_from_peer(
         self,
         sock: impl AsFd,
@@ -1455,7 +1457,7 @@ impl StandbySwitch {
                 .location_entries
                 .retain(|(entry, _)| !omitted.contains(&entry.job_id));
         }
-        switch.install_upgraded_location_entries(&commit.location_entries);
+        switch.install_upgraded_location_entries(&commit.location_entries, anchor.0);
         activating.0.clear();
         Ok(ImportedSwitch { switch, left_out })
     }

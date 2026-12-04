@@ -1,8 +1,8 @@
 //! Command-line interface for `rvisor`.
 
 use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rvisor_protocol::constraints::fields as constraint_fields;
@@ -21,6 +21,10 @@ use rvisor_sdk::{
     parse_request_id, preemption_outcome_str,
 };
 
+use crate::dashboard::{
+    DEFAULT_MAX_UPSTREAM_BYTES, DEFAULT_UPSTREAM_DEADLINE_SECS, DashboardConfig, parse_api_url,
+    run_foreground as run_dashboard_foreground,
+};
 use crate::local::{
     EgressUplinkMode, LocalMode, LocalStack, LocalUpOptions, MAX_LOCAL_WORKERS, WorkerKind,
     create_api_key_file_if_missing, run_local_smoke, validate_ip_cidr, validate_net_egress_block,
@@ -263,6 +267,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
             code: e.code,
             message: Some(e.message),
         }),
+        "dashboard" => cmd_dashboard(&mut global, rest),
         "up" => cmd_local_up(&mut global, rest),
         "local" => cmd_local(&mut global, rest),
         other => Err(CliExit::usage(format!(
@@ -5196,6 +5201,197 @@ fn parse_local_opts(
     Ok(Some(opts))
 }
 
+#[derive(Debug)]
+struct DashboardCliOpts {
+    config: DashboardConfig,
+    addr_file: Option<PathBuf>,
+    exit_on_stdin_eof: bool,
+    quiet: bool,
+}
+
+fn parse_dashboard_args_with_env<F>(
+    global: &mut GlobalOpts,
+    args: &[String],
+    mut get_var: F,
+) -> Result<Option<DashboardCliOpts>, CliExit>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut bind_host: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut port: u16 = 0;
+    let mut dist_dir = PathBuf::from("dashboard/dist");
+    let mut api_key_file: Option<PathBuf> = None;
+    let mut max_upstream_bytes: usize = DEFAULT_MAX_UPSTREAM_BYTES;
+    let mut upstream_deadline = Duration::from_secs(DEFAULT_UPSTREAM_DEADLINE_SECS);
+    let mut addr_file: Option<PathBuf> = None;
+    let mut exit_on_stdin_eof = false;
+    let mut quiet = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_subcommand_help("dashboard");
+                return Ok(None);
+            }
+            "--url" => {
+                global.url = Some(next_value(args, &mut i, "--url")?);
+            }
+            "--api-key" => {
+                global.api_key = Some(next_value(args, &mut i, "--api-key")?);
+            }
+            "--host" => {
+                let raw = next_value(args, &mut i, "--host")?;
+                bind_host = raw
+                    .parse::<IpAddr>()
+                    .map_err(|_| CliExit::usage(format!("invalid --host `{raw}`: expected IP")))?;
+            }
+            "--port" => {
+                let raw = next_value(args, &mut i, "--port")?;
+                port = raw
+                    .parse::<u16>()
+                    .map_err(|_| CliExit::usage(format!("invalid --port `{raw}`")))?;
+            }
+            "--dist" => {
+                let raw = next_value(args, &mut i, "--dist")?;
+                if raw.is_empty() {
+                    return Err(CliExit::usage("--dist requires a non-empty path"));
+                }
+                dist_dir = PathBuf::from(raw);
+            }
+            "--api-key-file" => {
+                let raw = next_value(args, &mut i, "--api-key-file")?;
+                if raw.is_empty() {
+                    return Err(CliExit::usage("--api-key-file requires a non-empty path"));
+                }
+                api_key_file = Some(PathBuf::from(raw));
+            }
+            "--max-upstream-bytes" => {
+                let raw = next_value(args, &mut i, "--max-upstream-bytes")?;
+                let parsed = raw.parse::<usize>().map_err(|_| {
+                    CliExit::usage(format!("invalid integer for --max-upstream-bytes: `{raw}`"))
+                })?;
+                if parsed == 0 {
+                    return Err(CliExit::usage("--max-upstream-bytes must be > 0"));
+                }
+                max_upstream_bytes = parsed;
+            }
+            "--upstream-deadline-secs" => {
+                let raw = next_value(args, &mut i, "--upstream-deadline-secs")?;
+                let secs = raw
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .ok_or_else(|| {
+                        CliExit::usage(format!(
+                            "invalid --upstream-deadline-secs `{raw}`: must be > 0"
+                        ))
+                    })?;
+                let dur = Duration::try_from_secs_f64(secs).map_err(|_| {
+                    CliExit::usage(format!("--upstream-deadline-secs `{raw}` is out of range"))
+                })?;
+                if dur.is_zero() {
+                    return Err(CliExit::usage("--upstream-deadline-secs must be > 0"));
+                }
+                upstream_deadline = dur;
+            }
+            "--addr-file" => {
+                let raw = next_value(args, &mut i, "--addr-file")?;
+                if raw.is_empty() {
+                    return Err(CliExit::usage("--addr-file requires a non-empty path"));
+                }
+                addr_file = Some(PathBuf::from(raw));
+            }
+            "--exit-on-stdin-eof" => {
+                exit_on_stdin_eof = true;
+            }
+            "--quiet" => {
+                quiet = true;
+            }
+            other => {
+                return Err(CliExit::usage(format!(
+                    "unexpected argument for `dashboard`: `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    if global.api_key.is_some() && api_key_file.is_some() {
+        return Err(CliExit::usage(
+            "pass only one of `--api-key` and `--api-key-file`",
+        ));
+    }
+
+    let api_url = match global
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(u) => u.to_owned(),
+        None => rvisor_sdk::resolve_api_url_with(&mut get_var).ok_or_else(|| {
+            CliExit::usage("API URL not configured; pass --url or set RVISOR_API_URL")
+        })?,
+    };
+    parse_api_url(&api_url).map_err(CliExit::usage)?;
+
+    let api_key = if let Some(ref raw_key) = global.api_key {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            return Err(CliExit::usage("--api-key must not be empty"));
+        }
+        Some(trimmed.to_owned())
+    } else if let Some(ref path) = api_key_file {
+        Some(rvisor_sdk::read_api_key_file(path).map_err(CliExit::from_sdk)?)
+    } else if let Some(env_key) = get_var(rvisor_sdk::ENV_API_KEY)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        Some(env_key)
+    } else if let Some(env_path) = get_var(rvisor_sdk::ENV_API_KEY_FILE)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        Some(rvisor_sdk::read_api_key_file(Path::new(&env_path)).map_err(CliExit::from_sdk)?)
+    } else {
+        None
+    };
+
+    let config = DashboardConfig {
+        bind_host,
+        port,
+        dist_dir,
+        api_url,
+        api_key,
+        max_upstream_bytes,
+        upstream_deadline,
+    };
+    config.validate().map_err(CliExit::usage)?;
+
+    Ok(Some(DashboardCliOpts {
+        config,
+        addr_file,
+        exit_on_stdin_eof,
+        quiet,
+    }))
+}
+
+fn cmd_dashboard(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
+    let Some(opts) = parse_dashboard_args_with_env(global, args, |k| std::env::var(k).ok())? else {
+        return Ok(EXIT_OK);
+    };
+    run_dashboard_foreground(
+        opts.config,
+        opts.exit_on_stdin_eof,
+        opts.addr_file.as_deref(),
+        opts.quiet,
+    )
+    .map_err(CliExit::err)?;
+    Ok(EXIT_OK)
+}
+
 fn cmd_local_up(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     let Some(opts) = parse_local_opts(global, args, "local up")? else {
         return Ok(EXIT_OK);
@@ -5398,6 +5594,7 @@ fn print_root_help() {
          \x20 cron <SUBCMD>                Manage cron triggers (create|ls|get|update|rm|internal-ls)\n\
          \x20 workflow <SUBCMD>            Manage workflow definitions, runs, and durable step checkpoints\n\
          \x20 machines <SUBCMD>            Inspect Machine Registry, probe host hardware, and run AMI hillclimb (ls|show|cpu-class|check-version|probe|hillclimb)\n\
+         \x20 dashboard                    Serve the static dashboard UI and read-only /v1/* loopback proxy\n\
          \x20 local up | up                Start a one-command local stack (real or sim)\n\
          \x20 local smoke                  Start an ephemeral local stack and run an end-to-end smoke check\n\n\
          EXIT CODES:\n\
@@ -5636,6 +5833,24 @@ fn print_subcommand_help(cmd: &str) {
              \x20 rvisor workflow step <NAME> <RUN_ID> <STEP_KEY> --status pending|running|succeeded|failed [--output-digest <64-HEX>] [--error <TEXT>] [--attempt <N>] [--complete-run succeeded|failed] [--tenant-id <ID>] [--json]"
         ),
         "machines" | "machine" => crate::machines::print_help(),
+        "dashboard" => println!(
+            "Usage: rvisor dashboard [OPTIONS]\n\n\
+             Serves the built static dashboard bundle and proxies read-only GET/HEAD /v1/*\n\
+             requests to the upstream HTTP API with Bearer authentication.\n\n\
+             Options:\n\
+             \x20 --url <URL>                      Upstream HTTP API URL (env: RVISOR_API_URL)\n\
+             \x20 --api-key <KEY>                  Bearer API key (env: RVISOR_API_KEY / RVISOR_API_KEY_FILE)\n\
+             \x20 --api-key-file <PATH>            Read bearer API key from PATH (conflicts with --api-key)\n\
+             \x20 --host <ADDR>                    Bind IP address (default: 127.0.0.1)\n\
+             \x20 --port <PORT>                    Bind port (default: 0 for ephemeral)\n\
+             \x20 --dist <DIR>                     Static bundle directory (default: dashboard/dist)\n\
+             \x20 --max-upstream-bytes <BYTES>     Max upstream response body bytes (default: 67108864)\n\
+             \x20 --upstream-deadline-secs <SECS>  Total upstream request deadline in seconds (default: 30)\n\
+             \x20 --addr-file <PATH>               Write listening URL atomically to PATH once bound\n\
+             \x20 --exit-on-stdin-eof              Exit cleanly when stdin reaches EOF\n\
+             \x20 --quiet                          Suppress missing-dist startup warning on stderr\n\
+             \x20 -h, --help                       Show help"
+        ),
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
              \x20 rvisor local up [OPTIONS]    (alias: rvisor up)\n\
@@ -6297,5 +6512,151 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(req_upper.runtime, Some(rvisor_sdk::JobRuntime::Vivid));
+    }
+
+    #[test]
+    fn dashboard_help_and_valid_args() {
+        assert_eq!(dispatch(&s(&["dashboard", "--help"])).unwrap(), EXIT_OK);
+        assert_eq!(dispatch(&s(&["dashboard", "-h"])).unwrap(), EXIT_OK);
+
+        let mut global = GlobalOpts::default();
+        let parsed = parse_dashboard_args_with_env(
+            &mut global,
+            &s(&[
+                "--url",
+                "http://127.0.0.1:8080",
+                "--api-key",
+                "secret-key",
+                "--host",
+                "::1",
+                "--port",
+                "9090",
+                "--dist",
+                "/tmp/dist",
+                "--max-upstream-bytes",
+                "1048576",
+                "--upstream-deadline-secs",
+                "15.5",
+                "--addr-file",
+                "/tmp/dash.addr",
+                "--exit-on-stdin-eof",
+                "--quiet",
+            ]),
+            |_| None,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(parsed.config.api_url, "http://127.0.0.1:8080");
+        assert_eq!(parsed.config.api_key.as_deref(), Some("secret-key"));
+        assert_eq!(
+            parsed.config.bind_host,
+            "::1".parse::<IpAddr>().expect("ipv6 loopback")
+        );
+        assert_eq!(parsed.config.port, 9090);
+        assert_eq!(parsed.config.dist_dir, PathBuf::from("/tmp/dist"));
+        assert_eq!(parsed.config.max_upstream_bytes, 1_048_576);
+        assert_eq!(
+            parsed.config.upstream_deadline,
+            Duration::from_millis(15_500)
+        );
+        assert_eq!(parsed.addr_file, Some(PathBuf::from("/tmp/dash.addr")));
+        assert!(parsed.exit_on_stdin_eof);
+        assert!(parsed.quiet);
+    }
+
+    #[test]
+    fn dashboard_validation_rejects_bad_flags_and_urls() {
+        // Missing URL -> EXIT_USAGE
+        let mut g = GlobalOpts::default();
+        let err = parse_dashboard_args_with_env(&mut g, &s(&[]), |_| None).unwrap_err();
+        assert_eq!(err.code, EXIT_USAGE);
+
+        // https:// rejected with clear message and EXIT_USAGE
+        let mut g = GlobalOpts::default();
+        let err = parse_dashboard_args_with_env(
+            &mut g,
+            &s(&["--url", "https://api.example.com"]),
+            |_| None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_USAGE);
+        assert!(
+            err.message
+                .as_deref()
+                .unwrap_or("")
+                .contains("https:// URLs are not supported")
+        );
+
+        let bad_cases: &[&[&str]] = &[
+            &["--url", "ftp://127.0.0.1:8080"],
+            &["--url", "http://"],
+            &[
+                "--url",
+                "http://127.0.0.1:8080",
+                "--max-upstream-bytes",
+                "0",
+            ],
+            &[
+                "--url",
+                "http://127.0.0.1:8080",
+                "--upstream-deadline-secs",
+                "0",
+            ],
+            &[
+                "--url",
+                "http://127.0.0.1:8080",
+                "--upstream-deadline-secs",
+                "-5",
+            ],
+            &[
+                "--url",
+                "http://127.0.0.1:8080",
+                "--upstream-deadline-secs",
+                "NaN",
+            ],
+            &[
+                "--url",
+                "http://127.0.0.1:8080",
+                "--api-key",
+                "k1",
+                "--api-key-file",
+                "/tmp/key",
+            ],
+            &["--url", "http://127.0.0.1:8080", "--unknown-flag"],
+            &["--url", "http://127.0.0.1:8080", "positional"],
+        ];
+        for bad in bad_cases {
+            let mut global = GlobalOpts::default();
+            let err = parse_dashboard_args_with_env(&mut global, &s(bad), |_| None)
+                .expect_err(&format!("expected usage error for {bad:?}"));
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn dashboard_api_key_file_overrides_env() {
+        let dir = crate::local::TempDirGuard::new("rvisor-cli-dash-key").unwrap();
+        let key_path = dir.path().join("api.key");
+        std::fs::write(&key_path, "from-explicit-file\n").unwrap();
+
+        let mut global = GlobalOpts::default();
+        let parsed = parse_dashboard_args_with_env(
+            &mut global,
+            &s(&[
+                "--url",
+                "http://127.0.0.1:8080",
+                "--api-key-file",
+                key_path.to_str().unwrap(),
+            ]),
+            |k| match k {
+                "RVISOR_API_KEY" => Some("from-env-key".to_owned()),
+                _ => None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(parsed.config.api_key.as_deref(), Some("from-explicit-file"));
     }
 }

@@ -1064,8 +1064,9 @@ fn leased_creations_report_canonical_owners_through_publication() {
     }
 }
 
-fn import_empty_key(
+fn import_empty_key_in(
     stack: &TestVolumeStack,
+    target_dir: rvisor_infra_volume::InodeId,
     key: &str,
 ) -> Result<rvisor_infra_volume::VolumeResponse, rvisor_infra_volume::VolumeError> {
     use rvisor_infra_volume::{
@@ -1079,7 +1080,7 @@ fn import_empty_key(
             grant_id: 1,
             bucket: "b".into(),
             prefix: String::new(),
-            target_dir: ROOT_INODE,
+            target_dir,
             eager: false,
             objects: vec![ImportedBucketObject {
                 key: key.into(),
@@ -1089,6 +1090,13 @@ fn import_empty_key(
             }],
         },
     })
+}
+
+fn import_empty_key(
+    stack: &TestVolumeStack,
+    key: &str,
+) -> Result<rvisor_infra_volume::VolumeResponse, rvisor_infra_volume::VolumeError> {
+    import_empty_key_in(stack, ROOT_INODE, key)
 }
 
 #[test]
@@ -1156,6 +1164,148 @@ fn bucket_import_recalls_parent_of_an_empty_directory_pending_removal() {
     ));
     mount.handle_dir_recall(ROOT_INODE, epoch).unwrap();
     import_empty_key(&stack, "a/b").unwrap();
+}
+
+#[test]
+fn bucket_import_recalls_shared_write_holders_before_replacing_extents() {
+    use rvisor_infra_volume::{RecallNotice, RecallReason, VolumeError};
+    let stack = TestVolumeStack::new("import-shared-file-lease", VolumeServiceConfig::default());
+    stack.create_volume(1);
+    let job_a = JobId::new(1, 1);
+    let job_b = JobId::new(1, 2);
+    let mount_a = stack.mount(1, job_a, PlacementEpoch(1));
+    let mount_b = stack.mount(1, job_b, PlacementEpoch(1));
+    let inode = mount_a
+        .create(ROOT_INODE, "file", 0o644, 0, 0)
+        .unwrap()
+        .inode;
+    let handle_a = mount_a.open(inode, OpenFlags::SHARED_WRITE).unwrap();
+    let handle_b = mount_b.open(inode, OpenFlags::SHARED_WRITE).unwrap();
+    mount_a.write(handle_a, 0, b"abc").unwrap();
+    let (_, epoch_a) = mount_a.file_lease(inode).unwrap();
+    let (_, epoch_b) = mount_b.file_lease(inode).unwrap();
+
+    // First import recalls every active SHARED_WRITE holder before replacing the file.
+    let result = import_empty_key(&stack, "file");
+    assert!(
+        matches!(
+            result,
+            Err(VolumeError::LeasePendingRecall {
+                inode: i,
+                holder_job_id,
+            }) if i == inode && holder_job_id == job_a
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        stack.service.poll_recalls(1, job_a),
+        vec![RecallNotice::FileRecall {
+            volume_id: 1,
+            inode,
+            epoch: epoch_a,
+            reason: RecallReason::TruncateConflict,
+        }]
+    );
+    assert_eq!(
+        stack.service.poll_recalls(1, job_b),
+        vec![RecallNotice::FileRecall {
+            volume_id: 1,
+            inode,
+            epoch: epoch_b,
+            reason: RecallReason::TruncateConflict,
+        }]
+    );
+
+    // Releasing only the first holder flushes its dirty bytes; the import still waits on job_b.
+    mount_a.handle_file_recall(inode, epoch_a).unwrap();
+    assert_eq!(stack.service.read_file_bytes(1, inode).unwrap(), b"abc");
+    let result = import_empty_key(&stack, "file");
+    assert!(
+        matches!(
+            result,
+            Err(VolumeError::LeasePendingRecall {
+                inode: i,
+                holder_job_id,
+            }) if i == inode && holder_job_id == job_b
+        ),
+        "{result:?}"
+    );
+
+    // Once all holders release, the import commits and a subsequent fsync cannot clobber it.
+    mount_b.handle_file_recall(inode, epoch_b).unwrap();
+    import_empty_key(&stack, "file").unwrap();
+    assert!(stack.service.read_file_bytes(1, inode).unwrap().is_empty());
+    assert_eq!(mount_a.getattr(inode).unwrap().size, 0);
+    mount_a.fsync(handle_a).unwrap();
+    assert!(stack.service.read_file_bytes(1, inode).unwrap().is_empty());
+    assert_eq!(mount_a.getattr(inode).unwrap().size, 0);
+
+    mount_a.close(handle_a).unwrap();
+    mount_b.close(handle_b).unwrap();
+}
+
+#[test]
+fn bucket_import_into_target_dir_recalls_parent_lease_pending_removal() {
+    use rvisor_infra_volume::{RecallNotice, RecallReason, VolumeError};
+    let stack = TestVolumeStack::new(
+        "import-target-dir-parent-lease",
+        VolumeServiceConfig::default(),
+    );
+    stack.create_volume(1);
+    let job = JobId::new(1, 1);
+    let mount = stack.mount(1, job, PlacementEpoch(1));
+
+    // Case A: empty directory `a` has a pending rmdir under ROOT_INODE's lease.
+    let a = mount.mkdir(ROOT_INODE, "a", 0o755, 0, 0).unwrap();
+    let epoch = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    mount.unlink(ROOT_INODE, "a", true).unwrap();
+    let result = import_empty_key_in(&stack, a.inode, "b");
+    assert!(
+        matches!(
+            result,
+            Err(VolumeError::DirLeasePendingRecall {
+                dir_inode: ROOT_INODE,
+                holder_job_id,
+            }) if holder_job_id == job
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        stack.service.poll_recalls(1, job),
+        vec![RecallNotice::DirRecall {
+            volume_id: 1,
+            dir_inode: ROOT_INODE,
+            epoch,
+            reason: RecallReason::DirMutation,
+        }]
+    );
+    // Flushing the recalled lease completes rmdir("a") cleanly without NotEmpty,
+    // and retrying the import against the removed inode reports NotFound.
+    mount.handle_dir_recall(ROOT_INODE, epoch).unwrap();
+    let result = import_empty_key_in(&stack, a.inode, "b");
+    assert!(
+        matches!(result, Err(VolumeError::NotFound(_))),
+        "{result:?}"
+    );
+
+    // Case B: if the empty target directory stays when the parent lease is released,
+    // retrying the import commits cleanly.
+    let c = mount.mkdir(ROOT_INODE, "c", 0o755, 0, 0).unwrap();
+    let epoch2 = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let result = import_empty_key_in(&stack, c.inode, "b");
+    assert!(
+        matches!(
+            result,
+            Err(VolumeError::DirLeasePendingRecall {
+                dir_inode: ROOT_INODE,
+                holder_job_id,
+            }) if holder_job_id == job
+        ),
+        "{result:?}"
+    );
+    mount.handle_dir_recall(ROOT_INODE, epoch2).unwrap();
+    import_empty_key_in(&stack, c.inode, "b").unwrap();
+    mount.lookup(c.inode, "b").unwrap();
 }
 
 #[test]

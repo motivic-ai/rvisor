@@ -688,6 +688,18 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                             job_id: entry.job_id,
                             tenant_id: entry.create_request.tenant_id,
                             runtime: entry.create_request.runtime,
+                            tier: entry
+                                .create_request
+                                .flags
+                                .tier()
+                                .unwrap_or(rvisor_protocol::JobTier::OnDemand),
+                            preemption_outcome: entry
+                                .create_request
+                                .flags
+                                .preemption_outcome()
+                                .unwrap_or(rvisor_protocol::PreemptionOutcome::Move),
+                            cpu_millis: entry.create_request.cpu_millis,
+                            memory_mib: entry.create_request.memory_mib,
                             state: entry.state,
                             worker_id,
                             attempt,

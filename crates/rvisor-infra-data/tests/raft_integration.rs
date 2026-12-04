@@ -5697,6 +5697,9 @@ fn consumers_on_several_queues_wake_when_their_timed_out_puts_commit() {
     assert_eq!(cluster.replicas[&leader].raft.leader_term(), term);
 }
 
+#[path = "schedules/empty_write.rs"]
+mod empty_write;
+
 #[path = "schedules/parked_receipt.rs"]
 mod parked_receipt;
 

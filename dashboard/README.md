@@ -46,7 +46,19 @@ npm run build
 
 ## Running
 
-### Against a local `rvisor-infra-api` stack
+### Native `rvisor dashboard` CLI proxy
+
+Once `dashboard/dist/` is built, you can serve the static bundle and proxy read-only `/v1/*` requests directly with the native Rust CLI (no Python required):
+
+```sh
+rvisor dashboard \
+  --url http://127.0.0.1:8080 \
+  --api-key-file /path/to/api.key
+```
+
+`rvisor dashboard` also reads `RVISOR_API_URL`, `RVISOR_API_KEY`, and `RVISOR_API_KEY_FILE` from the environment, binds `127.0.0.1:0` by default, prints the listening URL to stdout, and enforces the same read-only (`GET`/`HEAD`), path-validation, no-redirect, body-size (`--max-upstream-bytes`), deadline (`--upstream-deadline-secs`), and key-redaction guarantees as `dev_server.py`. Pass `--dist <DIR>` to override `dashboard/dist`, `--addr-file <PATH>` to write the bound URL atomically, and `--exit-on-stdin-eof` for supervised lifecycles.
+
+### Against a local `rvisor-infra-api` stack (`dev_server.py`)
 
 Build `dashboard/dist/` first, then start `dev_server.py` with the upstream API URL and bearer key via environment variables (or a key file):
 

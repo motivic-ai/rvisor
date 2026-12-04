@@ -2827,6 +2827,10 @@ impl<'a> StagedBatch<'a> {
         }
     }
 
+    pub(crate) fn has_records(&self) -> bool {
+        !self.records.is_empty()
+    }
+
     pub(crate) fn into_records(self) -> Vec<WalRecord> {
         self.records
     }

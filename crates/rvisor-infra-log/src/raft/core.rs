@@ -271,6 +271,9 @@ struct PeerProgress {
     match_index: u64,
     stopped: bool,
     stopped_read_ctx: u64,
+    /// `true` once this peer has answered an `AppendEntries` in the current term with
+    /// `stopped == false` (and has not since reported `stopped == true`).
+    healthy_in_term: bool,
     probe_mode: bool,
     inflight_rpcs: usize,
     snapshot_in_flight: bool,
@@ -308,6 +311,12 @@ struct InFlightPersist {
     log_valid: bool,
     /// Outbound RPCs gated on this persistence completing (only sent if `rpc_term == current_term`).
     deferred_rpcs: Vec<(LeaderTerm, NodeId, RaftRpc)>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct AutoTransfer {
+    target: NodeId,
+    deadline_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -370,6 +379,14 @@ pub struct RaftCore {
     /// Raft §3.10 active leadership transfer target (`Some` only while leader and transferring).
     /// While `Some`, new proposals are rejected and `lease_until_ms()` returns `None`.
     lead_transferee: Option<NodeId>,
+    /// Active automatic leadership transfer initiated because `self.stopped_at.is_some()`.
+    /// Distinct from an explicit caller transfer so auto-transfer timeout/fallback never
+    /// clobbers an explicit `start_transfer_leadership` call.
+    auto_transfer: Option<AutoTransfer>,
+    /// Voters already tried by automatic leadership transfer in `current_term`.
+    /// Bounded to at most one attempt per voter per term so two nodes can never ping-pong
+    /// or storm `TimeoutNow`.
+    auto_transfer_tried: HashSet<NodeId>,
     /// Set to `true` once this leader emits `TimeoutNow` in `current_term`; cleared only in
     /// `become_leader()`. Prevents an aborted transfer from re-enabling a term-`T` leader lease
     /// while a delayed `TimeoutNow` could still trigger a forced term-`T+1` election.
@@ -454,6 +471,8 @@ impl RaftCore {
             read_ctx_sent: VecDeque::new(),
             pending_reads: VecDeque::new(),
             lead_transferee: None,
+            auto_transfer: None,
+            auto_transfer_tried: HashSet::new(),
             lease_revoked_for_term: false,
         };
         core.rebuild_effective_config();
@@ -563,6 +582,32 @@ impl RaftCore {
     #[inline]
     pub fn snapshot_config(&self) -> &ClusterConfig {
         &self.snapshot_config
+    }
+
+    /// Index of the most recent decodable configuration entry in the in-memory log,
+    /// or `snapshot_index` when none is present.
+    #[inline]
+    pub fn last_config_index(&self) -> u64 {
+        self.last_config_index
+    }
+
+    /// Return the configuration in effect at `self.commit_index`.
+    pub fn committed_config(&self) -> ClusterConfig {
+        if self.last_config_index <= self.snapshot_index {
+            return self.snapshot_config.clone();
+        }
+        if self.last_config_index <= self.commit_index {
+            return self.config.clone();
+        }
+        let count = self.commit_index.saturating_sub(self.snapshot_index) as usize;
+        for entry in self.log.iter().take(count).rev() {
+            if entry.kind == EntryKind::ConfChange
+                && let Ok(decoded) = ClusterConfig::decode(&entry.payload)
+            {
+                return decoded;
+            }
+        }
+        self.snapshot_config.clone()
     }
 
     #[inline]
@@ -690,9 +735,15 @@ impl RaftCore {
     /// Next timer deadline in `now_ms` units so event loops can sleep accurately.
     pub fn next_deadline_ms(&self) -> u64 {
         match self.role {
-            Role::Leader => self
-                .last_heartbeat_sent_ms
-                .saturating_add(self.cfg.heartbeat_interval_ms),
+            Role::Leader => {
+                let hb = self
+                    .last_heartbeat_sent_ms
+                    .saturating_add(self.cfg.heartbeat_interval_ms);
+                match self.auto_transfer {
+                    Some(at) => hb.min(at.deadline_ms),
+                    None => hb,
+                }
+            }
             Role::Follower | Role::PreCandidate | Role::Candidate => self.election_deadline_ms,
         }
     }
@@ -711,6 +762,19 @@ impl RaftCore {
                     self.become_follower(self.current_term, None, now_ms, effects);
                     return;
                 }
+                if let Some(at) = self.auto_transfer
+                    && (!self.config.is_voter(at.target)
+                        || self.peer_stopped(at.target)
+                        || now_ms >= at.deadline_ms)
+                {
+                    self.auto_transfer = None;
+                    if self.lead_transferee == Some(at.target) {
+                        self.lead_transferee = None;
+                    }
+                    self.maybe_auto_transfer_leadership(now_ms, effects);
+                } else if self.stopped_at.is_some() && self.lead_transferee.is_none() {
+                    self.maybe_auto_transfer_leadership(now_ms, effects);
+                }
                 if now_ms.saturating_sub(self.last_heartbeat_sent_ms)
                     >= self.cfg.heartbeat_interval_ms
                 {
@@ -718,6 +782,9 @@ impl RaftCore {
                     if let Some(target) = self.lead_transferee {
                         if !self.config.is_voter(target) {
                             self.lead_transferee = None;
+                            if self.auto_transfer.is_some_and(|at| at.target == target) {
+                                self.auto_transfer = None;
+                            }
                         } else {
                             self.maybe_send_timeout_now(target, effects);
                         }
@@ -1002,6 +1069,20 @@ impl RaftCore {
         self.maybe_complete_reads(effects);
     }
 
+    /// Record that the local state machine stopped at `index` and, if this node is leader,
+    /// initiate automatic leadership transfer to a proven-healthy voter when one is available.
+    pub fn on_state_machine_stopped(
+        &mut self,
+        index: u64,
+        now_ms: u64,
+        effects: &mut Vec<RaftEffect>,
+    ) {
+        self.stopped_at = Some(index);
+        self.applied_index = self.applied_index.min(index.saturating_sub(1));
+        self.maybe_complete_reads(effects);
+        self.maybe_auto_transfer_leadership(now_ms, effects);
+    }
+
     pub(super) fn on_snapshot_restored(
         &mut self,
         index: u64,
@@ -1014,6 +1095,14 @@ impl RaftCore {
             ));
         }
         self.stopped_at = stopped_at;
+        if stopped_at.is_none() {
+            if let Some(at) = self.auto_transfer.take()
+                && self.lead_transferee == Some(at.target)
+            {
+                self.lead_transferee = None;
+            }
+            self.auto_transfer_tried.clear();
+        }
         self.on_applied(index, effects);
         self.emit_committed_applies(effects);
         Ok(())
@@ -1299,6 +1388,7 @@ impl RaftCore {
             }
         };
 
+        self.auto_transfer = None;
         self.lead_transferee = Some(chosen);
         if !self.maybe_send_timeout_now(chosen, effects) {
             self.send_to_peer(chosen, false, now_ms, effects);
@@ -1312,6 +1402,66 @@ impl RaftCore {
     /// (reads fall back to `ReadIndex` for the remainder of the term).
     pub fn abort_transfer_leadership(&mut self) {
         self.lead_transferee = None;
+        self.auto_transfer = None;
+    }
+
+    /// Automatically initiate Raft §3.10 leadership transfer when this leader's own state machine
+    /// has stopped (`self.stopped_at.is_some()`).
+    ///
+    /// Only selects a voter that has proven healthy in `current_term` (answered an `AppendEntries`
+    /// with `stopped == false` and has not since reported `stopped == true`) and has not already
+    /// been tried in `current_term`. This guarantees:
+    /// - a newly elected stopped leader never transfers blindly to another stopped voter;
+    /// - two stopped voters can never ping-pong leadership;
+    /// - an unreachable or newly-stopped transfer target does not cause infinite `TimeoutNow` loops.
+    fn maybe_auto_transfer_leadership(&mut self, now_ms: u64, effects: &mut Vec<RaftEffect>) {
+        if self.role != Role::Leader || self.stopped_at.is_none() || self.lead_transferee.is_some()
+        {
+            return;
+        }
+        let mut best: Option<(u64, NodeId)> = None;
+        for &v in &self.config.voters {
+            if v == self.cfg.id || self.auto_transfer_tried.contains(&v) {
+                continue;
+            }
+            let Some(p) = self.peers.get(&v) else {
+                continue;
+            };
+            if !p.healthy_in_term || p.stopped {
+                continue;
+            }
+            let matched = p.match_index;
+            match best {
+                None => best = Some((matched, v)),
+                Some((best_m, best_id))
+                    if matched > best_m || (matched == best_m && v < best_id) =>
+                {
+                    best = Some((matched, v));
+                }
+                _ => {}
+            }
+        }
+        let Some((_, chosen)) = best else {
+            return;
+        };
+        self.auto_transfer_tried.insert(chosen);
+        self.lead_transferee = Some(chosen);
+        let timeout_ms = self
+            .cfg
+            .election_timeout_max_ms
+            .max(self.cfg.heartbeat_interval_ms * 2);
+        self.auto_transfer = Some(AutoTransfer {
+            target: chosen,
+            deadline_ms: now_ms.saturating_add(timeout_ms),
+        });
+        if !self.maybe_send_timeout_now(chosen, effects)
+            && self
+                .peers
+                .get(&chosen)
+                .is_some_and(|p| p.inflight_rpcs == 0 && !p.snapshot_in_flight)
+        {
+            self.send_to_peer(chosen, false, now_ms, effects);
+        }
     }
 
     pub(super) fn peer_stopped(&self, target: NodeId) -> bool {
@@ -1553,6 +1703,8 @@ impl RaftCore {
             self.role = Role::Follower;
             self.leader_id = Some(leader_id);
             self.lead_transferee = None;
+            self.auto_transfer = None;
+            self.auto_transfer_tried.clear();
             self.votes_granted.clear();
             self.peers.clear();
             if was_leader {
@@ -1800,8 +1952,10 @@ impl RaftCore {
             if stopped {
                 p.stopped = true;
                 p.stopped_read_ctx = self.read_ctx_seq;
-            } else if read_ctx > p.stopped_read_ctx {
+                p.healthy_in_term = false;
+            } else if !p.stopped || read_ctx > p.stopped_read_ctx {
                 p.stopped = false;
+                p.healthy_in_term = true;
             }
             p.last_ack_ms = now_ms;
             if read_ctx > p.acked_read_ctx {
@@ -1855,8 +2009,20 @@ impl RaftCore {
         if need_resend && self.role == Role::Leader {
             self.send_to_peer(from, false, now_ms, effects);
         }
-        if success && self.role == Role::Leader && self.lead_transferee == Some(from) {
-            self.maybe_send_timeout_now(from, effects);
+        if self.role == Role::Leader {
+            if let Some(at) = self.auto_transfer
+                && at.target == from
+                && self.peer_stopped(from)
+            {
+                self.auto_transfer = None;
+                if self.lead_transferee == Some(from) {
+                    self.lead_transferee = None;
+                }
+            }
+            if success && self.lead_transferee == Some(from) {
+                self.maybe_send_timeout_now(from, effects);
+            }
+            self.maybe_auto_transfer_leadership(now_ms, effects);
         }
     }
 
@@ -1902,6 +2068,8 @@ impl RaftCore {
             self.role = Role::Follower;
             self.leader_id = Some(leader_id);
             self.lead_transferee = None;
+            self.auto_transfer = None;
+            self.auto_transfer_tried.clear();
             self.votes_granted.clear();
             self.peers.clear();
             if was_leader {
@@ -2248,7 +2416,10 @@ impl RaftCore {
         now_ms: u64,
         effects: &mut Vec<RaftEffect>,
     ) {
-        if term < self.current_term || !self.config.is_voter(self.cfg.id) {
+        if term < self.current_term
+            || !self.config.is_voter(self.cfg.id)
+            || self.stopped_at.is_some()
+        {
             return;
         }
         if self.role == Role::Leader && term == self.current_term {
@@ -2303,6 +2474,8 @@ impl RaftCore {
         self.voted_for = Some(self.cfg.id);
         self.leader_id = None;
         self.lead_transferee = None;
+        self.auto_transfer = None;
+        self.auto_transfer_tried.clear();
         self.pending_snapshot = None;
         self.votes_granted.clear();
         self.votes_granted.insert(self.cfg.id);
@@ -2346,6 +2519,8 @@ impl RaftCore {
         self.role = Role::Leader;
         self.leader_id = Some(self.cfg.id);
         self.lead_transferee = None;
+        self.auto_transfer = None;
+        self.auto_transfer_tried.clear();
         self.lease_revoked_for_term = false;
         self.last_leader_heard_ms = None;
         self.leader_elected_ms = now_ms;
@@ -2365,6 +2540,7 @@ impl RaftCore {
                     match_index: 0,
                     stopped: false,
                     stopped_read_ctx: 0,
+                    healthy_in_term: false,
                     probe_mode: true,
                     inflight_rpcs: 0,
                     snapshot_in_flight: false,
@@ -2418,6 +2594,8 @@ impl RaftCore {
         self.role = Role::Follower;
         self.leader_id = leader;
         self.lead_transferee = None;
+        self.auto_transfer = None;
+        self.auto_transfer_tried.clear();
         self.pending_snapshot = None;
         self.votes_granted.clear();
         self.peers.clear();
@@ -2460,6 +2638,8 @@ impl RaftCore {
             self.role = Role::Follower;
             self.leader_id = leader;
             self.lead_transferee = None;
+            self.auto_transfer = None;
+            self.auto_transfer_tried.clear();
             self.votes_granted.clear();
             self.peers.clear();
             self.reset_election_deadline(now_ms);
@@ -2885,6 +3065,7 @@ impl RaftCore {
                     match_index: 0,
                     stopped: false,
                     stopped_read_ctx: 0,
+                    healthy_in_term: false,
                     probe_mode: true,
                     inflight_rpcs: 0,
                     snapshot_in_flight: false,
@@ -4215,5 +4396,461 @@ mod tests {
             &mut n1_ack2,
         );
         assert_eq!(node1.persisted_snapshot_index(), compact_idx);
+    }
+
+    fn pump_all_three(
+        node1: &mut RaftCore,
+        node2: &mut RaftCore,
+        node3: &mut RaftCore,
+        initial_rpcs: Vec<(NodeId, RaftRpc)>,
+        now_ms: u64,
+    ) {
+        let mut in_flight: VecDeque<(NodeId, RaftRpc)> = initial_rpcs.into();
+        while let Some((to, rpc)) = in_flight.pop_front() {
+            let target = match to {
+                1 => &mut *node1,
+                2 => &mut *node2,
+                3 => &mut *node3,
+                _ => continue,
+            };
+            let mut eff = Vec::new();
+            target.handle_rpc(rpc, now_ms, &mut eff);
+            in_flight.extend(drain_local_effects(target, eff, now_ms));
+        }
+    }
+
+    #[test]
+    fn stopped_leader_auto_transfers_to_caught_up_healthy_voter() {
+        let (_node1, mut node2, mut node3, now_ms) =
+            elect_node2_with_node1_dropped(25, 100, 200, false);
+
+        // Node 3 has already replied healthy (`stopped: false`) and is caught up.
+        let mut eff = Vec::new();
+        node2.on_state_machine_stopped(node2.last_log_index() + 1, now_ms, &mut eff);
+
+        assert_eq!(node2.lead_transferee(), Some(3));
+        assert!(
+            eff.iter().any(|e| matches!(
+                e,
+                RaftEffect::SendRpc {
+                    to: 3,
+                    rpc: RaftRpc::TimeoutNow { .. }
+                }
+            )),
+            "stopped leader must immediately emit TimeoutNow to caught-up healthy voter 3"
+        );
+
+        let rpcs = drain_local_effects(&mut node2, eff, now_ms);
+        let mut dropped_for_1 = Vec::new();
+        pump_leader_and_node3(&mut node2, &mut node3, rpcs, now_ms, &mut dropped_for_1);
+
+        assert_eq!(node3.role(), Role::Leader);
+        assert_eq!(node2.role(), Role::Follower);
+        assert!(node3.current_term() > LeaderTerm(1));
+
+        // New healthy leader can commit and apply a new proposal.
+        let mut prop_eff = Vec::new();
+        let assigned = node3
+            .propose_batch(
+                vec![b"after-transfer".to_vec()],
+                None,
+                now_ms,
+                &mut prop_eff,
+            )
+            .expect("new healthy leader must accept proposals");
+        let prop_rpcs = drain_local_effects(&mut node3, prop_eff, now_ms);
+        pump_leader_and_node3(
+            &mut node2,
+            &mut node3,
+            prop_rpcs,
+            now_ms,
+            &mut dropped_for_1,
+        );
+        assert!(node3.applied_index() >= assigned[0].0);
+    }
+
+    #[test]
+    fn stopped_leader_replicates_lagging_healthy_voter_then_transfers() {
+        let (mut node1, mut node2, mut node3, start_ms) =
+            elect_node2_with_node1_dropped(25, 100, 200, false);
+        let mut now_ms = start_ms + 10;
+
+        // Commit two entries on node 2 + node 3 while node 1 is lagging behind.
+        let mut eff = Vec::new();
+        node2
+            .propose_batch(vec![b"e1".to_vec(), b"e2".to_vec()], None, now_ms, &mut eff)
+            .unwrap();
+        let rpcs = drain_local_effects(&mut node2, eff, now_ms);
+        pump_leader_and_node3(&mut node2, &mut node3, rpcs, now_ms, &mut Vec::new());
+
+        // Mark node 3 as stopped and node 1 as healthy-but-lagging (match_index = 0).
+        let term = node2.current_term();
+        node2.handle_rpc(
+            RaftRpc::AppendEntriesResp {
+                term,
+                from: 3,
+                success: true,
+                match_index: node2.last_log_index(),
+                conflict_term: LeaderTerm(0),
+                conflict_index: 0,
+                read_ctx: node2.read_ctx_seq,
+                stopped: true,
+            },
+            now_ms,
+            &mut Vec::new(),
+        );
+        node2.handle_rpc(
+            RaftRpc::AppendEntriesResp {
+                term,
+                from: 1,
+                success: false,
+                match_index: 0,
+                conflict_term: LeaderTerm(0),
+                conflict_index: 1,
+                read_ctx: node2.read_ctx_seq,
+                stopped: false,
+            },
+            now_ms,
+            &mut Vec::new(),
+        );
+        // Clear inflight on node 1 to simulate idle lagging peer before leader stops.
+        node2.peers.get_mut(&1).unwrap().inflight_rpcs = 0;
+
+        now_ms += 10;
+        let mut stop_eff = Vec::new();
+        node2.on_state_machine_stopped(node2.last_log_index(), now_ms, &mut stop_eff);
+        assert_eq!(node2.lead_transferee(), Some(1));
+        assert!(
+            !stop_eff.iter().any(|e| matches!(
+                e,
+                RaftEffect::SendRpc {
+                    rpc: RaftRpc::TimeoutNow { .. },
+                    ..
+                }
+            )),
+            "must not emit TimeoutNow before lagging voter 1 catches up"
+        );
+        assert!(
+            stop_eff.iter().any(|e| matches!(
+                e,
+                RaftEffect::SendRpc {
+                    to: 1,
+                    rpc: RaftRpc::AppendEntries { .. }
+                }
+            )),
+            "must replicate missing entries to lagging healthy voter 1"
+        );
+
+        let rpcs = drain_local_effects(&mut node2, stop_eff, now_ms);
+        pump_all_three(&mut node1, &mut node2, &mut node3, rpcs, now_ms);
+
+        assert_eq!(node1.role(), Role::Leader);
+        assert_eq!(node2.role(), Role::Follower);
+        assert!(
+            node1.commit_index() >= node2.commit_index(),
+            "new leader must have committed at least all entries from the old leader"
+        );
+    }
+
+    #[test]
+    fn stopped_follower_winning_election_waits_for_healthy_reply_then_transfers() {
+        let cluster = ClusterConfig::voters_only(vec![
+            (1, dummy_addr(1)),
+            (2, dummy_addr(2)),
+            (3, dummy_addr(3)),
+        ]);
+        let mut node2 = RaftCore::new(
+            test_config(2, 25, 100, 200, false),
+            cluster.clone(),
+            RecoveredState::default(),
+            0,
+        );
+        let mut node3 = RaftCore::new(
+            test_config(3, 25, 100, 200, false),
+            cluster,
+            RecoveredState::default(),
+            0,
+        );
+        // Node 2 is already stopped before winning the election.
+        node2.stopped_at = Some(1);
+
+        let elect_ms = node2.next_deadline_ms().max(100);
+        let mut eff = Vec::new();
+        node2.tick(elect_ms, &mut eff);
+        let rpcs = drain_local_effects(&mut node2, eff, elect_ms);
+
+        // Drive ONLY the vote phase (PreVote + RequestVote) without delivering AppendEntriesResp.
+        let mut in_flight: VecDeque<(NodeId, RaftRpc)> = rpcs.into();
+        let mut held_appends = Vec::new();
+        while let Some((to, rpc)) = in_flight.pop_front() {
+            match (to, &rpc) {
+                (3, RaftRpc::AppendEntries { .. }) => {
+                    held_appends.push(rpc);
+                }
+                (3, _) => {
+                    let mut e = Vec::new();
+                    node3.handle_rpc(rpc, elect_ms, &mut e);
+                    in_flight.extend(drain_local_effects(&mut node3, e, elect_ms));
+                }
+                (2, _) => {
+                    let mut e = Vec::new();
+                    node2.handle_rpc(rpc, elect_ms, &mut e);
+                    in_flight.extend(drain_local_effects(&mut node2, e, elect_ms));
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(node2.role(), Role::Leader);
+        assert_eq!(
+            node2.lead_transferee(),
+            None,
+            "newly elected stopped leader must not transfer before hearing a healthy reply"
+        );
+        assert!(!held_appends.is_empty());
+
+        // A stopped reply from voter 1 must NOT trigger transfer.
+        let mut s_eff = Vec::new();
+        node2.handle_rpc(
+            RaftRpc::AppendEntriesResp {
+                term: node2.current_term(),
+                from: 1,
+                success: true,
+                match_index: node2.last_log_index(),
+                conflict_term: LeaderTerm(0),
+                conflict_index: 0,
+                read_ctx: node2.read_ctx_seq,
+                stopped: true,
+            },
+            elect_ms,
+            &mut s_eff,
+        );
+        assert_eq!(node2.lead_transferee(), None);
+        assert!(!s_eff.iter().any(|e| matches!(
+            e,
+            RaftEffect::SendRpc {
+                rpc: RaftRpc::TimeoutNow { .. },
+                ..
+            }
+        )));
+
+        // Deliver the held AppendEntries to healthy node 3 and pump -> node 3 replies healthy
+        // and node 2 immediately transfers leadership to node 3.
+        let initial: Vec<(NodeId, RaftRpc)> = held_appends.into_iter().map(|r| (3, r)).collect();
+        pump_leader_and_node3(&mut node2, &mut node3, initial, elect_ms, &mut Vec::new());
+        assert_eq!(node3.role(), Role::Leader);
+        assert_eq!(node2.role(), Role::Follower);
+    }
+
+    #[test]
+    fn stopped_leader_all_voters_stopped_or_unreachable_does_not_ping_pong() {
+        let (_node1, mut node2, _node3, start_ms) =
+            elect_node2_with_node1_dropped(25, 100, 200, false);
+        let term = node2.current_term();
+
+        // Voter 3 reports stopped; voter 1 is unreachable (never replies).
+        node2.handle_rpc(
+            RaftRpc::AppendEntriesResp {
+                term,
+                from: 3,
+                success: true,
+                match_index: node2.last_log_index(),
+                conflict_term: LeaderTerm(0),
+                conflict_index: 0,
+                read_ctx: node2.read_ctx_seq,
+                stopped: true,
+            },
+            start_ms,
+            &mut Vec::new(),
+        );
+
+        let mut stop_eff = Vec::new();
+        node2.on_state_machine_stopped(1, start_ms, &mut stop_eff);
+        assert_eq!(node2.lead_transferee(), None);
+        assert!(!stop_eff.iter().any(|e| matches!(
+            e,
+            RaftEffect::SendRpc {
+                rpc: RaftRpc::TimeoutNow { .. },
+                ..
+            }
+        )));
+
+        // Advance across several heartbeat and election intervals with voter 3 still replying stopped.
+        let mut now_ms = start_ms;
+        for _ in 0..10 {
+            now_ms += 25;
+            let mut tick_eff = Vec::new();
+            node2.tick(now_ms, &mut tick_eff);
+            assert!(
+                !tick_eff.iter().any(|e| matches!(
+                    e,
+                    RaftEffect::SendRpc {
+                        rpc: RaftRpc::TimeoutNow { .. },
+                        ..
+                    }
+                )),
+                "must never send TimeoutNow when no healthy voter exists"
+            );
+            node2.handle_rpc(
+                RaftRpc::AppendEntriesResp {
+                    term,
+                    from: 3,
+                    success: true,
+                    match_index: node2.last_log_index(),
+                    conflict_term: LeaderTerm(0),
+                    conflict_index: 0,
+                    read_ctx: node2.read_ctx_seq,
+                    stopped: true,
+                },
+                now_ms,
+                &mut Vec::new(),
+            );
+        }
+        assert_eq!(node2.role(), Role::Leader);
+        assert_eq!(node2.current_term(), term);
+        assert_eq!(node2.lead_transferee(), None);
+    }
+
+    #[test]
+    fn stopped_leader_auto_transfer_fallback_on_target_stopped_and_timeout() {
+        // Subcase A: chosen auto-transfer target reports stopped -> falls back to other healthy voter.
+        {
+            let (_node1, mut node2, _node3, start_ms) =
+                elect_node2_with_node1_dropped(25, 100, 200, false);
+            let term = node2.current_term();
+            // Both node 1 and node 3 prove healthy in current term; node 3 has higher match_index.
+            node2.handle_rpc(
+                RaftRpc::AppendEntriesResp {
+                    term,
+                    from: 1,
+                    success: true,
+                    match_index: 0,
+                    conflict_term: LeaderTerm(0),
+                    conflict_index: 0,
+                    read_ctx: node2.read_ctx_seq,
+                    stopped: false,
+                },
+                start_ms,
+                &mut Vec::new(),
+            );
+            let mut stop_eff = Vec::new();
+            node2.on_state_machine_stopped(1, start_ms, &mut stop_eff);
+            assert_eq!(node2.lead_transferee(), Some(3));
+
+            // Node 3 now reports stopped -> must abort transfer to 3 and switch to 1.
+            let mut resp_eff = Vec::new();
+            node2.handle_rpc(
+                RaftRpc::AppendEntriesResp {
+                    term,
+                    from: 3,
+                    success: true,
+                    match_index: node2.last_log_index(),
+                    conflict_term: LeaderTerm(0),
+                    conflict_index: 0,
+                    read_ctx: node2.read_ctx_seq,
+                    stopped: true,
+                },
+                start_ms + 10,
+                &mut resp_eff,
+            );
+            assert_eq!(node2.lead_transferee(), Some(1));
+        }
+
+        // Subcase B: chosen target times out -> falls back to other healthy voter, then stops
+        // after exhausting all voters in this term (no infinite TimeoutNow loop).
+        {
+            let (_node1, mut node2, _node3, start_ms) =
+                elect_node2_with_node1_dropped(25, 100, 200, false);
+            let term = node2.current_term();
+            node2.handle_rpc(
+                RaftRpc::AppendEntriesResp {
+                    term,
+                    from: 1,
+                    success: true,
+                    match_index: node2.last_log_index(),
+                    conflict_term: LeaderTerm(0),
+                    conflict_index: 0,
+                    read_ctx: node2.read_ctx_seq,
+                    stopped: false,
+                },
+                start_ms,
+                &mut Vec::new(),
+            );
+
+            // Equal match_index -> tie-break picks smaller voter ID (node 1).
+            let mut stop_eff = Vec::new();
+            node2.on_state_machine_stopped(1, start_ms, &mut stop_eff);
+            assert_eq!(node2.lead_transferee(), Some(1));
+
+            // Advance past election_timeout_max_ms (200 ms) without node 1 taking over.
+            let t1 = start_ms + 200;
+            let mut tick1 = Vec::new();
+            node2.tick(t1, &mut tick1);
+            assert_eq!(
+                node2.lead_transferee(),
+                Some(3),
+                "timeout on voter 1 must fall back to proven-healthy voter 3"
+            );
+            assert!(tick1.iter().any(|e| matches!(
+                e,
+                RaftEffect::SendRpc {
+                    to: 3,
+                    rpc: RaftRpc::TimeoutNow { .. }
+                }
+            )));
+
+            // Keep quorum alive so check_quorum does not step down, and advance past voter 3's timeout.
+            node2.peers.get_mut(&3).unwrap().last_ack_ms = t1 + 100;
+            let t2 = t1 + 200;
+            let mut tick2 = Vec::new();
+            node2.tick(t2, &mut tick2);
+            assert_eq!(
+                node2.lead_transferee(),
+                None,
+                "after every healthy voter has been tried in this term, auto-transfer must stop"
+            );
+            assert!(!tick2.iter().any(|e| matches!(
+                e,
+                RaftEffect::SendRpc {
+                    rpc: RaftRpc::TimeoutNow { .. },
+                    ..
+                }
+            )));
+
+            // Subsequent ticks must emit zero TimeoutNow RPCs in the same term.
+            let mut tick3 = Vec::new();
+            node2.tick(t2 + 50, &mut tick3);
+            assert_eq!(node2.lead_transferee(), None);
+            assert!(!tick3.iter().any(|e| matches!(
+                e,
+                RaftEffect::SendRpc {
+                    rpc: RaftRpc::TimeoutNow { .. },
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[test]
+    fn stopped_follower_ignores_timeout_now() {
+        let (_node1, _node2, mut node3, now_ms) =
+            elect_node2_with_node1_dropped(25, 100, 200, false);
+        node3.stopped_at = Some(1);
+        let term = node3.current_term();
+
+        for rpc_term in [term, LeaderTerm(term.0 + 1)] {
+            let mut eff = Vec::new();
+            node3.handle_rpc(
+                RaftRpc::TimeoutNow {
+                    term: rpc_term,
+                    from: 2,
+                },
+                now_ms,
+                &mut eff,
+            );
+            assert_eq!(node3.role(), Role::Follower);
+            assert_eq!(node3.current_term(), term);
+            assert!(eff.is_empty(), "stopped follower must ignore TimeoutNow");
+        }
     }
 }

@@ -949,6 +949,10 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                     job_id: JobId::new(2, 9),
                     tenant_id: 99,
                     runtime: rvisor_protocol::JobRuntime::Rvisor,
+                    tier: JobTier::Spot,
+                    preemption_outcome: PreemptionOutcome::Stop,
+                    cpu_millis: 1500,
+                    memory_mib: 512,
                     state: JobState::Exited,
                     worker_id: 100,
                     attempt: Attempt(3),
@@ -961,6 +965,10 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                     job_id: JobId::new(2, 10),
                     tenant_id: 100,
                     runtime: rvisor_protocol::JobRuntime::Bare,
+                    tier: JobTier::Batch,
+                    preemption_outcome: PreemptionOutcome::Terminate,
+                    cpu_millis: 2000,
+                    memory_mib: 1024,
                     state: JobState::Running,
                     worker_id: 101,
                     attempt: Attempt(1),
@@ -1056,6 +1064,9 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
         ControlMessage::ShardCapabilitiesReply {
             supported_version: SHARD_SM_VERSION_V2,
             effective_version: SHARD_SM_VERSION_V2,
+        },
+        ControlMessage::Error {
+            message: "not leader (term=3, hint=Some(2), leader_rpc=127.0.0.1:7002)".into(),
         },
     ];
 

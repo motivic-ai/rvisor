@@ -36,9 +36,10 @@ use core::mem::offset_of;
 use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
 use rvisor_kernel_abi::signal::{
     SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGUSR1,
@@ -1549,6 +1550,247 @@ impl Drop for InitStubGuard {
     }
 }
 
+/// A freshly spawned, ready-to-use stub process that has not yet been bound to
+/// a [`SpaceId`].
+struct PooledStub {
+    tgid: i32,
+    parent_sock: Option<OwnedFd>,
+}
+
+impl PooledStub {
+    fn into_parts(mut self) -> (i32, OwnedFd) {
+        let tgid = self.tgid;
+        self.tgid = 0;
+        let parent_sock = self
+            .parent_sock
+            .take()
+            .expect("PooledStub parent_sock already taken");
+        (tgid, parent_sock)
+    }
+}
+
+impl Drop for PooledStub {
+    fn drop(&mut self) {
+        let tgid = self.tgid;
+        if tgid > 0 {
+            self.tgid = 0;
+            // SAFETY: `tgid` is our own live, not-yet-reaped pooled stub child PID.
+            let _ = unsafe { raw_syscall2(SYS_KILL, tgid as usize, SIGKILL as usize) };
+            // Close the control socket before waiting so EOF is delivered alongside SIGKILL.
+            self.parent_sock = None;
+            kill_and_reap_tid(tgid, tgid);
+        }
+    }
+}
+
+fn spawn_raw_stub(template: StubTemplate) -> Result<PooledStub, PlatformError> {
+    let (parent_sock, child_sock) = create_socketpair().map_err(errno_to_platform_error)?;
+    let warden_pid = current_pid();
+    let stub_pid = spawn_stub_process(
+        template,
+        warden_pid,
+        child_sock.as_raw_fd(),
+        parent_sock.as_raw_fd(),
+    )
+    .map_err(errno_to_platform_error)?;
+
+    // Close parent's copy of child_sock immediately so EOF detects stub exit.
+    drop(child_sock);
+    let mut guard = InitStubGuard::new(stub_pid);
+
+    // Wait for the stub's ready notification (confirms PDEATHSIG + munmap done).
+    let ready = recv_stub_resp(parent_sock.as_raw_fd()).map_err(errno_to_platform_error)?;
+    if ready.result != 0 {
+        return Err(errno_to_platform_error((-ready.result) as i32));
+    }
+
+    guard.disarm();
+    Ok(PooledStub {
+        tgid: stub_pid,
+        parent_sock: Some(parent_sock),
+    })
+}
+
+/// Initial and maximum backoff when the pool refill thread hits a spawn error.
+const REFILL_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+const REFILL_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+fn env_stub_pool_size() -> Option<usize> {
+    static ENV: OnceLock<Option<usize>> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("RVISOR_PTRACE_STUB_POOL")
+            .ok()?
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| n.min(PtracePlatform::MAX_STUB_POOL_SIZE))
+    })
+}
+
+struct StubPoolState {
+    ready: VecDeque<PooledStub>,
+    shutdown: bool,
+    last_failed: bool,
+    take_gen: u64,
+}
+
+struct StubPoolShared {
+    /// Leaf lock: never held across `spawn_raw_stub`, `PooledStub::drop`, or any
+    /// other platform/space lock.
+    state: Mutex<StubPoolState>,
+    cv: Condvar,
+    target: usize,
+    template: StubTemplate,
+}
+
+impl StubPoolShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StubPoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Small pool of pre-booted, never-used stub processes refilled off the caller's path.
+struct StubPool {
+    shared: Arc<StubPoolShared>,
+    refill_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StubPool {
+    fn new(target: usize, template: StubTemplate) -> Option<Self> {
+        let target = target.min(PtracePlatform::MAX_STUB_POOL_SIZE);
+        if target == 0 {
+            return None;
+        }
+        let shared = Arc::new(StubPoolShared {
+            state: Mutex::new(StubPoolState {
+                ready: VecDeque::with_capacity(target),
+                shutdown: false,
+                last_failed: false,
+                take_gen: 0,
+            }),
+            cv: Condvar::new(),
+            target,
+            template,
+        });
+        let bg = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("rvisor-ptrace-pool".into())
+            .spawn(move || refill_loop(bg))
+            .ok()?;
+        Some(Self {
+            shared,
+            refill_thread: Some(handle),
+        })
+    }
+
+    /// Take one ready stub without ever waiting for a refill.
+    fn take(&self) -> Option<PooledStub> {
+        let mut st = self.shared.lock();
+        st.take_gen = st.take_gen.wrapping_add(1);
+        st.last_failed = false;
+        let stub = st.ready.pop_front();
+        let should_wake = !st.shutdown && st.ready.len() < self.shared.target;
+        drop(st);
+        if should_wake {
+            self.shared.cv.notify_one();
+        }
+        stub
+    }
+
+    fn pooled_pids(&self) -> Vec<i32> {
+        self.shared.lock().ready.iter().map(|s| s.tgid).collect()
+    }
+
+    #[cfg(test)]
+    fn target(&self) -> usize {
+        self.shared.target
+    }
+}
+
+impl Drop for StubPool {
+    fn drop(&mut self) {
+        let drained: Vec<PooledStub> = {
+            let mut st = self.shared.lock();
+            st.shutdown = true;
+            st.ready.drain(..).collect()
+        };
+        self.shared.cv.notify_all();
+        drop(drained);
+        if let Some(handle) = self.refill_thread.take() {
+            let _ = handle.join();
+        }
+        let leftover: Vec<PooledStub> = self.shared.lock().ready.drain(..).collect();
+        drop(leftover);
+    }
+}
+
+fn refill_loop(shared: Arc<StubPoolShared>) {
+    let mut backoff = REFILL_BACKOFF_INITIAL;
+    let mut seen_take_gen = 0u64;
+    loop {
+        {
+            let mut st = shared.lock();
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                if st.take_gen != seen_take_gen {
+                    seen_take_gen = st.take_gen;
+                    backoff = REFILL_BACKOFF_INITIAL;
+                }
+                if st.ready.len() < shared.target && !st.last_failed {
+                    break;
+                }
+                if st.ready.len() < shared.target && st.last_failed {
+                    let (guard, timeout) = shared
+                        .cv
+                        .wait_timeout(st, backoff)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = guard;
+                    if st.shutdown {
+                        return;
+                    }
+                    if st.take_gen != seen_take_gen {
+                        seen_take_gen = st.take_gen;
+                        st.last_failed = false;
+                        backoff = REFILL_BACKOFF_INITIAL;
+                    } else if timeout.timed_out() {
+                        st.last_failed = false;
+                        backoff = (backoff * 2).min(REFILL_BACKOFF_MAX);
+                    }
+                    continue;
+                }
+                st = shared
+                    .cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        // Spawn outside `shared.state` so `take()` and `drop()` never wait on a spawn.
+        let spawned = spawn_raw_stub(shared.template);
+
+        let mut st = shared.lock();
+        match spawned {
+            Ok(stub) => {
+                backoff = REFILL_BACKOFF_INITIAL;
+                st.last_failed = false;
+                if st.shutdown || st.ready.len() >= shared.target {
+                    drop(st);
+                    drop(stub);
+                } else {
+                    st.ready.push_back(stub);
+                }
+            }
+            Err(_) => {
+                st.last_failed = true;
+            }
+        }
+    }
+}
+
 // ---- Address space (one isolated stub process) ----
 
 struct Space {
@@ -1574,31 +1816,11 @@ struct Space {
 }
 
 impl Space {
-    fn spawn(id: SpaceId, template: StubTemplate) -> Result<Arc<Self>, PlatformError> {
-        let (parent_sock, child_sock) = create_socketpair().map_err(errno_to_platform_error)?;
-        let warden_pid = current_pid();
-        let stub_pid = spawn_stub_process(
-            template,
-            warden_pid,
-            child_sock.as_raw_fd(),
-            parent_sock.as_raw_fd(),
-        )
-        .map_err(errno_to_platform_error)?;
-
-        // Close parent's copy of child_sock immediately so EOF detects stub exit.
-        drop(child_sock);
-        let mut guard = InitStubGuard::new(stub_pid);
-
-        // Wait for the stub's ready notification (confirms PDEATHSIG + munmap done).
-        let ready = recv_stub_resp(parent_sock.as_raw_fd()).map_err(errno_to_platform_error)?;
-        if ready.result != 0 {
-            return Err(errno_to_platform_error((-ready.result) as i32));
-        }
-
-        guard.disarm();
-        Ok(Arc::new(Self {
+    fn from_pooled(id: SpaceId, template: StubTemplate, stub: PooledStub) -> Arc<Self> {
+        let (tgid, parent_sock) = stub.into_parts();
+        Arc::new(Self {
             id,
-            tgid: stub_pid,
+            tgid,
             template,
             alive: AtomicBool::new(true),
             reaped: AtomicBool::new(false),
@@ -1606,7 +1828,11 @@ impl Space {
             ctrl: Mutex::new(Some(parent_sock)),
             vcpu_tids: Mutex::new(Vec::new()),
             reap_lock: RwLock::new(()),
-        }))
+        })
+    }
+
+    fn spawn(id: SpaceId, template: StubTemplate) -> Result<Arc<Self>, PlatformError> {
+        Ok(Self::from_pooled(id, template, spawn_raw_stub(template)?))
     }
 
     fn rpc(&self, req: &StubReq, fd: Option<RawFd>) -> Result<i64, PlatformError> {
@@ -2156,9 +2382,16 @@ pub struct PtracePlatform {
     next_vcpu_id: AtomicU32,
     spaces: RwLock<HashMap<u64, Arc<Space>>>,
     vcpus: RwLock<HashMap<u32, Arc<Vcpu>>>,
+    stub_pool: Option<StubPool>,
 }
 
 impl PtracePlatform {
+    /// Maximum number of pre-booted stubs kept in the ptrace stub pool.
+    pub const MAX_STUB_POOL_SIZE: usize = 8;
+
+    /// Default number of pre-booted stubs kept in the ptrace stub pool.
+    pub const DEFAULT_STUB_POOL_SIZE: usize = 1;
+
     /// Create a new Linux x86-64 [`PtracePlatform`] wired to the global [`BackingRegistry`].
     pub fn new() -> Result<Self, PlatformError> {
         Self::with_registry(BackingRegistry::global())
@@ -2166,12 +2399,27 @@ impl PtracePlatform {
 
     /// Create a new Linux x86-64 [`PtracePlatform`] using a specific [`BackingRegistry`].
     pub fn with_registry(registry: Arc<BackingRegistry>) -> Result<Self, PlatformError> {
+        Self::with_registry_and_stub_pool_size(
+            registry,
+            env_stub_pool_size().unwrap_or(Self::DEFAULT_STUB_POOL_SIZE),
+        )
+    }
+
+    /// Create a new Linux x86-64 [`PtracePlatform`] using a specific [`BackingRegistry`]
+    /// and explicit stub pool target size (`0` disables the pool and spawns no refill thread;
+    /// values above [`Self::MAX_STUB_POOL_SIZE`] are capped).
+    pub fn with_registry_and_stub_pool_size(
+        registry: Arc<BackingRegistry>,
+        stub_pool_size: usize,
+    ) -> Result<Self, PlatformError> {
         // `ptrace` maps guest pages directly into host stub `mmap`s, so 4 KiB
         // `X86_64_LAYOUT` mappings require a 4 KiB host page size.
         if sys::host_page_size() != X86_64_LAYOUT.page_size as usize {
             return Err(PlatformError::Unsupported);
         }
         let template = stub_template()?;
+        let _ = stub_spawner().map_err(errno_to_platform_error)?;
+        let stub_pool = StubPool::new(stub_pool_size, template);
         Ok(Self {
             registry,
             template,
@@ -2179,7 +2427,17 @@ impl PtracePlatform {
             next_vcpu_id: AtomicU32::new(1),
             spaces: RwLock::new(HashMap::new()),
             vcpus: RwLock::new(HashMap::new()),
+            stub_pool,
         })
+    }
+
+    /// Return the OS PIDs of stubs currently sitting ready in the stub pool.
+    #[doc(hidden)]
+    pub fn debug_pooled_stub_pids(&self) -> Vec<i32> {
+        self.stub_pool
+            .as_ref()
+            .map(StubPool::pooled_pids)
+            .unwrap_or_default()
     }
 
     /// Return the [`BackingRegistry`] associated with this platform.
@@ -2300,6 +2558,7 @@ impl Drop for PtracePlatform {
         for sp in spaces {
             sp.destroy();
         }
+        drop(self.stub_pool.take());
         let mut vcpus = self
             .vcpus
             .write()
@@ -2331,7 +2590,11 @@ impl Platform for PtracePlatform {
             return Err(PlatformError::OutOfMemory);
         }
         let id = SpaceId(raw_id);
-        let space = Space::spawn(id, self.template)?;
+        let space = if let Some(stub) = self.stub_pool.as_ref().and_then(StubPool::take) {
+            Space::from_pooled(id, self.template, stub)
+        } else {
+            Space::spawn(id, self.template)?
+        };
         let mut spaces = self
             .spaces
             .write()
@@ -2819,5 +3082,147 @@ mod tests {
             );
         });
         handle.join().expect("test thread panicked");
+    }
+
+    fn wait_for_pool_size(plat: &PtracePlatform, expected: usize) -> Vec<i32> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let pids = plat.debug_pooled_stub_pids();
+            if pids.len() == expected {
+                return pids;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for pool size {expected}, got {} ({pids:?})",
+                pids.len()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn assert_pid_gone(pid: i32) {
+        // SAFETY: `kill(pid, 0)` only checks process existence without delivering a signal.
+        let rc = check_syscall(unsafe { raw_syscall2(SYS_KILL, pid as usize, 0) });
+        assert_eq!(
+            rc,
+            Err(ESRCH),
+            "expected pooled stub pid {pid} to be reaped (ESRCH), got {rc:?}"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "expected /proc/{pid} to be absent after reap"
+        );
+    }
+
+    #[test]
+    fn stub_pool_serves_prebooted_space_and_refills() {
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::x86_64::X86_64;
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        let reg = Arc::new(BackingRegistry::new());
+        let host = crate::host::LinuxHost::with_registry(Arc::clone(&reg));
+        let plat = PtracePlatform::with_registry_and_stub_pool_size(Arc::clone(&reg), 2)
+            .expect("PtracePlatform::with_registry_and_stub_pool_size");
+
+        let pooled_before = wait_for_pool_size(&plat, 2);
+        assert_eq!(pooled_before.len(), 2);
+
+        let space = plat.new_address_space().expect("new_address_space");
+        let space_pid = plat.stub_pid(space).expect("stub_pid");
+        assert!(
+            pooled_before.contains(&space_pid),
+            "expected space pid {space_pid} to come from pool {pooled_before:?}"
+        );
+
+        let pooled_after = wait_for_pool_size(&plat, 2);
+        assert_eq!(pooled_after.len(), 2);
+        assert!(
+            !pooled_after.contains(&space_pid),
+            "taken space pid {space_pid} must not remain in pool {pooled_after:?}"
+        );
+
+        // Execute a minimal `mov eax, 39; syscall` guest snippet inside the pooled space.
+        let code_va = 0x40_0000u64;
+        let stack_top = 0x7eff_ff00_0000u64;
+        let region = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc_backing");
+        let code: &[u8] = &[0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        // SAFETY: `region.base` is a fresh writable 4 KiB backing allocation.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), region.base as *mut u8, code.len());
+        }
+        plat.map(
+            space,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: region.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code page");
+
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+        let mut regs = X86_64::init_user_regs(code_va, stack_top);
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.rax, SYS_GETPID as u64);
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(space)
+            .expect("destroy_address_space");
+        host.release_region(region.id).expect("release_region");
+        drop(plat);
+    }
+
+    #[test]
+    fn stub_pool_zero_spawns_nothing_and_caps_at_max() {
+        let reg = Arc::new(BackingRegistry::new());
+        let plat0 = PtracePlatform::with_registry_and_stub_pool_size(Arc::clone(&reg), 0)
+            .expect("PtracePlatform pool=0");
+        assert!(plat0.stub_pool.is_none());
+        assert!(plat0.debug_pooled_stub_pids().is_empty());
+        drop(plat0);
+
+        let plat_cap = PtracePlatform::with_registry_and_stub_pool_size(reg, 99)
+            .expect("PtracePlatform pool=99");
+        let pool = plat_cap.stub_pool.as_ref().expect("pool enabled");
+        assert_eq!(pool.target(), PtracePlatform::MAX_STUB_POOL_SIZE);
+        assert!(plat_cap.debug_pooled_stub_pids().len() <= PtracePlatform::MAX_STUB_POOL_SIZE);
+        drop(plat_cap);
+    }
+
+    #[test]
+    fn stub_pool_drop_reaps_all_pooled_stubs_without_leaks() {
+        let reg = Arc::new(BackingRegistry::new());
+
+        // Case 1: drop immediately after pool fills without taking any space.
+        let plat1 = PtracePlatform::with_registry_and_stub_pool_size(Arc::clone(&reg), 2)
+            .expect("PtracePlatform pool=2 (case 1)");
+        let pids1 = wait_for_pool_size(&plat1, 2);
+        drop(plat1);
+        for pid in pids1 {
+            assert_pid_gone(pid);
+        }
+
+        // Case 2: take one pooled stub, wait for refill, then drop platform with
+        // both an active space and pooled stubs alive.
+        let plat2 = PtracePlatform::with_registry_and_stub_pool_size(reg, 2)
+            .expect("PtracePlatform pool=2 (case 2)");
+        let initial_pids = wait_for_pool_size(&plat2, 2);
+        let space = plat2.new_address_space().expect("new_address_space");
+        let active_pid = plat2.stub_pid(space).expect("stub_pid");
+        let refilled_pids = wait_for_pool_size(&plat2, 2);
+        let mut all_pids = initial_pids;
+        all_pids.push(active_pid);
+        all_pids.extend(refilled_pids);
+        all_pids.sort_unstable();
+        all_pids.dedup();
+        drop(plat2);
+        for pid in all_pids {
+            assert_pid_gone(pid);
+        }
     }
 }

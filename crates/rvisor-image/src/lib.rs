@@ -76,8 +76,10 @@ pub use gpu_layer::{
     ingest_gpu_userspace_layer, ingest_gpu_userspace_layer_from_dir,
 };
 pub use ingest::{
-    DEFAULT_SMALL_FILE_THRESHOLD, IngestOptions, IngestResult, IngestStats, ingest_dir,
-    ingest_docker_save, ingest_oci_dir, ingest_oci_tar, ingest_rootfs_tar, ingest_single_binary,
+    DEFAULT_SMALL_FILE_THRESHOLD, IngestMemoryBreakdown, IngestMemoryProfile, IngestOptions,
+    IngestPhaseSample, IngestResult, IngestStats, ProcMemSnapshot, ingest_dir, ingest_docker_save,
+    ingest_oci_dir, ingest_oci_tar, ingest_rootfs_tar, ingest_rootfs_tar_profiled,
+    ingest_single_binary,
 };
 pub use overlay::{
     ImageOverlay, OverlayCommitResult, OverlayExtentPatch, OverlayMetadataPatch, OverlayNodeMeta,

@@ -5531,3 +5531,166 @@ fn proc_task_stat_and_status_reflect_running_sleeping_stopped_and_zombie() {
 // Keep `S_IFLNK` / `S_IFREG` verified in scope.
 #[allow(dead_code)]
 const _SANITY_MODES: (u32, u32) = (S_IFREG, S_IFLNK);
+
+#[test]
+fn proc_maps_deduplicates_deleted_fallback_lookups_per_origin() {
+    use core::sync::atomic::AtomicUsize;
+    use rvisor_kernel_core::kind::{AddressSpace, Dentry, Mount};
+    use rvisor_kernel_fs::{
+        BackingEntry, FileKind, Filesystem, FilesystemConfig, FsBacking, ProcMemory,
+    };
+    use rvisor_kernel_mm::{MappingFlags, MappingKind, NamedVmaInfo, VmaInfo, VmaOrigin};
+
+    struct CountingBacking {
+        lookups: Arc<AtomicUsize>,
+    }
+
+    impl FsBacking for CountingBacking {
+        fn supports_lookup_miss(&self) -> bool {
+            true
+        }
+
+        fn lookup(&self, _parent_ino: u64, name: &[u8]) -> Result<Option<BackingEntry>, Errno> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            if name == b"app.elf" {
+                Ok(Some(BackingEntry {
+                    ino: 42,
+                    mode: S_IFREG | 0o755,
+                    uid: 0,
+                    gid: 0,
+                    nlink: 1,
+                    rdev: 0,
+                    size: 4096,
+                    file_kind: FileKind::REGULAR,
+                    backend_id: 0,
+                    symlink_target: None,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    struct FixedProcMem {
+        vmas: Vec<NamedVmaInfo>,
+    }
+
+    impl ProcMemory for FixedProcMem {
+        fn vmas(&self, _space: Handle<AddressSpace>) -> Vec<VmaInfo> {
+            self.vmas.iter().map(|n| n.vma).collect()
+        }
+
+        fn named_vmas(&self, _space: Handle<AddressSpace>) -> Vec<NamedVmaInfo> {
+            self.vmas.clone()
+        }
+    }
+
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o555)
+        .unwrap();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/vol", 0o755)
+        .unwrap();
+
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let vol_fs = Filesystem::new(
+        Arc::clone(&env.quiescence),
+        &env.thread,
+        FilesystemConfig::compact("vol"),
+        Some(Arc::new(CountingBacking {
+            lookups: Arc::clone(&lookups),
+        })),
+    )
+    .unwrap();
+    let vol_dev = vol_fs.id().raw();
+    let vol_mount: Handle<Mount> = env
+        .vfs
+        .mount_at(&env.thread, env.fs_ctx, b"/vol", vol_fs, MountFlags::EMPTY)
+        .unwrap();
+
+    let _procfs = env
+        .vfs
+        .mount_procfs(&env.thread, env.fs_ctx, b"/proc", ProcFsConfig::default())
+        .unwrap();
+
+    let space = Handle::<AddressSpace>::from_raw_parts(1, 1);
+    let spawned = env
+        .tasks
+        .spawn_init_process(
+            &env.thread,
+            TaskHandleSet {
+                address_space: space,
+                ..TaskHandleSet::default()
+            },
+        )
+        .unwrap();
+
+    // Stale/evicted dentry handle so `dentry_pin_word` returns None and triggers fallback walk.
+    let evicted_dentry = Handle::<Dentry>::from_raw_parts(999, 1);
+    let app_origin = Arc::new(VmaOrigin::new(
+        "/vol/app.elf",
+        vol_dev,
+        42,
+        vol_mount,
+        evicted_dentry,
+        false,
+    ));
+    let missing_origin = Arc::new(VmaOrigin::new(
+        "/vol/missing.so",
+        vol_dev,
+        99,
+        vol_mount,
+        evicted_dentry,
+        false,
+    ));
+
+    let mut named_vmas = Vec::new();
+    for i in 0..4u64 {
+        named_vmas.push(NamedVmaInfo {
+            vma: VmaInfo {
+                start: 0x0040_0000 + i * 0x1000,
+                end: 0x0040_1000 + i * 0x1000,
+                prot: Prot::READ,
+                kind: MappingKind::File,
+                flags: MappingFlags::PRIVATE,
+                file_content: Handle::INVALID,
+                file_offset: i * 0x1000,
+            },
+            origin: Some(Arc::clone(&app_origin)),
+        });
+    }
+    for i in 0..3u64 {
+        named_vmas.push(NamedVmaInfo {
+            vma: VmaInfo {
+                start: 0x0050_0000 + i * 0x1000,
+                end: 0x0050_1000 + i * 0x1000,
+                prot: Prot::READ,
+                kind: MappingKind::File,
+                flags: MappingFlags::PRIVATE,
+                file_content: Handle::INVALID,
+                file_offset: i * 0x1000,
+            },
+            origin: Some(Arc::clone(&missing_origin)),
+        });
+    }
+    env.vfs
+        .set_proc_memory(Arc::new(FixedProcMem { vmas: named_vmas }));
+
+    let maps = env.read_to_string(b"/proc/1/maps").unwrap();
+
+    // 4 VMAs of /vol/app.elf + 3 VMAs of /vol/missing.so => 2 distinct origins => 2 lookups!
+    assert_eq!(
+        lookups.load(Ordering::Relaxed),
+        2,
+        "expected exactly 1 fallback lookup per distinct origin; maps:\n{maps}"
+    );
+    assert_eq!(maps.matches("/vol/app.elf\n").count(), 4, "{maps}");
+    assert_eq!(
+        maps.matches("/vol/missing.so (deleted)\n").count(),
+        3,
+        "{maps}"
+    );
+    let _ = env.tasks.exit_task(spawned.owner, 0, &env.thread);
+    assert_eq!(held_lock_count(), 0);
+}

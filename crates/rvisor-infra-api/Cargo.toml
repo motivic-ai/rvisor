@@ -19,6 +19,9 @@ rvisor-infra-svid = { workspace = true }
 ring = { workspace = true }
 socket2 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true }
+
 [dev-dependencies]
 flate2 = { workspace = true }
 

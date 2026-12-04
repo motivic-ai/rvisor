@@ -736,15 +736,29 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
 
     // Exactly one succeeds and the other is rejected with LoopDetected (never both succeed!).
     match (r1, r2) {
-        (Ok(VolumeResponse::Attr { attr }), Err(VolumeError::LoopDetected { .. })) => {
+        (
+            Ok(VolumeResponse::Renamed {
+                attr,
+                replaced_inode,
+            }),
+            Err(VolumeError::LoopDetected { .. }),
+        ) => {
             assert_eq!(attr.inode, dir_a);
             assert_eq!(attr.parent, dir_b);
+            assert_eq!(replaced_inode, None);
         }
-        (Err(VolumeError::LoopDetected { .. }), Ok(VolumeResponse::Attr { attr })) => {
+        (
+            Err(VolumeError::LoopDetected { .. }),
+            Ok(VolumeResponse::Renamed {
+                attr,
+                replaced_inode,
+            }),
+        ) => {
             assert_eq!(attr.inode, dir_b);
             assert_eq!(attr.parent, dir_a);
+            assert_eq!(replaced_inode, None);
         }
-        other => panic!("expected one Ok(Attr) and one LoopDetected, got {other:?}"),
+        other => panic!("expected one Ok(Renamed) and one LoopDetected, got {other:?}"),
     }
 }
 
@@ -4201,7 +4215,7 @@ fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
         other => panic!("expected Attr, got {other:?}"),
     };
 
-    // Normal cross-directory rename returns Attr with updated parent.
+    // Normal cross-directory rename returns Renamed with updated parent and replaced_inode: None.
     let moved = match call(
         &svc,
         sess,
@@ -4215,13 +4229,19 @@ fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
     )
     .unwrap()
     {
-        VolumeResponse::Attr { attr } => attr,
-        other => panic!("expected Attr on rename, got {other:?}"),
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            assert_eq!(replaced_inode, None);
+            attr
+        }
+        other => panic!("expected Renamed on rename, got {other:?}"),
     };
     assert_eq!(moved.inode, file.inode);
     assert_eq!(moved.parent, dir_b.inode);
 
-    // Dedupe retry with same seq returns cached Attr.
+    // Dedupe retry with same seq returns cached Renamed.
     let retried = match call(
         &svc,
         sess,
@@ -4235,12 +4255,18 @@ fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
     )
     .unwrap()
     {
-        VolumeResponse::Attr { attr } => attr,
-        other => panic!("expected cached Attr on dedupe retry, got {other:?}"),
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            assert_eq!(replaced_inode, None);
+            attr
+        }
+        other => panic!("expected cached Renamed on dedupe retry, got {other:?}"),
     };
     assert_eq!(retried, moved);
 
-    // Self-rename (no-op path) returns Attr of the source inode.
+    // Self-rename (no-op path) returns Renamed of the source inode with replaced_inode: None.
     let self_moved = match call(
         &svc,
         sess,
@@ -4254,13 +4280,19 @@ fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
     )
     .unwrap()
     {
-        VolumeResponse::Attr { attr } => attr,
-        other => panic!("expected Attr on self-rename no-op, got {other:?}"),
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            assert_eq!(replaced_inode, None);
+            attr
+        }
+        other => panic!("expected Renamed on self-rename no-op, got {other:?}"),
     };
     assert_eq!(self_moved.inode, file.inode);
     assert_eq!(self_moved.parent, dir_b.inode);
 
-    // WAL replay recovers both the renamed state and the cached Attr dedupe reply.
+    // WAL replay recovers both the renamed state and the cached Renamed dedupe reply.
     drop(svc);
     let reopened = VolumeService::open(store, log, clock, None, VolumeServiceConfig::default())
         .expect("reopen volume service from WAL");
@@ -4277,10 +4309,75 @@ fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
     )
     .unwrap()
     {
-        VolumeResponse::Attr { attr } => attr,
-        other => panic!("expected cached Attr after WAL replay, got {other:?}"),
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            assert_eq!(replaced_inode, None);
+            attr
+        }
+        other => panic!("expected cached Renamed after WAL replay, got {other:?}"),
     };
     assert_eq!(replayed_dedupe, moved);
+
+    // Replacing rename returns `replaced_inode: Some(victim.inode)`, and `Unlink` returns
+    // `Unlinked { deleted_inode }`.
+    let victim = match call(
+        &reopened,
+        sess,
+        6,
+        VolumeRequest::Create {
+            parent: dir_b.inode,
+            name: "victim.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr on create victim, got {other:?}"),
+    };
+    let replaced_resp = call(
+        &reopened,
+        sess,
+        7,
+        VolumeRequest::Rename {
+            old_parent: dir_b.inode,
+            old_name: "f_moved.txt".into(),
+            new_parent: dir_b.inode,
+            new_name: "victim.txt".into(),
+        },
+    )
+    .unwrap();
+    match replaced_resp {
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            assert_eq!(attr.inode, file.inode);
+            assert_eq!(replaced_inode, Some(victim.inode));
+        }
+        other => panic!("expected Renamed with replaced_inode, got {other:?}"),
+    }
+    assert_eq!(
+        call(
+            &reopened,
+            sess,
+            8,
+            VolumeRequest::Unlink {
+                parent: dir_b.inode,
+                name: "victim.txt".into(),
+                is_dir: false,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unlinked {
+            deleted_inode: file.inode,
+        }
+    );
 }
 
 #[test]
@@ -4336,11 +4433,17 @@ fn open_session_preserves_applied_seqs_only_for_same_instance_and_same_epoch() {
     )
     .unwrap()
     {
-        VolumeResponse::Attr { attr } => attr,
-        other => panic!("expected Attr, got {other:?}"),
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            assert_eq!(replaced_inode, None);
+            attr
+        }
+        other => panic!("expected Renamed, got {other:?}"),
     };
     assert_eq!(renamed.inode, created.inode);
-    assert!(matches!(
+    assert_eq!(
         call(
             &svc,
             s1,
@@ -4352,8 +4455,10 @@ fn open_session_preserves_applied_seqs_only_for_same_instance_and_same_epoch() {
             },
         )
         .unwrap(),
-        VolumeResponse::Unit
-    ));
+        VolumeResponse::Unlinked {
+            deleted_inode: created.inode,
+        }
+    );
 
     // 1. Reopen with SAME client_instance and SAME placement_epoch -> keeps applied_seqs!
     let (s2, _, _) = svc
@@ -4392,11 +4497,12 @@ fn open_session_preserves_applied_seqs_only_for_same_instance_and_same_epoch() {
             },
         )
         .unwrap(),
-        VolumeResponse::Attr {
-            attr: renamed.clone()
+        VolumeResponse::Renamed {
+            attr: renamed.clone(),
+            replaced_inode: None,
         }
     );
-    assert!(matches!(
+    assert_eq!(
         call(
             &svc,
             s2,
@@ -4408,8 +4514,10 @@ fn open_session_preserves_applied_seqs_only_for_same_instance_and_same_epoch() {
             },
         )
         .unwrap(),
-        VolumeResponse::Unit
-    ));
+        VolumeResponse::Unlinked {
+            deleted_inode: created.inode,
+        }
+    );
 
     // 2. Eviction past max_session_dedup_entries (4): push seqs 4, 5 so seq 1 is evicted
     //    while seqs 2..=5 stay cached across another same-instance same-epoch reopen.

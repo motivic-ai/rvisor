@@ -45,7 +45,6 @@ use crate::runtime::{
     abandon_gpu_broker, ensure_host_initialized, monotonic_nanos, now_unix_ms,
 };
 use crate::services::NicSource;
-use crate::snapshot::connect_pager_blob_store;
 use crate::tty::TtySize;
 use crate::volume::connect_volume_pager;
 
@@ -222,15 +221,10 @@ fn run_control_socket_inner<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    // Bound before the control socket, so a worker that reached the control socket can
-    // already connect here to hand over the NIC.
-    let nic = args
-        .nic_socket
-        .as_deref()
-        .map(NicSource::listen)
-        .transpose()?;
-    // Rule: Bind the listening Unix control socket BEFORE booting any guest.
-    // The warden NEVER connects out; the worker connects to it.
+    // Create the control-socket and exit-journal parent directories first (which also creates
+    // `--job-dir D` when `--job-dir D --export-root D/custom.id` is passed), then validate
+    // `--export-root` BEFORE binding `--nic-socket` or `--control-socket` so a missing or
+    // non-directory explicit export parent never leaves an orphan NIC socket behind.
     if let Some(parent) = args.control_socket.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -250,6 +244,15 @@ where
         }
         crate::rootfs::remove_stale_export_file(path)?;
     }
+    // Bound before the control socket, so a worker that reached the control socket can
+    // already connect here to hand over the NIC.
+    let nic = args
+        .nic_socket
+        .as_deref()
+        .map(NicSource::listen)
+        .transpose()?;
+    // Rule: Bind the listening Unix control socket BEFORE booting any guest.
+    // The warden NEVER connects out; the worker connects to it.
     let server = Arc::new(WardenControlServer::bind_with_config(
         &args.control_socket,
         control_config,
@@ -608,6 +611,13 @@ fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
     out
 }
 
+fn format_gpu_resume_failure(msg: String, fatal_error: Option<&str>) -> WardenError {
+    match fatal_error {
+        Some(fatal) => WardenError::Gpu(format!("{msg}; kernel fatal_error={fatal}")),
+        None => WardenError::Gpu(msg),
+    }
+}
+
 fn report_manifest_start_failure(server: &WardenControlServer, err: &WardenError, timing: &str) {
     // Whoever reads stderr when the error arrives finds the timing lines there.
     if !timing.is_empty() {
@@ -757,10 +767,19 @@ fn start_sandbox_from_manifest(
         let end = Instant::now();
         let longest_gap = longest_gap.get().max(end - last_change.get());
         let after = sandbox.backing_stats();
+        let fatal_error = if resumed.is_err() {
+            sandbox.fatal_error()
+        } else {
+            None
+        };
+        let fatal_suffix = fatal_error
+            .as_deref()
+            .map(|f| format!(" fatal_error={f}"))
+            .unwrap_or_default();
         let timing = format!(
             concat!(
                 "rvisor-warden: GPU checkpoint resume {} {} ms\n",
-                "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={} longest_gap_ms={}\n"
+                "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={} longest_gap_ms={}{}\n"
             ),
             if resumed.is_ok() {
                 "took"
@@ -776,9 +795,10 @@ fn start_sandbox_from_manifest(
             after.zero_faults - before.zero_faults,
             after.warm_cache_hits - before.warm_cache_hits,
             longest_gap.as_millis(),
+            fatal_suffix,
         );
         if let Err(msg) = resumed {
-            let err = &WardenError::Gpu(msg);
+            let err = &format_gpu_resume_failure(msg, fatal_error.as_deref());
             watch_restore_teardown(
                 KILL_REAP_WAIT,
                 SNAPSHOT_TEARDOWN_TIMEOUT,
@@ -834,21 +854,41 @@ fn start_sandbox_from_blob_dir<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    let volume_pager = match &args.pager_socket {
-        Some(socket) if !args.volumes.is_empty() => Some(connect_volume_pager(req.job_id, socket)?),
-        _ => None,
-    };
-    let base_store: Arc<dyn BlobStore> = match (&volume_pager, &args.pager_socket) {
-        (Some(pager), _) => pager.clone(),
-        (None, Some(socket)) => connect_pager_blob_store(req.job_id, socket)?,
-        (None, None) => Arc::new(LocalDirStore::open(&args.blob_dir)?),
+    let pager = args
+        .pager_socket
+        .as_deref()
+        .map(|socket| connect_volume_pager(req.job_id, socket))
+        .transpose()?;
+    let base_store: Arc<dyn BlobStore> = match &pager {
+        Some(pager) => pager.clone(),
+        None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let (boot, options) = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    if !args.volumes.is_empty() && !options.volume_mounts.is_empty() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec sets `volume_mounts`, which cannot be combined with `--volume`"
+                .into(),
+        ));
+    }
     if options.export_root && !args.volumes.is_empty() {
         return Err(WardenError::Cli(
             "the cold-boot spec asks for a root export, which cannot be combined with `--volume`"
                 .into(),
+        ));
+    }
+    if options.export_root && !options.volume_mounts.is_empty() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec asks for a root export, which cannot be combined with `volume_mounts`"
+                .into(),
+        ));
+    }
+    if !options.volume_mounts.is_empty()
+        && args.export_root.is_some()
+        && !args.export_root_from_job_dir
+    {
+        return Err(WardenError::Cli(
+            "`--export-root` cannot be combined with cold-boot spec `volume_mounts`".into(),
         ));
     }
     if options.export_root && args.export_root.is_none() {
@@ -857,6 +897,20 @@ where
                 .into(),
         ));
     }
+    let volume_mounts = if !options.volume_mounts.is_empty() {
+        options.volume_mounts
+    } else {
+        args.volumes.clone()
+    };
+    let volume_pager = if volume_mounts.is_empty() {
+        None
+    } else {
+        Some(pager.ok_or_else(|| {
+            WardenError::Volume(
+                "cold-boot spec `volume_mounts` requires `--pager-socket <path>`".into(),
+            )
+        })?)
+    };
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
@@ -865,7 +919,7 @@ where
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         export_root_at_exit: options.export_root,
         cwd: options.cwd,
-        volume_mounts: args.volumes.clone(),
+        volume_mounts,
         volume_pager,
         volume_placement_epoch: req.epoch,
         ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
@@ -1816,6 +1870,61 @@ mod tests {
                 "{TIMING}rvisor-warden: start from manifest failed: GPU setup failed: frame\nprior report\nrvisor-warden: start from manifest failed: GPU setup failed: first\n{SECOND}"
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gpu_resume_failure_surfaces_kernel_fatal_error() {
+        use rvisor_protocol::WardenControlMessage;
+        use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame};
+        use std::os::unix::net::UnixStream;
+
+        let without_fatal = format_gpu_resume_failure("GPU resume failed (exit 137)".into(), None);
+        assert_eq!(
+            without_fatal.to_string(),
+            "GPU setup failed: GPU resume failed (exit 137)"
+        );
+
+        let with_fatal = format_gpu_resume_failure(
+            "GPU resume failed (exit 137)".into(),
+            Some("Fault(OutOfMemory)"),
+        );
+        assert!(
+            with_fatal
+                .to_string()
+                .contains("GPU resume failed (exit 137)")
+                && with_fatal
+                    .to_string()
+                    .contains("kernel fatal_error=Fault(OutOfMemory)"),
+            "unexpected formatted GPU resume error: {with_fatal}"
+        );
+
+        let tmp = TempDir::new();
+        let server = WardenControlServer::bind(tmp.0.join("control.sock")).unwrap();
+        let mut client = UnixStream::connect(server.socket_path()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        begin_test_start(&server, &mut client);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                report_manifest_start_failure(&server, &with_fatal, "");
+            });
+            let (hdr, msg) = read_frame(&mut client, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hdr.correlation_id, 1);
+            match msg {
+                WardenControlMessage::Error { message, .. } => {
+                    assert!(
+                        message.contains("GPU resume failed (exit 137)")
+                            && message.contains("kernel fatal_error=Fault(OutOfMemory)"),
+                        "control error message did not surface kernel fatal_error: {message}"
+                    );
+                }
+                other => panic!("expected WardenControlMessage::Error, got {other:?}"),
+            }
+        });
     }
 
     #[test]

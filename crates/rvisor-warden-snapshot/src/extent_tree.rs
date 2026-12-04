@@ -1357,6 +1357,207 @@ impl ExtentTreeReader {
         }
     }
 
+    /// Look up the first [`ExtentEntry`] in `object_id` whose range extends past `page`
+    /// (`entry.end_page() > page`), returning either the entry covering `page` or the
+    /// earliest entry strictly after `page` in O(log N) hops.
+    pub fn next_entry_at_or_after(
+        &self,
+        object_id: u64,
+        page: u64,
+    ) -> Result<Option<ExtentEntry>, SnapshotError> {
+        let mut ancestors: Vec<BlobId> = Vec::with_capacity(MAX_TREE_DEPTH as usize);
+        self.next_entry_at_or_after_inner(self.root, object_id, page, 1, None, None, &mut ancestors)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_entry_at_or_after_inner(
+        &self,
+        node_id: BlobId,
+        object_id: u64,
+        page: u64,
+        depth: u32,
+        lo: Option<ExtentKey>,
+        hi: Option<ExtentKey>,
+        ancestors: &mut Vec<BlobId>,
+    ) -> Result<Option<ExtentEntry>, SnapshotError> {
+        if ancestors.contains(&node_id) {
+            return Err(SnapshotError::InvalidExtentTree(
+                "cycle detected in extent tree".into(),
+            ));
+        }
+        if depth > MAX_TREE_DEPTH {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "extent tree depth {depth} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+            )));
+        }
+        let node = self.load_node(&node_id)?;
+        validate_node_bounds(&node, depth, lo, hi)?;
+
+        match node.as_ref() {
+            ExtentTreeNode::Leaf(entries) => {
+                let idx = entries.partition_point(|e| {
+                    e.object_id < object_id
+                        || (e.object_id == object_id && e.end_page().is_some_and(|end| end <= page))
+                });
+                let Some(&entry) = entries.get(idx) else {
+                    return Ok(None);
+                };
+                let _ = entry.end_page().ok_or_else(|| {
+                    SnapshotError::InvalidExtentTree("leaf entry end_page overflow".into())
+                })?;
+                if entry.object_id == object_id {
+                    Ok(Some(entry))
+                } else {
+                    Ok(None)
+                }
+            }
+            ExtentTreeNode::Internal(children) => {
+                self.check_internal_depth(depth)?;
+                ancestors.push(node_id);
+                let key = ExtentKey::new(object_id, page);
+                let pos = children.partition_point(|c| c.first_key <= key);
+                let child_idx = pos.saturating_sub(1);
+                let lo_c = Some(children[child_idx].first_key);
+                let hi_c = children.get(child_idx + 1).map(|c| c.first_key);
+                let res = self.next_entry_at_or_after_inner(
+                    children[child_idx].child,
+                    object_id,
+                    page,
+                    depth + 1,
+                    lo_c,
+                    hi_c,
+                    ancestors,
+                )?;
+                if res.is_some() {
+                    ancestors.pop();
+                    return Ok(res);
+                }
+                let next_res = if let Some(next_child) = children.get(child_idx + 1)
+                    && next_child.first_key.object_id == object_id
+                {
+                    let next_lo = Some(next_child.first_key);
+                    let next_hi = children.get(child_idx + 2).map(|c| c.first_key);
+                    self.next_entry_at_or_after_inner(
+                        next_child.child,
+                        object_id,
+                        page,
+                        depth + 1,
+                        next_lo,
+                        next_hi,
+                        ancestors,
+                    )?
+                } else {
+                    None
+                };
+                ancestors.pop();
+                Ok(next_res)
+            }
+        }
+    }
+
+    /// Look up the rightmost [`ExtentEntry`] in `object_id` with `entry.page_start < page`
+    /// in O(log N) hops.
+    pub fn prev_entry_before(
+        &self,
+        object_id: u64,
+        page: u64,
+    ) -> Result<Option<ExtentEntry>, SnapshotError> {
+        if page == 0 {
+            return Ok(None);
+        }
+        let mut ancestors: Vec<BlobId> = Vec::with_capacity(MAX_TREE_DEPTH as usize);
+        self.prev_entry_before_inner(self.root, object_id, page, 1, None, None, &mut ancestors)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prev_entry_before_inner(
+        &self,
+        node_id: BlobId,
+        object_id: u64,
+        page: u64,
+        depth: u32,
+        lo: Option<ExtentKey>,
+        hi: Option<ExtentKey>,
+        ancestors: &mut Vec<BlobId>,
+    ) -> Result<Option<ExtentEntry>, SnapshotError> {
+        if ancestors.contains(&node_id) {
+            return Err(SnapshotError::InvalidExtentTree(
+                "cycle detected in extent tree".into(),
+            ));
+        }
+        if depth > MAX_TREE_DEPTH {
+            return Err(SnapshotError::InvalidExtentTree(format!(
+                "extent tree depth {depth} exceeds MAX_TREE_DEPTH ({MAX_TREE_DEPTH})"
+            )));
+        }
+        let node = self.load_node(&node_id)?;
+        validate_node_bounds(&node, depth, lo, hi)?;
+
+        match node.as_ref() {
+            ExtentTreeNode::Leaf(entries) => {
+                let idx = entries.partition_point(|e| {
+                    e.object_id < object_id || (e.object_id == object_id && e.page_start < page)
+                });
+                let Some(prev_idx) = idx.checked_sub(1) else {
+                    return Ok(None);
+                };
+                let entry = entries[prev_idx];
+                let _ = entry.end_page().ok_or_else(|| {
+                    SnapshotError::InvalidExtentTree("leaf entry end_page overflow".into())
+                })?;
+                if entry.object_id == object_id {
+                    Ok(Some(entry))
+                } else {
+                    Ok(None)
+                }
+            }
+            ExtentTreeNode::Internal(children) => {
+                self.check_internal_depth(depth)?;
+                ancestors.push(node_id);
+                let key = ExtentKey::new(object_id, page);
+                let pos = children.partition_point(|c| c.first_key < key);
+                let Some(child_idx) = pos.checked_sub(1) else {
+                    ancestors.pop();
+                    return Ok(None);
+                };
+                let lo_c = Some(children[child_idx].first_key);
+                let hi_c = children.get(child_idx + 1).map(|c| c.first_key);
+                let res = self.prev_entry_before_inner(
+                    children[child_idx].child,
+                    object_id,
+                    page,
+                    depth + 1,
+                    lo_c,
+                    hi_c,
+                    ancestors,
+                )?;
+                if res.is_some() {
+                    ancestors.pop();
+                    return Ok(res);
+                }
+                let prev_res = if let Some(prev_idx) = child_idx.checked_sub(1)
+                    && children[child_idx].first_key.object_id == object_id
+                {
+                    let prev_lo = Some(children[prev_idx].first_key);
+                    let prev_hi = Some(children[child_idx].first_key);
+                    self.prev_entry_before_inner(
+                        children[prev_idx].child,
+                        object_id,
+                        page,
+                        depth + 1,
+                        prev_lo,
+                        prev_hi,
+                        ancestors,
+                    )?
+                } else {
+                    None
+                };
+                ancestors.pop();
+                Ok(prev_res)
+            }
+        }
+    }
+
     /// Look up all extent slices overlapping `(object_id, [start_page, start_page + page_count))`,
     /// clamped cleanly to the requested range.
     pub fn lookup_range(
@@ -2072,5 +2273,71 @@ mod tests {
         let (kind, refs) = IndexEnvelope::parse_refs(&raw_root).unwrap();
         assert_eq!(kind, IndexKind::ExtentTreeNode);
         assert!(!refs.is_empty());
+    }
+
+    #[test]
+    fn next_entry_at_or_after_and_prev_entry_before_across_multilevel_tree() {
+        let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+        let (blob, _) = store.put_data(&vec![0x77u8; 4096]).unwrap();
+        let writer = ExtentTreeWriter::new(
+            store.as_ref(),
+            ExtentTreeConfig {
+                max_leaf_entries: 4,
+                max_internal_children: 4,
+            },
+        )
+        .unwrap();
+
+        let mut entries = Vec::new();
+        for obj in 1..=3u64 {
+            let oid = address_space_object_id(obj);
+            for i in 0..25u64 {
+                let page_start = i * 5 + 2;
+                let backing = if i % 3 == 0 {
+                    ExtentBacking::Zero { len: 8192 }
+                } else {
+                    ExtentBacking::Blob {
+                        blob_id: blob,
+                        blob_offset: 0,
+                        len: 4096,
+                    }
+                };
+                let page_count = if i % 3 == 0 { 2 } else { 1 };
+                entries.push(ExtentEntry::new(oid, page_start, page_count, backing));
+            }
+        }
+        let (root, stats) = writer.build_from_sorted(&entries).unwrap();
+        assert!(
+            stats.tree_height >= 3,
+            "expected height >= 3 tree, got {}",
+            stats.tree_height
+        );
+
+        let reader = ExtentTreeReader::new(store, root);
+        for obj in 0..=4u64 {
+            let oid = address_space_object_id(obj);
+            for page in 0..135u64 {
+                let expected_next = entries
+                    .iter()
+                    .copied()
+                    .find(|e| e.object_id == oid && e.end_page().unwrap() > page);
+                let actual_next = reader.next_entry_at_or_after(oid, page).unwrap();
+                assert_eq!(
+                    actual_next, expected_next,
+                    "next_entry_at_or_after mismatch at obj={obj}, page={page}"
+                );
+
+                let expected_prev = entries
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|e| e.object_id == oid && e.page_start < page);
+                let actual_prev = reader.prev_entry_before(oid, page).unwrap();
+                assert_eq!(
+                    actual_prev, expected_prev,
+                    "prev_entry_before mismatch at obj={obj}, page={page}"
+                );
+            }
+        }
     }
 }

@@ -121,10 +121,10 @@ pub use snapshot::{
 };
 pub use stw::{StopTheWorldCoordinator, StopWorldError, WorldStoppedGuard};
 pub use tables::{
-    GROUP_STOP_COUNT_SHIFT, GROUP_STOP_DEQUEUED, GROUP_STOPPED, GroupSignalState, ProcessTreeLinks,
-    SignalFdNotifier, SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING, TASK_FLAG_STOP_REQUESTED,
-    TaskAtomics, TaskHandleSet, TaskHandles, TaskMeta, TaskPrivateState, TaskTables,
-    ThreadGroupAtomics, ThreadGroupMeta,
+    EpollWakeDrainer, GROUP_STOP_COUNT_SHIFT, GROUP_STOP_DEQUEUED, GROUP_STOPPED, GroupSignalState,
+    ProcessTreeLinks, SignalFdNotifier, SpawnedTask, TASK_FLAG_ALIVE, TASK_FLAG_EXITING,
+    TASK_FLAG_STOP_REQUESTED, TaskAtomics, TaskHandleSet, TaskHandles, TaskMeta, TaskPrivateState,
+    TaskTables, ThreadGroupAtomics, ThreadGroupMeta,
 };
 pub use wait::{SleepResult, TaskWaiterTable, WaitKind, WaitResult, WaitTicket};
 pub use wait_queue::{

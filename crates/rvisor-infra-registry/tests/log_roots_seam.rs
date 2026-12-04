@@ -15,10 +15,17 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore};
-use rvisor_infra_log::{LiveJobRoot, LogClient, LogServer, ShardLog, SharedShardLog};
+use rvisor_infra_log::{
+    LiveJobRoot, LogClient, LogMtlsConfig, LogPeerRole, LogServer, ShardLog, SharedShardLog,
+};
 use rvisor_infra_registry::{
-    GarbageCollector, GcConfig, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
-    ManifestRegistry, ManualClock, RegistryError, ShardLogLiveRootSource,
+    DEFAULT_LOG_TLS_SERVER_NAME, GarbageCollector, GcConfig, InMemoryVolumeRootSource,
+    LiveRootSource, LogClientLiveRootSource, ManifestRegistry, ManualClock, RegistryError,
+    ShardLogLiveRootSource, build_log_client_tls, load_svid_from_pem_files,
+};
+use rvisor_infra_svid::{
+    DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, RotatingSvidStore,
+    SvidId, SvidPemPaths, SvidRole, TwoLoopAuthority, now_unix_secs, write_svid_pem_files,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
@@ -1414,5 +1421,378 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
             store.head(&blob).unwrap().is_some(),
             "result graph blob {blob:?} must survive log outage"
         );
+    }
+}
+
+fn load_test_registry_svid_material(
+    dir: &Path,
+    auth: &TwoLoopAuthority,
+    trust_domain: &str,
+    region: &str,
+    now: i64,
+) -> rvisor_infra_registry::RegistrySvidPemMaterial {
+    let reg_id = SvidId::from_role(trust_domain, &SvidRole::api(region, "registry-1"))
+        .expect("registry SVID ID");
+    let reg_leaf = auth
+        .issue_leaf(&reg_id, now, DEFAULT_LEAF_TTL_SECS)
+        .expect("issue registry leaf");
+    let paths = SvidPemPaths::new(
+        dir.join("registry.crt.pem"),
+        dir.join("registry.key.pem"),
+        dir.join("bundle.pem"),
+        trust_domain,
+    );
+    let bundle = auth.trust_bundle_store().current();
+    write_svid_pem_files(&paths, &reg_leaf, &bundle).expect("write registry PEM files");
+    load_svid_from_pem_files(
+        &paths.cert_chain,
+        &paths.private_key,
+        &paths.trust_bundle,
+        trust_domain,
+    )
+    .expect("load registry SVID PEM material")
+}
+
+fn start_mtls_log_server(
+    auth: &TwoLoopAuthority,
+    trust_domain: &str,
+    region: &str,
+    shard_name: &str,
+    node_name: &str,
+    shared_log: SharedShardLog,
+    now: i64,
+) -> LogServer {
+    let svid_id = SvidId::from_role(trust_domain, &SvidRole::log(region, shard_name, node_name))
+        .expect("log SVID ID");
+    let leaf = auth
+        .issue_leaf(&svid_id, now, DEFAULT_LEAF_TTL_SECS)
+        .expect("issue log leaf");
+    let resolver = Arc::new(RotatingSvidStore::new(&leaf).expect("log resolver"));
+    let mtls_cfg = LogMtlsConfig::from_rotating_stores(
+        trust_domain,
+        region,
+        resolver,
+        auth.trust_bundle_store(),
+    )
+    .with_expected_shard(shard_name)
+    .with_allowed_roles(LogPeerRole::control_plane());
+    LogServer::bind_with_mtls("127.0.0.1:0", shared_log, mtls_cfg).expect("bind mTLS LogServer")
+}
+
+#[test]
+fn log_client_live_root_source_mtls_preserves_live_job_roots_and_reuses_connection() {
+    let trust_domain = "rvisor.test";
+    let region = "us-east-1";
+    let shard_name = "shard-0";
+    let now = now_unix_secs();
+
+    let tmp = TempDir::new("mtls-live-roots");
+    let auth = TwoLoopAuthority::new(
+        trust_domain,
+        now,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("create TwoLoopAuthority");
+    let material = load_test_registry_svid_material(tmp.path(), &auth, trust_domain, region, now);
+
+    // Seed a ColdBootSpec -> ImageIndex -> Data graph and an unreferenced orphan in LocalDirStore.
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let (data_a, _) = store.put_data(b"mtls-log-rootfs-a").unwrap();
+    let (data_b, _) = store.put_data(b"mtls-log-rootfs-b").unwrap();
+    let image_env = IndexEnvelope::new(
+        IndexKind::ImageIndex,
+        vec![data_a, data_b],
+        b"RVIM".to_vec(),
+    );
+    let (image_id, _) = store.put_index(&image_env).unwrap();
+    let spec = ColdBootSpec {
+        image: image_id,
+        argv: vec!["/bin/mtls-app".into()],
+        env: vec!["PATH=/bin".into()],
+        tty: false,
+        options: Default::default(),
+    };
+    let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+    let (orphan_id, _) = store.put_data(b"mtls-log-unreferenced-orphan").unwrap();
+
+    // Start a real mTLS-enabled LogServer and append a live job over mTLS.
+    let term = LeaderTerm(1);
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, term));
+    let mut log_server = start_mtls_log_server(
+        &auth,
+        trust_domain,
+        region,
+        shard_name,
+        "log-1",
+        shared_log.clone(),
+        now,
+    );
+    let log_addr = log_server.local_addr();
+
+    let connector =
+        build_log_client_tls(&material, trust_domain, region, Some(shard_name.to_owned()))
+            .expect("build log client mTLS connector");
+    let mut log_client = LogClient::connect_with_mtls(
+        log_addr,
+        Duration::from_secs(5),
+        &connector,
+        DEFAULT_LOG_TLS_SERVER_NAME,
+    )
+    .expect("connect mTLS LogClient");
+    log_client
+        .append_create(Some(term), cold_boot_create_req(spec_id, 1, 1_000), 1_000)
+        .expect("append_create RPC")
+        .expect("append_create committed");
+
+    // Configure LogClientLiveRootSource with mTLS (exact shard).
+    let src = Arc::new(
+        LogClientLiveRootSource::new(vec![log_addr.to_string()], Duration::from_secs(5))
+            .with_mtls(DEFAULT_LOG_TLS_SERVER_NAME, connector),
+    );
+    assert!(src.is_tls());
+    assert!(
+        format!("{src:?}").contains("tls: true"),
+        "Debug should report tls: true, got {src:?}"
+    );
+    assert_eq!(src.live_job_roots().unwrap(), vec![spec_id]);
+    // Second call exercises connection reuse over the live mTLS stream.
+    assert_eq!(src.live_job_roots().unwrap(), vec![spec_id]);
+
+    // Wildcard-shard connector (expected_shard = None) also succeeds against the mTLS LogServer.
+    let wildcard_connector = build_log_client_tls(&material, trust_domain, region, None)
+        .expect("build wildcard log client mTLS connector");
+    let wildcard_src =
+        LogClientLiveRootSource::new(vec![log_addr.to_string()], Duration::from_secs(5))
+            .with_mtls(DEFAULT_LOG_TLS_SERVER_NAME, wildcard_connector);
+    assert!(wildcard_src.is_tls());
+    assert_eq!(wildcard_src.live_job_roots().unwrap(), vec![spec_id]);
+
+    // Full GC mark+sweep preserves the live job's entire blob closure and sweeps the orphan.
+    let future_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000_000;
+    let clock = Arc::new(ManualClock::new(future_ms));
+    let registry = Arc::new(
+        ManifestRegistry::open_with_clock(tmp.path().join("state"), clock.clone()).unwrap(),
+    );
+    let gc = GarbageCollector::new(
+        GcConfig::new(100, 100, 100, 1_000).unwrap(),
+        Arc::clone(&registry),
+        Arc::clone(&store) as Arc<dyn BlobStore>,
+        Arc::clone(&src) as Arc<dyn LiveRootSource>,
+        Arc::new(InMemoryVolumeRootSource::new()),
+        clock.clone(),
+    )
+    .unwrap();
+    let report = gc.collect().unwrap();
+    assert_eq!(report.root_count, 1);
+    assert_eq!(report.marked_count, 4);
+    assert_eq!(report.deleted_count, 1);
+    assert!(report.dangling_refs.is_empty());
+    assert!(
+        store.head(&orphan_id).unwrap().is_none(),
+        "unreferenced orphan must be swept"
+    );
+    for live in [spec_id, image_id, data_a, data_b] {
+        assert!(
+            store.head(&live).unwrap().is_some(),
+            "live blob {live:?} rooted over mTLS must survive GC"
+        );
+    }
+
+    // Dropping the mTLS LogServer causes the cached connection + reconnect attempt to fail closed,
+    // deleting zero blobs.
+    let (orphan_after_outage, _) = store.put_data(b"mtls-log-outage-orphan").unwrap();
+    drop(log_client);
+    log_server.shutdown();
+
+    let err = gc
+        .collect()
+        .expect_err("GC must fail closed when mTLS log server is down");
+    assert!(
+        matches!(
+            err,
+            RegistryError::RootSource {
+                source: "live_jobs",
+                ..
+            }
+        ),
+        "expected RootSource live_jobs error, got {err:?}"
+    );
+    assert!(
+        store.head(&orphan_after_outage).unwrap().is_some(),
+        "fail-closed mTLS outage must delete zero blobs"
+    );
+}
+
+#[test]
+fn log_client_live_root_source_mtls_fail_closed_rejections() {
+    let trust_domain = "rvisor.test";
+    let region = "us-east-1";
+    let now = now_unix_secs();
+
+    let tmp = TempDir::new("mtls-fail-closed");
+    let auth = TwoLoopAuthority::new(
+        trust_domain,
+        now,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("create TwoLoopAuthority");
+    let material = load_test_registry_svid_material(tmp.path(), &auth, trust_domain, region, now);
+
+    // 1. Fail-closed validation on build_log_client_tls.
+    assert!(matches!(
+        build_log_client_tls(&material, "", region, None),
+        Err(RegistryError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        build_log_client_tls(&material, trust_domain, "", None),
+        Err(RegistryError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        build_log_client_tls(&material, trust_domain, region, Some(String::new())),
+        Err(RegistryError::InvalidInput(_))
+    ));
+
+    let connector =
+        build_log_client_tls(&material, trust_domain, region, Some("shard-0".to_owned()))
+            .expect("build log client mTLS connector");
+
+    // 2. Plaintext LogServer must be rejected fail-closed by an mTLS LogClientLiveRootSource.
+    let plain_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let mut plain_server = LogServer::bind("127.0.0.1:0", plain_log).expect("bind plaintext log");
+    let plain_src = LogClientLiveRootSource::new(
+        vec![plain_server.local_addr().to_string()],
+        Duration::from_secs(2),
+    )
+    .with_mtls(DEFAULT_LOG_TLS_SERVER_NAME, connector.clone());
+    let err = plain_src
+        .live_job_roots()
+        .expect_err("mTLS client against plaintext LogServer must fail closed");
+    assert!(
+        matches!(
+            err,
+            RegistryError::RootSource {
+                source: "live_jobs",
+                ..
+            }
+        ),
+        "unexpected error against plaintext LogServer: {err:?}"
+    );
+    plain_server.shutdown();
+
+    // 3. Wrong-shard mTLS LogServer must be rejected fail-closed and delete zero blobs.
+    let wrong_shard_log = SharedShardLog::new(ShardLog::in_memory(1, LeaderTerm(1)));
+    let mut wrong_shard_server = start_mtls_log_server(
+        &auth,
+        trust_domain,
+        region,
+        "shard-99",
+        "log-wrong-shard",
+        wrong_shard_log,
+        now,
+    );
+    let store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
+    let (orphan_id, _) = store.put_data(b"wrong-shard-protected-orphan").unwrap();
+    let future_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000_000;
+    let clock = Arc::new(ManualClock::new(future_ms));
+    let registry = Arc::new(
+        ManifestRegistry::open_with_clock(tmp.path().join("state"), clock.clone()).unwrap(),
+    );
+    let wrong_shard_src = Arc::new(
+        LogClientLiveRootSource::new(
+            vec![wrong_shard_server.local_addr().to_string()],
+            Duration::from_secs(5),
+        )
+        .with_mtls(DEFAULT_LOG_TLS_SERVER_NAME, connector.clone()),
+    );
+    let gc = GarbageCollector::new(
+        GcConfig::new(100, 100, 100, 1_000).unwrap(),
+        Arc::clone(&registry),
+        Arc::clone(&store) as Arc<dyn BlobStore>,
+        wrong_shard_src,
+        Arc::new(InMemoryVolumeRootSource::new()),
+        clock,
+    )
+    .unwrap();
+    let err = gc
+        .collect()
+        .expect_err("wrong-shard mTLS LogServer must fail closed");
+    assert!(
+        matches!(
+            err,
+            RegistryError::RootSource {
+                source: "live_jobs",
+                ..
+            }
+        ),
+        "unexpected wrong-shard error: {err:?}"
+    );
+    assert!(
+        store.head(&orphan_id).unwrap().is_some(),
+        "wrong-shard rejection must delete zero blobs"
+    );
+    wrong_shard_server.shutdown();
+
+    // 4. Wrong-region mTLS LogServer must be rejected fail-closed.
+    let wrong_region_log = SharedShardLog::new(ShardLog::in_memory(2, LeaderTerm(1)));
+    let mut wrong_region_server = start_mtls_log_server(
+        &auth,
+        trust_domain,
+        "eu-west-1",
+        "shard-0",
+        "log-eu-1",
+        wrong_region_log,
+        now,
+    );
+    let wrong_region_src = LogClientLiveRootSource::new(
+        vec![wrong_region_server.local_addr().to_string()],
+        Duration::from_secs(5),
+    )
+    .with_mtls(DEFAULT_LOG_TLS_SERVER_NAME, connector.clone());
+    let err = wrong_region_src
+        .live_job_roots()
+        .expect_err("wrong-region mTLS LogServer must fail closed");
+    assert!(
+        matches!(
+            err,
+            RegistryError::RootSource {
+                source: "live_jobs",
+                ..
+            }
+        ),
+        "unexpected wrong-region error: {err:?}"
+    );
+    wrong_region_server.shutdown();
+
+    // 5. unix:// and unix: endpoints under mTLS fail closed.
+    for unix_addr in [
+        "unix:///tmp/nonexistent-log.sock",
+        "unix:/tmp/nonexistent-log.sock",
+    ] {
+        let unix_src = LogClientLiveRootSource::new(vec![unix_addr.into()], Duration::from_secs(5))
+            .with_mtls(DEFAULT_LOG_TLS_SERVER_NAME, connector.clone());
+        let err = unix_src
+            .live_job_roots()
+            .expect_err("unix endpoint under mTLS must fail closed");
+        assert!(
+            matches!(
+                err,
+                RegistryError::RootSource {
+                    source: "live_jobs",
+                    ..
+                }
+            ),
+            "unexpected unix error: {err:?}"
+        );
+        assert!(err.to_string().contains("unix://"), "err={err}");
     }
 }
