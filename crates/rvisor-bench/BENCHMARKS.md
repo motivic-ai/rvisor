@@ -13097,3 +13097,488 @@ total_wall=695.40s  max_client_peak_rss=36.2 MiB  json=results.json
 ```
 
 </details>
+
+## Live GPU Fork overlap before and after pull request 2887 (`rvisor-bench gpu-parity`, issues 2884 and 1978)
+
+Same-session before-vs-after measurement verifying pull request `#2887` (`5d4a38a932d294832b371e06ff1580a4a6994af0`, Part of `#2884`), which runs `run_gpu_checkpoint_resume` immediately after Phase 1 CoW freeze on `SnapshotMode::Fork` so GPU restore overlaps with Phase 2 blob hashing and writes.
+
+- **Commits compared:**
+  - **Before (`ef16a1fb5`):** `ef16a1fb5b573025fa786a416ed572d2158ffc1c` (parent of `#2887`, `rvisor-warden` sha256 `7cde47870ea86d73b6cdf73c29d03bd34fe3d5f1b856f7b04bf3b3fd77f696bb`)
+  - **After (`23ff04ac4`):** `23ff04ac4e5b31617d35e54351f585f7d65884fc` (`origin/main` including `#2887` `5d4a38a932d294832b371e06ff1580a4a6994af0`, `rvisor-warden` sha256 `770f457f386ea623c50c82882be45f019badc3383997d1357052a3c9f62bc536`)
+  - Between `ef16a1fb5` and `23ff04ac4`, only `rvisor-warden` changed on the GPU checkpoint/restore path; all four legs ran with the same `rvisor-bench`, `rvisor-warden-gpuio`, `rvisor-gpu-checkpoint`, and CUDA probe (`sha256: fa955e2e34ff5c150302b4bf34f7f98b18f3046cb00cbb5c0675342207a962ba`), selecting the `ef16a1fb5` warden with `--warden`.
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `nvcc` CUDA 13.0 (`V13.0.88`, `cuda_13.0.r13.0/compiler.36424714_0`), `--release` (`CARGO_INCREMENTAL=0`).
+- **Machine:** Ubuntu 22.04.5 LTS x86-64 nested KVM VM, 15 vCPUs (AMD Ryzen 7 9700X 8-Core Processor), 47 GiB RAM, `Linux 6.8.0-59-generic x86_64`, `/proc/sys/vm/max_map_count = 65530`, 1× NVIDIA GeForce RTX 5090 (`32,607 MiB` VRAM), driver `580.178.04`. Card was idle (`0 MiB / 32607 MiB`, zero compute processes) before, after every leg, and at session end.
+- **Commands** (interleaved back-to-back in one session, default `--runs 3` per leg, all four exited `0` with `0` errors):
+
+```bash
+# Build both commits in --release (ef16a1fb5 warden saved as <out>/rvisor-warden-ef16a1fb5; 23ff04ac4 left in target/release/)
+CARGO_INCREMENTAL=0 cargo build --release -p rvisor-warden -p rvisor-warden-gpuio -p rvisor-image -p rvisor-bench
+
+# Leg 1: before (#2887 absent), dropped page cache
+target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 1GiB,4GiB --warden <out>/rvisor-warden-ef16a1fb5 --json <out>/before-dropped.json
+
+# Leg 2: after (#2887 present), dropped page cache
+target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 1GiB,4GiB --json <out>/after-dropped.json
+
+# Leg 3: before (#2887 absent), kept page cache
+target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 1GiB,4GiB --keep-cache --warden <out>/rvisor-warden-ef16a1fb5 --json <out>/before-kept.json
+
+# Leg 4: after (#2887 present), kept page cache
+target/release/rvisor-bench gpu-parity --columns native,warden --vram-sizes 1GiB,4GiB --keep-cache --json <out>/after-kept.json
+```
+
+### Summary (`median [min .. max]`, `n=3` per cell)
+
+| VRAM | Cache | `native live_interruption_ms` (before / after) | `warden live_interruption_ms` before (`ef16a1fb5`) | `warden live_interruption_ms` after (`23ff04ac4`) | Delta (`warden`) | `warden live_request_to_ack_ms` (before -> after) | `warden live_restore_to_verified_ms` (before -> after) | `warden restore_to_verified_ms` (before -> after) | `restore_disk_read_bytes` |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 GiB | dropped | `1747.5 [1746.4 .. 1763.7]` / `1742.0 [1741.1 .. 1746.4]` | `1544.5 [1483.6 .. 1546.1]` | `755.4 [755.0 .. 757.5]` | `-789.1 ms (-51.1%)` | `1565.6 -> 1301.3` | `2973.9 -> 2973.0` | `2962.2 -> 2984.0` | `1043.3 MiB` |
+| 1 GiB | kept | `1753.1 [1743.6 .. 1778.8]` / `1752.4 [1749.7 .. 1769.3]` | `1479.2 [1470.5 .. 1570.4]` | `781.8 [779.5 .. 784.9]` | `-697.4 ms (-47.1%)` | `1500.4 -> 1240.4` | `2391.5 -> 2389.6` | `2393.7 -> 2387.6` | `0.0 MiB` |
+| 4 GiB | dropped | `2574.5 [2411.8 .. 2576.7]` / `2412.4 [2384.3 .. 2432.0]` | `4229.6 [4007.6 .. 4250.3]` | `2736.6 [2734.1 .. 2747.7]` | `-1493.0 ms (-35.3%)` | `4255.6 -> 3613.4` | `7521.4 -> 7538.3` | `7532.1 -> 7543.6` | `4115.3 MiB` |
+| 4 GiB | kept | `2565.9 [2417.9 .. 2575.5]` / `2561.0 [2430.3 .. 2566.2]` | `4338.9 [3974.5 .. 4353.8]` | `2746.3 [2740.4 .. 2782.4]` | `-1592.6 ms (-36.7%)` | `4364.6 -> 4030.3` | `5431.4 -> 5431.7` | `5385.0 -> 5397.7` | `0.0 MiB` |
+
+### Correctness, what was decided, and scope not run
+
+- **Verification:** All `48/48` rows across the four legs exited `0` with `0` errors. Every restored sandbox (`24` live-snapshot restores and `24` stop-snapshot restores under `warden`) passed the probe's full byte-for-byte VRAM check (`FULL ... mismatches=0 ok`), and `nvidia-smi` reported `0 MiB / 32607 MiB` and zero compute processes after every leg.
+- **Decision (`#2884`):** `#2887` delivers the expected overlap cleanly with wide, non-overlapping `min .. max` separation in every cell (`-51.1%` / `-47.1%` at 1 GiB, beating native by `2.24x–2.31x`; `-35.3%` / `-36.7%` at 4 GiB, bringing `warden` within `1.07x–1.13x` of native). GPU resume now completes `458.6–1284.0 ms` ahead of `SnapshotCommitted` ack (compared with `21.1–26.0 ms` before `#2887`), `live_request_to_ack_ms` itself drops by `260.0–642.2 ms`, and `stop_to_durable_ms`, `restore_to_ready_ms`, `restore_to_verified_ms`, `live_restore_to_verified_ms`, and `restore_disk_read_bytes` remain unchanged within run-to-run noise. `source_peak_rss_bytes` increases modestly (`+112.3 MiB` at 1 GiB dropped, `+194.9 MiB` at 4 GiB dropped) from transient CoW overlap while the resumed guest runs concurrently with Phase 2. This settles `#2884`.
+- **Not run in this session:** `runsc` column (`--columns native,warden`), VRAM sizes above `4 GiB`, `--clone` mode, and bare-metal (non-nested KVM) hardware.
+
+<details>
+<summary>Verbatim raw output (all four legs, exit 0 each)</summary>
+
+#### Leg 1: `before-dropped` (`ef16a1fb5`, dropped cache)
+
+```text
+gpu-parity [native 1024MiB run=0]: live_interruption_ms=1763.7
+gpu-parity [warden 1024MiB run=0]: live_interruption_ms=1483.6 stop_to_durable_ms=1385.1 restore_to_ready_ms=2298.5 restore_to_verified_ms=2951.3
+gpu-parity [warden 1024MiB run=1]: live_interruption_ms=1544.5 stop_to_durable_ms=1206.1 restore_to_ready_ms=2302.5 restore_to_verified_ms=2963.3
+gpu-parity [native 1024MiB run=1]: live_interruption_ms=1747.5
+gpu-parity [native 1024MiB run=2]: live_interruption_ms=1746.4
+gpu-parity [warden 1024MiB run=2]: live_interruption_ms=1546.1 stop_to_durable_ms=1372.6 restore_to_ready_ms=2309.3 restore_to_verified_ms=2962.2
+gpu-parity [native 4096MiB run=0]: live_interruption_ms=2574.5
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=4007.6 stop_to_durable_ms=3963.3 restore_to_ready_ms=4959.6 restore_to_verified_ms=7519.6
+gpu-parity [warden 4096MiB run=1]: live_interruption_ms=4250.3 stop_to_durable_ms=3635.3 restore_to_ready_ms=4965.5 restore_to_verified_ms=7532.1
+gpu-parity [native 4096MiB run=1]: live_interruption_ms=2411.8
+gpu-parity [native 4096MiB run=2]: live_interruption_ms=2576.7
+gpu-parity [warden 4096MiB run=2]: live_interruption_ms=4229.6 stop_to_durable_ms=4027.4 restore_to_ready_ms=4985.2 restore_to_verified_ms=7554.3
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 6.8.0-59-generic | driver: 580.178.04 | gpu: NVIDIA GeForce RTX 5090 | snapshot page cache before each restore: dropped
+probe sha256: fa955e2e34ff5c150302b4bf34f7f98b18f3046cb00cbb5c0675342207a962ba | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 1 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 1747.5 [1746.4 .. 1763.7] (n=3) | 1544.5 [1483.6 .. 1546.1] (n=3) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 1372.6 [1206.1 .. 1385.1] (n=3) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 2302.5 [2298.5 .. 2309.3] (n=3) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 2962.2 [2951.3 .. 2963.3] (n=3) |
+| live_request_to_ack_ms | 1747.0 [1745.3 .. 1762.2] (n=3) | 1565.6 [1508.5 .. 1568.8] (n=3) |
+| live_request_to_durable_ms |  | 1607.7 [1605.7 .. 1823.7] (n=3) |
+| live_ops_before_durable |  | 3 [3 .. 3] (n=3) |
+| stop_request_to_ack_ms |  | 1131.9 [1128.9 .. 1173.9] (n=3) |
+| restore_to_first_op_ms |  | 2305.3 [2300.3 .. 2308.4] (n=3) |
+| source_full_check_ms | 646.7 [644.9 .. 647.0] (n=3) | 651.5 [650.2 .. 654.0] (n=3) |
+| restore_full_check_ms |  | 653.9 [651.0 .. 658.0] (n=3) |
+| live_restore_to_ready_ms |  | 2318.5 [2314.2 .. 2319.1] (n=3) |
+| live_restore_to_verified_ms |  | 2973.9 [2970.8 .. 2976.4] (n=3) |
+| restore_message_to_ready_ms |  | 2281.7 [2276.9 .. 2288.6] (n=3) |
+| helper_resume_ms |  | 1270.0 [1269.0 .. 1276.0] (n=3) |
+| resume_longest_gap_ms |  | 100.0 [100.0 .. 101.0] (n=3) |
+| driver_lock_ms | 12.0 [9.8 .. 12.4] (n=3) |  |
+| driver_checkpoint_ms | 533.2 [530.1 .. 544.2] (n=3) |  |
+| driver_restore_ms | 1194.0 [1190.1 .. 1196.6] (n=3) |  |
+| driver_unlock_ms | 10.5 [10.0 .. 11.6] (n=3) |  |
+| device_bytes | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=3) | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=3) |
+| live_snapshot_bytes |  | 1063.7 MiB [1063.7 MiB .. 1063.7 MiB] (n=3) |
+| stop_snapshot_bytes |  | 1063.7 MiB [1063.7 MiB .. 1063.7 MiB] (n=3) |
+| stop_snapshot_files |  | 375 [372 .. 401] (n=3) |
+| stop_durable_listing_ms |  | 2.8 [2.6 .. 3.1] (n=3) |
+| restore_disk_read_bytes |  | 1043.3 MiB [1042.9 MiB .. 1043.3 MiB] (n=3) |
+| live_restore_disk_read_bytes |  | 1043.3 MiB [1043.3 MiB .. 1043.3 MiB] (n=3) |
+| restore_read_calls |  | 4669 [4668 .. 4669] (n=3) |
+| restore_read_call_bytes |  | 1057.8 MiB [1057.8 MiB .. 1057.8 MiB] (n=3) |
+| backing_page_in_calls |  | 4686 [4686 .. 4687] (n=3) |
+| backing_pages_faulted |  | 265184 [265184 .. 265237] (n=3) |
+| backing_blob_reads |  | 4228 [4228 .. 4229] (n=3) |
+| backing_read_bytes |  | 1035.9 MiB [1035.9 MiB .. 1036.1 MiB] (n=3) |
+| cache_dropped_bytes |  | 2123.7 MiB [2100.9 MiB .. 3172.8 MiB] (n=3) |
+| source_peak_rss_bytes | 1641.7 MiB [1641.6 MiB .. 1641.7 MiB] (n=3) | 3235.4 MiB [3235.1 MiB .. 3236.2 MiB] (n=3) |
+| restore_peak_rss_bytes |  | 2796.2 MiB [2796.0 MiB .. 2796.4 MiB] (n=3) |
+| source_pss_bytes |  | 1358.3 MiB [1341.8 MiB .. 1383.4 MiB] (n=3) |
+| restore_pss_bytes |  | 1194.2 MiB [1193.7 MiB .. 1194.3 MiB] (n=3) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=3) | 0.0 [0.0 .. 0.0] (n=3) |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=3) | 0.4 [0.4 .. 0.5] (n=3) |
+
+--- device memory 4 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 2574.5 [2411.8 .. 2576.7] (n=3) | 4229.6 [4007.6 .. 4250.3] (n=3) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 3963.3 [3635.3 .. 4027.4] (n=3) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 4965.5 [4959.6 .. 4985.2] (n=3) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 7532.1 [7519.6 .. 7554.3] (n=3) |
+| live_request_to_ack_ms | 2403.6 [2397.3 .. 2418.2] (n=3) | 4255.6 [4035.7 .. 4275.0] (n=3) |
+| live_request_to_durable_ms |  | 4325.3 [4306.8 .. 4730.3] (n=3) |
+| live_ops_before_durable |  | 3 [3 .. 3] (n=3) |
+| stop_request_to_ack_ms |  | 3369.4 [3364.7 .. 3576.5] (n=3) |
+| restore_to_first_op_ms |  | 4974.6 [4958.8 .. 4994.5] (n=3) |
+| source_full_check_ms | 2552.6 [2551.3 .. 2554.1] (n=3) | 2557.9 [2556.9 .. 2559.4] (n=3) |
+| restore_full_check_ms |  | 2559.9 [2557.5 .. 2560.8] (n=3) |
+| live_restore_to_ready_ms |  | 4952.3 [4943.8 .. 5022.2] (n=3) |
+| live_restore_to_verified_ms |  | 7521.4 [7517.2 .. 7590.7] (n=3) |
+| restore_message_to_ready_ms |  | 4944.8 [4938.0 .. 4963.6] (n=3) |
+| helper_resume_ms |  | 3929.0 [3929.0 .. 3947.0] (n=3) |
+| resume_longest_gap_ms |  | 101.0 [101.0 .. 101.0] (n=3) |
+| driver_lock_ms | 18.4 [9.4 .. 20.1] (n=3) |  |
+| driver_checkpoint_ms | 1021.1 [1010.3 .. 1023.8] (n=3) |  |
+| driver_restore_ms | 1359.2 [1358.7 .. 1366.4] (n=3) |  |
+| driver_unlock_ms | 10.6 [9.8 .. 11.2] (n=3) |  |
+| device_bytes | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=3) | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=3) |
+| live_snapshot_bytes |  | 4135.7 MiB [4135.7 MiB .. 4135.7 MiB] (n=3) |
+| stop_snapshot_bytes |  | 4135.7 MiB [4135.7 MiB .. 4135.7 MiB] (n=3) |
+| stop_snapshot_files |  | 762 [762 .. 763] (n=3) |
+| stop_durable_listing_ms |  | 6.5 [6.3 .. 7.8] (n=3) |
+| restore_disk_read_bytes |  | 4115.3 MiB [4114.9 MiB .. 4115.3 MiB] (n=3) |
+| live_restore_disk_read_bytes |  | 4115.3 MiB [4115.3 MiB .. 4115.3 MiB] (n=3) |
+| restore_read_calls |  | 16969 [16968 .. 16969] (n=3) |
+| restore_read_call_bytes |  | 4129.8 MiB [4129.8 MiB .. 4129.8 MiB] (n=3) |
+| backing_page_in_calls |  | 16974 [16974 .. 16974] (n=3) |
+| backing_pages_faulted |  | 1051616 [1051616 .. 1051669] (n=3) |
+| backing_blob_reads |  | 16516 [16516 .. 16517] (n=3) |
+| backing_read_bytes |  | 4107.9 MiB [4107.9 MiB .. 4108.1 MiB] (n=3) |
+| cache_dropped_bytes |  | 10397.7 MiB [10372.8 MiB .. 13492.6 MiB] (n=3) |
+| source_peak_rss_bytes | 4713.7 MiB [4713.6 MiB .. 4713.7 MiB] (n=3) | 10218.4 MiB [10216.1 MiB .. 10218.4 MiB] (n=3) |
+| restore_peak_rss_bytes |  | 8946.0 MiB [8945.6 MiB .. 8946.3 MiB] (n=3) |
+| source_pss_bytes |  | 4813.8 MiB [4810.4 MiB .. 4814.5 MiB] (n=3) |
+| restore_pss_bytes |  | 4271.9 MiB [4271.5 MiB .. 4271.9 MiB] (n=3) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=3) | 0.0 [0.0 .. 0.0] (n=3) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.1] (n=3) | 0.4 [0.4 .. 0.5] (n=3) |
+```
+
+#### Leg 2: `after-dropped` (`23ff04ac4`, dropped cache)
+
+```text
+gpu-parity [native 1024MiB run=0]: live_interruption_ms=1746.4
+gpu-parity [warden 1024MiB run=0]: live_interruption_ms=757.5 stop_to_durable_ms=1402.4 restore_to_ready_ms=2306.8 restore_to_verified_ms=2963.3
+gpu-parity [warden 1024MiB run=1]: live_interruption_ms=755.0 stop_to_durable_ms=1377.4 restore_to_ready_ms=2331.8 restore_to_verified_ms=2988.5
+gpu-parity [native 1024MiB run=1]: live_interruption_ms=1742.0
+gpu-parity [native 1024MiB run=2]: live_interruption_ms=1741.1
+gpu-parity [warden 1024MiB run=2]: live_interruption_ms=755.4 stop_to_durable_ms=1213.0 restore_to_ready_ms=2329.6 restore_to_verified_ms=2984.0
+gpu-parity [native 4096MiB run=0]: live_interruption_ms=2384.3
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=2734.1 stop_to_durable_ms=4020.1 restore_to_ready_ms=4985.7 restore_to_verified_ms=7543.6
+gpu-parity [warden 4096MiB run=1]: live_interruption_ms=2747.7 stop_to_durable_ms=4018.8 restore_to_ready_ms=4954.4 restore_to_verified_ms=7511.5
+gpu-parity [native 4096MiB run=1]: live_interruption_ms=2412.4
+gpu-parity [native 4096MiB run=2]: live_interruption_ms=2432.0
+gpu-parity [warden 4096MiB run=2]: live_interruption_ms=2736.6 stop_to_durable_ms=4120.9 restore_to_ready_ms=4974.2 restore_to_verified_ms=7544.7
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 6.8.0-59-generic | driver: 580.178.04 | gpu: NVIDIA GeForce RTX 5090 | snapshot page cache before each restore: dropped
+probe sha256: fa955e2e34ff5c150302b4bf34f7f98b18f3046cb00cbb5c0675342207a962ba | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 1 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 1742.0 [1741.1 .. 1746.4] (n=3) | 755.4 [755.0 .. 757.5] (n=3) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 1377.4 [1213.0 .. 1402.4] (n=3) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 2329.6 [2306.8 .. 2331.8] (n=3) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 2984.0 [2963.3 .. 2988.5] (n=3) |
+| live_request_to_ack_ms | 1750.9 [1750.4 .. 1755.2] (n=3) | 1301.3 [1208.0 .. 1302.9] (n=3) |
+| live_request_to_durable_ms |  | 1343.8 [1341.2 .. 1527.5] (n=3) |
+| live_ops_before_durable |  | 3 [3 .. 6] (n=3) |
+| stop_request_to_ack_ms |  | 1148.9 [1138.2 .. 1178.8] (n=3) |
+| restore_to_first_op_ms |  | 2330.8 [2311.0 .. 2333.3] (n=3) |
+| source_full_check_ms | 644.7 [644.1 .. 647.2] (n=3) | 651.9 [650.8 .. 651.9] (n=3) |
+| restore_full_check_ms |  | 653.2 [652.3 .. 655.2] (n=3) |
+| live_restore_to_ready_ms |  | 2316.5 [2309.5 .. 2332.7] (n=3) |
+| live_restore_to_verified_ms |  | 2973.0 [2967.6 .. 2990.0] (n=3) |
+| restore_message_to_ready_ms |  | 2308.5 [2285.2 .. 2310.9] (n=3) |
+| helper_resume_ms |  | 1298.0 [1268.0 .. 1300.0] (n=3) |
+| resume_longest_gap_ms |  | 100.0 [100.0 .. 101.0] (n=3) |
+| driver_lock_ms | 11.7 [11.7 .. 11.9] (n=3) |  |
+| driver_checkpoint_ms | 532.0 [529.9 .. 540.2] (n=3) |  |
+| driver_restore_ms | 1194.9 [1191.9 .. 1197.1] (n=3) |  |
+| driver_unlock_ms | 11.6 [11.3 .. 12.2] (n=3) |  |
+| device_bytes | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=3) | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=3) |
+| live_snapshot_bytes |  | 1063.7 MiB [1063.7 MiB .. 1063.7 MiB] (n=3) |
+| stop_snapshot_bytes |  | 1063.7 MiB [1063.7 MiB .. 1063.7 MiB] (n=3) |
+| stop_snapshot_files |  | 377 [374 .. 395] (n=3) |
+| stop_durable_listing_ms |  | 2.8 [2.2 .. 3.4] (n=3) |
+| restore_disk_read_bytes |  | 1043.3 MiB [1043.3 MiB .. 1043.3 MiB] (n=3) |
+| live_restore_disk_read_bytes |  | 1043.3 MiB [1043.3 MiB .. 1043.3 MiB] (n=3) |
+| restore_read_calls |  | 4669 [4659 .. 4669] (n=3) |
+| restore_read_call_bytes |  | 1057.8 MiB [1057.8 MiB .. 1057.8 MiB] (n=3) |
+| backing_page_in_calls |  | 4686 [4685 .. 4686] (n=3) |
+| backing_pages_faulted |  | 265184 [265184 .. 265184] (n=3) |
+| backing_blob_reads |  | 4228 [4228 .. 4228] (n=3) |
+| backing_read_bytes |  | 1035.9 MiB [1035.9 MiB .. 1035.9 MiB] (n=3) |
+| cache_dropped_bytes |  | 3150.0 MiB [2100.9 MiB .. 3172.8 MiB] (n=3) |
+| source_peak_rss_bytes | 1641.6 MiB [1641.6 MiB .. 1641.7 MiB] (n=3) | 3347.7 MiB [3347.6 MiB .. 3348.4 MiB] (n=3) |
+| restore_peak_rss_bytes |  | 2796.1 MiB [2795.9 MiB .. 2796.4 MiB] (n=3) |
+| source_pss_bytes |  | 1363.6 MiB [1342.9 MiB .. 1363.6 MiB] (n=3) |
+| restore_pss_bytes |  | 1194.1 MiB [1193.9 MiB .. 1194.2 MiB] (n=3) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=3) | 0.0 [0.0 .. 0.0] (n=3) |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=3) | 0.4 [0.4 .. 0.5] (n=3) |
+
+--- device memory 4 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 2412.4 [2384.3 .. 2432.0] (n=3) | 2736.6 [2734.1 .. 2747.7] (n=3) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 4020.1 [4018.8 .. 4120.9] (n=3) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 4974.2 [4954.4 .. 4985.7] (n=3) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 7543.6 [7511.5 .. 7544.7] (n=3) |
+| live_request_to_ack_ms | 2405.6 [2394.6 .. 2424.1] (n=3) | 3613.4 [3539.7 .. 3942.8] (n=3) |
+| live_request_to_durable_ms |  | 4185.6 [3997.0 .. 4301.1] (n=3) |
+| live_ops_before_durable |  | 3 [2 .. 3] (n=3) |
+| stop_request_to_ack_ms |  | 3397.1 [3372.4 .. 3452.5] (n=3) |
+| restore_to_first_op_ms |  | 4983.5 [4953.2 .. 4995.1] (n=3) |
+| source_full_check_ms | 2548.4 [2545.6 .. 2555.6] (n=3) | 2559.6 [2542.8 .. 2561.8] (n=3) |
+| restore_full_check_ms |  | 2558.3 [2548.4 .. 2561.2] (n=3) |
+| live_restore_to_ready_ms |  | 4972.1 [4949.8 .. 4978.0] (n=3) |
+| live_restore_to_verified_ms |  | 7538.3 [7519.4 .. 7541.5] (n=3) |
+| restore_message_to_ready_ms |  | 4952.5 [4932.8 .. 4964.9] (n=3) |
+| helper_resume_ms |  | 3939.0 [3918.0 .. 3956.0] (n=3) |
+| resume_longest_gap_ms |  | 101.0 [100.0 .. 101.0] (n=3) |
+| driver_lock_ms | 9.9 [9.3 .. 24.1] (n=3) |  |
+| driver_checkpoint_ms | 1022.5 [1014.1 .. 1028.5] (n=3) |  |
+| driver_restore_ms | 1359.7 [1345.1 .. 1375.0] (n=3) |  |
+| driver_unlock_ms | 11.2 [11.2 .. 13.5] (n=3) |  |
+| device_bytes | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=3) | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=3) |
+| live_snapshot_bytes |  | 4135.7 MiB [4135.7 MiB .. 4135.7 MiB] (n=3) |
+| stop_snapshot_bytes |  | 4135.7 MiB [4135.7 MiB .. 4135.7 MiB] (n=3) |
+| stop_snapshot_files |  | 762 [762 .. 762] (n=3) |
+| stop_durable_listing_ms |  | 9.9 [6.8 .. 11.9] (n=3) |
+| restore_disk_read_bytes |  | 4115.3 MiB [4114.9 MiB .. 4115.3 MiB] (n=3) |
+| live_restore_disk_read_bytes |  | 4115.3 MiB [4115.3 MiB .. 4115.3 MiB] (n=3) |
+| restore_read_calls |  | 16968 [16968 .. 16968] (n=3) |
+| restore_read_call_bytes |  | 4129.8 MiB [4129.8 MiB .. 4129.8 MiB] (n=3) |
+| backing_page_in_calls |  | 16974 [16973 .. 16977] (n=3) |
+| backing_pages_faulted |  | 1051616 [1051611 .. 1051733] (n=3) |
+| backing_blob_reads |  | 16516 [16515 .. 16518] (n=3) |
+| backing_read_bytes |  | 4107.9 MiB [4107.9 MiB .. 4108.3 MiB] (n=3) |
+| cache_dropped_bytes |  | 18592.2 MiB [11397.0 MiB .. 21687.1 MiB] (n=3) |
+| source_peak_rss_bytes | 4713.7 MiB [4713.6 MiB .. 4713.7 MiB] (n=3) | 10413.3 MiB [10221.0 MiB .. 10413.7 MiB] (n=3) |
+| restore_peak_rss_bytes |  | 8945.9 MiB [8945.7 MiB .. 8946.0 MiB] (n=3) |
+| source_pss_bytes |  | 4945.3 MiB [4816.5 MiB .. 5007.8 MiB] (n=3) |
+| restore_pss_bytes |  | 4271.8 MiB [4271.7 MiB .. 4271.8 MiB] (n=3) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=3) | 0.0 [0.0 .. 0.0] (n=3) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.2] (n=3) | 0.4 [0.3 .. 0.4] (n=3) |
+```
+
+#### Leg 3: `before-kept` (`ef16a1fb5`, `--keep-cache`)
+
+```text
+gpu-parity [native 1024MiB run=0]: live_interruption_ms=1743.6
+gpu-parity [warden 1024MiB run=0]: live_interruption_ms=1470.5 stop_to_durable_ms=1381.6 restore_to_ready_ms=1739.8 restore_to_verified_ms=2393.7
+gpu-parity [warden 1024MiB run=1]: live_interruption_ms=1479.2 stop_to_durable_ms=1263.5 restore_to_ready_ms=1734.9 restore_to_verified_ms=2388.0
+gpu-parity [native 1024MiB run=1]: live_interruption_ms=1778.8
+gpu-parity [native 1024MiB run=2]: live_interruption_ms=1753.1
+gpu-parity [warden 1024MiB run=2]: live_interruption_ms=1570.4 stop_to_durable_ms=1281.8 restore_to_ready_ms=1740.6 restore_to_verified_ms=2394.5
+gpu-parity [native 4096MiB run=0]: live_interruption_ms=2565.9
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=3974.5 stop_to_durable_ms=3958.1 restore_to_ready_ms=2819.3 restore_to_verified_ms=5382.0
+gpu-parity [warden 4096MiB run=1]: live_interruption_ms=4338.9 stop_to_durable_ms=4127.2 restore_to_ready_ms=2835.3 restore_to_verified_ms=5399.2
+gpu-parity [native 4096MiB run=1]: live_interruption_ms=2417.9
+gpu-parity [native 4096MiB run=2]: live_interruption_ms=2575.5
+gpu-parity [warden 4096MiB run=2]: live_interruption_ms=4353.8 stop_to_durable_ms=3788.7 restore_to_ready_ms=2821.8 restore_to_verified_ms=5385.0
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 6.8.0-59-generic | driver: 580.178.04 | gpu: NVIDIA GeForce RTX 5090 | snapshot page cache before each restore: kept
+probe sha256: fa955e2e34ff5c150302b4bf34f7f98b18f3046cb00cbb5c0675342207a962ba | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 1 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 1753.1 [1743.6 .. 1778.8] (n=3) | 1479.2 [1470.5 .. 1570.4] (n=3) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 1281.8 [1263.5 .. 1381.6] (n=3) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 1739.8 [1734.9 .. 1740.6] (n=3) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 2393.7 [2388.0 .. 2394.5] (n=3) |
+| live_request_to_ack_ms | 1762.0 [1752.5 .. 1777.9] (n=3) | 1500.4 [1495.1 .. 1588.4] (n=3) |
+| live_request_to_durable_ms |  | 1753.1 [1633.1 .. 1811.7] (n=3) |
+| live_ops_before_durable |  | 3 [3 .. 3] (n=3) |
+| stop_request_to_ack_ms |  | 1226.0 [1135.2 .. 1247.7] (n=3) |
+| restore_to_first_op_ms |  | 1739.9 [1734.5 .. 1740.8] (n=3) |
+| source_full_check_ms | 646.1 [645.3 .. 648.4] (n=3) | 653.8 [646.9 .. 655.0] (n=3) |
+| restore_full_check_ms |  | 653.7 [653.4 .. 653.9] (n=3) |
+| live_restore_to_ready_ms |  | 1739.2 [1731.5 .. 1747.3] (n=3) |
+| live_restore_to_verified_ms |  | 2391.5 [2387.1 .. 2401.0] (n=3) |
+| restore_message_to_ready_ms |  | 1718.5 [1713.5 .. 1719.1] (n=3) |
+| helper_resume_ms |  | 715.0 [704.0 .. 715.0] (n=3) |
+| resume_longest_gap_ms |  | 100.0 [100.0 .. 100.0] (n=3) |
+| driver_lock_ms | 11.7 [10.0 .. 11.8] (n=3) |  |
+| driver_checkpoint_ms | 536.1 [535.6 .. 559.8] (n=3) |  |
+| driver_restore_ms | 1196.4 [1194.3 .. 1203.4] (n=3) |  |
+| driver_unlock_ms | 10.8 [10.7 .. 11.7] (n=3) |  |
+| device_bytes | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=3) | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=3) |
+| live_snapshot_bytes |  | 1063.7 MiB [1063.7 MiB .. 1063.7 MiB] (n=3) |
+| stop_snapshot_bytes |  | 1063.7 MiB [1063.7 MiB .. 1063.7 MiB] (n=3) |
+| stop_snapshot_files |  | 374 [374 .. 394] (n=3) |
+| stop_durable_listing_ms |  | 2.7 [2.4 .. 3.3] (n=3) |
+| restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| live_restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| restore_read_calls |  | 4668 [4666 .. 4668] (n=3) |
+| restore_read_call_bytes |  | 1057.8 MiB [1057.8 MiB .. 1057.8 MiB] (n=3) |
+| backing_page_in_calls |  | 4688 [4688 .. 4689] (n=3) |
+| backing_pages_faulted |  | 265344 [265344 .. 265408] (n=3) |
+| backing_blob_reads |  | 4230 [4230 .. 4231] (n=3) |
+| backing_read_bytes |  | 1036.5 MiB [1036.5 MiB .. 1036.8 MiB] (n=3) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| source_peak_rss_bytes | 1641.7 MiB [1641.7 MiB .. 1641.7 MiB] (n=3) | 3234.6 MiB [3234.3 MiB .. 3236.4 MiB] (n=3) |
+| restore_peak_rss_bytes |  | 2796.5 MiB [2796.4 MiB .. 2797.1 MiB] (n=3) |
+| source_pss_bytes |  | 1341.8 MiB [1299.1 MiB .. 1358.2 MiB] (n=3) |
+| restore_pss_bytes |  | 1194.2 MiB [1194.1 MiB .. 1194.2 MiB] (n=3) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=3) | 0.0 [0.0 .. 0.0] (n=3) |
+| clock_offset_max_ms | 0.1 [0.1 .. 0.1] (n=3) | 0.3 [0.2 .. 0.3] (n=3) |
+
+--- device memory 4 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 2565.9 [2417.9 .. 2575.5] (n=3) | 4338.9 [3974.5 .. 4353.8] (n=3) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 3958.1 [3788.7 .. 4127.2] (n=3) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 2821.8 [2819.3 .. 2835.3] (n=3) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 5385.0 [5382.0 .. 5399.2] (n=3) |
+| live_request_to_ack_ms | 2409.0 [2404.4 .. 2441.8] (n=3) | 4364.6 [3993.8 .. 4366.7] (n=3) |
+| live_request_to_durable_ms |  | 4418.1 [4417.8 .. 4673.5] (n=3) |
+| live_ops_before_durable |  | 2 [2 .. 3] (n=3) |
+| stop_request_to_ack_ms |  | 3463.3 [3334.9 .. 3732.8] (n=3) |
+| restore_to_first_op_ms |  | 2829.5 [2825.7 .. 2843.2] (n=3) |
+| source_full_check_ms | 2544.6 [2541.6 .. 2554.6] (n=3) | 2553.8 [2552.9 .. 2558.8] (n=3) |
+| restore_full_check_ms |  | 2556.0 [2555.6 .. 2556.3] (n=3) |
+| live_restore_to_ready_ms |  | 2875.3 [2865.8 .. 2877.1] (n=3) |
+| live_restore_to_verified_ms |  | 5431.4 [5423.1 .. 5437.7] (n=3) |
+| restore_message_to_ready_ms |  | 2801.2 [2797.8 .. 2814.0] (n=3) |
+| helper_resume_ms |  | 1795.0 [1790.0 .. 1807.0] (n=3) |
+| resume_longest_gap_ms |  | 100.0 [100.0 .. 101.0] (n=3) |
+| driver_lock_ms | 18.6 [9.5 .. 18.8] (n=3) |  |
+| driver_checkpoint_ms | 1028.9 [1028.7 .. 1039.6] (n=3) |  |
+| driver_restore_ms | 1359.5 [1346.3 .. 1373.4] (n=3) |  |
+| driver_unlock_ms | 10.6 [10.1 .. 11.0] (n=3) |  |
+| device_bytes | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=3) | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=3) |
+| live_snapshot_bytes |  | 4135.7 MiB [4135.7 MiB .. 4135.7 MiB] (n=3) |
+| stop_snapshot_bytes |  | 4135.7 MiB [4135.7 MiB .. 4135.7 MiB] (n=3) |
+| stop_snapshot_files |  | 762 [762 .. 762] (n=3) |
+| stop_durable_listing_ms |  | 7.9 [6.1 .. 8.5] (n=3) |
+| restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| live_restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| restore_read_calls |  | 16968 [16968 .. 16968] (n=3) |
+| restore_read_call_bytes |  | 4129.8 MiB [4129.8 MiB .. 4129.8 MiB] (n=3) |
+| backing_page_in_calls |  | 16973 [16973 .. 16974] (n=3) |
+| backing_pages_faulted |  | 1051611 [1051611 .. 1051617] (n=3) |
+| backing_blob_reads |  | 16515 [16515 .. 16516] (n=3) |
+| backing_read_bytes |  | 4107.9 MiB [4107.9 MiB .. 4107.9 MiB] (n=3) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| source_peak_rss_bytes | 4713.5 MiB [4713.5 MiB .. 4713.6 MiB] (n=3) | 10218.2 MiB [10217.7 MiB .. 10219.3 MiB] (n=3) |
+| restore_peak_rss_bytes |  | 8945.8 MiB [8945.8 MiB .. 8946.4 MiB] (n=3) |
+| source_pss_bytes |  | 4813.3 MiB [4813.2 MiB .. 4813.7 MiB] (n=3) |
+| restore_pss_bytes |  | 4271.8 MiB [4271.7 MiB .. 4271.9 MiB] (n=3) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=3) | 0.0 [0.0 .. 0.0] (n=3) |
+| clock_offset_max_ms | 0.0 [0.0 .. 0.1] (n=3) | 0.3 [0.2 .. 0.3] (n=3) |
+```
+
+#### Leg 4: `after-kept` (`23ff04ac4`, `--keep-cache`)
+
+```text
+gpu-parity [native 1024MiB run=0]: live_interruption_ms=1769.3
+gpu-parity [warden 1024MiB run=0]: live_interruption_ms=784.9 stop_to_durable_ms=1411.1 restore_to_ready_ms=1728.7 restore_to_verified_ms=2381.6
+gpu-parity [warden 1024MiB run=1]: live_interruption_ms=779.5 stop_to_durable_ms=1401.4 restore_to_ready_ms=1735.8 restore_to_verified_ms=2388.7
+gpu-parity [native 1024MiB run=1]: live_interruption_ms=1752.4
+gpu-parity [native 1024MiB run=2]: live_interruption_ms=1749.7
+gpu-parity [warden 1024MiB run=2]: live_interruption_ms=781.8 stop_to_durable_ms=1402.0 restore_to_ready_ms=1738.9 restore_to_verified_ms=2387.6
+gpu-parity [native 4096MiB run=0]: live_interruption_ms=2430.3
+gpu-parity [warden 4096MiB run=0]: live_interruption_ms=2740.4 stop_to_durable_ms=3947.5 restore_to_ready_ms=2826.5 restore_to_verified_ms=5398.3
+gpu-parity [warden 4096MiB run=1]: live_interruption_ms=2746.3 stop_to_durable_ms=4206.2 restore_to_ready_ms=2828.0 restore_to_verified_ms=5397.7
+gpu-parity [native 4096MiB run=1]: live_interruption_ms=2561.0
+gpu-parity [native 4096MiB run=2]: live_interruption_ms=2566.2
+gpu-parity [warden 4096MiB run=2]: live_interruption_ms=2782.4 stop_to_durable_ms=3867.2 restore_to_ready_ms=2828.9 restore_to_verified_ms=5387.3
+=== rvisor GPU checkpoint parity scoreboard ===
+kernel: 6.8.0-59-generic | driver: 580.178.04 | gpu: NVIDIA GeForce RTX 5090 | snapshot page cache before each restore: kept
+probe sha256: fa955e2e34ff5c150302b4bf34f7f98b18f3046cb00cbb5c0675342207a962ba | runsc: not run
+cells: median [min .. max] (n) over the repeats that completed
+
+--- device memory 1 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 1752.4 [1749.7 .. 1769.3] (n=3) | 781.8 [779.5 .. 784.9] (n=3) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 1402.0 [1401.4 .. 1411.1] (n=3) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 1735.8 [1728.7 .. 1738.9] (n=3) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 2387.6 [2381.6 .. 2388.7] (n=3) |
+| live_request_to_ack_ms | 1757.8 [1752.7 .. 1769.6] (n=3) | 1240.4 [1235.8 .. 1345.7] (n=3) |
+| live_request_to_durable_ms |  | 1489.8 [1386.7 .. 1565.0] (n=3) |
+| live_ops_before_durable |  | 3 [3 .. 7] (n=3) |
+| stop_request_to_ack_ms |  | 1153.1 [1153.0 .. 1156.4] (n=3) |
+| restore_to_first_op_ms |  | 1736.4 [1729.1 .. 1736.5] (n=3) |
+| source_full_check_ms | 647.0 [645.4 .. 647.1] (n=3) | 650.7 [646.6 .. 652.8] (n=3) |
+| restore_full_check_ms |  | 652.3 [651.1 .. 652.5] (n=3) |
+| live_restore_to_ready_ms |  | 1736.0 [1730.4 .. 1744.6] (n=3) |
+| live_restore_to_verified_ms |  | 2389.6 [2381.7 .. 2401.5] (n=3) |
+| restore_message_to_ready_ms |  | 1714.4 [1707.3 .. 1718.2] (n=3) |
+| helper_resume_ms |  | 707.0 [701.0 .. 712.0] (n=3) |
+| resume_longest_gap_ms |  | 100.0 [100.0 .. 100.0] (n=3) |
+| driver_lock_ms | 10.1 [10.0 .. 12.1] (n=3) |  |
+| driver_checkpoint_ms | 537.7 [535.7 .. 548.4] (n=3) |  |
+| driver_restore_ms | 1197.0 [1194.5 .. 1199.2] (n=3) |  |
+| driver_unlock_ms | 11.8 [11.0 .. 12.4] (n=3) |  |
+| device_bytes | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=3) | 1024.0 MiB [1024.0 MiB .. 1024.0 MiB] (n=3) |
+| live_snapshot_bytes |  | 1063.7 MiB [1063.7 MiB .. 1063.7 MiB] (n=3) |
+| stop_snapshot_bytes |  | 1063.7 MiB [1063.7 MiB .. 1063.7 MiB] (n=3) |
+| stop_snapshot_files |  | 381 [373 .. 394] (n=3) |
+| stop_durable_listing_ms |  | 2.7 [2.3 .. 3.8] (n=3) |
+| restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| live_restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| restore_read_calls |  | 4668 [4660 .. 4669] (n=3) |
+| restore_read_call_bytes |  | 1057.8 MiB [1057.8 MiB .. 1057.8 MiB] (n=3) |
+| backing_page_in_calls |  | 4687 [4685 .. 4690] (n=3) |
+| backing_pages_faulted |  | 265216 [265179 .. 265429] (n=3) |
+| backing_blob_reads |  | 4228 [4227 .. 4232] (n=3) |
+| backing_read_bytes |  | 1036.0 MiB [1035.9 MiB .. 1036.8 MiB] (n=3) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| source_peak_rss_bytes | 1641.6 MiB [1641.6 MiB .. 1641.6 MiB] (n=3) | 3347.1 MiB [3346.0 MiB .. 3347.4 MiB] (n=3) |
+| restore_peak_rss_bytes |  | 2796.4 MiB [2795.6 MiB .. 2796.6 MiB] (n=3) |
+| source_pss_bytes |  | 1363.6 MiB [1363.5 MiB .. 1401.0 MiB] (n=3) |
+| restore_pss_bytes |  | 1194.1 MiB [1193.8 MiB .. 1194.1 MiB] (n=3) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=3) | 0.0 [0.0 .. 0.0] (n=3) |
+| clock_offset_max_ms | 0.1 [0.1 .. 1.0] (n=3) | 0.2 [0.2 .. 0.3] (n=3) |
+
+--- device memory 4 GiB ---
+| metric | native | warden |
+|---|---|---|
+| **score** live_interruption_ms | 2561.0 [2430.3 .. 2566.2] (n=3) | 2746.3 [2740.4 .. 2782.4] (n=3) |
+| **score** stop_to_durable_ms | unavailable: no process snapshot natively | 3947.5 [3867.2 .. 4206.2] (n=3) |
+| **score** restore_to_ready_ms | unavailable: no process snapshot natively | 2828.0 [2826.5 .. 2828.9] (n=3) |
+| **score** restore_to_verified_ms | unavailable: no process snapshot natively | 5397.7 [5387.3 .. 5398.3] (n=3) |
+| live_request_to_ack_ms | 2423.2 [2422.8 .. 2425.2] (n=3) | 4030.3 [3679.0 .. 4044.3] (n=3) |
+| live_request_to_durable_ms |  | 4097.4 [4083.4 .. 4362.1] (n=3) |
+| live_ops_before_durable |  | 2 [2 .. 3] (n=3) |
+| stop_request_to_ack_ms |  | 3531.2 [3367.4 .. 3813.3] (n=3) |
+| restore_to_first_op_ms |  | 2836.1 [2835.6 .. 2837.2] (n=3) |
+| source_full_check_ms | 2543.0 [2537.5 .. 2545.9] (n=3) | 2549.6 [2543.8 .. 2555.2] (n=3) |
+| restore_full_check_ms |  | 2562.1 [2550.1 .. 2562.2] (n=3) |
+| live_restore_to_ready_ms |  | 2872.3 [2842.2 .. 2876.3] (n=3) |
+| live_restore_to_verified_ms |  | 5431.7 [5406.0 .. 5432.2] (n=3) |
+| restore_message_to_ready_ms |  | 2806.6 [2805.1 .. 2807.6] (n=3) |
+| helper_resume_ms |  | 1798.0 [1796.0 .. 1798.0] (n=3) |
+| resume_longest_gap_ms |  | 100.0 [100.0 .. 101.0] (n=3) |
+| driver_lock_ms | 18.8 [10.0 .. 19.4] (n=3) |  |
+| driver_checkpoint_ms | 1039.0 [1033.8 .. 1042.9] (n=3) |  |
+| driver_restore_ms | 1353.6 [1353.3 .. 1366.5] (n=3) |  |
+| driver_unlock_ms | 10.8 [10.1 .. 12.9] (n=3) |  |
+| device_bytes | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=3) | 4096.0 MiB [4096.0 MiB .. 4096.0 MiB] (n=3) |
+| live_snapshot_bytes |  | 4135.7 MiB [4135.7 MiB .. 4135.7 MiB] (n=3) |
+| stop_snapshot_bytes |  | 4135.7 MiB [4135.7 MiB .. 4135.7 MiB] (n=3) |
+| stop_snapshot_files |  | 762 [762 .. 762] (n=3) |
+| stop_durable_listing_ms |  | 8.4 [7.6 .. 8.9] (n=3) |
+| restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| live_restore_disk_read_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| restore_read_calls |  | 16967 [16960 .. 16967] (n=3) |
+| restore_read_call_bytes |  | 4129.8 MiB [4129.8 MiB .. 4129.8 MiB] (n=3) |
+| backing_page_in_calls |  | 16973 [16973 .. 16973] (n=3) |
+| backing_pages_faulted |  | 1051611 [1051611 .. 1051611] (n=3) |
+| backing_blob_reads |  | 16515 [16515 .. 16515] (n=3) |
+| backing_read_bytes |  | 4107.9 MiB [4107.9 MiB .. 4107.9 MiB] (n=3) |
+| cache_dropped_bytes |  | 0.0 MiB [0.0 MiB .. 0.0 MiB] (n=3) |
+| source_peak_rss_bytes | 4713.7 MiB [4713.7 MiB .. 4713.7 MiB] (n=3) | 10411.9 MiB [10220.9 MiB .. 10413.5 MiB] (n=3) |
+| restore_peak_rss_bytes |  | 8946.0 MiB [8946.0 MiB .. 8946.1 MiB] (n=3) |
+| source_pss_bytes |  | 4945.5 MiB [4816.5 MiB .. 5007.8 MiB] (n=3) |
+| restore_pss_bytes |  | 4271.8 MiB [4271.8 MiB .. 4271.8 MiB] (n=3) |
+| clock_offset_min_ms | 0.0 [0.0 .. 0.0] (n=3) | 0.0 [0.0 .. 0.0] (n=3) |
+| clock_offset_max_ms | 0.1 [0.0 .. 0.1] (n=3) | 0.3 [0.3 .. 0.7] (n=3) |
+```
+
+</details>
