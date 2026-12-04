@@ -1,4 +1,3 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
 use rvisor_kernel_core::PlatformError;
 use rvisor_kernel_platform::kvm::arm64::{Arm64, Arm64VcpuConfig, Arm64VmConfig};
 use rvisor_kernel_platform::{GuestRam, Kvm, MachineArch, dirty_page_bytes};
@@ -35,30 +34,20 @@ pub(crate) const NISV_FAULT_ADDR: u64 = 0x0b00_0120;
 // Test isolation helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) struct TempDir {
-    path: PathBuf,
-}
+pub(crate) struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     pub(crate) fn new(tag: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-vivid-arm64-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-vivid-arm64-{tag}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        self.0.path()
     }
 }
 

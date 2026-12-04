@@ -1486,6 +1486,7 @@ name = "rvisor-vivid"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-image",
  "rvisor-kernel-core",
  "rvisor-kernel-platform",
@@ -1494,6 +1495,7 @@ dependencies = [
  "rvisor-worker-pager",
  "rvisor-worker-switch",
  "sha2 0.11.2",
+ "tempfile",
 ]
 
 [[package]]

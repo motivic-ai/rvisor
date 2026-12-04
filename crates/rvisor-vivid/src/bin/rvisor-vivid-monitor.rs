@@ -31,11 +31,11 @@ fn main() -> ExitCode {
 mod linux {
     use std::env::consts::ARCH;
     use std::ffi::OsString;
-    use std::fmt::Write;
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::time::Duration;
 
+    use rvisor_common::cli::lexopt::{Arg, Parser};
     use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
     use rvisor_protocol::{PROTOCOL_VERSION, RECORD_VERSION};
     use rvisor_vivid::monitor::{
@@ -67,7 +67,13 @@ mod linux {
                 ExitCode::SUCCESS
             }
             Ok(Action::Version) => {
-                println!("rvisor-vivid-monitor {WARDEN_BINARY_VERSION_TAG}");
+                println!(
+                    "{}",
+                    rvisor_common::cli::format_version(
+                        "rvisor-vivid-monitor",
+                        WARDEN_BINARY_VERSION_TAG
+                    )
+                );
                 ExitCode::SUCCESS
             }
             Ok(Action::WireVersion) => {
@@ -115,9 +121,7 @@ mod linux {
         );
         if let Some(digest) = view {
             line.push_str(" view=");
-            for byte in digest {
-                write!(line, "{byte:02x}").expect("write to string");
-            }
+            line.push_str(&rvisor_common::hex::encode_lower(&digest));
         }
         line.push('\n');
         line
@@ -163,7 +167,7 @@ Optional:
                 Err(String::from("--probe must be used alone"))
             };
         }
-        let mut iter = args.into_iter();
+        let mut parser = Parser::from_args(args);
         let mut job_dir: Option<PathBuf> = None;
         let mut control_socket: Option<PathBuf> = None;
         let mut exit_journal: Option<PathBuf> = None;
@@ -178,61 +182,45 @@ Optional:
         let mut agent_timeout = None;
         let mut cmdline: Option<String> = None;
 
-        while let Some(raw) = iter.next() {
-            let arg = raw
-                .to_str()
-                .ok_or_else(|| String::from("argument is not valid UTF-8"))?;
-
-            if arg == "-h" || arg == "--help" {
-                return Ok(Action::Help);
-            }
-            if arg == "-V" || arg == "--version" {
-                return Ok(Action::Version);
-            }
-            if arg == "--wire-version" {
-                return Ok(Action::WireVersion);
-            }
-
-            let (flag, inline_val) = match arg.split_once('=') {
-                Some((k, v)) if k.starts_with("--") => (k, Some(OsString::from(v))),
-                _ => (arg, None),
-            };
-
-            match flag {
-                "--job-dir" => {
-                    let val = take_path(flag, inline_val, &mut iter)?;
-                    set_once(&mut job_dir, val, flag)?;
+        while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+            match arg {
+                Arg::Short('h') | Arg::Long("help") => return Ok(Action::Help),
+                Arg::Short('V') | Arg::Long("version") => return Ok(Action::Version),
+                Arg::Long("wire-version") => return Ok(Action::WireVersion),
+                Arg::Long("job-dir") => {
+                    let val = take_path(&mut parser, "--job-dir")?;
+                    set_once(&mut job_dir, val, "--job-dir")?;
                 }
-                "--control-socket" => {
-                    let val = take_path(flag, inline_val, &mut iter)?;
-                    set_once(&mut control_socket, val, flag)?;
+                Arg::Long("control-socket") => {
+                    let val = take_path(&mut parser, "--control-socket")?;
+                    set_once(&mut control_socket, val, "--control-socket")?;
                 }
-                "--exit-journal" => {
-                    let val = take_path(flag, inline_val, &mut iter)?;
-                    set_once(&mut exit_journal, val, flag)?;
+                Arg::Long("exit-journal") => {
+                    let val = take_path(&mut parser, "--exit-journal")?;
+                    set_once(&mut exit_journal, val, "--exit-journal")?;
                 }
-                "--kernel" => {
-                    let val = take_path(flag, inline_val, &mut iter)?;
-                    set_once(&mut kernel, val, flag)?;
+                Arg::Long("kernel") => {
+                    let val = take_path(&mut parser, "--kernel")?;
+                    set_once(&mut kernel, val, "--kernel")?;
                 }
-                "--initrd" => {
-                    let val = take_path(flag, inline_val, &mut iter)?;
-                    set_once(&mut initrd, val, flag)?;
+                Arg::Long("initrd") => {
+                    let val = take_path(&mut parser, "--initrd")?;
+                    set_once(&mut initrd, val, "--initrd")?;
                 }
-                "--root-disk" => {
-                    let val = take_path(flag, inline_val, &mut iter)?;
-                    set_once(&mut root_disk, val, flag)?;
+                Arg::Long("root-disk") => {
+                    let val = take_path(&mut parser, "--root-disk")?;
+                    set_once(&mut root_disk, val, "--root-disk")?;
                 }
-                "--lower-disk" => {
-                    let val = take_path(flag, inline_val, &mut iter)?;
-                    set_once(&mut lower_disk, val, flag)?;
+                Arg::Long("lower-disk") => {
+                    let val = take_path(&mut parser, "--lower-disk")?;
+                    set_once(&mut lower_disk, val, "--lower-disk")?;
                 }
-                "--upper-disk" => {
-                    let val = take_path(flag, inline_val, &mut iter)?;
-                    set_once(&mut upper_disk, val, flag)?;
+                Arg::Long("upper-disk") => {
+                    let val = take_path(&mut parser, "--upper-disk")?;
+                    set_once(&mut upper_disk, val, "--upper-disk")?;
                 }
-                "--vcpus" => {
-                    let raw_val = take_utf8(flag, inline_val, &mut iter)?;
+                Arg::Long("vcpus") => {
+                    let raw_val = take_utf8(&mut parser, "--vcpus")?;
                     let parsed: u8 = raw_val
                         .parse()
                         .map_err(|_| format!("invalid value for --vcpus: {raw_val}"))?;
@@ -241,10 +229,10 @@ Optional:
                             "invalid value for --vcpus: {parsed} (must be in 1..={MAX_VCPUS})"
                         ));
                     }
-                    set_once(&mut vcpus, parsed, flag)?;
+                    set_once(&mut vcpus, parsed, "--vcpus")?;
                 }
-                "--memory-mib" => {
-                    let raw_val = take_utf8(flag, inline_val, &mut iter)?;
+                Arg::Long("memory-mib") => {
+                    let raw_val = take_utf8(&mut parser, "--memory-mib")?;
                     let parsed: u64 = raw_val
                         .parse()
                         .map_err(|_| format!("invalid value for --memory-mib: {raw_val}"))?;
@@ -264,33 +252,33 @@ Optional:
                             ));
                         }
                     }
-                    set_once(&mut memory_mib, parsed, flag)?;
+                    set_once(&mut memory_mib, parsed, "--memory-mib")?;
                 }
-                "--agent" if inline_val.is_none() => set_once(&mut agent, (), flag)?,
-                "--agent" => return Err("--agent takes no value".into()),
-                "--agent-timeout-ms" => {
-                    let ms = take_utf8(flag, inline_val, &mut iter)?
+                Arg::Long("agent") => set_once(&mut agent, (), "--agent")?,
+                Arg::Long("agent-timeout-ms") => {
+                    let ms = take_utf8(&mut parser, "--agent-timeout-ms")?
                         .parse::<u64>()
                         .ok()
                         .filter(|&ms| ms > 0)
-                        .ok_or_else(|| format!("{flag} needs a positive millisecond count"))?;
-                    set_once(&mut agent_timeout, Duration::from_millis(ms), flag)?;
+                        .ok_or_else(|| {
+                            String::from("--agent-timeout-ms needs a positive millisecond count")
+                        })?;
+                    set_once(
+                        &mut agent_timeout,
+                        Duration::from_millis(ms),
+                        "--agent-timeout-ms",
+                    )?;
                 }
-                "--cmdline" => {
-                    let val = take_utf8(flag, inline_val, &mut iter)?;
+                Arg::Long("cmdline") => {
+                    let val = take_utf8(&mut parser, "--cmdline")?;
                     if !val.is_ascii() || val.as_bytes().contains(&0) {
                         return Err(String::from(
                             "invalid value for --cmdline: must be ASCII without NUL",
                         ));
                     }
-                    set_once(&mut cmdline, val, flag)?;
+                    set_once(&mut cmdline, val, "--cmdline")?;
                 }
-                other if other.starts_with('-') => {
-                    return Err(format!("unknown flag: {other}"));
-                }
-                other => {
-                    return Err(format!("unexpected positional argument: {other}"));
-                }
+                other => return Err(other.unexpected().to_string()),
             }
         }
 
@@ -369,34 +357,16 @@ Optional:
             })
     }
 
-    fn take_value<I>(flag: &str, inline: Option<OsString>, iter: &mut I) -> Result<OsString, String>
-    where
-        I: Iterator<Item = OsString>,
-    {
-        match inline {
-            Some(v) => Ok(v),
-            None => iter
-                .next()
-                .ok_or_else(|| format!("missing value for {flag}")),
-        }
-    }
-
-    fn take_path<I>(flag: &str, inline: Option<OsString>, iter: &mut I) -> Result<PathBuf, String>
-    where
-        I: Iterator<Item = OsString>,
-    {
-        let v = take_value(flag, inline, iter)?;
+    fn take_path(parser: &mut Parser, flag: &str) -> Result<PathBuf, String> {
+        let v = parser.value().map_err(|e| e.to_string())?;
         if v.is_empty() {
             return Err(format!("empty value for {flag}"));
         }
         Ok(PathBuf::from(v))
     }
 
-    fn take_utf8<I>(flag: &str, inline: Option<OsString>, iter: &mut I) -> Result<String, String>
-    where
-        I: Iterator<Item = OsString>,
-    {
-        let v = take_value(flag, inline, iter)?;
+    fn take_utf8(parser: &mut Parser, flag: &str) -> Result<String, String> {
+        let v = parser.value().map_err(|e| e.to_string())?;
         v.into_string()
             .map_err(|_| format!("invalid UTF-8 value for {flag}"))
     }
