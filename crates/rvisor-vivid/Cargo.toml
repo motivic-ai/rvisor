@@ -50,3 +50,7 @@ harness = false
 [[bench]]
 name = "root_layouts"
 harness = false
+
+[[bench]]
+name = "firecracker_compare"
+harness = false
