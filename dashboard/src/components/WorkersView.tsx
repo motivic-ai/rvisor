@@ -14,7 +14,7 @@ export function WorkersView({ visible, data, forbidden }: WorkersViewProps) {
       <div className="notice-box">
         <div className="notice-title">Not permitted</div>
         <div className="notice-desc">
-          GET /v1/frontend/workers returned 403 Forbidden. Worker listing requires an admin API key.
+          GET /v1/workers returned 403 Forbidden. Worker listing requires an admin API key.
         </div>
       </div>
     );

@@ -25,7 +25,9 @@ import { SandboxStore } from './store';
 import type {
   DashboardUrlState,
   QuotasResponse,
+  RawSandbox,
   SandboxDetail,
+  SandboxSummary,
   SandboxesResponse,
   SortSpec,
   ViewName,
@@ -64,6 +66,29 @@ function parseJsonObject(buf: ArrayBuffer): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+const MAX_SANDBOX_PAGES = 500;
+
+function deriveSandboxSummary(sandboxes: readonly RawSandbox[]): SandboxSummary {
+  let pending = 0;
+  let placed = 0;
+  let running = 0;
+  let exited = 0;
+  for (const sb of sandboxes) {
+    if (sb.state === 'pending') pending += 1;
+    else if (sb.state === 'placed') placed += 1;
+    else if (sb.state === 'running') running += 1;
+    else exited += 1;
+  }
+  return {
+    total: sandboxes.length,
+    pending,
+    placed,
+    running,
+    exited,
+    shard_count: 1,
+  };
 }
 
 async function fetchJsonWithBytes(url: string, signal: AbortSignal): Promise<FetchBytesResult> {
@@ -145,7 +170,11 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollGenRef = useRef<number>(0);
   const pollAbortRef = useRef<AbortController | null>(null);
-  const lastGoodReadMsRef = useRef<number>(0);
+  const lastGoodReadMsRef = useRef<Record<ViewName, number>>({
+    sandboxes: 0,
+    workers: 0,
+    quotas: 0,
+  });
   const detailFetchSeqRef = useRef<number>(0);
   const detailAbortRef = useRef<AbortController | null>(null);
   const lastDetailIdRef = useRef<string | null>(null);
@@ -201,7 +230,7 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
       urlStateRef.current.id !== jobId;
 
     try {
-      const resp = await fetch(`/v1/frontend/sandboxes/${encodeURIComponent(jobId)}`, {
+      const resp = await fetch(`/v1/sandboxes/${encodeURIComponent(jobId)}`, {
         headers: { Accept: 'application/json' },
         cache: 'no-store',
         signal: controller.signal,
@@ -223,9 +252,21 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
         return;
       }
 
-      const data = JSON.parse(text) as SandboxDetail;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        setDetail(null);
+        setDetailMessage('Invalid JSON in sandbox detail response.');
+        return;
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        setDetail(null);
+        setDetailMessage('Invalid JSON object in sandbox detail response.');
+        return;
+      }
       setDetailMessage(null);
-      setDetail(data);
+      setDetail(parsed as SandboxDetail);
     } catch (err) {
       if (isStale() || isAbortError(err)) {
         return;
@@ -273,39 +314,80 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
         status: res.status,
       });
       schedulePaintStamp(null, rec);
-      statusStore.setError(res.status, lastGoodReadMsRef.current, detailText);
+      statusStore.setError(res.status, lastGoodReadMsRef.current[view], detailText);
     };
 
     try {
       if (view === 'sandboxes') {
-        const res = await fetchJsonWithBytes('/v1/frontend/sandboxes', controller.signal);
-        if (!isCurrent() || res.aborted) return;
-        if (!res.ok || !res.buf) {
-          recordErrorPoll(res);
-          return;
+        const allSandboxes: RawSandbox[] = [];
+        let summary: SandboxSummary | undefined;
+        let totalBytes = 0;
+        let firstSent = epochNow();
+        let lastReceived = firstSent;
+        let lastStatus = 200;
+        let nextCursor: string | null = null;
+        const seenCursors = new Set<string>();
+
+        for (let page = 0; page < MAX_SANDBOX_PAGES; page++) {
+          const url = nextCursor
+            ? `/v1/sandboxes?cursor=${encodeURIComponent(nextCursor)}`
+            : '/v1/sandboxes';
+          const res = await fetchJsonWithBytes(url, controller.signal);
+          if (!isCurrent() || res.aborted) return;
+          if (page === 0) firstSent = res.sent;
+          lastReceived = res.received;
+          lastStatus = res.status;
+          totalBytes += res.bytes;
+
+          if (!res.ok || !res.buf) {
+            recordErrorPoll({
+              ...res,
+              sent: firstSent,
+              received: lastReceived,
+              bytes: totalBytes,
+            });
+            return;
+          }
+
+          const parsedObj = parseJsonObject(res.buf);
+          if (!parsedObj || !Array.isArray(parsedObj.sandboxes)) {
+            recordErrorPoll(
+              { ...res, sent: firstSent, received: lastReceived, bytes: totalBytes },
+              'invalid JSON',
+            );
+            return;
+          }
+          const data = parsedObj as unknown as SandboxesResponse;
+          allSandboxes.push(...data.sandboxes);
+          if (data.summary) {
+            summary = data.summary;
+          }
+          const rawNext = typeof data.next_cursor === 'string' && data.next_cursor.length > 0
+            ? data.next_cursor
+            : null;
+          if (!rawNext || seenCursors.has(rawNext)) {
+            break;
+          }
+          seenCursors.add(rawNext);
+          nextCursor = rawNext;
         }
 
-        const parsedObj = parseJsonObject(res.buf);
-        if (!parsedObj || !Array.isArray(parsedObj.sandboxes)) {
-          recordErrorPoll(res, 'invalid JSON');
-          return;
-        }
-        const data = parsedObj as unknown as SandboxesResponse;
-        const { addedIds } = store.applySnapshot(data.sandboxes, data.summary);
+        const effectiveSummary = summary ?? deriveSandboxSummary(allSandboxes);
+        const { addedIds } = store.applySnapshot(allSandboxes, effectiveSummary);
         const applied = epochNow();
-        lastGoodReadMsRef.current = Date.now();
+        const readMs = Date.now();
+        lastGoodReadMsRef.current.sandboxes = readMs;
 
         const rec = recordPoll({
-          sent: res.sent,
-          received: res.received,
+          sent: firstSent,
+          received: lastReceived,
           applied,
-          bytes: res.bytes,
-          status: res.status,
+          bytes: totalBytes,
+          status: lastStatus,
         });
         schedulePaintStamp(addedIds, rec);
 
         const totalCount = store.size();
-        const readMs = lastGoodReadMsRef.current;
         const updateStatus = () => {
           if (!isCurrent() || urlStateRef.current.view !== 'sandboxes') return;
           if (pausedRef.current) {
@@ -327,7 +409,7 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
           void fetchSandboxDetail(activeId);
         }
       } else if (view === 'workers') {
-        const res = await fetchJsonWithBytes('/v1/frontend/workers', controller.signal);
+        const res = await fetchJsonWithBytes('/v1/workers', controller.signal);
         if (!isCurrent() || res.aborted) return;
         if (res.status === 403) {
           setWorkersForbidden(true);
@@ -357,7 +439,8 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
         const parsed = parsedObj as unknown as WorkersResponse;
         setWorkersForbidden(false);
         setWorkersData(parsed);
-        lastGoodReadMsRef.current = Date.now();
+        const readMs = Date.now();
+        lastGoodReadMsRef.current.workers = readMs;
         const applied = epochNow();
         const rec = recordPoll({
           sent: res.sent,
@@ -368,15 +451,15 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
         });
         schedulePaintStamp(null, rec);
         if (pausedRef.current) {
-          statusStore.setPaused(lastGoodReadMsRef.current);
+          statusStore.setPaused(readMs);
         } else {
           statusStore.setOk(
-            `Live · last read ${fmtUtcClock(lastGoodReadMsRef.current)}`,
+            `Live · last read ${fmtUtcClock(readMs)}`,
             `${fmtNum(parsed.workers.length)} workers`,
           );
         }
       } else if (view === 'quotas') {
-        const res = await fetchJsonWithBytes('/v1/frontend/quotas', controller.signal);
+        const res = await fetchJsonWithBytes('/v1/quotas', controller.signal);
         if (!isCurrent() || res.aborted) return;
         if (!res.ok || !res.buf) {
           recordErrorPoll(res);
@@ -390,7 +473,8 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
         }
         const parsed = parsedObj as unknown as QuotasResponse;
         setQuotasData(parsed);
-        lastGoodReadMsRef.current = Date.now();
+        const readMs = Date.now();
+        lastGoodReadMsRef.current.quotas = readMs;
         const applied = epochNow();
         const rec = recordPoll({
           sent: res.sent,
@@ -401,10 +485,10 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
         });
         schedulePaintStamp(null, rec);
         if (pausedRef.current) {
-          statusStore.setPaused(lastGoodReadMsRef.current);
+          statusStore.setPaused(readMs);
         } else {
           statusStore.setOk(
-            `Live · last read ${fmtUtcClock(lastGoodReadMsRef.current)}`,
+            `Live · last read ${fmtUtcClock(readMs)}`,
             `${fmtNum(parsed.quotas.length)} tenants`,
           );
         }
@@ -509,7 +593,7 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
     setPaused(nextPaused);
     if (nextPaused) {
       cancelActivePoll();
-      statusStore.setPaused(lastGoodReadMsRef.current);
+      statusStore.setPaused(lastGoodReadMsRef.current[urlStateRef.current.view]);
     } else if (autoPoll) {
       void pollOnce();
     }

@@ -25,6 +25,7 @@ export interface RawSandbox {
   job_id: string;
   state?: string;
   runtime?: string;
+  tier?: string;
   tenant_id?: number | null;
   worker_id?: string | null;
   attempt?: number | null;
@@ -38,14 +39,15 @@ export interface SandboxSummary {
   pending: number;
   placed: number;
   running: number;
+  stopped?: number;
   exited: number;
   shard_count: number;
 }
 
 export interface SandboxesResponse {
-  surface?: string;
   sandboxes: RawSandbox[];
-  summary: SandboxSummary;
+  summary?: SandboxSummary;
+  next_cursor?: string | null;
 }
 
 export type SandboxDetail = Record<string, unknown>;
@@ -79,9 +81,8 @@ export interface WorkersSummary {
 }
 
 export interface WorkersResponse {
-  surface?: string;
   workers: WorkerInfo[];
-  summary: WorkersSummary;
+  summary?: WorkersSummary;
 }
 
 export interface QuotaTierConfigured {
@@ -118,6 +119,5 @@ export interface TenantQuota {
 }
 
 export interface QuotasResponse {
-  surface?: string;
   quotas: TenantQuota[];
 }

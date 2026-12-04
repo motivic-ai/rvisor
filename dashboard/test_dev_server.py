@@ -70,10 +70,9 @@ class SyntheticDatasetTests(unittest.TestCase):
         clock = FakeClock(1000.0)
         ds = dev_server.SyntheticDataset(200, churn_rate=0.0, seed=7, shard_count=4, clock=clock)
 
-        # 1. /v1/frontend/sandboxes
+        # 1. /v1/sandboxes
         list_payload = json.loads(ds.render_sandboxes_json().decode("utf-8"))
-        self.assertEqual(list_payload["surface"], "frontend_readonly_v1")
-        self.assertEqual(set(list_payload.keys()), {"surface", "sandboxes", "summary"})
+        self.assertEqual(set(list_payload.keys()), {"sandboxes", "summary"})
 
         summary = list_payload["summary"]
         self.assertEqual(
@@ -101,24 +100,27 @@ class SyntheticDatasetTests(unittest.TestCase):
         required_item_keys = {"job_id", "state", "runtime", "tenant_id"}
         allowed_states = {"pending", "placed", "running", "exited", "stopped"}
 
+        seen_runtimes: set[str] = set()
         for item in list_payload["sandboxes"]:
             keys = set(item.keys())
             self.assertTrue(required_item_keys.issubset(keys), f"missing keys in {keys}")
             self.assertTrue(keys.issubset(allowed_item_keys), f"unexpected keys in {keys}")
             self.assertIn(item["state"], allowed_states)
-            self.assertIn(item["runtime"], {"rvisor", "bare"})
+            self.assertIn(item["runtime"], {"rvisor", "vivid", "bare"})
+            seen_runtimes.add(item["runtime"])
             if "exit" in item:
                 self.assertEqual(
                     set(item["exit"].keys()),
                     {"reason", "exit_code", "exited_at_unix_ms", "exit_count"},
                 )
+        self.assertIn("vivid", seen_runtimes)
 
-        # 2. /v1/frontend/sandboxes/<id>
+        # 2. /v1/sandboxes/<id>
         sample_id = list_payload["sandboxes"][0]["job_id"]
         status, detail_raw = ds.render_sandbox_detail_json(sample_id)
         self.assertEqual(status, 200)
         detail = json.loads(detail_raw.decode("utf-8"))
-        self.assertEqual(detail["surface"], "frontend_readonly_v1")
+        self.assertNotIn("surface", detail)
         self.assertEqual(detail["job_id"], sample_id)
         for req_key in ("state", "runtime", "tenant_id", "cpu_millis", "memory_mib", "tier"):
             self.assertIn(req_key, detail)
@@ -128,10 +130,9 @@ class SyntheticDatasetTests(unittest.TestCase):
         miss_status, _ = ds.render_sandbox_detail_json("job-000000000009h5kz")
         self.assertEqual(miss_status, 404)
 
-        # 3. /v1/frontend/workers
+        # 3. /v1/workers
         workers_payload = json.loads(ds.render_workers_json().decode("utf-8"))
-        self.assertEqual(workers_payload["surface"], "frontend_readonly_v1")
-        self.assertEqual(set(workers_payload.keys()), {"surface", "workers", "summary"})
+        self.assertEqual(set(workers_payload.keys()), {"workers", "summary"})
         self.assertEqual(
             set(workers_payload["summary"].keys()),
             {"total", "ready", "draining", "reclaimable"},
@@ -158,12 +159,11 @@ class SyntheticDatasetTests(unittest.TestCase):
         ):
             self.assertIn(req_key, w0)
 
-        # 4. /v1/frontend/quotas
+        # 4. /v1/quotas
         q_status, quotas_raw = ds.render_quotas_json()
         self.assertEqual(q_status, 200)
         quotas_payload = json.loads(quotas_raw.decode("utf-8"))
-        self.assertEqual(quotas_payload["surface"], "frontend_readonly_v1")
-        self.assertEqual(set(quotas_payload.keys()), {"surface", "quotas"})
+        self.assertEqual(set(quotas_payload.keys()), {"quotas"})
         self.assertGreater(len(quotas_payload["quotas"]), 0)
         q0 = quotas_payload["quotas"][0]
         for req_key in ("tenant_id", "name", "quota_mode", "enabled", "shard_count", "on_demand", "spot", "batch"):
@@ -221,7 +221,7 @@ class ProxyAndHttpServerTests(unittest.TestCase):
             def do_GET(self) -> None:
                 auth = self.headers.get("Authorization")
                 received.append(("GET", self.path, auth))
-                if self.path == "/v1/frontend/workers":
+                if self.path == "/v1/workers":
                     body = json.dumps(
                         {"error": "forbidden", "message": "tenant cannot list workers"}
                     ).encode("utf-8")
@@ -231,7 +231,7 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if self.path == "/v1/frontend/echo-leak":
+                if self.path == "/v1/echo-leak":
                     # Simulate a buggy upstream that tries to echo the bearer header.
                     body = json.dumps({"echo": auth}).encode("utf-8")
                     self.send_response(200)
@@ -242,7 +242,6 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                     return
                 body = json.dumps(
                     {
-                        "surface": "frontend_readonly_v1",
                         "sandboxes": [],
                         "summary": {
                             "total": 0,
@@ -284,29 +283,29 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                 proxy_port = proxy.server_address[1]
                 with _ServerThread(proxy):
                     # GET forwarded with Authorization: Bearer <key>
-                    status, headers, data = _request(proxy_port, "GET", "/v1/frontend/sandboxes")
+                    status, headers, data = _request(proxy_port, "GET", "/v1/sandboxes")
                     self.assertEqual(status, 200)
                     self.assertIn("application/json", headers.get("content-type", ""))
                     self.assertNotIn(secret_key.encode("utf-8"), data)
                     self.assertEqual(
                         received[-1],
-                        ("GET", "/v1/frontend/sandboxes", f"Bearer {secret_key}"),
+                        ("GET", "/v1/sandboxes", f"Bearer {secret_key}"),
                     )
 
                     # 403 from upstream passed through without leaking key
-                    status, _, data = _request(proxy_port, "GET", "/v1/frontend/workers")
+                    status, _, data = _request(proxy_port, "GET", "/v1/workers")
                     self.assertEqual(status, 403)
                     self.assertNotIn(secret_key.encode("utf-8"), data)
 
                     # Even if upstream tries to echo the key, proxy strips it from response
-                    status, _, data = _request(proxy_port, "GET", "/v1/frontend/echo-leak")
+                    status, _, data = _request(proxy_port, "GET", "/v1/echo-leak")
                     self.assertEqual(status, 200)
                     self.assertNotIn(secret_key.encode("utf-8"), data)
 
                     # POST is refused with 405 and never forwarded upstream
                     before_count = len(received)
                     status, headers, data = _request(
-                        proxy_port, "POST", "/v1/frontend/sandboxes", body=b"{}"
+                        proxy_port, "POST", "/v1/sandboxes", body=b"{}"
                     )
                     self.assertEqual(status, 405)
                     self.assertEqual(headers.get("allow"), "GET, HEAD")
@@ -341,22 +340,42 @@ class ProxyAndHttpServerTests(unittest.TestCase):
             )
             port = srv.server_address[1]
             with _ServerThread(srv):
-                status, headers, data = _request(port, "GET", "/v1/frontend/sandboxes")
+                status, headers, data = _request(port, "GET", "/v1/sandboxes")
                 self.assertEqual(status, 200)
                 self.assertEqual(headers.get("content-type"), "application/json")
                 payload = json.loads(data.decode("utf-8"))
                 self.assertEqual(payload["summary"]["total"], 25)
 
+                # Cursor pagination works on /v1/sandboxes
+                status, _, page1_raw = _request(port, "GET", "/v1/sandboxes?limit=10")
+                self.assertEqual(status, 200)
+                page1 = json.loads(page1_raw.decode("utf-8"))
+                self.assertEqual(len(page1["sandboxes"]), 10)
+                self.assertEqual(page1["next_cursor"], "10")
+                status, _, page2_raw = _request(port, "GET", "/v1/sandboxes?limit=20&cursor=10")
+                self.assertEqual(status, 200)
+                page2 = json.loads(page2_raw.decode("utf-8"))
+                self.assertEqual(len(page2["sandboxes"]), 15)
+                self.assertNotIn("next_cursor", page2)
+
+                # Retired /v1/frontend/* returns 404 in synthetic mode
+                status, _, _ = _request(port, "GET", "/v1/frontend/sandboxes")
+                self.assertEqual(status, 404)
+
                 first_id = payload["sandboxes"][0]["job_id"]
-                status, _, detail_data = _request(port, "GET", f"/v1/frontend/sandboxes/{first_id}")
+                status, _, detail_data = _request(port, "GET", f"/v1/sandboxes/{first_id}")
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(detail_data.decode("utf-8"))["job_id"], first_id)
 
-                status, _, _ = _request(port, "HEAD", "/v1/frontend/workers")
+                status, _, _ = _request(port, "HEAD", "/v1/workers")
                 self.assertEqual(status, 200)
 
-                status, _, _ = _request(port, "GET", "/v1/frontend/quotas")
+                status, _, _ = _request(port, "GET", "/v1/quotas")
                 self.assertEqual(status, 200)
+
+                # Bare ?tenant_id returns 400 (matches rvisor-infra-api)
+                status, _, _ = _request(port, "GET", "/v1/quotas?tenant_id")
+                self.assertEqual(status, 400)
 
                 # Built index.html and assets are served from dist/.
                 status, headers, body = _request(port, "GET", "/")
@@ -451,7 +470,7 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                 self.assertIn(b"npm run build", body)
 
                 # API routes remain usable when dist/ is missing (e.g. for Vite dev proxy).
-                status, _, _ = _request(port, "GET", "/v1/frontend/sandboxes")
+                status, _, _ = _request(port, "GET", "/v1/sandboxes")
                 self.assertEqual(status, 200)
 
     def test_proxy_refuses_redirects_without_forwarding_auth(self) -> None:
@@ -499,7 +518,7 @@ class ProxyAndHttpServerTests(unittest.TestCase):
             )
             proxy_port = proxy.server_address[1]
             with _ServerThread(proxy):
-                for path in ("/v1/frontend/sandboxes", "/v1/frontend/307"):
+                for path in ("/v1/sandboxes", "/v1/307"):
                     status, headers, data = _request(proxy_port, "GET", path)
                     self.assertEqual(status, 502)
                     self.assertIn("application/json", headers.get("content-type", ""))
@@ -591,13 +610,13 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                     status, _, _ = _request(syn_port, "GET", bad_path)
                     self.assertEqual(status, 400, f"expected 400 for {bad_path}")
 
-                # Encoded colon in sandbox id works after single decode.
-                status, _, list_raw = _request(syn_port, "GET", "/v1/frontend/sandboxes")
+                # Encoded sandbox id works after single decode.
+                status, _, list_raw = _request(syn_port, "GET", "/v1/sandboxes")
                 self.assertEqual(status, 200)
                 first_id = json.loads(list_raw.decode("utf-8"))["sandboxes"][0]["job_id"]
-                encoded_id = first_id.replace(":", "%3A")
+                encoded_id = first_id.replace("-", "%2D")
                 status, _, detail_raw = _request(
-                    syn_port, "GET", f"/v1/frontend/sandboxes/{encoded_id}"
+                    syn_port, "GET", f"/v1/sandboxes/{encoded_id}"
                 )
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(detail_raw.decode("utf-8"))["job_id"], first_id)
@@ -739,7 +758,7 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                 )
                 proxy_port = proxy.server_address[1]
                 with _ServerThread(proxy):
-                    status, _, data = _request(proxy_port, "GET", "/v1/frontend/sandboxes")
+                    status, _, data = _request(proxy_port, "GET", "/v1/sandboxes")
                     self.assertTrue(started.is_set())
                     self.assertEqual(status, 504)
                     self.assertEqual(
