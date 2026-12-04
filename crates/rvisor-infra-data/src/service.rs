@@ -20,7 +20,7 @@ use rvisor_protocol::{DataGrant, JobId, LeaderTerm};
 
 use crate::auth::{
     Caller, FenceCell, GrantRule, JobGrant, authorize, authorize_blob_roots, authorize_reserved,
-    authorize_reserved_write, can_read_reserved, grant_rule, is_reserved_namespace,
+    authorize_reserved_write, authorize_sync, can_read_reserved, grant_rule, is_reserved_namespace,
 };
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, JobFence, ObjectMeta,
@@ -9742,7 +9742,7 @@ impl DataService {
         }
         r.finish()?;
 
-        authorize(caller, &namespace, Opcode::SyncDictDelta)?;
+        authorize_sync(caller, Opcode::SyncDictDelta)?;
 
         if name.is_empty() {
             return Err(DataError::InvalidArgument(
@@ -9824,7 +9824,7 @@ impl DataService {
         }
         r.finish()?;
 
-        authorize(caller, &namespace, Opcode::SyncCounterDelta)?;
+        authorize_sync(caller, Opcode::SyncCounterDelta)?;
 
         if name.is_empty() {
             return Err(DataError::InvalidArgument(

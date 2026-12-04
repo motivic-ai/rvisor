@@ -50,7 +50,9 @@ pub const MAX_RVDT_FRAME_LEN: usize = 16 * 1024 * 1024;
 /// `RVDT` header flag indicating a response frame (`0` = request, `1` = response).
 pub const RVDT_FLAG_RESPONSE: u16 = 0x0001;
 const RVDT_FLAG_STREAM_END: u16 = 0x0008;
-const RVDT_KNOWN_FLAGS: u16 = 0x001f;
+/// Matches `rvisor_infra_data::proto::FLAG_GRANT`.
+const RVDT_FLAG_GRANT: u16 = 0x0020;
+const RVDT_KNOWN_FLAGS: u16 = 0x001f | RVDT_FLAG_GRANT;
 const RVDT_STATUS_FENCING_TOKEN_STALE: u16 = 21;
 
 /// `RVDT` status code `NotLeader` (payload: `leader_addr: str, msg: str`; request not applied).
@@ -1077,5 +1079,43 @@ mod tests {
             matches!(err, FrameExchangeError::Protocol(ref msg) if msg.contains("FLAG_RESPONSE"))
         );
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn read_rvdt_response_frame_accepts_flag_grant_and_rejects_unknown_flags() {
+        assert_eq!(RVDT_KNOWN_FLAGS, 0x003f);
+
+        let send_and_read = |flags: u16| -> Result<Vec<u8>, FrameExchangeError> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; RVDT_HEADER_LEN];
+                hdr[0..4].copy_from_slice(&RVDT_MAGIC);
+                hdr[4..6].copy_from_slice(&RVDT_VERSION.to_le_bytes());
+                hdr[6..8].copy_from_slice(&flags.to_le_bytes());
+                hdr[8..10].copy_from_slice(&RVDT_OPCODE_PING.to_le_bytes());
+                hdr[12..20].copy_from_slice(&7u64.to_le_bytes());
+                s.write_all(&hdr).unwrap();
+            });
+            let stream = TcpStream::connect(addr).unwrap();
+            let mut conn = UpstreamConn::PlainTcp(stream);
+            let res = read_rvdt_response_frame(&mut conn);
+            srv.join().unwrap();
+            res
+        };
+
+        let ok = send_and_read(RVDT_FLAG_RESPONSE | RVDT_FLAG_STREAM_END | RVDT_FLAG_GRANT)
+            .expect("FLAG_GRANT must be accepted");
+        assert_eq!(ok.len(), RVDT_HEADER_LEN);
+
+        for unknown_bit in [0x0040u16, 0x8000u16] {
+            let err = send_and_read(RVDT_FLAG_RESPONSE | RVDT_FLAG_STREAM_END | unknown_bit)
+                .expect_err("unknown flag bit must be rejected");
+            assert!(
+                matches!(err, FrameExchangeError::Protocol(ref msg) if msg.contains("invalid unary RVDT response flags")),
+                "unexpected error for bit {unknown_bit:#06x}: {err:?}"
+            );
+        }
     }
 }

@@ -96,7 +96,9 @@ const STEADY_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const FLAG_RESPONSE: u16 = 0x0001;
 const FLAG_DURABLE: u16 = 0x0002;
 const FLAG_STREAM_END: u16 = 0x0008;
-const KNOWN_FLAGS_MASK: u16 = 0x001F;
+/// Matches `rvisor_infra_data::proto::FLAG_GRANT`.
+const FLAG_GRANT: u16 = 0x0020;
+const KNOWN_FLAGS_MASK: u16 = 0x001F | FLAG_GRANT;
 
 // `RVDT` v2 status codes (`WIRE_PROTOCOL.md` Section 3).
 const STATUS_OK: u16 = 0;
@@ -2865,5 +2867,41 @@ mod relay_outcome_tests {
         assert!(result.is_none());
         client.close();
         handle.shutdown();
+    }
+
+    #[test]
+    fn validate_upstream_reply_accepts_flag_grant_and_rejects_unknown_flags() {
+        assert_eq!(KNOWN_FLAGS_MASK, 0x003F);
+
+        let req = ParsedHeader {
+            raw_hdr: [0u8; FRAME_HEADER_LEN],
+            flags: FLAG_GRANT,
+            opcode: OP_PING,
+            stream_id: 9,
+        };
+        let make_reply = |flags: u16| -> Vec<u8> {
+            let mut hdr = vec![0u8; FRAME_HEADER_LEN];
+            hdr[0..4].copy_from_slice(&DATA_FRAME_MAGIC);
+            hdr[4..6].copy_from_slice(&DATA_PROTO_VERSION.to_le_bytes());
+            hdr[6..8].copy_from_slice(&flags.to_le_bytes());
+            hdr[8..10].copy_from_slice(&OP_PING.to_le_bytes());
+            hdr[10..12].copy_from_slice(&STATUS_OK.to_le_bytes());
+            hdr[12..20].copy_from_slice(&9u64.to_le_bytes());
+            hdr
+        };
+
+        assert!(validate_upstream_reply(
+            req,
+            &make_reply(FLAG_RESPONSE | FLAG_STREAM_END | FLAG_GRANT)
+        ));
+        for unknown_bit in [0x0040u16, 0x8000u16] {
+            assert!(
+                !validate_upstream_reply(
+                    req,
+                    &make_reply(FLAG_RESPONSE | FLAG_STREAM_END | unknown_bit)
+                ),
+                "unknown flag bit {unknown_bit:#06x} must be rejected"
+            );
+        }
     }
 }

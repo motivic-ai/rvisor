@@ -29,8 +29,9 @@ use super::error::WardenDataError;
 use super::guardian::{DeadlineBreachEvent, HeldLeaseRecord, LeaseGuardian, LeaseKind};
 use super::proto::{MAX_BATCH_ITEMS, MAX_NAME_LEN, WireReader, duration_to_ms_ceil};
 
-/// Magic bytes prefixing every encoded [`DataSessionSnapshot`] (`"RVDS"`).
-pub const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
+/// Magic bytes prefixing every encoded [`DataSessionSnapshot`] (`"RVWS"`, Warden Data Session
+/// Snapshot — distinct from `rvisor-infra-data`'s `"RVDS"` service/Raft snapshot).
+pub const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVWS";
 
 /// Current binary version for [`DataSessionSnapshot`].
 pub const WARDEN_DATA_SNAPSHOT_VERSION: u16 = 2;

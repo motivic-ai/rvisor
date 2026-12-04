@@ -477,6 +477,23 @@ pub fn authorize_reserved_write(
     authorize_reserved_write_slow(caller, opcode)
 }
 
+/// Cross-region CRDT sync opcodes (`SyncDictDelta`, `SyncCounterDelta`) are permitted only on
+/// unauthenticated listeners ([`Caller::None`]) or from peer `rvisor-infra-data` nodes
+/// ([`Caller::DataNode`]), regardless of namespace.
+pub fn authorize_sync(caller: Caller<'_>, opcode: Opcode) -> Result<(), DataError> {
+    match caller {
+        Caller::None | Caller::DataNode => Ok(()),
+        Caller::Role(role) => Err(DataError::Unauthorized(format!(
+            "role '{}' is not permitted to run {opcode:?}",
+            role_name(role)
+        ))),
+        Caller::Job(grant) => Err(DataError::Unauthorized(format!(
+            "the grant for {} does not allow {opcode:?}",
+            grant.grant().job_id
+        ))),
+    }
+}
+
 /// `BlobRoots` lists the content hash of every spilled value in every namespace, so on an mTLS
 /// listener it answers only callers that may modify reserved namespaces (the collector presents
 /// an `api` identity).
@@ -835,5 +852,78 @@ mod tests {
                 .status_code(),
             StatusCode::Unauthorized
         );
+    }
+
+    #[test]
+    fn authorize_sync_allows_only_none_and_data_node() {
+        use rvisor_protocol::{Attempt, JobId, PlacementEpoch};
+
+        let sync_opcodes = [Opcode::SyncDictDelta, Opcode::SyncCounterDelta];
+        let all_roles = [
+            SvidRoleKind::Api,
+            SvidRoleKind::Autoscaler,
+            SvidRoleKind::Worker,
+            SvidRoleKind::Switch,
+            SvidRoleKind::Edge,
+            SvidRoleKind::Scheduler,
+            SvidRoleKind::Log,
+            SvidRoleKind::Membership,
+        ];
+        assert_eq!(all_roles.len(), DEFAULT_DATA_CLIENT_ROLES.len());
+
+        let job_grant = JobGrant::new(DataGrant {
+            kid: 1,
+            job_id: JobId::new(0, 42),
+            incarnation: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            worker_id: 1,
+            not_after_unix_ms: u64::MAX,
+            ephemeral_kinds: 0,
+            audience: "rvisor.test/data".into(),
+            namespace: "tenant-a".into(),
+            holder: "spiffe://rvisor.test/role/worker/region/us-west/id/w-1".into(),
+            entries: Vec::new(),
+        });
+
+        for opcode in sync_opcodes {
+            assert!(
+                authorize_sync(Caller::None, opcode).is_ok(),
+                "Caller::None must be allowed {opcode:?}"
+            );
+            assert!(
+                authorize_sync(Caller::DataNode, opcode).is_ok(),
+                "Caller::DataNode must be allowed {opcode:?}"
+            );
+
+            for role in all_roles {
+                let err = authorize_sync(Caller::Role(role), opcode)
+                    .expect_err("non-DataNode role must be refused sync");
+                assert_eq!(err.status_code(), StatusCode::Unauthorized);
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(role_name(role)),
+                    "msg missing role '{}': {msg}",
+                    role_name(role)
+                );
+                assert!(
+                    msg.contains(&format!("{opcode:?}")),
+                    "msg missing opcode {opcode:?}: {msg}"
+                );
+            }
+
+            let err = authorize_sync(Caller::Job(&job_grant), opcode)
+                .expect_err("Caller::Job must be refused sync");
+            assert_eq!(err.status_code(), StatusCode::Unauthorized);
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&job_grant.grant().job_id.to_string()),
+                "msg missing job_id: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{opcode:?}")),
+                "msg missing opcode {opcode:?}: {msg}"
+            );
+        }
     }
 }

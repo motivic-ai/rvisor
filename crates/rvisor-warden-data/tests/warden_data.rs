@@ -1696,3 +1696,25 @@ fn rvdr_hello_v3_bytes_are_pinned_and_decoded_by_the_worker() {
         other => panic!("not a Hello: {other:?}"),
     }
 }
+
+#[test]
+fn data_session_snapshot_uses_rvws_magic_and_rejects_rvds() {
+    assert_eq!(DATA_SNAPSHOT_MAGIC, *b"RVWS");
+    let snap = DataSessionSnapshot::capture(
+        JobId::new(0, 42),
+        Vec::new(),
+        &LeaseGuardian::new(),
+        Vec::new(),
+    );
+    let mut bytes = snap.encode().expect("encode DataSessionSnapshot");
+    assert_eq!(&bytes[0..4], b"RVWS");
+    assert_eq!(DataSessionSnapshot::decode(&bytes).unwrap(), snap);
+
+    // Explicitly reject `rvisor-infra-data`'s `"RVDS"` magic.
+    bytes[0..4].copy_from_slice(b"RVDS");
+    let err = DataSessionSnapshot::decode(&bytes).expect_err("RVDS magic must be rejected");
+    assert!(
+        matches!(err, WardenDataError::Snapshot(ref msg) if msg.contains("magic")),
+        "unexpected error for RVDS magic: {err:?}"
+    );
+}

@@ -51,7 +51,9 @@ const MAX_LOCAL_REPLY_BYTES: usize = 64 * 1024;
 const FLAG_RESPONSE: u16 = 0x0001;
 const FLAG_STREAM_END: u16 = 0x0008;
 const FLAG_CANCEL: u16 = 0x0010;
-const KNOWN_FLAGS_MASK: u16 = 0x001F;
+/// Matches `rvisor_infra_data::proto::FLAG_GRANT`.
+const FLAG_GRANT: u16 = 0x0020;
+const KNOWN_FLAGS_MASK: u16 = 0x001F | FLAG_GRANT;
 
 const STATUS_OK: u16 = 0;
 const STATUS_INVALID_FRAME: u16 = 1;
@@ -1813,6 +1815,46 @@ impl UpstreamFrameFilter {
         let need = capture.target_len();
         if payload.len() >= need {
             apply_capture(capture, &payload[..need], scope);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ping_request(flags: u16) -> Vec<u8> {
+        let mut frame = vec![0u8; FRAME_HEADER_LEN];
+        frame[0..4].copy_from_slice(&DATA_FRAME_MAGIC);
+        frame[4..6].copy_from_slice(&DATA_PROTO_VERSION.to_le_bytes());
+        frame[6..8].copy_from_slice(&flags.to_le_bytes());
+        frame[8..10].copy_from_slice(&OP_PING.to_le_bytes());
+        frame[12..20].copy_from_slice(&1u64.to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn check_upstream_request_accepts_flag_grant_and_rejects_unknown_flags() {
+        assert_eq!(KNOWN_FLAGS_MASK, 0x003F);
+        let scope = ScopeState::new(DataScope::new("tenant-a"));
+
+        assert!(
+            UpstreamFrameFilter::check_upstream_request(&scope, &make_ping_request(FLAG_GRANT))
+                .is_ok(),
+            "FLAG_GRANT must be accepted by header flag validation"
+        );
+
+        for unknown_bit in [0x0040u16, 0x8000u16] {
+            let err_frame = UpstreamFrameFilter::check_upstream_request(
+                &scope,
+                &make_ping_request(unknown_bit),
+            )
+            .expect_err("unknown flag bit must be rejected");
+            let status = u16::from_le_bytes([err_frame[10], err_frame[11]]);
+            assert_eq!(
+                status, STATUS_INVALID_FRAME,
+                "unknown flag bit {unknown_bit:#06x} must return STATUS_INVALID_FRAME"
+            );
         }
     }
 }
