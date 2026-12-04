@@ -21,7 +21,10 @@ pub(crate) fn cmd_admin(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             print_subcommand_help("admin");
             Ok(EXIT_OK)
         }
-        "workers" | "worker" => cmd_workers(global, rest),
+        "workers" | "worker" => super::fleet::cmd_admin_worker(global, rest, cmd_workers),
+        "release" => super::fleet::cmd_admin_release(global, rest),
+        "control-plane" => super::fleet::cmd_admin_control_plane(global, rest),
+        "fleet" => super::fleet::cmd_admin_fleet(global, rest),
         "quotas" | "quota" => cmd_quotas(global, rest),
         "alias" | "aliases" => cmd_alias(global, rest),
         "tenant" | "tenants" => cmd_tenant(global, rest),

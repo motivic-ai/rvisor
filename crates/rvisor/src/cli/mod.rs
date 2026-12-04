@@ -3,6 +3,7 @@ mod args;
 mod console;
 mod cron;
 mod duration;
+mod fleet;
 mod function;
 mod help;
 mod local_cmd;
@@ -111,6 +112,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "domain" => admin::cmd_domain(&mut global, rest),
         "token" => admin::cmd_token(&mut global, rest),
         "local" => local_cmd::cmd_local(&mut global, rest),
+        "worker" => fleet::cmd_worker(&mut global, rest),
         "admin" => admin::cmd_admin(&mut global, rest),
         "image" => {
             system::cmd_unimplemented("image", rest, "image management endpoints are pending")

@@ -28,7 +28,8 @@ pub(crate) fn print_root_help() {
          \x20 volume     Manage persistent volumes\n\
          \x20 secret     Manage encrypted secrets\n\
          \x20 local      Local dev stack and dashboard (up|smoke|dashboard)\n\
-         \x20 admin      Operator and fleet commands (workers|tenant|ingress|machines|quotas|alias)\n\
+         \x20 worker     Worker host commands (join)\n\
+         \x20 admin      Operator and fleet commands (workers|release|control-plane|fleet|tenant|ingress|machines|quotas|alias)\n\
          \n\
          SHORTCUTS:\n\
          \x20 deploy     Deploy an application\n\
@@ -229,13 +230,36 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
              \x20 rvisor local dashboard [--listen <HOST:PORT>] [--api-url <URL>] [--api-key <KEY>]\n\
              \x20   [--api-key-file <PATH>] [--static-dir <DIR>]"
         ),
+        "worker" | "worker-join" => println!(
+            "USAGE:\n\
+             \x20 rvisor worker join [--config <PATH>] [--api-internal-url <URL>] [--join-token <TOK>|--attestation aws|gcp]\n\
+             \x20   [--region <REGION>] [--az <AZ>] [--spot] [--supervise auto|systemd|background] [--dry-run] [--json]"
+        ),
         "admin" => println!(
             "USAGE:\n\
-             \x20 rvisor admin <workers|tenant|ingress|machines|quotas|alias> [ARGS...]"
+             \x20 rvisor admin <workers|release|control-plane|fleet|tenant|ingress|machines|quotas|alias> [ARGS...]"
         ),
         "workers" | "admin-workers" => println!(
             "USAGE:\n\
+             \x20 rvisor admin worker <ls|drain|uncordon|rm|onboard-ssh> [ARGS...]\n\
              \x20 rvisor admin workers [--json]"
+        ),
+        "release" | "admin-release" => println!(
+            "USAGE:\n\
+             \x20 rvisor admin release publish --version <V> --dir <PATH> [--arch x86_64|arm64]\n\
+             \x20   [--s3 s3://bucket/prefix] [--endpoint <URL>] [--region <R>] [--signing-key <PATH>] [--out-dir <PATH>] [--json]"
+        ),
+        "control-plane" | "admin-control-plane" => println!(
+            "USAGE:\n\
+             \x20 rvisor admin control-plane onboard-ssh <ssh-url>... [--region <R>] [--edge <ssh-url>...] [--dry-run] [--json]"
+        ),
+        "fleet" | "admin-fleet" => println!(
+            "USAGE:\n\
+             \x20 rvisor admin fleet probe <ssh-url>... [--from-file <hosts.txt>] [--out <fleet.toml>]\n\
+             \x20 rvisor admin fleet diff <fleet.toml> [--json]\n\
+             \x20 rvisor admin fleet apply <fleet.toml> [--dry-run] [--json]\n\
+             \x20 rvisor admin fleet status <fleet.toml> [--json]\n\
+             \x20 rvisor admin fleet login <fleet.toml> [--config-out <PATH>] [--json]"
         ),
         "quotas" | "admin-quotas" => println!(
             "USAGE:\n\
