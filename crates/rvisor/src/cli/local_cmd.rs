@@ -335,7 +335,7 @@ pub(crate) fn parse_local_opts(
 
 #[derive(Debug)]
 pub(crate) struct DashboardCliOpts {
-    config: DashboardConfig,
+    pub(super) config: DashboardConfig,
     addr_file: Option<PathBuf>,
     exit_on_stdin_eof: bool,
     quiet: bool,

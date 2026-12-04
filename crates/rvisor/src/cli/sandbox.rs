@@ -177,7 +177,7 @@ pub(crate) fn parse_create_args(
             }
             "--disk" => {
                 let raw = next_value(args, &mut i, "--disk")?;
-                cf.disk_mib = Some(parse_size_mib(&raw, "--disk")?);
+                cf.disk_mib = Some(u64::from(parse_size_mib(&raw, "--disk")?));
                 cf.any_set = true;
             }
             "--shape-class" => {
@@ -768,7 +768,7 @@ pub(crate) fn cmd_clone(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             }
             "--disk" => {
                 let raw = next_value(args, &mut i, "--disk")?;
-                let disk_mib = parse_size_mib(&raw, "--disk")?;
+                let disk_mib = u64::from(parse_size_mib(&raw, "--disk")?);
                 req.constraints
                     .get_or_insert_with(SchedulingConstraints::default)
                     .disk_mib = disk_mib;
@@ -839,7 +839,7 @@ pub(crate) fn cmd_resume(global: &mut GlobalOpts, args: &[String]) -> Result<i32
             }
             "--disk" => {
                 let raw = next_value(args, &mut i, "--disk")?;
-                let disk_mib = parse_size_mib(&raw, "--disk")?;
+                let disk_mib = u64::from(parse_size_mib(&raw, "--disk")?);
                 req.constraints
                     .get_or_insert_with(SchedulingConstraints::default)
                     .disk_mib = disk_mib;

@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    BINARY_VERSION, BINARY_VERSION_TAG, GpuRequirement, GuestArch, GuestOs, ResourceRange,
-    SchedulingConstraints, SnapshotMode, VersionInfo,
+    BINARY_VERSION, BINARY_VERSION_TAG, GpuRequirement, GuestArch, GuestOs, SchedulingConstraints,
+    SnapshotMode, VersionInfo,
 };
 
 use super::args::{EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_USAGE, GlobalOpts};
