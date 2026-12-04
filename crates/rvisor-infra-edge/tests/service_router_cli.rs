@@ -341,7 +341,7 @@ impl MockDirectoryApi {
         let st = Arc::clone(&state);
         let server = MockApiServer::start(Arc::new(move |req| {
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/internal/ingress/service-auth") => {
+                ("GET", "/internal/v1/ingress/service-auth") => {
                     st.auth_polls.fetch_add(1, Ordering::AcqRel);
                     let ver = st.snap.lock().unwrap().version;
                     MockHttpResponse::json(
@@ -353,7 +353,7 @@ impl MockDirectoryApi {
                         ),
                     )
                 }
-                ("GET", "/v1/ingress/lookup") => {
+                ("GET", "/internal/v1/ingress/lookup") => {
                     st.lookup_count.fetch_add(1, Ordering::AcqRel);
                     let requested = req.query_param("host").unwrap_or_default();
                     let guard = st.snap.lock().unwrap();
@@ -410,7 +410,7 @@ impl MockDirectoryApi {
                     );
                     MockHttpResponse::json(200, "OK", body)
                 }
-                ("POST", "/v1/internal/ingress/wakeup") => {
+                ("POST", "/internal/v1/ingress/wakeup") => {
                     st.wake_count.fetch_add(1, Ordering::AcqRel);
                     if st.fail_wakeups.load(Ordering::Acquire) {
                         return MockHttpResponse::json(500, "Internal Server Error", "{}");
@@ -418,7 +418,7 @@ impl MockDirectoryApi {
                     let ver = st.snap.lock().unwrap().version;
                     MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
                 }
-                ("GET", "/v1/internal/ingress/version") => {
+                ("GET", "/internal/v1/ingress/version") => {
                     st.version_poll_count.fetch_add(1, Ordering::AcqRel);
                     let after = req
                         .query_param("after")

@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
 use rvisor_infra_log::{JobQueryStatus, JobReadyStatus, JobState};
 use rvisor_protocol::{
@@ -15,29 +13,28 @@ use crate::membership_bridge::{MembershipApiError, MembershipWorkerView};
 use super::parse_helpers::{
     exit_reason_str, host_arch_str, job_runtime_str, job_tier_str, preemption_outcome_str,
 };
-use super::snapshot::sandbox_state_str;
-use crate::tenancy::encode_hex;
+use super::snapshot::{format_snapshot_id, sandbox_state_str};
 
-pub(crate) fn backend_unavailable_response(err: &BackendError, wants_json: bool) -> HttpResponse {
+pub(crate) fn backend_unavailable_response(_err: &BackendError, _wants_json: bool) -> HttpResponse {
     HttpResponse::error(
-        wants_json,
+        true,
         503,
         "Service Unavailable",
-        "log_unavailable",
-        &err.message,
+        "service_unavailable",
+        "control plane backend is temporarily unavailable",
     )
 }
 
 pub(crate) fn membership_unavailable_response(
-    err: &MembershipApiError,
-    wants_json: bool,
+    _err: &MembershipApiError,
+    _wants_json: bool,
 ) -> HttpResponse {
     HttpResponse::error(
-        wants_json,
+        true,
         503,
         "Service Unavailable",
-        "membership_unavailable",
-        &err.to_string(),
+        "service_unavailable",
+        "membership service is temporarily unavailable",
     )
 }
 
@@ -45,14 +42,8 @@ pub(crate) struct SandboxView {
     job_id: JobId,
     state: JobState,
     runtime: Option<JobRuntime>,
-    worker_id: Option<WorkerId>,
-    attempt: Option<Attempt>,
-    epoch: Option<PlacementEpoch>,
-    control_endpoint: Option<String>,
     tier: Option<JobTier>,
     preemption_outcome: Option<PreemptionOutcome>,
-    /// All zero: the job has no spec.
-    spec_digest: Digest,
     last_snapshot: Option<Digest>,
     exit: Option<ExitRecord>,
     exit_count: u64,
@@ -60,11 +51,6 @@ pub(crate) struct SandboxView {
 }
 
 impl SandboxView {
-    pub(super) fn with_spec_digest(mut self, spec_digest: Digest) -> Self {
-        self.spec_digest = spec_digest;
-        self
-    }
-
     pub(super) fn with_batch_start_deadline(mut self, batch_start_deadline_unix_ms: u64) -> Self {
         self.batch_start_deadline_unix_ms = batch_start_deadline_unix_ms;
         self
@@ -80,13 +66,8 @@ impl SandboxView {
             job_id,
             state: JobState::Pending,
             runtime: Some(runtime),
-            worker_id: None,
-            attempt: None,
-            epoch: None,
-            control_endpoint: None,
             tier: Some(tier),
             preemption_outcome: Some(preemption_outcome),
-            spec_digest: [0u8; 32],
             last_snapshot: None,
             exit: None,
             exit_count: 0,
@@ -100,20 +81,12 @@ impl SandboxView {
         tier: Option<JobTier>,
         preemption_outcome: Option<PreemptionOutcome>,
     ) -> Self {
-        let (worker_id, attempt, epoch) = extract_placement_ids(st.placement, st.exit);
-        let control_endpoint =
-            (!st.control_endpoint.is_empty()).then(|| st.control_endpoint.clone());
         Self {
             job_id: st.job_id,
             state: st.state,
             runtime,
-            worker_id,
-            attempt,
-            epoch,
-            control_endpoint,
             tier,
             preemption_outcome,
-            spec_digest: [0u8; 32],
             last_snapshot: None,
             exit: st.exit,
             exit_count: st.exit_count,
@@ -122,9 +95,6 @@ impl SandboxView {
     }
 
     pub(crate) fn from_query_status(st: &JobQueryStatus) -> Self {
-        let (worker_id, attempt, epoch) = extract_placement_ids(st.placement, st.exit);
-        let control_endpoint =
-            (!st.control_endpoint.is_empty()).then(|| st.control_endpoint.clone());
         let runtime = st.create_request.map(|r| r.runtime);
         let tier = st.create_request.and_then(|r| r.flags.tier().ok());
         let preemption_outcome = st
@@ -134,13 +104,8 @@ impl SandboxView {
             job_id: st.job_id,
             state: st.state,
             runtime,
-            worker_id,
-            attempt,
-            epoch,
-            control_endpoint,
             tier,
             preemption_outcome,
-            spec_digest: st.create_request.map_or([0u8; 32], |r| r.spec_digest),
             last_snapshot: st.current_snapshot(),
             exit: st.exit,
             exit_count: st.exit_count,
@@ -160,21 +125,6 @@ impl SandboxView {
         if let Some(rt) = self.runtime {
             obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
         }
-        if let Some(w) = self.worker_id {
-            obj.insert(
-                "worker_id".into(),
-                JsonValue::from(format_worker_id(w).to_string()),
-            );
-        }
-        if let Some(a) = self.attempt {
-            obj.insert("attempt".into(), JsonValue::from(a.0));
-        }
-        if let Some(e) = self.epoch {
-            obj.insert("epoch".into(), JsonValue::from(e.0));
-        }
-        if let Some(ref ep) = self.control_endpoint {
-            obj.insert("control_endpoint".into(), JsonValue::from(ep.as_str()));
-        }
         if let Some(t) = self.tier {
             obj.insert("tier".into(), JsonValue::from(job_tier_str(t)));
         }
@@ -190,14 +140,11 @@ impl SandboxView {
                 JsonValue::from(preemption_outcome_str(p)),
             );
         }
-        if self.spec_digest != [0u8; 32] {
-            obj.insert(
-                "spec_digest".into(),
-                JsonValue::from(encode_hex(&self.spec_digest)),
-            );
-        }
         if let Some(snap) = self.last_snapshot {
-            obj.insert("last_snapshot".into(), JsonValue::from(encode_hex(&snap)));
+            obj.insert(
+                "last_snapshot_id".into(),
+                JsonValue::from(format_snapshot_id(&snap)),
+            );
         }
         if let Some(exit) = self.exit {
             let mut exit_obj = JsonObject::new();
@@ -214,59 +161,6 @@ impl SandboxView {
             obj.insert("exit".into(), JsonValue::Object(exit_obj));
         }
         JsonValue::Object(obj)
-    }
-
-    pub(super) fn to_kv_text(&self, always_include_exit_count: bool) -> String {
-        let mut out = String::new();
-        let _ = writeln!(out, "job_id={}", self.job_id);
-        let _ = writeln!(
-            out,
-            "state={}",
-            sandbox_state_str(self.state, self.exit.map(|e| e.reason))
-        );
-        if let Some(rt) = self.runtime {
-            let _ = writeln!(out, "runtime={}", job_runtime_str(rt));
-        }
-        if let Some(w) = self.worker_id {
-            let _ = writeln!(out, "worker_id={}", format_worker_id(w));
-        }
-        if let Some(a) = self.attempt {
-            let _ = writeln!(out, "attempt={}", a.0);
-        }
-        if let Some(e) = self.epoch {
-            let _ = writeln!(out, "epoch={}", e.0);
-        }
-        if let Some(ref ep) = self.control_endpoint {
-            let _ = writeln!(out, "control_endpoint={ep}");
-        }
-        if let Some(t) = self.tier {
-            let _ = writeln!(out, "tier={}", job_tier_str(t));
-        }
-        if self.batch_start_deadline_unix_ms != 0 {
-            let _ = writeln!(
-                out,
-                "batch_start_deadline_unix_ms={}",
-                self.batch_start_deadline_unix_ms
-            );
-        }
-        if let Some(p) = self.preemption_outcome {
-            let _ = writeln!(out, "preemption_outcome={}", preemption_outcome_str(p));
-        }
-        if self.spec_digest != [0u8; 32] {
-            let _ = writeln!(out, "spec_digest={}", encode_hex(&self.spec_digest));
-        }
-        if let Some(snap) = self.last_snapshot {
-            let _ = writeln!(out, "last_snapshot={}", encode_hex(&snap));
-        }
-        if let Some(exit) = self.exit {
-            let _ = writeln!(out, "exit_reason={}", exit_reason_str(exit.reason));
-            let _ = writeln!(out, "exit_code={}", exit.exit_code);
-            let _ = writeln!(out, "exited_at_unix_ms={}", exit.exited_at_unix_ms);
-            let _ = writeln!(out, "exit_count={}", self.exit_count);
-        } else if always_include_exit_count {
-            let _ = writeln!(out, "exit_count={}", self.exit_count);
-        }
-        out
     }
 }
 
@@ -287,14 +181,8 @@ pub(super) fn format_sandbox_response(
     view: &SandboxView,
     status: u16,
     reason: &'static str,
-    wants_json: bool,
-    always_include_exit_count: bool,
 ) -> HttpResponse {
-    if wants_json {
-        HttpResponse::json(status, reason, &view.to_json_value())
-    } else {
-        HttpResponse::text(status, reason, view.to_kv_text(always_include_exit_count))
-    }
+    HttpResponse::json(status, reason, &view.to_json_value())
 }
 
 pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
@@ -308,24 +196,6 @@ pub(crate) fn job_summary_to_json(job: &JobSummary) -> JsonValue {
         "runtime".into(),
         JsonValue::from(job_runtime_str(job.runtime)),
     );
-    if job.worker_id != 0 {
-        obj.insert(
-            "worker_id".into(),
-            JsonValue::from(format_worker_id(job.worker_id).to_string()),
-        );
-    }
-    if job.attempt.0 != 0 {
-        obj.insert("attempt".into(), JsonValue::from(job.attempt.0));
-    }
-    if job.epoch.0 != 0 {
-        obj.insert("epoch".into(), JsonValue::from(job.epoch.0));
-    }
-    if !job.control_endpoint.is_empty() {
-        obj.insert(
-            "control_endpoint".into(),
-            JsonValue::from(job.control_endpoint.as_str()),
-        );
-    }
     if let Some(code) = job.exit_code {
         let reason = job.exit_reason.unwrap_or(ExitReason::Exited);
         let mut exit_obj = JsonObject::new();

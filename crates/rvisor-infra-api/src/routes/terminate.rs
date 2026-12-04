@@ -15,7 +15,7 @@ use super::attach_query::{
     wait_for_placement_for_terminate,
 };
 use super::create_parse::get_non_null;
-use super::parse_helpers::{now_unix_ms, parse_job_id, parse_kv_lines};
+use super::parse_helpers::{deleted_response, now_unix_ms, parse_job_id};
 use super::view::backend_unavailable_response;
 use super::{ApiState, DEFAULT_TERMINATE_GRACE_MS, TERMINATE_NOT_FOUND_RETRY_MS};
 
@@ -27,32 +27,22 @@ fn parse_terminate_grace_ms(req: &HttpRequest) -> Result<u32, String> {
         return Ok(DEFAULT_TERMINATE_GRACE_MS);
     }
 
-    let content_is_json = req
-        .headers_named("content-type")
-        .any(|ct| ct.to_ascii_lowercase().contains("application/json"));
-
-    if body_str.starts_with('{') || content_is_json {
-        let val = parse_json(body_str).map_err(|e| format!("invalid JSON: {e}"))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| "terminate body must be a JSON object".to_owned())?;
-        if let Some(v) = get_non_null(obj, "grace_ms") {
-            let ms = v
-                .as_u64()
-                .ok_or_else(|| "`grace_ms` must be a non-negative integer".to_owned())?;
-            return Ok(u32::try_from(ms).unwrap_or(u32::MAX));
+    let val = parse_json(body_str).map_err(|e| format!("invalid JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "terminate body must be a JSON object".to_owned())?;
+    for key in obj.keys() {
+        if key != "grace_ms" {
+            return Err(format!("unknown terminate field `{key}`"));
         }
-        Ok(DEFAULT_TERMINATE_GRACE_MS)
-    } else {
-        let kv = parse_kv_lines(body_str)?;
-        if let Some(s) = kv.get("grace_ms") {
-            let ms = s
-                .parse::<u64>()
-                .map_err(|_| format!("invalid grace_ms `{s}`"))?;
-            return Ok(u32::try_from(ms).unwrap_or(u32::MAX));
-        }
-        Ok(DEFAULT_TERMINATE_GRACE_MS)
     }
+    if let Some(v) = get_non_null(obj, "grace_ms") {
+        let ms = v
+            .as_u64()
+            .ok_or_else(|| "`grace_ms` must be a non-negative integer".to_owned())?;
+        return Ok(u32::try_from(ms).unwrap_or(u32::MAX));
+    }
+    Ok(DEFAULT_TERMINATE_GRACE_MS)
 }
 
 pub(crate) struct TerminateOpSuccess {
@@ -77,19 +67,18 @@ pub(super) fn handle_terminate(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
 ) -> HttpResponse {
     let job_id = match parse_job_id(id_str) {
         Ok(id) => id,
         Err(msg) => {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_id", &msg);
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg);
         }
     };
 
     let grace_ms = match parse_terminate_grace_ms(req) {
         Ok(ms) => ms,
         Err(msg) => {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
         }
     };
 
@@ -100,9 +89,35 @@ pub(super) fn handle_terminate(
                 TerminateStatus::AlreadyExited => "already_exited",
                 TerminateStatus::NotFound | TerminateStatus::StaleTerm => "delivered",
             };
-            terminate_ok_response(job_id, status_str, wants_json)
+            terminate_ok_response(job_id, status_str)
         }
-        Err(err) => terminate_error_response(err, job_id, wants_json),
+        Err(err) => terminate_error_response(err, job_id, true),
+    }
+}
+
+pub(super) fn handle_delete_sandbox(
+    id_str: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let job_id = match parse_job_id(id_str) {
+        Ok(id) => id,
+        Err(msg) => {
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg);
+        }
+    };
+
+    let grace_ms = match parse_terminate_grace_ms(req) {
+        Ok(ms) => ms,
+        Err(msg) => {
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+        }
+    };
+
+    match execute_terminate(job_id, grace_ms, auth, state, None) {
+        Ok(_) => deleted_response(&job_id.to_string()),
+        Err(err) => terminate_error_response(err, job_id, true),
     }
 }
 

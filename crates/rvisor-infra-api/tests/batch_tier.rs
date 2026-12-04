@@ -134,11 +134,11 @@ fn batch_is_refused_with_501_while_the_flag_is_off() {
 fn batch_converts_within_ms_once_and_a_retry_keeps_the_deadline() {
     let (api, log) = start(true, None);
     let addr = api.local_addr();
-    let body =
-        r#"{"request_id":"0102030405060708090a0b0c0d0e0f10","tier":"batch","within_ms":60000}"#;
+    let idem = ("Idempotency-Key", "0102030405060708090a0b0c0d0e0f10");
+    let body = r#"{"tier":"batch","within_ms":60000}"#;
 
     let before = now_unix_ms();
-    let first = create(addr, &[], body);
+    let first = create(addr, &[idem], body);
     let after = now_unix_ms();
     assert_eq!(first.status, 201, "{}", first.body);
     assert_eq!(json_str(&first.body, "tier").as_deref(), Some("batch"));
@@ -154,11 +154,7 @@ fn batch_converts_within_ms_once_and_a_retry_keeps_the_deadline() {
     assert_eq!(record.batch_start_deadline_unix_ms, deadline);
 
     thread::sleep(Duration::from_millis(20));
-    let retry = create(
-        addr,
-        &[],
-        r#"{"request_id":"0102030405060708090a0b0c0d0e0f10","tier":"batch","within_ms":120000}"#,
-    );
+    let retry = create(addr, &[idem], r#"{"tier":"batch","within_ms":120000}"#);
     assert_eq!(retry.status, 200, "{}", retry.body);
     assert_eq!(job_id(&retry.body), id);
     assert_eq!(
@@ -175,6 +171,7 @@ fn batch_converts_within_ms_once_and_a_retry_keeps_the_deadline() {
         Some(deadline)
     );
 
+    // Public /v1/sandboxes is JSON-only; text/plain key=value payloads are rejected with 400.
     let text = http(
         addr,
         "POST",
@@ -182,13 +179,8 @@ fn batch_converts_within_ms_once_and_a_retry_keeps_the_deadline() {
         &[("Content-Type", "text/plain")],
         "tier=batch\nwithin_ms=60000\n",
     );
-    assert_eq!(text.status, 201, "{}", text.body);
-    assert!(text.body.contains("tier=batch"), "{}", text.body);
-    assert!(
-        text.body.contains("batch_start_deadline_unix_ms="),
-        "{}",
-        text.body
-    );
+    assert_eq!(text.status, 400, "{}", text.body);
+    assert!(text.body.contains("invalid_request"), "{}", text.body);
 
     let spot = create(addr, &[], r#"{"tier":"spot"}"#);
     assert_eq!(spot.status, 201, "{}", spot.body);
@@ -237,8 +229,9 @@ fn within_ms_is_refused_on_other_tiers_and_out_of_bounds() {
 fn batch_has_its_own_tenant_quota_line() {
     let (api, _log) = start(true, Some("admin-key"));
     let addr = api.local_addr();
+    let internal = api.internal_addr();
     let admin = ("Authorization", "Bearer admin-key");
-    let t = create_tenant(addr, admin);
+    let t = create_tenant(internal, admin);
     let auth = format!("Bearer {t}");
     let tenant = ("Authorization", auth.as_str());
 
@@ -250,13 +243,41 @@ fn batch_has_its_own_tenant_quota_line() {
     let spot = create(addr, &[tenant], r#"{"tier":"spot"}"#);
     assert_eq!(spot.status, 201, "{}", spot.body);
 
-    let quotas = http(addr, "GET", "/v1/tenants/30/quotas", &[admin, ACCEPT], "");
+    // /v1/tenants* is removed from public listener (404).
+    let pub_tenants = http(addr, "GET", "/v1/tenants/30/quotas", &[admin, ACCEPT], "");
+    assert_eq!(pub_tenants.status, 404, "{}", pub_tenants.body);
+
+    // Public /v1/quotas exposes the tenant's batch quota row without shard internals.
+    let pub_quotas = http(addr, "GET", "/v1/quotas", &[tenant, ACCEPT], "");
+    assert_eq!(pub_quotas.status, 200, "{}", pub_quotas.body);
+    assert!(pub_quotas.body.contains(r#""workspace_id":"ws-"#));
+    assert!(!pub_quotas.body.contains("per_shard"));
+    assert!(!pub_quotas.body.contains("shard_count"));
+    let pub_batch = &pub_quotas.body[pub_quotas.body.find(r#""batch":"#).expect("batch row")..];
+    assert_eq!(json_u64(pub_batch, "max_concurrent_jobs"), Some(1));
+    assert_eq!(json_u64(pub_batch, "active_jobs"), Some(1));
+
+    // Internal /internal/v1/tenants/<id>/quotas & /internal/v1/tenants/<id> expose full admin view.
+    let quotas = http(
+        internal,
+        "GET",
+        "/internal/v1/tenants/30/quotas",
+        &[admin, ACCEPT],
+        "",
+    );
     assert_eq!(quotas.status, 200, "{}", quotas.body);
     let batch_part = &quotas.body[quotas.body.find(r#""batch":"#).expect("batch row")..];
     assert_eq!(json_u64(batch_part, "max_concurrent_jobs"), Some(1));
     assert_eq!(json_u64(batch_part, "active_jobs"), Some(1));
 
-    let get = http(addr, "GET", "/v1/tenants/30", &[admin, ACCEPT], "");
+    let get = http(
+        internal,
+        "GET",
+        "/internal/v1/tenants/30",
+        &[admin, ACCEPT],
+        "",
+    );
+    assert_eq!(get.status, 200, "{}", get.body);
     assert!(get.body.contains(r#""batch":{"#), "{}", get.body);
 }
 
@@ -349,11 +370,11 @@ fn batch_deadline_defaults_after_start_deadline_and_rejects_earlier_explicit() {
     }
 }
 
-fn create_tenant(addr: SocketAddr, admin: (&str, &str)) -> String {
+fn create_tenant(internal_addr: SocketAddr, admin: (&str, &str)) -> String {
     let r = http(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &[admin, JSON],
         r#"{
             "tenant_id": 30,

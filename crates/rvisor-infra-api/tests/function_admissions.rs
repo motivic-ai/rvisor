@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Black-box HTTP integration tests for `POST /v1/functions/<name>/admissions`,
-//! the per-revision admission hold on `POST /v1/internal/functions/scale`,
+//! the per-revision admission hold on `POST /internal/v1/functions/scale`,
 //! and per-revision admission counters in `GET /v1/functions/<name>/status`.
 
 use std::io::{Read, Write};
@@ -314,9 +314,9 @@ impl AdmissionHarness {
             r#"{{"tenant_id":{tenant_id},"name":"{name}","revision":{revision},"desired_replicas":{desired},"sample":{{"queued":{queued},"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":{sampled_at_unix_ms}}}}}"#
         );
         send(
-            self.api.local_addr(),
+            self.api.internal_addr(),
             "POST",
-            "/v1/internal/functions/scale",
+            "/internal/v1/functions/scale",
             Some(ADMIN_KEY),
             Some(&body),
         )
@@ -453,7 +453,7 @@ fn cold_admission_starts_one_replica_handles_fifty_concurrent_and_becomes_warm()
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"cold-fn","spec_digest":"{SPEC_HEX_A}","queue_object_id":501,"min_replicas":0,"max_replicas":8}}"#
+            r#"{{"name":"cold-fn","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":8}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -463,10 +463,13 @@ fn cold_admission_starts_one_replica_handles_fifty_concurrent_and_becomes_warm()
     let (st, resp) = h.admit("cold-fn", &h.key_a, 3);
     assert_eq!(st, 200, "body={resp}");
     assert_eq!(extract_u64_field(&resp, "revision"), 1, "body={resp}");
-    assert_eq!(
-        extract_u64_field(&resp, "queue_object_id"),
-        501,
+    assert!(
+        resp.contains(r#""queue_name":"fn/cold-fn/rev/1""#),
         "body={resp}"
+    );
+    assert!(
+        !resp.contains("queue_object_id"),
+        "public admission response must omit queue_object_id: {resp}"
     );
     assert_eq!(extract_u64_field(&resp, "ready_replicas"), 0, "body={resp}");
     assert_eq!(
@@ -475,10 +478,6 @@ fn cold_admission_starts_one_replica_handles_fifty_concurrent_and_becomes_warm()
         "body={resp}"
     );
     assert_eq!(extract_u64_field(&resp, "valid_for_ms"), 0, "body={resp}");
-    assert!(
-        !resp.contains("queue_name"),
-        "record holds no queue_name; response must not invent one: {resp}"
-    );
 
     let jobs = h.log.list_jobs();
     assert_eq!(jobs.len(), 1);
@@ -531,7 +530,7 @@ fn cold_admission_starts_one_replica_handles_fifty_concurrent_and_becomes_warm()
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"burst-fn","spec_digest":"{SPEC_HEX_B}","queue_object_id":502,"min_replicas":0,"max_replicas":8}}"#
+            r#"{{"name":"burst-fn","spec_digest":"{SPEC_HEX_B}","min_replicas":0,"max_replicas":8}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -557,10 +556,13 @@ fn cold_admission_starts_one_replica_handles_fifty_concurrent_and_becomes_warm()
         let (st, body) = handle.join().expect("admission thread panicked");
         assert_eq!(st, 200, "concurrent admission failed: {body}");
         assert_eq!(extract_u64_field(&body, "revision"), 1, "body={body}");
-        assert_eq!(
-            extract_u64_field(&body, "queue_object_id"),
-            502,
+        assert!(
+            body.contains(r#""queue_name":"fn/burst-fn/rev/1""#),
             "body={body}"
+        );
+        assert!(
+            !body.contains("queue_object_id"),
+            "public admission must omit queue_object_id: {body}"
         );
         assert_eq!(
             extract_u64_field(&body, "starting_replicas"),
@@ -628,7 +630,7 @@ fn admission_hold_keeps_one_replica_extends_with_bound_and_expires() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"hold-fn","spec_digest":"{SPEC_HEX_A}","queue_object_id":510,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"hold-fn","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -747,7 +749,7 @@ fn cold_admission_refuses_max_replicas_zero_missing_spec_and_slot_exhaustion() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"zero-cap","spec_digest":"{SPEC_HEX_A}","queue_object_id":520,"min_replicas":0,"max_replicas":0}}"#
+            r#"{{"name":"zero-cap","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":0}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -770,7 +772,7 @@ fn cold_admission_refuses_max_replicas_zero_missing_spec_and_slot_exhaustion() {
         "POST",
         "/v1/functions",
         Some(&h.key_a),
-        Some(r#"{"name":"nospec-fn","image":"registry.local/fn:v1","queue_object_id":521}"#),
+        Some(r#"{"name":"nospec-fn","image":"registry.local/fn:v1"}"#),
     );
     assert_eq!(st, 201, "body={body}");
 
@@ -812,7 +814,7 @@ fn cold_admission_refuses_max_replicas_zero_missing_spec_and_slot_exhaustion() {
         "/v1/functions",
         Some(&key),
         Some(&format!(
-            r#"{{"name":"slot-exhaust","spec_digest":"{SPEC_HEX_A}","queue_object_id":522}}"#
+            r#"{{"name":"slot-exhaust","spec_digest":"{SPEC_HEX_A}"}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -855,7 +857,7 @@ fn status_reports_counters_per_revision_and_rollback_routes_admissions() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"rev-fn","spec_digest":"{SPEC_HEX_A}","queue_object_id":601}}"#
+            r#"{{"name":"rev-fn","spec_digest":"{SPEC_HEX_A}"}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -863,7 +865,11 @@ fn status_reports_counters_per_revision_and_rollback_routes_admissions() {
     let (st, a1) = h.admit("rev-fn", &h.key_a, 4);
     assert_eq!(st, 200, "body={a1}");
     assert_eq!(extract_u64_field(&a1, "revision"), 1);
-    assert_eq!(extract_u64_field(&a1, "queue_object_id"), 601);
+    assert!(
+        a1.contains(r#""queue_name":"fn/rev-fn/rev/1""#),
+        "body={a1}"
+    );
+    assert!(!a1.contains("queue_object_id"), "body={a1}");
 
     // Deploy revision 2.
     let (st, body) = send(
@@ -871,16 +877,18 @@ fn status_reports_counters_per_revision_and_rollback_routes_admissions() {
         "PATCH",
         "/v1/functions/rev-fn",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":602}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "body={body}");
 
     let (st, a2) = h.admit("rev-fn", &h.key_a, 7);
     assert_eq!(st, 200, "body={a2}");
     assert_eq!(extract_u64_field(&a2, "revision"), 2);
-    assert_eq!(extract_u64_field(&a2, "queue_object_id"), 602);
+    assert!(
+        a2.contains(r#""queue_name":"fn/rev-fn/rev/2""#),
+        "body={a2}"
+    );
+    assert!(!a2.contains("queue_object_id"), "body={a2}");
 
     // Roll back to revision 1: new admissions go to rev 1; rev 2's counters stay intact.
     let (st, body) = send(
@@ -895,7 +903,11 @@ fn status_reports_counters_per_revision_and_rollback_routes_admissions() {
     let (st, a3) = h.admit("rev-fn", &h.key_a, 5);
     assert_eq!(st, 200, "body={a3}");
     assert_eq!(extract_u64_field(&a3, "revision"), 1);
-    assert_eq!(extract_u64_field(&a3, "queue_object_id"), 601);
+    assert!(
+        a3.contains(r#""queue_name":"fn/rev-fn/rev/1""#),
+        "body={a3}"
+    );
+    assert!(!a3.contains("queue_object_id"), "body={a3}");
     assert_eq!(extract_u64_field(&a3, "starting_replicas"), 1);
 
     // Only 2 replica jobs total (1 for rev 1, 1 for rev 2).
@@ -929,7 +941,7 @@ fn admission_authorization_method_and_input_validation() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"auth-fn","spec_digest":"{SPEC_HEX_A}","queue_object_id":701}}"#
+            r#"{{"name":"auth-fn","spec_digest":"{SPEC_HEX_A}"}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1004,7 +1016,7 @@ fn max_queued_crud_and_validation() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"mq-default","spec_digest":"{SPEC_HEX_A}","queue_object_id":801}}"#
+            r#"{{"name":"mq-default","spec_digest":"{SPEC_HEX_A}"}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1012,19 +1024,13 @@ fn max_queued_crud_and_validation() {
 
     // Invalid values on create -> 400.
     let over_cap = format!(
-        r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"max_queued":{}}}"#,
+        r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","max_queued":{}}}"#,
         MAX_FUNCTION_MAX_QUEUED + 1
     );
     for bad in [
-        format!(
-            r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"max_queued":0}}"#
-        ),
-        format!(
-            r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"max_queued":-5}}"#
-        ),
-        format!(
-            r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"max_queued":"10"}}"#
-        ),
+        format!(r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","max_queued":0}}"#),
+        format!(r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","max_queued":-5}}"#),
+        format!(r#"{{"name":"mq-bad","spec_digest":"{SPEC_HEX_A}","max_queued":"10"}}"#),
         over_cap,
     ] {
         let (st, err) = send(addr, "POST", "/v1/functions", Some(&h.key_a), Some(&bad));
@@ -1038,7 +1044,7 @@ fn max_queued_crud_and_validation() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"mq-capped","spec_digest":"{SPEC_HEX_A}","queue_object_id":803,"max_queued":25}}"#
+            r#"{{"name":"mq-capped","spec_digest":"{SPEC_HEX_A}","max_queued":25}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1048,7 +1054,13 @@ fn max_queued_crud_and_validation() {
     assert_eq!(st, 200, "body={got}");
     assert_eq!(extract_u64_field(&got, "max_queued"), 25, "body={got}");
 
-    let (st, internal) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
+    let (st, internal) = send(
+        h.api.internal_addr(),
+        "GET",
+        "/internal/v1/functions",
+        Some(ADMIN_KEY),
+        None,
+    );
     assert_eq!(st, 200, "body={internal}");
     assert!(internal.contains(r#""max_queued":25"#), "body={internal}");
 
@@ -1106,7 +1118,7 @@ fn max_queued_enforces_429_counts_admitted_since_sample_skips_stale_and_resets_o
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"bp-fn","spec_digest":"{SPEC_HEX_A}","queue_object_id":810,"min_replicas":0,"max_replicas":4,"max_queued":10}}"#
+            r#"{{"name":"bp-fn","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4,"max_queued":10}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1191,9 +1203,7 @@ fn max_queued_enforces_429_counts_admitted_since_sample_skips_stale_and_resets_o
         "PATCH",
         "/v1/functions/bp-fn",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":812}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "body={patch_body}");
     let (st, s2) = h.scale_with_sample(1, "bp-fn", 2, 0, 10, t1);
@@ -1231,7 +1241,7 @@ fn max_queued_enforces_429_counts_admitted_since_sample_skips_stale_and_resets_o
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"bp-cold","spec_digest":"{SPEC_HEX_A}","queue_object_id":811,"min_replicas":0,"max_replicas":2,"max_queued":5}}"#
+            r#"{{"name":"bp-cold","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":2,"max_queued":5}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1268,7 +1278,7 @@ fn admission_hold_applies_to_current_revision_only() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"hold-rev-rb","spec_digest":"{SPEC_HEX_A}","queue_object_id":901,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"hold-rev-rb","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1278,9 +1288,7 @@ fn admission_hold_applies_to_current_revision_only() {
         "PATCH",
         "/v1/functions/hold-rev-rb",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":902}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "body={body}");
 
@@ -1331,7 +1339,7 @@ fn admission_hold_applies_to_current_revision_only() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"hold-rev-deploy","spec_digest":"{SPEC_HEX_A}","queue_object_id":911,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"hold-rev-deploy","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1341,9 +1349,7 @@ fn admission_hold_applies_to_current_revision_only() {
         "PATCH",
         "/v1/functions/hold-rev-deploy",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":912}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{SPEC_HEX_B}"}}"#)),
     );
     assert_eq!(st, 200, "body={body}");
 
@@ -1365,9 +1371,7 @@ fn admission_hold_applies_to_current_revision_only() {
         "PATCH",
         "/v1/functions/hold-rev-deploy",
         Some(&h.key_a),
-        Some(&format!(
-            r#"{{"spec_digest":"{spec_c}","queue_object_id":913}}"#
-        )),
+        Some(&format!(r#"{{"spec_digest":"{spec_c}"}}"#)),
     );
     assert_eq!(st, 200, "body={body}");
     assert_eq!(extract_u64_field(&body, "revision"), 3);
@@ -1407,7 +1411,7 @@ fn queue_sample_staleness_uses_api_receipt_clock() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"clock-skew-fn","spec_digest":"{SPEC_HEX_A}","queue_object_id":921,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+            r#"{{"name":"clock-skew-fn","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4,"max_queued":5}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1489,7 +1493,7 @@ fn admission_hold_bounded_when_clock_steps_backwards() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"backstep-scale","spec_digest":"{SPEC_HEX_A}","queue_object_id":931,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"backstep-scale","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1538,7 +1542,7 @@ fn admission_hold_bounded_when_clock_steps_backwards() {
         "/v1/functions",
         Some(&h.key_a),
         Some(&format!(
-            r#"{{"name":"backstep-admit","spec_digest":"{SPEC_HEX_B}","queue_object_id":932,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"backstep-admit","spec_digest":"{SPEC_HEX_B}","min_replicas":0,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1607,7 +1611,7 @@ fn rollback_slot_exhaustion_leaves_desired_replicas_unchanged() {
         "/v1/functions",
         Some(&key),
         Some(&format!(
-            r#"{{"name":"rb-exhaust","spec_digest":"{SPEC_HEX_A}","queue_object_id":941,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"rb-exhaust","spec_digest":"{SPEC_HEX_A}","min_replicas":0,"max_replicas":4}}"#
         )),
     );
     assert_eq!(st, 201, "body={body}");
@@ -1619,7 +1623,7 @@ fn rollback_slot_exhaustion_leaves_desired_replicas_unchanged() {
         "/v1/functions/rb-exhaust",
         Some(&key),
         Some(&format!(
-            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":942,"min_replicas":2}}"#
+            r#"{{"spec_digest":"{SPEC_HEX_B}","min_replicas":2}}"#
         )),
     );
     assert_eq!(st, 200, "body={body}");

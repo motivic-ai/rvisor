@@ -374,8 +374,8 @@ fn wal_log_restart_under_live_scheduler_restores_idle_and_busy_workers_and_api_t
     // Create a sandbox that requires >1_000 cpu_millis so it lands deterministically on `busy_worker`.
     let (create_status, create_body) = http_post_json(
         api.local_addr(),
-        "/v1/sandboxes?wait_ready_ms=5000",
-        r#"{"cpu_millis":2000,"memory_mib":256}"#,
+        "/v1/sandboxes",
+        r#"{"vcpus":2,"ram_mib":256}"#,
     );
     assert_eq!(create_status, 201, "create failed: {create_body}");
     let job_id_str = extract_json_str(&create_body, "job_id").expect("job_id in create response");

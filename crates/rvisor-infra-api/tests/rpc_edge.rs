@@ -93,6 +93,16 @@ fn http_post_json(
     auth_token: Option<&str>,
     body: &str,
 ) -> RawHttpResp {
+    http_post_json_idem(addr, path, auth_token, None, body)
+}
+
+fn http_post_json_idem(
+    addr: SocketAddr,
+    path: &str,
+    auth_token: Option<&str>,
+    idem_key: Option<&str>,
+    body: &str,
+) -> RawHttpResp {
     let mut stream = TcpStream::connect(addr).expect("connect HTTP API");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -106,6 +116,9 @@ fn http_post_json(
     );
     if let Some(tok) = auth_token {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(key) = idem_key {
+        req.push_str(&format!("Idempotency-Key: {key}\r\n"));
     }
     req.push_str(&format!(
         "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -153,15 +166,6 @@ fn extract_json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     let rest = &body[start..];
     let end = rest.find('"')?;
     Some(&rest[..end])
-}
-
-fn hex_16(bytes: &[u8; 16]) -> String {
-    let mut out = String::with_capacity(32);
-    for &b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 // ============================================================================
@@ -577,9 +581,9 @@ fn restore_with_zero_digest_uses_the_stopped_jobs_current_snapshot() {
         assert_eq!(err.code, StatusCode::InvalidArgument);
         let http = http_post_json(
             server.local_addr(),
-            "/v1/sandboxes",
+            &format!("/v1/sandboxes/{id}/resume"),
             None,
-            &format!(r#"{{"mode":"resume","job_id":"{id}"}}"#),
+            "{}",
         );
         assert_eq!(http.status, 400);
         assert_eq!(
@@ -588,7 +592,7 @@ fn restore_with_zero_digest_uses_the_stopped_jobs_current_snapshot() {
         );
         assert_eq!(
             err.message,
-            "manifest_digest is required to resume a stopped sandbox with no current snapshot"
+            "cannot resume a stopped sandbox with no current snapshot"
         );
         let clone = RestoreSandboxRequest {
             mode: RestoreMode::Clone,
@@ -599,6 +603,19 @@ fn restore_with_zero_digest_uses_the_stopped_jobs_current_snapshot() {
             StatusCode::InvalidArgument
         );
     }
+}
+
+fn derive_idem_request_id(tenant_id: u64, route: &str, key: &str) -> [u8; 16] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.idempotency-key.v1\0");
+    ctx.update(&tenant_id.to_le_bytes());
+    ctx.update(route.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(key.as_bytes());
+    let digest = ctx.finish();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_ref()[..16]);
+    out
 }
 
 #[test]
@@ -646,15 +663,16 @@ fn digest_free_resume_retry_replays_after_later_stop_without_snapshot_on_http_an
     assert_eq!(fresh_err.code, StatusCode::InvalidArgument);
     assert_eq!(
         fresh_err.message,
-        "manifest_digest is required to resume a stopped sandbox with no current snapshot"
+        "cannot resume a stopped sandbox with no current snapshot"
     );
 
     // HTTP four-step sequence (#2317):
-    let http_created = http_post_json(
+    let http_created = http_post_json_idem(
         server.local_addr(),
         "/v1/sandboxes",
         None,
-        r#"{"request_id":"31313131313131313131313131313131"}"#,
+        Some("31313131313131313131313131313131"),
+        "{}",
     );
     assert_eq!(http_created.status, 201);
     let http_id: JobId = extract_json_str(&http_created.body, "job_id")
@@ -668,25 +686,26 @@ fn digest_free_resume_retry_replays_after_later_stop_without_snapshot_on_http_an
         Some(snapshot),
     );
 
-    let http_resume_body = format!(
-        r#"{{"mode":"resume","job_id":"{http_id}","request_id":"41414141414141414141414141414141"}}"#
-    );
+    let http_resume_path = format!("/v1/sandboxes/{http_id}/resume");
+    let http_resume_key = "41414141414141414141414141414141";
     // 1. Accept digest-free resume.
-    let r1 = http_post_json(
+    let r1 = http_post_json_idem(
         server.local_addr(),
-        "/v1/sandboxes",
+        &http_resume_path,
         None,
-        &http_resume_body,
+        Some(http_resume_key),
+        "{}",
     );
     assert_eq!(r1.status, 201, "body={}", r1.body);
     assert_eq!(log.query_job(http_id).incarnation, 2);
 
     // 2. Retry while incarnation 2 is pending -> 200 replay.
-    let r2 = http_post_json(
+    let r2 = http_post_json_idem(
         server.local_addr(),
-        "/v1/sandboxes",
+        &http_resume_path,
         None,
-        &http_resume_body,
+        Some(http_resume_key),
+        "{}",
     );
     assert_eq!(r2.status, 200, "body={}", r2.body);
     assert_eq!(
@@ -698,12 +717,13 @@ fn digest_free_resume_retry_replays_after_later_stop_without_snapshot_on_http_an
     end_job(&log, place_job(&log, http_id, 2), ExitReason::Moved, None);
     assert_eq!(log.query_job(http_id).current_snapshot(), None);
 
-    // 4. Retry with the original accepted request_id -> 200 replay, NOT 400.
-    let r3 = http_post_json(
+    // 4. Retry with the original accepted Idempotency-Key -> 200 replay, NOT 400.
+    let r3 = http_post_json_idem(
         server.local_addr(),
-        "/v1/sandboxes",
+        &http_resume_path,
         None,
-        &http_resume_body,
+        Some(http_resume_key),
+        "{}",
     );
     assert_eq!(r3.status, 200, "body={}", r3.body);
     assert_eq!(
@@ -712,15 +732,18 @@ fn digest_free_resume_retry_replays_after_later_stop_without_snapshot_on_http_an
     );
     assert_eq!(log.query_job(http_id).incarnation, 2);
 
-    // 5. Fresh digest-free resume with a new request_id -> 400 invalid_request.
-    let fresh_http_body = format!(
-        r#"{{"mode":"resume","job_id":"{http_id}","request_id":"42424242424242424242424242424242"}}"#
+    // 5. Fresh digest-free resume with a new Idempotency-Key -> 400 invalid_request.
+    let r4 = http_post_json_idem(
+        server.local_addr(),
+        &http_resume_path,
+        None,
+        Some("42424242424242424242424242424242"),
+        "{}",
     );
-    let r4 = http_post_json(server.local_addr(), "/v1/sandboxes", None, &fresh_http_body);
     assert_eq!(r4.status, 400, "body={}", r4.body);
     assert_eq!(
         extract_json_str(&r4.body, "message"),
-        Some("manifest_digest is required to resume a stopped sandbox with no current snapshot")
+        Some("cannot resume a stopped sandbox with no current snapshot")
     );
 }
 
@@ -761,9 +784,9 @@ fn resumed_batch_uses_the_fronts_batch_gate() {
     let err = disabled_client.restore_sandbox(&req, &opts).unwrap_err();
     let http = http_post_json(
         disabled.local_addr(),
-        "/v1/sandboxes",
+        &format!("/v1/sandboxes/{id}/resume"),
         None,
-        &format!(r#"{{"mode":"resume","job_id":"{id}"}}"#),
+        "{}",
     );
     assert_eq!((http.status, err.code), (501, StatusCode::Unimplemented));
     assert_eq!(
@@ -826,7 +849,9 @@ fn resume_retry_reports_the_killed_job_and_fresh_resumes_are_refused() {
         ExitReason::Moved,
         Some([0xab; 32]),
     );
-    let req = resume_request(id, 2);
+    let resume_idem = "resume-retry-killed-02";
+    let mut req = resume_request(id, 2);
+    req.request_id = derive_idem_request_id(1, "/v1/sandboxes/resume", resume_idem);
     let resumed = client.restore_sandbox(&req, &opts).unwrap();
     assert!(!resumed.deduplicated);
     assert_eq!(
@@ -865,14 +890,12 @@ fn resume_retry_reports_the_killed_job_and_fresh_resumes_are_refused() {
     assert!(retry.deduplicated);
     assert_eq!(retry.sandbox, client.get_sandbox(&get, &opts).unwrap());
     assert_eq!(retry.sandbox.exit_reason, SandboxExitReason::Killed);
-    let http = http_post_json(
+    let http = http_post_json_idem(
         server.local_addr(),
-        "/v1/sandboxes",
+        &format!("/v1/sandboxes/{id}/resume"),
         None,
-        &format!(
-            r#"{{"mode":"resume","job_id":"{id}","request_id":"{}"}}"#,
-            "02".repeat(16)
-        ),
+        Some(resume_idem),
+        "{}",
     );
     assert_eq!(http.status, 200);
     assert_eq!(extract_json_str(&http.body, "reason"), Some("killed"));
@@ -1446,12 +1469,15 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     assert_eq!(l_admin.sandboxes.len(), 2);
 
     // HTTP -> RVRP same-tenant idempotent deduplication across 4 shards!
-    let req_http_first = [0x55; 16];
-    let http_body = format!(
-        r#"{{"request_id":"{}","tier":"on-demand","memory_mib":256}}"#,
-        hex_16(&req_http_first)
+    let idem_http_first = "http-first-dedup-55";
+    let req_http_first = derive_idem_request_id(10, "/v1/sandboxes", idem_http_first);
+    let http_resp = http_post_json_idem(
+        http_addr,
+        "/v1/sandboxes",
+        Some(&t10_key),
+        Some(idem_http_first),
+        r#"{"tier":"on-demand","ram_mib":256}"#,
     );
-    let http_resp = http_post_json(http_addr, "/v1/sandboxes", Some(&t10_key), &http_body);
     assert_eq!(
         http_resp.status, 201,
         "HTTP create failed: {}",
@@ -1468,15 +1494,18 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     );
     assert_eq!(rvrp_retry.job_id, http_job_id);
 
-    for (key, opts, request_id) in [
-        (t10_key.as_str(), &opts_10, [0x51; 16]),
-        ("admin-root-key", &opts_admin, [0x52; 16]),
+    for (key, opts, tid, idem_key) in [
+        (t10_key.as_str(), &opts_10, 10u64, "vivid-conflict-51"),
+        ("admin-root-key", &opts_admin, 1u64, "vivid-conflict-52"),
     ] {
-        let payload = format!(
-            r#"{{"runtime":"vivid","request_id":"{}"}}"#,
-            hex_16(&request_id)
+        let request_id = derive_idem_request_id(tid, "/v1/sandboxes", idem_key);
+        let http = http_post_json_idem(
+            http_addr,
+            "/v1/sandboxes",
+            Some(key),
+            Some(idem_key),
+            r#"{"runtime":"vivid"}"#,
         );
-        let http = http_post_json(http_addr, "/v1/sandboxes", Some(key), &payload);
         assert_eq!(http.status, 201, "{}", http.body);
         let job: JobId = extract_json_str(&http.body, "job_id")
             .unwrap()
@@ -1501,7 +1530,8 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     }
 
     // RVRP -> HTTP same-tenant idempotent deduplication across 4 shards!
-    let req_rvrp_first = [0x66; 16];
+    let idem_rvrp_first = "rvrp-first-dedup-66";
+    let req_rvrp_first = derive_idem_request_id(10, "/v1/sandboxes", idem_rvrp_first);
     let rvrp_first = client
         .create_sandbox(&base_create_req(req_rvrp_first, ""), &opts_10)
         .expect("RVRP first create");
@@ -1513,11 +1543,13 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
     assert!(retry.deduplicated);
     assert_eq!(retry.job_id, rvrp_first.job_id);
 
-    let http_retry_body = format!(
-        r#"{{"request_id":"{}","tier":"on-demand","memory_mib":512}}"#,
-        hex_16(&req_rvrp_first)
+    let http_retry = http_post_json_idem(
+        http_addr,
+        "/v1/sandboxes",
+        Some(&t10_key),
+        Some(idem_rvrp_first),
+        r#"{"tier":"on-demand","ram_mib":512}"#,
     );
-    let http_retry = http_post_json(http_addr, "/v1/sandboxes", Some(&t10_key), &http_retry_body);
     assert_eq!(
         http_retry.status, 200,
         "expected HTTP 200 OK dedup, got {}: {}",
@@ -1528,9 +1560,11 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
         rvrp_first.job_id
     );
 
-    // RVRP takes `image_digest` as the spec when `spec_digest` is zero; HTTP ignores it. The
-    // same create retried over HTTP is the same job, and a different spec is still a 409.
-    let req_image_only = [0x77; 16];
+    // RVRP takes `image_digest` as the spec when `spec_digest` is zero; HTTP rejects
+    // `image_digest` on cold create (400), while retrying without it dedups and a different
+    // `spec_digest` is a 409 conflict.
+    let idem_image_only = "rvrp-image-only-77";
+    let req_image_only = derive_idem_request_id(10, "/v1/sandboxes", idem_image_only);
     let rvrp_image_only = client
         .create_sandbox(
             &CreateSandboxRequest {
@@ -1540,23 +1574,37 @@ fn auth_tenancy_privilege_separation_isolation_and_http_rvrp_dedup() {
             &opts_10,
         )
         .expect("RVRP create naming only image_digest");
-    let same_fields = format!(
-        r#"{{"request_id":"{}","image_digest":"{}","tier":"on-demand","memory_mib":512}}"#,
-        hex_16(&req_image_only),
-        "22".repeat(32)
+    let rejected_img = http_post_json_idem(
+        http_addr,
+        "/v1/sandboxes",
+        Some(&t10_key),
+        Some(idem_image_only),
+        &format!(
+            r#"{{"image_digest":"{}","tier":"on-demand","ram_mib":512}}"#,
+            "22".repeat(32)
+        ),
     );
-    let http_same = http_post_json(http_addr, "/v1/sandboxes", Some(&t10_key), &same_fields);
+    assert_eq!(rejected_img.status, 400, "{}", rejected_img.body);
+    let http_same = http_post_json_idem(
+        http_addr,
+        "/v1/sandboxes",
+        Some(&t10_key),
+        Some(idem_image_only),
+        r#"{"tier":"on-demand","ram_mib":512}"#,
+    );
     assert_eq!(http_same.status, 200, "{}", http_same.body);
     assert_eq!(
         extract_json_str(&http_same.body, "job_id").unwrap(),
         rvrp_image_only.job_id
     );
-    let other_spec = format!(
-        r#"{{"request_id":"{}","spec_digest":"{}"}}"#,
-        hex_16(&req_image_only),
-        "33".repeat(32)
+    let other_runtime = r#"{"runtime":"vivid","ram_mib":512}"#;
+    let http_other = http_post_json_idem(
+        http_addr,
+        "/v1/sandboxes",
+        Some(&t10_key),
+        Some(idem_image_only),
+        other_runtime,
     );
-    let http_other = http_post_json(http_addr, "/v1/sandboxes", Some(&t10_key), &other_spec);
     assert_eq!(http_other.status, 409, "{}", http_other.body);
 
     api.shutdown();
@@ -1624,15 +1672,14 @@ fn shared_rate_limit_and_per_tier_quota_across_http_and_rvrp() {
     let opts_43 = CallOptions::with_auth(&t43_key);
 
     // Consume Tenant 42's 1 OnDemand slot via HTTP.
-    let od1_id = [0xD1; 16];
-    let resp = http_post_json(
+    let od1_key = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1";
+    let od1_id = derive_idem_request_id(42, "/v1/sandboxes", od1_key);
+    let resp = http_post_json_idem(
         server.local_addr(),
         "/v1/sandboxes",
         Some(&t42_key),
-        &format!(
-            r#"{{"request_id":"{}","tier":"on-demand","memory_mib":256}}"#,
-            hex_16(&od1_id)
-        ),
+        Some(od1_key),
+        r#"{"tier":"on-demand","ram_mib":256}"#,
     );
     assert_eq!(resp.status, 201, "HTTP OnDemand #1 failed: {}", resp.body);
 
@@ -2032,8 +2079,12 @@ fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
     let mut reader = BufReader::new(child.stdout_mut());
     let mut line1 = String::new();
     let mut line2 = String::new();
+    let mut line3 = String::new();
     reader.read_line(&mut line1).expect("read listening line");
-    reader.read_line(&mut line2).expect("read rpc_listen line");
+    reader
+        .read_line(&mut line2)
+        .expect("read internal_listen line");
+    reader.read_line(&mut line3).expect("read rpc_listen line");
 
     let http_addr: SocketAddr = line1
         .trim()
@@ -2041,10 +2092,16 @@ fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
         .unwrap_or_else(|| panic!("unexpected line1: {line1:?}"))
         .parse()
         .expect("parse http addr");
-    let rpc_addr: SocketAddr = line2
+    let _internal_addr: SocketAddr = line2
+        .trim()
+        .strip_prefix("internal_listen=")
+        .unwrap_or_else(|| panic!("unexpected line2: {line2:?}"))
+        .parse()
+        .expect("parse internal addr");
+    let rpc_addr: SocketAddr = line3
         .trim()
         .strip_prefix("rpc_listen=")
-        .unwrap_or_else(|| panic!("unexpected line2: {line2:?}"))
+        .unwrap_or_else(|| panic!("unexpected line3: {line3:?}"))
         .parse()
         .expect("parse rpc addr");
 
@@ -2074,7 +2131,10 @@ fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
     );
     assert_eq!(ok_sb.status, 201, "kind=sandbox failed: {}", ok_sb.body);
 
-    for img_body in [r#"{"kind":"image-build"}"#, r#"{"kind":"image_build"}"#] {
+    for (img_body, expected_kind) in [
+        (r#"{"kind":"image-build"}"#, "image-build"),
+        (r#"{"kind":"image_build"}"#, "image_build"),
+    ] {
         let resp = http_post_json(http_addr, "/v1/sandboxes", Some("cli-secret-key"), img_body);
         assert_eq!(
             resp.status, 501,
@@ -2087,15 +2147,15 @@ fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
             resp.body
         );
         assert!(
-            resp.body.contains("JobKind::ImageBuild"),
-            "expected JobKind::ImageBuild in {}",
+            resp.body.contains(expected_kind),
+            "expected {expected_kind} in {}",
             resp.body
         );
     }
 
     for (body, name) in [
-        (r#"{"kind":"function"}"#, "JobKind::Function"),
-        (r#"{"kind":"workflow"}"#, "JobKind::Workflow"),
+        (r#"{"kind":"function"}"#, "function"),
+        (r#"{"kind":"workflow"}"#, "workflow"),
     ] {
         let resp = http_post_json(http_addr, "/v1/sandboxes", Some("cli-secret-key"), body);
         assert_eq!(resp.status, 501, "{body}: {}", resp.body);
@@ -2123,7 +2183,7 @@ fn cli_rpc_flag_validation_live_startup_and_http_kind_validation() {
         "{}",
         batch.body
     );
-    assert!(batch.body.contains("JobTier::Batch"), "{}", batch.body);
+    assert!(batch.body.contains("batch"), "{}", batch.body);
 
     for bad_body in [r#"{"kind":"bogus"}"#, r#"{"kind":123}"#] {
         let resp = http_post_json(http_addr, "/v1/sandboxes", Some("cli-secret-key"), bad_body);

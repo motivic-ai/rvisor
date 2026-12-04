@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -7,17 +6,20 @@ use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_svid::{AttachTicketClaims, AttachTicketKind};
 use rvisor_protocol::{
     AffinityHint, Digest, ExitReason, JobCreateRequest, JobId, JobRuntime, PlacementRecord,
-    TerminateRequest, TerminateStatus, WorkerId, format_worker_id,
+    TerminateRequest, TerminateStatus, WorkerId,
 };
 
 use crate::backend::BackendError;
-use crate::cursor::parse_state_filter;
+use crate::cursor::{
+    CursorScope, CursorToken, DEFAULT_PAGE_LIMIT, NextCursor, PageMode, paginate_jobs, parse_limit,
+    parse_state_filter,
+};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::tenancy::{AuthIdentity, fill_random_bytes};
 
 use super::create_parse::get_non_null;
-use super::parse_helpers::{host_arch_str, job_runtime_str, now_unix_ms, parse_job_id};
+use super::parse_helpers::{now_unix_ms, parse_job_id};
 use super::snapshot::{hex_string, sandbox_state_str};
 use super::terminate::{TerminateOpError, TerminateOpSuccess, TerminateWait};
 use super::view::{
@@ -32,8 +34,8 @@ pub(super) fn handle_attach_ticket(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
 ) -> HttpResponse {
+    let wants_json = true;
     let job_id = match parse_job_id(id_str) {
         Ok(id) => id,
         Err(msg) => {
@@ -248,23 +250,22 @@ pub(super) fn handle_get_sandbox(
     id_str: &str,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
 ) -> HttpResponse {
     let job_id = match parse_job_id(id_str) {
         Ok(id) => id,
         Err(msg) => {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_id", &msg);
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg);
         }
     };
 
     let status = match state.backend.query_job(job_id) {
         Ok(st) => st,
-        Err(err) => return backend_unavailable_response(&err, wants_json),
+        Err(err) => return backend_unavailable_response(&err, true),
     };
 
     if !status.found {
         return HttpResponse::error(
-            wants_json,
+            true,
             404,
             "Not Found",
             "not_found",
@@ -278,7 +279,7 @@ pub(super) fn handle_get_sandbox(
             .is_none_or(|r| r.tenant_id != auth_tid)
     {
         return HttpResponse::error(
-            wants_json,
+            true,
             404,
             "Not Found",
             "not_found",
@@ -286,145 +287,176 @@ pub(super) fn handle_get_sandbox(
         );
     }
 
+    if let Some(snap_digest) = status.current_snapshot()
+        && let Some(cr) = status.create_request
+    {
+        state.snapshots.register(cr.tenant_id, snap_digest);
+    }
     let view = SandboxView::from_query_status(&status);
-    format_sandbox_response(&view, 200, "OK", wants_json, true)
+    format_sandbox_response(&view, 200, "OK")
 }
 
 pub(super) fn handle_list_sandboxes(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
 ) -> HttpResponse {
     let state_filter = match req.query_param("state") {
         Some(raw) => match parse_state_filter(raw) {
             Ok(st) => Some(st),
             Err(msg) => {
-                return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_state", &msg);
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_state", &msg);
             }
         },
         None => None,
     };
 
-    let mut jobs = match state.backend.list_jobs() {
-        Ok(j) => j,
-        Err(err) => return backend_unavailable_response(&err, wants_json),
+    let limit_param = req.query_param("limit");
+    let cursor_param = req.query_param("cursor");
+    let after_param = req.query_param("after");
+    let paginated = limit_param.is_some() || cursor_param.is_some() || after_param.is_some();
+
+    if !paginated {
+        let mut jobs = match state.backend.list_jobs() {
+            Ok(j) => j,
+            Err(err) => return backend_unavailable_response(&err, true),
+        };
+        if let AuthIdentity::Tenant(auth_tid) = auth {
+            jobs.retain(|j| j.tenant_id == auth_tid);
+        }
+        if let Some(st) = state_filter {
+            jobs.retain(|j| st.matches(j.state, j.exit_reason));
+        }
+
+        let mut pending = 0u64;
+        let mut placed = 0u64;
+        let mut running = 0u64;
+        let mut stopped = 0u64;
+        let mut exited = 0u64;
+        let mut items = Vec::with_capacity(jobs.len());
+        for job in &jobs {
+            match job.state {
+                JobState::Pending => pending += 1,
+                JobState::Placed => placed += 1,
+                JobState::Running => running += 1,
+                JobState::Exited if job.exit_reason == Some(ExitReason::Moved) => stopped += 1,
+                JobState::Exited => exited += 1,
+            }
+            items.push(job_summary_to_json(job));
+        }
+
+        let mut summary = JsonObject::new();
+        summary.insert("total".into(), JsonValue::from(jobs.len() as u64));
+        summary.insert("pending".into(), JsonValue::from(pending));
+        summary.insert("placed".into(), JsonValue::from(placed));
+        summary.insert("running".into(), JsonValue::from(running));
+        summary.insert("stopped".into(), JsonValue::from(stopped));
+        summary.insert("exited".into(), JsonValue::from(exited));
+
+        let mut obj = JsonObject::new();
+        obj.insert("sandboxes".into(), JsonValue::Array(items));
+        obj.insert("summary".into(), JsonValue::Object(summary));
+        return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+
+    if cursor_param.is_some() && after_param.is_some() {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "cannot specify both `cursor` and `after`",
+        );
+    }
+
+    let limit = match limit_param {
+        Some(raw) => match parse_limit(raw) {
+            Ok(n) => n,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        },
+        None => DEFAULT_PAGE_LIMIT,
     };
 
+    let scope = CursorScope::from(auth);
+    let mode = if let Some(raw) = cursor_param {
+        match CursorToken::decode_backward(raw, scope, state_filter) {
+            Ok(tok) => PageMode::Backward(tok),
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_cursor", msg);
+            }
+        }
+    } else if let Some(raw) = after_param {
+        match CursorToken::decode_watermark(raw, scope, state_filter) {
+            Ok(tok) => PageMode::Forward(tok),
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_cursor", msg);
+            }
+        }
+    } else {
+        PageMode::FirstBackward
+    };
+
+    let mut jobs = match state.backend.list_jobs() {
+        Ok(j) => j,
+        Err(err) => return backend_unavailable_response(&err, true),
+    };
     if let AuthIdentity::Tenant(auth_tid) = auth {
         jobs.retain(|j| j.tenant_id == auth_tid);
     }
-    if let Some(st) = state_filter {
-        jobs.retain(|j| st.matches(j.state, j.exit_reason));
-    }
 
-    if wants_json {
-        let items: Vec<JsonValue> = jobs.iter().map(job_summary_to_json).collect();
-        let mut obj = JsonObject::new();
-        obj.insert("sandboxes".into(), JsonValue::Array(items));
-        HttpResponse::json(200, "OK", &JsonValue::Object(obj))
-    } else {
-        let mut out = String::new();
-        for job in &jobs {
-            let _ = write!(
-                out,
-                "job_id={} state={} runtime={}",
-                job.job_id,
-                sandbox_state_str(job.state, job.exit_reason),
-                job_runtime_str(job.runtime),
+    let page = match paginate_jobs(jobs, scope, state_filter, mode, limit) {
+        Ok(page) => page,
+        Err(msg) => {
+            return HttpResponse::error(
+                true,
+                503,
+                "Service Unavailable",
+                "cursor_unavailable",
+                msg,
             );
-            if job.worker_id != 0 {
-                let _ = write!(out, " worker_id={}", format_worker_id(job.worker_id));
-            }
-            if !job.control_endpoint.is_empty() {
-                let _ = write!(out, " control_endpoint={}", job.control_endpoint);
-            }
-            if let Some(code) = job.exit_code {
-                let _ = write!(out, " exit_code={code}");
-            }
-            out.push('\n');
         }
-        HttpResponse::text(200, "OK", out)
+    };
+    let items: Vec<JsonValue> = page.items.iter().map(job_summary_to_json).collect();
+
+    let mut obj = JsonObject::new();
+    obj.insert("sandboxes".into(), JsonValue::Array(items));
+    obj.insert("limit".into(), JsonValue::from(page.limit as u64));
+    match page.next_cursor {
+        NextCursor::More(tok) => {
+            obj.insert("next_cursor".into(), JsonValue::from(tok));
+        }
+        NextCursor::Done => {
+            obj.insert("next_cursor".into(), JsonValue::Null);
+        }
+        NextCursor::Omitted => {}
     }
+    obj.insert("watermark".into(), JsonValue::from(page.watermark));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
-pub(super) fn handle_list_workers(state: &ApiState, wants_json: bool) -> HttpResponse {
+pub(super) fn handle_list_workers(state: &ApiState) -> HttpResponse {
     if let Some(ref membership) = state.membership {
         let workers = match membership.list_membership_workers() {
             Ok(w) => w,
-            Err(err) => return membership_unavailable_response(&err, wants_json),
+            Err(err) => return membership_unavailable_response(&err, true),
         };
-        if wants_json {
-            let items: Vec<JsonValue> = workers.iter().map(membership_worker_to_json).collect();
-            let mut obj = JsonObject::new();
-            obj.insert("workers".into(), JsonValue::Array(items));
-            return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
-        }
-        let mut out = String::new();
-        for w in &workers {
-            let w_state = if w.draining { "draining" } else { "ready" };
-            let _ = write!(
-                out,
-                "worker_id={} state={} endpoint={}",
-                format_worker_id(w.worker_id),
-                w_state,
-                w.listen_addr
-            );
-            if !w.tunnel_addr.is_empty() {
-                let _ = write!(out, " tunnel_addr={}", w.tunnel_addr);
-            }
-            let _ = writeln!(
-                out,
-                " arch={} active_jobs={} lease_term={} identity={} region_id={} az_id={} vpc_id={} cpus={} mem_mb={}",
-                host_arch_str(w.arch),
-                w.active_jobs,
-                w.lease_term.0,
-                w.identity,
-                w.region_id,
-                w.az_id,
-                w.vpc_id,
-                w.cpus,
-                w.mem_mb
-            );
-        }
-        return HttpResponse::text(200, "OK", out);
+        let items: Vec<JsonValue> = workers.iter().map(membership_worker_to_json).collect();
+        let mut obj = JsonObject::new();
+        obj.insert("workers".into(), JsonValue::Array(items));
+        return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
     }
 
     let workers = match state.backend.list_workers() {
         Ok(w) => w,
-        Err(err) => return backend_unavailable_response(&err, wants_json),
+        Err(err) => return backend_unavailable_response(&err, true),
     };
 
-    if wants_json {
-        let items: Vec<JsonValue> = workers.iter().map(worker_summary_to_json).collect();
-        let mut obj = JsonObject::new();
-        obj.insert("workers".into(), JsonValue::Array(items));
-        HttpResponse::json(200, "OK", &JsonValue::Object(obj))
-    } else {
-        let mut out = String::new();
-        for w in &workers {
-            let w_state = if w.draining { "draining" } else { "ready" };
-            let _ = write!(
-                out,
-                "worker_id={} state={} endpoint={}",
-                format_worker_id(w.worker_id),
-                w_state,
-                w.listen_addr
-            );
-            if !w.tunnel_addr.is_empty() {
-                let _ = write!(out, " tunnel_addr={}", w.tunnel_addr);
-            }
-            let _ = writeln!(
-                out,
-                " arch={} active_jobs={} lease_term={} identity={}",
-                host_arch_str(w.arch),
-                w.active_jobs,
-                w.lease_term.0,
-                w.identity
-            );
-        }
-        HttpResponse::text(200, "OK", out)
-    }
+    let items: Vec<JsonValue> = workers.iter().map(worker_summary_to_json).collect();
+    let mut obj = JsonObject::new();
+    obj.insert("workers".into(), JsonValue::Array(items));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
 pub(crate) fn wait_for_placement_for_terminate(
@@ -582,15 +614,14 @@ pub(crate) fn resolve_worker(
     let Some(worker) = worker else {
         return Err(WorkerLookupError::NotFound(format!(
             "hosting worker {} for sandbox {} is not registered",
-            format_worker_id(placement.worker_id),
-            job_id
+            placement.worker_id, job_id
         )));
     };
 
     if worker.listen_addr.trim().is_empty() {
         return Err(WorkerLookupError::NotFound(format!(
             "worker {} has no listen_addr registered",
-            format_worker_id(worker.worker_id)
+            worker.worker_id
         )));
     }
     Ok(worker)
@@ -723,14 +754,9 @@ pub(crate) fn manifest_not_found(manifest: &Digest) -> String {
     format!("snapshot manifest {} not found", hex_string(manifest))
 }
 
-pub(super) fn terminate_ok_response(job_id: JobId, status: &str, wants_json: bool) -> HttpResponse {
-    let id_str = job_id.to_string();
-    if wants_json {
-        let mut obj = JsonObject::new();
-        obj.insert("job_id".into(), JsonValue::from(id_str));
-        obj.insert("status".into(), JsonValue::from(status));
-        HttpResponse::json(200, "OK", &JsonValue::Object(obj))
-    } else {
-        HttpResponse::text(200, "OK", format!("job_id={id_str}\nstatus={status}\n"))
-    }
+pub(super) fn terminate_ok_response(job_id: JobId, status: &str) -> HttpResponse {
+    let mut obj = JsonObject::new();
+    obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
+    obj.insert("status".into(), JsonValue::from(status));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }

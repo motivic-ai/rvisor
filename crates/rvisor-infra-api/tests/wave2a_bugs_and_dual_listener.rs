@@ -93,7 +93,7 @@ fn create_and_optionally_exit(
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
         ],
-        r#"{"spec_digest":"1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        "{}",
     );
     assert_eq!(create.status, 201, "create body={}", create.body);
     let marker = "\"job_id\":\"";
@@ -134,6 +134,7 @@ fn malformed_tenant_id_query_returns_400_instead_of_silent_default() {
         .with_api_key(Some("admin-secret".into()));
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let bad_alpha = http_send(
         addr,
@@ -167,17 +168,17 @@ fn malformed_tenant_id_query_returns_400_instead_of_silent_default() {
     );
     assert_eq!(bad_route_zero.status, 400, "body={}", bad_route_zero.body);
 
-    // Ingress certificate admin lookup routes allow `tenant_id=0`
-    // (`PLATFORM_WILDCARD_TENANT_ID`) while still rejecting malformed values.
+    // Platform wildcard certs live on the internal listener (`/internal/v1/ingress/wildcard-certs`)
+    // with server-assigned opaque `cert-*` IDs and redact private_key.
     let store_wild = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/ingress/certs",
+        "/internal/v1/ingress/wildcard-certs",
         &[
             ("Authorization", "Bearer admin-secret"),
             ("Content-Type", "application/json"),
         ],
-        r#"{"cert_id":202,"is_wildcard":true,"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----","private_key":"secret-key-material"}"#,
+        r#"{"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----","private_key":"secret-key-material"}"#,
     );
     assert_eq!(store_wild.status, 201, "body={}", store_wild.body);
     assert!(
@@ -185,28 +186,25 @@ fn malformed_tenant_id_query_returns_400_instead_of_silent_default() {
         "cert metadata must omit private_key: {}",
         store_wild.body
     );
+    let cert_marker = "\"cert_id\":\"";
+    let cert_start = store_wild.body.find(cert_marker).expect("cert_id") + cert_marker.len();
+    let cert_end = cert_start + store_wild.body[cert_start..].find('"').expect("quote");
+    let cert_id = &store_wild.body[cert_start..cert_end];
+    assert!(cert_id.starts_with("cert-"), "cert_id={cert_id}");
 
     let list_wild = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/certs?tenant_id=0",
+        "/internal/v1/ingress/wildcard-certs",
         &[("Authorization", "Bearer admin-secret")],
         "",
     );
     assert_eq!(list_wild.status, 200, "body={}", list_wild.body);
-    assert!(list_wild.body.contains("\"tenant_id\":0"));
-    assert!(list_wild.body.contains("\"cert_id\":202"));
-
-    let get_wild = http_send(
-        addr,
-        "GET",
-        "/v1/ingress/certs/202?tenant_id=0",
-        &[("Authorization", "Bearer admin-secret")],
-        "",
+    assert!(
+        list_wild
+            .body
+            .contains(&format!("\"cert_id\":\"{cert_id}\""))
     );
-    assert_eq!(get_wild.status, 200, "body={}", get_wild.body);
-    assert!(get_wild.body.contains("\"tenant_id\":0"));
-    assert!(get_wild.body.contains("\"is_wildcard\":true"));
 
     let bad_cert_alpha = http_send(
         addr,
@@ -220,7 +218,7 @@ fn malformed_tenant_id_query_returns_400_instead_of_silent_default() {
     let bad_cert_get_alpha = http_send(
         addr,
         "GET",
-        "/v1/ingress/certs/202?tenant_id=abc",
+        &format!("/v1/ingress/certs/{cert_id}?tenant_id=abc"),
         &[("Authorization", "Bearer admin-secret")],
         "",
     );
@@ -292,11 +290,24 @@ fn list_sandboxes_supports_state_stopped_and_omits_fabricated_exit_fields() {
     );
     assert_eq!(bad_state.status, 400, "body={}", bad_state.body);
 
-    // Frontend paginated surface also supports ?state=stopped.
+    // Removed `/v1/frontend/sandboxes` surface returns 404 on the public listener;
+    // `/v1/sandboxes` now includes `summary` and `watermark` directly.
     let fe_stopped = http_send(addr, "GET", "/v1/frontend/sandboxes?state=stopped", &[], "");
-    assert_eq!(fe_stopped.status, 200, "body={}", fe_stopped.body);
-    assert!(fe_stopped.body.contains(&stopped_id.to_string()));
-    assert!(!fe_stopped.body.contains(&exited_id.to_string()));
+    assert_eq!(fe_stopped.status, 404, "body={}", fe_stopped.body);
+    assert!(all.body.contains("\"summary\":"), "body={}", all.body);
+    let paginated = http_send(
+        addr,
+        "GET",
+        "/v1/sandboxes?limit=10",
+        &[("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(paginated.status, 200, "body={}", paginated.body);
+    assert!(
+        paginated.body.contains("\"watermark\":"),
+        "body={}",
+        paginated.body
+    );
 }
 
 #[test]
@@ -308,10 +319,12 @@ fn delete_sandbox_terminates_and_405_responses_include_allow_header() {
     );
     let api = ApiServer::start(cfg).expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let exited_id = create_and_optionally_exit(addr, &log, Some(ExitReason::Exited));
 
-    // DELETE /v1/sandboxes/<id> works alongside POST /v1/sandboxes/<id>/terminate.
+    // DELETE /v1/sandboxes/<id> works alongside POST /v1/sandboxes/<id>/terminate
+    // and returns canonical `{"deleted":true,"id":"<id>"}`.
     let del = http_send(
         addr,
         "DELETE",
@@ -320,7 +333,12 @@ fn delete_sandbox_terminates_and_405_responses_include_allow_header() {
         "",
     );
     assert_eq!(del.status, 200, "body={}", del.body);
-    assert!(del.body.contains("already_exited"));
+    assert!(del.body.contains("\"deleted\":true"), "body={}", del.body);
+    assert!(
+        del.body.contains(&format!("\"id\":\"{exited_id}\"")),
+        "body={}",
+        del.body
+    );
 
     // 405 responses across routes include an Allow header.
     let mna_health = http_send(addr, "POST", "/healthz", &[], "");
@@ -337,7 +355,7 @@ fn delete_sandbox_terminates_and_405_responses_include_allow_header() {
     assert_eq!(mna_sb.status, 405);
     assert_eq!(mna_sb.header("allow"), Some("GET, HEAD, DELETE"));
 
-    let mna_workers = http_send(addr, "POST", "/v1/workers", &[], "");
+    let mna_workers = http_send(int_addr, "POST", "/internal/v1/workers", &[], "");
     assert_eq!(mna_workers.status, 405);
     assert_eq!(mna_workers.header("allow"), Some("GET, HEAD"));
 }
@@ -354,7 +372,7 @@ fn invalid_boolean_query_param_returns_400() {
         "POST",
         "/v1/sandboxes?stream_shell=notabool",
         &[("Content-Type", "application/json")],
-        r#"{"spec_digest":"1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        "{}",
     );
     assert_eq!(bad_bool.status, 400, "body={}", bad_bool.body);
     assert!(bad_bool.body.contains("stream_shell"));
@@ -369,20 +387,32 @@ fn dual_listener_isolates_internal_routes_from_public_port() {
     let api = ApiServer::start(cfg).expect("start api");
 
     let pub_addr = api.local_addr();
-    let int_addr = api
-        .internal_addr()
-        .expect("internal listener should be bound");
+    let int_addr = api.internal_addr();
     assert_ne!(pub_addr, int_addr);
 
-    // Public port refuses /v1/internal/* with 404 when --internal-listen is enabled.
-    let pub_internal = http_send(
-        pub_addr,
-        "GET",
+    // Public port unconditionally refuses internal, admin, and removed frontend routes with 404.
+    for path in [
         "/v1/internal/functions",
-        &[("Authorization", "Bearer admin-secret")],
-        "",
-    );
-    assert_eq!(pub_internal.status, 404, "body={}", pub_internal.body);
+        "/v1/frontend/sandboxes",
+        "/v1/frontend/quotas",
+        "/v1/workers",
+        "/v1/tenants",
+        "/v1/version",
+        "/v1/ingress/lookup?host=test.apps.rvisor.local",
+    ] {
+        let pub_rejected = http_send(
+            pub_addr,
+            "GET",
+            path,
+            &[("Authorization", "Bearer admin-secret")],
+            "",
+        );
+        assert_eq!(
+            pub_rejected.status, 404,
+            "path={path} body={}",
+            pub_rejected.body
+        );
+    }
 
     // Public port still serves /v1/sandboxes normally.
     let pub_sb = http_send(

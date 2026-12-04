@@ -3,10 +3,11 @@ use crate::console::{WorkerOperation, locate_worker};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::routes::{
-    ApiState, execute_snapshot, get_non_null, now_unix_ms, parse_job_id, snapshot_error_response,
+    ApiState, execute_snapshot, format_snapshot_id, get_non_null, now_unix_ms, parse_job_id,
+    snapshot_error_response,
 };
 use crate::spec::parse_argv_with;
-use crate::tenancy::{AuthIdentity, encode_hex, fill_random_bytes};
+use crate::tenancy::{AuthIdentity, fill_random_bytes};
 use crate::worker_rpc::{WorkerRpcError, exec_on_worker};
 use rvisor_protocol::{
     DEFAULT_EXEC_TIMEOUT_MS, MAX_EXEC_ENTRIES, MAX_EXEC_TIMEOUT_MS, SnapshotMode, WardenExec,
@@ -62,9 +63,17 @@ fn parse(body: &[u8]) -> Result<(WardenExec, bool), String> {
     let json = parse_json(std::str::from_utf8(body).map_err(|_| "exec body is not UTF-8")?)
         .map_err(|e| e.to_string())?;
     let obj = json.as_object().ok_or("exec body must be a JSON object")?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "command" | "env" | "workdir" | "timeout_ms" | "snapshot"
+        ) {
+            return Err(format!("unknown exec field `{key}`"));
+        }
+    }
     let argv = parse_argv_with(
-        obj.get("cmd").ok_or("missing cmd")?,
-        "cmd",
+        obj.get("command").ok_or("missing command")?,
+        "command",
         MAX_EXEC_ENTRIES,
     )?;
     let mut env = Vec::new();
@@ -257,7 +266,7 @@ pub(crate) fn handle(
                     Ok(ok) => {
                         obj.insert(
                             "snapshot_id".into(),
-                            JsonValue::from(encode_hex(&ok.manifest.digest)),
+                            JsonValue::from(format_snapshot_id(&ok.manifest.digest)),
                         );
                     }
                     Err(e) => return snapshot_error_response(job_id, e, json),

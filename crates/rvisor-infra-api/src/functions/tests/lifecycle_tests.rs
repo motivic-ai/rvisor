@@ -308,7 +308,7 @@ fn interrupted_start_across_delete_and_recreate_never_attaches_or_leaks_old_job(
 
     // Process A creates "collide" (generation = 1, slot_seed = seed_a).
     let create_body = format!(
-        r#"{{"name":"collide","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":701,"min_replicas":0,"max_replicas":4}}"#
+        r#"{{"name":"collide","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
     );
     let resp = dispatch_functions(
         &test_http_req("POST", "/v1/functions", None, &create_body),
@@ -552,7 +552,7 @@ fn release_race_refusal_below_500_leaves_no_untracked_jobs() {
     use std::sync::mpsc;
 
     let create_body = format!(
-        r#"{{"name":"race-4xx","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":801,"min_replicas":0,"max_replicas":4}}"#
+        r#"{{"name":"race-4xx","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
     );
     let scale_body = r#"{"tenant_id":1,"name":"race-4xx","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#;
 
@@ -652,7 +652,7 @@ fn release_race_5xx_leaves_no_untracked_jobs() {
     use std::sync::mpsc;
 
     let create_body = format!(
-        r#"{{"name":"race-5xx","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":801,"min_replicas":0,"max_replicas":4}}"#
+        r#"{{"name":"race-5xx","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
     );
     let scale_body = r#"{"tenant_id":1,"name":"race-5xx","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#;
 
@@ -768,7 +768,7 @@ fn release_race_skip_limit_leaves_no_untracked_jobs() {
     use std::sync::mpsc;
 
     let create_body = format!(
-        r#"{{"name":"race-skip","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":801,"min_replicas":0,"max_replicas":4}}"#
+        r#"{{"name":"race-skip","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
     );
     let scale_body = r#"{"tenant_id":1,"name":"race-skip","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#;
 
@@ -909,7 +909,7 @@ fn release_race_failed_orphan_terminate_records_stopping_and_resolve_finishes() 
     use std::sync::mpsc;
 
     let create_body = format!(
-        r#"{{"name":"race-term-fail","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":801,"min_replicas":0,"max_replicas":4}}"#
+        r#"{{"name":"race-term-fail","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
     );
     let scale_body = r#"{"tenant_id":1,"name":"race-term-fail","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#;
 
@@ -1036,7 +1036,7 @@ fn release_race_deleted_entry_retries_orphan_terminate_once() {
     // Run the release race with the entry deleted before B's cleanup runs.
     let run_deleted_case = |name: &str, fail_count: usize| {
         let create_body = format!(
-            r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":802,"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
         );
         let scale_body = format!(
             r#"{{"tenant_id":1,"name":"{name}","revision":1,"desired_replicas":1,"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}}}"#
@@ -1253,7 +1253,7 @@ fn retire_racing_rollback_to_same_revision_never_kills_rollback_replicas() {
     let setup_state = make_test_api_state(log.clone(), shared.clone());
 
     let create_body = format!(
-        r#"{{"name":"retire-rb","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":901,"min_replicas":2,"max_replicas":4}}"#
+        r#"{{"name":"retire-rb","spec_digest":"{TEST_SPEC_HEX}","min_replicas":2,"max_replicas":4}}"#
     );
     assert_eq!(
         dispatch_functions(
@@ -1264,10 +1264,7 @@ fn retire_racing_rollback_to_same_revision_never_kills_rollback_replicas() {
         .status,
         201
     );
-    let patch_body = format!(
-        r#"{{"spec_digest":"{}","queue_object_id":902}}"#,
-        "bb".repeat(32)
-    );
+    let patch_body = format!(r#"{{"spec_digest":"{}"}}"#, "bb".repeat(32));
     assert_eq!(
         dispatch_functions(
             &test_http_req("PATCH", "/v1/functions/retire-rb", None, &patch_body),
@@ -1373,7 +1370,7 @@ fn rollback_to_draining_revision_with_concurrent_resolve_intents_keeps_both_repl
 
     // Create rev 1 (desired=0, replicas=[]) and PATCH to rev 2 with min_replicas=2.
     let create_body = format!(
-        r#"{{"name":"rb-min2","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":911,"min_replicas":2,"max_replicas":4}}"#
+        r#"{{"name":"rb-min2","spec_digest":"{TEST_SPEC_HEX}","min_replicas":2,"max_replicas":4}}"#
     );
     assert_eq!(
         dispatch_functions(
@@ -1384,10 +1381,7 @@ fn rollback_to_draining_revision_with_concurrent_resolve_intents_keeps_both_repl
         .status,
         201
     );
-    let patch_body = format!(
-        r#"{{"spec_digest":"{}","queue_object_id":912}}"#,
-        "cc".repeat(32)
-    );
+    let patch_body = format!(r#"{{"spec_digest":"{}"}}"#, "cc".repeat(32));
     assert_eq!(
         dispatch_functions(
             &test_http_req("PATCH", "/v1/functions/rb-min2", None, &patch_body),
@@ -1511,7 +1505,7 @@ fn delete_interrupted_after_first_cas_finishes_via_poll_shows_desired_zero_and_r
     let state_b = make_test_api_state(log.clone(), shared.clone());
 
     let create_body = format!(
-        r#"{{"name":"del-int","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":921,"min_replicas":0,"max_replicas":4}}"#
+        r#"{{"name":"del-int","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
     );
     assert_eq!(
         dispatch_functions(

@@ -141,7 +141,7 @@ impl StallingStatusApi {
                 else {
                     continue;
                 };
-                if req.method == "GET" && req.path == "/v1/internal/functions" {
+                if req.method == "GET" && req.path == "/internal/v1/functions" {
                     write_test_json_response(&mut stream, 200, "OK", &list_body);
                 } else if req.method == "GET" && req.path.ends_with("/status") {
                     let prev = calls_c.fetch_add(1, Ordering::AcqRel);

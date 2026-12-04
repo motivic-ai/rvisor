@@ -61,6 +61,7 @@ pub(super) const MAX_SMALL_TOKEN_LEN: usize = 32;
 /// Stored workflow definition scoped to `(tenant_id, name)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkflowDefinition {
+    pub id: String,
     pub tenant_id: TenantId,
     pub name: String,
     pub generation: u64,

@@ -14,7 +14,7 @@ use super::types::ApiClientError;
 // 6. `HttpCertFetchClient`: Internal Certificate Material Fetch
 // ===========================================================================
 
-/// Certificate chain + private key returned by `POST /v1/internal/ingress/certs/fetch`.
+/// Certificate chain + private key returned by `POST /internal/v1/ingress/certs/fetch`.
 ///
 /// The private key bytes are strictly redacted in [`fmt::Debug`].
 #[derive(Clone, Eq, PartialEq)]
@@ -53,7 +53,7 @@ impl fmt::Debug for FetchedCertMaterial {
     }
 }
 
-/// HTTP/1.1 client for `POST /v1/internal/ingress/certs/fetch`.
+/// HTTP/1.1 client for `POST /internal/v1/ingress/certs/fetch`.
 pub struct HttpCertFetchClient {
     config: ApiClientConfig,
     client: HttpApiClient,
@@ -90,7 +90,7 @@ impl HttpCertFetchClient {
 
         let resp = self.client.request(
             "POST",
-            "/v1/internal/ingress/certs/fetch",
+            "/internal/v1/ingress/certs/fetch",
             Some(body.as_bytes()),
             token,
             self.config.io_timeout,

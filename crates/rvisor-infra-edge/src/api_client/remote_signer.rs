@@ -159,7 +159,7 @@ pub trait RemoteSignBackend: Send + Sync {
     fn sign(&self, request: &SignRequest) -> Result<Vec<u8>, SignPoolError>;
 }
 
-/// HTTP/1.1 [`RemoteSignBackend`] calling `POST /v1/internal/ingress/sign`.
+/// HTTP/1.1 [`RemoteSignBackend`] calling `POST /internal/v1/ingress/sign`.
 pub struct HttpRemoteSignBackend {
     config: ApiClientConfig,
     client: HttpApiClient,
@@ -202,7 +202,7 @@ impl RemoteSignBackend for HttpRemoteSignBackend {
             .client
             .request(
                 "POST",
-                "/v1/internal/ingress/sign",
+                "/internal/v1/ingress/sign",
                 Some(body.as_bytes()),
                 token,
                 self.config.io_timeout,

@@ -372,10 +372,13 @@ impl ApiIngressDirectory {
         self.state.write().unwrap().by_host.clear();
     }
 
-    /// Query `GET /v1/ingress/lookup?host=<key>` without observing the version yet so callers can
+    /// Query `GET /internal/v1/ingress/lookup?host=<key>` without observing the version yet so callers can
     /// atomically reset (on epoch change) and apply the response in one write-lock section.
     fn fetch_lookup_raw(&self, key: &str) -> Result<ApiIngressLookup, ApiClientError> {
-        let path = format!("/v1/ingress/lookup?host={}", percent_encode_query(key));
+        let path = format!(
+            "/internal/v1/ingress/lookup?host={}",
+            percent_encode_query(key)
+        );
         let resp = self.client.request(
             "GET",
             &path,
@@ -397,7 +400,7 @@ impl ApiIngressDirectory {
         Err(api_error(resp.status, code, stamp))
     }
 
-    /// Query `GET /v1/ingress/lookup?host=<normalized_sni>` directly without consulting the cache.
+    /// Query `GET /internal/v1/ingress/lookup?host=<normalized_sni>` directly without consulting the cache.
     ///
     /// Updates the tracked `(directory_epoch, directory_version)` on both `200 OK` and
     /// deterministic `4xx` responses.
@@ -419,7 +422,7 @@ impl ApiIngressDirectory {
         result
     }
 
-    /// Query `GET /v1/ingress/acme/{host}/{token}` for an active ACME HTTP-01 challenge response.
+    /// Query `GET /internal/v1/ingress/acme/{host}/{token}` for an active ACME HTTP-01 challenge response.
     ///
     /// Returns `Ok(Some(key_authorization))` on `200 OK` and `Ok(None)` on `404 Not Found`.
     pub fn lookup_acme_http01(
@@ -435,7 +438,7 @@ impl ApiIngressDirectory {
             )));
         }
 
-        let path = format!("/v1/ingress/acme/{normalized_host}/{token}");
+        let path = format!("/internal/v1/ingress/acme/{normalized_host}/{token}");
         let resp = self.client.request(
             "GET",
             &path,
@@ -471,7 +474,7 @@ impl ApiIngressDirectory {
         Ok(Some(key_auth.to_owned()))
     }
 
-    /// Query `GET /v1/internal/aliases?network_id=<u64>&alias=<name>` to resolve a private
+    /// Query `GET /internal/v1/aliases?network_id=<u64>&alias=<name>` to resolve a private
     /// network service alias to its [`JobId`].
     ///
     /// Returns `Ok(Some(job_id))` on `200 OK` and `Ok(None)` on `404 Not Found`.
@@ -494,7 +497,7 @@ impl ApiIngressDirectory {
         self.lookup_network_alias(network_id, alias)
     }
 
-    /// Query `GET /v1/internal/aliases?network_id=<u64>&alias=<name>` and return both the
+    /// Query `GET /internal/v1/aliases?network_id=<u64>&alias=<name>` and return both the
     /// optional owning `tenant_id` (always returned by `rvisor-infra-api`) and target [`JobId`].
     pub fn lookup_network_alias_with_owner(
         &self,
@@ -506,7 +509,7 @@ impl ApiIngressDirectory {
             return Err(ApiClientError::InvalidInput("empty network alias".into()));
         }
         let path = format!(
-            "/v1/internal/aliases?network_id={network_id}&alias={}",
+            "/internal/v1/aliases?network_id={network_id}&alias={}",
             percent_encode_query(trimmed)
         );
         let resp = self.client.request(

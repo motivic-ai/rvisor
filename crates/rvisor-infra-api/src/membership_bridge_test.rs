@@ -268,51 +268,52 @@ fn api_server_serves_live_membership_workers_and_preserves_admin_authz() {
         (status, body)
     };
 
-    for path in ["/v1/workers", "/v1/frontend/workers"] {
-        let (t_status, _) = send_get(api_addr, path, Some(&issued.plaintext_key));
-        assert_eq!(t_status, 403, "tenant must get 403 on {path}");
-
-        let (a_status, a_body) = send_get(api_addr, path, Some("admin-secret-token"));
-        assert_eq!(a_status, 200, "admin must get 200 on {path}: {a_body}");
-        assert!(a_body.contains(&format!(
-            r#""worker_id":"{}""#,
-            format_worker_id(joined.record.worker_id)
-        )));
-        assert!(a_body.contains(&format!(r#""lease_term":{}"#, joined.record.lease_term.0)));
-        assert!(a_body.contains(r#""draining":false"#));
-        assert!(a_body.contains(r#""reclaimable":true"#));
-        assert!(a_body.contains(r#""region_id":"us-west-2""#));
-        assert!(a_body.contains(r#""az_id":"us-west-2a""#));
-        assert!(a_body.contains(r#""vpc_id":"vpc-blue""#));
-        assert!(a_body.contains(r#""cpus":16"#));
-        assert!(a_body.contains(r#""mem_mb":32768"#));
+    let internal_addr = api.internal_addr();
+    // Public listener must reject /v1/workers and /v1/frontend/workers with 404.
+    for public_path in ["/v1/workers", "/v1/frontend/workers"] {
+        let (p_status, _) = send_get(api_addr, public_path, Some("admin-secret-token"));
+        assert_eq!(p_status, 404, "public listener must reject {public_path}");
     }
-    let mut plain = TcpStream::connect(api_addr).expect("connect api");
-    plain
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    write!(
-        plain,
-        "GET /v1/workers HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer admin-secret-token\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut plain_raw = String::new();
-    plain.read_to_string(&mut plain_raw).unwrap();
-    assert!(
-        plain_raw.contains(&format!(
-            "worker_id={} state=ready",
-            format_worker_id(joined.record.worker_id)
-        )),
-        "{plain_raw}"
+
+    let (t_status, _) = send_get(
+        internal_addr,
+        "/internal/v1/workers",
+        Some(&issued.plaintext_key),
     );
+    assert_eq!(t_status, 403, "tenant must get 403 on /internal/v1/workers");
+
+    let (a_status, a_body) = send_get(
+        internal_addr,
+        "/internal/v1/workers",
+        Some("admin-secret-token"),
+    );
+    assert_eq!(
+        a_status, 200,
+        "admin must get 200 on /internal/v1/workers: {a_body}"
+    );
+    assert!(a_body.contains(&format!(
+        r#""worker_id":"{}""#,
+        format_worker_id(joined.record.worker_id)
+    )));
+    assert!(a_body.contains(&format!(r#""lease_term":{}"#, joined.record.lease_term.0)));
+    assert!(a_body.contains(r#""draining":false"#));
+    assert!(a_body.contains(r#""reclaimable":true"#));
+    assert!(a_body.contains(r#""region_id":"us-west-2""#));
+    assert!(a_body.contains(r#""az_id":"us-west-2a""#));
+    assert!(a_body.contains(r#""vpc_id":"vpc-blue""#));
+    assert!(a_body.contains(r#""cpus":16"#));
+    assert!(a_body.contains(r#""mem_mb":32768"#));
     api.shutdown();
 
-    // 2. Unauthenticated local mode preserves local-mode compatibility on /v1/workers.
+    // 2. Unauthenticated local mode preserves local-mode compatibility on /internal/v1/workers.
     let unauth_cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
         .with_membership(bridge);
     let mut unauth_api = ApiServer::start(unauth_cfg).expect("start unauth api");
-    let (u_status, u_body) = send_get(unauth_api.local_addr(), "/v1/workers", None);
-    assert_eq!(u_status, 200, "unauth local mode must allow /v1/workers");
+    let (u_status, u_body) = send_get(unauth_api.internal_addr(), "/internal/v1/workers", None);
+    assert_eq!(
+        u_status, 200,
+        "unauth local mode must allow /internal/v1/workers"
+    );
     assert!(u_body.contains(r#""region_id":"us-west-2""#));
     unauth_api.shutdown();
 
@@ -347,28 +348,26 @@ fn api_server_returns_503_when_membership_unavailable() {
         .with_api_key(Some("admin-token".into()))
         .with_membership(bridge);
     let mut api = ApiServer::start(cfg).expect("start api");
-    let api_addr = api.local_addr();
+    let internal_addr = api.internal_addr();
 
-    for path in ["/v1/workers", "/v1/frontend/workers"] {
-        let mut s = TcpStream::connect(api_addr).expect("connect api");
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer admin-token\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-        );
-        s.write_all(req.as_bytes()).unwrap();
-        let mut raw = String::new();
-        s.read_to_string(&mut raw).unwrap();
-        let status = raw
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        assert_eq!(
-            status, 503,
-            "expected 503 Service Unavailable on {path} when C0 is unreachable, got: {raw}"
-        );
-    }
+    let mut s = TcpStream::connect(internal_addr).expect("connect api internal");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req = format!(
+        "GET /internal/v1/workers HTTP/1.1\r\nHost: {internal_addr}\r\nAuthorization: Bearer admin-token\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    assert_eq!(
+        status, 503,
+        "expected 503 Service Unavailable on /internal/v1/workers when C0 is unreachable, got: {raw}"
+    );
 
     api.shutdown();
 }
@@ -465,42 +464,34 @@ fn worker_listing_routes_surface_tunnel_addr_beside_endpoint() {
     )
     .expect("start mem api");
 
-    for path in ["/v1/workers", "/v1/frontend/workers"] {
-        let (status, body) = send_get(mem_api.local_addr(), path, "application/json");
-        assert_eq!(status, 200, "membership {path} JSON: {body}");
-        let parsed = crate::json::parse_json(&body).expect("parse membership JSON");
-        let workers = parsed
-            .as_object()
-            .and_then(|o| o.get("workers"))
-            .and_then(|v| v.as_array())
-            .expect("workers array");
-        assert_eq!(workers.len(), 2);
-        let w0 = workers[0].as_object().expect("worker 0 object");
-        let w1 = workers[1].as_object().expect("worker 1 object");
-        assert_eq!(
-            w0.get("endpoint").and_then(|v| v.as_str()),
-            Some("127.0.0.1:41001")
-        );
-        assert_eq!(
-            w0.get("tunnel_addr").and_then(|v| v.as_str()),
-            Some("10.0.0.7:45000")
-        );
-        assert_eq!(
-            w1.get("endpoint").and_then(|v| v.as_str()),
-            Some("127.0.0.1:41002")
-        );
-        assert_eq!(w1.get("tunnel_addr"), None);
-    }
-    let (status, text_body) = send_get(mem_api.local_addr(), "/v1/workers", "text/plain");
-    assert_eq!(status, 200, "membership /v1/workers text: {text_body}");
-    assert!(
-        text_body.contains("endpoint=127.0.0.1:41001 tunnel_addr=10.0.0.7:45000 arch="),
-        "expected tunnel_addr beside endpoint in text output: {text_body}"
+    let (status, body) = send_get(
+        mem_api.internal_addr(),
+        "/internal/v1/workers",
+        "application/json",
     );
-    assert!(
-        text_body.contains("endpoint=127.0.0.1:41002 arch="),
-        "empty tunnel_addr must be omitted in text output: {text_body}"
+    assert_eq!(status, 200, "membership /internal/v1/workers JSON: {body}");
+    let parsed = crate::json::parse_json(&body).expect("parse membership JSON");
+    let workers = parsed
+        .as_object()
+        .and_then(|o| o.get("workers"))
+        .and_then(|v| v.as_array())
+        .expect("workers array");
+    assert_eq!(workers.len(), 2);
+    let w0 = workers[0].as_object().expect("worker 0 object");
+    let w1 = workers[1].as_object().expect("worker 1 object");
+    assert_eq!(
+        w0.get("endpoint").and_then(|v| v.as_str()),
+        Some("127.0.0.1:41001")
     );
+    assert_eq!(
+        w0.get("tunnel_addr").and_then(|v| v.as_str()),
+        Some("10.0.0.7:45000")
+    );
+    assert_eq!(
+        w1.get("endpoint").and_then(|v| v.as_str()),
+        Some("127.0.0.1:41002")
+    );
+    assert_eq!(w1.get("tunnel_addr"), None);
     mem_api.shutdown();
 
     // 2. Backend (WorkerSummary)-backed routes (/v1/workers JSON + text, /v1/frontend/workers JSON).
@@ -542,41 +533,33 @@ fn worker_listing_routes_surface_tunnel_addr_beside_endpoint() {
     ))
     .expect("start backend api");
 
-    for path in ["/v1/workers", "/v1/frontend/workers"] {
-        let (status, body) = send_get(backend_api.local_addr(), path, "application/json");
-        assert_eq!(status, 200, "backend {path} JSON: {body}");
-        let parsed = crate::json::parse_json(&body).expect("parse backend JSON");
-        let workers = parsed
-            .as_object()
-            .and_then(|o| o.get("workers"))
-            .and_then(|v| v.as_array())
-            .expect("workers array");
-        assert_eq!(workers.len(), 2);
-        let w0 = workers[0].as_object().expect("worker 0 object");
-        let w1 = workers[1].as_object().expect("worker 1 object");
-        assert_eq!(
-            w0.get("endpoint").and_then(|v| v.as_str()),
-            Some("127.0.0.1:42001")
-        );
-        assert_eq!(
-            w0.get("tunnel_addr").and_then(|v| v.as_str()),
-            Some("[fd00::7]:45000")
-        );
-        assert_eq!(
-            w1.get("endpoint").and_then(|v| v.as_str()),
-            Some("127.0.0.1:42002")
-        );
-        assert_eq!(w1.get("tunnel_addr"), None);
-    }
-    let (status, text_body) = send_get(backend_api.local_addr(), "/v1/workers", "text/plain");
-    assert_eq!(status, 200, "backend /v1/workers text: {text_body}");
-    assert!(
-        text_body.contains("endpoint=127.0.0.1:42001 tunnel_addr=[fd00::7]:45000 arch="),
-        "expected tunnel_addr beside endpoint in backend text output: {text_body}"
+    let (status, body) = send_get(
+        backend_api.internal_addr(),
+        "/internal/v1/workers",
+        "application/json",
     );
-    assert!(
-        text_body.contains("endpoint=127.0.0.1:42002 arch="),
-        "empty tunnel_addr must be omitted in backend text output: {text_body}"
+    assert_eq!(status, 200, "backend /internal/v1/workers JSON: {body}");
+    let parsed = crate::json::parse_json(&body).expect("parse backend JSON");
+    let workers = parsed
+        .as_object()
+        .and_then(|o| o.get("workers"))
+        .and_then(|v| v.as_array())
+        .expect("workers array");
+    assert_eq!(workers.len(), 2);
+    let w0 = workers[0].as_object().expect("worker 0 object");
+    let w1 = workers[1].as_object().expect("worker 1 object");
+    assert_eq!(
+        w0.get("endpoint").and_then(|v| v.as_str()),
+        Some("127.0.0.1:42001")
     );
+    assert_eq!(
+        w0.get("tunnel_addr").and_then(|v| v.as_str()),
+        Some("[fd00::7]:45000")
+    );
+    assert_eq!(
+        w1.get("endpoint").and_then(|v| v.as_str()),
+        Some("127.0.0.1:42002")
+    );
+    assert_eq!(w1.get("tunnel_addr"), None);
     backend_api.shutdown();
 }

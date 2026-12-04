@@ -51,7 +51,7 @@ impl HttpApiClient {
     ) -> Result<Option<SandboxLocation>, ApiClientError> {
         let resp = self.request_abortable(
             "GET",
-            &format!("/v1/internal/locations/{job_id}"),
+            &format!("/internal/v1/locations/{job_id}"),
             None,
             self.config
                 .bearer_token

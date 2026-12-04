@@ -12,8 +12,10 @@
 //! 5. Kill the data service leader while a patch is in flight (10 rounds): each patch either
 //!    answers an error and is absent on both fronts after failover, or answers 200 and is present
 //!    on both.
-//! 6. Stop all three data nodes: reads on both fronts still answer with `X-Rvisor-Cache-Age-Ms`,
-//!    patches answer `503` with `Retry-After`; restart the nodes: patch succeeds and nothing is lost.
+//! 6. Stop all three data nodes: public reads on both fronts still answer from cache (without
+//!    exposing `X-Rvisor-Cache-Age-Ms`), internal `GET /internal/v1/functions` answers with
+//!    `X-Rvisor-Cache-Age-Ms`, and patches answer `503` with `Retry-After`; restart the nodes:
+//!    patch succeeds and nothing is lost.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -387,6 +389,7 @@ struct ApiFront {
     data_addrs_flag: String,
     guard: Option<ChildGuard>,
     addr: SocketAddr,
+    internal_addr: SocketAddr,
     generation: u32,
 }
 
@@ -399,6 +402,7 @@ impl ApiFront {
             data_addrs_flag,
             guard: None,
             addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            internal_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             generation: 0,
         };
         front.restart();
@@ -417,13 +421,20 @@ impl ApiFront {
         let addr_file = self
             .dir
             .join(format!("api-{}-{}.addr", self.label, self.generation));
+        let internal_addr_file = self.dir.join(format!(
+            "api-{}-{}.internal.addr",
+            self.label, self.generation
+        ));
         let stderr_path = self
             .dir
             .join(format!("api-{}-{}.stderr", self.label, self.generation));
         let _ = fs::remove_file(&addr_file);
+        let _ = fs::remove_file(&internal_addr_file);
 
         let mut cmd = Command::new(API_BIN);
         cmd.arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--internal-listen")
             .arg("127.0.0.1:0")
             .arg("--log")
             .arg(self.log_addr.to_string())
@@ -433,13 +444,18 @@ impl ApiFront {
             .arg(ADMIN_KEY)
             .arg("--addr-file")
             .arg(&addr_file)
+            .arg("--internal-addr-file")
+            .arg(&internal_addr_file)
             .arg("--ready-timeout-ms")
             .arg("500");
 
         let mut procs = [Some(ChildGuard::spawn(cmd, stderr_path))];
         let addr = wait_addr_file(&addr_file, Duration::from_secs(15), &mut procs);
+        let internal_addr =
+            wait_addr_file(&internal_addr_file, Duration::from_secs(15), &mut procs);
         self.guard = procs[0].take();
         self.addr = addr;
+        self.internal_addr = internal_addr;
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -455,6 +471,10 @@ impl ApiFront {
 
     fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    fn internal_addr(&self) -> SocketAddr {
+        self.internal_addr
     }
 }
 
@@ -555,26 +575,31 @@ fn api_call(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> H
         .unwrap_or_else(|e| panic!("HTTP {method} {path} to {addr} failed: {e}"))
 }
 
-fn scale_call(addr: SocketAddr, name: &str, revision: u64, desired: u32) -> HttpResp {
+fn scale_call(internal_addr: SocketAddr, name: &str, revision: u64, desired: u32) -> HttpResp {
     let body = format!(
-        r#"{{"tenant_id":0,"name":"{name}","revision":{revision},"desired_replicas":{desired},"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000000100}}}}"#
+        r#"{{"tenant_id":1,"name":"{name}","revision":{revision},"desired_replicas":{desired},"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000000100}}}}"#
     );
-    api_call(addr, "POST", "/v1/internal/functions/scale", Some(&body))
+    api_call(
+        internal_addr,
+        "POST",
+        "/internal/v1/functions/scale",
+        Some(&body),
+    )
 }
 
 fn try_scale_call(
-    addr: SocketAddr,
+    internal_addr: SocketAddr,
     name: &str,
     revision: u64,
     desired: u32,
 ) -> std::io::Result<HttpResp> {
     let body = format!(
-        r#"{{"tenant_id":0,"name":"{name}","revision":{revision},"desired_replicas":{desired},"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000000100}}}}"#
+        r#"{{"tenant_id":1,"name":"{name}","revision":{revision},"desired_replicas":{desired},"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000000100}}}}"#
     );
     http_request(
-        addr,
+        internal_addr,
         "POST",
-        "/v1/internal/functions/scale",
+        "/internal/v1/functions/scale",
         Some(ADMIN_KEY),
         Some(&body),
     )
@@ -909,13 +934,12 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
     // -------------------------------------------------------------------------
     // Step 1: Define a function on A; B lists it with its revisions within one poll interval.
     // -------------------------------------------------------------------------
-    let create_body = format!(
-        r#"{{"name":"echo-fn","spec_digest":"{SPEC_REV1}","queue_object_id":1001,"max_replicas":16}}"#
-    );
+    let create_body =
+        format!(r#"{{"name":"echo-fn","spec_digest":"{SPEC_REV1}","max_replicas":16}}"#);
     let r = api_call(front_a.addr(), "POST", "/v1/functions", Some(&create_body));
     assert_eq!(r.status, 201, "create failed: {}", r.body);
 
-    let patch_v2 = format!(r#"{{"spec_digest":"{SPEC_REV2}","queue_object_id":1002}}"#);
+    let patch_v2 = format!(r#"{{"spec_digest":"{SPEC_REV2}"}}"#);
     let r = api_call(
         front_a.addr(),
         "PATCH",
@@ -940,7 +964,7 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
     // Step 2: Scale through A; SIGKILL A; B sees same replicas, scales down then up;
     // zero untracked replica jobs.
     // -------------------------------------------------------------------------
-    let r = scale_call(front_a.addr(), "echo-fn", 2, 3);
+    let r = scale_call(front_a.internal_addr(), "echo-fn", 2, 3);
     assert_eq!(r.status, 200, "scale to 3 on A failed: {}", r.body);
     let initial_live = live_function_jobs_on_log(&log);
     assert_eq!(initial_live.len(), 3, "expected 3 live jobs after scale");
@@ -970,13 +994,13 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
     );
 
     // Scale down to 1 on B.
-    let r = scale_call(front_b.addr(), "echo-fn", 2, 1);
+    let r = scale_call(front_b.internal_addr(), "echo-fn", 2, 1);
     assert_eq!(r.status, 200, "scale down to 1 on B failed: {}", r.body);
     let after_down = live_function_jobs_on_log(&log);
     assert_eq!(after_down.len(), 1);
     assert!(after_down.is_subset(&initial_live));
     let raw = data
-        .read_raw_entry("0/echo-fn", Duration::from_secs(5))
+        .read_raw_entry("1/echo-fn", Duration::from_secs(5))
         .expect("entry present");
     let decoded = decode_revisions_from_raw(&raw);
     let tracked_down: BTreeSet<JobId> = decoded[&2].replicas.iter().copied().collect();
@@ -986,13 +1010,13 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
     );
 
     // Scale up to 4 on B.
-    let r = scale_call(front_b.addr(), "echo-fn", 2, 4);
+    let r = scale_call(front_b.internal_addr(), "echo-fn", 2, 4);
     assert_eq!(r.status, 200, "scale up to 4 on B failed: {}", r.body);
     let after_up = live_function_jobs_on_log(&log);
     assert_eq!(after_up.len(), 4);
     assert!(after_down.is_subset(&after_up));
     let raw = data
-        .read_raw_entry("0/echo-fn", Duration::from_secs(5))
+        .read_raw_entry("1/echo-fn", Duration::from_secs(5))
         .expect("entry present");
     let decoded = decode_revisions_from_raw(&raw);
     let tracked_up: BTreeSet<JobId> = decoded[&2].replicas.iter().copied().collect();
@@ -1015,7 +1039,7 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
                     .all(|&id| log.query_job(id).state == JobState::Running)
             },
         );
-        let r = scale_call(front_b.addr(), "echo-fn", 2, 1);
+        let r = scale_call(front_b.internal_addr(), "echo-fn", 2, 1);
         assert_eq!(
             r.status, 200,
             "kill round {kill_round}: scale down to 1 on B failed: {}",
@@ -1034,9 +1058,9 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
         );
 
         let target_up = 5 + (kill_round % 3); // 5, 6, 7, 5, 6 (within max_replicas=8)
-        let addr_a = front_a.addr();
+        let internal_addr_a = front_a.internal_addr();
         let scale_thread = thread::spawn(move || {
-            let _ = try_scale_call(addr_a, "echo-fn", 2, target_up);
+            let _ = try_scale_call(internal_addr_a, "echo-fn", 2, target_up);
         });
 
         // Short pseudo-random delay (1..=15 ms) so SIGKILL lands across steps (a)/(b)/(c).
@@ -1057,7 +1081,7 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
                 if st_resp.status != 200 {
                     return false;
                 }
-                let Some(raw) = data.read_raw_entry("0/echo-fn", Duration::from_secs(2)) else {
+                let Some(raw) = data.read_raw_entry("1/echo-fn", Duration::from_secs(2)) else {
                     return false;
                 };
                 let dec = decode_revisions_from_raw(&raw);
@@ -1090,7 +1114,7 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
                 .all(|&id| log.query_job(id).state == JobState::Running)
         },
     );
-    let r = scale_call(front_b.addr(), "echo-fn", 2, 4);
+    let r = scale_call(front_b.internal_addr(), "echo-fn", 2, 4);
     assert_eq!(r.status, 200, "restore 4 replicas on B failed: {}", r.body);
 
     // -------------------------------------------------------------------------
@@ -1153,18 +1177,18 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
             },
         );
 
-        let addr_a = front_a.addr();
-        let addr_b = front_b.addr();
+        let internal_addr_a = front_a.internal_addr();
+        let internal_addr_b = front_b.internal_addr();
         let barrier = Arc::new(Barrier::new(2));
         let b1 = Arc::clone(&barrier);
         let t_a = thread::spawn(move || {
             b1.wait();
-            scale_call(addr_a, "echo-fn", 2, count_a)
+            scale_call(internal_addr_a, "echo-fn", 2, count_a)
         });
         let b2 = Arc::clone(&barrier);
         let t_b = thread::spawn(move || {
             b2.wait();
-            scale_call(addr_b, "echo-fn", 2, count_b)
+            scale_call(internal_addr_b, "echo-fn", 2, count_b)
         });
 
         let resp_a = t_a.join().expect("thread A panicked");
@@ -1181,7 +1205,7 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
         );
 
         let raw = data
-            .read_raw_entry("0/echo-fn", Duration::from_secs(5))
+            .read_raw_entry("1/echo-fn", Duration::from_secs(5))
             .expect("entry present");
         let decoded = decode_revisions_from_raw(&raw);
         let rev2 = &decoded[&2];
@@ -1236,8 +1260,7 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
     // -------------------------------------------------------------------------
     // Step 5: Kill data service leader while a patch is in flight (10 rounds).
     // -------------------------------------------------------------------------
-    let probe_body =
-        format!(r#"{{"name":"probe-fn","spec_digest":"{SPEC_REV1}","queue_object_id":2001}}"#);
+    let probe_body = format!(r#"{{"name":"probe-fn","spec_digest":"{SPEC_REV1}"}}"#);
     let r = api_call(front_a.addr(), "POST", "/v1/functions", Some(&probe_body));
     assert_eq!(r.status, 201, "create probe-fn failed: {}", r.body);
 
@@ -1381,7 +1404,8 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
     }
 
     // -------------------------------------------------------------------------
-    // Step 6: Stop all three data nodes: reads answer from cache with cache-age
+    // Step 6: Stop all three data nodes: public reads answer from cache without
+    // exposing cache-age header, internal discovery answers with cache-age
     // header; patches answer 503 + Retry-After; restart nodes: patch succeeds and
     // nothing was lost.
     // -------------------------------------------------------------------------
@@ -1389,7 +1413,10 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
     data.stop_all();
 
     let patch_down = r#"{"buffer_replicas":777}"#;
-    for (label, addr) in [("A", front_a.addr()), ("B", front_b.addr())] {
+    for (label, addr, internal_addr) in [
+        ("A", front_a.addr(), front_a.internal_addr()),
+        ("B", front_b.addr(), front_b.internal_addr()),
+    ] {
         let p = api_call(addr, "PATCH", "/v1/functions/echo-fn", Some(patch_down));
         assert_eq!(
             p.status, 503,
@@ -1403,12 +1430,9 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
 
         let get_r = api_call(addr, "GET", "/v1/functions/echo-fn", None);
         assert_eq!(get_r.status, 200, "front {label} cached GET failed");
-        let age_hdr = get_r
-            .header(FUNCTION_CACHE_AGE_HEADER)
-            .unwrap_or_else(|| panic!("front {label} cached GET missing cache-age header"));
         assert!(
-            age_hdr.parse::<u64>().is_ok(),
-            "invalid cache-age header value: {age_hdr:?}"
+            get_r.header(FUNCTION_CACHE_AGE_HEADER).is_none(),
+            "front {label} public GET must omit cache-age header"
         );
         assert_eq!(
             find_u64_field(&get_r.body, "buffer_replicas"),
@@ -1417,11 +1441,32 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
 
         let list_r = api_call(addr, "GET", "/v1/functions", None);
         assert_eq!(list_r.status, 200);
-        assert!(list_r.header(FUNCTION_CACHE_AGE_HEADER).is_some());
+        assert!(
+            list_r.header(FUNCTION_CACHE_AGE_HEADER).is_none(),
+            "front {label} public list must omit cache-age header"
+        );
 
         let status_r = api_call(addr, "GET", "/v1/functions/echo-fn/status", None);
         assert_eq!(status_r.status, 200);
-        assert!(status_r.header(FUNCTION_CACHE_AGE_HEADER).is_some());
+        assert!(
+            status_r.header(FUNCTION_CACHE_AGE_HEADER).is_none(),
+            "front {label} public status must omit cache-age header"
+        );
+
+        let internal_r = api_call(internal_addr, "GET", "/internal/v1/functions", None);
+        assert_eq!(
+            internal_r.status, 200,
+            "front {label} cached internal list failed"
+        );
+        let age_hdr = internal_r
+            .header(FUNCTION_CACHE_AGE_HEADER)
+            .unwrap_or_else(|| {
+                panic!("front {label} cached internal list missing cache-age header")
+            });
+        assert!(
+            age_hdr.parse::<u64>().is_ok(),
+            "invalid cache-age header value: {age_hdr:?}"
+        );
     }
 
     // Restart all three data nodes and verify recovery and durability.
@@ -1439,14 +1484,19 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
         p.body
     );
 
-    for (label, addr) in [("A", front_a.addr()), ("B", front_b.addr())] {
+    for (label, addr, internal_addr) in [
+        ("A", front_a.addr(), front_a.internal_addr()),
+        ("B", front_b.addr(), front_b.internal_addr()),
+    ] {
         wait_until(
             Duration::from_secs(10),
             &format!("front {label} observes recovered patch 777 without cache-age header"),
             || {
                 let r = api_call(addr, "GET", "/v1/functions/echo-fn", None);
+                let ir = api_call(internal_addr, "GET", "/internal/v1/functions", None);
                 r.status == 200
-                    && r.header(FUNCTION_CACHE_AGE_HEADER).is_none()
+                    && ir.status == 200
+                    && ir.header(FUNCTION_CACHE_AGE_HEADER).is_none()
                     && find_u64_field(&r.body, "buffer_replicas") == Some(777)
                     && find_u64_field(&r.body, "revision") == Some(2)
                     && count_revisions_in_body(&r.body) == 2
@@ -1455,7 +1505,7 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
     }
 
     let raw_after = data
-        .read_raw_entry("0/echo-fn", Duration::from_secs(5))
+        .read_raw_entry("1/echo-fn", Duration::from_secs(5))
         .expect("echo-fn still present after full cluster restart");
     let decoded_after = decode_revisions_from_raw(&raw_after);
     let tracked_after: BTreeSet<JobId> = decoded_after[&2].replicas.iter().copied().collect();

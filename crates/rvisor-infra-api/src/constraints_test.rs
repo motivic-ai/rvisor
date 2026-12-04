@@ -39,10 +39,11 @@ fn dummy_create_request() -> JobCreateRequest {
 }
 
 #[test]
-fn absent_constraints_return_none() {
-    let parsed = parse_scheduling_constraints_str(r#"{"cpu_millis":500,"memory_mib":256}"#)
-        .expect("legacy payload");
+fn absent_constraints_return_none_and_reject_legacy_cpu_memory() {
+    let parsed = parse_scheduling_constraints_str(r#"{"image":"ubuntu"}"#).expect("empty payload");
     assert!(parsed.is_none());
+    assert!(parse_scheduling_constraints_str(r#"{"cpu_millis":500}"#).is_err());
+    assert!(parse_scheduling_constraints_str(r#"{"memory_mib":256}"#).is_err());
 }
 
 #[test]

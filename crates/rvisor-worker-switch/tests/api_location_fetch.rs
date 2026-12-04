@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Integration tests for [`ApiLocationFetch`] (`GET /v1/internal/locations/<job_id>`),
+//! Integration tests for [`ApiLocationFetch`] (`GET /internal/v1/locations/<job_id>`),
 //! including HTTP/1.1 framing, JSON validation, timeouts, prompt cancellation,
 //! [`ResolvingLocationDirectory`] caching/backoff, and end-to-end two-switch delivery.
 
@@ -194,7 +194,7 @@ fn valid_200_framing_modes_ipv4_ipv6_meshes_and_auth_headers() {
     let entry = client.fetch(job_id).unwrap().expect("200 returns Some");
     let reqs = server.join().unwrap();
 
-    assert!(reqs[0].starts_with(&format!("GET /v1/internal/locations/{job_id} HTTP/1.1\r\n")));
+    assert!(reqs[0].starts_with(&format!("GET /internal/v1/locations/{job_id} HTTP/1.1\r\n")));
     assert!(reqs[0].contains(&format!("Host: {addr}\r\n")));
     assert!(reqs[0].contains("Accept: application/json\r\n"));
     assert!(reqs[0].contains("Connection: close\r\n"));
@@ -731,8 +731,8 @@ fn end_to_end_two_switch_mesh_delivery_via_api_location_fetch() {
         .set_mesh_memberships(job_b, environment_id, MeshMemberships::from(shared_mesh))
         .unwrap();
 
-    // 2. Start mock HTTP locations server answering GET /v1/internal/locations/<job_b>.
-    let expected_path = format!("/v1/internal/locations/{job_b}");
+    // 2. Start mock HTTP locations server answering GET /internal/v1/locations/<job_b>.
+    let expected_path = format!("/internal/v1/locations/{job_b}");
     let b_tunnel_addr = switch_b.local_tunnel_addr().to_string();
     let b_worker_id = switch_b.worker_id();
     let bearer = "switch-a-location-token";
@@ -862,7 +862,7 @@ fn end_to_end_two_switch_mesh_delivery_via_api_location_fetch() {
     assert_eq!(server.count(), 1, "expected exactly 1 HTTP location lookup");
     assert!(
         server.requests()[0]
-            .starts_with(&format!("GET /v1/internal/locations/{job_b} HTTP/1.1\r\n"))
+            .starts_with(&format!("GET /internal/v1/locations/{job_b} HTTP/1.1\r\n"))
     );
     assert_eq!(switch_a.stats().location_hold_released, 1);
     assert_eq!(switch_a.stats().tunnel_tx_datagrams, 1);

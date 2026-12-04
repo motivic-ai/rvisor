@@ -3,7 +3,8 @@ use std::time::Instant;
 
 use crate::router_tokens::RouterTokenStore;
 use crate::service_auth::ServiceTokenStore;
-use crate::tenancy::{encode_hex, fill_random_bytes};
+use crate::tenancy::fill_random_bytes;
+use crate::tunnels::format_tunnel_id;
 
 const TUNNEL_LABEL_LEN: usize = 20;
 const BASE32_LOWER: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -230,7 +231,7 @@ impl IngressDirectory {
 
     /// Delete one tunnel owned by `job_id` for `port` (optionally guarded by `expected_tunnel_id`),
     /// revoking its tokens atomically under `IngressDirectory::inner -> ServiceTokenStore::inner
-    /// -> RouterTokenStore::inner`. Returns `true` iff a tunnel was removed.
+    /// -> RouterTokenStore::inner`. Returns the deleted tunnel ID bytes iff a tunnel was removed.
     pub(crate) fn delete_job_tunnel(
         &self,
         job_id: JobId,
@@ -238,28 +239,22 @@ impl IngressDirectory {
         expected_tunnel_id: Option<&str>,
         service_tokens: &ServiceTokenStore,
         router_tokens: &RouterTokenStore,
-    ) -> bool {
+    ) -> Option<[u8; 16]> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.job_tunnels.get(&job_id).and_then(|m| m.get(&port)) else {
-            return false;
-        };
+        let entry = guard.job_tunnels.get(&job_id).and_then(|m| m.get(&port))?;
         if let Some(want) = expected_tunnel_id
-            && encode_hex(&entry.tunnel_id) != want
+            && format_tunnel_id(&entry.tunnel_id) != want
         {
-            return false;
+            return None;
         }
-        let host = {
-            let Some(ports) = guard.job_tunnels.get_mut(&job_id) else {
-                return false;
-            };
-            let Some(removed_entry) = ports.remove(&port) else {
-                return false;
-            };
+        let (host, removed_tunnel_id) = {
+            let ports = guard.job_tunnels.get_mut(&job_id)?;
+            let removed_entry = ports.remove(&port)?;
             if ports.is_empty() {
                 guard.job_tunnels.remove(&job_id);
             }
             guard.total_tunnels = guard.total_tunnels.saturating_sub(1);
-            removed_entry.hostname
+            (removed_entry.hostname, removed_entry.tunnel_id)
         };
         if let Some(rec) = remove_route_locked(&mut guard, &host) {
             if let IngressTarget::ReplicaPool { service_id, .. } = &rec.target {
@@ -267,21 +262,22 @@ impl IngressDirectory {
                 router_tokens.revoke_all_for_service(rec.tenant_id, service_id);
             }
             guard.directory_version.bump(&self.version_signal);
-            return true;
+            return Some(removed_tunnel_id);
         }
-        false
+        None
     }
 
-    /// Rotate the derived token of `(job_id, port)` matching `expected_tunnel_id` from
-    /// `from_generation` to `from_generation + 1`. Idempotent when already at `from_generation + 1`.
+    /// Rotate the derived token of `(job_id, port)`, optionally guarded by `expected_tunnel_id`
+    /// and `from_generation`. When `from_generation` is `None`, rotates unconditionally from the
+    /// current generation to `cur_gen + 1`.
     ///
     /// Lock order: `IngressDirectory::inner` -> `ServiceTokenStore::inner`.
     pub(crate) fn rotate_job_tunnel(
         &self,
         job_id: JobId,
         port: u16,
-        expected_tunnel_id: &str,
-        from_generation: u64,
+        expected_tunnel_id: Option<&str>,
+        from_generation: Option<u64>,
         token_key: &ring::hmac::Key,
         service_tokens: &ServiceTokenStore,
     ) -> Result<JobTunnelRecord, JobTunnelRotateError> {
@@ -301,7 +297,9 @@ impl IngressDirectory {
         else {
             return Err(JobTunnelRotateError::NotFound);
         };
-        if encode_hex(&tunnel_id) != expected_tunnel_id {
+        if let Some(want_id) = expected_tunnel_id
+            && format_tunnel_id(&tunnel_id) != want_id
+        {
             return Err(JobTunnelRotateError::NotFound);
         }
         let Some((service_id, tenant_id, auth_mode)) =
@@ -325,26 +323,31 @@ impl IngressDirectory {
             return Err(JobTunnelRotateError::NotTokenAuth);
         }
 
-        if from_generation.checked_add(1) == Some(cur_gen) {
-            return Ok(JobTunnelRecord {
-                tunnel_id,
-                hostname,
-                service_id,
-                tenant_id,
-                port,
-                auth_mode,
-                generation: cur_gen,
-                created_at_unix_ms,
-            });
-        }
-
-        if cur_gen != from_generation {
-            return Err(JobTunnelRotateError::GenerationConflict {
-                tunnel_id,
-                current_generation: cur_gen,
-            });
-        }
-        let Some(next_gen) = from_generation.checked_add(1) else {
+        let effective_from = match from_generation {
+            Some(fg) => {
+                if fg.checked_add(1) == Some(cur_gen) {
+                    return Ok(JobTunnelRecord {
+                        tunnel_id,
+                        hostname,
+                        service_id,
+                        tenant_id,
+                        port,
+                        auth_mode,
+                        generation: cur_gen,
+                        created_at_unix_ms,
+                    });
+                }
+                if cur_gen != fg {
+                    return Err(JobTunnelRotateError::GenerationConflict {
+                        tunnel_id,
+                        current_generation: cur_gen,
+                    });
+                }
+                fg
+            }
+            None => cur_gen,
+        };
+        let Some(next_gen) = effective_from.checked_add(1) else {
             return Err(JobTunnelRotateError::GenerationConflict {
                 tunnel_id,
                 current_generation: cur_gen,

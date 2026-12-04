@@ -214,7 +214,7 @@ fn sandbox_resume_path_and_body_are_canonical() {
     let job_id = JobId::new(1, 123);
     assert_eq!(
         sandbox_resume_path(job_id),
-        format!("/v1/sandboxes/{job_id}/resume?wait=false")
+        format!("/internal/v1/sandboxes/{job_id}/resume?wait=false")
     );
     assert_eq!(build_sandbox_resume_body(), r#"{"wait":false}"#);
 }

@@ -1,3 +1,4 @@
+use rvisor_common::id::{ID_PREFIX_WS, format_opaque_id_u64, parse_opaque_id_u64};
 use rvisor_protocol::TenantId;
 
 use crate::http::{HttpRequest, HttpResponse};
@@ -9,15 +10,84 @@ use crate::tenancy::{
 };
 
 use super::ApiState;
-use super::auth::{parse_tenant_id, require_admin, require_authenticated};
+use super::auth::{parse_tenant_id, require_admin, require_authenticated, resolve_tenant_context};
 use super::create_parse::{get_non_null, parse_json_u32};
 use super::parse_helpers::{now_unix_ms, parse_json_body_object, parse_tier_quota_json};
+
+/// Parse either an opaque `ws-*` workspace ID or a positive numeric tenant ID (for internal admin).
+fn parse_workspace_or_tenant_id(raw: &str) -> Result<TenantId, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(ID_PREFIX_WS) {
+        let tid = parse_opaque_id_u64(ID_PREFIX_WS, trimmed)
+            .map_err(|err| format!("invalid workspace_id: {err}"))?;
+        if tid == 0 {
+            return Err("workspace_id must be non-zero".to_owned());
+        }
+        return Ok(tid);
+    }
+    parse_tenant_id(trimmed)
+}
+
+/// Public `GET /v1/quotas` returning the authenticated tenant's clean quota view with NO
+/// shard/placement internals (`shard_id`, `shard_count`, `home_shard`, `quota_mode`, `per_shard`,
+/// `per_shard_max_*`).
+pub(crate) fn handle_public_quotas(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+    let shard_ids = reconcile_all_shards(state);
+    let Some(snap) = state.tenants.quota_snapshot(tenant_id, &shard_ids) else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "not_found",
+            &format!(
+                "workspace {} not found",
+                format_opaque_id_u64(ID_PREFIX_WS, tenant_id)
+            ),
+        );
+    };
+    HttpResponse::json(200, "OK", &public_quota_snapshot_to_json(&snap))
+}
+
+fn public_tier_quota_usage_to_json(u: &TierQuotaUsage) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("configured".into(), tier_quota_to_json(&u.configured));
+    obj.insert("active_jobs".into(), JsonValue::from(u.total_active_jobs));
+    obj.insert(
+        "active_memory_mib".into(),
+        JsonValue::from(u.total_active_memory_mib),
+    );
+    JsonValue::Object(obj)
+}
+
+fn public_quota_snapshot_to_json(snap: &TenantQuotaSnapshot) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert(
+        "workspace_id".into(),
+        JsonValue::from(format_opaque_id_u64(ID_PREFIX_WS, snap.tenant_id)),
+    );
+    obj.insert("name".into(), JsonValue::from(snap.name.as_str()));
+    obj.insert("enabled".into(), JsonValue::from(snap.enabled));
+    obj.insert(
+        "on_demand".into(),
+        public_tier_quota_usage_to_json(&snap.on_demand),
+    );
+    obj.insert("spot".into(), public_tier_quota_usage_to_json(&snap.spot));
+    obj.insert("batch".into(), public_tier_quota_usage_to_json(&snap.batch));
+    JsonValue::Object(obj)
+}
 
 pub(crate) fn dispatch_tenants(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
 ) -> HttpResponse {
     if req.path == "/v1/tenants" {
         return match req.method.as_str() {
@@ -29,7 +99,7 @@ pub(crate) fn dispatch_tenants(
                 handle_list_tenants(auth, state)
             }
             _ => HttpResponse::method_not_allowed(
-                wants_json,
+                true,
                 "GET, HEAD, POST",
                 "supported methods: GET, POST",
             ),
@@ -37,10 +107,10 @@ pub(crate) fn dispatch_tenants(
     }
 
     let Some(rest) = req.path.strip_prefix("/v1/tenants/") else {
-        return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+        return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
     };
     if rest.is_empty() {
-        return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+        return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
     }
 
     if let Err(resp) = require_authenticated(auth, true) {
@@ -48,7 +118,7 @@ pub(crate) fn dispatch_tenants(
     }
 
     if let Some((id_str, action)) = rest.split_once('/') {
-        let tenant_id = match parse_tenant_id(id_str) {
+        let tenant_id = match parse_workspace_or_tenant_id(id_str) {
             Ok(id) => id,
             Err(msg) => {
                 return HttpResponse::error(true, 400, "Bad Request", "invalid_tenant_id", &msg);
@@ -92,7 +162,7 @@ pub(crate) fn dispatch_tenants(
         };
     }
 
-    let tenant_id = match parse_tenant_id(rest) {
+    let tenant_id = match parse_workspace_or_tenant_id(rest) {
         Ok(id) => id,
         Err(msg) => {
             return HttpResponse::error(true, 400, "Bad Request", "invalid_tenant_id", &msg);
@@ -405,6 +475,10 @@ pub(super) fn reconcile_all_shards(state: &ApiState) -> Vec<u16> {
 
 fn tenant_record_to_json_obj(t: &TenantRecord) -> JsonObject {
     let mut obj = JsonObject::new();
+    obj.insert(
+        "workspace_id".into(),
+        JsonValue::from(format_opaque_id_u64(ID_PREFIX_WS, t.tenant_id)),
+    );
     obj.insert("tenant_id".into(), JsonValue::from(t.tenant_id));
     obj.insert("name".into(), JsonValue::from(t.name.as_str()));
     obj.insert("quota_mode".into(), JsonValue::from(t.quota_mode.as_str()));
@@ -485,6 +559,10 @@ fn tier_quota_usage_to_json(u: &TierQuotaUsage) -> JsonValue {
 
 pub(super) fn quota_snapshot_to_json(snap: &TenantQuotaSnapshot) -> JsonValue {
     let mut obj = JsonObject::new();
+    obj.insert(
+        "workspace_id".into(),
+        JsonValue::from(format_opaque_id_u64(ID_PREFIX_WS, snap.tenant_id)),
+    );
     obj.insert("tenant_id".into(), JsonValue::from(snap.tenant_id));
     obj.insert("name".into(), JsonValue::from(snap.name.as_str()));
     obj.insert(

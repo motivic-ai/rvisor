@@ -39,12 +39,14 @@ fn map_log_create_error_classifies_storage_failures_as_5xx_not_4xx() {
     let io_not_found =
         map_log_create_error("io error: No such file or directory (not found)", true);
     assert_eq!(io_not_found.status, 503);
-    assert!(String::from_utf8_lossy(&io_not_found.body).contains(r#""error":"log_io_error""#));
+    assert!(
+        String::from_utf8_lossy(&io_not_found.body).contains(r#""error":"service_unavailable""#)
+    );
 
     let corruption =
         map_log_create_error("log corruption: snapshot file not found or bad CRC", true);
     assert_eq!(corruption.status, 500);
-    assert!(String::from_utf8_lossy(&corruption.body).contains(r#""error":"log_internal_error""#));
+    assert!(String::from_utf8_lossy(&corruption.body).contains(r#""error":"internal_error""#));
 
     let overflow = map_log_create_error("counter overflow: job_sequence", true);
     assert_eq!(overflow.status, 500);
@@ -57,7 +59,9 @@ fn map_log_create_error_classifies_storage_failures_as_5xx_not_4xx() {
 
     let not_leader = map_log_create_error("not leader: leader=127.0.0.1:9001", true);
     assert_eq!(not_leader.status, 503);
-    assert!(String::from_utf8_lossy(&not_leader.body).contains(r#""error":"leader_unavailable""#));
+    let not_leader_body = String::from_utf8_lossy(&not_leader.body);
+    assert!(not_leader_body.contains(r#""error":"service_unavailable""#));
+    assert!(!not_leader_body.contains("127.0.0.1:9001"));
 
     let election_in_progress = map_log_create_error("no leader elected yet", true);
     assert_eq!(election_in_progress.status, 503);
@@ -158,7 +162,7 @@ fn parse_create_request_validates_explicit_job_kind() {
         .expect("sandbox kind should succeed");
     assert_eq!(explicit.kind, JobKind::Sandbox);
 
-    // `"image-build"` and `"image_build"` return `UnsupportedJobKind` (501).
+    // `"image-build"` and `"image_build"` return `UnsupportedJobKind` (501) without leaking `JobKind::*`.
     for raw in [
         r#"{"kind":"image-build"}"#,
         r#"{"kind":"image_build"}"#,
@@ -167,26 +171,25 @@ fn parse_create_request_validates_explicit_job_kind() {
         match parse_create_request(&make_json_req(raw)) {
             Err(CreateParseError::UnsupportedJobKind(msg)) => {
                 assert!(
-                    msg.contains("JobKind::ImageBuild"),
-                    "expected JobKind::ImageBuild in `{msg}`"
+                    !msg.contains("JobKind::"),
+                    "should not leak Rust enum variant in `{msg}`"
+                );
+                assert!(
+                    msg.contains("is not supported on this endpoint"),
+                    "unexpected message `{msg}`"
                 );
             }
             Ok(_) => panic!("expected UnsupportedJobKind for {raw}"),
-            Err(CreateParseError::InvalidRequest(m))
-            | Err(CreateParseError::InvalidJobKind(m))
-            | Err(CreateParseError::UnsupportedRuntime(m)) => {
+            Err(CreateParseError::InvalidRequest(m)) | Err(CreateParseError::InvalidJobKind(m)) => {
                 panic!("expected UnsupportedJobKind for {raw}, got {m}");
             }
         }
     }
 
-    for (raw, name) in [
-        (r#"{"kind":"function"}"#, "JobKind::Function"),
-        (r#"{"kind":"Workflow"}"#, "JobKind::Workflow"),
-    ] {
+    for raw in [r#"{"kind":"function"}"#, r#"{"kind":"Workflow"}"#] {
         match parse_create_request(&make_json_req(raw)) {
             Err(CreateParseError::UnsupportedJobKind(msg)) => {
-                assert!(msg.contains(name), "expected {name} in `{msg}`");
+                assert!(!msg.contains("JobKind::"), "leaked enum in `{msg}`");
             }
             _ => panic!("expected UnsupportedJobKind for {raw}"),
         }
@@ -211,8 +214,7 @@ fn parse_create_request_validates_explicit_job_kind() {
             Err(CreateParseError::InvalidJobKind(_)) => {}
             Ok(_) => panic!("expected InvalidJobKind for {raw}"),
             Err(CreateParseError::InvalidRequest(m))
-            | Err(CreateParseError::UnsupportedJobKind(m))
-            | Err(CreateParseError::UnsupportedRuntime(m)) => {
+            | Err(CreateParseError::UnsupportedJobKind(m)) => {
                 panic!("expected InvalidJobKind for {raw}, got {m}");
             }
         }
@@ -279,7 +281,7 @@ fn resume_target_apply_preserves_environment_and_mesh_ids() {
 #[test]
 fn gpu_snapshot_and_resume_wait_timeouts_scale_while_cpu_defaults_stay_unchanged() {
     let mut cpu_req = JobCreateRequest {
-        record_version: RECORD_VERSION,
+        record_version: rvisor_protocol::RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,
         runtime: JobRuntime::Rvisor,
@@ -334,4 +336,65 @@ fn gpu_snapshot_and_resume_wait_timeouts_scale_while_cpu_defaults_stay_unchanged
     );
     // An explicit server override (e.g. test config) is respected.
     assert_eq!(default_wait_ready_timeout_ms(500, 1, true), 500);
+}
+
+#[test]
+fn parse_create_request_rejects_removed_and_unknown_fields_and_accepts_command() {
+    let make_req = |body: &str, query: Option<&str>| HttpRequest {
+        method: "POST".into(),
+        path: "/v1/sandboxes".into(),
+        query: query.map(str::to_owned),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: body.as_bytes().to_vec(),
+        keep_alive: false,
+    };
+
+    let ok = parse_create_request(&make_req(r#"{"command":["/bin/echo","hi"]}"#, None))
+        .ok()
+        .expect("command should parse");
+    assert!(ok.inline_given);
+    assert_eq!(ok.inline.argv, vec!["/bin/echo", "hi"]);
+
+    for rejected in [
+        r#"{"mode":"clone"}"#,
+        r#"{"mode":"resume"}"#,
+        r#"{"job_id":"job-0000000000000001"}"#,
+        r#"{"manifest_digest":"0000000000000000000000000000000000000000000000000000000000000001"}"#,
+        r#"{"image_digest":"sha256:abc"}"#,
+        r#"{"max_pids":64}"#,
+        r#"{"max_open_fds":128}"#,
+        r#"{"shape_class":1}"#,
+        r#"{"policy_id":2}"#,
+        r#"{"argv":["/bin/true"]}"#,
+        r#"{"unknown_field":true}"#,
+    ] {
+        assert!(
+            matches!(
+                parse_create_request(&make_req(rejected, None)),
+                Err(CreateParseError::InvalidRequest(_))
+            ),
+            "expected InvalidRequest for {rejected}"
+        );
+    }
+
+    assert!(matches!(
+        parse_create_request(&make_req("{}", Some("stream_shell=true"))),
+        Err(CreateParseError::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn snapshot_id_map_roundtrips_deterministic_opaque_ids() {
+    let map = SnapshotIdMap::new();
+    let digest = [0x42u8; 32];
+    let id = map.register(7, digest);
+    assert_eq!(id, format_snapshot_id(&digest));
+    assert!(
+        rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_SNAP, &id).is_ok(),
+        "expected canonical snap-* id, got {id}"
+    );
+    assert_eq!(map.resolve(7, &id), Some(digest));
+    assert_eq!(map.resolve(8, &id), None);
+    map.remove(7, &id);
+    assert_eq!(map.resolve(7, &id), None);
 }

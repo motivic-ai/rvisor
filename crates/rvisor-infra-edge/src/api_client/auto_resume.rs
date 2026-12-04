@@ -6,20 +6,20 @@ use super::http::HttpResponse;
 use super::parsers::{api_error, optional_directory_stamp, parse_error_envelope};
 use super::types::ApiClientError;
 
-/// Build the non-blocking control-plane path for transparently waking a paused sandbox
+/// Build the non-blocking internal control-plane path for transparently waking a paused sandbox
 /// behind an `auto_resume` job tunnel.
 pub fn sandbox_resume_path(job_id: JobId) -> String {
-    format!("/v1/sandboxes/{job_id}/resume?wait=false")
+    format!("/internal/v1/sandboxes/{job_id}/resume?wait=false")
 }
 
-/// Build the canonical JSON request body for `POST /v1/sandboxes/<job_id>/resume?wait=false`.
+/// Build the canonical JSON request body for `POST /internal/v1/sandboxes/<job_id>/resume?wait=false`.
 pub(crate) fn build_sandbox_resume_body() -> String {
     let mut obj = json::Map::new();
     obj.insert("wait".to_owned(), json::Value::Bool(false));
     json::to_string(&json::Value::Object(obj))
 }
 
-/// Parse the HTTP response from `POST /v1/sandboxes/<job_id>/resume?wait=false`.
+/// Parse the HTTP response from `POST /internal/v1/sandboxes/<job_id>/resume?wait=false`.
 ///
 /// - `200 | 201 | 202`: observes any optional `(directory_epoch, directory_version)` stamp in the
 ///   JSON body and returns `Ok(())`.

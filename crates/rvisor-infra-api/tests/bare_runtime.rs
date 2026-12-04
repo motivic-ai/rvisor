@@ -23,12 +23,13 @@ fn post(addr: SocketAddr, auth: Option<&str>, content_type: &str, body: &str) ->
     send(addr, "POST", "/v1/sandboxes", auth, content_type, body)
 }
 
-fn send(
+fn send_with_headers(
     addr: SocketAddr,
     method: &str,
     path: &str,
     auth: Option<&str>,
     content_type: &str,
+    extra_headers: &[(&str, &str)],
     body: &str,
 ) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to API");
@@ -36,8 +37,12 @@ fn send(
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let auth = auth.map_or(String::new(), |a| format!("Authorization: Bearer {a}\r\n"));
+    let mut extra = String::new();
+    for &(k, v) in extra_headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: {content_type}\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}{extra}Content-Type: {content_type}\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -52,8 +57,36 @@ fn send(
     (status, body)
 }
 
+fn send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    content_type: &str,
+    body: &str,
+) -> (u16, String) {
+    send_with_headers(addr, method, path, auth, content_type, &[], body)
+}
+
 fn post_json(addr: SocketAddr, auth: Option<&str>, body: &str) -> (u16, String) {
     post(addr, auth, "application/json", body)
+}
+
+fn post_json_idem(
+    addr: SocketAddr,
+    auth: Option<&str>,
+    idem_key: &str,
+    body: &str,
+) -> (u16, String) {
+    send_with_headers(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        auth,
+        "application/json",
+        &[("Idempotency-Key", idem_key)],
+        body,
+    )
 }
 
 fn job_id_of(body: &str) -> JobId {
@@ -91,18 +124,19 @@ fn bare_runtime_is_refused_for_tenant_keys_and_accepted_for_the_admin_key() {
     let (api, tenant_key) = start(&log, true);
     let addr = api.local_addr();
     let tenant = tenant_key.as_deref();
-    let bare = format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","memory_mib":64}}"#);
+    let bare = format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","ram_mib":256}}"#);
 
     let (status, body) = post_json(addr, tenant, &bare);
     assert_eq!(status, 403, "body={body}");
     assert!(body.contains("forbidden_runtime"), "body={body}");
+    // Public /v1/sandboxes is JSON-only; text/plain key=value payloads are rejected with 400.
     let (status, body) = post(
         addr,
         tenant,
         "text/plain",
         &format!("runtime=bare\nspec_digest={SPEC}\n"),
     );
-    assert_eq!(status, 403, "key=value form, body={body}");
+    assert_eq!(status, 400, "key=value form must be 400, body={body}");
     let (status, body) = post_json(
         addr,
         tenant,
@@ -111,7 +145,7 @@ fn bare_runtime_is_refused_for_tenant_keys_and_accepted_for_the_admin_key() {
     assert_eq!(status, 403, "explicit own tenant_id, body={body}");
 
     // The tenant still creates ordinary sandboxes, recorded with the `rvisor` runtime.
-    let (status, body) = post_json(addr, tenant, r#"{"runtime":"rvisor","memory_mib":64}"#);
+    let (status, body) = post_json(addr, tenant, r#"{"runtime":"rvisor","ram_mib":256}"#);
     assert_eq!(status, 201, "body={body}");
     let rvisor_job = job_id_of(&body);
     let rec = log.query_job(rvisor_job).create_request.unwrap();
@@ -201,8 +235,7 @@ fn get_and_list_sandboxes_expose_runtime_field() {
     let admin = Some("fleet-admin");
     let tenant = tenant_key.as_deref();
 
-    let (status, rvisor_create) =
-        post_json(addr, tenant, r#"{"runtime":"rvisor","memory_mib":64}"#);
+    let (status, rvisor_create) = post_json(addr, tenant, r#"{"runtime":"rvisor","ram_mib":256}"#);
     assert_eq!(status, 201, "body={rvisor_create}");
     assert!(
         rvisor_create.contains(r#""runtime":"rvisor""#),
@@ -213,7 +246,7 @@ fn get_and_list_sandboxes_expose_runtime_field() {
     let (status, bare_create) = post_json(
         addr,
         admin,
-        &format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","memory_mib":64}}"#),
+        &format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}","ram_mib":256}}"#),
     );
     assert_eq!(status, 201, "body={bare_create}");
     assert!(
@@ -312,8 +345,9 @@ fn vivid_tenant_create_retry_read_and_authentication() {
     let (api, tenant_key) = start(&log, true);
     let tenant = tenant_key.as_deref();
     let addr = api.local_addr();
-    let payload = r#"{"runtime":"vivid","tier":"spot","memory_mib":384,"request_id":"0102030405060708090a0b0c0d0e0f10"}"#;
-    let (status, body) = post_json(addr, tenant, payload);
+    let payload = r#"{"runtime":"vivid","tier":"spot","ram_mib":384}"#;
+    let idem_1 = "0102030405060708090a0b0c0d0e0f10";
+    let (status, body) = post_json_idem(addr, tenant, idem_1, payload);
     assert_eq!(status, 201, "{body}");
     let id = job_id_of(&body);
     let rec = log.query_job(id).create_request.unwrap();
@@ -325,7 +359,7 @@ fn vivid_tenant_create_retry_read_and_authentication() {
     assert_eq!(rec.tenant_id, 1);
     assert_eq!(rec.memory_mib, 384);
     assert_eq!(rec.flags.tier().unwrap(), rvisor_protocol::JobTier::Spot);
-    let (status, retry) = post_json(addr, tenant, payload);
+    let (status, retry) = post_json_idem(addr, tenant, idem_1, payload);
     assert_eq!(status, 200, "{retry}");
     assert_eq!(job_id_of(&retry), id);
     for path in [format!("/v1/sandboxes/{id}"), "/v1/sandboxes".into()] {
@@ -335,32 +369,31 @@ fn vivid_tenant_create_retry_read_and_authentication() {
         assert!(body.contains(&id.to_string()), "{body}");
     }
     let rvisor = payload.replace("vivid", "rvisor");
-    let (status, body) = post_json(addr, tenant, &rvisor);
+    let (status, body) = post_json_idem(addr, tenant, idem_1, &rvisor);
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("request_id_conflict"), "{body}");
     assert_eq!(log.query_job(id).create_request, Some(rec));
 
-    let rvisor = rvisor.replace("01020304", "02020304");
-    let (status, body) = post_json(addr, tenant, &rvisor);
+    let idem_2 = "0202030405060708090a0b0c0d0e0f10";
+    let (status, body) = post_json_idem(addr, tenant, idem_2, &rvisor);
     assert_eq!(status, 201, "{body}");
     let other_id = job_id_of(&body);
     let other = log.query_job(other_id).create_request.unwrap();
     assert_eq!(other.runtime, JobRuntime::Rvisor);
-    let (status, body) = post_json(addr, tenant, &rvisor.replace("rvisor", "vivid"));
+    let (status, body) = post_json_idem(addr, tenant, idem_2, payload);
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("request_id_conflict"), "{body}");
     assert_eq!(log.query_job(other_id).create_request, Some(other));
     assert_eq!(log.list_jobs().len(), 2);
     for (first, second, id_byte) in [("bare", "rvisor", "b1"), ("rvisor", "bare", "b2")] {
-        let create = |runtime| {
-            post_json(
-                addr,
-                Some("fleet-admin"),
-                &format!(
-                    r#"{{"runtime":"{runtime}","request_id":"{}","spec_digest":"{SPEC}"}}"#,
-                    id_byte.repeat(16)
-                ),
-            )
+        let key = id_byte.repeat(16);
+        let create = |runtime: &str| {
+            let body = if runtime == "bare" {
+                format!(r#"{{"runtime":"bare","spec_digest":"{SPEC}"}}"#)
+            } else {
+                r#"{"runtime":"rvisor","tenant_id":0}"#.to_owned()
+            };
+            post_json_idem(addr, Some("fleet-admin"), &key, &body)
         };
         let (status, body) = create(first);
         assert_eq!(status, 201, "{first}: {body}");
@@ -398,59 +431,39 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
     let (api, key) = start(&log, true);
     let addr = api.local_addr();
     let mut null_fields = String::from(r#"{"runtime":"vivid""#);
-    let mut refuse = |field: &str, value: &str, message: &str| {
+    let mut refuse_schema_field = |field: &str, value: &str, message: &str| {
         null_fields.push_str(&format!(r#","{field}":null"#));
-        for (ct, payload) in [
-            (
-                "application/json",
-                format!(r#"{{"runtime":"vivid","{field}":{value}}}"#),
-            ),
-            (
-                "text/plain",
-                format!("runtime=vivid\n{field}={}\n", value.trim_matches('"')),
-            ),
-        ] {
-            let (status, body) = post(addr, key.as_deref(), ct, &payload);
-            assert_eq!(status, 400, "{payload}: {body}");
-            assert!(
-                body.contains("invalid_request") && body.contains(message),
-                "{payload}: {body}"
-            );
-        }
+        let payload = format!(r#"{{"runtime":"vivid","{field}":{value}}}"#);
+        let (status, body) = post_json(addr, key.as_deref(), &payload);
+        assert_eq!(status, 400, "{payload}: {body}");
+        assert!(
+            body.contains("invalid_request") && body.contains(message),
+            "{payload}: {body}"
+        );
     };
-    for (fields, value, message) in [
-        (
-            "port ports exposed_ports encrypted_ports unencrypted_ports h2_ports tunnel tunnels ingress ingress_routes alias name hostname",
-            "[8080]",
-            "runtime `vivid` does not support ports, tunnels, ingress routes or network aliases",
-        ),
-        (
-            "network_policy net_policy egress_policy network_id policy_id egress_kbps",
-            "7",
-            "runtime `vivid` does not support network or egress policy",
-        ),
-        (
-            "mesh meshes mesh_ids mesh_memberships",
-            "[1]",
-            "runtime `vivid` does not support mesh memberships",
-        ),
-        (
-            "gpu gpus",
-            r#"{"kind":"h100","count":1}"#,
-            "runtime `vivid` does not support gpu requests",
-        ),
-        (
-            "volumes volume_mounts",
-            r#"["data"]"#,
-            "runtime `vivid` does not support volumes",
-        ),
-    ] {
-        for field in fields.split_whitespace() {
-            refuse(field, value, message);
-        }
-    }
+    let refuse_unknown_field = |field: &str, value: &str| {
+        let payload = format!(r#"{{"runtime":"vivid","{field}":{value}}}"#);
+        let (status, body) = post_json(addr, key.as_deref(), &payload);
+        assert_eq!(status, 400, "{payload}: {body}");
+        assert!(
+            body.contains("invalid_request")
+                && body.contains(&format!("unknown or unsupported create field `{field}`")),
+            "{payload}: {body}"
+        );
+    };
+
+    // Allowed create schema fields that vivid specifically refuses when non-null:
+    refuse_schema_field(
+        "egress_kbps",
+        "7",
+        "runtime `vivid` does not support network or egress policy",
+    );
+    refuse_schema_field(
+        "gpu",
+        r#"{"kind":"h100","count":1}"#,
+        "runtime `vivid` does not support gpu requests",
+    );
     for (field, value) in [
-        ("unknown_field", "0"),
         ("arch", r#""aarch64""#),
         ("os", r#""linux""#),
         ("cpu_caps", "[]"),
@@ -460,27 +473,15 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
         ("disk_mib", "20480"),
         ("vcpus_limit", "2"),
         ("ram_mib_limit", "768"),
-        ("max_pids", "32"),
-        ("max_open_fds", "64"),
-        ("constraints", r#"{"gpu":{}}"#),
-        ("options", r#"{"volume_mounts":[]}"#),
     ] {
-        refuse(
+        refuse_schema_field(
             field,
             value,
             &format!("runtime `vivid` does not take `{field}`"),
         );
     }
-    let digest = format!(r#""{SPEC}""#);
-    for (field, value) in [
-        ("spec", digest.as_str()),
-        ("spec_digest", &digest),
-        ("image_digest", &digest),
-        ("argv", "[]"),
-        ("env", "{}"),
-        ("tty", "false"),
-    ] {
-        refuse(
+    for (field, value) in [("command", "[]"), ("env", "{}"), ("tty", "false")] {
+        refuse_schema_field(
             field,
             value,
             &format!(
@@ -488,79 +489,72 @@ fn vivid_create_refuses_unsupported_features_in_json_and_text() {
             ),
         );
     }
-    for (field, canonical) in [
-        ("manifest", "manifest_digest"),
-        ("snapshot_digest", "manifest_digest"),
-        ("preemption", "preemption_outcome"),
-    ] {
-        refuse(
-            field,
-            r#""""#,
-            &format!("runtime `vivid` does not take `{field}`; use `{canonical}`"),
-        );
-    }
-    let zero = "00".repeat(32);
-    for (ct, payload) in [
+
+    // Unknown, removed, or unsupported create fields are strictly rejected with 400:
+    for (fields, value) in [
         (
-            "application/json",
-            format!(
-                r#"{{"runtime":"vivid","manifest_digest":"{zero}","snapshot_digest":"{SPEC}"}}"#
-            ),
+            "port ports exposed_ports encrypted_ports unencrypted_ports h2_ports tunnel tunnels ingress ingress_routes alias name hostname",
+            "[8080]",
         ),
         (
-            "text/plain",
-            format!("runtime=vivid\nmanifest_digest={zero}\nsnapshot_digest={SPEC}"),
+            "network_policy net_policy egress_policy network_id policy_id",
+            "7",
         ),
+        ("mesh meshes mesh_ids mesh_memberships", "[1]"),
+        ("gpus", r#"{"kind":"h100","count":1}"#),
+        ("volumes volume_mounts", r#"["data"]"#),
     ] {
-        let (status, body) = post(addr, key.as_deref(), ct, &payload);
-        assert_eq!(status, 400, "{payload}: {body}");
-        assert!(
-            body.contains("invalid_request")
-                && body.contains("does not take `snapshot_digest`; use `manifest_digest`"),
-            "{body}"
-        );
+        for field in fields.split_whitespace() {
+            refuse_unknown_field(field, value);
+        }
     }
-    for value in ["", "null"] {
-        let (status, body) = post(
-            addr,
-            key.as_deref(),
-            "text/plain",
-            &format!("runtime=vivid\noptions={value}"),
-        );
-        assert_eq!(status, 400, "{body}");
-        assert!(
-            body.contains("invalid_request") && body.contains("does not take `options`"),
-            "{body}"
-        );
+    let digest = format!(r#""{SPEC}""#);
+    for (field, value) in [
+        ("unknown_field", "0"),
+        ("max_pids", "32"),
+        ("max_open_fds", "64"),
+        ("constraints", r#"{"gpu":{}}"#),
+        ("options", r#"{"volume_mounts":[]}"#),
+        ("spec", digest.as_str()),
+        ("spec_digest", &digest),
+        ("image_digest", &digest),
+        ("argv", "[]"),
+        ("manifest", r#""""#),
+        ("snapshot_digest", r#""""#),
+        ("manifest_digest", &digest),
+        ("preemption", r#""""#),
+        ("request_id", r#""0102030405060708090a0b0c0d0e0f10""#),
+        ("shape_class", "3"),
+    ] {
+        refuse_unknown_field(field, value);
     }
-    for (ct, payload, message) in [
+
+    // Legacy text/plain key=value payloads are rejected on JSON-only public /v1/sandboxes:
+    for text_payload in [
+        "runtime=vivid\noptions=\n",
+        "runtime=vivid\nmemory_mib=64\n",
+    ] {
+        let (status, body) = post(addr, key.as_deref(), "text/plain", text_payload);
+        assert_eq!(status, 400, "{text_payload}: {body}");
+        assert!(body.contains("invalid_request"), "{body}");
+    }
+
+    // Duplicate JSON keys are rejected:
+    for (payload, message) in [
         (
-            "application/json",
             r#"{"runtime":"vivid","spec_digest":"unavailable","spec_digest":null}"#,
             "duplicate key `spec_digest` in JSON object at byte 47",
         ),
         (
-            "text/plain",
-            "runtime=vivid\nvcpus={\"requested\":2,\"limit\":4}\nvcpus=1",
-            "duplicate key `vcpus` in key=value payload",
-        ),
-        (
-            "application/json",
             r#"{"runtime":"vivid","vcpus":{"requested":2,"requested":1}}"#,
             "duplicate key `requested` in JSON object at byte 42",
         ),
         (
-            "application/json",
-            r#"{"runtime":"rvisor","memory_mib":64,"memory_mib":128}"#,
-            "duplicate key `memory_mib` in JSON object at byte 36",
-        ),
-        (
-            "text/plain",
-            "runtime=rvisor\nmemory_mib=64\nmemory_mib=128",
-            "duplicate key `memory_mib` in key=value payload",
+            r#"{"runtime":"rvisor","ram_mib":256,"ram_mib":512}"#,
+            "duplicate key `ram_mib` in JSON object at byte 34",
         ),
     ] {
-        let (status, body) = post(addr, key.as_deref(), ct, payload);
+        let (status, body) = post_json(addr, key.as_deref(), payload);
         assert_eq!(status, 400, "{payload}: {body}");
         assert!(
             body.contains("invalid_request") && body.contains(message),
@@ -584,33 +578,31 @@ fn vivid_create_modes_outcomes_and_tiers() {
             &format!(r#"{{"runtime":"vivid",{fields}}}"#),
         )
     };
-    for (ct, payload, path, field) in [
+    for (payload, path, field) in [
         (
-            "application/json",
             r#"{"runtime":"vivid","wait_ready":false,"wait":true}"#,
             "/v1/sandboxes",
-            "wait",
+            "wait_ready",
         ),
         (
-            "text/plain",
-            "runtime=vivid\nwait_ready=false\nwait=1",
-            "/v1/sandboxes",
-            "wait",
-        ),
-        (
-            "application/json",
             r#"{"runtime":"vivid","wait":true}"#,
             "/v1/sandboxes?wait=0",
             "wait",
         ),
         (
-            "text/plain",
-            "runtime=vivid\nwait_timeout_ms=37",
+            r#"{"runtime":"vivid","wait_timeout_ms":37}"#,
             "/v1/sandboxes?wait_timeout_ms=41",
             "wait_timeout_ms",
         ),
     ] {
-        let (status, body) = send(api.local_addr(), "POST", path, key.as_deref(), ct, payload);
+        let (status, body) = send(
+            api.local_addr(),
+            "POST",
+            path,
+            key.as_deref(),
+            "application/json",
+            payload,
+        );
         assert_eq!(status, 400, "{payload}: {body}");
         assert!(
             body.contains("invalid_request") && body.contains(&format!("`{field}`")),
@@ -634,7 +626,11 @@ fn vivid_create_modes_outcomes_and_tiers() {
         ),
         (
             "stream_shell=1&stream_shell=0",
-            "runtime `vivid` takes the query parameter `stream_shell` once",
+            "`stream_shell` is not supported on POST /v1/sandboxes",
+        ),
+        (
+            "stream_shell=0",
+            "`stream_shell` is not supported on POST /v1/sandboxes",
         ),
         (
             "wait=1&wait=1",
@@ -653,10 +649,9 @@ fn vivid_create_modes_outcomes_and_tiers() {
         );
     }
     assert!(log.list_jobs().is_empty());
-    for (query, runtime) in [("stream_shell=0", "vivid"), ("arch=aarch64", "rvisor")] {
-        let (status, body) = query_create(query, runtime);
-        assert_eq!(status, 201, "{query}: {body}");
-    }
+    let (status, body) = query_create("arch=aarch64", "rvisor");
+    assert_eq!(status, 201, "arch=aarch64: {body}");
+
     for fields in [
         format!(r#""manifest_digest":"{SPEC}""#),
         format!(r#""mode":"clone","manifest_digest":"{SPEC}""#),
@@ -665,10 +660,7 @@ fn vivid_create_modes_outcomes_and_tiers() {
     ] {
         let (status, body) = create(&fields);
         assert_eq!(status, 400, "{fields}: {body}");
-        assert!(
-            body.contains("vivid") && body.contains("cannot be checkpointed yet"),
-            "{body}"
-        );
+        assert!(body.contains("invalid_request"), "{body}");
     }
     for outcome in ["move", "stop"] {
         let (status, body) = create(&format!(r#""preemption_outcome":"{outcome}""#));
@@ -680,6 +672,23 @@ fn vivid_create_modes_outcomes_and_tiers() {
     assert!(body.contains("batch"), "{body}");
     let (status, body) = create(r#""preemption_outcome":"terminate""#);
     assert_eq!(status, 201, "{body}");
+    let vivid_id = job_id_of(&body);
+
+    // Explicit resume on a vivid sandbox is rejected with 400.
+    let (status, body) = send(
+        api.local_addr(),
+        "POST",
+        &format!("/v1/sandboxes/{vivid_id}/resume"),
+        key.as_deref(),
+        "application/json",
+        "{}",
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("vivid") && body.contains("cannot be checkpointed yet"),
+        "{body}"
+    );
+
     let api = ApiServer::start(
         ApiConfig::new(
             "127.0.0.1:0".parse().unwrap(),
@@ -707,21 +716,18 @@ fn vivid_create_modes_outcomes_and_tiers() {
     };
     let before = now();
     let deadline = before + 300_000;
-    let (status, body) = post_json(
+    let (status, body) = post_json_idem(
         api.local_addr(),
         None,
+        "vivid-batch-idem-key",
         &format!(
             r#"{{
-        "runtime":"vivid", "kind":"sandbox", "request_id":"{request_id}", "tenant_id":17,
-        "mode":"create", "job_id":"{zero_job}", "manifest_digest":"{zero_digest}",
+        "runtime":"vivid", "kind":"sandbox", "tenant_id":17,
         "tier":"batch", "within_ms":60000, "deadline_unix_ms":{deadline}, "preemption_outcome":"terminate",
-        "cpu_millis":1750, "memory_mib":768, "shape_class":3,
-        "wait_ready":false, "wait":false, "wait_timeout_ms":37,
-        "sensitive":true, "policy_id":0, "egress_kbps":0
+        "vcpus":1.75, "ram_mib":768,
+        "wait":false, "wait_timeout_ms":37,
+        "sensitive":true, "egress_kbps":0
     }}"#,
-            request_id = "12".repeat(16),
-            zero_job = JobId::ZERO,
-            zero_digest = "00".repeat(32)
         ),
     );
     assert_eq!(status, 201, "{body}");
@@ -729,7 +735,7 @@ fn vivid_create_modes_outcomes_and_tiers() {
     assert_eq!(record.runtime, JobRuntime::Vivid);
     assert_eq!(record.kind, JobKind::Sandbox);
     assert_eq!(record.tenant_id, 17);
-    assert_eq!(record.request_id, [0x12; 16]);
+    assert_ne!(record.request_id, [0; 16]);
     assert_eq!(record.job_id, JobId::ZERO);
     assert_eq!(record.manifest_digest, [0; 32]);
     assert_eq!(record.spec_digest, [0; 32]);
@@ -743,7 +749,7 @@ fn vivid_create_modes_outcomes_and_tiers() {
     assert_eq!(record.deadline_unix_ms, deadline);
     assert_eq!(record.cpu_millis, 1750);
     assert_eq!(record.memory_mib, 768);
-    assert_eq!(record.shape_class, 3);
+    assert_eq!(record.shape_class, 0);
     assert!(record.flags.is_sensitive());
     assert_eq!(record.policy_id, 0);
 }
@@ -767,7 +773,7 @@ fn vivid_only_runs_sandboxes() {
     for (path, payload) in [
         (
             "/v1/functions",
-            r#"{"name":"f","image":"img","queue_object_id":1,"runtime":"vivid"}"#,
+            r#"{"name":"f","image":"img","runtime":"vivid"}"#,
         ),
         ("/v1/workflows", r#"{"name":"w","runtime":"vivid"}"#),
     ] {
@@ -932,9 +938,9 @@ fn vivid_image_admission_composes_spec_and_enforces_dedup_and_store_presence() {
     let addr = api.local_addr();
 
     // JSON create with named image composes and stores ColdBootSpec.
-    let req_img =
-        r#"{"runtime":"vivid","image":"img-a","request_id":"aa0102030405060708090a0b0c0d0e0f"}"#;
-    let (status, body) = post_json(addr, Some(&tenant_key), req_img);
+    let idem_a = "aa0102030405060708090a0b0c0d0e0f";
+    let req_img = r#"{"runtime":"vivid","image":"img-a"}"#;
+    let (status, body) = post_json_idem(addr, Some(&tenant_key), idem_a, req_img);
     assert_eq!(status, 201, "{body}");
     let id_json = job_id_of(&body);
     let rec = log.query_job(id_json).create_request.unwrap();
@@ -946,31 +952,30 @@ fn vivid_image_admission_composes_spec_and_enforces_dedup_and_store_presence() {
     );
 
     // Idempotent retry with the same image succeeds (200) and returns the same job.
-    let (status, body) = post_json(addr, Some(&tenant_key), req_img);
+    let (status, body) = post_json_idem(addr, Some(&tenant_key), idem_a, req_img);
     assert_eq!(status, 200, "{body}");
     assert_eq!(job_id_of(&body), id_json);
 
     // Retry with a different image or with zero-spec conflicts (409).
-    let (status, body) = post_json(
+    let (status, body) = post_json_idem(
         addr,
         Some(&tenant_key),
-        r#"{"runtime":"vivid","image":"img-b","request_id":"aa0102030405060708090a0b0c0d0e0f"}"#,
+        idem_a,
+        r#"{"runtime":"vivid","image":"img-b"}"#,
     );
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("request_id_conflict"), "{body}");
-    let (status, body) = post_json(
-        addr,
-        Some(&tenant_key),
-        r#"{"runtime":"vivid","request_id":"aa0102030405060708090a0b0c0d0e0f"}"#,
-    );
+    let (status, body) = post_json_idem(addr, Some(&tenant_key), idem_a, r#"{"runtime":"vivid"}"#);
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("request_id_conflict"), "{body}");
 
-    // Zero-spec create followed by named-image retry with the same request_id conflicts (409).
-    let (status, body) = post_json(
+    // Zero-spec create followed by named-image retry with the same Idempotency-Key conflicts (409).
+    let idem_b = "bb0102030405060708090a0b0c0d0e0f";
+    let (status, body) = post_json_idem(
         addr,
         Some(&tenant_key),
-        r#"{"runtime":"vivid","image":null,"request_id":"bb0102030405060708090a0b0c0d0e0f"}"#,
+        idem_b,
+        r#"{"runtime":"vivid","image":null}"#,
     );
     assert_eq!(status, 201, "{body}");
     let id_zero = job_id_of(&body);
@@ -978,34 +983,26 @@ fn vivid_image_admission_composes_spec_and_enforces_dedup_and_store_presence() {
         log.query_job(id_zero).create_request.unwrap().spec_digest,
         [0u8; 32]
     );
-    let (status, body) = post_json(
+    let (status, body) = post_json_idem(
         addr,
         Some(&tenant_key),
-        r#"{"runtime":"vivid","image":"img-a","request_id":"bb0102030405060708090a0b0c0d0e0f"}"#,
+        idem_b,
+        r#"{"runtime":"vivid","image":"img-a"}"#,
     );
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("request_id_conflict"), "{body}");
 
-    // Text/KV form also resolves `image` and records the exact same ColdBootSpec digest.
+    // Legacy text/plain KV form is rejected on JSON-only public /v1/sandboxes (400).
     let (status, body) = post(
         addr,
         Some(&tenant_key),
         "text/plain",
         "runtime=vivid\nimage=img-a\n",
     );
-    assert_eq!(status, 201, "{body}");
-    let id_kv: JobId = body
-        .lines()
-        .find_map(|line| line.strip_prefix("job_id="))
-        .unwrap_or_else(|| panic!("job_id line in text body: {body}"))
-        .parse()
-        .expect("job id text");
-    assert_eq!(
-        log.query_job(id_kv).create_request.unwrap().spec_digest,
-        expected_spec_a_id.digest
-    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid_request"), "{body}");
 
-    // Unknown image alias, empty KV image, and non-string JSON image are refused (400).
+    // Unknown image alias, empty JSON image, and non-string JSON image are refused (400).
     let (status, body) = post_json(
         addr,
         Some(&tenant_key),
@@ -1013,12 +1010,7 @@ fn vivid_image_admission_composes_spec_and_enforces_dedup_and_store_presence() {
     );
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("unknown_image"), "{body}");
-    let (status, body) = post(
-        addr,
-        Some(&tenant_key),
-        "text/plain",
-        "runtime=vivid\nimage=\n",
-    );
+    let (status, body) = post_json(addr, Some(&tenant_key), r#"{"runtime":"vivid","image":""}"#);
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("unknown_image"), "{body}");
     let (status, body) = post_json(addr, Some(&tenant_key), r#"{"runtime":"vivid","image":42}"#);

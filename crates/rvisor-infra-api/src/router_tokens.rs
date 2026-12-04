@@ -23,13 +23,15 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use ring::digest;
+use rvisor_common::id::{ID_PREFIX_ROUTER_TOK, format_opaque_id_from_bytes};
 use rvisor_protocol::TenantId;
 
 use crate::directory::{IngressLookupRecord, IngressTarget};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
-use crate::routes::{ApiState, get_non_null, now_unix_ms};
-use crate::routes::{parse_json_body_object, require_admin};
+use crate::routes::{
+    ApiState, deleted_response, get_non_null, now_unix_ms, parse_json_body_object, require_admin,
+};
 use crate::tenancy::{AuthIdentity, constant_time_eq, encode_hex, fill_random_bytes};
 
 /// Live scoped router tokens allowed per `(tenant_id, service_id)`.
@@ -200,12 +202,14 @@ impl RouterTokenStore {
             )));
         }
 
-        let mut rand = [0u8; 8 + 32 + 16];
+        let mut rand = [0u8; 16 + 32 + 16];
         fill_random_bytes(&mut rand).map_err(RouterTokenError::RngFailed)?;
-        let token_id = format!("rt_{}", encode_hex(&rand[..8]));
-        let secret = encode_hex(&rand[8..40]);
+        let mut id_bytes = [0u8; 16];
+        id_bytes.copy_from_slice(&rand[..16]);
+        let token_id = format_opaque_id_from_bytes(ID_PREFIX_ROUTER_TOK, &id_bytes);
+        let secret = encode_hex(&rand[16..48]);
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(&rand[40..56]);
+        salt.copy_from_slice(&rand[48..64]);
         let token = format!("{ROUTER_TOKEN_PREFIX}{token_id}.{secret}");
         let hash = router_token_hash(&salt, &token);
 
@@ -592,11 +596,7 @@ fn handle_revoke_router_token(service_id: &str, token_id: &str, state: &ApiState
             &format!("router token `{token_id}` not found for service `{service_id}`"),
         );
     }
-    let mut out = JsonObject::new();
-    out.insert("revoked".into(), JsonValue::from(true));
-    out.insert("token_id".into(), JsonValue::from(token_id));
-    out.insert("service_id".into(), JsonValue::from(service_id));
-    HttpResponse::json(200, "OK", &JsonValue::Object(out))
+    deleted_response(token_id)
 }
 
 fn metadata_to_json_obj(meta: &RouterTokenMetadata) -> JsonObject {

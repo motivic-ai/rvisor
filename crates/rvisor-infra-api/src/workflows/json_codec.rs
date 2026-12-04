@@ -6,6 +6,7 @@ use super::validate::{job_runtime_to_str, job_tier_to_str};
 
 pub(super) fn workflow_def_to_json(def: &WorkflowDefinition) -> JsonValue {
     let mut obj = JsonObject::new();
+    obj.insert("id".into(), JsonValue::from(def.id.as_str()));
     obj.insert("tenant_id".into(), JsonValue::from(def.tenant_id));
     obj.insert("name".into(), JsonValue::from(def.name.as_str()));
     obj.insert("generation".into(), JsonValue::from(def.generation));
@@ -43,7 +44,25 @@ pub(super) fn workflow_def_to_json(def: &WorkflowDefinition) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-pub(super) fn workflow_step_to_json(step: &WorkflowStepRecord) -> JsonValue {
+pub(super) fn workflow_step_to_public_json(step: &WorkflowStepRecord) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("step_key".into(), JsonValue::from(step.step_key.as_str()));
+    obj.insert("status".into(), JsonValue::from(step.status.as_str()));
+    if let Some(ref e) = step.error {
+        obj.insert("error".into(), JsonValue::from(e.as_str()));
+    }
+    if let Some(job_id) = step.job_id {
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
+    }
+    obj.insert(
+        "updated_at_unix_ms".into(),
+        JsonValue::from(step.updated_at_unix_ms),
+    );
+    JsonValue::Object(obj)
+}
+
+#[allow(dead_code)]
+pub(super) fn workflow_step_to_internal_json(step: &WorkflowStepRecord) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("step_key".into(), JsonValue::from(step.step_key.as_str()));
     obj.insert("attempt".into(), JsonValue::from(step.attempt));
@@ -93,25 +112,59 @@ pub(super) fn workflow_run_to_json(run: &WorkflowRun) -> JsonValue {
     }
     if let Some(job_id) = run.runner_job_id {
         obj.insert("runner_job_id".into(), JsonValue::from(job_id.to_string()));
+    }
+    let steps: Vec<JsonValue> = run
+        .steps
+        .values()
+        .map(workflow_step_to_public_json)
+        .collect();
+    obj.insert("steps".into(), JsonValue::Array(steps));
+    JsonValue::Object(obj)
+}
+
+#[allow(dead_code)]
+pub(super) fn workflow_run_to_internal_json(run: &WorkflowRun) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("run_id".into(), JsonValue::from(run.run_id.as_str()));
+    obj.insert("tenant_id".into(), JsonValue::from(run.tenant_id));
+    obj.insert(
+        "workflow_name".into(),
+        JsonValue::from(run.workflow_name.as_str()),
+    );
+    obj.insert(
+        "workflow_generation".into(),
+        JsonValue::from(run.workflow_generation),
+    );
+    obj.insert("status".into(), JsonValue::from(run.status.as_str()));
+    if let Some(ref key) = run.idempotency_key {
+        obj.insert("idempotency_key".into(), JsonValue::from(key.as_str()));
+    }
+    obj.insert(
+        "created_at_unix_ms".into(),
+        JsonValue::from(run.created_at_unix_ms),
+    );
+    obj.insert(
+        "updated_at_unix_ms".into(),
+        JsonValue::from(run.updated_at_unix_ms),
+    );
+    if let Some(ts) = run.completed_at_unix_ms {
+        obj.insert("completed_at_unix_ms".into(), JsonValue::from(ts));
+    }
+    if let Some(job_id) = run.runner_job_id {
+        obj.insert("runner_job_id".into(), JsonValue::from(job_id.to_string()));
         obj.insert("runner_attempt".into(), JsonValue::from(run.runner_attempt));
     }
-    let steps: Vec<JsonValue> = run.steps.values().map(workflow_step_to_json).collect();
+    let steps: Vec<JsonValue> = run
+        .steps
+        .values()
+        .map(workflow_step_to_internal_json)
+        .collect();
     obj.insert("steps".into(), JsonValue::Array(steps));
     JsonValue::Object(obj)
 }
 
 pub(super) fn bad_request(msg: &str) -> HttpResponse {
     HttpResponse::error(true, 400, "Bad Request", "invalid_request", msg)
-}
-
-pub(super) fn cross_tenant_forbidden() -> HttpResponse {
-    HttpResponse::error(
-        true,
-        403,
-        "Forbidden",
-        "forbidden",
-        "tenant API keys cannot specify a different tenant_id",
-    )
 }
 
 pub(super) fn workflow_not_found(name: &str) -> HttpResponse {

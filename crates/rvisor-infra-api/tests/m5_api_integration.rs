@@ -213,6 +213,19 @@ fn parse_job_id_str(s: &str) -> JobId {
     s.parse::<JobId>().expect("job id text")
 }
 
+fn derive_idem_request_id(tenant_id: u64, route_tag: &str, key: &str) -> [u8; 16] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.idempotency-key.v1\0");
+    ctx.update(&tenant_id.to_le_bytes());
+    ctx.update(route_tag.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(key.as_bytes());
+    let digest = ctx.finish();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_ref()[..16]);
+    out
+}
+
 struct MockWorker {
     addr: SocketAddr,
     received: Arc<Mutex<Vec<TerminateRequest>>>,
@@ -371,7 +384,6 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
     let expected_home = home_shard(101, 3);
     for i in 1..=12u8 {
         let (hex, _) = req_id_hex(i, 1);
-        let body = format!(r#"{{"request_id":"{hex}"}}"#);
         let resp = http_send(
             addr,
             "POST",
@@ -379,8 +391,9 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
             &[
                 ("Authorization", &small_auth),
                 ("Content-Type", "application/json"),
+                ("Idempotency-Key", &hex),
             ],
-            &body,
+            "{}",
         );
         assert_eq!(resp.status, 201, "small create {i} failed: {}", resp.body);
         let jid = parse_job_id_str(&extract_json_str(&resp.body, "job_id").unwrap());
@@ -410,9 +423,9 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
     let mut large_jobs: Vec<(String, JobId)> = Vec::new();
     let mut shards_hit = HashSet::new();
     for i in 1..=24u8 {
-        let (hex, raw) = req_id_hex(i, 99);
-        let expected_shard = route_create(202, &raw, 3, TenantQuotaMode::SplitAcrossShards);
-        let body = format!(r#"{{"request_id":"{hex}"}}"#);
+        let (hex, _) = req_id_hex(i, 99);
+        let derived = derive_idem_request_id(202, "/v1/sandboxes", &hex);
+        let expected_shard = route_create(202, &derived, 3, TenantQuotaMode::SplitAcrossShards);
         let resp = http_send(
             addr,
             "POST",
@@ -420,8 +433,9 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
             &[
                 ("Authorization", &large_auth),
                 ("Content-Type", "application/json"),
+                ("Idempotency-Key", &hex),
             ],
-            &body,
+            "{}",
         );
         assert_eq!(resp.status, 201, "large create {i} failed: {}", resp.body);
         let jid = parse_job_id_str(&extract_json_str(&resp.body, "job_id").unwrap());
@@ -440,7 +454,6 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
 
     // Retry every large-tenant create -> MUST hit the exact same shard and produce 0 duplicates!
     for (hex, original_id) in &large_jobs {
-        let body = format!(r#"{{"request_id":"{hex}"}}"#);
         let retry = http_send(
             addr,
             "POST",
@@ -448,8 +461,9 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
             &[
                 ("Authorization", &large_auth),
                 ("Content-Type", "application/json"),
+                ("Idempotency-Key", hex),
             ],
-            &body,
+            "{}",
         );
         assert_eq!(retry.status, 200, "retry failed: {}", retry.body);
         let retry_id = parse_job_id_str(&extract_json_str(&retry.body, "job_id").unwrap());
@@ -505,28 +519,27 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
         )
         .unwrap();
 
-    // Pick a request_id whose create-hash points to a DIFFERENT shard than shard 2.
+    // Pick an Idempotency-Key whose create-hash points to a DIFFERENT shard than shard 2.
     let mut resume_hex = String::new();
     for cand in 0..=255u8 {
-        let (h, raw) = req_id_hex(cand, 211);
-        if route_create(202, &raw, 3, TenantQuotaMode::SplitAcrossShards) != 2 {
+        let (h, _) = req_id_hex(cand, 211);
+        let derived = derive_idem_request_id(202, "/v1/sandboxes/resume", &h);
+        if route_create(202, &derived, 3, TenantQuotaMode::SplitAcrossShards) != 2 {
             resume_hex = h;
             break;
         }
     }
-    let resume_body = format!(
-        r#"{{"request_id":"{resume_hex}","mode":"resume","job_id":"{}"}}"#,
-        resume_target
-    );
+    let resume_path = format!("/v1/sandboxes/{resume_target}/resume");
     let r1 = http_send(
         addr,
         "POST",
-        "/v1/sandboxes",
+        &resume_path,
         &[
             ("Authorization", &large_auth),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &resume_hex),
         ],
-        &resume_body,
+        "{}",
     );
     assert_eq!(r1.status, 201, "resume failed: {}", r1.body);
     assert_eq!(
@@ -536,12 +549,13 @@ fn multi_shard_routing_home_shard_split_idempotent_retry_resume_and_cross_shard_
     let r2 = http_send(
         addr,
         "POST",
-        "/v1/sandboxes",
+        &resume_path,
         &[
             ("Authorization", &large_auth),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &resume_hex),
         ],
-        &resume_body,
+        "{}",
     );
     assert_eq!(r2.status, 200, "resume retry failed: {}", r2.body);
 
@@ -644,13 +658,14 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let admin_hdr = "Bearer admin-master-key";
 
-    // 1. Create Tenant A via POST /v1/tenants with tight per-tier quotas (on-demand vs spot).
+    // 1. Create Tenant A via POST /internal/v1/tenants with tight per-tier quotas (on-demand vs spot).
     let create_ta = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -666,9 +681,9 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
     assert_eq!(create_ta.status, 201, "body={}", create_ta.body);
 
     let key_a_resp = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/tenants/10/keys",
+        "/internal/v1/tenants/10/keys",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -679,11 +694,11 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
     let key_a = extract_json_str(&key_a_resp.body, "api_key").expect("issued api_key for A");
     assert!(key_a.starts_with("rvk_"));
 
-    // GET /v1/tenants/10 returns key metadata and NEVER exposes plaintext key or hash.
+    // GET /internal/v1/tenants/10 returns key metadata and NEVER exposes plaintext key or hash.
     let get_ta = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/tenants/10",
+        "/internal/v1/tenants/10",
         &[("Authorization", admin_hdr), ("Accept", "application/json")],
         "",
     );
@@ -693,9 +708,9 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
 
     // 2. Create Tenant B with tight token-bucket rate limit (rate=2/s, burst=2).
     let create_tb = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -724,8 +739,9 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
         &[
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &req_a1_hex),
         ],
-        &format!(r#"{{"request_id":"{req_a1_hex}","tier":"on-demand","memory_mib":512}}"#),
+        r#"{"tier":"on-demand","ram_mib":512}"#,
     );
     assert_eq!(a1.status, 201, "body={}", a1.body);
     let a1_id_str = extract_json_str(&a1.body, "job_id").unwrap();
@@ -805,13 +821,24 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
     assert_eq!(b_spoof.status, 403, "Tenant B must not spoof tenant_id=10");
 
     let b_inspect_a = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/tenants/10/quotas",
+        "/internal/v1/tenants/10/quotas",
         &[("Authorization", &auth_b), ("Accept", "application/json")],
         "",
     );
     assert_eq!(b_inspect_a.status, 403);
+    assert_eq!(
+        http_send(
+            addr,
+            "GET",
+            "/v1/tenants/10/quotas",
+            &[("Authorization", &auth_b)],
+            "",
+        )
+        .status,
+        404
+    );
 
     // 5. Token-bucket rate limiter for Tenant B (burst=2, rate=2/s): 3rd immediate create -> 429 + Retry-After!
     let b1 = http_send(
@@ -822,7 +849,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_b),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tier":"on-demand","memory_mib":256}"#,
+        r#"{"tier":"on-demand","ram_mib":256}"#,
     );
     assert_eq!(b1.status, 201, "b1 failed: {}", b1.body);
     let b1_id_str = extract_json_str(&b1.body, "job_id").unwrap();
@@ -835,7 +862,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_b),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tier":"on-demand","memory_mib":256}"#,
+        r#"{"tier":"on-demand","ram_mib":256}"#,
     );
     assert_eq!(b2.status, 201, "b2 failed: {}", b2.body);
 
@@ -847,7 +874,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_b),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tier":"on-demand","memory_mib":256}"#,
+        r#"{"tier":"on-demand","ram_mib":256}"#,
     );
     assert_eq!(
         b3_throttled.status, 429,
@@ -940,7 +967,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
 
     // 6. Per-tier quotas (on-demand vs spot), idempotent retry NOT double-charged, and exit release!
     let (req_a2_hex, _) = req_id_hex(2, 10);
-    let a2_body = format!(r#"{{"request_id":"{req_a2_hex}","tier":"on-demand","memory_mib":512}}"#);
+    let a2_body = r#"{"tier":"on-demand","ram_mib":512}"#;
     let a2 = http_send(
         addr,
         "POST",
@@ -948,8 +975,9 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
         &[
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &req_a2_hex),
         ],
-        &a2_body,
+        a2_body,
     );
     assert_eq!(a2.status, 201, "a2 failed: {}", a2.body);
     let a2_id_str = extract_json_str(&a2.body, "job_id").unwrap();
@@ -962,8 +990,9 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
         &[
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &req_a2_hex),
         ],
-        &a2_body,
+        a2_body,
     );
     assert_eq!(
         a2_retry.status, 200,
@@ -981,7 +1010,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tier":"on-demand","memory_mib":256}"#,
+        r#"{"tier":"on-demand","ram_mib":256}"#,
     );
     assert_eq!(a3_denied.status, 403, "body={}", a3_denied.body);
     assert!(a3_denied.body.contains(r#""error":"quota_exceeded""#));
@@ -996,7 +1025,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tier":"spot","memory_mib":512}"#,
+        r#"{"tier":"spot","ram_mib":512}"#,
     );
     assert_eq!(a_spot1.status, 201, "spot1 failed: {}", a_spot1.body);
 
@@ -1009,7 +1038,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tier":"spot","memory_mib":128}"#,
+        r#"{"tier":"spot","ram_mib":256}"#,
     );
     assert_eq!(a_spot2.status, 403, "body={}", a_spot2.body);
     assert!(a_spot2.body.contains(r#""tier":"spot""#));
@@ -1041,11 +1070,31 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
         )
         .unwrap();
 
-    // Inspect quotas via GET /v1/tenants/10/quotas -> shows reconciled usage (1 on-demand job, 512 MiB).
-    let q_resp = http_send(
+    // Inspect quotas via public GET /v1/quotas and internal GET /internal/v1/tenants/10/quotas
+    // -> both show reconciled usage (1 on-demand job, 512 MiB).
+    let pub_q = http_send(
         addr,
         "GET",
-        "/v1/tenants/10/quotas",
+        "/v1/quotas",
+        &[("Authorization", &auth_a), ("Accept", "application/json")],
+        "",
+    );
+    assert_eq!(pub_q.status, 200, "body={}", pub_q.body);
+    assert!(
+        extract_json_str(&pub_q.body, "workspace_id")
+            .as_deref()
+            .is_some_and(|w| w.starts_with("ws-")),
+        "expected opaque ws-* workspace_id: {}",
+        pub_q.body
+    );
+    assert!(pub_q.body.contains(r#""active_jobs":1"#));
+    assert!(pub_q.body.contains(r#""active_memory_mib":512"#));
+    assert!(!pub_q.body.contains("per_shard"));
+
+    let q_resp = http_send(
+        int_addr,
+        "GET",
+        "/internal/v1/tenants/10/quotas",
         &[("Authorization", &auth_a), ("Accept", "application/json")],
         "",
     );
@@ -1062,7 +1111,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tier":"on-demand","memory_mib":768}"#,
+        r#"{"tier":"on-demand","ram_mib":768}"#,
     );
     assert_eq!(mem_denied.status, 403, "body={}", mem_denied.body);
     assert!(mem_denied.body.contains(r#""quota":"memory_mib""#));
@@ -1076,7 +1125,7 @@ fn tenancy_isolation_rate_limits_per_tier_quotas_idempotent_retry_and_exit_relea
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
         ],
-        r#"{"tier":"on-demand","memory_mib":512}"#,
+        r#"{"tier":"on-demand","ram_mib":512}"#,
     );
     assert_eq!(
         a3_ok.status, 201,
@@ -1117,6 +1166,7 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let auth1 = format!("Bearer {key1}");
     let auth2 = format!("Bearer {key2}");
@@ -1131,7 +1181,7 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             ("Authorization", &auth1),
             ("Content-Type", "application/json"),
         ],
-        r#"{"memory_mib":256}"#,
+        r#"{"ram_mib":256}"#,
     );
     assert_eq!(s1.status, 201, "body={}", s1.body);
     let s1_id = extract_json_str(&s1.body, "job_id").unwrap();
@@ -1143,7 +1193,7 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             ("Authorization", &auth1),
             ("Content-Type", "application/json"),
         ],
-        r#"{"memory_mib":256}"#,
+        r#"{"ram_mib":256}"#,
     );
     assert_eq!(s2.status, 201, "body={}", s2.body);
     let s2_id = extract_json_str(&s2.body, "job_id").unwrap();
@@ -1173,9 +1223,9 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     );
 
     let wild_lookup = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=HELLO-WORLD.APPS.RVISOR.LOCAL",
+        "/internal/v1/ingress/lookup?host=HELLO-WORLD.APPS.RVISOR.LOCAL",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1264,7 +1314,12 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             .contains(r#""ownership_state":"pending_ownership""#)
     );
     let txt_token = extract_json_str(&reg_dom.body, "txt_token").expect("txt_token");
-    let v_pending = extract_json_u64(&reg_dom.body, "directory_version").unwrap();
+    assert!(
+        !reg_dom.body.contains("directory_version"),
+        "public domain register should strip directory_version: {}",
+        reg_dom.body
+    );
+    let v_pending = api.ingress().directory_version();
 
     // Attach ReplicaPool route to the pending custom domain.
     let pool_route = http_send(
@@ -1279,7 +1334,6 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             r#"{{
                 "hostname": "shop.customdomain.org",
                 "exposure_mode": "dedicated_url",
-                "cert_id": 500,
                 "target": {{
                     "kind": "replica_pool",
                     "service_id": "svc-shop",
@@ -1299,9 +1353,9 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
 
     // Unverified custom domain MUST fail closed on lookup!
     let lookup_unverified = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=shop.customdomain.org",
+        "/internal/v1/ingress/lookup?host=shop.customdomain.org",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1330,9 +1384,9 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     );
     assert_eq!(put_acme.status, 200, "body={}", put_acme.body);
     let get_acme = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/acme/SHOP.CUSTOMDOMAIN.ORG/challenge-xyz",
+        "/internal/v1/ingress/acme/SHOP.CUSTOMDOMAIN.ORG/challenge-xyz",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1350,9 +1404,9 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
 
     // Neither Tenant 2 nor Tenant 1 can self-verify custom domains (B7)!
     let wrong_tenant_verify = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/ingress/domains/shop.customdomain.org/verify",
+        "/internal/v1/ingress/domains/shop.customdomain.org/verify",
         &[
             ("Authorization", &auth2),
             ("Content-Type", "application/json"),
@@ -1362,9 +1416,9 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     assert_eq!(wrong_tenant_verify.status, 403);
 
     let self_verify = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/ingress/domains/shop.customdomain.org/verify",
+        "/internal/v1/ingress/domains/shop.customdomain.org/verify",
         &[
             ("Authorization", &auth1),
             ("Content-Type", "application/json"),
@@ -1378,9 +1432,9 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
 
     // Admin attests out-of-band DNS TXT verification with correct TXT token -> directory_version bumps and lookup resolves!
     let verified = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/ingress/domains/shop.customdomain.org/verify",
+        "/internal/v1/ingress/domains/shop.customdomain.org/verify",
         &[
             ("Authorization", auth_admin),
             ("Content-Type", "application/json"),
@@ -1393,9 +1447,9 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     assert!(v_verified > v_pending);
 
     let lookup_ok = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=SHOP.CUSTOMDOMAIN.ORG",
+        "/internal/v1/ingress/lookup?host=SHOP.CUSTOMDOMAIN.ORG",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1413,9 +1467,10 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
         Some(v_verified)
     );
 
-    // 4. Certificate key source: stores verified custom cert, redacts private key in JSON & Debug!
+    // 4. Certificate key source: stores verified custom cert with server-assigned opaque cert-* ID,
+    //    rejects caller-supplied cert_id, redacts private key in JSON & Debug!
     let secret_pem = "PRIVATE-KEY-BYTES-TOP-SECRET-987654321";
-    let store_cert = http_send(
+    let rejected_cert = http_send(
         addr,
         "POST",
         "/v1/ingress/certs",
@@ -1432,14 +1487,44 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             }}"#
         ),
     );
+    assert_eq!(
+        rejected_cert.status, 400,
+        "caller-supplied cert_id must be rejected: {}",
+        rejected_cert.body
+    );
+
+    let store_cert = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/certs",
+        &[
+            ("Authorization", &auth1),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{
+                "hostname": "shop.customdomain.org",
+                "cert_chain_pem": "-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----",
+                "private_key": "{secret_pem}"
+            }}"#
+        ),
+    );
     assert_eq!(store_cert.status, 201, "body={}", store_cert.body);
     assert!(!store_cert.body.contains(secret_pem));
     assert!(!store_cert.body.contains("private_key"));
+    let cert_id_str = extract_json_str(&store_cert.body, "cert_id").expect("opaque cert_id");
+    assert!(
+        cert_id_str.starts_with("cert-"),
+        "expected opaque cert-* ID, got {cert_id_str}"
+    );
+    let cert_id_u64 =
+        rvisor_common::id::parse_opaque_id_u64(rvisor_common::id::ID_PREFIX_CERT, &cert_id_str)
+            .expect("decode opaque cert_id");
 
     let get_cert = http_send(
         addr,
         "GET",
-        "/v1/ingress/certs/500",
+        &format!("/v1/ingress/certs/{cert_id_str}"),
         &[("Authorization", &auth1)],
         "",
     );
@@ -1449,10 +1534,10 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
 
     // Direct Rust signer boundary check: unauthorized caller denied, authorized caller succeeds with Debug redaction.
     assert_eq!(
-        api.certs().fetch_for_signer(false, 1, 500),
+        api.certs().fetch_for_signer(false, 1, cert_id_u64),
         Err(DirectoryError::UnauthorizedSigner)
     );
-    let mat = api.certs().fetch_for_signer(true, 1, 500).unwrap();
+    let mat = api.certs().fetch_for_signer(true, 1, cert_id_u64).unwrap();
     assert_eq!(mat.private_key.as_bytes(), secret_pem.as_bytes());
     let dbg_out = format!("{mat:?}");
     assert!(!dbg_out.contains(secret_pem));
@@ -1468,13 +1553,13 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     );
     assert_eq!(revoked.status, 200, "body={}", revoked.body);
     assert!(revoked.body.contains(r#""ownership_state":"revoked""#));
-    let v_revoked = extract_json_u64(&revoked.body, "directory_version").unwrap();
+    let v_revoked = api.ingress().directory_version();
     assert!(v_revoked > v_verified);
 
     let lookup_revoked = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=shop.customdomain.org",
+        "/internal/v1/ingress/lookup?host=shop.customdomain.org",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1490,9 +1575,9 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
     );
 
     let acme_after_revoke = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/acme/shop.customdomain.org/challenge-xyz",
+        "/internal/v1/ingress/acme/shop.customdomain.org/challenge-xyz",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1524,6 +1609,7 @@ fn frontend_readonly_json_surface_and_method_restrictions() {
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     let auth1 = format!("Bearer {key1}");
     let auth2 = format!("Bearer {key2}");
@@ -1537,7 +1623,7 @@ fn frontend_readonly_json_surface_and_method_restrictions() {
             ("Authorization", &auth1),
             ("Content-Type", "application/json"),
         ],
-        r#"{"memory_mib":256}"#,
+        r#"{"ram_mib":256}"#,
     );
     assert_eq!(sb1.status, 201);
     let sb1_id = extract_json_str(&sb1.body, "job_id").unwrap();
@@ -1550,13 +1636,13 @@ fn frontend_readonly_json_surface_and_method_restrictions() {
             ("Authorization", &auth2),
             ("Content-Type", "application/json"),
         ],
-        r#"{"memory_mib":512}"#,
+        r#"{"ram_mib":512}"#,
     );
     assert_eq!(sb2.status, 201);
     let sb2_id = extract_json_str(&sb2.body, "job_id").unwrap();
 
-    // 1. Always returns application/json even when caller sends Accept: text/plain!
-    for path in [
+    // 0. Legacy /v1/frontend/* routes are removed (404 JSON on public listener).
+    for legacy in [
         "/v1/frontend/sandboxes",
         &format!("/v1/frontend/sandboxes/{sb1_id}"),
         "/v1/frontend/workers",
@@ -1565,8 +1651,30 @@ fn frontend_readonly_json_surface_and_method_restrictions() {
         let resp = http_send(
             addr,
             "GET",
-            path,
+            legacy,
             &[("Authorization", auth_admin), ("Accept", "text/plain")],
+            "",
+        );
+        assert_eq!(
+            resp.status, 404,
+            "legacy {legacy} must be 404: {}",
+            resp.body
+        );
+        assert_eq!(resp.header("content-type"), Some("application/json"));
+    }
+
+    // 1. Public /v1/* and internal /internal/v1/workers ALWAYS return application/json even with Accept: text/plain!
+    for (target_addr, path, auth) in [
+        (addr, "/v1/sandboxes", auth_admin),
+        (addr, &format!("/v1/sandboxes/{sb1_id}"), auth_admin),
+        (addr, "/v1/quotas", auth1.as_str()),
+        (int_addr, "/internal/v1/workers", auth_admin),
+    ] {
+        let resp = http_send(
+            target_addr,
+            "GET",
+            path,
+            &[("Authorization", auth), ("Accept", "text/plain")],
             "",
         );
         assert_eq!(resp.status, 200, "GET {path} failed: {}", resp.body);
@@ -1575,18 +1683,13 @@ fn frontend_readonly_json_surface_and_method_restrictions() {
             Some("application/json"),
             "GET {path} must always return JSON"
         );
-        assert!(
-            resp.body.contains(r#""surface":"frontend_readonly_v1""#),
-            "missing frontend surface marker on {path}: {}",
-            resp.body
-        );
     }
 
-    // Tenant 2's frontend view is strictly scoped to Tenant 2 (cannot see Tenant 1's sandbox!).
+    // Tenant 2's view is strictly scoped to Tenant 2 (cannot see Tenant 1's sandbox!).
     let t2_list = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes",
+        "/v1/sandboxes",
         &[("Authorization", &auth2)],
         "",
     );
@@ -1597,26 +1700,24 @@ fn frontend_readonly_json_surface_and_method_restrictions() {
     let t2_get_t1 = http_send(
         addr,
         "GET",
-        &format!("/v1/frontend/sandboxes/{sb1_id}"),
+        &format!("/v1/sandboxes/{sb1_id}"),
         &[("Authorization", &auth2)],
         "",
     );
     assert_eq!(t2_get_t1.status, 404);
     assert_eq!(t2_get_t1.header("content-type"), Some("application/json"));
 
-    // 2. Rejects every mutating method (POST, PUT, PATCH, DELETE) with 405 Method Not Allowed + JSON!
+    // 2. Read-only /v1/quotas and /internal/v1/workers reject mutating methods with 405 Method Not Allowed + JSON!
     for method in ["POST", "PUT", "PATCH", "DELETE"] {
-        for path in [
-            "/v1/frontend/sandboxes",
-            &format!("/v1/frontend/sandboxes/{sb1_id}"),
-            "/v1/frontend/workers",
-            "/v1/frontend/quotas",
+        for (target_addr, path, auth) in [
+            (addr, "/v1/quotas", auth1.as_str()),
+            (int_addr, "/internal/v1/workers", auth_admin),
         ] {
             let resp = http_send(
-                addr,
+                target_addr,
                 method,
                 path,
-                &[("Authorization", auth_admin), ("Accept", "text/plain")],
+                &[("Authorization", auth), ("Accept", "text/plain")],
                 "{}",
             );
             assert_eq!(
@@ -1683,7 +1784,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     let empty_p1 = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes?limit=10",
+        "/v1/sandboxes?limit=10",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1696,7 +1797,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     let empty_after = http_send(
         addr,
         "GET",
-        &format!("/v1/frontend/sandboxes?after={empty_wm}"),
+        &format!("/v1/sandboxes?after={empty_wm}"),
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1719,8 +1820,9 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
             &[
                 ("Authorization", &auth1),
                 ("Content-Type", "application/json"),
+                ("Idempotency-Key", &hex),
             ],
-            &format!(r#"{{"request_id":"{hex}","memory_mib":128}}"#),
+            r#"{"ram_mib":256}"#,
         );
         assert_eq!(r.status, 201, "create t1[{i}] failed: {}", r.body);
         t1_initial.push(parse_job_id_str(
@@ -1738,8 +1840,9 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
             &[
                 ("Authorization", &auth2),
                 ("Content-Type", "application/json"),
+                ("Idempotency-Key", &hex),
             ],
-            &format!(r#"{{"request_id":"{hex}","memory_mib":128}}"#),
+            r#"{"ram_mib":256}"#,
         );
         assert_eq!(r.status, 201, "create t2[{i}] failed: {}", r.body);
         t2_initial.push(parse_job_id_str(
@@ -1747,16 +1850,15 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         ));
     }
 
-    // 1. Unpaginated response (no limit/cursor/after): identical shape to today.
+    // 1. Unpaginated response (no limit/cursor/after): includes summary, omits pagination keys.
     let unpag = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes",
+        "/v1/sandboxes",
         &[("Authorization", auth_admin)],
         "",
     );
     assert_eq!(unpag.status, 200);
-    assert!(unpag.body.contains(r#""surface":"frontend_readonly_v1""#));
     assert!(unpag.body.contains(r#""summary":{"#));
     assert!(unpag.body.contains(r#""total":12"#));
     assert!(!unpag.body.contains(r#""next_cursor""#));
@@ -1767,12 +1869,11 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     let p1 = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes?limit=3",
+        "/v1/sandboxes?limit=3",
         &[("Authorization", auth_admin)],
         "",
     );
     assert_eq!(p1.status, 200, "p1={}", p1.body);
-    assert!(p1.body.contains(r#""surface":"frontend_readonly_v1""#));
     assert_eq!(extract_json_u64(&p1.body, "limit"), Some(3));
     assert!(!p1.body.contains(r#""summary""#));
     let admin_wm = extract_json_str(&p1.body, "watermark").expect("watermark on p1");
@@ -1789,8 +1890,9 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
             &[
                 ("Authorization", &auth1),
                 ("Content-Type", "application/json"),
+                ("Idempotency-Key", &hex),
             ],
-            &format!(r#"{{"request_id":"{hex}","memory_mib":128}}"#),
+            r#"{"ram_mib":256}"#,
         );
         assert_eq!(r.status, 201, "mid-walk create failed: {}", r.body);
         created_mid_walk.push(parse_job_id_str(
@@ -1805,7 +1907,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         let resp = http_send(
             addr,
             "GET",
-            &format!("/v1/frontend/sandboxes?limit=3&cursor={tok}"),
+            &format!("/v1/sandboxes?limit=3&cursor={tok}"),
             &[("Authorization", auth_admin)],
             "",
         );
@@ -1854,7 +1956,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         let resp = http_send(
             addr,
             "GET",
-            &format!("/v1/frontend/sandboxes?after={cur_wm}&limit=1"),
+            &format!("/v1/sandboxes?after={cur_wm}&limit=1"),
             &[("Authorization", auth_admin)],
             "",
         );
@@ -1888,7 +1990,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     let default_lim = http_send(
         addr,
         "GET",
-        &format!("/v1/frontend/sandboxes?after={cur_wm}"),
+        &format!("/v1/sandboxes?after={cur_wm}"),
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1897,9 +1999,9 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
 
     // HEAD on paginated requests returns 200 JSON with empty body and GET's Content-Length.
     for path in [
-        "/v1/frontend/sandboxes?limit=3".to_owned(),
-        format!("/v1/frontend/sandboxes?limit=3&cursor={admin_p1_cursor}"),
-        format!("/v1/frontend/sandboxes?after={cur_wm}"),
+        "/v1/sandboxes?limit=3".to_owned(),
+        format!("/v1/sandboxes?limit=3&cursor={admin_p1_cursor}"),
+        format!("/v1/sandboxes?after={cur_wm}"),
     ] {
         let get_r = http_send(addr, "GET", &path, &[("Authorization", auth_admin)], "");
         let head_r = http_send(addr, "HEAD", &path, &[("Authorization", auth_admin)], "");
@@ -1916,7 +2018,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     let clamped = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes?limit=9999",
+        "/v1/sandboxes?limit=9999",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -1924,39 +2026,33 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     assert_eq!(extract_json_u64(&clamped.body, "limit"), Some(500));
 
     for (path, expected_err) in [
-        ("/v1/frontend/sandboxes?limit=0", "invalid_request"),
-        ("/v1/frontend/sandboxes?limit=abc", "invalid_request"),
-        ("/v1/frontend/sandboxes?limit=-3", "invalid_request"),
-        ("/v1/frontend/sandboxes?limit=", "invalid_request"),
-        ("/v1/frontend/sandboxes?state=bogus", "invalid_request"),
+        ("/v1/sandboxes?limit=0", "invalid_request"),
+        ("/v1/sandboxes?limit=abc", "invalid_request"),
+        ("/v1/sandboxes?limit=-3", "invalid_request"),
+        ("/v1/sandboxes?limit=", "invalid_request"),
+        ("/v1/sandboxes?state=bogus", "invalid_state"),
+        ("/v1/sandboxes?limit=2&state=bogus", "invalid_state"),
         (
-            "/v1/frontend/sandboxes?limit=2&state=bogus",
+            &format!("/v1/sandboxes?cursor={admin_p1_cursor}&after={admin_wm}"),
             "invalid_request",
         ),
+        ("/v1/sandboxes?cursor=not!valid!b64", "invalid_cursor"),
+        ("/v1/sandboxes?cursor=", "invalid_cursor"),
+        ("/v1/sandboxes?after=AAAA", "invalid_cursor"),
         (
-            &format!("/v1/frontend/sandboxes?cursor={admin_p1_cursor}&after={admin_wm}"),
-            "invalid_request",
-        ),
-        (
-            "/v1/frontend/sandboxes?cursor=not!valid!b64",
-            "invalid_cursor",
-        ),
-        ("/v1/frontend/sandboxes?cursor=", "invalid_cursor"),
-        ("/v1/frontend/sandboxes?after=AAAA", "invalid_cursor"),
-        (
-            &format!("/v1/frontend/sandboxes?cursor={admin_wm}"),
+            &format!("/v1/sandboxes?cursor={admin_wm}"),
             "invalid_cursor",
         ),
         (
-            &format!("/v1/frontend/sandboxes?after={admin_p1_cursor}"),
+            &format!("/v1/sandboxes?after={admin_p1_cursor}"),
             "invalid_cursor",
         ),
         (
-            &format!("/v1/frontend/sandboxes?cursor={admin_p1_cursor}&state=pending"),
+            &format!("/v1/sandboxes?cursor={admin_p1_cursor}&state=pending"),
             "invalid_cursor",
         ),
         (
-            &format!("/v1/frontend/sandboxes?after={admin_wm}&state=running"),
+            &format!("/v1/sandboxes?after={admin_wm}&state=running"),
             "invalid_cursor",
         ),
     ] {
@@ -1979,7 +2075,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     let t1_p1 = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes?limit=3",
+        "/v1/sandboxes?limit=3",
         &[("Authorization", &auth1)],
         "",
     );
@@ -1995,7 +2091,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         let r = http_send(
             addr,
             "GET",
-            &format!("/v1/frontend/sandboxes?limit=3&cursor={tok}"),
+            &format!("/v1/sandboxes?limit=3&cursor={tok}"),
             &[("Authorization", &auth1)],
             "",
         );
@@ -2024,8 +2120,8 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     // Tenant 10's cursor and watermark are refused for tenant 20 and for admin.
     for other_auth in [&auth2 as &str, auth_admin] {
         for path in [
-            format!("/v1/frontend/sandboxes?cursor={t1_cursor}"),
-            format!("/v1/frontend/sandboxes?after={t1_wm}"),
+            format!("/v1/sandboxes?cursor={t1_cursor}"),
+            format!("/v1/sandboxes?after={t1_wm}"),
         ] {
             let r = http_send(addr, "GET", &path, &[("Authorization", other_auth)], "");
             assert_eq!(
@@ -2041,8 +2137,8 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     }
     // Admin's cursor and watermark are refused for tenant 10.
     for path in [
-        format!("/v1/frontend/sandboxes?cursor={admin_p1_cursor}"),
-        format!("/v1/frontend/sandboxes?after={admin_wm}"),
+        format!("/v1/sandboxes?cursor={admin_p1_cursor}"),
+        format!("/v1/sandboxes?after={admin_wm}"),
     ] {
         let r = http_send(addr, "GET", &path, &[("Authorization", &auth1)], "");
         assert_eq!(
@@ -2105,7 +2201,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         let r = http_send(
             addr,
             "GET",
-            &format!("/v1/frontend/sandboxes?limit=10&state={st}"),
+            &format!("/v1/sandboxes?limit=10&state={st}"),
             &[("Authorization", auth_admin)],
             "",
         );
@@ -2125,7 +2221,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     let pend_p1 = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes?limit=5&state=pending",
+        "/v1/sandboxes?limit=5&state=pending",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -2137,7 +2233,7 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         let r = http_send(
             addr,
             "GET",
-            &format!("/v1/frontend/sandboxes?limit=5&state=pending&cursor={tok}"),
+            &format!("/v1/sandboxes?limit=5&state=pending&cursor={tok}"),
             &[("Authorization", auth_admin)],
             "",
         );
@@ -2156,8 +2252,8 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
 
     // Mismatched `state` with cursor -> 400 invalid_cursor.
     for path in [
-        format!("/v1/frontend/sandboxes?cursor={pend_cur}"),
-        format!("/v1/frontend/sandboxes?cursor={pend_cur}&state=running"),
+        format!("/v1/sandboxes?cursor={pend_cur}"),
+        format!("/v1/sandboxes?cursor={pend_cur}&state=running"),
     ] {
         let r = http_send(addr, "GET", &path, &[("Authorization", auth_admin)], "");
         assert_eq!(r.status, 400, "state mismatch on {path}: {}", r.body);
@@ -2167,12 +2263,12 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         );
     }
 
-    // `state=<valid>` with no other parameter keeps the legacy envelope with a filtered summary
+    // `state=<valid>` with no other parameter keeps the unpaginated envelope with a filtered summary
     // and ascending `(shard, sequence)` order.
     let unpag_running = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes?state=running",
+        "/v1/sandboxes?state=running",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -2180,11 +2276,6 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         unpag_running.status, 200,
         "unpag running={}",
         unpag_running.body
-    );
-    assert!(
-        unpag_running
-            .body
-            .contains(r#""surface":"frontend_readonly_v1""#)
     );
     assert!(unpag_running.body.contains(r#""summary":{"#));
     assert!(!unpag_running.body.contains(r#""limit""#));
@@ -2196,15 +2287,11 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     assert_eq!(extract_json_u64(&unpag_running.body, "pending"), Some(0));
     assert_eq!(extract_json_u64(&unpag_running.body, "placed"), Some(0));
     assert_eq!(extract_json_u64(&unpag_running.body, "exited"), Some(0));
-    assert_eq!(
-        extract_json_u64(&unpag_running.body, "shard_count"),
-        Some(3)
-    );
 
     let unpag_pending = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes?state=pending",
+        "/v1/sandboxes?state=pending",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -2297,7 +2384,7 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
     let p1 = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes?limit=10",
+        "/v1/sandboxes?limit=10",
         &[("Authorization", &auth10)],
         "",
     );
@@ -2306,7 +2393,7 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
     let p2 = http_send(
         addr,
         "GET",
-        &format!("/v1/frontend/sandboxes?limit=10&cursor={next_cur}"),
+        &format!("/v1/sandboxes?limit=10&cursor={next_cur}"),
         &[("Authorization", &auth10)],
         "",
     );
@@ -2317,7 +2404,7 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
     let over = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes?limit=10",
+        "/v1/sandboxes?limit=10",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -2332,7 +2419,7 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
     let unpag = http_send(
         addr,
         "GET",
-        "/v1/frontend/sandboxes",
+        "/v1/sandboxes",
         &[("Authorization", auth_admin)],
         "",
     );
@@ -2344,11 +2431,14 @@ fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
 fn cli_multi_shard_flag_serves_three_shards_end_to_end() {
     let tmp = temp_dir("rvisor-m5-cli-shards");
     let addr_file = tmp.path().join("api.addr");
+    let int_addr_file = tmp.path().join("api-internal.addr");
     let (_logs, servers, _cfg) = start_three_shards(None);
 
     let _child = ChildGuard::spawn(
         Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"))
             .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--internal-listen")
             .arg("127.0.0.1:0")
             .arg("--shard")
             .arg(format!("0={}", servers[0].local_addr()))
@@ -2365,17 +2455,20 @@ fn cli_multi_shard_flag_serves_three_shards_end_to_end() {
             .arg("--api-key")
             .arg("cli-admin-key")
             .arg("--addr-file")
-            .arg(&addr_file),
+            .arg(&addr_file)
+            .arg("--internal-addr-file")
+            .arg(&int_addr_file),
     );
     let api_addr = wait_for_addr_file(&addr_file, Duration::from_secs(3));
+    let int_addr = wait_for_addr_file(&int_addr_file, Duration::from_secs(3));
 
     assert_eq!(http_send(api_addr, "GET", "/healthz", &[], "").status, 200);
 
-    // Create a large split-across-shards tenant via authenticated admin HTTP API and verify creates.
+    // Create a large split-across-shards tenant via authenticated internal admin HTTP API and verify creates.
     let c_t = http_send(
-        api_addr,
+        int_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &[
             ("Authorization", "Bearer cli-admin-key"),
             ("Content-Type", "application/json"),
@@ -2396,8 +2489,9 @@ fn cli_multi_shard_flag_serves_three_shards_end_to_end() {
             &[
                 ("Authorization", &auth),
                 ("Content-Type", "application/json"),
+                ("Idempotency-Key", &hex),
             ],
-            &format!(r#"{{"request_id":"{hex}"}}"#),
+            "{}",
         );
         assert_eq!(r.status, 201, "body={}", r.body);
         let jid = parse_job_id_str(&extract_json_str(&r.body, "job_id").unwrap());
@@ -2411,12 +2505,11 @@ fn cli_multi_shard_flag_serves_three_shards_end_to_end() {
     let fe = http_send(
         api_addr,
         "GET",
-        "/v1/frontend/sandboxes",
+        "/v1/sandboxes",
         &[("Authorization", &auth)],
         "",
     );
     assert_eq!(fe.status, 200);
-    assert!(fe.body.contains(r#""shard_count":3"#));
     assert!(fe.body.contains(r#""total":15"#));
 }
 
@@ -2441,8 +2534,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     ))
     .expect("start unauth api");
     let uaddr = unauth_api.local_addr();
+    let uint_addr = unauth_api.internal_addr();
 
-    // Legacy G1 routes continue working cleanly.
+    // Legacy G1 routes continue working cleanly on public listener; internal workers on internal listener.
     assert_eq!(
         http_send(uaddr, "POST", "/v1/sandboxes", &[], "").status,
         201
@@ -2451,40 +2545,49 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
         http_send(uaddr, "GET", "/v1/sandboxes", &[], "").status,
         200
     );
-    assert_eq!(http_send(uaddr, "GET", "/v1/workers", &[], "").status, 200);
+    assert_eq!(
+        http_send(uint_addr, "GET", "/internal/v1/workers", &[], "").status,
+        200
+    );
+    // Removed public/frontend routes return 404.
+    assert_eq!(http_send(uaddr, "GET", "/v1/workers", &[], "").status, 404);
     assert_eq!(
         http_send(uaddr, "GET", "/v1/frontend/sandboxes", &[], "").status,
-        200
+        404
     );
     assert_eq!(
         http_send(uaddr, "GET", "/v1/frontend/workers", &[], "").status,
-        200
+        404
     );
 
-    // Mutating admin/tenancy/ingress endpoints MUST return 401 + WWW-Authenticate: Bearer!
+    // Mutating admin/tenancy/ingress endpoints on internal listener MUST return 401 + WWW-Authenticate: Bearer!
     for (method, path, body) in [
         (
             "POST",
-            "/v1/tenants",
+            "/internal/v1/tenants",
             r#"{"tenant_id":1,"name":"hijack","issue_key":true}"#,
         ),
-        ("GET", "/v1/tenants", ""),
-        ("POST", "/v1/tenants/1/keys", "{}"),
-        ("GET", "/v1/ingress/lookup?host=foo.apps.rvisor.local", ""),
-        ("GET", "/v1/ingress/acme/foo.example.com/tok1", ""),
+        ("GET", "/internal/v1/tenants", ""),
+        ("POST", "/internal/v1/tenants/1/keys", "{}"),
+        (
+            "GET",
+            "/internal/v1/ingress/lookup?host=foo.apps.rvisor.local",
+            "",
+        ),
+        ("GET", "/internal/v1/ingress/acme/foo.example.com/tok1", ""),
         (
             "POST",
-            "/v1/ingress/domains/foo.example.com/verify",
+            "/internal/v1/ingress/domains/foo.example.com/verify",
             r#"{"txt_token":"x"}"#,
         ),
         (
             "POST",
-            "/v1/ingress/certs",
-            r#"{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"C","private_key":"K"}"#,
+            "/internal/v1/ingress/wildcard-certs",
+            r#"{"cert_chain_pem":"C","private_key":"K"}"#,
         ),
     ] {
         let resp = http_send(
-            uaddr,
+            uint_addr,
             method,
             path,
             &[("Content-Type", "application/json")],
@@ -2522,6 +2625,7 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     )
     .expect("start auth api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let auth1 = format!("Bearer {k1}");
     let auth2 = format!("Bearer {k2}");
     let auth_admin = "Bearer root-admin";
@@ -2529,9 +2633,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     // B2: Tenant cannot create tenants, mint keys even for its OWN tenant_id, or upload wildcard cert!
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/tenants",
+            "/internal/v1/tenants",
             &[
                 ("Authorization", &auth1),
                 ("Content-Type", "application/json"),
@@ -2543,9 +2647,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/tenants/1/keys",
+            "/internal/v1/tenants/1/keys",
             &[
                 ("Authorization", &auth1),
                 ("Content-Type", "application/json"),
@@ -2557,14 +2661,14 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/ingress/certs",
+            "/internal/v1/ingress/wildcard-certs",
             &[
                 ("Authorization", &auth1),
                 ("Content-Type", "application/json"),
             ],
-            r#"{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"C","private_key":"K"}"#,
+            r#"{"cert_chain_pem":"C","private_key":"K"}"#,
         )
         .status,
         403
@@ -2580,17 +2684,17 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
                 ("Authorization", &auth1),
                 ("Content-Type", "application/json"),
             ],
-            r#"{"cert_id":5,"tenant_id":2,"cert_chain_pem":"C","private_key":"K"}"#,
+            r#"{"tenant_id":2,"cert_chain_pem":"C","private_key":"K"}"#,
         )
         .status,
         403
     );
 
-    // Minor 4: Invalid initial `api_key` on POST /v1/tenants MUST NOT leave a half-created tenant!
+    // Minor 4: Invalid initial `api_key` on POST /internal/v1/tenants MUST NOT leave a half-created tenant!
     let bad_key_tenant = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &[
             ("Authorization", auth_admin),
             ("Content-Type", "application/json"),
@@ -2600,9 +2704,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     assert_eq!(bad_key_tenant.status, 400);
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/tenants/777",
+            "/internal/v1/tenants/777",
             &[("Authorization", auth_admin)],
             "",
         )
@@ -2611,21 +2715,28 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
         "invalid api_key must not leave a half-created tenant behind"
     );
 
-    // M2: Tenant keys rejected with 403 on GET /v1/workers and GET /v1/frontend/workers (Admin 200).
-    assert_eq!(
-        http_send(addr, "GET", "/v1/workers", &[("Authorization", &auth1)], "").status,
-        403
-    );
+    // M2: Tenant keys rejected with 403 on GET /internal/v1/workers (Admin 200); public /v1/workers is 404.
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/frontend/workers",
+            "/internal/v1/workers",
             &[("Authorization", &auth1)],
             ""
         )
         .status,
         403
+    );
+    assert_eq!(
+        http_send(
+            int_addr,
+            "GET",
+            "/internal/v1/workers",
+            &[("Authorization", auth_admin)],
+            ""
+        )
+        .status,
+        200
     );
     assert_eq!(
         http_send(
@@ -2636,18 +2747,7 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
             ""
         )
         .status,
-        200
-    );
-    assert_eq!(
-        http_send(
-            addr,
-            "GET",
-            "/v1/frontend/workers",
-            &[("Authorization", auth_admin)],
-            ""
-        )
-        .status,
-        200
+        404
     );
 
     // B1 & B7: Register domain & ACME challenge as Tenant 1; Tenant 1 cannot self-verify (B7),
@@ -2709,11 +2809,11 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
         201
     );
 
-    // B7: Tenant 1 echoing back its own txt_token gets 403 Forbidden!
+    // B7: Tenant 1 echoing back its own txt_token gets 403 Forbidden on internal verify (and 404 on public)!
     let self_verify = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/ingress/domains/api.customer.com/verify",
+        "/internal/v1/ingress/domains/api.customer.com/verify",
         &[
             ("Authorization", &auth1),
             ("Content-Type", "application/json"),
@@ -2724,9 +2824,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     // Domain MUST still fail closed on admin lookup!
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/ingress/lookup?host=api.customer.com",
+            "/internal/v1/ingress/lookup?host=api.customer.com",
             &[("Authorization", auth_admin)],
             "",
         )
@@ -2737,9 +2837,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     // Admin verifies -> now resolvable by Admin only.
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/ingress/domains/api.customer.com/verify",
+            "/internal/v1/ingress/domains/api.customer.com/verify",
             &[
                 ("Authorization", auth_admin),
                 ("Content-Type", "application/json"),
@@ -2751,9 +2851,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/ingress/lookup?host=api.customer.com",
+            "/internal/v1/ingress/lookup?host=api.customer.com",
             &[("Authorization", auth_admin)],
             "",
         )
@@ -2761,12 +2861,12 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
         200
     );
 
-    // B1: Tenant 2 (and Tenant 1) MUST get 403 Forbidden on /v1/ingress/lookup & /v1/ingress/acme/...!
+    // B1: Tenant 2 (and Tenant 1) MUST get 403 Forbidden on /internal/v1/ingress/lookup & /internal/v1/ingress/acme/...!
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/ingress/lookup?host=api.customer.com",
+            "/internal/v1/ingress/lookup?host=api.customer.com",
             &[("Authorization", &auth2)],
             "",
         )
@@ -2775,9 +2875,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/ingress/acme/api.customer.com/tok-secret",
+            "/internal/v1/ingress/acme/api.customer.com/tok-secret",
             &[("Authorization", &auth2)],
             "",
         )
@@ -2787,9 +2887,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     // Unauthenticated gets 401 on both.
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/ingress/lookup?host=api.customer.com",
+            "/internal/v1/ingress/lookup?host=api.customer.com",
             &[],
             ""
         )
@@ -2798,9 +2898,9 @@ fn security_b1_b2_b7_m2_admin_authz_unauth_hijack_self_verify_and_minors() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/ingress/acme/api.customer.com/tok-secret",
+            "/internal/v1/ingress/acme/api.customer.com/tok-secret",
             &[],
             ""
         )
@@ -2864,6 +2964,19 @@ impl HomeNetworkApi {
         )
     }
 
+    fn internal_request(&self, auth: &str, method: &str, path: &str, body: &str) -> RawHttpResp {
+        http_send(
+            self.api.internal_addr(),
+            method,
+            path,
+            &[
+                ("Authorization", auth),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        )
+    }
+
     fn job(&self, auth: &str, placement: Option<u64>) -> JobId {
         let resp = self.request(auth, "POST", "/v1/sandboxes", "{}");
         assert_eq!(resp.status, 201, "{}", resp.body);
@@ -2880,10 +2993,10 @@ impl HomeNetworkApi {
     }
 
     fn lookup_alias(&self, network: u64, alias: &str) -> RawHttpResp {
-        self.request(
+        self.internal_request(
             Self::ADMIN,
             "GET",
-            &format!("/v1/internal/aliases?network_id={network}&alias={alias}"),
+            &format!("/internal/v1/aliases?network_id={network}&alias={alias}"),
             "",
         )
     }
@@ -2895,34 +3008,44 @@ fn home_network_alias_defaults_and_ownership() {
     for (placement, home) in [(None, 1), (Some(2), 2)] {
         let id = h.job(&h.owner, placement);
         for auth in [&*h.owner, HomeNetworkApi::ADMIN] {
-            let resp = h.request(
+            let resp = h.internal_request(
                 auth,
                 "PUT",
-                "/v1/aliases/web",
+                "/internal/v1/aliases/web",
                 &format!(r#"{{"tenant_id":20,"job_id":"{id}"}}"#),
             );
             assert_eq!(resp.status, 200, "{}", resp.body);
             assert_eq!(extract_json_u64(&resp.body, "network_id"), Some(home));
         }
-        let foreign = h.request(
-            &h.other,
-            "PUT",
-            "/v1/aliases/web",
-            &format!(r#"{{"job_id":"{id}","network_id":{home}}}"#),
-        );
-        assert_eq!(foreign.status, 404);
-        let wrong = h.request(
+        // Public alias route omits network_id cleanly.
+        let pub_resp = h.request(
             &h.owner,
             "PUT",
             "/v1/aliases/web",
+            &format!(r#"{{"job_id":"{id}"}}"#),
+        );
+        assert_eq!(pub_resp.status, 200, "{}", pub_resp.body);
+        assert!(!pub_resp.body.contains("network_id"), "{}", pub_resp.body);
+
+        let foreign = h.internal_request(
+            &h.other,
+            "PUT",
+            "/internal/v1/aliases/web",
+            &format!(r#"{{"job_id":"{id}","network_id":{home}}}"#),
+        );
+        assert_eq!(foreign.status, 404);
+        let wrong = h.internal_request(
+            &h.owner,
+            "PUT",
+            "/internal/v1/aliases/web",
             &format!(r#"{{"job_id":"{id}","network_id":99}}"#),
         );
         assert_eq!(wrong.status, 403);
         let mesh = rvisor_protocol::MESH_ID_BIT | 99;
-        let named = h.request(
+        let named = h.internal_request(
             HomeNetworkApi::ADMIN,
             "PUT",
-            "/v1/aliases/mesh-web",
+            "/internal/v1/aliases/mesh-web",
             &format!(r#"{{"tenant_id":20,"job_id":"{id}","network_id":{mesh}}}"#),
         );
         assert_eq!(named.status, 200, "{}", named.body);
@@ -2935,18 +3058,22 @@ fn tenant_cannot_bind_a_mesh_alias_for_its_own_job() {
     let h = HomeNetworkApi::new();
     let job = h.job(&h.owner, None);
     let mesh = rvisor_protocol::MESH_ID_BIT | 42;
-    let alias = "/v1/aliases/web";
+    let int_alias = "/internal/v1/aliases/web";
     let body = format!(r#"{{"job_id":"{job}","network_id":{mesh}}}"#);
 
     assert_eq!(
-        h.request(&h.owner, "PUT", alias, &body).status,
+        h.internal_request(&h.owner, "PUT", int_alias, &body).status,
         403,
         "a tenant cannot bind a mesh alias for its own job"
     );
     assert_eq!(h.lookup_alias(mesh, "web").status, 404);
-    assert_eq!(h.request(&h.owner, "GET", alias, "").status, 404);
     assert_eq!(
-        h.request(HomeNetworkApi::ADMIN, "PUT", alias, &body).status,
+        h.request(&h.owner, "GET", "/v1/aliases/web", "").status,
+        404
+    );
+    assert_eq!(
+        h.internal_request(HomeNetworkApi::ADMIN, "PUT", int_alias, &body)
+            .status,
         200
     );
     let resolved = h.lookup_alias(mesh, "web");
@@ -2963,7 +3090,7 @@ fn home_network_single_job_ingress_defaults_and_ownership() {
     for (placement, home) in [(Some(1), 1), (None, 2)] {
         let id = h.job(&h.owner, placement);
         let route = |auth: &str, network: &str| {
-            h.request(auth, "POST", "/v1/ingress/routes", &format!(r#"{{"tenant_id":20,"hostname":"web.apps.rvisor.local","target":{{"kind":"single_job","job_id":"{id}"{network}}}}}"#))
+            h.internal_request(auth, "POST", "/internal/v1/ingress/routes", &format!(r#"{{"tenant_id":20,"hostname":"web.apps.rvisor.local","target":{{"kind":"single_job","job_id":"{id}"{network}}}}}"#))
         };
         for auth in [&*h.owner, HomeNetworkApi::ADMIN] {
             let resp = route(auth, "");
@@ -2978,10 +3105,10 @@ fn home_network_single_job_ingress_defaults_and_ownership() {
         let explicit = route(HomeNetworkApi::ADMIN, r#","network_id":99"#);
         assert_eq!(explicit.status, 201, "{}", explicit.body);
         assert_eq!(extract_json_u64(&explicit.body, "network_id"), Some(99));
-        let stored = h.request(
+        let stored = h.internal_request(
             HomeNetworkApi::ADMIN,
             "GET",
-            "/v1/ingress/lookup?host=web.apps.rvisor.local",
+            "/internal/v1/ingress/lookup?host=web.apps.rvisor.local",
             "",
         );
         assert_eq!(stored.status, 200, "{}", stored.body);
@@ -3010,10 +3137,10 @@ fn home_network_alias_cannot_name_another_job() {
     let pending = h.job(&h.owner, None);
     for network in [private, pending] {
         let id = network.private_network_id().unwrap();
-        let resp = h.request(
+        let resp = h.internal_request(
             HomeNetworkApi::ADMIN,
             "PUT",
-            "/v1/aliases/other",
+            "/internal/v1/aliases/other",
             &format!(r#"{{"tenant_id":20,"job_id":"{target}","network_id":{id}}}"#),
         );
         assert_eq!(resp.status, 403, "{}", resp.body);
@@ -3037,20 +3164,15 @@ fn admin_alias_belongs_to_the_job_tenant() {
     );
     let home = job.private_network_id().unwrap();
     let mesh = rvisor_protocol::MESH_ID_BIT | 99;
-    let named = h.request(
+    let named = h.internal_request(
         HomeNetworkApi::ADMIN,
         "PUT",
-        "/v1/aliases/shared",
+        "/internal/v1/aliases/shared",
         &format!(r#"{{"job_id":"{job}","network_id":{mesh}}}"#),
     );
     assert_eq!(named.status, 200, "{}", named.body);
     for (network, alias) in [(home, "web"), (mesh, "shared")] {
-        let lookup = h.request(
-            HomeNetworkApi::ADMIN,
-            "GET",
-            &format!("/v1/internal/aliases?network_id={network}&alias={alias}"),
-            "",
-        );
+        let lookup = h.lookup_alias(network, alias);
         assert_eq!(lookup.status, 200, "{}", lookup.body);
         assert_eq!(extract_json_u64(&lookup.body, "tenant_id"), Some(20));
         assert_eq!(
@@ -3173,10 +3295,10 @@ fn mesh_aliases_keep_one_owner_until_the_last_name_is_removed() {
     let second = h.job(&h.owner, None);
     let mesh = rvisor_protocol::MESH_ID_BIT | 42;
     let put = |tenant, job, name| {
-        h.request(
+        h.internal_request(
             HomeNetworkApi::ADMIN,
             "PUT",
-            &format!("/v1/aliases/{name}"),
+            &format!("/internal/v1/aliases/{name}"),
             &format!(r#"{{"tenant_id":{tenant},"job_id":"{job}","network_id":{mesh}}}"#),
         )
     };
@@ -3216,10 +3338,10 @@ fn mesh_sibling_survives_delete_and_rebinding_the_last_name_releases_the_mesh() 
     let mesh = rvisor_protocol::MESH_ID_BIT | 42;
     let home = web.private_network_id().unwrap();
     let bind = |name, job, network| {
-        h.request(
+        h.internal_request(
             HomeNetworkApi::ADMIN,
             "PUT",
-            &format!("/v1/aliases/{name}"),
+            &format!("/internal/v1/aliases/{name}"),
             &format!(r#"{{"job_id":"{job}","network_id":{network}}}"#),
         )
         .status
@@ -3293,6 +3415,7 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let auth_a = format!("Bearer {ka}");
     let auth_b = format!("Bearer {kb}");
 
@@ -3465,9 +3588,9 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "PUT",
-            "/v1/aliases/db",
+            "/internal/v1/aliases/db",
             &[
                 ("Authorization", &auth_b),
                 ("Content-Type", "application/json"),
@@ -3517,8 +3640,8 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
     let auth_a = format!("Bearer {ka}");
     let auth_b = format!("Bearer {kb}");
 
-    // 1. Cross-tenant identical `request_id`: Tenant A and Tenant B submit the EXACT SAME
-    //    `request_id` on the same shard -> domain separation prevents collision/leak!
+    // 1. Cross-tenant identical `Idempotency-Key`: Tenant A and Tenant B submit the EXACT SAME
+    //    `Idempotency-Key` on the same shard -> domain separation prevents collision/leak!
     let (shared_req_hex, _) = req_id_hex(7, 77);
     let a_create = http_send(
         addr,
@@ -3527,8 +3650,9 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
         &[
             ("Authorization", &auth_a),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &shared_req_hex),
         ],
-        &format!(r#"{{"request_id":"{shared_req_hex}"}}"#),
+        "{}",
     );
     assert_eq!(a_create.status, 201, "body={}", a_create.body);
     let a_job_str = extract_json_str(&a_create.body, "job_id").unwrap();
@@ -3541,8 +3665,9 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
         &[
             ("Authorization", &auth_b),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &shared_req_hex),
         ],
-        &format!(r#"{{"request_id":"{shared_req_hex}"}}"#),
+        "{}",
     );
     assert_eq!(
         b_create.status, 201,
@@ -3555,7 +3680,7 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
         "Tenant B MUST NOT receive Tenant A's JobId"
     );
 
-    // Tenant B retrying the same request_id deduplicates to Tenant B's OWN job (200 OK).
+    // Tenant B retrying the same Idempotency-Key deduplicates to Tenant B's OWN job (200 OK).
     let b_retry = http_send(
         addr,
         "POST",
@@ -3563,8 +3688,9 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
         &[
             ("Authorization", &auth_b),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &shared_req_hex),
         ],
-        &format!(r#"{{"request_id":"{shared_req_hex}"}}"#),
+        "{}",
     );
     assert_eq!(b_retry.status, 200);
     assert_eq!(extract_json_str(&b_retry.body, "job_id"), Some(b_job_str));
@@ -3645,8 +3771,9 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
         &[
             ("Authorization", &format!("Bearer {kb2}")),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &shared_req_hex),
         ],
-        &format!(r#"{{"request_id":"{shared_req_hex}"}}"#),
+        "{}",
     );
     assert_eq!(
         collide_resp.status, 409,
@@ -3695,12 +3822,13 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
     let hijack_resume = http_send(
         addr,
         "POST",
-        "/v1/sandboxes",
+        &format!("/v1/sandboxes/{a_job_str}/resume"),
         &[
             ("Authorization", &auth_b),
             ("Content-Type", "application/json"),
+            ("Idempotency-Key", &collide_hex),
         ],
-        &format!(r#"{{"request_id":"{collide_hex}","mode":"resume","job_id":"{a_job_str}"}}"#),
+        "{}",
     );
     assert_eq!(
         hijack_resume.status, 404,
@@ -3737,12 +3865,12 @@ fn security_b5_fail_closed_resume_and_cross_tenant_request_id_isolation() {
     let resume_503 = http_send(
         api_dead.local_addr(),
         "POST",
-        "/v1/sandboxes",
+        "/v1/sandboxes/job-0000000000000001/resume",
         &[
             ("Authorization", &format!("Bearer {kb_dead}")),
             ("Content-Type", "application/json"),
         ],
-        r#"{"mode":"resume","job_id":"job-0000000000000001"}"#,
+        "{}",
     );
     assert_eq!(
         resume_503.status, 503,
@@ -3775,6 +3903,7 @@ fn security_b6_cross_tenant_private_key_isolation_after_domain_transfer() {
     )
     .expect("start api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let auth_a = format!("Bearer {ka}");
     let auth_b = format!("Bearer {kb}");
     let auth_admin = "Bearer admin-b6";
@@ -3825,9 +3954,9 @@ fn security_b6_cross_tenant_private_key_isolation_after_domain_transfer() {
     let txt_a = extract_json_str(&reg_a.body, "txt_token").unwrap();
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/ingress/domains/handoff.example.org/verify",
+            "/internal/v1/ingress/domains/handoff.example.org/verify",
             &[
                 ("Authorization", auth_admin),
                 ("Content-Type", "application/json"),
@@ -3846,7 +3975,7 @@ fn security_b6_cross_tenant_private_key_isolation_after_domain_transfer() {
                 ("Authorization", &auth_a),
                 ("Content-Type", "application/json"),
             ],
-            r#"{"cert_id":10,"hostname":"handoff.example.org","cert_chain_pem":"CERT-A","private_key":"TENANT-A-PRIVATE-KEY"}"#,
+            r#"{"hostname":"handoff.example.org","cert_chain_pem":"CERT-A","private_key":"TENANT-A-PRIVATE-KEY"}"#,
         )
         .status,
         201
@@ -3897,9 +4026,9 @@ fn security_b6_cross_tenant_private_key_isolation_after_domain_transfer() {
     let txt_b = extract_json_str(&reg_b.body, "txt_token").unwrap();
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/ingress/domains/handoff.example.org/verify",
+            "/internal/v1/ingress/domains/handoff.example.org/verify",
             &[
                 ("Authorization", auth_admin),
                 ("Content-Type", "application/json"),
@@ -3944,7 +4073,7 @@ fn security_b6_cross_tenant_private_key_isolation_after_domain_transfer() {
                 ("Authorization", &auth_b),
                 ("Content-Type", "application/json"),
             ],
-            r#"{"cert_id":10,"hostname":"handoff.example.org","cert_chain_pem":"CERT-B","private_key":"TENANT-B-PRIVATE-KEY"}"#,
+            r#"{"hostname":"handoff.example.org","cert_chain_pem":"CERT-B","private_key":"TENANT-B-PRIVATE-KEY"}"#,
         )
         .status,
         201
@@ -4011,7 +4140,7 @@ fn security_b8_concurrent_reconcile_and_m1_exhausted_not_leader_returns_503() {
         "exhausted NotLeader MUST return 503, never 400: {}",
         nl_resp.body
     );
-    assert!(nl_resp.body.contains(r#""error":"leader_unavailable""#));
+    assert!(nl_resp.body.contains(r#""error":"service_unavailable""#));
     stop_f.store(true, Ordering::Release);
     drop(api_nl);
     let _ = f_thread.join();
@@ -4049,7 +4178,7 @@ fn security_b8_concurrent_reconcile_and_m1_exhausted_not_leader_returns_503() {
             let _ = http_send(
                 addr,
                 "GET",
-                "/v1/tenants/10/quotas",
+                "/v1/quotas",
                 &[("Authorization", &auth_rc)],
                 "",
             );
@@ -4067,8 +4196,9 @@ fn security_b8_concurrent_reconcile_and_m1_exhausted_not_leader_returns_503() {
             &[
                 ("Authorization", &auth_hdr),
                 ("Content-Type", "application/json"),
+                ("Idempotency-Key", &hex),
             ],
-            &format!(r#"{{"request_id":"{hex}","tier":"on-demand","memory_mib":256}}"#),
+            r#"{"tier":"on-demand","ram_mib":256}"#,
         );
         match r.status {
             201 => created += 1,
@@ -4269,22 +4399,22 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
         ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
     ))
     .expect("start unauth api");
-    let uaddr = unauth_api.local_addr();
+    let uaddr = unauth_api.internal_addr();
     for (method, path, body) in [
-        ("GET", "/v1/internal/aliases?network_id=10&alias=web", ""),
+        ("GET", "/internal/v1/aliases?network_id=10&alias=web", ""),
         (
             "POST",
-            "/v1/internal/ingress/wakeup",
+            "/internal/v1/ingress/wakeup",
             r#"{"service_id":"svc-1","timeout_ms":100}"#,
         ),
         (
             "POST",
-            "/v1/internal/ingress/certs/fetch",
+            "/internal/v1/ingress/certs/fetch",
             r#"{"hostname":"a.apps.rvisor.local","tenant_id":10,"cert_id":1}"#,
         ),
         (
             "POST",
-            "/v1/internal/ingress/sign",
+            "/internal/v1/ingress/sign",
             &format!(
                 r#"{{"hostname":"a.apps.rvisor.local","tenant_id":10,"cert_id":1,"scheme":"ecdsa_p256_sha256","payload_b64":"{valid_payload_b64}"}}"#
             ),
@@ -4328,6 +4458,7 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     )
     .expect("start authz matrix api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
 
     // Seed an alias, a ready replica-pool route, and the platform wildcard cert.
     api.aliases()
@@ -4381,13 +4512,13 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
 
     // Unauthenticated & bogus token -> 401 on all 4 internal endpoints.
     for (method, path, body) in [
-        ("GET", "/v1/internal/aliases?network_id=100&alias=web", ""),
-        ("POST", "/v1/internal/ingress/wakeup", wakeup_body),
-        ("POST", "/v1/internal/ingress/certs/fetch", fetch_body),
-        ("POST", "/v1/internal/ingress/sign", sign_body.as_str()),
+        ("GET", "/internal/v1/aliases?network_id=100&alias=web", ""),
+        ("POST", "/internal/v1/ingress/wakeup", wakeup_body),
+        ("POST", "/internal/v1/ingress/certs/fetch", fetch_body),
+        ("POST", "/internal/v1/ingress/sign", sign_body.as_str()),
     ] {
         let unauth = http_send(
-            addr,
+            int_addr,
             method,
             path,
             &[("Content-Type", "application/json")],
@@ -4401,7 +4532,7 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
         assert_eq!(unauth.header("www-authenticate"), Some("Bearer"));
 
         let bogus = http_send(
-            addr,
+            int_addr,
             method,
             path,
             &[
@@ -4414,7 +4545,7 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
 
         // Duplicate Authorization headers MUST be rejected with 401.
         let dup = http_send(
-            addr,
+            int_addr,
             method,
             path,
             &[
@@ -4428,7 +4559,7 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
 
         // Tenant API key -> 403 on all 4 internal endpoints.
         let ten = http_send(
-            addr,
+            int_addr,
             method,
             path,
             &[
@@ -4441,7 +4572,7 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
 
         // Admin API key -> 200 on all 4 internal endpoints.
         let adm = http_send(
-            addr,
+            int_addr,
             method,
             path,
             &[
@@ -4456,9 +4587,9 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     // ingress_signer_token -> 200 ONLY on /certs/fetch and /sign!
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/internal/ingress/certs/fetch",
+            "/internal/v1/ingress/certs/fetch",
             &[
                 ("Authorization", signer_hdr),
                 ("Content-Type", "application/json"),
@@ -4470,9 +4601,9 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/internal/ingress/sign",
+            "/internal/v1/ingress/sign",
             &[
                 ("Authorization", signer_hdr),
                 ("Content-Type", "application/json"),
@@ -4483,21 +4614,32 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
         200
     );
 
-    // ingress_signer_token MUST be rejected (403) on unrelated admin/tenant/internal endpoints!
-    for (method, path, body) in [
+    // ingress_signer_token MUST be rejected (401/403) on unrelated admin/tenant/internal endpoints!
+    for (target_addr, method, path, body) in [
         (
+            int_addr,
             "POST",
-            "/v1/tenants",
+            "/internal/v1/tenants",
             r#"{"tenant_id":99,"name":"escalated"}"#,
         ),
-        ("GET", "/v1/tenants", ""),
-        ("GET", "/v1/internal/aliases?network_id=100&alias=web", ""),
-        ("POST", "/v1/internal/ingress/wakeup", wakeup_body),
-        ("GET", "/v1/ingress/lookup?host=warm.apps.rvisor.local", ""),
-        ("POST", "/v1/sandboxes", "{}"),
+        (int_addr, "GET", "/internal/v1/tenants", ""),
+        (
+            int_addr,
+            "GET",
+            "/internal/v1/aliases?network_id=100&alias=web",
+            "",
+        ),
+        (int_addr, "POST", "/internal/v1/ingress/wakeup", wakeup_body),
+        (
+            int_addr,
+            "GET",
+            "/internal/v1/ingress/lookup?host=warm.apps.rvisor.local",
+            "",
+        ),
+        (addr, "POST", "/v1/sandboxes", "{}"),
     ] {
         let r = http_send(
-            addr,
+            target_addr,
             method,
             path,
             &[
@@ -4517,9 +4659,9 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     // Wrong HTTP methods -> 405 Method Not Allowed.
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/internal/aliases?network_id=100&alias=web",
+            "/internal/v1/aliases?network_id=100&alias=web",
             &[("Authorization", admin_hdr)],
             "",
         )
@@ -4528,9 +4670,9 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/internal/ingress/wakeup",
+            "/internal/v1/ingress/wakeup",
             &[("Authorization", admin_hdr)],
             "",
         )
@@ -4539,9 +4681,9 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/internal/ingress/certs/fetch",
+            "/internal/v1/ingress/certs/fetch",
             &[("Authorization", signer_hdr)],
             "",
         )
@@ -4550,9 +4692,9 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     );
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "GET",
-            "/v1/internal/ingress/sign",
+            "/internal/v1/ingress/sign",
             &[("Authorization", signer_hdr)],
             "",
         )
@@ -4564,27 +4706,33 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     let tmp = temp_dir("api-cli-signer-tok");
     let state_dir = tmp.path().join("state");
     let addr_file = tmp.path().join("api.addr");
+    let int_addr_file = tmp.path().join("api-internal.addr");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-api"));
     cmd.args([
         "--listen",
+        "127.0.0.1:0",
+        "--internal-listen",
         "127.0.0.1:0",
         "--state-dir",
         state_dir.to_str().unwrap(),
         "--addr-file",
         addr_file.to_str().unwrap(),
+        "--internal-addr-file",
+        int_addr_file.to_str().unwrap(),
         "--api-key",
         "cli-admin-root",
         "--ingress-signer-token",
         "cli-signer-secret",
     ]);
     let _child = ChildGuard::spawn(&mut cmd);
-    let cli_addr = wait_for_addr_file(&addr_file, Duration::from_secs(5));
+    let _cli_addr = wait_for_addr_file(&addr_file, Duration::from_secs(5));
+    let cli_int_addr = wait_for_addr_file(&int_addr_file, Duration::from_secs(5));
 
-    // Signer token rejected on POST /v1/tenants, accepted past auth on /certs/fetch (404 not_found).
+    // Signer token rejected on POST /internal/v1/tenants, accepted past auth on /certs/fetch (404 not_found).
     let cli_tenants = http_send(
-        cli_addr,
+        cli_int_addr,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &[
             ("Authorization", "Bearer cli-signer-secret"),
             ("Content-Type", "application/json"),
@@ -4594,9 +4742,9 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
     assert_eq!(cli_tenants.status, 403, "body={}", cli_tenants.body);
 
     let cli_fetch = http_send(
-        cli_addr,
+        cli_int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", "Bearer cli-signer-secret"),
             ("Content-Type", "application/json"),
@@ -4629,6 +4777,7 @@ fn internal_aliases_lookup_found_missing_bad_query_and_percent_encoding() {
     )
     .expect("start alias api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let admin_hdr = "Bearer admin-alias-key";
     let auth_a = format!("Bearer {ka}");
     let auth_b = format!("Bearer {kb}");
@@ -4699,9 +4848,9 @@ fn internal_aliases_lookup_found_missing_bad_query_and_percent_encoding() {
 
     // 1. Found on each home network with exact JSON fields matching api_client.rs.
     let r10 = http_send(
-        addr,
+        int_addr,
         "GET",
-        &format!("/v1/internal/aliases?network_id={net_a}&alias=db-primary"),
+        &format!("/internal/v1/aliases?network_id={net_a}&alias=db-primary"),
         &[("Authorization", admin_hdr)],
         "",
     );
@@ -4715,9 +4864,9 @@ fn internal_aliases_lookup_found_missing_bad_query_and_percent_encoding() {
     assert_eq!(extract_json_u64(&r10.body, "tenant_id"), Some(10));
 
     let r20 = http_send(
-        addr,
+        int_addr,
         "GET",
-        &format!("/v1/internal/aliases?network_id={net_b}&alias=db-primary"),
+        &format!("/internal/v1/aliases?network_id={net_b}&alias=db-primary"),
         &[("Authorization", admin_hdr)],
         "",
     );
@@ -4728,9 +4877,9 @@ fn internal_aliases_lookup_found_missing_bad_query_and_percent_encoding() {
 
     // 2. Percent-encoded alias (`DB%2DPRIMARY` -> `db-primary`) resolves cleanly.
     let pct = http_send(
-        addr,
+        int_addr,
         "GET",
-        &format!("/v1/internal/aliases?network_id={net_a}&alias=DB%2DPRIMARY"),
+        &format!("/internal/v1/aliases?network_id={net_a}&alias=DB%2DPRIMARY"),
         &[("Authorization", admin_hdr)],
         "",
     );
@@ -4739,10 +4888,10 @@ fn internal_aliases_lookup_found_missing_bad_query_and_percent_encoding() {
 
     // 3. Missing alias or wrong network_id -> 404 alias_not_found.
     for path in [
-        &format!("/v1/internal/aliases?network_id={net_a}&alias=missing"),
-        "/v1/internal/aliases?network_id=999&alias=db-primary",
+        &format!("/internal/v1/aliases?network_id={net_a}&alias=missing"),
+        "/internal/v1/aliases?network_id=999&alias=db-primary",
     ] {
-        let miss = http_send(addr, "GET", path, &[("Authorization", admin_hdr)], "");
+        let miss = http_send(int_addr, "GET", path, &[("Authorization", admin_hdr)], "");
         assert_eq!(miss.status, 404, "path={path} body={}", miss.body);
         assert_eq!(
             extract_json_str(&miss.body, "error").as_deref(),
@@ -4752,17 +4901,23 @@ fn internal_aliases_lookup_found_missing_bad_query_and_percent_encoding() {
 
     // 4. Malformed / missing query parameters -> 400 Bad Request.
     for bad_path in [
-        "/v1/internal/aliases",
-        "/v1/internal/aliases?alias=db-primary",
-        "/v1/internal/aliases?network_id=notanumber&alias=db-primary",
-        "/v1/internal/aliases?network_id=-1&alias=db-primary",
-        "/v1/internal/aliases?network_id=10",
-        "/v1/internal/aliases?network_id=10&alias=",
-        "/v1/internal/aliases?network_id=10&alias=%20%20",
-        "/v1/internal/aliases?network_id=10&alias=bad%2",
-        "/v1/internal/aliases?network_id=10&alias=bad%ZZ",
+        "/internal/v1/aliases",
+        "/internal/v1/aliases?alias=db-primary",
+        "/internal/v1/aliases?network_id=notanumber&alias=db-primary",
+        "/internal/v1/aliases?network_id=-1&alias=db-primary",
+        "/internal/v1/aliases?network_id=10",
+        "/internal/v1/aliases?network_id=10&alias=",
+        "/internal/v1/aliases?network_id=10&alias=%20%20",
+        "/internal/v1/aliases?network_id=10&alias=bad%2",
+        "/internal/v1/aliases?network_id=10&alias=bad%ZZ",
     ] {
-        let bad = http_send(addr, "GET", bad_path, &[("Authorization", admin_hdr)], "");
+        let bad = http_send(
+            int_addr,
+            "GET",
+            bad_path,
+            &[("Authorization", admin_hdr)],
+            "",
+        );
         assert_eq!(bad.status, 400, "path={bad_path} body={}", bad.body);
     }
 }
@@ -4780,7 +4935,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
         .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
     )
     .expect("start default wakeup api");
-    let addr = api_default.local_addr();
+    let addr = api_default.internal_addr();
     let admin_hdr = "Bearer admin-wake";
 
     api_default
@@ -4874,7 +5029,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     let warm = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -4900,7 +5055,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     let unknown = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -4921,7 +5076,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     let timeout_resp = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -4943,7 +5098,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     let unavail = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -4965,7 +5120,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
         let bad = http_send(
             addr,
             "POST",
-            "/v1/internal/ingress/wakeup",
+            "/internal/v1/ingress/wakeup",
             &[
                 ("Authorization", admin_hdr),
                 ("Content-Type", "application/json"),
@@ -5008,7 +5163,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     let woke_bg = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -5044,13 +5199,13 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
         .with_ingress_wakeup_handler(Arc::clone(&custom_handler) as Arc<dyn IngressWakeupHandler>),
     )
     .expect("start custom wakeup api");
-    let caddr = api_custom.local_addr();
+    let caddr = api_custom.internal_addr();
     let c_admin = "Bearer admin-wake-custom";
 
     let woken = http_send(
         caddr,
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", c_admin),
             ("Content-Type", "application/json"),
@@ -5069,11 +5224,11 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     );
     let woken_ver = extract_json_u64(&woken.body, "directory_version").unwrap();
 
-    // Subsequent GET /v1/ingress/lookup sees the newly woken replica at the exact directory_version.
+    // Subsequent GET /internal/v1/ingress/lookup sees the newly woken replica at the exact directory_version.
     let lookup = http_send(
         caddr,
         "GET",
-        "/v1/ingress/lookup?host=zero-custom.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=zero-custom.apps.rvisor.local",
         &[("Authorization", c_admin)],
         "",
     );
@@ -5088,7 +5243,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
     let custom_to = http_send(
         caddr,
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", c_admin),
             ("Content-Type", "application/json"),
@@ -5125,6 +5280,7 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
     )
     .expect("start cert fetch api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let admin_hdr = "Bearer admin-cert-fetch";
     let signer_hdr = "Bearer signer-cert-fetch";
     let auth_a = format!("Bearer {ka}");
@@ -5192,7 +5348,7 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
         201
     );
 
-    // Verified custom domain for Tenant 10 with dedicated cert_id=7.
+    // Verified custom domain for Tenant 10 with server-assigned opaque cert-* ID.
     let reg_a = http_send(
         addr,
         "POST",
@@ -5207,9 +5363,9 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
     let txt_a = extract_json_str(&reg_a.body, "txt_token").unwrap();
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/ingress/domains/secure.tenant-a.example/verify",
+            "/internal/v1/ingress/domains/secure.tenant-a.example/verify",
             &[
                 ("Authorization", admin_hdr),
                 ("Content-Type", "application/json"),
@@ -5220,22 +5376,24 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
         200
     );
     const SECRET_A: &str = "TENANT-A-PRIVATE-KEY-DO-NOT-LEAK";
-    assert_eq!(
-        http_send(
-            addr,
-            "POST",
-            "/v1/ingress/certs",
-            &[
-                ("Authorization", &auth_a),
-                ("Content-Type", "application/json"),
-            ],
-            &format!(
-                r#"{{"cert_id":7,"hostname":"secure.tenant-a.example","cert_chain_pem":"-----BEGIN CERTIFICATE-----\nCERT-A\n-----END CERTIFICATE-----\n","private_key":"{SECRET_A}"}}"#
-            ),
-        )
-        .status,
-        201
+    let cert_a_resp = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/certs",
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"hostname":"secure.tenant-a.example","cert_chain_pem":"-----BEGIN CERTIFICATE-----\nCERT-A\n-----END CERTIFICATE-----\n","private_key":"{SECRET_A}"}}"#
+        ),
     );
+    assert_eq!(cert_a_resp.status, 201, "body={}", cert_a_resp.body);
+    let cert_a_str = extract_json_str(&cert_a_resp.body, "cert_id").expect("opaque cert_id");
+    assert!(cert_a_str.starts_with("cert-"));
+    let cert_a_id =
+        rvisor_common::id::parse_opaque_id_u64(rvisor_common::id::ID_PREFIX_CERT, &cert_a_str)
+            .expect("decode opaque cert_id");
     assert_eq!(
         http_send(
             addr,
@@ -5245,7 +5403,7 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
                 ("Authorization", &auth_a),
                 ("Content-Type", "application/json"),
             ],
-            &format!(r#"{{"hostname":"secure.tenant-a.example","job_id":"{job_a}","cert_id":7}}"#),
+            &format!(r#"{{"hostname":"secure.tenant-a.example","job_id":"{job_a}","cert_id":"{cert_a_str}"}}"#),
         )
         .status,
         201
@@ -5283,14 +5441,16 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
 
     // 1. Valid tenant-matched custom domain fetch (uppercase + trailing dot normalized) -> 200 OK!
     let ok_custom = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
         ],
-        r#"{"hostname":"SECURE.TENANT-A.EXAMPLE.","tenant_id":10,"cert_id":7}"#,
+        &format!(
+            r#"{{"hostname":"SECURE.TENANT-A.EXAMPLE.","tenant_id":10,"cert_id":{cert_a_id}}}"#
+        ),
     );
     assert_eq!(ok_custom.status, 200, "body={}", ok_custom.body);
     assert_eq!(
@@ -5298,7 +5458,10 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
         Some("secure.tenant-a.example")
     );
     assert_eq!(extract_json_u64(&ok_custom.body, "tenant_id"), Some(10));
-    assert_eq!(extract_json_u64(&ok_custom.body, "cert_id"), Some(7));
+    assert_eq!(
+        extract_json_u64(&ok_custom.body, "cert_id"),
+        Some(cert_a_id)
+    );
     let priv_b64 = extract_json_str(&ok_custom.body, "private_key_b64").unwrap();
     assert_eq!(test_b64_decode(&priv_b64), SECRET_A.as_bytes());
     assert!(ok_custom.body.contains("CERT-A"));
@@ -5307,9 +5470,9 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
     //    and strictly rejects unrelated tenant_id=20!
     for allowed_tid in [0u64, 10u64] {
         let w = http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/internal/ingress/certs/fetch",
+            "/internal/v1/ingress/certs/fetch",
             &[
                 ("Authorization", signer_hdr),
                 ("Content-Type", "application/json"),
@@ -5323,9 +5486,9 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
         assert_eq!(decoded, wildcard_key);
     }
     let wrong_wild = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5337,14 +5500,16 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
 
     // 3. Cross-tenant mismatch MUST return 403 and NEVER leak Tenant 10's private key!
     let cross_tenant = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
         ],
-        r#"{"hostname":"secure.tenant-a.example","tenant_id":20,"cert_id":7}"#,
+        &format!(
+            r#"{{"hostname":"secure.tenant-a.example","tenant_id":20,"cert_id":{cert_a_id}}}"#
+        ),
     );
     assert_eq!(cross_tenant.status, 403, "body={}", cross_tenant.body);
     assert_eq!(
@@ -5360,9 +5525,9 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
 
     // 4. Pending custom domain, unknown cert_id, unknown host, and reserved domain fail closed.
     let pending = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5376,9 +5541,9 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
     );
 
     let wrong_cid = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5393,9 +5558,9 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
     assert!(!wrong_cid.body.contains(SECRET_A));
 
     let missing_host = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5405,9 +5570,9 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
     assert_eq!(missing_host.status, 404, "body={}", missing_host.body);
 
     let reserved = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5429,14 +5594,16 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
         200
     );
     let after_revoke = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
         ],
-        r#"{"hostname":"secure.tenant-a.example","tenant_id":10,"cert_id":7}"#,
+        &format!(
+            r#"{{"hostname":"secure.tenant-a.example","tenant_id":10,"cert_id":{cert_a_id}}}"#
+        ),
     );
     assert_eq!(after_revoke.status, 403, "body={}", after_revoke.body);
     assert_eq!(
@@ -5460,9 +5627,9 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
     let txt_b = extract_json_str(&reg_b.body, "txt_token").unwrap();
     assert_eq!(
         http_send(
-            addr,
+            int_addr,
             "POST",
-            "/v1/ingress/domains/secure.tenant-a.example/verify",
+            "/internal/v1/ingress/domains/secure.tenant-a.example/verify",
             &[
                 ("Authorization", admin_hdr),
                 ("Content-Type", "application/json"),
@@ -5488,22 +5655,24 @@ fn internal_ingress_cert_fetch_isolation_revocation_transfer_and_wildcard() {
     );
 
     let transfer_t10 = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
         ],
-        r#"{"hostname":"secure.tenant-a.example","tenant_id":10,"cert_id":7}"#,
+        &format!(
+            r#"{{"hostname":"secure.tenant-a.example","tenant_id":10,"cert_id":{cert_a_id}}}"#
+        ),
     );
     assert_eq!(transfer_t10.status, 403, "body={}", transfer_t10.body);
     assert!(!transfer_t10.body.contains(SECRET_A));
 
     let transfer_t20 = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5559,9 +5728,9 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
         )
         .unwrap();
     let unconf_resp = http_send(
-        api_no_signer.local_addr(),
+        api_no_signer.internal_addr(),
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", "Bearer signer-unconf"),
             ("Content-Type", "application/json"),
@@ -5591,7 +5760,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
         .with_ingress_sign_rate_limit(IngressSignRateLimit::new(2, 2)),
     )
     .expect("start signer api");
-    let addr = api.local_addr();
+    let addr = api.internal_addr();
     let signer_hdr = "Bearer signer-live-tok";
 
     // Register two verified custom domains + certs for Tenant 10 and Tenant 20.
@@ -5658,7 +5827,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
         let r = http_send(
             addr,
             "POST",
-            "/v1/internal/ingress/sign",
+            "/internal/v1/ingress/sign",
             &[
                 ("Authorization", signer_hdr),
                 ("Content-Type", "application/json"),
@@ -5678,7 +5847,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
     let bad_scheme = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5693,7 +5862,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
     let cross = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5713,7 +5882,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
     let s1 = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5732,7 +5901,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
     let s2 = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5753,7 +5922,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
     let s3_limited = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5778,7 +5947,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
     let t20_ok = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5795,7 +5964,7 @@ fn internal_ingress_sign_rfc8446_validation_rate_limit_isolation_and_unconfigure
     let s4_refilled = http_send(
         addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -5840,6 +6009,7 @@ fn internal_ingress_service_id_isolation_and_wakeup_hardening() {
     )
     .expect("start service_id isolation api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let admin_hdr = "Bearer admin-b1-sec";
     let auth_a = format!("Bearer {key_a}");
     let auth_b = format!("Bearer {key_b}");
@@ -5936,9 +6106,9 @@ fn internal_ingress_service_id_isolation_and_wakeup_hardening() {
 
     // Tenant A's scale-from-zero wakeup MUST time out (504), NEVER returning Tenant B's endpoint!
     let wake_cold = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -6011,9 +6181,9 @@ fn internal_ingress_service_id_isolation_and_wakeup_hardening() {
     assert_eq!(bind_a_sibling.status, 201, "body={}", bind_a_sibling.body);
 
     let wake_ok = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
@@ -6063,9 +6233,9 @@ fn internal_ingress_service_id_isolation_and_wakeup_hardening() {
     .expect("start clamp api");
 
     let clamp_resp = http_send(
-        api_clamp.local_addr(),
+        api_clamp.internal_addr(),
         "POST",
-        "/v1/internal/ingress/wakeup",
+        "/internal/v1/ingress/wakeup",
         &[
             ("Authorization", "Bearer admin-clamp"),
             ("Content-Type", "application/json"),
@@ -6099,24 +6269,28 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
     )
     .expect("start rotation api");
     let addr = api.local_addr();
+    let int_addr = api.internal_addr();
     let admin_hdr = "Bearer admin-rot";
     let signer_hdr = "Bearer signer-rot";
 
-    // Upload initial wildcard cert_id = 1 and register a platform wildcard route.
-    assert_eq!(
-        http_send(
-            addr,
-            "POST",
-            "/v1/ingress/certs",
-            &[
-                ("Authorization", admin_hdr),
-                ("Content-Type", "application/json"),
-            ],
-            r#"{"cert_id":1,"is_wildcard":true,"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nWILD-V1\n-----END CERTIFICATE-----\n","private_key":"WILD-KEY-V1"}"#,
-        )
-        .status,
-        201
+    // Upload initial wildcard cert via internal wildcard-certs endpoint (server allocates cert_id = 1).
+    let wc1 = http_send(
+        int_addr,
+        "POST",
+        "/internal/v1/ingress/wildcard-certs",
+        &[
+            ("Authorization", admin_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nWILD-V1\n-----END CERTIFICATE-----\n","private_key":"WILD-KEY-V1"}"#,
     );
+    assert_eq!(wc1.status, 201, "body={}", wc1.body);
+    let wc1_str = extract_json_str(&wc1.body, "cert_id").expect("opaque cert_id");
+    let wc1_id =
+        rvisor_common::id::parse_opaque_id_u64(rvisor_common::id::ID_PREFIX_CERT, &wc1_str)
+            .expect("decode wc1 cert_id");
+    assert_eq!(wc1_id, 1);
+
     assert_eq!(
         http_send(
             addr,
@@ -6133,9 +6307,9 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
     );
 
     let lookup_v1 = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=rot.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=rot.apps.rvisor.local",
         &[("Authorization", admin_hdr)],
         "",
     );
@@ -6144,9 +6318,9 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
     let ver_v1 = extract_json_u64(&lookup_v1.body, "directory_version").unwrap();
 
     let fetch_v1 = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -6159,26 +6333,28 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
         b"WILD-KEY-V1"
     );
 
-    // Rotate platform wildcard cert to cert_id = 2 via POST /v1/ingress/certs!
-    assert_eq!(
-        http_send(
-            addr,
-            "POST",
-            "/v1/ingress/certs",
-            &[
-                ("Authorization", admin_hdr),
-                ("Content-Type", "application/json"),
-            ],
-            r#"{"cert_id":2,"is_wildcard":true,"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nWILD-V2\n-----END CERTIFICATE-----\n","private_key":"WILD-KEY-V2"}"#,
-        )
-        .status,
-        201
+    // Rotate platform wildcard cert to cert_id = 2 via POST /internal/v1/ingress/wildcard-certs!
+    let wc2 = http_send(
+        int_addr,
+        "POST",
+        "/internal/v1/ingress/wildcard-certs",
+        &[
+            ("Authorization", admin_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nWILD-V2\n-----END CERTIFICATE-----\n","private_key":"WILD-KEY-V2"}"#,
     );
+    assert_eq!(wc2.status, 201, "body={}", wc2.body);
+    let wc2_str = extract_json_str(&wc2.body, "cert_id").expect("opaque cert_id");
+    let wc2_id =
+        rvisor_common::id::parse_opaque_id_u64(rvisor_common::id::ID_PREFIX_CERT, &wc2_str)
+            .expect("decode wc2 cert_id");
+    assert_eq!(wc2_id, 2);
 
     let lookup_v2 = http_send(
-        addr,
+        int_addr,
         "GET",
-        "/v1/ingress/lookup?host=rot.apps.rvisor.local",
+        "/internal/v1/ingress/lookup?host=rot.apps.rvisor.local",
         &[("Authorization", admin_hdr)],
         "",
     );
@@ -6191,9 +6367,9 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
 
     // Cert fetch and remote sign for cert_id = 2 succeed with WILD-KEY-V2; stale cert_id = 1 returns 404.
     let fetch_v2 = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -6208,9 +6384,9 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
     );
 
     let sign_v2 = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -6224,9 +6400,9 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
     assert_eq!(sig_v2[1], 2);
 
     let stale_v1 = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/certs/fetch",
+        "/internal/v1/ingress/certs/fetch",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -6243,9 +6419,9 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
     let huge_b64 = "A".repeat(8192);
     let calls_before = signer.calls();
     let oversized = http_send(
-        addr,
+        int_addr,
         "POST",
-        "/v1/internal/ingress/sign",
+        "/internal/v1/ingress/sign",
         &[
             ("Authorization", signer_hdr),
             ("Content-Type", "application/json"),
@@ -6303,9 +6479,9 @@ fn internal_ingress_wildcard_cert_rotation_and_sign_guards() {
 
     for i in 0..5 {
         let r = http_send(
-            api_unconf.local_addr(),
+            api_unconf.internal_addr(),
             "POST",
-            "/v1/internal/ingress/sign",
+            "/internal/v1/ingress/sign",
             &[
                 ("Authorization", "Bearer signer-unconf-rl"),
                 ("Content-Type", "application/json"),

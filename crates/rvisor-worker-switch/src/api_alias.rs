@@ -1,4 +1,4 @@
-//! HTTP/1.1 [`AliasFetch`] client for `GET /v1/internal/aliases?network_id=<u64>&alias=<name>`
+//! HTTP/1.1 [`AliasFetch`] client for `GET /internal/v1/aliases?network_id=<u64>&alias=<name>`
 //! and non-blocking [`ResolvingAliasDirectory`] implementing [`AliasDirectory`].
 
 use std::cmp::Ordering;
@@ -189,7 +189,7 @@ impl fmt::Debug for ApiAliasClientConfig {
 }
 
 /// Blocking HTTP/1.1 [`AliasFetch`] client for
-/// `GET /v1/internal/aliases?network_id=<u64>&alias=<name>`.
+/// `GET /internal/v1/aliases?network_id=<u64>&alias=<name>`.
 pub struct ApiAliasFetch {
     config: ApiAliasClientConfig,
     streams: ActiveStreams,
@@ -243,7 +243,7 @@ impl AliasFetch for ApiAliasFetch {
     fn fetch(&self, network_id: u64, alias: &str) -> Result<Option<AliasRecord>, AliasFetchError> {
         let normalized = normalize_and_validate_alias(alias)?;
         let encoded = percent_encode_query_value(&normalized);
-        let target = format!("/v1/internal/aliases?network_id={network_id}&alias={encoded}");
+        let target = format!("/internal/v1/aliases?network_id={network_id}&alias={encoded}");
 
         let resp = self
             .streams

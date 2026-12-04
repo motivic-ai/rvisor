@@ -13,7 +13,7 @@ use crate::function_discovery::{
 use crate::json::{JsonValue, json_quote, parse_json};
 
 /// Internal API path for scaling a function revision's replica pool.
-pub const FUNCTIONS_SCALE_PATH: &str = "/v1/internal/functions/scale";
+pub const FUNCTIONS_SCALE_PATH: &str = "/internal/v1/functions/scale";
 
 /// Refresh interval for re-posting unchanged decisions (so API status samples stay fresh)
 /// and for retrying refused pools/retirements.
@@ -44,7 +44,7 @@ impl RevisionReplicaStatus {
     }
 }
 
-/// Queue sample payload posted to `POST /v1/internal/functions/scale`.
+/// Queue sample payload posted to `POST /internal/v1/functions/scale`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ScaleQueueSample {
     pub queued: u64,
@@ -53,7 +53,7 @@ pub struct ScaleQueueSample {
     pub sampled_at_unix_ms: u64,
 }
 
-/// Request payload for `POST /v1/internal/functions/scale`.
+/// Request payload for `POST /internal/v1/functions/scale`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScaleFunctionRequest {
     pub tenant_id: TenantId,
@@ -114,23 +114,23 @@ impl From<FunctionDiscoveryError> for FunctionApiError {
 
 /// Control-plane API surface used by [`crate::function_actuator::FunctionPoolActuator`].
 pub trait FunctionApiClient {
-    /// Fetch all retained function revisions (`GET /v1/internal/functions`).
+    /// Fetch all retained function revisions (`GET /internal/v1/functions`).
     fn list_functions(&mut self) -> Result<Vec<DiscoveredFunction>, FunctionApiError>;
 
-    /// Fetch per-revision replica counts for one function (`GET /v1/functions/<name>/status`).
+    /// Fetch per-revision replica counts for one function (`GET /internal/v1/functions/<name>/status`).
     fn function_status(
         &mut self,
         tenant_id: TenantId,
         name: &str,
     ) -> Result<BTreeMap<u64, RevisionReplicaStatus>, FunctionApiError>;
 
-    /// Scale one function revision (`POST /v1/internal/functions/scale`).
+    /// Scale one function revision (`POST /internal/v1/functions/scale`).
     fn scale_function(
         &mut self,
         req: &ScaleFunctionRequest,
     ) -> Result<RevisionReplicaStatus, FunctionApiError>;
 
-    /// Retire a drained non-current revision (`DELETE /v1/functions/<name>/revisions/<rev>`).
+    /// Retire a drained non-current revision (`DELETE /internal/v1/functions/<name>/revisions/<rev>`).
     fn retire_revision(
         &mut self,
         tenant_id: TenantId,
@@ -208,7 +208,7 @@ impl FunctionApiClient for HttpFunctionApiClient {
         name: &str,
     ) -> Result<BTreeMap<u64, RevisionReplicaStatus>, FunctionApiError> {
         validate_path_function_name(name)?;
-        let path = format!("/v1/functions/{name}/status?tenant_id={tenant_id}");
+        let path = format!("/internal/v1/functions/{name}/status?tenant_id={tenant_id}");
         let resp = http_request(&self.config, "GET", &path, None, self.api_timeout)?;
         if resp.status != 200 {
             return Err(FunctionApiError::HttpStatus {
@@ -264,7 +264,8 @@ impl FunctionApiClient for HttpFunctionApiClient {
         revision: u64,
     ) -> Result<(), FunctionApiError> {
         validate_path_function_name(name)?;
-        let path = format!("/v1/functions/{name}/revisions/{revision}?tenant_id={tenant_id}");
+        let path =
+            format!("/internal/v1/functions/{name}/revisions/{revision}?tenant_id={tenant_id}");
         let resp = http_request(&self.config, "DELETE", &path, None, self.api_timeout)?;
         if resp.status != 200 {
             return Err(FunctionApiError::HttpStatus {

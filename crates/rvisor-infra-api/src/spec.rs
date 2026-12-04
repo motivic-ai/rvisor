@@ -310,6 +310,17 @@ impl SpecStore {
         Ok(Some(spec))
     }
 
+    /// Public validation helper returning whether `digest` names a stored spec with a valid
+    /// (or absent) `net_policy`, or an error string if the stored policy is malformed.
+    pub fn check_stored_net_policy(&self, digest: Digest) -> Result<bool, String> {
+        match self.validate_stored_net_policy(digest) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(ComposeError::Invalid(msg)) => Err(msg),
+            Err(_) => Err("spec store error".to_owned()),
+        }
+    }
+
     /// Compose a new [`ColdBootSpec`] identical to `spec` with `options.net_policy` set to
     /// `policy` (validated first), for inheriting a parent's egress policy on clone/resume.
     pub(crate) fn with_net_policy(

@@ -2,7 +2,7 @@
 
 //! Live cross-process test (issue 278): a real `rvisor-infra-api` binary issues and revokes
 //! service tokens and owns custom-domain state; a `ServiceRouter` fed by `ServiceAuthFeed`
-//! (`GET /v1/internal/ingress/service-auth`) and `ApiIngressDirectory` (`/v1/ingress/lookup`)
+//! (`GET /internal/v1/ingress/service-auth`) and `ApiIngressDirectory` (`/internal/v1/ingress/lookup`)
 //! enforces both. Also signs a TLS 1.3 `CertificateVerify` payload with `ecdsa_p384_sha384`
 //! through `HttpRemoteSignBackend` and checks it with `ring`.
 //!
@@ -88,13 +88,22 @@ fn api_binary() -> PathBuf {
         .join(format!("rvisor-infra-api{}", std::env::consts::EXE_SUFFIX))
 }
 
-fn start_api(tmp: &TempDir) -> (ChildGuard, SocketAddr) {
+fn start_api(tmp: &TempDir) -> (ChildGuard, SocketAddr, SocketAddr) {
     let addr_file = tmp.0.join("api.addr");
+    let internal_addr_file = tmp.0.join("api.internal.addr");
     let child = Command::new(api_binary())
-        .args(["--listen", "127.0.0.1:0", "--state-dir"])
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--internal-listen",
+            "127.0.0.1:0",
+            "--state-dir",
+        ])
         .arg(tmp.0.join("state"))
         .arg("--addr-file")
         .arg(&addr_file)
+        .arg("--internal-addr-file")
+        .arg(&internal_addr_file)
         .args(["--api-key", ADMIN, "--ingress-signer-token", SIGNER])
         .args(["--apps-domain", APPS])
         .stdin(Stdio::null())
@@ -107,8 +116,10 @@ fn start_api(tmp: &TempDir) -> (ChildGuard, SocketAddr) {
     loop {
         if let Ok(s) = fs::read_to_string(&addr_file)
             && let Ok(a) = s.trim().parse()
+            && let Ok(si) = fs::read_to_string(&internal_addr_file)
+            && let Ok(ai) = si.trim().parse()
         {
-            return (guard, a);
+            return (guard, a, ai);
         }
         if let Some(status) = guard.0.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
             panic!("rvisor-infra-api exited early: {status}");
@@ -241,14 +252,14 @@ fn until(limit: Duration, what: &str, mut pred: impl FnMut() -> bool) -> Duratio
 #[test]
 fn live_api_tokens_and_domains_drive_the_service_router() {
     let tmp = TempDir::new();
-    let (_api_guard, api) = start_api(&tmp);
+    let (_api_guard, api, internal_api) = start_api(&tmp);
     let admin = format!("Bearer {ADMIN}");
     let admin_h = [("Authorization", admin.as_str())];
 
     let r = http(
-        api,
+        internal_api,
         "POST",
-        "/v1/tenants",
+        "/internal/v1/tenants",
         &admin_h,
         r#"{"tenant_id":10,"name":"svc-auth-live","issue_key":true}"#,
     );
@@ -258,26 +269,26 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
 
     let replica = Replica::start();
     let route = |host: &str, service: &str, mode: &str| {
-        let auth_mode = if mode.is_empty() {
+        let auth = if mode.is_empty() {
             String::new()
         } else {
-            format!(r#","auth_mode":"{mode}""#)
+            format!(r#","auth":"{mode}""#)
         };
         // The router keeps its own pool; the route only names the service and its auth mode.
         let body = format!(
-            r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"{service}","network_id":10{auth_mode}}}}}"#
+            r#"{{"hostname":"{host}","target":{{"kind":"replica_pool","service_id":"{service}"{auth}}}}}"#
         );
         let r = http(api, "POST", "/v1/ingress/routes", &tenant_h, &body);
         assert_eq!(r.status, 201, "route {host}: {}", r.body);
     };
-    // Declared without `auth_mode`: the API's default (a token is required) applies.
+    // Declared without `auth`: the API's default (a token is required) applies.
     route(WEB_HOST, "web", "");
 
     // Issue a scoped router token (`rvrt_...`) bound strictly to `(tenant=10, service="web")`.
     let rt_resp = http(
-        api,
+        internal_api,
         "POST",
-        "/v1/internal/services/web/router-tokens",
+        "/internal/v1/services/web/router-tokens",
         &admin_h,
         r#"{"label":"live-web-router"}"#,
     );
@@ -286,7 +297,7 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     let web_router_token_id = json_str(&rt_resp.body, "token_id").expect("router token_id");
     assert!(web_router_token.starts_with("rvrt_"), "{web_router_token}");
 
-    let web_router_client = ApiClientConfig::new(api).with_bearer_token(&web_router_token);
+    let web_router_client = ApiClientConfig::new(internal_api).with_bearer_token(&web_router_token);
     let feed = ServiceAuthFeed::start(ServiceAuthFeedConfig {
         poll_interval: POLL,
         ..ServiceAuthFeedConfig::new(web_router_client.clone(), "web", 10)
@@ -368,14 +379,14 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     );
     assert_eq!(d.status, 201, "register domain: {}", d.body);
     let txt = json_str(&d.body, "txt_token").unwrap();
-    route(SHOP_HOST, "web", "bearer_token");
+    route(SHOP_HOST, "web", "token");
     until(Duration::from_secs(2), "unverified domain refused", || {
         get(SHOP_HOST, "/", Some(&token)).status == 404
     });
     let v = http(
-        api,
+        internal_api,
         "POST",
-        &format!("/v1/ingress/domains/{SHOP_HOST}/verify"),
+        &format!("/internal/v1/ingress/domains/{SHOP_HOST}/verify"),
         &admin_h,
         &format!(r#"{{"txt_token":"{txt}"}}"#),
     );
@@ -418,9 +429,9 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     // `auth_required` comes from the API: a service declared public admits a tokenless request.
     route("open.apps.rvisor.local", "open", "public");
     let open_rt_resp = http(
-        api,
+        internal_api,
         "POST",
-        "/v1/internal/services/open/router-tokens",
+        "/internal/v1/services/open/router-tokens",
         &admin_h,
         r#"{"label":"live-open-router"}"#,
     );
@@ -437,7 +448,7 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     let open_feed = ServiceAuthFeed::start(ServiceAuthFeedConfig {
         poll_interval: POLL,
         ..ServiceAuthFeedConfig::new(
-            ApiClientConfig::new(api).with_bearer_token(&open_router_token),
+            ApiClientConfig::new(internal_api).with_bearer_token(&open_router_token),
             "open",
             10,
         )
@@ -453,9 +464,9 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     let web_rt_h = [("Authorization", web_rt_auth.as_str())];
     assert_eq!(
         http(
-            api,
+            internal_api,
             "GET",
-            "/v1/internal/ingress/service-auth?service_id=open",
+            "/internal/v1/ingress/service-auth?service_id=open",
             &web_rt_h,
             ""
         )
@@ -465,9 +476,9 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     );
     assert_eq!(
         http(
-            api,
+            internal_api,
             "GET",
-            "/v1/ingress/lookup?host=open.apps.rvisor.local",
+            "/internal/v1/ingress/lookup?host=open.apps.rvisor.local",
             &web_rt_h,
             ""
         )
@@ -505,23 +516,29 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
         .as_ref()
         .to_vec();
     let c = http(
-        api,
+        internal_api,
         "POST",
-        "/v1/ingress/certs",
+        "/internal/v1/ingress/wildcard-certs",
         &admin_h,
         &format!(
-            r#"{{"cert_id":384,"is_wildcard":true,"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nP384\n-----END CERTIFICATE-----\n","private_key":"{}"}}"#,
+            r#"{{"cert_chain_pem":"-----BEGIN CERTIFICATE-----\nP384\n-----END CERTIFICATE-----\n","private_key":"{}"}}"#,
             base64_encode(pkcs8.as_ref())
         ),
     );
     assert_eq!(c.status, 201, "store P-384 cert: {}", c.body);
+    let wildcard_cert_id_str = json_str(&c.body, "cert_id").expect("wildcard cert_id");
+    let wildcard_cert_id = rvisor_common::id::parse_opaque_id_u64(
+        rvisor_common::id::ID_PREFIX_CERT,
+        &wildcard_cert_id_str,
+    )
+    .expect("parse wildcard cert_id");
     let payload = build_tls13_server_cert_verify_payload(&[0x38; 48]).unwrap();
     let signer = HttpRemoteSignBackend::new(web_router_client);
     let sig = signer
         .sign(&SignRequest {
             hostname: WEB_HOST.into(),
             tenant_id: 0,
-            cert_id: 384,
+            cert_id: wildcard_cert_id,
             scheme: RemoteSignScheme::EcdsaP384Sha384,
             payload: payload.clone(),
         })
@@ -532,14 +549,14 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
 
     // Scoped router token MUST receive 403 when attempting to sign for another host / tenant.
     let foreign_sign_body = format!(
-        r#"{{"hostname":"other.apps.rvisor.local","tenant_id":10,"cert_id":384,"scheme":"ecdsa_p384_sha384","payload_b64":"{}"}}"#,
+        r#"{{"hostname":"other.apps.rvisor.local","tenant_id":10,"cert_id":{wildcard_cert_id},"scheme":"ecdsa_p384_sha384","payload_b64":"{}"}}"#,
         base64_encode(&payload)
     );
     assert_eq!(
         http(
-            api,
+            internal_api,
             "POST",
-            "/v1/internal/ingress/sign",
+            "/internal/v1/ingress/sign",
             &web_rt_h,
             &foreign_sign_body
         )
@@ -550,9 +567,9 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
 
     // Revoke the scoped router token: all three routes must immediately return 401.
     let revoke_rt = http(
-        api,
+        internal_api,
         "DELETE",
-        &format!("/v1/internal/services/web/router-tokens/{web_router_token_id}"),
+        &format!("/internal/v1/services/web/router-tokens/{web_router_token_id}"),
         &admin_h,
         "",
     );
@@ -563,9 +580,9 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     );
     assert_eq!(
         http(
-            api,
+            internal_api,
             "GET",
-            "/v1/internal/ingress/service-auth?service_id=web",
+            "/internal/v1/ingress/service-auth?service_id=web",
             &web_rt_h,
             ""
         )
@@ -575,9 +592,9 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     );
     assert_eq!(
         http(
-            api,
+            internal_api,
             "GET",
-            &format!("/v1/ingress/lookup?host={WEB_HOST}"),
+            &format!("/internal/v1/ingress/lookup?host={WEB_HOST}"),
             &web_rt_h,
             ""
         )
@@ -586,14 +603,14 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
         "revoked router token must get 401 on ingress lookup"
     );
     let own_sign_body = format!(
-        r#"{{"hostname":"{WEB_HOST}","tenant_id":10,"cert_id":384,"scheme":"ecdsa_p384_sha384","payload_b64":"{}"}}"#,
+        r#"{{"hostname":"{WEB_HOST}","tenant_id":10,"cert_id":{wildcard_cert_id},"scheme":"ecdsa_p384_sha384","payload_b64":"{}"}}"#,
         base64_encode(&payload)
     );
     assert_eq!(
         http(
-            api,
+            internal_api,
             "POST",
-            "/v1/internal/ingress/sign",
+            "/internal/v1/ingress/sign",
             &web_rt_h,
             &own_sign_body
         )

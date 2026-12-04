@@ -56,7 +56,7 @@ fn make_state(admin_key: Option<&str>, signer_key: Option<&str>) -> ApiState {
         admission_valid_ms: crate::functions::ADMISSION_VALID,
         admission_sample_stale: crate::functions::ADMISSION_SAMPLE_STALE,
         clock: None,
-        disable_internal_on_public_listener: false,
+        snapshots: crate::routes::SnapshotIdMap::new(),
     }
 }
 

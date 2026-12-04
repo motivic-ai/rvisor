@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::routes::{generate_request_id, now_unix_ms};
 use rvisor_protocol::{JobId, RequestId, TenantId};
 
-use crate::function_store::MAX_FUNCTION_CAS_RETRIES;
+use crate::function_store::{FunctionBackingError, MAX_FUNCTION_CAS_RETRIES};
 
 use super::model::{
     CachedEntryLookup, FunctionPoolEntry, FunctionPoolError, FunctionPoolRecord,
@@ -16,7 +16,7 @@ use super::model::{
 };
 use super::store::{
     CasEntryError, CasModifyAction, FunctionPoolStore, apply_retire_to_entry,
-    apply_rollback_to_entry, apply_update_to_entry,
+    apply_rollback_to_entry, apply_update_to_entry, derive_queue_object_id,
 };
 
 impl FunctionPoolStore {
@@ -273,7 +273,24 @@ impl FunctionPoolStore {
     ) -> Result<FunctionPoolEntry, FunctionPoolError> {
         normalize_optional_string(&mut record.image);
         normalize_optional_string(&mut record.spec_digest);
+        let slot_seed = generate_request_id();
         record.revision = 1;
+        record.queue_object_id =
+            match self
+                .backing
+                .provision_queue(record.tenant_id, &record.name, 1)
+            {
+                Ok(Some(qid)) if qid != 0 => qid,
+                Ok(_) => derive_queue_object_id(record.tenant_id, &record.name, &slot_seed, 1, 0),
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return Err(FunctionPoolError::Unavailable(msg));
+                }
+                Err(FunctionBackingError::CasMismatch { .. }) => {
+                    return Err(FunctionPoolError::Internal(
+                        "unexpected compare-and-set error provisioning function queue".to_owned(),
+                    ));
+                }
+            };
         record.validate()?;
 
         let now = now_unix_ms();
@@ -295,7 +312,7 @@ impl FunctionPoolStore {
         let name = record.name.clone();
         let entry = FunctionPoolEntry {
             generation: self.next_pool_gen.fetch_add(1, Ordering::Relaxed),
-            slot_seed: generate_request_id(),
+            slot_seed,
             current: record,
             highest_revision: 1,
             revisions: BTreeMap::from([(1, StoredRevision::new(initial_rev))]),
@@ -431,13 +448,49 @@ impl FunctionPoolStore {
             |e| e,
             |existing| match existing {
                 None => CasModifyAction::Abort(FunctionPoolError::NotFound),
-                Some(entry) => match apply_update_to_entry(entry, &patch) {
-                    Ok(candidate) => CasModifyAction::Write {
+                Some(entry) => {
+                    let preview = apply_update_to_entry(entry, &patch, None);
+                    let candidate = match preview {
+                        Ok(mut cand) => {
+                            if cand.current.revision != entry.current.revision {
+                                match self.backing.provision_queue(
+                                    tenant_id,
+                                    name,
+                                    cand.current.revision,
+                                ) {
+                                    Ok(Some(qid)) if qid != 0 => {
+                                        cand.current.queue_object_id = qid;
+                                        if let Some(rev) =
+                                            cand.revisions.get_mut(&cand.current.revision)
+                                        {
+                                            rev.meta.queue_object_id = qid;
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(FunctionBackingError::Unavailable(msg)) => {
+                                        return CasModifyAction::Abort(
+                                            FunctionPoolError::Unavailable(msg),
+                                        );
+                                    }
+                                    Err(FunctionBackingError::CasMismatch { .. }) => {
+                                        return CasModifyAction::Abort(
+                                            FunctionPoolError::Internal(
+                                                "unexpected compare-and-set error provisioning function queue"
+                                                    .to_owned(),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            cand
+                        }
+                        Err(err) => return CasModifyAction::Abort(err),
+                    };
+                    CasModifyAction::Write {
                         next: Some(Box::new(candidate.clone())),
                         value: candidate,
-                    },
-                    Err(err) => CasModifyAction::Abort(err),
-                },
+                    }
+                }
             },
         )
     }

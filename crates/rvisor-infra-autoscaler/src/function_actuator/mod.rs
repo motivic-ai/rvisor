@@ -1,10 +1,10 @@
 //! Function replica-pool actuation loop and HTTP client for `rvisor-infra-api`.
 //!
-//! Each round discovers retained function revisions via `GET /v1/internal/functions`,
-//! reads authoritative replica counts via `GET /v1/functions/<name>/status`, polls queue
+//! Each round discovers retained function revisions via `GET /internal/v1/functions`,
+//! reads authoritative replica counts via `GET /internal/v1/functions/<name>/status`, polls queue
 //! statistics via [`FunctionQueueSource`], computes desired counts with [`PoolAutoscaler`],
-//! posts changes/refreshes to `POST /v1/internal/functions/scale`, and retires drained
-//! non-current revisions via `DELETE /v1/functions/<name>/revisions/<rev>`.
+//! posts changes/refreshes to `POST /internal/v1/functions/scale`, and retires drained
+//! non-current revisions via `DELETE /internal/v1/functions/<name>/revisions/<rev>`.
 
 mod actuator;
 mod api_client;

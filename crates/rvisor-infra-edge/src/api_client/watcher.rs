@@ -27,16 +27,16 @@ use super::types::ApiClientError;
 // ===========================================================================
 
 /// Path of the control plane's non-blocking wakeup / load-report endpoint.
-pub(crate) const INGRESS_WAKEUP_PATH: &str = "/v1/internal/ingress/wakeup";
+pub(crate) const INGRESS_WAKEUP_PATH: &str = "/internal/v1/ingress/wakeup";
 
 /// Upper bound on how long a wake demand entry lives at the control plane
-/// (`rvisor-infra-api` clamps `timeout_ms` on `POST /v1/internal/ingress/wakeup` to 60 s).
+/// (`rvisor-infra-api` clamps `timeout_ms` on `POST /internal/v1/ingress/wakeup` to 60 s).
 pub const MAX_WAKE_DEMAND_TTL: Duration = Duration::from_secs(60);
 
 /// Path of the control plane's directory version long-poll endpoint.
-pub const INGRESS_VERSION_PATH: &str = "/v1/internal/ingress/version";
+pub const INGRESS_VERSION_PATH: &str = "/internal/v1/ingress/version";
 
-/// Upper bound on `timeout_ms` for `GET /v1/internal/ingress/version` (30 s).
+/// Upper bound on `timeout_ms` for `GET /internal/v1/ingress/version` (30 s).
 pub const MAX_VERSION_POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const DEFAULT_VERSION_RETRY_AFTER: Duration = Duration::from_secs(1);

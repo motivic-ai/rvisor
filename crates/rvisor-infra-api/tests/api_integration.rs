@@ -5,7 +5,7 @@
 //! Exercises:
 //! - Remote `LogServer` create, resume, idempotent retry, and `wait_ready` (JSON & plain text)
 //! - Direct `WorkerMessage::TerminateRequest` TCP routing to mock workers verifying wire fields
-//! - `GET /v1/sandboxes/<id>` exit status (`exit_code`, `exit_count=1`), `GET /v1/sandboxes`, `GET /v1/workers`
+//! - `GET /v1/sandboxes/<id>` exit status (`exit_code`, `exit_count=1`), `GET /v1/sandboxes`, `GET /internal/v1/workers`
 //! - Guest exec validation and reserved fork route
 //! - Bearer authentication (`--api-key` and `RVISOR_API_KEY`) and explicit `--log` 503 behavior
 //! - HTTP/1.1 keep-alive, pipelining, chunked bodies, size limits (`413`/`431`), and prompt shutdown
@@ -284,17 +284,31 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     );
     assert_eq!(h_json.status, 200);
     assert_eq!(h_json.header("content-type"), Some("application/json"));
-    assert_eq!(
-        h_json.body.trim(),
-        r#"{"binary_version":1,"binary_version_tag":"v1","status":"ok"}"#
+    assert_eq!(h_json.body.trim(), r#"{"status":"ok"}"#);
+    assert!(
+        h_json.header("x-rvisor-binary-version").is_none(),
+        "public listener must not emit X-Rvisor-Binary-Version"
     );
 
-    // 2. JSON create with ?wait=false, explicit request_id & Idempotency-Key, spot/stop
-    let req_id = "0102030405060708090a0b0c0d0e0f10";
-    let spec = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let create_json = format!(
-        r#"{{"request_id":"{req_id}","spec_digest":"{spec}","tier":"spot","preemption_outcome":"stop","cpu_millis":2000,"memory_mib":1024,"shape_class":7,"image":"alpine:3.20","wait_ready":false}}"#
+    // /v1/version is removed from public listener; /internal/v1/version lives on internal_addr().
+    let pub_ver = http_send(addr, "GET", "/v1/version", &[], "");
+    assert_eq!(pub_ver.status, 404, "body={}", pub_ver.body);
+    let int_ver = http_send(
+        api.internal_addr(),
+        "GET",
+        "/internal/v1/version",
+        &[("Accept", "application/json")],
+        "",
     );
+    assert_eq!(int_ver.status, 200, "body={}", int_ver.body);
+    assert!(int_ver.header("x-rvisor-binary-version").is_some());
+    assert!(int_ver.body.contains(r#""binary_version":"#));
+    assert!(int_ver.body.contains(r#""binary_version_tag":"#));
+
+    // 2. JSON create with ?wait=false, Idempotency-Key header, spot/stop
+    let idem_key = "0102030405060708090a0b0c0d0e0f10";
+    let spec = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let create_json = r#"{"tier":"spot","preemption_outcome":"stop","vcpus":2,"ram_mib":1024,"image":"alpine:3.20","wait":false}"#;
     let r1 = http_send(
         addr,
         "POST",
@@ -302,17 +316,15 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         &[
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
-            ("Idempotency-Key", req_id),
+            ("Idempotency-Key", idem_key),
         ],
-        &create_json,
+        create_json,
     );
     assert_eq!(r1.status, 201, "body={}", r1.body);
     assert_eq!(r1.header("content-type"), Some("application/json"));
     assert_eq!(
         r1.body.trim(),
-        format!(
-            r#"{{"job_id":"job-0000000000000001","preemption_outcome":"stop","runtime":"rvisor","spec_digest":"{spec}","state":"pending","tier":"spot"}}"#
-        )
+        r#"{"job_id":"job-0000000000000001","preemption_outcome":"stop","runtime":"rvisor","state":"pending","tier":"spot"}"#
     );
 
     // Idempotent retry returns 200 with exact same JSON body
@@ -322,35 +334,43 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         "/v1/sandboxes?wait=false",
         &[
             ("Content-Type", "application/json"),
-            ("Idempotency-Key", req_id),
+            ("Idempotency-Key", idem_key),
         ],
-        &create_json,
+        create_json,
     );
     assert_eq!(r2.status, 200, "body={}", r2.body);
     assert_eq!(r1.body, r2.body);
 
-    // Conflicting Idempotency-Key and request_id -> 400
-    let conflict = http_send(
+    // Removed/unsupported create fields (request_id, spec_digest on rvisor, shape_class, argv) -> 400
+    for rejected_body in [
+        format!(r#"{{"request_id":"{idem_key}"}}"#),
+        format!(r#"{{"spec_digest":"{spec}"}}"#),
+        r#"{"shape_class":7}"#.to_owned(),
+        r#"{"argv":["/bin/true"]}"#.to_owned(),
+    ] {
+        let rej = http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[("Content-Type", "application/json")],
+            &rejected_body,
+        );
+        assert_eq!(rej.status, 400, "body={rejected_body} resp={}", rej.body);
+    }
+
+    // Invalid Idempotency-Key (empty / whitespace) -> 400 invalid_idempotency_key
+    let bad_idem = http_send(
         addr,
         "POST",
         "/v1/sandboxes",
         &[
             ("Content-Type", "application/json"),
-            ("Idempotency-Key", "ffffffffffffffffffffffffffffffff"),
+            ("Idempotency-Key", "bad key with spaces"),
         ],
-        &create_json,
+        "{}",
     );
-    assert_eq!(conflict.status, 400);
-
-    // Invalid hex request_id -> 400
-    let bad_hex = http_send(
-        addr,
-        "POST",
-        "/v1/sandboxes",
-        &[("Content-Type", "application/json")],
-        r#"{"request_id":"not-hex"}"#,
-    );
-    assert_eq!(bad_hex.status, 400);
+    assert_eq!(bad_idem.status, 400, "body={}", bad_idem.body);
+    assert!(bad_idem.body.contains("invalid_idempotency_key"));
 
     // Omitted request_id auto-generates unique RequestId and assigns 0:2
     let r_auto = http_send(
@@ -403,23 +423,19 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         "POST",
         "/v1/sandboxes",
         &[("Content-Type", "application/json")],
-        r#"{"wait_ready":true,"wait_timeout_ms":5000}"#,
+        r#"{"wait":true,"wait_timeout_ms":5000}"#,
     );
     placer.join().unwrap();
     assert_eq!(r_wait.status, 201, "body={}", r_wait.body);
     assert!(r_wait.body.contains(r#""job_id":"job-0000000000000003""#));
     assert!(r_wait.body.contains(r#""state":"running""#));
+    assert!(!r_wait.body.contains("worker_id"), "body={}", r_wait.body);
+    assert!(!r_wait.body.contains("attempt"), "body={}", r_wait.body);
+    assert!(!r_wait.body.contains("epoch"), "body={}", r_wait.body);
     assert!(
-        r_wait
-            .body
-            .contains(r#""worker_id":"worker-0000000000007""#)
-    );
-    assert!(r_wait.body.contains(r#""attempt":1"#));
-    assert!(r_wait.body.contains(r#""epoch":1"#));
-    assert!(
-        r_wait
-            .body
-            .contains(r#""control_endpoint":"unix:///run/rvisor/0-3.sock""#)
+        !r_wait.body.contains("control_endpoint"),
+        "body={}",
+        r_wait.body
     );
 
     // 4. wait_ready=true reports spawn failure cleanly (502)
@@ -461,8 +477,11 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         addr,
         "POST",
         "/v1/sandboxes?wait=true",
-        &[("Accept", "application/json")],
-        "wait_timeout_ms=5000\n",
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        r#"{"wait_timeout_ms":5000}"#,
     );
     failer.join().unwrap();
     assert_eq!(r_fail.status, 502, "body={}", r_fail.body);
@@ -470,48 +489,48 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     assert!(r_fail.body.contains(r#""code":42"#));
     assert!(r_fail.body.contains("image digest missing"));
 
-    // 5. mode=resume: 409 on live job, 404 on unknown, 201 after exit, 200 on idempotent retry
+    // 5. Explicit POST /v1/sandboxes/<id>/resume:
+    //    Legacy mode/job_id/manifest_digest on POST /v1/sandboxes are rejected with 400.
+    for legacy in [
+        r#"{"mode":"resume","job_id":"job-0000000000000003"}"#,
+        r#"{"job_id":"job-0000000000000003"}"#,
+        r#"{"mode":"create"}"#,
+    ] {
+        let rej = http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[("Content-Type", "application/json")],
+            legacy,
+        );
+        assert_eq!(rej.status, 400, "legacy={legacy} body={}", rej.body);
+    }
+
+    // 409 on live job, 404 on unknown, 400 on old job_id form
     let resume_live = http_send(
         addr,
         "POST",
-        "/v1/sandboxes",
+        "/v1/sandboxes/job-0000000000000003/resume",
         &[("Content-Type", "application/json")],
-        r#"{"mode":"resume","job_id":"job-0000000000000003"}"#,
+        "{}",
     );
     assert_eq!(resume_live.status, 409, "body={}", resume_live.body);
 
     let resume_missing = http_send(
         addr,
         "POST",
-        "/v1/sandboxes",
+        "/v1/sandboxes/job-00000000000000z7/resume",
         &[("Content-Type", "application/json")],
-        r#"{"mode":"resume","job_id":"job-00000000000000z7"}"#,
+        "{}",
     );
     assert_eq!(resume_missing.status, 404, "body={}", resume_missing.body);
-
-    // A create that names a job is told to leave the field out, not to send some other id.
-    let create_with_id = http_send(
-        addr,
-        "POST",
-        "/v1/sandboxes",
-        &[("Content-Type", "application/json")],
-        r#"{"job_id":"job-0000000000000003"}"#,
-    );
-    assert_eq!(create_with_id.status, 400, "body={}", create_with_id.body);
-    assert!(
-        create_with_id
-            .body
-            .contains("job_id must be omitted when mode is `create`"),
-        "body={}",
-        create_with_id.body
-    );
 
     let resume_old_form = http_send(
         addr,
         "POST",
-        "/v1/sandboxes",
+        "/v1/sandboxes/0:3/resume",
         &[("Content-Type", "application/json")],
-        r#"{"mode":"resume","job_id":"0:3"}"#,
+        "{}",
     );
     assert_eq!(resume_old_form.status, 400, "body={}", resume_old_form.body);
     assert!(
@@ -520,10 +539,9 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         resume_old_form.body
     );
 
-    // A stop: the only exit a resume comes back from. Its manifest is recorded as the
-    // tenant's through another job, so the stopped job's own view does not change.
+    // A stop: the only exit a resume comes back from.
     shared_log
-        .record_manifest_owner(JobId::new(0, 1), [0xA1; 32], 1)
+        .record_manifest_owner(JobId::new(0, 3), [0xA1; 32], 1)
         .expect("record a manifest the tenant owns");
     shared_log
         .append_exit(
@@ -543,17 +561,23 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         )
         .expect("append exit");
 
-    let resume_req_id = "202122232425262728292a2b2c2d2e2f";
-    let resume_body = format!(
-        r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"job-0000000000000003","manifest_digest":"{}"}}"#,
-        "a1".repeat(32)
-    );
+    // GET /v1/sandboxes/<id> exposes state=stopped and last_snapshot_id (snap-*), no manifest_digest.
+    let stopped_view = http_send(addr, "GET", "/v1/sandboxes/job-0000000000000003", &[], "");
+    assert_eq!(stopped_view.status, 200, "body={}", stopped_view.body);
+    assert!(stopped_view.body.contains(r#""state":"stopped""#));
+    assert!(stopped_view.body.contains(r#""last_snapshot_id":"snap-"#));
+    assert!(!stopped_view.body.contains("manifest_digest"));
+
+    let resume_idem = "resume-job-3-key";
     let r_res1 = http_send(
         addr,
         "POST",
-        "/v1/sandboxes",
-        &[("Content-Type", "application/json")],
-        &resume_body,
+        "/v1/sandboxes/job-0000000000000003/resume",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", resume_idem),
+        ],
+        "{}",
     );
     assert_eq!(r_res1.status, 201, "body={}", r_res1.body);
     assert!(r_res1.body.contains(r#""job_id":"job-0000000000000003""#));
@@ -562,9 +586,12 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     let r_res2 = http_send(
         addr,
         "POST",
-        "/v1/sandboxes",
-        &[("Content-Type", "application/json")],
-        &resume_body,
+        "/v1/sandboxes/job-0000000000000003/resume",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", resume_idem),
+        ],
+        "{}",
     );
     assert_eq!(r_res2.status, 200, "body={}", r_res2.body);
     assert_eq!(r_res1.body, r_res2.body);
@@ -601,16 +628,19 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     .expect("start api");
     let addr = api.local_addr();
 
-    // Create sandbox 0:1
+    // Create sandbox 0:1 (JSON-only with Idempotency-Key)
     let c = http_send(
         addr,
         "POST",
         "/v1/sandboxes",
-        &[],
-        "request_id=101112131415161718191a1b1c1d1e1f\n",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "101112131415161718191a1b1c1d1e1f"),
+        ],
+        "{}",
     );
-    assert_eq!(c.status, 201);
-    assert!(c.body.contains("job_id=job-0000000000000001\n"));
+    assert_eq!(c.status, 201, "body={}", c.body);
+    assert!(c.body.contains(r#""job_id":"job-0000000000000001""#));
 
     let job_id = JobId::new(0, 1);
     shared_log
@@ -713,16 +743,37 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     );
     assert!(worker.take_received().is_empty());
 
-    // GET /v1/sandboxes/job-0000000000000001 plain text (G1 acceptance_i1 contract)
-    let get_txt = http_send(addr, "GET", "/v1/sandboxes/job-0000000000000001", &[], "");
-    assert_eq!(get_txt.status, 200, "body={}", get_txt.body);
-    assert!(get_txt.body.contains("job_id=job-0000000000000001\n"));
-    assert!(get_txt.body.contains("state=exited\n"));
-    assert!(get_txt.body.contains("worker_id=worker-000000000001a\n"));
-    assert!(get_txt.body.contains("exit_reason=exited\n"));
-    assert!(get_txt.body.contains("exit_code=0\n"));
-    assert!(get_txt.body.contains("exit_count=1\n"));
-    assert!(get_txt.body.contains("exited_at_unix_ms=1700000123456\n"));
+    // DELETE /v1/sandboxes/job-0000000000000001 returns uniform 200 JSON envelope
+    let del_resp = http_send(
+        addr,
+        "DELETE",
+        "/v1/sandboxes/job-0000000000000001",
+        &[],
+        "",
+    );
+    assert_eq!(del_resp.status, 200, "body={}", del_resp.body);
+    assert_eq!(
+        del_resp.body.trim(),
+        r#"{"deleted":true,"id":"job-0000000000000001"}"#
+    );
+
+    // GET /v1/sandboxes/job-0000000000000001 always returns JSON (even without Accept) and omits worker_id
+    let get_no_accept = http_send(addr, "GET", "/v1/sandboxes/job-0000000000000001", &[], "");
+    assert_eq!(get_no_accept.status, 200, "body={}", get_no_accept.body);
+    assert_eq!(
+        get_no_accept.header("content-type"),
+        Some("application/json")
+    );
+    assert!(
+        get_no_accept
+            .body
+            .contains(r#""job_id":"job-0000000000000001""#)
+    );
+    assert!(get_no_accept.body.contains(r#""state":"exited""#));
+    assert!(!get_no_accept.body.contains("worker_id"));
+    assert!(get_no_accept.body.contains(
+        r#""exit":{"exit_code":0,"exit_count":1,"exited_at_unix_ms":1700000123456,"reason":"exited"}"#
+    ));
 
     // GET /v1/sandboxes/job-0000000000000001 JSON (rvisor-sdk SandboxInfo contract)
     let get_json = http_send(
@@ -733,16 +784,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
         "",
     );
     assert_eq!(get_json.status, 200, "body={}", get_json.body);
-    assert!(get_json.body.contains(r#""job_id":"job-0000000000000001""#));
-    assert!(get_json.body.contains(r#""state":"exited""#));
-    assert!(
-        get_json
-            .body
-            .contains(r#""worker_id":"worker-000000000001a""#)
-    );
-    assert!(get_json.body.contains(
-        r#""exit":{"exit_code":0,"exit_count":1,"exited_at_unix_ms":1700000123456,"reason":"exited"}"#
-    ));
+    assert_eq!(get_json.body, get_no_accept.body);
 
     // The old `<shard>:<sequence>` form and other spellings of the same job are refused.
     for old_form in ["0:1", "JOB-0000000000000001", "job-1"] {
@@ -761,7 +803,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
         );
     }
 
-    // GET /v1/sandboxes (JSON + plain text)
+    // GET /v1/sandboxes (always JSON, includes summary, omits worker_id)
     let list_json = http_send(
         addr,
         "GET",
@@ -777,36 +819,39 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
             .contains(r#""job_id":"job-0000000000000001""#)
     );
     assert!(
-        list_json
-            .body
-            .contains(r#""worker_id":"worker-000000000001a""#),
+        !list_json.body.contains("worker_id"),
+        "public list must omit worker_id: {}",
+        list_json.body
+    );
+    assert!(
+        list_json.body.contains(
+            r#""summary":{"exited":1,"pending":0,"placed":0,"running":0,"stopped":0,"total":1}"#
+        ),
         "body={}",
         list_json.body
     );
 
-    let list_txt = http_send(addr, "GET", "/v1/sandboxes", &[], "");
-    assert_eq!(list_txt.status, 200);
-    assert_eq!(list_txt.body.lines().count(), 1);
-    assert!(
-        list_txt
-            .body
-            .contains("job_id=job-0000000000000001 state=exited")
+    let list_no_accept = http_send(addr, "GET", "/v1/sandboxes", &[], "");
+    assert_eq!(list_no_accept.status, 200);
+    assert_eq!(
+        list_no_accept.header("content-type"),
+        Some("application/json")
     );
-    assert!(
-        list_txt.body.contains(" worker_id=worker-000000000001a"),
-        "body={}",
-        list_txt.body
-    );
+    assert_eq!(list_no_accept.body, list_json.body);
 
-    // GET /v1/workers (JSON matching all rvisor-sdk WorkerInfo fields + plain text)
+    // GET /v1/workers is removed from public listener (404); served on internal_addr() at /internal/v1/workers.
+    let pub_workers = http_send(addr, "GET", "/v1/workers", &[], "");
+    assert_eq!(pub_workers.status, 404, "body={}", pub_workers.body);
+
     let workers_json = http_send(
-        addr,
+        api.internal_addr(),
         "GET",
-        "/v1/workers",
+        "/internal/v1/workers",
         &[("Accept", "application/json")],
         "",
     );
     assert_eq!(workers_json.status, 200, "body={}", workers_json.body);
+    assert!(workers_json.header("x-rvisor-binary-version").is_some());
     for expected in [
         r#""workers":["#,
         r#""worker_id":"worker-000000000001a""#,
@@ -829,15 +874,6 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
             workers_json.body
         );
     }
-
-    let workers_txt = http_send(addr, "GET", "/v1/workers", &[], "");
-    assert_eq!(workers_txt.status, 200);
-    assert_eq!(workers_txt.body.lines().count(), 1);
-    assert!(
-        workers_txt
-            .body
-            .contains("worker_id=worker-000000000001a state=ready")
-    );
 }
 
 #[test]
@@ -904,7 +940,7 @@ fn terminate_waits_for_pending_placement_and_handles_unplaced_timeout() {
     );
     placer.join().unwrap();
     assert_eq!(t1.status, 200, "body={}", t1.body);
-    assert!(t1.body.contains("status=delivered"));
+    assert!(t1.body.contains(r#""status":"delivered""#));
     assert_eq!(worker.take_received().len(), 1);
 
     // Job 0:2 never placed -> 409 job_not_placed after terminate_wait_timeout
@@ -945,7 +981,7 @@ fn fork_and_exec_refuse_bad_requests() {
 
         let resp_txt = http_send(addr, "POST", path, &[], "");
         assert_eq!(resp_txt.status, 404, "path={path} body={}", resp_txt.body);
-        assert!(resp_txt.body.contains("error=not_found"));
+        assert!(resp_txt.body.contains(r#""error":"not_found""#));
 
         let wrong_method = http_send(addr, "GET", path, &[], "");
         assert_eq!(wrong_method.status, 405);
@@ -955,18 +991,20 @@ fn fork_and_exec_refuse_bad_requests() {
     let json = [("Content-Type", "application/json")];
     assert_eq!(http_send(addr, "GET", path, &[], "").status, 405);
     let over_timeout = format!(
-        r#"{{"cmd":["/bin/true"],"timeout_ms":{}}}"#,
+        r#"{{"command":["/bin/true"],"timeout_ms":{}}}"#,
         rvisor_protocol::MAX_EXEC_TIMEOUT_MS + 1
     );
     for body in [
         "{}",
-        r#"{"cmd":[]}"#,
-        r#"{"cmd":["/bin/true"],"timeout_ms":0}"#,
+        r#"{"command":[]}"#,
+        r#"{"cmd":["/bin/true"]}"#,
+        r#"{"argv":["/bin/true"]}"#,
+        r#"{"command":["/bin/true"],"timeout_ms":0}"#,
         over_timeout.as_str(),
-        r#"{"cmd":["/bin/true"],"timeout_ms":"100"}"#,
-        r#"{"cmd":["/bin/true"],"timeout_ms":1.5}"#,
-        r#"{"cmd":["/bin/true"],"timeout_ms":-5}"#,
-        r#"{"cmd":["/bin/true"],"env":{"BAD=KEY":"x"}}"#,
+        r#"{"command":["/bin/true"],"timeout_ms":"100"}"#,
+        r#"{"command":["/bin/true"],"timeout_ms":1.5}"#,
+        r#"{"command":["/bin/true"],"timeout_ms":-5}"#,
+        r#"{"command":["/bin/true"],"env":{"BAD=KEY":"x"}}"#,
     ] {
         let resp = http_send(addr, "POST", path, &json, body);
         assert_eq!(resp.status, 400, "body={body} resp={}", resp.body);
@@ -980,21 +1018,21 @@ fn fork_and_exec_refuse_bad_requests() {
             );
         }
     }
-    // `cmd` errors name `cmd` (not `argv`) and allow up to 4096 entries (above parse_argv's 256).
-    let bad_cmd = http_send(addr, "POST", path, &json, r#"{"cmd":"not-an-array"}"#);
+    // `command` errors name `command` (not `argv`) and allow up to 4096 entries (above parse_argv's 256).
+    let bad_cmd = http_send(addr, "POST", path, &json, r#"{"command":"not-an-array"}"#);
     assert_eq!(bad_cmd.status, 400);
-    assert!(bad_cmd.body.contains("`cmd`"), "{}", bad_cmd.body);
+    assert!(bad_cmd.body.contains("`command`"), "{}", bad_cmd.body);
     assert!(!bad_cmd.body.contains("`argv`"), "{}", bad_cmd.body);
 
     let many_args = format!(
-        r#"{{"cmd":[{}]}}"#,
+        r#"{{"command":[{}]}}"#,
         (0..300).map(|_| "\"a\"").collect::<Vec<_>>().join(",")
     );
     // Passes validation (reaches 404 sandbox not found instead of 400 >256 entries).
     assert_eq!(http_send(addr, "POST", path, &json, &many_args).status, 404);
 
     let too_many_args = format!(
-        r#"{{"cmd":[{}]}}"#,
+        r#"{{"command":[{}]}}"#,
         (0..=rvisor_protocol::MAX_EXEC_ENTRIES)
             .map(|_| "\"a\"")
             .collect::<Vec<_>>()
@@ -1002,10 +1040,10 @@ fn fork_and_exec_refuse_bad_requests() {
     );
     let over = http_send(addr, "POST", path, &json, &too_many_args);
     assert_eq!(over.status, 400, "{}", over.body);
-    assert!(over.body.contains("`cmd`"), "{}", over.body);
+    assert!(over.body.contains("`command`"), "{}", over.body);
 
     assert_eq!(
-        http_send(addr, "POST", path, &json, r#"{"cmd":["/bin/true"]}"#).status,
+        http_send(addr, "POST", path, &json, r#"{"command":["/bin/true"]}"#).status,
         404
     );
 }
@@ -1044,7 +1082,7 @@ fn bearer_auth_and_cli_env_and_explicit_log_503() {
         http_send(
             addr,
             "GET",
-            "/v1/workers",
+            "/v1/sandboxes",
             &[("Authorization", "Basic top-secret-key")],
             ""
         )
@@ -1102,7 +1140,7 @@ fn bearer_auth_and_cli_env_and_explicit_log_503() {
         "",
     );
     assert_eq!(unavail.status, 503, "body={}", unavail.body);
-    assert!(unavail.body.contains(r#""error":"log_unavailable""#));
+    assert!(unavail.body.contains(r#""error":"service_unavailable""#));
 }
 
 #[test]
@@ -1151,10 +1189,7 @@ fn http_keep_alive_pipelining_chunked_limits_and_clean_shutdown() {
 
         let p1 = read_one_http_response(&mut reader);
         assert_eq!(p1.status, 200);
-        assert_eq!(
-            p1.body.trim(),
-            r#"{"binary_version":1,"binary_version_tag":"v1","status":"ok"}"#
-        );
+        assert_eq!(p1.body.trim(), r#"{"status":"ok"}"#);
 
         let p2 = read_one_http_response(&mut reader);
         assert_eq!(p2.status, 200);
@@ -1271,7 +1306,7 @@ fn cli_scheduler_probe_connects_to_live_rvsc_and_pool_handles_concurrent_wait_re
             "POST",
             "/v1/sandboxes",
             &[("Content-Type", "application/json")],
-            r#"{"wait_ready":true,"wait_timeout_ms":1500}"#,
+            r#"{"wait":true,"wait_timeout_ms":1500}"#,
         )
     });
 
@@ -1604,10 +1639,7 @@ fn auth_www_authenticate_header_multiplicity_and_empty_cli_api_key_fallback() {
         multi_accept.header("content-type"),
         Some("application/json")
     );
-    assert_eq!(
-        multi_accept.body.trim(),
-        r#"{"binary_version":1,"binary_version_tag":"v1","status":"ok"}"#
-    );
+    assert_eq!(multi_accept.body.trim(), r#"{"status":"ok"}"#);
 
     // 5. CLI `--api-key ""` falls back to `RVISOR_API_KEY` env var
     let tmp = temp_dir("rvisor-api-empty-key-fallback");

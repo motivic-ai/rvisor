@@ -50,7 +50,7 @@ pub const MAX_ADMISSION_COUNT: u64 = 10_000;
 /// Maximum allowed value for the optional per-pool `max_queued` backpressure cap.
 pub const MAX_FUNCTION_MAX_QUEUED: u64 = 10_000_000;
 
-/// Last queue sample posted to `POST /v1/internal/functions/scale` for one revision.
+/// Last queue sample posted to `POST /internal/v1/functions/scale` for one revision.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct QueueSample {
     pub queued: u64,
@@ -233,7 +233,6 @@ impl FunctionPoolRecord {
 pub struct FunctionPoolUpdate {
     pub image: Option<Option<String>>,
     pub spec_digest: Option<Option<String>>,
-    pub queue_object_id: Option<u64>,
     pub expected_revision: Option<u64>,
     pub shape_class: Option<u32>,
     pub cpu_millis: Option<u32>,
@@ -283,13 +282,13 @@ impl fmt::Display for FunctionPoolError {
                 )
             }
             Self::RevisionConflict { expected, actual } => match actual {
-                Some(next) => write!(
+                Some(current) => write!(
                     f,
-                    "expected new revision {expected}, but next revision is {next}"
+                    "expected revision {expected}, but current revision is {current}"
                 ),
                 None => write!(
                     f,
-                    "expected new revision {expected}, but patch does not create a new revision"
+                    "expected revision {expected}, but revision does not match"
                 ),
             },
             Self::NotFound => f.write_str("function pool not found"),

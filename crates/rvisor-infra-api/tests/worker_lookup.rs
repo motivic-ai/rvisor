@@ -201,7 +201,7 @@ fn a_departed_worker_is_not_replaced_by_another_shards_worker_with_its_number() 
     });
     far_log.unregister_worker(1);
 
-    for (method, action) in [("POST", "terminate"), ("GET", "output")] {
+    for (method, action) in [("POST", "terminate"), ("GET", "logs")] {
         let (status, body) = http(
             api.local_addr(),
             method,
@@ -396,11 +396,7 @@ fn a_reconnected_log_cannot_issue_a_ticket_for_another_shards_worker() {
                 (503, false),
                 "disconnected after ping: {disconnect_after_ping}"
             );
-            assert!(
-                body.contains("log_unavailable")
-                    && body.contains("log serves shard 3, not shard 2"),
-                "{body}"
-            );
+            assert!(body.contains("service_unavailable"), "{body}");
         }
         assert_eq!(
             other.accept().map(drop).map_err(|e| e.kind()),

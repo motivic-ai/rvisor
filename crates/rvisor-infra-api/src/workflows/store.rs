@@ -85,7 +85,10 @@ impl WorkflowStore {
 
         guard.next_workflow_generation = guard.next_workflow_generation.wrapping_add(1).max(1);
         let generation = guard.next_workflow_generation;
+        let id =
+            rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_WF, generation);
         let def = WorkflowDefinition {
+            id,
             tenant_id,
             name: input.name,
             generation,
@@ -199,6 +202,16 @@ impl WorkflowStore {
         name: &str,
         now_ms: u64,
     ) -> Result<usize, WorkflowError> {
+        self.delete_workflow_returning_id(tenant_id, name, now_ms)
+            .map(|(_, cancelled)| cancelled)
+    }
+
+    pub(super) fn delete_workflow_returning_id(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        now_ms: u64,
+    ) -> Result<(String, usize), WorkflowError> {
         validate_workflow_name(name)?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let key = (tenant_id, name.to_owned());
@@ -239,7 +252,7 @@ impl WorkflowStore {
                 wf_runs.pop_first();
             }
         }
-        Ok(cancelled)
+        Ok((removed_def.id, cancelled))
     }
 
     /// Start a new workflow run (or return the existing run when `idempotency_key` matches).
@@ -301,7 +314,10 @@ impl WorkflowStore {
         }
 
         guard.next_run_seq = guard.next_run_seq.wrapping_add(1).max(1);
-        let run_id = format!("wfr-{:016x}", guard.next_run_seq);
+        let run_id = rvisor_common::id::format_opaque_id_u64(
+            rvisor_common::id::ID_PREFIX_WF_RUN,
+            guard.next_run_seq,
+        );
         let run = WorkflowRun {
             run_id: run_id.clone(),
             tenant_id,

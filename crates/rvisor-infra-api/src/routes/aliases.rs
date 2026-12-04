@@ -3,33 +3,32 @@ use crate::json::{JsonObject, JsonValue};
 use crate::tenancy::AuthIdentity;
 
 use super::ApiState;
-use super::auth::{require_authenticated, resolve_caller_tenant_id};
+use super::auth::resolve_tenant_context;
 use super::create_parse::get_non_null;
 use super::ingress::{
     job_home_network, job_owner, map_directory_error, network_mismatch, query_network_job,
 };
-use super::parse_helpers::{parse_job_id, parse_json_body_object};
+use super::parse_helpers::{deleted_response, parse_job_id, parse_json_body_object};
 
 pub(crate) fn dispatch_aliases(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
+    include_internal_fields: bool,
 ) -> HttpResponse {
-    if let Err(resp) = require_authenticated(auth, true) {
-        return resp;
-    }
-
     if req.path == "/v1/aliases" {
         if req.method != "GET" && req.method != "HEAD" {
-            return HttpResponse::method_not_allowed(wants_json, "GET, HEAD", "use GET");
+            return HttpResponse::method_not_allowed(true, "GET, HEAD", "use GET");
         }
-        let tenant_id = match resolve_caller_tenant_id(auth, req, None) {
+        let tenant_id = match resolve_tenant_context(auth, req, None) {
             Ok(tid) => tid,
             Err(resp) => return resp,
         };
         let bindings = state.aliases.list_for_tenant(tenant_id);
-        let items: Vec<JsonValue> = bindings.iter().map(alias_binding_to_json).collect();
+        let items: Vec<JsonValue> = bindings
+            .iter()
+            .map(|b| alias_binding_to_json(b, include_internal_fields))
+            .collect();
         let mut obj = JsonObject::new();
         obj.insert("tenant_id".into(), JsonValue::from(tenant_id));
         obj.insert("aliases".into(), JsonValue::Array(items));
@@ -37,21 +36,15 @@ pub(crate) fn dispatch_aliases(
     }
 
     let Some(alias) = req.path.strip_prefix("/v1/aliases/") else {
-        return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+        return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown route");
     };
     if alias.is_empty() || alias.contains('/') {
-        return HttpResponse::error(
-            wants_json,
-            404,
-            "Not Found",
-            "not_found",
-            "unknown alias path",
-        );
+        return HttpResponse::error(true, 404, "Not Found", "not_found", "unknown alias path");
     }
 
     match req.method.as_str() {
-        "PUT" => handle_put_alias(alias, req, auth, state),
-        "GET" | "HEAD" => handle_get_alias(alias, req, auth, state),
+        "PUT" => handle_put_alias(alias, req, auth, state, include_internal_fields),
+        "GET" | "HEAD" => handle_get_alias(alias, req, auth, state, include_internal_fields),
         "DELETE" => handle_delete_alias(alias, req, auth, state),
         _ => HttpResponse::method_not_allowed(
             true,
@@ -66,6 +59,7 @@ fn handle_put_alias(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
+    include_internal_fields: bool,
 ) -> HttpResponse {
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
@@ -111,14 +105,22 @@ fn handle_put_alias(
         Ok(home) => home,
         Err(resp) => return resp,
     };
-    let network_id = get_non_null(&obj, "network_id")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(home);
+    let network_id = if include_internal_fields {
+        get_non_null(&obj, "network_id")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(home)
+    } else {
+        home
+    };
     if matches!(auth, AuthIdentity::Tenant(_)) && network_id != home {
         return network_mismatch();
     }
     match state.aliases.set(tenant_id, network_id, alias, job_id) {
-        Ok(binding) => HttpResponse::json(200, "OK", &alias_binding_to_json(&binding)),
+        Ok(binding) => HttpResponse::json(
+            200,
+            "OK",
+            &alias_binding_to_json(&binding, include_internal_fields),
+        ),
         Err(err) => map_directory_error(&err),
     }
 }
@@ -128,8 +130,9 @@ fn handle_get_alias(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
+    include_internal_fields: bool,
 ) -> HttpResponse {
-    let tenant_id = match resolve_caller_tenant_id(auth, req, None) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -142,7 +145,11 @@ fn handle_get_alias(
             &format!("alias `{alias}` not found"),
         );
     };
-    HttpResponse::json(200, "OK", &alias_binding_to_json(&binding))
+    HttpResponse::json(
+        200,
+        "OK",
+        &alias_binding_to_json(&binding, include_internal_fields),
+    )
 }
 
 fn handle_delete_alias(
@@ -151,7 +158,7 @@ fn handle_delete_alias(
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    let tenant_id = match resolve_caller_tenant_id(auth, req, None) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -164,23 +171,19 @@ fn handle_delete_alias(
             &format!("alias `{alias}` not found"),
         );
     };
-    let mut obj = JsonObject::new();
-    obj.insert("deleted".into(), JsonValue::from(true));
-    obj.insert("alias".into(), JsonValue::from(removed.alias));
-    obj.insert("tenant_id".into(), JsonValue::from(removed.tenant_id));
-    obj.insert("job_id".into(), JsonValue::from(removed.job_id.to_string()));
-    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+    deleted_response(&removed.alias)
 }
 
-// ============================================================================
-// 4. Shared-Address Ingress Name & Certificate Directory (`/v1/ingress/*`)
-// ============================================================================
-
-fn alias_binding_to_json(b: &crate::directory::AliasBinding) -> JsonValue {
+fn alias_binding_to_json(
+    b: &crate::directory::AliasBinding,
+    include_internal_fields: bool,
+) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("alias".into(), JsonValue::from(b.alias.as_str()));
     obj.insert("tenant_id".into(), JsonValue::from(b.tenant_id));
-    obj.insert("network_id".into(), JsonValue::from(b.network_id));
+    if include_internal_fields {
+        obj.insert("network_id".into(), JsonValue::from(b.network_id));
+    }
     obj.insert("job_id".into(), JsonValue::from(b.job_id.to_string()));
     obj.insert(
         "updated_at_unix_ms".into(),

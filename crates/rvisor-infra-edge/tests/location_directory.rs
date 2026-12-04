@@ -63,7 +63,7 @@ impl Harness {
         assert_eq!(req.method, "GET");
         assert_eq!(
             req.path,
-            format!("/v1/internal/locations/{}", JobId::new(3, seq))
+            format!("/internal/v1/locations/{}", JobId::new(3, seq))
         );
         assert_eq!(req.query, None);
         assert_eq!(req.header("authorization"), Some("Bearer test-edge"));

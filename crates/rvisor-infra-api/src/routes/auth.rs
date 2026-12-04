@@ -164,42 +164,6 @@ pub(crate) fn require_authenticated(
     }
 }
 
-pub(super) fn resolve_caller_tenant_id(
-    auth: AuthIdentity,
-    req: &HttpRequest,
-    body_tenant_id: Option<TenantId>,
-) -> Result<TenantId, HttpResponse> {
-    match auth {
-        AuthIdentity::Tenant(tid) => Ok(tid),
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => {
-            if let Some(tid) = body_tenant_id {
-                return Ok(tid);
-            }
-            match req.query_param("tenant_id") {
-                Some(raw) => parse_tenant_id(raw).map_err(|msg| {
-                    HttpResponse::error(true, 400, "Bad Request", "invalid_tenant_id", &msg)
-                }),
-                None => Ok(DEFAULT_TENANT_ID),
-            }
-        }
-    }
-}
-
-pub(super) fn resolve_caller_tenant_id_allow_platform(
-    auth: AuthIdentity,
-    req: &HttpRequest,
-) -> Result<TenantId, HttpResponse> {
-    match auth {
-        AuthIdentity::Tenant(tid) => Ok(tid),
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => match req.query_param("tenant_id") {
-            Some(raw) => parse_tenant_id_allow_zero(raw).map_err(|msg| {
-                HttpResponse::error(true, 400, "Bad Request", "invalid_tenant_id", &msg)
-            }),
-            None => Ok(DEFAULT_TENANT_ID),
-        },
-    }
-}
-
 fn parse_tenant_id_allow_zero(raw: &str) -> Result<TenantId, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -208,6 +172,63 @@ fn parse_tenant_id_allow_zero(raw: &str) -> Result<TenantId, String> {
     trimmed
         .parse::<u64>()
         .map_err(|_| format!("invalid tenant_id `{raw}`"))
+}
+
+/// Unified public-API tenant resolution:
+/// - `Tenant(tid)` always resolves to `tid` and rejects a mismatched explicit `tenant_id` (403).
+/// - `Admin` and dev-mode `Unauthenticated` resolve explicit `tenant_id` (rejecting `0` or
+///   malformed values with 400 `invalid_tenant_id`), or default to `DEFAULT_TENANT_ID` (`1`).
+pub(crate) fn resolve_tenant_context(
+    auth: AuthIdentity,
+    req: &HttpRequest,
+    body_tenant_id: Option<TenantId>,
+) -> Result<TenantId, HttpResponse> {
+    let query_tid = match req.query_param("tenant_id") {
+        Some(raw) => Some(parse_tenant_id(raw).map_err(|msg| {
+            HttpResponse::error(true, 400, "Bad Request", "invalid_tenant_id", &msg)
+        })?),
+        None => None,
+    };
+    if let Some(0) = body_tenant_id {
+        return Err(HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_tenant_id",
+            "tenant_id must be non-zero",
+        ));
+    }
+    if let (Some(b), Some(q)) = (body_tenant_id, query_tid)
+        && b != q
+    {
+        return Err(HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_tenant_id",
+            "conflicting tenant_id in query and request body",
+        ));
+    }
+    let explicit = body_tenant_id.or(query_tid);
+    match auth {
+        AuthIdentity::Tenant(tid) => {
+            if let Some(req_tid) = explicit
+                && req_tid != tid
+            {
+                return Err(HttpResponse::error(
+                    true,
+                    403,
+                    "Forbidden",
+                    "forbidden",
+                    "cannot access another tenant's resources",
+                ));
+            }
+            Ok(tid)
+        }
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => {
+            Ok(explicit.unwrap_or(DEFAULT_TENANT_ID))
+        }
+    }
 }
 
 pub(super) fn parse_tenant_id(raw: &str) -> Result<TenantId, String> {

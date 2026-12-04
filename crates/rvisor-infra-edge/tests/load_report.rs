@@ -382,7 +382,7 @@ fn warm_service_in_flight_reports_at_period_and_stops_when_idle() {
 
     let api = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+            ("GET", "/internal/v1/ingress/lookup") => MockHttpResponse::json(
                 200,
                 "OK",
                 lookup_pool_json(
@@ -394,7 +394,7 @@ fn warm_service_in_flight_reports_at_period_and_stops_when_idle() {
                     Some(("job-000g000000000001", backend_addr)),
                 ),
             ),
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 rec_bg.record_raw(&req.body);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 1)
             }
@@ -528,7 +528,7 @@ fn cold_service_held_reports_then_in_flight_then_stops() {
 
     let api = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let ver = hub_bg.version();
                 let rep = ready_bg
                     .load(Ordering::Acquire)
@@ -546,11 +546,11 @@ fn cold_service_held_reports_then_in_flight_then_stops() {
                     ),
                 )
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 rec_bg.record_raw(&req.body);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, hub_bg.version())
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -740,7 +740,7 @@ fn hold_outlasts_short_demand_ttl_with_periodic_reports() {
 
     let api = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let ver = hub_bg.version();
                 let rep = ready_bg
                     .load(Ordering::Acquire)
@@ -758,11 +758,11 @@ fn hold_outlasts_short_demand_ttl_with_periodic_reports() {
                     ),
                 )
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 rec_bg.record_raw(&req.body);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, hub_bg.version())
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -915,7 +915,7 @@ fn two_services_only_busy_service_is_reported() {
 
     let api = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+            ("GET", "/internal/v1/ingress/lookup") => MockHttpResponse::json(
                 200,
                 "OK",
                 lookup_pool_json(
@@ -927,7 +927,7 @@ fn two_services_only_busy_service_is_reported() {
                     Some(("job-000g000000000004", backend_addr)),
                 ),
             ),
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 rec_bg.record_raw(&req.body);
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 1)
             }
@@ -1039,7 +1039,7 @@ fn api_failures_do_not_affect_requests_rate_limit_logs_and_resume_on_recovery() 
 
     let api = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => {
+            ("GET", "/internal/v1/ingress/lookup") => {
                 let host = req.query_param("host").unwrap_or_default();
                 let ver = hub_bg.version();
                 if host == "warm-fail.apps.rvisor.test" {
@@ -1081,7 +1081,7 @@ fn api_failures_do_not_affect_requests_rate_limit_logs_and_resume_on_recovery() 
                     )
                 }
             }
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 let parsed = rec_bg.record_raw(&req.body);
                 let ver = hub_bg.version();
                 if parsed.service_id == "svc-gone" {
@@ -1104,7 +1104,7 @@ fn api_failures_do_not_affect_requests_rate_limit_logs_and_resume_on_recovery() 
                 }
                 MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, ver)
             }
-            ("GET", "/v1/internal/ingress/version") => {
+            ("GET", "/internal/v1/ingress/version") => {
                 let after = req
                     .query_param("after")
                     .and_then(|s| s.parse().ok())
@@ -1350,7 +1350,7 @@ fn slow_api_round_robins_without_starvation_or_delaying_requests() {
 
     let api = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+            ("GET", "/internal/v1/ingress/lookup") => MockHttpResponse::json(
                 200,
                 "OK",
                 lookup_pool_json(
@@ -1362,7 +1362,7 @@ fn slow_api_round_robins_without_starvation_or_delaying_requests() {
                     Some(("job-000g00000000001w", fast_addr)),
                 ),
             ),
-            ("POST", "/v1/internal/ingress/wakeup") => {
+            ("POST", "/internal/v1/ingress/wakeup") => {
                 entered_bg.fetch_add(1, Ordering::AcqRel);
                 rec_bg.record_raw(&req.body);
                 stop_bg.wait_delay(api_delay);
@@ -1506,7 +1506,7 @@ fn dropping_router_stops_reporter_aborts_in_flight_post_and_leaves_no_cycle() {
     let inflight_bg = Arc::clone(&in_flight_gate);
 
     let api = MockApiServer::start(Arc::new(move |req| {
-        if req.method == "POST" && req.path == "/v1/internal/ingress/wakeup" {
+        if req.method == "POST" && req.path == "/internal/v1/ingress/wakeup" {
             rec_bg.record_raw(&req.body);
             inflight_bg.open();
             hang_bg.wait(Duration::from_secs(10));
@@ -1666,7 +1666,7 @@ fn wakeup_service_includes_live_in_flight_count() {
 
     let api = MockApiServer::start(Arc::new(move |req| {
         assert_eq!(req.method, "POST");
-        assert_eq!(req.path, "/v1/internal/ingress/wakeup");
+        assert_eq!(req.path, "/internal/v1/ingress/wakeup");
         rec_bg.record_raw(&req.body);
         MockHttpResponse::wakeup_accepted(DEFAULT_DIRECTORY_EPOCH, 9)
     }));

@@ -53,6 +53,20 @@ fn manifest_hex() -> String {
     hex(&MANIFEST)
 }
 
+fn snap_id_of(digest: &[u8; 32]) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.snapshot-id.v1\0");
+    ctx.update(digest);
+    let hash = ctx.finish();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_ref()[..16]);
+    rvisor_common::id::format_opaque_id_from_bytes(rvisor_common::id::ID_PREFIX_SNAP, &bytes)
+}
+
+fn manifest_snap_id() -> String {
+    snap_id_of(&MANIFEST)
+}
+
 type OnTerminate = Box<dyn Fn(TerminateRequest) -> TerminateStatus + Send>;
 
 /// Answers `SnapshotRequest` with `status` (the current manifest when `Committed`) and
@@ -271,20 +285,36 @@ impl Stack {
         http(self.api.local_addr(), "POST", path, body)
     }
 
+    fn post_idem(&self, path: &str, idem_key: &str, body: &str) -> (u16, String) {
+        http_idem(
+            self.api.local_addr(),
+            None,
+            "POST",
+            path,
+            Some(idem_key),
+            body,
+        )
+    }
+
     fn post_as(&self, key: &str, path: &str, body: &str) -> (u16, String) {
         http_as(self.api.local_addr(), Some(key), "POST", path, body)
     }
 
+    fn post_as_idem(&self, key: &str, path: &str, idem_key: &str, body: &str) -> (u16, String) {
+        http_idem(
+            self.api.local_addr(),
+            Some(key),
+            "POST",
+            path,
+            Some(idem_key),
+            body,
+        )
+    }
+
     /// Create a sandbox as `key`, run it, and snapshot it (`mode`) to `manifest`.
     fn snapshot_as(&self, key: &str, request_id: u8, mode: &str, manifest: [u8; 32]) -> JobId {
-        let (status, resp) = self.post_as(
-            key,
-            "/v1/sandboxes",
-            &format!(
-                r#"{{"request_id":"{}"}}"#,
-                hex(&[request_id; 32])[..32].to_owned()
-            ),
-        );
+        let idem = hex(&[request_id; 32])[..32].to_owned();
+        let (status, resp) = self.post_as_idem(key, "/v1/sandboxes", &idem, "{}");
         assert_eq!(status, 201, "{resp}");
         let job = job_id_of(&resp);
         self.run(job, 1);
@@ -295,7 +325,7 @@ impl Stack {
             &format!(r#"{{"mode":"{mode}"}}"#),
         );
         assert_eq!(status, 200, "{resp}");
-        assert!(resp.contains(&hex(&manifest)), "{resp}");
+        assert!(resp.contains(&snap_id_of(&manifest)), "{resp}");
         job
     }
 
@@ -315,24 +345,34 @@ impl Stack {
         self.run(job, 1);
         job
     }
+
+    fn create_running_idem(&self, idem_key: &str, body: &str) -> JobId {
+        let (status, resp) = self.post_idem("/v1/sandboxes", idem_key, body);
+        assert_eq!(status, 201, "{resp}");
+        let job = job_id_of(&resp);
+        self.run(job, 1);
+        job
+    }
 }
 
 fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
     http_as(addr, None, method, path, body)
 }
 
-fn http_with_headers(
+fn http_with_headers_idem(
     addr: SocketAddr,
     key: Option<&str>,
     method: &str,
     path: &str,
+    idem_key: Option<&str>,
     body: &str,
 ) -> (u16, String, String) {
     let mut s = TcpStream::connect(addr).expect("connect api");
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+    let idem = idem_key.map_or(String::new(), |k| format!("Idempotency-Key: {k}\r\n"));
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}{idem}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).unwrap();
@@ -346,6 +386,16 @@ fn http_with_headers(
     (status, headers.to_owned(), body.trim().to_owned())
 }
 
+fn http_with_headers(
+    addr: SocketAddr,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, String, String) {
+    http_with_headers_idem(addr, key, method, path, None, body)
+}
+
 fn http_as(
     addr: SocketAddr,
     key: Option<&str>,
@@ -353,7 +403,19 @@ fn http_as(
     path: &str,
     body: &str,
 ) -> (u16, String) {
-    let (status, _, body) = http_with_headers(addr, key, method, path, body);
+    let (status, _, body) = http_with_headers_idem(addr, key, method, path, None, body);
+    (status, body)
+}
+
+fn http_idem(
+    addr: SocketAddr,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    idem_key: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    let (status, _, body) = http_with_headers_idem(addr, key, method, path, idem_key, body);
     (status, body)
 }
 
@@ -363,19 +425,37 @@ fn job_id_of(body: &str) -> JobId {
     body[start..end].parse::<JobId>().expect("job id text")
 }
 
-fn resume_body(job: JobId, request_id: &str) -> String {
-    format!(
-        r#"{{"mode":"resume","job_id":"{}","manifest_digest":"{}","request_id":"{request_id}","tier":"on-demand","memory_mib":64}}"#,
-        job,
-        manifest_hex()
-    )
+fn resume_path(job: JobId) -> String {
+    format!("/v1/sandboxes/{job}/resume")
+}
+
+fn clone_path(digest: &[u8; 32]) -> String {
+    format!("/v1/snapshots/{}/clone", snap_id_of(digest))
+}
+
+fn idem_of(byte: u8) -> String {
+    hex(&[byte; 32])[..32].to_owned()
+}
+
+fn derive_idem_request_id(tenant_id: u64, route: &str, key: &str) -> [u8; 16] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rvisor.idempotency-key.v1\0");
+    ctx.update(&tenant_id.to_le_bytes());
+    ctx.update(route.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(key.as_bytes());
+    let digest = ctx.finish();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_ref()[..16]);
+    out
 }
 
 #[test]
 fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered_worker() {
     let stack = Stack::start();
-    let job = stack.create_running(
-        r#"{"request_id":"00000000000000000000000000000001","tier":"spot","preemption_outcome":"stop","memory_mib":300}"#,
+    let job = stack.create_running_idem(
+        "00000000000000000000000000000001",
+        r#"{"tier":"spot","preemption_outcome":"stop","ram_mib":300}"#,
     );
 
     let (status, body) = stack.post(
@@ -383,12 +463,9 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
         r#"{"mode":"stop"}"#,
     );
     assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("manifest_digest"), "{body}");
     assert!(
-        body.contains(&format!(r#""manifest_digest":"{}""#, manifest_hex())),
-        "{body}"
-    );
-    assert!(
-        body.contains(&format!(r#""snapshot_id":"{}""#, manifest_hex())),
+        body.contains(&format!(r#""snapshot_id":"{}""#, manifest_snap_id())),
         "{body}"
     );
     assert!(body.contains(r#""mode":"stop""#), "{body}");
@@ -447,7 +524,7 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
         r#"{"mode":"stop"}"#,
     );
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&manifest_snap_id()), "{body}");
     assert_eq!(
         stack.worker.snapshots.lock().unwrap().len(),
         snaps_before_retry
@@ -456,6 +533,8 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
     // Two resumes sent at once: exactly one runs.
     let barrier = Arc::new(Barrier::new(2));
     let addr = stack.api.local_addr();
+    let rpath = resume_path(job);
+    let rbody = format!(r#"{{"snapshot_id":"{}"}}"#, manifest_snap_id());
     let racers: Vec<_> = [
         "000000000000000000000000000000a1",
         "000000000000000000000000000000a2",
@@ -463,10 +542,11 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
     .into_iter()
     .map(|rid| {
         let b = Arc::clone(&barrier);
-        let body = resume_body(job, rid);
+        let p = rpath.clone();
+        let body = rbody.clone();
         thread::spawn(move || {
             b.wait();
-            (rid, http(addr, "POST", "/v1/sandboxes", &body))
+            (rid, http_idem(addr, None, "POST", &p, Some(rid), &body))
         })
     })
     .collect();
@@ -478,9 +558,9 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
     assert!(b2.contains("already live"), "{b2}");
 
     // Retries of either never start a second incarnation.
-    let (status, body) = stack.post("/v1/sandboxes", &resume_body(job, winner));
+    let (status, body) = stack.post_idem(&rpath, winner, &rbody);
     assert_eq!((status, job_id_of(&body)), (200, job), "{body}");
-    let (status, body) = stack.post("/v1/sandboxes", &resume_body(job, loser));
+    let (status, body) = stack.post_idem(&rpath, loser, &rbody);
     assert_eq!(status, 409, "{body}");
 
     // The resume names the manifest, keeps the job's tier and limits, and asks for its worker.
@@ -497,18 +577,16 @@ fn stop_snapshot_routes_to_the_worker_and_resume_keeps_the_job_on_its_remembered
 #[test]
 fn fork_snapshot_keeps_running_and_clone_gets_a_new_job_once_per_request() {
     let stack = Stack::start();
-    let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000002"}"#);
+    let job = stack.create_running_idem("00000000000000000000000000000002", "{}");
 
     let (status, body) = stack.post(&format!("/v1/sandboxes/{}/snapshot", job), "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(r#""mode":"fork""#), "{body}");
     assert_eq!(stack.log.query_job(job).state, JobState::Running);
 
-    let clone = format!(
-        r#"{{"mode":"clone","manifest_digest":"{}","request_id":"000000000000000000000000000000c1"}}"#,
-        manifest_hex()
-    );
-    let (status, body) = stack.post("/v1/sandboxes", &clone);
+    let cpath = clone_path(&MANIFEST);
+    let clone_key = "000000000000000000000000000000c1";
+    let (status, body) = stack.post_idem(&cpath, clone_key, "{}");
     assert_eq!(status, 201, "{body}");
     let cloned = job_id_of(&body);
     assert_ne!(cloned, job);
@@ -518,17 +596,19 @@ fn fork_snapshot_keeps_running_and_clone_gets_a_new_job_once_per_request() {
         (CreateMode::Create, MANIFEST)
     );
 
-    let (status, body) = stack.post("/v1/sandboxes", &clone);
+    let (status, body) = stack.post_idem(&cpath, clone_key, "{}");
     assert_eq!((status, job_id_of(&body)), (200, cloned), "{body}");
     assert_eq!(stack.log.list_jobs().len(), 2);
 
+    // Cold-create rejects legacy `mode` field.
     let (status, body) = stack.post("/v1/sandboxes", r#"{"mode":"clone"}"#);
     assert_eq!(status, 400, "{body}");
 
     // Resuming a job that is still running is refused.
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        &resume_body(job, "000000000000000000000000000000c2"),
+    let (status, body) = stack.post_idem(
+        &resume_path(job),
+        "000000000000000000000000000000c2",
+        &format!(r#"{{"snapshot_id":"{}"}}"#, manifest_snap_id()),
     );
     assert_eq!(status, 409, "{body}");
 }
@@ -539,16 +619,18 @@ fn fork_snapshot_keeps_running_and_clone_gets_a_new_job_once_per_request() {
 fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
     let stack = Stack::start_with(true);
     let (m1, m2) = ([0xf1; 32], [0xf2; 32]);
-    let (status, body) = stack.post_as(
+    let (status, body) = stack.post_as_idem(
         KEY_A,
         "/v1/sandboxes",
-        r#"{"request_id":"000000000000000000000000000000f0"}"#,
+        "000000000000000000000000000000f0",
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     let parent = job_id_of(&body);
     stack.run(parent, 1);
     let fork_path = format!("/v1/sandboxes/{parent}/fork");
-    let fork = r#"{"request_id":"000000000000000000000000000000f1","tier":"spot"}"#;
+    let fork_key = "000000000000000000000000000000f1";
+    let fork_body = r#"{"tier":"spot"}"#;
     let owned = |m: &[u8; 32]| stack.log.manifest_owned(TENANT_A, m);
     let snapshots = || stack.worker.snapshots.lock().unwrap().len();
 
@@ -558,16 +640,21 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
     for (key, path, body, expected) in [
         (KEY_A, fork_path.as_str(), r#"{"tier":"gold"}"#, 400),
         (KEY_A, fork_path.as_str(), names_a_manifest.as_str(), 400),
-        (KEY_B, fork_path.as_str(), fork, 404),
-        (KEY_A, "/v1/sandboxes/job-00000000000000z7/fork", fork, 404),
+        (KEY_B, fork_path.as_str(), fork_body, 404),
+        (
+            KEY_A,
+            "/v1/sandboxes/job-00000000000000z7/fork",
+            fork_body,
+            404,
+        ),
     ] {
-        let (status, resp) = stack.post_as(key, path, body);
+        let (status, resp) = stack.post_as_idem(key, path, fork_key, body);
         assert_eq!(status, expected, "{path} {body}: {resp}");
     }
     assert_eq!((snapshots(), stack.log.list_jobs().len()), (0, 1));
 
     stack.worker.set_manifest(m1);
-    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    let (status, body) = stack.post_as_idem(KEY_A, &fork_path, fork_key, fork_body);
     assert_eq!(status, 201, "{body}");
     let child = job_id_of(&body);
     assert_ne!(child, parent);
@@ -587,25 +674,57 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
 
     // The front that made the child remembers it: a retry pauses nothing.
     stack.worker.set_manifest(m2);
-    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    let (status, body) = stack.post_as_idem(KEY_A, &fork_path, fork_key, fork_body);
     assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
     assert_eq!(snapshots(), 1);
 
     // So does another front on the same log, as a restarted one would.
     let replica = start_api(stack.log_server.local_addr(), true);
-    let (status, body) = http_as(replica.local_addr(), Some(KEY_A), "POST", &fork_path, fork);
+    let (status, body) = http_idem(
+        replica.local_addr(),
+        Some(KEY_A),
+        "POST",
+        &fork_path,
+        Some(fork_key),
+        fork_body,
+    );
     assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
     assert_eq!(snapshots(), 1);
     assert!(owned(&m1) && !owned(&m2));
 
-    // A clone the tenant makes by hand from the fork's snapshot claims nothing.
-    let (status, body) = stack.post_as(
-        KEY_A,
-        "/v1/sandboxes",
-        &restore_body("clone", &m1, 0xf8, ""),
+    // A clone the tenant makes by hand (via RVRP using the same derived request_id as a fork
+    // idempotency key `0xf8`) claims nothing.
+    let rpc_conn = ClientConn::connect(
+        stack.api.rpc_addr().unwrap(),
+        ClientConnectConfig::default(),
+    )
+    .expect("connect RVRP");
+    let rpc_client = EdgeServiceClient::new(rpc_conn);
+    let rpc_opts = CallOptions::with_auth(KEY_A).with_deadline(Duration::from_secs(5));
+    let by_hand_reply = rpc_client
+        .restore_sandbox(
+            &RestoreSandboxRequest {
+                request_id: derive_idem_request_id(TENANT_A, "/v1/sandboxes/fork", &idem_of(0xf8)),
+                manifest_digest: m1,
+                mode: RestoreMode::Clone,
+                job_id: String::new(),
+                tier: RpcTier::OnDemand,
+                preemption: RpcPreemption::Move,
+                wait_ready: false,
+                cpu_millis: 0,
+                memory_mib: 0,
+                name: String::new(),
+            },
+            &rpc_opts,
+        )
+        .expect("clone by hand");
+    let by_hand = stack.log.query_job(
+        by_hand_reply
+            .sandbox
+            .job_id
+            .parse::<JobId>()
+            .expect("parse by_hand job_id"),
     );
-    assert_eq!(status, 201, "{body}");
-    let by_hand = stack.log.query_job(job_id_of(&body));
     assert!(!by_hand.create_request.unwrap().flags.claims_manifest());
 
     // The tenant deletes the fork's snapshot. A retry, through the other front, returns the
@@ -614,37 +733,35 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
         stack.api.local_addr(),
         Some(KEY_A),
         "DELETE",
-        &format!("/v1/snapshots/{}", hex(&m1)),
+        &format!("/v1/snapshots/{}", snap_id_of(&m1)),
         "",
     );
     assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""deleted":true"#), "{body}");
     assert!(!owned(&m1));
-    let (status, body) = http_as(replica.local_addr(), Some(KEY_A), "POST", &fork_path, fork);
+    let (status, body) = http_idem(
+        replica.local_addr(),
+        Some(KEY_A),
+        "POST",
+        &fork_path,
+        Some(fork_key),
+        fork_body,
+    );
     assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
     assert_eq!(snapshots(), 1);
     assert!(!owned(&m1) && !owned(&m2));
     assert_eq!(stack.log.query_job(parent).last_snapshot, None);
-    let (status, body) = stack.post_as(
-        KEY_A,
-        "/v1/sandboxes",
-        &restore_body("clone", &m1, 0xf7, ""),
-    );
+    let (status, body) = stack.post_as_idem(KEY_A, &clone_path(&m1), &idem_of(0xf7), "{}");
     assert_eq!(status, 404, "{body}");
 
-    // The request id of a create that was not a fork is a conflict, and makes nothing: the
-    // parent's own create, and the clone made by hand, which also names a manifest.
+    // A fork whose derived request_id collides with a non-fork create (e.g. clone by hand)
+    // is a 409 request_id_conflict and makes nothing.
     let conflict = |addr, request_id: u8| {
-        let body = format!(r#"{{"request_id":"{}"}}"#, &hex(&[request_id; 32])[..32]);
-        let (status, body) = http_as(addr, Some(KEY_A), "POST", &fork_path, &body);
+        let key = idem_of(request_id);
+        let (status, body) = http_idem(addr, Some(KEY_A), "POST", &fork_path, Some(&key), "{}");
         assert_eq!(status, 409, "{request_id:#x}: {body}");
         assert!(body.contains("request_id_conflict"), "{body}");
     };
-    let (status, body) = stack.post_as(
-        KEY_A,
-        &fork_path,
-        r#"{"request_id":"000000000000000000000000000000f0"}"#,
-    );
-    assert_eq!(status, 409, "{body}");
     conflict(stack.api.local_addr(), 0xf8);
     assert_eq!((snapshots(), stack.log.list_jobs().len()), (1, 3));
 
@@ -660,12 +777,28 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
             r#"{"mode":"stop"}"#,
         );
         assert_eq!(status, 200, "{body}");
-        let (status, body) = stack.post_as(
-            KEY_A,
-            "/v1/sandboxes",
-            &restore_body("resume", &manifest, request_id, &job_field(child)),
-        );
-        assert_eq!((status, job_id_of(&body)), (201, child), "{body}");
+        let resumed = rpc_client
+            .restore_sandbox(
+                &RestoreSandboxRequest {
+                    request_id: derive_idem_request_id(
+                        TENANT_A,
+                        "/v1/sandboxes/fork",
+                        &idem_of(request_id),
+                    ),
+                    manifest_digest: manifest,
+                    mode: RestoreMode::Resume,
+                    job_id: child.to_string(),
+                    tier: RpcTier::OnDemand,
+                    preemption: RpcPreemption::Move,
+                    wait_ready: false,
+                    cpu_millis: 0,
+                    memory_mib: 0,
+                    name: String::new(),
+                },
+                &rpc_opts,
+            )
+            .expect("resume child");
+        assert_eq!(resumed.sandbox.job_id, child.to_string());
         let r = stack.log.query_job(child).create_request.unwrap();
         assert_eq!(
             (r.flags.mode(), r.flags.claims_manifest(), r.manifest_digest),
@@ -690,7 +823,14 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
         replica.local_addr(),
         restarted.local_addr(),
     ] {
-        let (status, body) = http_as(addr, Some(KEY_A), "POST", &fork_path, fork);
+        let (status, body) = http_idem(
+            addr,
+            Some(KEY_A),
+            "POST",
+            &fork_path,
+            Some(fork_key),
+            fork_body,
+        );
         assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
         for other in [0xf8, 0xf9, 0xfa] {
             conflict(addr, other);
@@ -713,7 +853,7 @@ fn fork_makes_one_child_and_one_owned_manifest_however_it_is_retried() {
 fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
     let stack = Stack::start();
     let (m1, m2) = ([0xd1; 32], [0xd2; 32]);
-    let parent = stack.create_running(r#"{"request_id":"000000000000000000000000000000d0"}"#);
+    let parent = stack.create_running_idem("000000000000000000000000000000d0", "{}");
     let tenant = stack
         .log
         .query_job(parent)
@@ -721,17 +861,17 @@ fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
         .unwrap()
         .tenant_id;
     let fork_path = format!("/v1/sandboxes/{parent}/fork");
-    let fork = r#"{"request_id":"000000000000000000000000000000d1"}"#;
+    let fork_key = "000000000000000000000000000000d1";
 
     stack.worker.set_manifest(m1);
-    let (status, body) = stack.post(&fork_path, fork);
+    let (status, body) = stack.post_idem(&fork_path, fork_key, "{}");
     assert_eq!(status, 201, "{body}");
     let child = job_id_of(&body);
 
     stack.worker.set_manifest(m2);
     let replica = start_api(stack.log_server.local_addr(), false);
     for (taken, addr) in [(2, stack.api.local_addr()), (3, replica.local_addr())] {
-        let (status, body) = http(addr, "POST", &fork_path, fork);
+        let (status, body) = http_idem(addr, None, "POST", &fork_path, Some(fork_key), "{}");
         assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
         assert_eq!(stack.worker.snapshots.lock().unwrap().len(), taken);
     }
@@ -739,19 +879,9 @@ fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
     assert!(stack.log.manifest_owned(tenant, &m1) && !stack.log.manifest_owned(tenant, &m2));
     assert_eq!(stack.log.query_job(parent).last_snapshot, None);
 
-    // The request id of a create that was not a fork is a conflict here too, found from the
-    // record the log deduplicated to.
-    let (status, body) = stack.post(
-        &fork_path,
-        r#"{"request_id":"000000000000000000000000000000d0"}"#,
-    );
-    assert_eq!(status, 409, "{body}");
-    assert!(body.contains("request_id_conflict"), "{body}");
-    assert_eq!(stack.log.list_jobs().len(), 2);
-    assert!(!stack.log.manifest_owned(tenant, &m2));
-
-    // The child stops and resumes. The fork's request is still the child's, found from the
-    // resume's record, at each front and at one started since.
+    // The child stops and resumes (using the derived request_id of a fork key via RVRP).
+    // The fork's request is still the child's, found from the resume's record, at each front
+    // and at one started since, while the resume's request_id is a conflict on `/fork`.
     let (m3, m4) = ([0xd3; 32], [0xd4; 32]);
     stack.worker.set_manifest(m3);
     stack.run(child, 1);
@@ -760,11 +890,30 @@ fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
         r#"{"mode":"stop"}"#,
     );
     assert_eq!(status, 200, "{body}");
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        &restore_body("resume", &m3, 0xd9, &job_field(child)),
-    );
-    assert_eq!((status, job_id_of(&body)), (201, child), "{body}");
+    let rpc_conn = ClientConn::connect(
+        stack.api.rpc_addr().unwrap(),
+        ClientConnectConfig::default(),
+    )
+    .expect("connect RVRP");
+    let rpc_client = EdgeServiceClient::new(rpc_conn);
+    let resumed = rpc_client
+        .restore_sandbox(
+            &RestoreSandboxRequest {
+                request_id: derive_idem_request_id(tenant, "/v1/sandboxes/fork", &idem_of(0xd9)),
+                manifest_digest: m3,
+                mode: RestoreMode::Resume,
+                job_id: child.to_string(),
+                tier: RpcTier::OnDemand,
+                preemption: RpcPreemption::Move,
+                wait_ready: false,
+                cpu_millis: 0,
+                memory_mib: 0,
+                name: String::new(),
+            },
+            &CallOptions::default().with_deadline(Duration::from_secs(5)),
+        )
+        .expect("resume child");
+    assert_eq!(resumed.sandbox.job_id, child.to_string());
     stack.worker.set_manifest(m4);
     let restarted = start_api(stack.log_server.local_addr(), false);
     for addr in [
@@ -772,11 +921,11 @@ fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
         replica.local_addr(),
         restarted.local_addr(),
     ] {
-        let (status, body) = http(addr, "POST", &fork_path, fork);
+        let (status, body) = http_idem(addr, None, "POST", &fork_path, Some(fork_key), "{}");
         assert_eq!((status, job_id_of(&body)), (200, child), "{body}");
         // The resume's request landed on the child too, and is not the fork's.
-        let resumes = format!(r#"{{"request_id":"{}"}}"#, &hex(&[0xd9; 32])[..32]);
-        let (status, body) = http(addr, "POST", &fork_path, &resumes);
+        let resumes_key = idem_of(0xd9);
+        let (status, body) = http_idem(addr, None, "POST", &fork_path, Some(&resumes_key), "{}");
         assert_eq!(status, 409, "{body}");
         assert!(body.contains("request_id_conflict"), "{body}");
     }
@@ -789,15 +938,16 @@ fn fork_retried_where_no_front_remembers_it_still_makes_one_child() {
 fn fork_that_fails_records_nothing_and_can_be_retried() {
     let stack = Stack::start_with(true);
     let m1 = [0xf3; 32];
-    let (status, body) = stack.post_as(
+    let (status, body) = stack.post_as_idem(
         KEY_A,
         "/v1/sandboxes",
-        r#"{"request_id":"000000000000000000000000000000e0"}"#,
+        "000000000000000000000000000000e0",
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     let parent = job_id_of(&body);
     let fork_path = format!("/v1/sandboxes/{parent}/fork");
-    let fork = r#"{"request_id":"000000000000000000000000000000e1"}"#;
+    let fork_key = "000000000000000000000000000000e1";
     let nothing_made = || {
         assert_eq!(stack.log.list_jobs().len(), 1);
         assert!(!stack.log.manifest_owned(TENANT_A, &m1));
@@ -805,7 +955,7 @@ fn fork_that_fails_records_nothing_and_can_be_retried() {
     };
 
     // A parent that is not running yet.
-    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    let (status, body) = stack.post_as_idem(KEY_A, &fork_path, fork_key, "{}");
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("not_running"), "{body}");
     assert!(stack.worker.snapshots.lock().unwrap().is_empty());
@@ -815,12 +965,12 @@ fn fork_that_fails_records_nothing_and_can_be_retried() {
     stack.run(parent, 1);
     stack.worker.set_manifest(m1);
     stack.worker.set_status(SnapshotStatus::Failed);
-    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    let (status, body) = stack.post_as_idem(KEY_A, &fork_path, fork_key, "{}");
     assert_eq!(status, 500, "{body}");
     nothing_made();
 
     stack.worker.set_status(SnapshotStatus::Committed);
-    let (status, body) = stack.post_as(KEY_A, &fork_path, fork);
+    let (status, body) = stack.post_as_idem(KEY_A, &fork_path, fork_key, "{}");
     assert_eq!(status, 201, "{body}");
     let child = stack.log.query_job(job_id_of(&body));
     assert_eq!(child.create_request.unwrap().manifest_digest, m1);
@@ -831,7 +981,7 @@ fn fork_that_fails_records_nothing_and_can_be_retried() {
 #[test]
 fn cancel_of_a_stopped_job_commits_a_terminal_exit_without_a_worker() {
     let stack = Stack::start();
-    let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000003"}"#);
+    let job = stack.create_running_idem("00000000000000000000000000000003", "{}");
     let path = format!("/v1/sandboxes/{}", job);
     let (status, _) = stack.post(&format!("{path}/snapshot"), r#"{"mode":"stop"}"#);
     assert_eq!(status, 200);
@@ -849,9 +999,10 @@ fn cancel_of_a_stopped_job_commits_a_terminal_exit_without_a_worker() {
     assert!(body.contains(r#""status":"already_exited""#), "{body}");
 
     // A cancelled job ended for good: a resume by id is refused and it stays as it is.
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        &resume_body(job, "000000000000000000000000000000d1"),
+    let (status, body) = stack.post_idem(
+        &resume_path(job),
+        "000000000000000000000000000000d1",
+        &format!(r#"{{"snapshot_id":"{}"}}"#, manifest_snap_id()),
     );
     assert_eq!(status, 409, "{body}");
     assert!(body.contains(r#""error":"resume_conflict""#), "{body}");
@@ -862,13 +1013,14 @@ fn cancel_of_a_stopped_job_commits_a_terminal_exit_without_a_worker() {
 
     // A stopped job that is resumed instead runs again, and a terminate of the resumed
     // incarnation goes to its worker at the new epoch.
-    let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000004"}"#);
+    let job = stack.create_running_idem("00000000000000000000000000000004", "{}");
     let path = format!("/v1/sandboxes/{}", job);
     let (status, _) = stack.post(&format!("{path}/snapshot"), r#"{"mode":"stop"}"#);
     assert_eq!(status, 200);
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        &resume_body(job, "000000000000000000000000000000d2"),
+    let (status, body) = stack.post_idem(
+        &resume_path(job),
+        "000000000000000000000000000000d2",
+        &format!(r#"{{"snapshot_id":"{}"}}"#, manifest_snap_id()),
     );
     assert_eq!(status, 201, "{body}");
     stack.run(job, 2);
@@ -885,10 +1037,7 @@ fn snapshot_refusals_map_to_http_errors() {
     let (status, _) = stack.post("/v1/sandboxes/job-0000000000000033/snapshot", "");
     assert_eq!(status, 404);
 
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        r#"{"request_id":"00000000000000000000000000000004"}"#,
-    );
+    let (status, body) = stack.post_idem("/v1/sandboxes", "00000000000000000000000000000004", "{}");
     assert_eq!(status, 201);
     let pending = job_id_of(&body);
     let path = format!("/v1/sandboxes/{}/snapshot", pending);
@@ -919,7 +1068,7 @@ fn snapshot_refusals_map_to_http_errors() {
 #[test]
 fn rvrp_snapshot_resume_and_clone() {
     let stack = Stack::start();
-    let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000005"}"#);
+    let job = stack.create_running_idem("00000000000000000000000000000005", "{}");
     let conn = ClientConn::connect(
         stack.api.rpc_addr().unwrap(),
         ClientConnectConfig::default(),
@@ -988,8 +1137,8 @@ fn rvrp_snapshot_resume_and_clone() {
 #[test]
 fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
     let stack = Stack::start();
-    let paused = stack.create_running(r#"{"request_id":"00000000000000000000000000000021"}"#);
-    let exited = stack.create_running(r#"{"request_id":"00000000000000000000000000000022"}"#);
+    let paused = stack.create_running_idem("00000000000000000000000000000021", "{}");
+    let exited = stack.create_running_idem("00000000000000000000000000000022", "{}");
     let connect = || {
         EdgeServiceClient::new(
             ClientConn::connect(
@@ -1059,7 +1208,7 @@ fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
     );
     let (_, http) = stack.get(&format!("/v1/sandboxes/{paused}"));
     assert!(http.contains(r#""state":"stopped""#), "{http}");
-    assert!(http.contains(&manifest_hex()), "{http}");
+    assert!(http.contains(&manifest_snap_id()), "{http}");
 
     let rec = both(exited);
     assert_eq!(
@@ -1096,18 +1245,19 @@ fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
 #[test]
 fn a_resumed_sandbox_shows_no_last_snapshot_in_the_answer_its_retry_or_a_read() {
     let stack = Stack::start();
-    let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000031"}"#);
+    let job = stack.create_running_idem("00000000000000000000000000000031", "{}");
     let path = format!("/v1/sandboxes/{job}");
     let (status, body) = stack.post(&format!("{path}/snapshot"), r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
     let (_, stopped) = stack.get(&path);
-    let field = format!(r#""last_snapshot":"{}""#, manifest_hex());
+    let field = format!(r#""last_snapshot_id":"{}""#, manifest_snap_id());
     assert!(stopped.contains(&field), "{stopped}");
 
-    let resume = resume_body(job, "00000000000000000000000000000032");
-    let (status, first) = stack.post("/v1/sandboxes", &resume);
+    let rpath = resume_path(job);
+    let rkey = "00000000000000000000000000000032";
+    let (status, first) = stack.post_idem(&rpath, rkey, "{}");
     assert_eq!(status, 201, "{first}");
-    let (status, retry) = stack.post("/v1/sandboxes", &resume);
+    let (status, retry) = stack.post_idem(&rpath, rkey, "{}");
     assert_eq!(status, 200, "{retry}");
     let (status, read) = stack.get(&path);
     assert_eq!(status, 200, "{read}");
@@ -1125,10 +1275,7 @@ fn a_resumed_sandbox_shows_no_last_snapshot_in_the_answer_its_retry_or_a_read() 
 #[test]
 fn a_live_snapshot_is_recorded_under_the_incarnation_not_the_placement_epoch() {
     let stack = Stack::start();
-    let (status, body) = stack.post(
-        "/v1/sandboxes",
-        r#"{"request_id":"00000000000000000000000000000071"}"#,
-    );
+    let (status, body) = stack.post_idem("/v1/sandboxes", "00000000000000000000000000000071", "{}");
     assert_eq!(status, 201, "{body}");
     let job = job_id_of(&body);
     stack.run(job, 7);
@@ -1137,7 +1284,7 @@ fn a_live_snapshot_is_recorded_under_the_incarnation_not_the_placement_epoch() {
         r#"{"mode":"fork"}"#,
     );
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&manifest_snap_id()), "{body}");
     let query = stack.log.query_job(job);
     assert_eq!(query.incarnation, 1);
     assert_eq!(query.current_snapshot(), Some(MANIFEST));
@@ -1146,10 +1293,11 @@ fn a_live_snapshot_is_recorded_under_the_incarnation_not_the_placement_epoch() {
 #[test]
 fn stop_owner_delayed_across_a_resume_keeps_the_capture_incarnation() {
     let stack = Stack::start_with(true);
-    let (status, body) = stack.post_as(
+    let (status, body) = stack.post_as_idem(
         KEY_A,
         "/v1/sandboxes",
-        r#"{"request_id":"00000000000000000000000000000041"}"#,
+        "00000000000000000000000000000041",
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     let job = job_id_of(&body);
@@ -1159,8 +1307,9 @@ fn stop_owner_delayed_across_a_resume_keeps_the_capture_incarnation() {
     let resume_front = stack.api.local_addr();
     let snapshots = Arc::clone(&stack.worker.snapshots);
     let resumed = AtomicBool::new(false);
-    let resume = resume_body(job, "00000000000000000000000000000042");
-    let resume_request = resume.clone();
+    let rpath = resume_path(job);
+    let rpath_hook = rpath.clone();
+    let rkey = "00000000000000000000000000000042";
     let (owner_tx, owner_rx) = std::sync::mpsc::channel();
     let moved = ExitRecord {
         record_version: RECORD_VERSION,
@@ -1186,12 +1335,13 @@ fn stop_owner_delayed_across_a_resume_keeps_the_capture_incarnation() {
                     .unwrap(),
                 ExitOutcome::Recorded { .. }
             ));
-            let (status, first) = http_as(
+            let (status, first) = http_idem(
                 resume_front,
                 Some(KEY_A),
                 "POST",
-                "/v1/sandboxes",
-                &resume_request,
+                &rpath_hook,
+                Some(rkey),
+                "{}",
             );
             assert_eq!(status, 201, "{first}");
             assert!(!first.contains("last_snapshot"), "{first}");
@@ -1226,27 +1376,36 @@ fn stop_owner_delayed_across_a_resume_keeps_the_capture_incarnation() {
 
     let (status, read) = http_as(resume_front, Some(KEY_A), "GET", &path, "");
     assert_eq!(status, 200, "{read}");
-    let (status, retry) = stack.post_as(KEY_A, "/v1/sandboxes", &resume);
+    let (status, retry) = stack.post_as_idem(KEY_A, &rpath, rkey, "{}");
     assert_eq!(status, 200, "{retry}");
     for answer in [&read, &retry] {
         assert!(!answer.contains("last_snapshot"), "{answer}");
     }
-    let no_digest = format!(
-        r#"{{"mode":"resume","job_id":"{job}","request_id":"00000000000000000000000000000043"}}"#
-    );
-    for (path, body) in [
-        ("/v1/sandboxes", no_digest.as_str()),
-        (&stop, r#"{"mode":"stop"}"#),
+    let no_digest_key = "00000000000000000000000000000043";
+    for (path, idem, body) in [
+        (rpath.as_str(), Some(no_digest_key), "{}"),
+        (&stop, None, r#"{"mode":"stop"}"#),
     ] {
-        let (status, answer) = stack.post_as(KEY_A, path, body);
+        let (status, answer) = http_idem(
+            stack.api.local_addr(),
+            Some(KEY_A),
+            "POST",
+            path,
+            idem,
+            body,
+        );
         assert_eq!(status, 409, "{answer}");
         assert!(!answer.contains(&manifest_hex()), "{answer}");
     }
     for (key, request, expected) in [(KEY_A, 0x44, 201), (KEY_B, 0x45, 404)] {
-        let (status, body) = stack.post_as(
-            key,
-            "/v1/sandboxes",
-            &restore_body("clone", &MANIFEST, request, ""),
+        let idem = idem_of(request);
+        let (status, body) = http_idem(
+            stop_front.local_addr(),
+            Some(key),
+            "POST",
+            &clone_path(&MANIFEST),
+            Some(&idem),
+            "{}",
         );
         assert_eq!(status, expected, "{body}");
     }
@@ -1263,21 +1422,9 @@ fn stop_owner_delayed_across_a_resume_keeps_the_capture_incarnation() {
             },
         )
         .unwrap();
-    let (status, body) = stack.post_as(KEY_A, "/v1/sandboxes", &no_digest);
+    let (status, body) = stack.post_as_idem(KEY_A, &rpath, no_digest_key, "{}");
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("no current snapshot"), "{body}");
-}
-
-fn restore_body(mode: &str, manifest: &[u8; 32], request_id: u8, extra: &str) -> String {
-    format!(
-        r#"{{"mode":"{mode}","manifest_digest":"{}","request_id":"{}"{extra}}}"#,
-        hex(manifest),
-        &hex(&[request_id; 32])[..32]
-    )
-}
-
-fn job_field(job: JobId) -> String {
-    format!(r#","job_id":"{}""#, job)
 }
 
 #[test]
@@ -1286,40 +1433,56 @@ fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
     let (m_a, m_b, unknown) = ([0xa1; 32], [0xb2; 32], [0xee; 32]);
     let job_a = stack.snapshot_as(KEY_A, 0x01, "fork", m_a);
     let job_b = stack.snapshot_as(KEY_B, 0x02, "stop", m_b);
+    let snap_a = snap_id_of(&m_a);
+    let snap_unknown = snap_id_of(&unknown);
     let jobs_before = stack.log.list_jobs().len();
 
     // B cannot snapshot A's sandbox, and gets no manifest out of trying.
     let (status, body) = stack.post_as(KEY_B, &format!("/v1/sandboxes/{}/snapshot", job_a), "");
     assert_eq!(status, 404, "{body}");
     assert!(!body.contains(&hex(&m_a)), "{body}");
+    assert!(!body.contains(&snap_a), "{body}");
 
-    // B naming A's manifest gets exactly what B naming a manifest nobody has gets, on every
-    // way a create can carry one: clone, plain create, and a resume of B's own stopped job.
-    for (mode, extra) in [
-        ("clone", String::new()),
-        ("create", String::new()),
-        ("resume", job_field(job_b)),
-    ] {
-        let foreign = stack.post_as(
-            KEY_B,
-            "/v1/sandboxes",
-            &restore_body(mode, &m_a, 0x10, &extra),
-        );
-        let missing = stack.post_as(
-            KEY_B,
-            "/v1/sandboxes",
-            &restore_body(mode, &unknown, 0x11, &extra),
-        );
-        assert_eq!(foreign.0, 404, "{mode}: {}", foreign.1);
+    // B naming A's snapshot gets exactly what B naming an unknown snapshot gets, on both
+    // clone and resume of B's own stopped job.
+    {
+        let foreign = stack.post_as_idem(KEY_B, &clone_path(&m_a), &idem_of(0x10), "{}");
+        let missing = stack.post_as_idem(KEY_B, &clone_path(&unknown), &idem_of(0x11), "{}");
+        assert_eq!(foreign.0, 404, "clone: {}", foreign.1);
         assert!(
-            foreign.1.contains(r#""error":"not_found""#),
+            foreign.1.contains(r#""error":"snapshot_not_found""#),
             "{}",
             foreign.1
         );
         assert_eq!(
-            foreign.1.replace(&hex(&m_a), "<digest>"),
-            missing.1.replace(&hex(&unknown), "<digest>"),
-            "{mode}: a foreign manifest must read like an unknown one"
+            foreign.1.replace(&snap_a, "<snap>"),
+            missing.1.replace(&snap_unknown, "<snap>"),
+            "clone: a foreign snapshot must read like an unknown one"
+        );
+    }
+    {
+        let foreign = stack.post_as_idem(
+            KEY_B,
+            &resume_path(job_b),
+            &idem_of(0x12),
+            &format!(r#"{{"snapshot_id":"{snap_a}"}}"#),
+        );
+        let missing = stack.post_as_idem(
+            KEY_B,
+            &resume_path(job_b),
+            &idem_of(0x13),
+            &format!(r#"{{"snapshot_id":"{snap_unknown}"}}"#),
+        );
+        assert_eq!(foreign.0, 404, "resume: {}", foreign.1);
+        assert!(
+            foreign.1.contains(r#""error":"snapshot_not_found""#),
+            "{}",
+            foreign.1
+        );
+        assert_eq!(
+            foreign.1.replace(&snap_a, "<snap>"),
+            missing.1.replace(&snap_unknown, "<snap>"),
+            "resume: a foreign snapshot must read like an unknown one"
         );
     }
     assert_eq!(stack.log.list_jobs().len(), jobs_before);
@@ -1327,12 +1490,13 @@ fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
     assert_eq!(q.exit.map(|e| e.reason), Some(ExitReason::Moved));
     assert_eq!(q.create_request.unwrap().manifest_digest, [0u8; 32]);
 
-    // A resume of a stopped sandbox with no `last_snapshot` has to name a manifest; `job_b`
+    // A resume of a stopped sandbox with no `last_snapshot` has to name a snapshot; `job_b`
     // has `last_snapshot == Some(m_b)` (tested below and in `phase2_endpoints.rs`).
-    let (status, body) = stack.post_as(
+    let (status, body) = stack.post_as_idem(
         KEY_B,
         "/v1/sandboxes",
-        r#"{"request_id":"00000000000000000000000000000099"}"#,
+        "00000000000000000000000000000099",
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     let no_snap_job = job_id_of(&body);
@@ -1355,47 +1519,55 @@ fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
             },
         )
         .unwrap();
-    let (status, body) = stack.post_as(
-        KEY_B,
-        "/v1/sandboxes",
-        &format!(r#"{{"mode":"resume"{}}}"#, job_field(no_snap_job)),
-    );
+    let (status, body) = stack.post_as(KEY_B, &resume_path(no_snap_job), "{}");
     assert_eq!(status, 400, "{body}");
 
-    // The admin key does not lift the rule: the job's own tenant must own the manifest.
-    let tenant = |id: u64| format!(r#","tenant_id":{id}"#);
-    for (extra, expected) in [
-        (tenant(TENANT_B), 404),
-        (String::new(), 404),
-        (tenant(TENANT_A), 201),
+    // The admin key does not lift the rule: the job's own tenant must own the snapshot.
+    for (body_str, expected) in [
+        (format!(r#"{{"tenant_id":{TENANT_B}}}"#), 404),
+        ("{}".to_owned(), 404),
+        (format!(r#"{{"tenant_id":{TENANT_A}}}"#), 201),
     ] {
-        let (status, body) = stack.post_as(
+        let (status, body) = stack.post_as_idem(
             ADMIN_KEY,
-            "/v1/sandboxes",
-            &restore_body("clone", &m_a, 0x20 + expected as u8, &extra),
+            &clone_path(&m_a),
+            &idem_of(0x20 + expected as u8),
+            &body_str,
         );
-        assert_eq!(status, expected, "admin clone{extra}: {body}");
+        assert_eq!(status, expected, "admin clone {body_str}: {body}");
     }
-    let (status, body) = stack.post_as(
+    let (status, body) = stack.post_as_idem(
         ADMIN_KEY,
-        "/v1/sandboxes",
-        &restore_body("resume", &m_a, 0x30, &job_field(job_b)),
+        &resume_path(job_b),
+        &idem_of(0x30),
+        &format!(r#"{{"snapshot_id":"{snap_a}"}}"#),
     );
     assert_eq!(
         status, 404,
-        "admin resume of B's job from A's manifest: {body}"
+        "admin resume of B's job from A's snapshot: {body}"
     );
 
-    // Owners restore from their own manifests, through any API front on the same log: the
+    // Owners restore from their own snapshots, through any API front on the same log: the
     // record is in the log, so a front started later (a restart, another replica) agrees.
     let replica = start_api(stack.log_server.local_addr(), true);
+    // Warm replica's opaque snapshot ID map by reading A's job view.
+    let (get_st, get_body) = http_as(
+        replica.local_addr(),
+        Some(KEY_A),
+        "GET",
+        &format!("/v1/sandboxes/{job_a}"),
+        "",
+    );
+    assert_eq!(get_st, 200, "{get_body}");
     for (rid, addr) in [(0x50, stack.api.local_addr()), (0x51, replica.local_addr())] {
-        let (status, body) = http_as(
+        let idem = idem_of(rid);
+        let (status, body) = http_idem(
             addr,
             Some(KEY_A),
             "POST",
-            "/v1/sandboxes",
-            &restore_body("clone", &m_a, rid, ""),
+            &clone_path(&m_a),
+            Some(&idem),
+            "{}",
         );
         assert!(status == 201 || status == 200, "{body}");
         let cloned = stack
@@ -1404,21 +1576,23 @@ fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
             .create_request
             .unwrap();
         assert_eq!((cloned.tenant_id, cloned.manifest_digest), (TENANT_A, m_a));
-        let (status, body) = http_as(
+        let (status, body) = http_idem(
             addr,
             Some(KEY_B),
             "POST",
-            "/v1/sandboxes",
-            &restore_body("clone", &m_a, rid, ""),
+            &clone_path(&m_a),
+            Some(&idem),
+            "{}",
         );
         assert_eq!(status, 404, "{body}");
     }
-    let (status, body) = http_as(
+    let (status, body) = http_idem(
         replica.local_addr(),
         Some(KEY_B),
         "POST",
-        "/v1/sandboxes",
-        &restore_body("resume", &m_b, 0x40, &job_field(job_b)),
+        &resume_path(job_b),
+        Some(&idem_of(0x40)),
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     let resumed = stack.log.query_job(job_b).create_request.unwrap();
@@ -1442,11 +1616,7 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
 
     // Snapshots are taken over RVRP too, so the owner is recorded on this path as well.
     let snapshot = |key: &str, request_id: u8, mode, manifest: [u8; 32]| {
-        let (status, resp) = stack.post_as(
-            key,
-            "/v1/sandboxes",
-            &format!(r#"{{"request_id":"{}"}}"#, &hex(&[request_id; 32])[..32]),
-        );
+        let (status, resp) = stack.post_as_idem(key, "/v1/sandboxes", &idem_of(request_id), "{}");
         assert_eq!(status, 201, "{resp}");
         let job = job_id_of(&resp);
         stack.run(job, 1);
@@ -1545,7 +1715,7 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
 #[test]
 fn stop_the_log_does_not_record_is_an_error_that_names_the_manifest() {
     let stack = Stack::start();
-    let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000006"}"#);
+    let job = stack.create_running_idem("00000000000000000000000000000006", "{}");
     // A move is open: the log takes `Moved` as the source half of the move, not as a stop.
     stack
         .log
@@ -1580,7 +1750,7 @@ fn stop_the_log_does_not_record_is_an_error_that_names_the_manifest() {
 fn terminate_that_meets_a_racing_stop_cancels_it() {
     for worker_answer in [TerminateStatus::AlreadyExited, TerminateStatus::NotFound] {
         let stack = Stack::start();
-        let job = stack.create_running(r#"{"request_id":"00000000000000000000000000000007"}"#);
+        let job = stack.create_running_idem("00000000000000000000000000000007", "{}");
         let path = format!("/v1/sandboxes/{}", job);
 
         // The stop's kill lands first: by the time the worker answers the terminate, the
@@ -1627,7 +1797,7 @@ fn a_bare_job_cannot_be_resumed_on_either_protocol() {
         ADMIN_KEY,
         "/v1/sandboxes",
         &format!(
-            r#"{{"runtime":"bare","spec_digest":"{}","memory_mib":64}}"#,
+            r#"{{"runtime":"bare","spec_digest":"{}","ram_mib":256}}"#,
             hex(&[0x5c; 32])
         ),
     );
@@ -1635,11 +1805,7 @@ fn a_bare_job_cannot_be_resumed_on_either_protocol() {
     let job = job_id_of(&body);
     let jobs_before = stack.log.list_jobs().len();
 
-    let (status, body) = stack.post_as(
-        ADMIN_KEY,
-        "/v1/sandboxes",
-        &restore_body("resume", &MANIFEST, 0x50, &job_field(job)),
-    );
+    let (status, body) = stack.post_as_idem(ADMIN_KEY, &resume_path(job), &idem_of(0x50), "{}");
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("cannot be resumed"), "{body}");
 
@@ -1693,10 +1859,7 @@ fn a_terminal_job_is_not_resumed_on_either_protocol() {
     .enumerate()
     {
         let n = n as u8;
-        let job = stack.create_running(&format!(
-            r#"{{"request_id":"{}"}}"#,
-            &hex(&[0x60 + n; 32])[..32]
-        ));
+        let job = stack.create_running_idem(&idem_of(0x60 + n), "{}");
         stack.log.record_manifest_owner(job, MANIFEST, 1).unwrap();
         stack
             .log
@@ -1718,13 +1881,18 @@ fn a_terminal_job_is_not_resumed_on_either_protocol() {
             .unwrap();
         let jobs_before = stack.log.list_jobs().len();
 
-        let without_manifest = format!(
-            r#"{{"mode":"resume","job_id":"{job}","request_id":"{}"}}"#,
-            &hex(&[0x70 + n; 32])[..32]
-        );
-        let with_manifest = restore_body("resume", &MANIFEST, 0x80 + n, &job_field(job));
-        for body in [without_manifest, with_manifest] {
-            let (status, resp) = stack.post("/v1/sandboxes", &body);
+        // Populate the API's opaque snapshot ID map via GET before testing explicit snapshot_id resume.
+        let (status, view) = stack.get(&format!("/v1/sandboxes/{job}"));
+        assert_eq!(status, 200, "{view}");
+        assert!(view.contains(&format!(r#""reason":"{text}""#)), "{view}");
+
+        let rpath = resume_path(job);
+        let with_snap = format!(r#"{{"snapshot_id":"{}"}}"#, manifest_snap_id());
+        for (idem, body) in [
+            (idem_of(0x70 + n), "{}".to_owned()),
+            (idem_of(0x80 + n), with_snap),
+        ] {
+            let (status, resp) = stack.post_idem(&rpath, &idem, &body);
             assert_eq!(status, 409, "{text}: {resp}");
             assert!(
                 resp.contains(r#""error":"resume_conflict""#),
@@ -1756,15 +1924,9 @@ fn a_terminal_job_is_not_resumed_on_either_protocol() {
         assert_eq!(after.incarnation, 1, "{text}");
         assert_eq!(after.exit.map(|e| e.reason), Some(reason));
         assert_eq!(stack.log.list_jobs().len(), jobs_before, "{text}");
-        let (status, view) = stack.get(&format!("/v1/sandboxes/{job}"));
-        assert_eq!(status, 200, "{view}");
-        assert!(view.contains(&format!(r#""reason":"{text}""#)), "{view}");
 
         // The same snapshot still starts a new sandbox under a new id.
-        let (status, resp) = stack.post(
-            "/v1/sandboxes",
-            &restore_body("clone", &MANIFEST, 0xa0 + n, ""),
-        );
+        let (status, resp) = stack.post_idem(&clone_path(&MANIFEST), &idem_of(0xa0 + n), "{}");
         assert_eq!(status, 201, "{text}: {resp}");
         assert_ne!(job_id_of(&resp), job);
     }
@@ -2260,11 +2422,13 @@ impl InterceptingStack {
     }
 
     fn create_running(&self, req_id: &str) -> JobId {
-        let (status, resp) = http(
+        let (status, resp) = http_idem(
             self.api.local_addr(),
+            None,
             "POST",
             "/v1/sandboxes",
-            &format!(r#"{{"request_id":"{req_id}"}}"#),
+            Some(req_id),
+            "{}",
         );
         assert_eq!(status, 201, "{resp}");
         let job = job_id_of(&resp);
@@ -2388,7 +2552,7 @@ fn stop_snapshot_backend_error_on_append_exit_is_503_retriable_and_later_stop_co
     let snaps_before = stack.worker.snapshots.lock().unwrap().len();
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&manifest_snap_id()), "{body}");
     assert_eq!(stack.worker.snapshots.lock().unwrap().len(), snaps_before);
 }
 
@@ -2472,7 +2636,7 @@ fn stop_snapshot_log_error_after_worker_exit_report_returns_success() {
 
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&manifest_snap_id()), "{body}");
 
     // Same race when the log answers Deduplicated for the worker's Moved exit.
     let job2 = stack.create_running("000000000000000000000000000000b4");
@@ -2485,7 +2649,7 @@ fn stop_snapshot_log_error_after_worker_exit_report_returns_success() {
     })));
     let (status, body) = http(stack.api.local_addr(), "POST", &path2, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&manifest_snap_id()), "{body}");
 
     // The sandbox's own terminal exit won: not a stop, and a retry cannot change that.
     let job3 = stack.create_running("000000000000000000000000000000b5");
@@ -2525,7 +2689,7 @@ fn stop_snapshot_lost_acknowledgement_on_append_exit_returns_success() {
 
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&manifest_snap_id()), "{body}");
     let q = stack.log.query_job(job);
     assert_eq!(q.state, JobState::Exited);
     assert_eq!(q.exit.map(|e| e.reason), Some(ExitReason::Moved));
@@ -2542,14 +2706,16 @@ fn stop_snapshot_incarnation_2_without_manifest_does_not_return_incarnation_1_ma
     // Incarnation 1 stops and records MANIFEST.
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&manifest_snap_id()), "{body}");
 
     // Resume into incarnation 2 and place at epoch 2.
-    let (status, body) = http(
+    let (status, body) = http_idem(
         stack.api.local_addr(),
+        None,
         "POST",
-        "/v1/sandboxes",
-        &resume_body(job, "000000000000000000000000000000b8"),
+        &resume_path(job),
+        Some("000000000000000000000000000000b8"),
+        &format!(r#"{{"snapshot_id":"{}"}}"#, manifest_snap_id()),
     );
     assert_eq!(status, 201, "{body}");
     stack
@@ -2612,23 +2778,25 @@ fn stop_snapshot_incarnation_2_without_manifest_does_not_return_incarnation_1_ma
     assert!(!body.contains(&manifest_hex()), "{body}");
     assert_eq!(stack.worker.snapshots.lock().unwrap().len(), snaps_before);
 
-    // A resume that names no manifest does not fall back to incarnation 1's; naming it works.
-    let (status, body) = http(
+    // A resume that names no snapshot does not fall back to incarnation 1's; naming it works.
+    let (status, body) = http_idem(
         stack.api.local_addr(),
+        None,
         "POST",
-        "/v1/sandboxes",
-        &format!(
-            r#"{{"mode":"resume","job_id":"{id}","request_id":"000000000000000000000000000000bd","tier":"on-demand","memory_mib":64}}"#
-        ),
+        &resume_path(job),
+        Some("000000000000000000000000000000bd"),
+        "{}",
     );
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("no current snapshot"), "{body}");
     assert_eq!(stack.log.query_job(job).incarnation, 2);
-    let (status, body) = http(
+    let (status, body) = http_idem(
         stack.api.local_addr(),
+        None,
         "POST",
-        "/v1/sandboxes",
-        &resume_body(job, "000000000000000000000000000000be"),
+        &resume_path(job),
+        Some("000000000000000000000000000000be"),
+        &format!(r#"{{"snapshot_id":"{}"}}"#, manifest_snap_id()),
     );
     assert_eq!(status, 201, "{body}");
     assert_eq!(stack.log.query_job(job).incarnation, 3);
@@ -2687,7 +2855,7 @@ fn stop_snapshot_whose_exit_lands_before_the_recheck_answers_like_a_stopped_job(
     let landed = land_exit_after_worker(job);
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&manifest_snap_id()), "{body}");
     assert!(landed.load(Ordering::Acquire));
 
     // The same race for a job whose stop recorded no manifest names that, not `not_running`.
@@ -2712,11 +2880,13 @@ fn stop_snapshot_repeat_after_resume_is_refused_not_503() {
     assert_eq!(status, 200, "{body}");
 
     // Resume into incarnation 2: while pending, a repeated stop is refused (409), not 503.
-    let (status, body) = http(
+    let (status, body) = http_idem(
         stack.api.local_addr(),
+        None,
         "POST",
-        "/v1/sandboxes",
-        &resume_body(job, "000000000000000000000000000000ba"),
+        &resume_path(job),
+        Some("000000000000000000000000000000ba"),
+        &format!(r#"{{"snapshot_id":"{}"}}"#, manifest_snap_id()),
     );
     assert_eq!(status, 201, "{body}");
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
@@ -2799,7 +2969,7 @@ fn stop_snapshot_lost_api_answer_after_live_snapshot_recovers_stop_manifest_from
     stack.worker.set_manifest(m1);
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"fork"}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&hex(&m1)), "{body}");
+    assert!(body.contains(&snap_id_of(&m1)), "{body}");
 
     // 2. Stop commits M2 at the worker, then the API's path is cut before recording owner/exit.
     stack.worker.set_manifest(m2);
@@ -2840,24 +3010,24 @@ fn stop_snapshot_lost_api_answer_after_live_snapshot_recovers_stop_manifest_from
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
     assert!(
-        body.contains(&hex(&m2)),
+        body.contains(&snap_id_of(&m2)),
         "expected stop retry to return M2 ({}), got: {body}",
-        hex(&m2)
+        snap_id_of(&m2)
     );
     assert!(
-        !body.contains(&hex(&m1)),
+        !body.contains(&snap_id_of(&m1)),
         "stop retry returned stale M1: {body}"
     );
     assert_eq!(stack.worker.snapshots.lock().unwrap().len(), snaps_before);
 
-    // 5. Default resume (no manifest_digest) resumes from M2.
-    let (status, body) = http(
+    // 5. Default resume (no snapshot_id) resumes from M2.
+    let (status, body) = http_idem(
         stack.api.local_addr(),
+        None,
         "POST",
-        "/v1/sandboxes",
-        &format!(
-            r#"{{"mode":"resume","job_id":"{id}","request_id":"000000000000000000000000000000c2","tier":"on-demand","memory_mib":64}}"#
-        ),
+        &resume_path(job),
+        Some("000000000000000000000000000000c2"),
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     assert_eq!(
@@ -2923,20 +3093,20 @@ fn stop_snapshot_lost_api_answer_with_no_earlier_snapshot_recovers_stop_manifest
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
     assert!(
-        body.contains(&hex(&m2)),
+        body.contains(&snap_id_of(&m2)),
         "expected stop retry to return M2 ({}), got: {body}",
-        hex(&m2)
+        snap_id_of(&m2)
     );
     assert_eq!(stack.worker.snapshots.lock().unwrap().len(), snaps_before);
 
-    // Default resume (no manifest_digest) resumes from M2.
-    let (status, body) = http(
+    // Default resume (no snapshot_id) resumes from M2.
+    let (status, body) = http_idem(
         stack.api.local_addr(),
+        None,
         "POST",
-        "/v1/sandboxes",
-        &format!(
-            r#"{{"mode":"resume","job_id":"{id}","request_id":"000000000000000000000000000000c4","tier":"on-demand","memory_mib":64}}"#
-        ),
+        &resume_path(job),
+        Some("000000000000000000000000000000c4"),
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     assert_eq!(
@@ -3000,7 +3170,7 @@ fn stop_snapshot_worker_first_and_api_first_orders_converge_to_identical_log_sta
         r#"{"mode":"stop"}"#,
     );
     assert_eq!(status_a, 200, "{body_a}");
-    assert!(body_a.contains(&hex(&m2)), "{body_a}");
+    assert!(body_a.contains(&snap_id_of(&m2)), "{body_a}");
     assert!(injected.load(Ordering::Acquire));
 
     // Order B (API first): API runs RecordManifestOwner and AppendExit(Moved, Some(M2)),
@@ -3015,7 +3185,7 @@ fn stop_snapshot_worker_first_and_api_first_orders_converge_to_identical_log_sta
         r#"{"mode":"stop"}"#,
     );
     assert_eq!(status_b, 200, "{body_b}");
-    assert!(body_b.contains(&hex(&m2)), "{body_b}");
+    assert!(body_b.contains(&snap_id_of(&m2)), "{body_b}");
     let dup = stack_api_first
         .log
         .append_exit_with_result(
@@ -3113,7 +3283,7 @@ fn late_live_snapshot_owner_record_after_stop_exit_does_not_overwrite_last_snaps
 
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"fork"}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&hex(&m1)), "{body}");
+    assert!(body.contains(&snap_id_of(&m1)), "{body}");
     assert!(stop_injected.load(Ordering::Acquire));
 
     // Ownership of M1 is still recorded, but last_snapshot stays M2.
@@ -3129,19 +3299,19 @@ fn late_live_snapshot_owner_record_after_stop_exit_does_not_overwrite_last_snaps
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
     assert!(
-        body.contains(&hex(&m2)),
+        body.contains(&snap_id_of(&m2)),
         "expected retried stop to answer M2 ({}), got: {body}",
-        hex(&m2)
+        snap_id_of(&m2)
     );
 
-    // Default resume (no manifest_digest) resumes from M2.
-    let (status, body) = http(
+    // Default resume (no snapshot_id) resumes from M2.
+    let (status, body) = http_idem(
         stack.api.local_addr(),
+        None,
         "POST",
-        "/v1/sandboxes",
-        &format!(
-            r#"{{"mode":"resume","job_id":"{id}","request_id":"000000000000000000000000000000c7","tier":"on-demand","memory_mib":64}}"#
-        ),
+        &resume_path(job),
+        Some("000000000000000000000000000000c7"),
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     assert_eq!(
@@ -3194,7 +3364,7 @@ fn late_live_snapshot_owner_between_stop_owner_and_api_exit_keeps_stop_manifest(
 
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains(&hex(&m2)), "{body}");
+    assert!(body.contains(&snap_id_of(&m2)), "{body}");
     assert!(o1_injected.load(Ordering::Acquire));
 
     // Worker's delayed Moved exit report carrying M2 (W) deduplicates cleanly.
@@ -3237,20 +3407,20 @@ fn late_live_snapshot_owner_between_stop_owner_and_api_exit_keeps_stop_manifest(
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 200, "{body}");
     assert!(
-        body.contains(&hex(&m2)),
+        body.contains(&snap_id_of(&m2)),
         "expected retried stop to answer M2 ({}), got: {body}",
-        hex(&m2)
+        snap_id_of(&m2)
     );
     assert_eq!(stack.worker.snapshots.lock().unwrap().len(), snaps_before);
 
-    // Default resume (no manifest_digest) resumes from M2.
-    let (status, body) = http(
+    // Default resume (no snapshot_id) resumes from M2.
+    let (status, body) = http_idem(
         stack.api.local_addr(),
+        None,
         "POST",
-        "/v1/sandboxes",
-        &format!(
-            r#"{{"mode":"resume","job_id":"{id}","request_id":"000000000000000000000000000000c9","tier":"on-demand","memory_mib":64}}"#
-        ),
+        &resume_path(job),
+        Some("000000000000000000000000000000c9"),
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     assert_eq!(
@@ -3440,14 +3610,21 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
         r#"{"runtime":"vivid"}"#,
     );
     assert_eq!(status, 400, "{body}");
-    assert!(body.contains("invalid_request") && body.contains("runtime `vivid` selects its root only with `image` in this slice and does not take `stream_shell`"), "{body}");
+    assert!(
+        body.contains("invalid_request") && body.contains("stream_shell"),
+        "{body}"
+    );
     assert!(stack.log.list_jobs().is_empty());
     let (status, body) = stack.post_as(KEY_A, "/v1/sandboxes", r#"{"runtime":"vivid"}"#);
     assert_eq!(status, 201, "{body}");
     let id = job_id_of(&body);
     stack.run(id, 1);
     let path = format!("/v1/sandboxes/{id}");
-    let (status, body) = stack.post_as(KEY_A, &format!("{path}/exec"), r#"{"cmd":["hostname"]}"#);
+    let (status, body) = stack.post_as(
+        KEY_A,
+        &format!("{path}/exec"),
+        r#"{"command":["hostname"]}"#,
+    );
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(&format!(r#""stdout":"{id}""#)), "{body}");
     let checkpoint = |message: &str| {
@@ -3457,23 +3634,20 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
         );
     };
     for (path, request) in [
-        (format!("{path}/snapshot"), "{}".into()),
-        (format!("{path}/snapshot"), r#"{"mode":"stop"}"#.into()),
-        (format!("{path}/snapshot"), r#"{"mode":"template"}"#.into()),
-        (format!("{path}/snapshot"), r#"{"mode":"pass"}"#.into()),
-        (format!("{path}/fork"), "{}".into()),
+        (format!("{path}/snapshot"), "{}"),
+        (format!("{path}/snapshot"), r#"{"mode":"stop"}"#),
+        (format!("{path}/snapshot"), r#"{"mode":"template"}"#),
+        (format!("{path}/snapshot"), r#"{"mode":"pass"}"#),
+        (format!("{path}/fork"), "{}"),
         (
             format!("{path}/exec"),
-            r#"{"cmd":["true"],"snapshot":true}"#.into(),
+            r#"{"command":["true"],"snapshot":true}"#,
         ),
-        (
-            "/v1/sandboxes".into(),
-            format!(r#"{{"mode":"resume","job_id":"{id}"}}"#),
-        ),
+        (format!("{path}/resume"), "{}"),
     ] {
-        let (status, body) = stack.post_as(KEY_B, &path, &request);
+        let (status, body) = stack.post_as(KEY_B, &path, request);
         assert_eq!(status, 404, "{path}: {body}");
-        let (status, body) = stack.post_as(KEY_A, &path, &request);
+        let (status, body) = stack.post_as(KEY_A, &path, request);
         assert_eq!(status, 400, "{path}: {body}");
         checkpoint(&body);
     }
@@ -3653,9 +3827,10 @@ fn http_resume_preserves_environment_id_and_mesh_ids() {
     );
     assert_eq!(stop_status, 200, "{stop_body}");
 
-    let (resume_status, resume_body) = stack.post(
-        "/v1/sandboxes",
-        &resume_body(id, "000000000000000000000000000000d2"),
+    let (resume_status, resume_body) = stack.post_idem(
+        &resume_path(id),
+        "000000000000000000000000000000d2",
+        &format!(r#"{{"snapshot_id":"{}"}}"#, manifest_snap_id()),
     );
     assert_eq!(resume_status, 201, "{resume_body}");
 
@@ -3718,7 +3893,9 @@ fn create_validates_net_policy_header_and_size_at_submit_time() {
         bytes
     };
 
-    // Invalid policies are refused at submit time with 400 before touching the log.
+    // Invalid policies are refused by SpecStore validation, and public POST /v1/sandboxes
+    // refuses `spec_digest` on runtime `rvisor` with 400 before touching the log.
+    let spec_store = SpecStore::new(Arc::clone(&store) as Arc<dyn BlobStore>);
     for (label, policy) in [
         (
             "bad magic",
@@ -3746,6 +3923,10 @@ fn create_validates_net_policy_header_and_size_at_submit_time() {
         ),
     ] {
         let digest = put_spec(Some(policy));
+        assert!(
+            spec_store.check_stored_net_policy(digest).is_err(),
+            "{label}: invalid net_policy must fail validation"
+        );
         let (status, body) = http(
             api.local_addr(),
             "POST",
@@ -3760,26 +3941,18 @@ fn create_validates_net_policy_header_and_size_at_submit_time() {
         "rejected submits must not append to log"
     );
 
-    // Valid RVNP v1 header at both minimum and maximum size succeeds.
-    for (idx, len) in [NET_POLICY_HEADER_LEN, MAX_NET_POLICY_SPEC_BYTES]
-        .into_iter()
-        .enumerate()
-    {
+    // Valid RVNP v1 header at both minimum and maximum size passes SpecStore validation.
+    for len in [NET_POLICY_HEADER_LEN, MAX_NET_POLICY_SPEC_BYTES] {
         let digest = put_spec(Some(make_policy(
             NET_POLICY_SPEC_MAGIC,
             NET_POLICY_SPEC_VERSION,
             len,
         )));
-        let (status, body) = http(
-            api.local_addr(),
-            "POST",
-            "/v1/sandboxes",
-            &format!(
-                r#"{{"request_id":"0000000000000000000000000000010{idx}","spec_digest":"{}"}}"#,
-                hex(&digest)
-            ),
+        assert_eq!(
+            spec_store.check_stored_net_policy(digest),
+            Ok(true),
+            "len={len}: valid net_policy must pass validation"
         );
-        assert_eq!(status, 201, "len={len}: {body}");
     }
 }
 
@@ -3846,32 +4019,58 @@ fn fork_and_resume_inherit_parent_net_policy() {
     };
 
     let parent_policy = make_policy(1);
-    let explicit_child_policy = make_policy(0);
-    let parent_spec = put_spec("/bin/parent", Some(parent_policy.clone()));
+    let parent_spec = put_spec("/bin/parent", Some(parent_policy));
     let no_policy_spec = put_spec("/bin/child-no-policy", None);
-    let explicit_policy_spec =
-        put_spec("/bin/child-own-policy", Some(explicit_child_policy.clone()));
 
-    let (status, body) = http(
-        api.local_addr(),
-        "POST",
-        "/v1/sandboxes",
-        &format!(
-            r#"{{"request_id":"00000000000000000000000000000201","spec_digest":"{}"}}"#,
-            hex(&parent_spec)
-        ),
-    );
-    assert_eq!(status, 201, "{body}");
-    let parent = job_id_of(&body);
+    let parent = log
+        .append_create(
+            None,
+            rvisor_protocol::JobCreateRequest {
+                gpu_count: 0,
+                gpu_kind: rvisor_protocol::GpuKind::ANY,
+                record_version: RECORD_VERSION,
+                blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                kind: rvisor_protocol::JobKind::Sandbox,
+                runtime: rvisor_protocol::JobRuntime::Rvisor,
+                shape_class: 0,
+                tenant_id: 1,
+                request_id: [0x21; 16],
+                manifest_digest: [0; 32],
+                spec_digest: parent_spec,
+                cpu_millis: 1000,
+                memory_mib: 512,
+                deadline_unix_ms: u64::MAX,
+                flags: rvisor_protocol::CreateFlags::new(
+                    CreateMode::Create,
+                    JobTier::OnDemand,
+                    rvisor_protocol::PreemptionOutcome::Move,
+                    false,
+                ),
+                policy_id: 0,
+                affinity_hint: rvisor_protocol::AffinityHint::default(),
+                job_id: JobId::ZERO,
+                batch_start_deadline_unix_ms: 0,
+                expected_incarnation: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
+                attribution_id: [0; 16],
+                origin_request_id: [0; 16],
+            },
+            1_000,
+        )
+        .expect("seed parent with net_policy spec")
+        .job_id;
     run_job(&log, parent, 1);
     worker.set_manifest([0xE1; 32]);
 
-    // 1. Fork omitting spec_digest inherits the parent's exact spec_digest.
-    let (status, body) = http(
+    // 1. Fork inherits the parent's exact spec_digest (including net_policy).
+    let (status, body) = http_idem(
         api.local_addr(),
+        None,
         "POST",
         &format!("/v1/sandboxes/{parent}/fork"),
-        r#"{"request_id":"00000000000000000000000000000202"}"#,
+        Some("00000000000000000000000000000202"),
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     let child_same = job_id_of(&body);
@@ -3883,71 +4082,20 @@ fn fork_and_resume_inherit_parent_net_policy() {
         parent_spec
     );
 
-    // 2. Fork naming a replacement spec with no net_policy copies the parent's net_policy.
-    worker.set_manifest([0xE2; 32]);
-    let (status, body) = http(
+    // 2. Fork rejects caller-supplied spec_digest overrides (400), preserving parent net_policy.
+    let (status, body) = http_idem(
         api.local_addr(),
+        None,
         "POST",
         &format!("/v1/sandboxes/{parent}/fork"),
-        &format!(
-            r#"{{"request_id":"00000000000000000000000000000203","spec_digest":"{}"}}"#,
-            hex(&no_policy_spec)
-        ),
-    );
-    assert_eq!(status, 201, "{body}");
-    let child_inherited = job_id_of(&body);
-    let inherited_digest = log
-        .query_job(child_inherited)
-        .create_request
-        .unwrap()
-        .spec_digest;
-    assert_ne!(inherited_digest, no_policy_spec);
-    let inherited_blob = store
-        .get(&BlobId::new(
-            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
-            inherited_digest,
-        ))
-        .unwrap();
-    let decoded = ColdBootSpec::decode(&inherited_blob).unwrap();
-    assert_eq!(decoded.argv, vec!["/bin/child-no-policy"]);
-    assert_eq!(decoded.options.net_policy, Some(parent_policy.clone()));
-
-    // 3. Fork naming a spec with its own explicit valid net_policy keeps the explicit policy.
-    worker.set_manifest([0xE3; 32]);
-    let (status, body) = http(
-        api.local_addr(),
-        "POST",
-        &format!("/v1/sandboxes/{parent}/fork"),
-        &format!(
-            r#"{{"request_id":"00000000000000000000000000000204","spec_digest":"{}"}}"#,
-            hex(&explicit_policy_spec)
-        ),
-    );
-    assert_eq!(status, 201, "{body}");
-    let child_explicit = job_id_of(&body);
-    assert_eq!(
-        log.query_job(child_explicit)
-            .create_request
-            .unwrap()
-            .spec_digest,
-        explicit_policy_spec
-    );
-
-    // 4. Fork naming an unknown spec_digest when parent has net_policy fails closed with 400.
-    let (status, body) = http(
-        api.local_addr(),
-        "POST",
-        &format!("/v1/sandboxes/{parent}/fork"),
-        &format!(
-            r#"{{"request_id":"00000000000000000000000000000205","spec_digest":"{}"}}"#,
-            hex(&[0x99; 32])
-        ),
+        Some("00000000000000000000000000000203"),
+        &format!(r#"{{"spec_digest":"{}"}}"#, hex(&no_policy_spec)),
     );
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("invalid_request"), "{body}");
 
-    // 5. Stop parent and resume with a replacement spec carrying no net_policy: parent policy
-    // is copied into the resumed spec rather than dropped.
+    // 3. Stop parent and resume via explicit `/resume`: parent spec_digest (with net_policy)
+    // is preserved on the resumed sandbox.
     worker.set_manifest([0xE4; 32]);
     let (status, body) = http(
         api.local_addr(),
@@ -3956,16 +4104,15 @@ fn fork_and_resume_inherit_parent_net_policy() {
         r#"{"mode":"stop"}"#,
     );
     assert_eq!(status, 200, "{body}");
-    let (status, body) = http(
+    let (status, body) = http_idem(
         api.local_addr(),
+        None,
         "POST",
-        "/v1/sandboxes",
-        &format!(
-            r#"{{"mode":"resume","job_id":"{parent}","request_id":"00000000000000000000000000000206","spec_digest":"{}"}}"#,
-            hex(&no_policy_spec)
-        ),
+        &resume_path(parent),
+        Some("00000000000000000000000000000206"),
+        "{}",
     );
     assert_eq!(status, 201, "{body}");
     let resumed_digest = log.query_job(parent).create_request.unwrap().spec_digest;
-    assert_eq!(resumed_digest, inherited_digest);
+    assert_eq!(resumed_digest, parent_spec);
 }

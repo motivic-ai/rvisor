@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Integration tests for Step 4 `/v1/workflows` CRUD, durable step-state run tracking,
-//! tenant isolation, and `/v1/internal/workflows` admin discovery.
+//! tenant isolation, and `/internal/v1/workflows` admin discovery.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -117,6 +117,7 @@ fn json_str(body: &str, key: &str) -> Option<String> {
 fn workflow_crud_lifecycle_and_delete_cancels_active_runs() {
     let srv = start_server();
     let addr = srv.local_addr();
+    let iaddr = srv.internal_addr();
 
     // Create workflow for tenant A.
     let (st, body) = http_req(
@@ -127,6 +128,8 @@ fn workflow_crud_lifecycle_and_delete_cancels_active_runs() {
         r#"{"name":"nightly-etl","description":"extract and load","entry_function":"etl-main","steps":["extract","load"],"max_retries":5,"timeout_ms":120000,"tier":"spot"}"#,
     );
     assert_eq!(st, 201, "create failed: {body}");
+    let wf_id = json_str(&body, "id").expect("workflow id");
+    assert!(wf_id.starts_with("wf-"), "expected wf-* id: {wf_id}");
     assert_eq!(json_str(&body, "name").as_deref(), Some("nightly-etl"));
     assert_eq!(json_str(&body, "tier").as_deref(), Some("spot"));
     assert_eq!(json_str(&body, "runtime").as_deref(), Some("rvisor"));
@@ -199,13 +202,18 @@ fn workflow_crud_lifecycle_and_delete_cancels_active_runs() {
     );
     assert_eq!(st, 201, "start run failed: {run_body}");
     let run_id = json_str(&run_body, "run_id").expect("run_id");
+    assert!(
+        run_id.starts_with("wf-run-"),
+        "expected wf-run-* id: {run_id}"
+    );
 
     // Delete workflow: removes definition and cleanly cancels the active run.
     let (st, del_body) = http_req(addr, Some(KEY_A), "DELETE", "/v1/workflows/nightly-etl", "");
     assert_eq!(st, 200, "delete failed: {del_body}");
     assert!(del_body.contains(r#""deleted":true"#), "body: {del_body}");
-    assert!(
-        del_body.contains(r#""cancelled_runs":1"#),
+    assert_eq!(
+        json_str(&del_body, "id").as_deref(),
+        Some(wf_id.as_str()),
         "body: {del_body}"
     );
 
@@ -232,12 +240,22 @@ fn workflow_crud_lifecycle_and_delete_cancels_active_runs() {
     assert_eq!(st, 200, "historical run query failed: {get_run}");
     assert_eq!(json_str(&get_run, "status").as_deref(), Some("cancelled"));
 
-    // Further step mutation on that cancelled run is refused with 409.
+    // Public step mutation route is removed (404).
     let (st, _) = http_req(
         addr,
         Some(KEY_A),
         "POST",
         &format!("/v1/workflows/nightly-etl/runs/{run_id}/steps/extract"),
+        r#"{"status":"running"}"#,
+    );
+    assert_eq!(st, 404);
+
+    // Further internal step mutation on that cancelled run is refused with 409.
+    let (st, _) = http_req(
+        iaddr,
+        Some(KEY_A),
+        "POST",
+        &format!("/internal/v1/workflows/nightly-etl/runs/{run_id}/steps/extract"),
         r#"{"status":"running"}"#,
     );
     assert_eq!(st, 409);
@@ -247,15 +265,24 @@ fn workflow_crud_lifecycle_and_delete_cancels_active_runs() {
 fn run_lifecycle_idempotency_steps_and_cancel() {
     let srv = start_server();
     let addr = srv.local_addr();
+    let iaddr = srv.internal_addr();
 
-    let (st, _) = http_req(
+    let (st, wf_body) = http_req(
         addr,
         Some(KEY_A),
         "POST",
         "/v1/workflows",
         r#"{"name":"pipeline","steps":["s1","s2"]}"#,
     );
-    assert_eq!(st, 201);
+    assert_eq!(st, 201, "create workflow: {wf_body}");
+    assert!(
+        json_str(&wf_body, "id")
+            .as_deref()
+            .is_some_and(|id| id.starts_with("wf-")),
+        "body: {wf_body}"
+    );
+    // Default tier is "spot" when omitted.
+    assert_eq!(json_str(&wf_body, "tier").as_deref(), Some("spot"));
 
     // Start with idempotency_key in JSON body.
     let (st, b1) = http_req(
@@ -267,6 +294,10 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
     );
     assert_eq!(st, 201, "start run: {b1}");
     let run_id = json_str(&b1, "run_id").expect("run_id");
+    assert!(
+        run_id.starts_with("wf-run-"),
+        "expected wf-run-* id: {run_id}"
+    );
     assert_eq!(json_str(&b1, "status").as_deref(), Some("running"));
     assert!(b1.contains(r#""created_at_unix_ms":"#), "body: {b1}");
 
@@ -286,12 +317,22 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
     assert_eq!(st, 200);
     assert!(list_body.contains(r#""count":1"#), "list: {list_body}");
 
-    // Record step checkpoints: pending -> running -> succeeded with 64-hex digest.
+    // Record step checkpoints on internal listener: pending -> running -> succeeded with 64-hex digest.
     let digest = "0123456789abcdef".repeat(4);
-    let step_path = format!("/v1/workflows/pipeline/runs/{run_id}/steps/s1");
+    let step_path = format!("/internal/v1/workflows/pipeline/runs/{run_id}/steps/s1");
 
+    // Public step endpoint is removed (404).
     let (st, _) = http_req(
         addr,
+        Some(KEY_A),
+        "POST",
+        &format!("/v1/workflows/pipeline/runs/{run_id}/steps/s1"),
+        r#"{"status":"pending","attempt":1}"#,
+    );
+    assert_eq!(st, 404);
+
+    let (st, _) = http_req(
+        iaddr,
         Some(KEY_A),
         "POST",
         &step_path,
@@ -300,7 +341,7 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
     assert_eq!(st, 200);
 
     let (st, _) = http_req(
-        addr,
+        iaddr,
         Some(KEY_A),
         "POST",
         &step_path,
@@ -309,7 +350,7 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
     assert_eq!(st, 200);
 
     let payload = format!(r#"{{"status":"succeeded","attempt":1,"output_digest":"{digest}"}}"#);
-    let (st, sb) = http_req(addr, Some(KEY_A), "POST", &step_path, &payload);
+    let (st, sb) = http_req(iaddr, Some(KEY_A), "POST", &step_path, &payload);
     assert_eq!(st, 200, "step succeed: {sb}");
     assert_eq!(
         json_str(&sb, "output_digest").as_deref(),
@@ -317,13 +358,13 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
     );
 
     // Duplicate exact step submission is idempotent (200).
-    let (st, _) = http_req(addr, Some(KEY_A), "POST", &step_path, &payload);
+    let (st, _) = http_req(iaddr, Some(KEY_A), "POST", &step_path, &payload);
     assert_eq!(st, 200);
 
     // Conflicting digest on same attempt rejected (409).
     let other_digest = "fedcba9876543210".repeat(4);
     let (st, _) = http_req(
-        addr,
+        iaddr,
         Some(KEY_A),
         "POST",
         &step_path,
@@ -333,10 +374,10 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
 
     // Complete run via step s2 with complete_run="succeeded".
     let (st, done_body) = http_req(
-        addr,
+        iaddr,
         Some(KEY_A),
         "POST",
-        &format!("/v1/workflows/pipeline/runs/{run_id}/steps/s2"),
+        &format!("/internal/v1/workflows/pipeline/runs/{run_id}/steps/s2"),
         r#"{"status":"succeeded","attempt":1,"complete_run":"succeeded"}"#,
     );
     assert_eq!(st, 200, "complete run: {done_body}");
@@ -345,7 +386,7 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
         Some("succeeded")
     );
 
-    // GET run shows both steps and succeeded status.
+    // GET run shows both steps and succeeded status, and strips internal fields (`attempt`, `output_digest`).
     let (st, run_get) = http_req(
         addr,
         Some(KEY_A),
@@ -357,13 +398,21 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
     assert_eq!(json_str(&run_get, "status").as_deref(), Some("succeeded"));
     assert!(run_get.contains(r#""step_key":"s1""#));
     assert!(run_get.contains(r#""step_key":"s2""#));
+    assert!(
+        !run_get.contains(r#""attempt""#),
+        "public run must strip attempt: {run_get}"
+    );
+    assert!(
+        !run_get.contains(r#""output_digest""#),
+        "public run must strip output_digest: {run_get}"
+    );
 
     // Step mutation on terminal succeeded run returns 409.
     let (st, _) = http_req(
-        addr,
+        iaddr,
         Some(KEY_A),
         "POST",
-        &format!("/v1/workflows/pipeline/runs/{run_id}/steps/s3"),
+        &format!("/internal/v1/workflows/pipeline/runs/{run_id}/steps/s3"),
         r#"{"status":"pending"}"#,
     );
     assert_eq!(st, 409);
@@ -412,10 +461,10 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
 
     // Step mutation on cancelled run returns 409.
     let (st, _) = http_req(
-        addr,
+        iaddr,
         Some(KEY_A),
         "POST",
-        &format!("/v1/workflows/pipeline/runs/{r2_id}/steps/s1"),
+        &format!("/internal/v1/workflows/pipeline/runs/{r2_id}/steps/s1"),
         r#"{"status":"running"}"#,
     );
     assert_eq!(st, 409);
@@ -432,10 +481,10 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
     let r3_id = json_str(&r3_body, "run_id").expect("run_id 3");
 
     let (st, f_body) = http_req(
-        addr,
+        iaddr,
         Some(KEY_A),
         "POST",
-        &format!("/v1/workflows/pipeline/runs/{r3_id}/steps/s1"),
+        &format!("/internal/v1/workflows/pipeline/runs/{r3_id}/steps/s1"),
         r#"{"status":"failed","error":"boom","complete_run":"failed"}"#,
     );
     assert_eq!(st, 200, "fail run: {f_body}");
@@ -455,7 +504,9 @@ fn run_lifecycle_idempotency_steps_and_cancel() {
 fn runner_claims_takeover_and_step_job_ids_over_http() {
     let srv = start_server();
     let addr = srv.local_addr();
+    let iaddr = srv.internal_addr();
     let post = |key: &str, path: &str, body: &str| http_req(addr, Some(key), "POST", path, body);
+    let ipost = |key: &str, path: &str, body: &str| http_req(iaddr, Some(key), "POST", path, body);
 
     let (st, _) = post(
         KEY_A,
@@ -467,12 +518,26 @@ fn runner_claims_takeover_and_step_job_ids_over_http() {
     assert_eq!(st, 201, "{started}");
     let run_id = json_str(&started, "run_id").expect("run_id");
     assert!(!started.contains("runner_job_id"), "{started}");
-    let runner = format!("/v1/workflows/two-step/runs/{run_id}/runner");
-    let step_a = format!("/v1/workflows/two-step/runs/{run_id}/steps/a");
+    let runner = format!("/internal/v1/workflows/two-step/runs/{run_id}/runner");
+    let step_a = format!("/internal/v1/workflows/two-step/runs/{run_id}/steps/a");
     let run_path = format!("/v1/workflows/two-step/runs/{run_id}");
 
-    // The first runner claims the run and commits step `a`.
-    let (st, body) = post(
+    // Public runner claim and step endpoints are removed (404).
+    let (st, _) = post(
+        KEY_A,
+        &format!("/v1/workflows/two-step/runs/{run_id}/runner"),
+        r#"{"job_id":"job-0000000000000007","attempt":1}"#,
+    );
+    assert_eq!(st, 404);
+    let (st, _) = post(
+        KEY_A,
+        &format!("/v1/workflows/two-step/runs/{run_id}/steps/a"),
+        r#"{"status":"succeeded","attempt":1,"job_id":"job-0000000000000007"}"#,
+    );
+    assert_eq!(st, 404);
+
+    // The first runner claims the run and commits step `a` on internal listener.
+    let (st, body) = ipost(
         KEY_A,
         &runner,
         r#"{"job_id":"job-0000000000000007","attempt":1}"#,
@@ -483,7 +548,7 @@ fn runner_claims_takeover_and_step_job_ids_over_http() {
         Some("job-0000000000000007")
     );
     assert!(body.contains(r#""runner_attempt":1"#), "{body}");
-    let (st, body) = post(
+    let (st, body) = ipost(
         KEY_A,
         &step_a,
         r#"{"status":"succeeded","attempt":1,"job_id":"job-0000000000000007"}"#,
@@ -495,20 +560,21 @@ fn runner_claims_takeover_and_step_job_ids_over_http() {
     );
 
     // A second job cannot hold the same attempt; it takes over with the next one.
-    let (st, body) = post(
+    let (st, body) = ipost(
         KEY_A,
         &runner,
         r#"{"job_id":"job-0000000000000009","attempt":1}"#,
     );
     assert_eq!(st, 409, "{body}");
     assert!(body.contains(r#""error":"runner_conflict""#), "{body}");
-    let (st, body) = post(
+    let (st, body) = ipost(
         KEY_A,
         &runner,
         r#"{"job_id":"job-0000000000000009","attempt":2}"#,
     );
     assert_eq!(st, 200, "{body}");
-    let (st, body) = post(
+    assert!(body.contains(r#""runner_attempt":2"#), "{body}");
+    let (st, body) = ipost(
         KEY_A,
         &runner,
         r#"{"job_id":"job-0000000000000007","attempt":1}"#,
@@ -516,14 +582,15 @@ fn runner_claims_takeover_and_step_job_ids_over_http() {
     assert_eq!(st, 409, "{body}");
     assert!(body.contains(r#""error":"stale_runner_attempt""#), "{body}");
 
-    // The read shows who runs it now and who committed the step.
+    // The public read shows who runs it now and who committed the step, without internal fields.
     let (st, body) = http_req(addr, Some(KEY_A), "GET", &run_path, "");
     assert_eq!(st, 200, "{body}");
     assert_eq!(
         json_str(&body, "runner_job_id").as_deref(),
         Some("job-0000000000000009")
     );
-    assert!(body.contains(r#""runner_attempt":2"#), "{body}");
+    assert!(!body.contains(r#""runner_attempt""#), "{body}");
+    assert!(!body.contains(r#""attempt""#), "{body}");
     assert_eq!(
         json_str(&body, "job_id").as_deref(),
         Some("job-0000000000000007")
@@ -538,18 +605,18 @@ fn runner_claims_takeover_and_step_job_ids_over_http() {
         r#"{"job_id":"job-0000000000000007"}"#,
         r#"{"job_id":"job-0000000000000007","attempt":0}"#,
     ] {
-        let (st, body) = post(KEY_A, &runner, bad);
+        let (st, body) = ipost(KEY_A, &runner, bad);
         assert_eq!(st, 400, "{bad}: {body}");
     }
-    let (st, body) = post(KEY_A, &step_a, r#"{"status":"succeeded","job_id":7}"#);
+    let (st, body) = ipost(KEY_A, &step_a, r#"{"status":"succeeded","job_id":7}"#);
     assert_eq!(st, 400, "{body}");
-    let (st, _) = post(
+    let (st, _) = ipost(
         KEY_B,
         &runner,
         r#"{"job_id":"job-0000000000000009","attempt":3}"#,
     );
     assert_eq!(st, 404);
-    let (st, _) = http_req(addr, Some(KEY_A), "GET", &runner, "");
+    let (st, _) = http_req(iaddr, Some(KEY_A), "GET", &runner, "");
     assert_eq!(st, 405);
 }
 
@@ -558,6 +625,7 @@ fn strict_tenant_isolation_and_fail_closed_auth() {
     // 1. Fail-closed even when NO auth (no admin key, no tenants) is configured!
     let open_srv = start_unconfigured_auth_server();
     let open_addr = open_srv.local_addr();
+    let open_iaddr = open_srv.internal_addr();
     let (st, _) = http_req(open_addr, None, "GET", "/v1/workflows", "");
     assert_eq!(st, 401, "must fail closed with 401 when auth unconfigured");
     let (st, _) = http_req(
@@ -568,13 +636,14 @@ fn strict_tenant_isolation_and_fail_closed_auth() {
         r#"{"name":"open-test"}"#,
     );
     assert_eq!(st, 401);
-    let (st, _) = http_req(open_addr, None, "GET", "/v1/internal/workflows", "");
+    let (st, _) = http_req(open_iaddr, None, "GET", "/internal/v1/workflows", "");
     assert_eq!(st, 401);
     drop(open_srv);
 
     // 2. Configured multi-tenant server.
     let srv = start_server();
     let addr = srv.local_addr();
+    let iaddr = srv.internal_addr();
 
     // Unauthenticated requests -> 401.
     let (st, _) = http_req(addr, None, "GET", "/v1/workflows", "");
@@ -607,7 +676,8 @@ fn strict_tenant_isolation_and_fail_closed_auth() {
     let (st, b_missing) = http_req(addr, Some(KEY_B), "GET", "/v1/workflows/nonexistent", "");
     assert_eq!(st, 404);
     // Error code is identical ("not_found").
-    assert_eq!(json_str(&b_get, "code"), json_str(&b_missing, "code"));
+    assert_eq!(json_str(&b_get, "error").as_deref(), Some("not_found"));
+    assert_eq!(json_str(&b_get, "error"), json_str(&b_missing, "error"));
 
     let (st, _) = http_req(
         addr,
@@ -646,10 +716,10 @@ fn strict_tenant_isolation_and_fail_closed_auth() {
     );
     assert_eq!(st, 404);
     let (st, _) = http_req(
-        addr,
+        iaddr,
         Some(KEY_B),
         "POST",
-        &format!("/v1/workflows/secret-wf/runs/{run_id}/steps/s1"),
+        &format!("/internal/v1/workflows/secret-wf/runs/{run_id}/steps/s1"),
         r#"{"status":"running"}"#,
     );
     assert_eq!(st, 404);
@@ -709,6 +779,7 @@ fn strict_tenant_isolation_and_fail_closed_auth() {
 fn admin_discovery_bare_runtime_gating_tiers_and_validation() {
     let srv = start_server();
     let addr = srv.local_addr();
+    let iaddr = srv.internal_addr();
 
     // Non-admin cannot create or patch runtime=bare (403).
     let (st, _) = http_req(
@@ -761,13 +832,17 @@ fn admin_discovery_bare_runtime_gating_tiers_and_validation() {
     assert_eq!(st, 201, "admin bare create: {body}");
     assert_eq!(json_str(&body, "runtime").as_deref(), Some("bare"));
 
-    // GET /v1/internal/workflows: 401 unauth, 403 tenant, 200 admin with all 4 workflows.
-    let (st, _) = http_req(addr, None, "GET", "/v1/internal/workflows", "");
+    // Removed public `/v1/internal/workflows` -> 404 Not Found.
+    let (st, _) = http_req(addr, Some(ADMIN_KEY), "GET", "/v1/internal/workflows", "");
+    assert_eq!(st, 404);
+
+    // GET /internal/v1/workflows on internal listener: 401 unauth, 403 tenant, 200 admin with all 4 workflows.
+    let (st, _) = http_req(iaddr, None, "GET", "/internal/v1/workflows", "");
     assert_eq!(st, 401);
-    let (st, _) = http_req(addr, Some(KEY_A), "GET", "/v1/internal/workflows", "");
+    let (st, _) = http_req(iaddr, Some(KEY_A), "GET", "/internal/v1/workflows", "");
     assert_eq!(st, 403);
 
-    let (st, body) = http_req(addr, Some(ADMIN_KEY), "GET", "/v1/internal/workflows", "");
+    let (st, body) = http_req(iaddr, Some(ADMIN_KEY), "GET", "/internal/v1/workflows", "");
     assert_eq!(st, 200, "internal workflows: {body}");
     assert!(body.contains(r#""count":4"#), "body: {body}");
     assert!(body.contains(r#""name":"wf-od""#));
@@ -820,28 +895,28 @@ fn admin_discovery_bare_runtime_gating_tiers_and_validation() {
 
     let long_err = "e".repeat(MAX_STEP_ERROR_LEN + 1);
     let (st, _) = http_req(
-        addr,
+        iaddr,
         Some(KEY_A),
         "POST",
-        &format!("/v1/workflows/wf-od/runs/{run_id}/steps/s1"),
+        &format!("/internal/v1/workflows/wf-od/runs/{run_id}/steps/s1"),
         &format!(r#"{{"status":"failed","error":"{long_err}"}}"#),
     );
     assert_eq!(st, 400);
 
     let (st, _) = http_req(
-        addr,
+        iaddr,
         Some(KEY_A),
         "POST",
-        &format!("/v1/workflows/wf-od/runs/{run_id}/steps/s1"),
+        &format!("/internal/v1/workflows/wf-od/runs/{run_id}/steps/s1"),
         r#"{"status":"succeeded","output_digest":"not-hex"}"#,
     );
     assert_eq!(st, 400);
 
     let (st, _) = http_req(
-        addr,
+        iaddr,
         Some(KEY_A),
         "POST",
-        &format!("/v1/workflows/wf-od/runs/{run_id}/steps/s1"),
+        &format!("/internal/v1/workflows/wf-od/runs/{run_id}/steps/s1"),
         r#"{"status":"running","attempt":0}"#,
     );
     assert_eq!(st, 400);
@@ -881,6 +956,8 @@ fn delete_and_recreate_isolates_idempotency_runs_and_quota() {
         r#"{"name":"ephemeral-wf","steps":["s1"]}"#,
     );
     assert_eq!(st, 201, "create gen 1: {def1}");
+    let wf_id1 = json_str(&def1, "id").expect("gen 1 wf id");
+    assert!(wf_id1.starts_with("wf-"), "body: {def1}");
 
     let (st, r1_body) = http_req(
         addr,
@@ -920,8 +997,10 @@ fn delete_and_recreate_isolates_idempotency_runs_and_quota() {
         "",
     );
     assert_eq!(st, 200, "delete gen 1: {del_body}");
-    assert!(
-        del_body.contains(&format!(r#""cancelled_runs":{MAX_RUNS_PER_WORKFLOW}"#)),
+    assert!(del_body.contains(r#""deleted":true"#), "body: {del_body}");
+    assert_eq!(
+        json_str(&del_body, "id").as_deref(),
+        Some(wf_id1.as_str()),
         "body: {del_body}"
     );
 
@@ -1011,7 +1090,7 @@ fn admin_tenant_id_targeting_disambiguates_shared_workflow_name() {
     let addr = srv.local_addr();
 
     // Both Tenant A and Tenant B create a workflow with the same name.
-    let (st, _) = http_req(
+    let (st, body_a_create) = http_req(
         addr,
         Some(KEY_A),
         "POST",
@@ -1019,6 +1098,7 @@ fn admin_tenant_id_targeting_disambiguates_shared_workflow_name() {
         r#"{"name":"shared-wf","description":"owned-by-a"}"#,
     );
     assert_eq!(st, 201);
+    let wf_a_id = json_str(&body_a_create, "id").expect("wf_a_id");
     let (st, _) = http_req(
         addr,
         Some(KEY_B),
@@ -1148,7 +1228,24 @@ fn admin_tenant_id_targeting_disambiguates_shared_workflow_name() {
         "",
     );
     assert_eq!(st, 200, "admin delete A: {del_a}");
-    assert!(del_a.contains(r#""cancelled_runs":1"#));
+    assert!(del_a.contains(r#""deleted":true"#), "body: {del_a}");
+    assert_eq!(
+        json_str(&del_a, "id").as_deref(),
+        Some(wf_a_id.as_str()),
+        "body: {del_a}"
+    );
+    let (st, get_a_after) = http_req(
+        addr,
+        Some(KEY_A),
+        "GET",
+        &format!("/v1/workflows/shared-wf/runs/{run_a}"),
+        "",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        json_str(&get_a_after, "status").as_deref(),
+        Some("cancelled")
+    );
 
     let (st, still_b) = http_req(addr, Some(KEY_B), "GET", "/v1/workflows/shared-wf", "");
     assert_eq!(st, 200, "tenant B workflow should remain: {still_b}");

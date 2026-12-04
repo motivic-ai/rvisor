@@ -185,7 +185,7 @@ fn scale_up_and_rollback_persist_pending_slots_before_creating_log_jobs() {
     let state = make_test_api_state_with_backend(crate::ApiBackend::RemoteLog(proxy.addr), backing);
 
     let create_body = format!(
-        r#"{{"name":"order-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":931,"min_replicas":0,"max_replicas":4}}"#
+        r#"{{"name":"order-fn","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
     );
     assert_eq!(
         dispatch_functions(
@@ -227,7 +227,7 @@ fn scale_up_and_rollback_persist_pending_slots_before_creating_log_jobs() {
 
     // 2. Rollback to draining rev 1 with min_replicas = 1: same ordering invariant.
     let patch_body = format!(
-        r#"{{"spec_digest":"{}","queue_object_id":932,"min_replicas":1}}"#,
+        r#"{{"spec_digest":"{}","min_replicas":1}}"#,
         "dd".repeat(32)
     );
     assert_eq!(
@@ -329,7 +329,7 @@ fn admission_hot_path_avoids_store_writes_and_op_lock_on_warm_and_429() {
     let state = Arc::new(state);
 
     let create_body = format!(
-        r#"{{"name":"hot-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":951,"min_replicas":0,"max_replicas":4,"max_queued":20}}"#
+        r#"{{"name":"hot-fn","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4,"max_queued":20}}"#
     );
     assert_eq!(
         dispatch_functions(
@@ -463,10 +463,7 @@ fn admission_hot_path_avoids_store_writes_and_op_lock_on_warm_and_429() {
     );
 
     // Deploy rev 2, reject on rev 2, roll back to rev 1: per-process counters remain in status.
-    let patch_body = format!(
-        r#"{{"spec_digest":"{}","queue_object_id":952}}"#,
-        "cc".repeat(32)
-    );
+    let patch_body = format!(r#"{{"spec_digest":"{}"}}"#, "cc".repeat(32));
     assert_eq!(
         dispatch_functions(
             &test_http_req("PATCH", "/v1/functions/hot-fn", None, &patch_body),
@@ -572,8 +569,7 @@ fn later_sync_skips_undecodable_v1_entry_logs_once_loads_others_and_answers_non_
     let state = make_test_api_state(log, backing.clone());
 
     // Create one valid function first.
-    let create_good =
-        format!(r#"{{"name":"good-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":961}}"#);
+    let create_good = format!(r#"{{"name":"good-fn","spec_digest":"{TEST_SPEC_HEX}"}}"#);
     assert_eq!(
         dispatch_functions(
             &test_http_req("POST", "/v1/functions", None, &create_good),
@@ -778,9 +774,9 @@ fn warm_and_fast_429_admissions_revalidate_cache_before_recording() {
 
     // Helper: create a function, scale rev 1 to 1 ready replica, and run one warm admission
     // to populate the hold so the next admission inside hold/4 hits the lock-free warm path.
-    let setup_warm_fn = |name: &str, queue_id: u64| {
+    let setup_warm_fn = |name: &str, _queue_id: u64| {
         let create_body = format!(
-            r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":{queue_id},"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
         );
         assert_eq!(
             dispatch_functions(
@@ -881,10 +877,7 @@ fn warm_and_fast_429_admissions_revalidate_cache_before_recording() {
         let _guard = FastAdmissionHookGuard::install(Box::new(move |point| {
             if point == FastAdmissionHookPoint::BeforeWarmRevalidate {
                 hook_ran_c.store(true, Ordering::Release);
-                let patch_body = format!(
-                    r#"{{"spec_digest":"{}","queue_object_id":973}}"#,
-                    "dd".repeat(32)
-                );
+                let patch_body = format!(r#"{{"spec_digest":"{}"}}"#, "dd".repeat(32));
                 assert_eq!(
                     dispatch_functions(
                         &test_http_req("PATCH", "/v1/functions/race-retire", None, &patch_body,),
@@ -932,9 +925,10 @@ fn warm_and_fast_429_admissions_revalidate_cache_before_recording() {
             String::from_utf8_lossy(&resp.body)
         );
         assert_eq!(
-            obj.get("queue_object_id").and_then(JsonValue::as_u64),
-            Some(973)
+            obj.get("queue_name").and_then(JsonValue::as_str),
+            Some("fn/race-retire/rev/2")
         );
+        assert!(obj.get("queue_object_id").is_none());
         assert_eq!(
             obj.get("ready_replicas").and_then(JsonValue::as_u64),
             Some(0)
@@ -955,7 +949,7 @@ fn warm_and_fast_429_admissions_revalidate_cache_before_recording() {
 
     // Case 3: Fast-path 429 racing local DELETE must not record `rejected` or answer 429.
     let create_429 = format!(
-        r#"{{"name":"race-429","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":974,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        r#"{{"name":"race-429","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4,"max_queued":5}}"#
     );
     assert_eq!(
         dispatch_functions(
@@ -1040,7 +1034,7 @@ fn warm_and_fast_429_admissions_revalidate_cache_before_recording() {
                     200
                 );
                 let recreate = format!(
-                    r#"{{"name":"race-recreate","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":976,"min_replicas":0,"max_replicas":4}}"#
+                    r#"{{"name":"race-recreate","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
                 );
                 assert_eq!(
                     dispatch_functions(
@@ -1068,10 +1062,11 @@ fn warm_and_fast_429_admissions_revalidate_cache_before_recording() {
         let json = crate::json::parse_json(std::str::from_utf8(&resp.body).unwrap()).unwrap();
         let obj = json.as_object().unwrap();
         assert_eq!(
-            obj.get("queue_object_id").and_then(JsonValue::as_u64),
-            Some(976),
+            obj.get("queue_name").and_then(JsonValue::as_str),
+            Some("fn/race-recreate/rev/1"),
             "admission racing delete+recreate must serve the new generation"
         );
+        assert!(obj.get("queue_object_id").is_none());
         assert_eq!(
             obj.get("ready_replicas").and_then(JsonValue::as_u64),
             Some(0)
@@ -1200,9 +1195,9 @@ fn in_memory_maps_prune_on_sync_after_remote_delete_and_retire() {
 
     // Create two functions on front A, scale + admit both so front A populates
     // `last_samples` and `admission_counters`.
-    for (name, queue_id) in [("gone-fn", 981u64), ("keep-fn", 982u64)] {
+    for name in ["gone-fn", "keep-fn"] {
         let create = format!(
-            r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":{queue_id},"min_replicas":0,"max_replicas":4}}"#
+            r#"{{"name":"{name}","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4}}"#
         );
         assert_eq!(
             dispatch_functions(
@@ -1273,10 +1268,7 @@ fn in_memory_maps_prune_on_sync_after_remote_delete_and_retire() {
 
     // Deploy rev 2 on front B, record sample + admission on rev 2 on front A, then retire
     // rev 1 on front B and sync front A: rev 1 is pruned while rev 2 stays.
-    let patch_v2 = format!(
-        r#"{{"spec_digest":"{}","queue_object_id":983}}"#,
-        "ee".repeat(32)
-    );
+    let patch_v2 = format!(r#"{{"spec_digest":"{}"}}"#, "ee".repeat(32));
     assert_eq!(
         dispatch_functions(
             &test_http_req("PATCH", "/v1/functions/keep-fn", None, &patch_v2),
@@ -1362,9 +1354,9 @@ fn recreating_deleted_function_starts_with_zero_counters_and_no_sample() {
     let front_a = make_front();
     let front_b = make_front();
 
-    let seed_counters_and_sample = |front: &ApiState, queue_id: u64| {
+    let seed_counters_and_sample = |front: &ApiState, _queue_id: u64| {
         let create = format!(
-            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":{queue_id},"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+            r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4,"max_queued":5}}"#
         );
         assert_eq!(
             dispatch_functions(
@@ -1491,7 +1483,7 @@ fn recreating_deleted_function_starts_with_zero_counters_and_no_sample() {
     assert!(front_a.functions.has_any_admission_counter(1, "reborn-fn"));
     assert!(front_a.functions.has_any_last_sample(1, "reborn-fn"));
     let recreate_a = format!(
-        r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":985,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4,"max_queued":5}}"#
     );
     assert_eq!(
         dispatch_functions(
@@ -1525,7 +1517,7 @@ fn recreating_deleted_function_starts_with_zero_counters_and_no_sample() {
         200
     );
     let recreate_local = format!(
-        r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":987,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4,"max_queued":5}}"#
     );
     assert_eq!(
         dispatch_functions(
@@ -1559,7 +1551,7 @@ fn recreating_deleted_function_starts_with_zero_counters_and_no_sample() {
         200
     );
     let recreate_b = format!(
-        r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":989,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4,"max_queued":5}}"#
     );
     assert_eq!(
         dispatch_functions(
@@ -1596,7 +1588,7 @@ fn recreating_deleted_function_starts_with_zero_counters_and_no_sample() {
         200
     );
     let recreate_b = format!(
-        r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":991,"min_replicas":0,"max_replicas":4,"max_queued":5}}"#
+        r#"{{"name":"reborn-fn","spec_digest":"{TEST_SPEC_HEX}","min_replicas":0,"max_replicas":4,"max_queued":5}}"#
     );
     assert_eq!(
         dispatch_functions(

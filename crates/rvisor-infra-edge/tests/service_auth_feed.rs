@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! `ServiceAuthFeed` + `ServiceRouter` against a scripted stand-in for
-//! `GET /v1/internal/ingress/service-auth` (issue 278): revocation within the poll cadence,
+//! `GET /internal/v1/ingress/service-auth` (issue 278): revocation within the poll cadence,
 //! any non-200 denies, a snapshot older than `max_age_ms` denies, and refused requests never
 //! reach scale-from-zero. Also: the feed's poll floor, the router's pre-lookup host validation
 //! and host-lookup budget, and service tokens stripped before the replica. The same flow against the real
@@ -91,7 +91,7 @@ impl ScriptedApi {
                         let head = read_head(&mut conn);
                         let first = head.lines().next().unwrap_or_default().to_owned();
                         let want_path =
-                            format!("GET /v1/internal/ingress/service-auth?service_id={SERVICE} ");
+                            format!("GET /internal/v1/ingress/service-auth?service_id={SERVICE} ");
                         let want_auth = format!("authorization: bearer {SIGNER}");
                         if !first.starts_with(&want_path)
                             || !head.to_ascii_lowercase().contains(&want_auth)

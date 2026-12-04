@@ -20,8 +20,10 @@ use rvisor_protocol::{RequestId, TenantId, deterministic_cron_firing_id};
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
-use crate::routes::{ApiState, DEFAULT_TENANT_ID, get_non_null, now_unix_ms};
-use crate::routes::{parse_json_body_object, require_authenticated};
+use crate::routes::{
+    ApiState, deleted_response, get_non_null, now_unix_ms, parse_idempotency_key_header,
+    parse_json_body_object, resolve_tenant_context,
+};
 use crate::tenancy::AuthIdentity;
 
 /// Upper bound on missed firings returned by a single [`CronExpr::due_firings`]
@@ -829,6 +831,26 @@ impl CronTriggerStore {
             .map(|s| s.record.clone())
     }
 
+    /// Look up one trigger belonging to `tenant_id` by its numeric `schedule_id`.
+    pub fn get_by_id(&self, tenant_id: TenantId, schedule_id: u64) -> Option<CronTriggerRecord> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .triggers
+            .values()
+            .find(|s| s.record.tenant_id == tenant_id && s.record.schedule_id == schedule_id)
+            .map(|s| s.record.clone())
+    }
+
+    /// Look up the name of a trigger belonging to `tenant_id` by its numeric `schedule_id`.
+    fn name_for_schedule_id(&self, tenant_id: TenantId, schedule_id: u64) -> Option<String> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .triggers
+            .values()
+            .find(|s| s.record.tenant_id == tenant_id && s.record.schedule_id == schedule_id)
+            .map(|s| s.record.name.clone())
+    }
+
     /// List triggers deterministically sorted by `(tenant_id, name)`.
     /// When `tenant_filter` is `Some(tid)`, returns only triggers owned by `tid`.
     pub fn list(&self, tenant_filter: Option<TenantId>) -> Vec<CronTriggerRecord> {
@@ -953,6 +975,30 @@ impl CronTriggerStore {
             .triggers
             .remove(&(tenant_id, name.to_owned()))
             .is_some()
+    }
+
+    /// Atomically update a trigger belonging to `tenant_id` by its numeric `schedule_id`.
+    pub fn update_by_id(
+        &self,
+        tenant_id: TenantId,
+        schedule_id: u64,
+        patch: CronTriggerPatch,
+    ) -> Result<CronTriggerRecord, CronError> {
+        let Some(name) = self.name_for_schedule_id(tenant_id, schedule_id) else {
+            return Err(CronError::NotFound {
+                tenant_id,
+                name: schedule_id.to_string(),
+            });
+        };
+        self.update(tenant_id, &name, patch)
+    }
+
+    /// Delete a trigger belonging to `tenant_id` by its numeric `schedule_id`.
+    pub fn delete_by_id(&self, tenant_id: TenantId, schedule_id: u64) -> bool {
+        let Some(name) = self.name_for_schedule_id(tenant_id, schedule_id) else {
+            return false;
+        };
+        self.delete(tenant_id, &name)
     }
 
     /// Evaluate all enabled triggers up to `now_unix_sec`, returning every due
@@ -1096,19 +1142,18 @@ fn validate_has_target(
 }
 
 // ============================================================================
-// 4. HTTP Handlers: `/v1/triggers/cron` and `/v1/internal/triggers/cron`
+// 4. HTTP Handlers: `/v1/triggers/cron` and `/internal/v1/triggers/cron`
 // ============================================================================
 
-/// Dispatch `/v1/triggers/cron` and `/v1/triggers/cron/<name>`.
+/// Dispatch `/v1/triggers/cron` and `/v1/triggers/cron/<id>`.
 pub(crate) fn dispatch_cron_triggers(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    if let Err(resp) = require_authenticated(auth, true) {
+    if let Err(resp) = crate::routes::require_authenticated(auth, true) {
         return resp;
     }
-
     if req.path == "/v1/triggers/cron" {
         return match req.method.as_str() {
             "POST" => handle_create_cron(req, auth, state),
@@ -1124,14 +1169,14 @@ pub(crate) fn dispatch_cron_triggers(
         };
     }
 
-    if let Some(name) = req.path.strip_prefix("/v1/triggers/cron/") {
-        if name.is_empty() || name.contains('/') {
+    if let Some(id_str) = req.path.strip_prefix("/v1/triggers/cron/") {
+        if id_str.is_empty() || id_str.contains('/') {
             return not_found("unknown route");
         }
         return match req.method.as_str() {
-            "GET" | "HEAD" => handle_get_cron(req, name, auth, state),
-            "PATCH" => handle_patch_cron(req, name, auth, state),
-            "DELETE" => handle_delete_cron(req, name, auth, state),
+            "GET" | "HEAD" => handle_get_cron(req, id_str, auth, state),
+            "PATCH" => handle_patch_cron(req, id_str, auth, state),
+            "DELETE" => handle_delete_cron(req, id_str, auth, state),
             _ => HttpResponse::error(
                 true,
                 405,
@@ -1146,7 +1191,7 @@ pub(crate) fn dispatch_cron_triggers(
     not_found("unknown route")
 }
 
-/// Dispatch admin-only `GET /v1/internal/triggers/cron` (called from `dispatch_internal_admin`).
+/// Dispatch admin-only `GET /internal/v1/triggers/cron` (called from `dispatch_internal_admin`).
 pub(crate) fn dispatch_internal_cron_triggers(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     if req.method != "GET" && req.method != "HEAD" {
         return HttpResponse::error(
@@ -1174,20 +1219,23 @@ pub(crate) fn dispatch_internal_cron_triggers(req: &HttpRequest, state: &ApiStat
 }
 
 fn handle_create_cron(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+    if let Err(resp) = parse_idempotency_key_header(req) {
+        return resp;
+    }
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
         Err(msg) => return bad_request(&msg),
     };
 
+    if obj.contains_key("argv") {
+        return bad_request("use `command` instead of `argv`");
+    }
+
     let body_tid = match parse_body_tenant_id(&obj) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let query_tid = match parse_query_tenant_id(req) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
-    let tenant_id = match resolve_tenant_for_mutation(auth, body_tid, query_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -1249,21 +1297,13 @@ fn handle_create_cron(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -
 }
 
 fn handle_list_cron(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
-    let query_tid = match parse_query_tenant_id(req) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
-    let filter = match auth {
-        AuthIdentity::Tenant(caller_tid) => {
-            if let Some(requested) = query_tid
-                && requested != caller_tid
-            {
-                return forbidden("tenant API keys cannot list another tenant's cron triggers");
-            }
-            Some(caller_tid)
+    let filter = if matches!(auth, AuthIdentity::Admin) && req.query_param("tenant_id").is_none() {
+        None
+    } else {
+        match resolve_tenant_context(auth, req, None) {
+            Ok(tid) => Some(tid),
+            Err(resp) => return resp,
         }
-        AuthIdentity::Admin => query_tid,
-        AuthIdentity::Unauthenticated => unreachable!("checked by require_authenticated"),
     };
 
     let items: Vec<JsonValue> = state
@@ -1279,20 +1319,21 @@ fn handle_list_cron(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> 
 
 fn handle_get_cron(
     req: &HttpRequest,
-    name: &str,
+    id_str: &str,
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    let query_tid = match parse_query_tenant_id(req) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
-    let tenant_id = match resolve_tenant_for_mutation(auth, None, query_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
+    let schedule_id =
+        match rvisor_common::id::parse_opaque_id_u64(rvisor_common::id::ID_PREFIX_CRON, id_str) {
+            Ok(id) => id,
+            Err(err) => return bad_request(&format!("invalid cron trigger id: {err}")),
+        };
 
-    match state.cron_triggers.get(tenant_id, name) {
+    match state.cron_triggers.get_by_id(tenant_id, schedule_id) {
         Some(rec) => HttpResponse::json(200, "OK", &record_to_json(&rec)),
         None => not_found("cron trigger not found"),
     }
@@ -1300,7 +1341,7 @@ fn handle_get_cron(
 
 fn handle_patch_cron(
     req: &HttpRequest,
-    name: &str,
+    id_str: &str,
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
@@ -1309,18 +1350,23 @@ fn handle_patch_cron(
         Err(msg) => return bad_request(&msg),
     };
 
+    if obj.contains_key("argv") {
+        return bad_request("use `command` instead of `argv`");
+    }
+
     let body_tid = match parse_body_tenant_id(&obj) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let query_tid = match parse_query_tenant_id(req) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
-    let tenant_id = match resolve_tenant_for_mutation(auth, body_tid, query_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
+    let schedule_id =
+        match rvisor_common::id::parse_opaque_id_u64(rvisor_common::id::ID_PREFIX_CRON, id_str) {
+            Ok(id) => id,
+            Err(err) => return bad_request(&format!("invalid cron trigger id: {err}")),
+        };
 
     let expr = match get_non_null(&obj, "expr") {
         None => None,
@@ -1364,7 +1410,10 @@ fn handle_patch_cron(
         enabled,
     };
 
-    match state.cron_triggers.update(tenant_id, name, patch) {
+    match state
+        .cron_triggers
+        .update_by_id(tenant_id, schedule_id, patch)
+    {
         Ok(rec) => HttpResponse::json(200, "OK", &record_to_json(&rec)),
         Err(CronError::InvalidInput(msg)) => bad_request(&msg),
         Err(CronError::NotFound { .. }) => not_found("cron trigger not found"),
@@ -1379,55 +1428,24 @@ fn handle_patch_cron(
 
 fn handle_delete_cron(
     req: &HttpRequest,
-    name: &str,
+    id_str: &str,
     auth: AuthIdentity,
     state: &ApiState,
 ) -> HttpResponse {
-    let query_tid = match parse_query_tenant_id(req) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
-    let tenant_id = match resolve_tenant_for_mutation(auth, None, query_tid) {
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
+    let schedule_id =
+        match rvisor_common::id::parse_opaque_id_u64(rvisor_common::id::ID_PREFIX_CRON, id_str) {
+            Ok(id) => id,
+            Err(err) => return bad_request(&format!("invalid cron trigger id: {err}")),
+        };
 
-    if !state.cron_triggers.delete(tenant_id, name) {
+    if !state.cron_triggers.delete_by_id(tenant_id, schedule_id) {
         return not_found("cron trigger not found");
     }
-    let mut obj = JsonObject::new();
-    obj.insert("deleted".into(), JsonValue::from(true));
-    obj.insert("name".into(), JsonValue::from(name));
-    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
-}
-
-fn resolve_tenant_for_mutation(
-    auth: AuthIdentity,
-    body_tid: Option<TenantId>,
-    query_tid: Option<TenantId>,
-) -> Result<TenantId, HttpResponse> {
-    if let (Some(b), Some(q)) = (body_tid, query_tid)
-        && b != q
-    {
-        return Err(bad_request(
-            "conflicting `tenant_id` in query parameter and request body",
-        ));
-    }
-    let requested = body_tid.or(query_tid);
-    match auth {
-        AuthIdentity::Tenant(caller_tid) => {
-            if let Some(req_tid) = requested
-                && req_tid != caller_tid
-            {
-                return Err(forbidden(
-                    "tenant API keys cannot operate on another tenant's cron triggers",
-                ));
-            }
-            Ok(caller_tid)
-        }
-        AuthIdentity::Admin => Ok(requested.unwrap_or(DEFAULT_TENANT_ID)),
-        AuthIdentity::Unauthenticated => unreachable!("checked by require_authenticated"),
-    }
+    deleted_response(id_str)
 }
 
 fn parse_query_tenant_id(req: &HttpRequest) -> Result<Option<TenantId>, HttpResponse> {
@@ -1502,7 +1520,10 @@ fn parse_patch_bool(obj: &JsonObject, key: &str) -> Result<Option<bool>, HttpRes
 
 fn record_to_json(rec: &CronTriggerRecord) -> JsonValue {
     let mut obj = JsonObject::new();
-    obj.insert("schedule_id".into(), JsonValue::from(rec.schedule_id));
+    let cron_id =
+        rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_CRON, rec.schedule_id);
+    obj.insert("id".into(), JsonValue::from(cron_id.as_str()));
+    obj.insert("schedule_id".into(), JsonValue::from(cron_id));
     obj.insert("tenant_id".into(), JsonValue::from(rec.tenant_id));
     obj.insert("name".into(), JsonValue::from(rec.name.as_str()));
     obj.insert("expr".into(), JsonValue::from(rec.expr.as_str()));
@@ -1534,16 +1555,16 @@ fn record_to_json(rec: &CronTriggerRecord) -> JsonValue {
     );
     obj.insert("enabled".into(), JsonValue::from(rec.enabled));
     obj.insert(
-        "next_firing_unix_sec".into(),
+        "next_firing_unix_ms".into(),
         match rec.next_firing_unix_sec {
-            Some(ts) => JsonValue::from(ts),
+            Some(ts) => JsonValue::from(ts.saturating_mul(1000)),
             None => JsonValue::Null,
         },
     );
     obj.insert(
-        "last_fired_unix_sec".into(),
+        "last_fired_unix_ms".into(),
         match rec.last_fired_unix_sec {
-            Some(ts) => JsonValue::from(ts),
+            Some(ts) => JsonValue::from(ts.saturating_mul(1000)),
             None => JsonValue::Null,
         },
     );
@@ -1560,10 +1581,6 @@ fn record_to_json(rec: &CronTriggerRecord) -> JsonValue {
 
 fn bad_request(msg: &str) -> HttpResponse {
     HttpResponse::error(true, 400, "Bad Request", "invalid_request", msg)
-}
-
-fn forbidden(msg: &str) -> HttpResponse {
-    HttpResponse::error(true, 403, "Forbidden", "forbidden", msg)
 }
 
 fn not_found(msg: &str) -> HttpResponse {

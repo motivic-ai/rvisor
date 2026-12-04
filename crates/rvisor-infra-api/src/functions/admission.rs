@@ -2,20 +2,23 @@ use rvisor_protocol::JobId;
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
-use crate::routes::{ApiState, parse_json_body_object};
+use crate::routes::{
+    ApiState, parse_idempotency_key_header, parse_json_body_object, resolve_tenant_context,
+};
 use crate::tenancy::AuthIdentity;
 
 use super::cas_loop::{
     HandlerStep, StepCas, count_replica_states, query_live_replicas, reserve_and_spawn_slots,
     resolve_revision_spec_digest, run_handler_cas_loop, try_cas_step,
 };
-use super::handlers::{map_store_error, resolve_target_tenant};
+use super::handlers::map_store_error;
 use super::json_codec::{bad_request, not_found};
 use super::model::{
     ADMISSION_HOLD_REFRESH_DIVISOR, MAX_ADMISSION_COUNT, QueueSample, TrackedReplica,
     WarmAdmissionOutcome,
 };
 use super::scale::effective_admission_hold_until;
+use super::store::function_queue_name;
 
 #[cfg(test)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -52,7 +55,10 @@ pub(super) fn handle_admit_function(
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_target_tenant(req, auth) {
+    if let Err(resp) = parse_idempotency_key_header(req) {
+        return resp;
+    }
+    let tenant_id = match resolve_tenant_context(auth, req, None) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -155,8 +161,8 @@ pub(super) fn handle_admit_function(
                 ) {
                     WarmAdmissionOutcome::Admitted => {
                         return admit_ok_response(
+                            name,
                             revision,
-                            stored_rev.meta.queue_object_id,
                             ready,
                             starting,
                             state.admission_valid_ms,
@@ -240,8 +246,8 @@ pub(super) fn handle_admit_function(
                     .functions
                     .record_admitted_since_sample(tenant_id, name, revision, count);
                 return Ok(HandlerStep::Done(admit_ok_response(
+                    name,
                     revision,
-                    stored_rev.meta.queue_object_id,
                     ready,
                     starting,
                     state.admission_valid_ms,
@@ -311,8 +317,8 @@ pub(super) fn handle_admit_function(
             }
             let (starting_after, ready_after, _stopping_after) = count_replica_states(&live);
             Ok(HandlerStep::Done(admit_ok_response(
+                name,
                 revision,
-                stored_rev.meta.queue_object_id,
                 ready_after,
                 starting_after,
                 state.admission_valid_ms,
@@ -334,8 +340,8 @@ fn queue_full_response(queued: u64, max_queued: u64, count: u64) -> HttpResponse
 }
 
 fn admit_ok_response(
+    name: &str,
     revision: u64,
-    queue_object_id: u64,
     ready_replicas: u32,
     starting_replicas: u32,
     admission_valid_ms: u64,
@@ -347,7 +353,10 @@ fn admit_ok_response(
     };
     let mut resp = JsonObject::new();
     resp.insert("revision".into(), JsonValue::from(revision));
-    resp.insert("queue_object_id".into(), JsonValue::from(queue_object_id));
+    resp.insert(
+        "queue_name".into(),
+        JsonValue::from(function_queue_name(name, revision)),
+    );
     resp.insert("ready_replicas".into(), JsonValue::from(ready_replicas));
     resp.insert(
         "starting_replicas".into(),

@@ -159,25 +159,25 @@ impl HttpResponse {
     }
 
     pub(crate) fn error(
-        wants_json: bool,
+        _wants_json: bool,
         status: u16,
         reason: &'static str,
         code: &str,
         message: &str,
     ) -> Self {
-        if wants_json {
-            let mut obj = JsonObject::new();
-            obj.insert("error".into(), JsonValue::from(code));
-            obj.insert("message".into(), JsonValue::from(message));
-            Self::json(status, reason, &JsonValue::Object(obj))
-        } else {
-            Self::text(status, reason, format!("error={code}\nmessage={message}\n"))
-        }
+        let mut obj = JsonObject::new();
+        obj.insert("error".into(), JsonValue::from(code));
+        obj.insert("message".into(), JsonValue::from(message));
+        Self::json(status, reason, &JsonValue::Object(obj))
     }
 
-    pub(crate) fn method_not_allowed(wants_json: bool, allow: &'static str, message: &str) -> Self {
+    pub(crate) fn method_not_allowed(
+        _wants_json: bool,
+        allow: &'static str,
+        message: &str,
+    ) -> Self {
         Self::error(
-            wants_json,
+            true,
             405,
             "Method Not Allowed",
             "method_not_allowed",
@@ -791,19 +791,8 @@ fn lingering_close(reader: &mut BufReader<TcpStream>, has_unread_body: bool) {
 
 fn write_upgrade_head<W: Write>(writer: &mut W, resp: &HttpResponse) -> io::Result<()> {
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
-    let mut has_binary_version = false;
     for (name, value) in &resp.extra_headers {
-        if name.eq_ignore_ascii_case("x-rvisor-binary-version") {
-            has_binary_version = true;
-        }
         let _ = write!(head, "{name}: {value}\r\n");
-    }
-    if !has_binary_version {
-        let _ = write!(
-            head,
-            "X-Rvisor-Binary-Version: {}\r\n",
-            rvisor_protocol::BINARY_VERSION_TAG
-        );
     }
     head.push_str("\r\n");
     write_all_retry(writer, head.as_bytes())?;
@@ -1761,19 +1750,8 @@ fn write_response<W: Write>(
         resp.content_type,
         resp.body.len(),
     );
-    let mut has_binary_version = false;
     for (name, value) in &resp.extra_headers {
-        if name.eq_ignore_ascii_case("x-rvisor-binary-version") {
-            has_binary_version = true;
-        }
         let _ = write!(head, "{name}: {value}\r\n");
-    }
-    if !has_binary_version {
-        let _ = write!(
-            head,
-            "X-Rvisor-Binary-Version: {}\r\n",
-            rvisor_protocol::BINARY_VERSION_TAG
-        );
     }
     let _ = write!(head, "Connection: {conn}\r\n\r\n");
     write_all_retry(writer, head.as_bytes())?;

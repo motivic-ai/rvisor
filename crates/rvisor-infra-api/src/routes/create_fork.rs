@@ -1,3 +1,4 @@
+use rvisor_common::id::{ID_PREFIX_SNAP, validate_opaque_id};
 use rvisor_infra_log::{CreateOutcome, JobQueryStatus, stage_trace};
 use rvisor_protocol::{
     AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, HashAlgorithm,
@@ -5,21 +6,24 @@ use rvisor_protocol::{
     ShardId, SnapshotMode,
 };
 
-use crate::console;
 use crate::constraints::apply_constraints_selective;
 use crate::http::{HttpRequest, HttpResponse, parse_bool_query_param};
-use crate::json::{JsonObject, JsonValue, parse_json};
+use crate::json::{JsonValue, parse_json};
 use crate::spec::ComposeError;
-use crate::tenancy::{AuthIdentity, QuotaReservation, encode_hex, scope_request_id_for_tenant};
+use crate::tenancy::{AuthIdentity, QuotaReservation, scope_request_id_for_tenant};
 
 use super::attach_query::{
     manifest_allowed, manifest_not_found, not_resumable_response, resume_target,
 };
+use super::auth::resolve_tenant_context;
 use super::create_parse::{
-    CreateParseError, batch_start_deadline, create_deadline, get_non_null, parse_create_request,
-    validate_runtime_create, validate_sandbox_create,
+    CreateParseError, ParsedCreate, batch_start_deadline, create_deadline, get_non_null,
+    parse_create_json, parse_create_request, validate_runtime_create,
 };
-use super::parse_helpers::{generate_request_id, job_runtime_str, now_unix_ms, parse_job_id};
+use super::parse_helpers::{
+    derive_request_id_from_idempotency_key, generate_request_id, now_unix_ms,
+    parse_idempotency_key_header, parse_job_id,
+};
 use super::snapshot::{
     default_wait_ready_timeout_ms, map_log_create_error, quota_denial_response,
     snapshot_error_response, snapshot_job, spawn_failed_response,
@@ -33,7 +37,7 @@ pub(crate) struct RoutedCreateResult {
 }
 
 pub(crate) const RESUME_MISSING_SNAPSHOT_MSG: &str =
-    "manifest_digest is required to resume a stopped sandbox with no current snapshot";
+    "cannot resume a stopped sandbox with no current snapshot";
 
 pub(crate) fn is_resume_missing_manifest_error(msg: &str) -> bool {
     msg.starts_with("resume precondition failed")
@@ -81,7 +85,7 @@ pub(crate) fn ensure_batch_tier_enabled(
             501,
             "Not Implemented",
             "unsupported_job_tier",
-            "JobTier::Batch is disabled on this API front (--enable-batch-tier)",
+            "tier `batch` is not enabled",
         )),
     }
 }
@@ -220,43 +224,211 @@ pub(super) fn handle_create_sandbox(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
 ) -> HttpResponse {
-    create_sandbox(req, auth, state, wants_json, None)
+    let parsed = match parse_create_request(req) {
+        Ok(p) => p,
+        Err(err) => return map_create_parse_error(err),
+    };
+    execute_create_sandbox(req, auth, state, parsed, "/v1/sandboxes", None)
+}
+
+fn map_create_parse_error(err: CreateParseError) -> HttpResponse {
+    match err {
+        CreateParseError::InvalidRequest(msg) => {
+            HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg)
+        }
+        CreateParseError::InvalidJobKind(msg) => {
+            HttpResponse::error(true, 400, "Bad Request", "invalid_job_kind", &msg)
+        }
+        CreateParseError::UnsupportedJobKind(msg) => {
+            HttpResponse::error(true, 501, "Not Implemented", "unsupported_job_kind", &msg)
+        }
+    }
+}
+
+/// `POST /v1/sandboxes/<job_id>/resume`: explicitly resume a stopped sandbox.
+///
+/// Accepts an optional JSON body `{snapshot_id, wait, wait_timeout_ms}` and optional
+/// `Idempotency-Key` header.
+pub(super) fn handle_resume(
+    id_str: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let job_id = match parse_job_id(id_str) {
+        Ok(id) => id,
+        Err(msg) => {
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg);
+        }
+    };
+    let invalid = |msg: &str| HttpResponse::error(true, 400, "Bad Request", "invalid_request", msg);
+    let Ok(body) = std::str::from_utf8(&req.body) else {
+        return invalid("request body must be valid UTF-8");
+    };
+    let mut parsed = ParsedCreate {
+        mode: CreateMode::Resume,
+        job_id: Some(job_id),
+        ..ParsedCreate::default()
+    };
+    let mut requested_snapshot_id: Option<String> = None;
+    let trimmed = body.trim();
+    if !trimmed.is_empty() {
+        let obj = match parse_json(trimmed) {
+            Ok(JsonValue::Object(obj)) => obj,
+            Ok(_) => return invalid("resume body must be a JSON object"),
+            Err(e) => return invalid(&format!("invalid JSON: {e}")),
+        };
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "snapshot_id" | "wait" | "wait_timeout_ms") {
+                return invalid(&format!("unknown resume field `{key}`"));
+            }
+        }
+        if let Some(v) = get_non_null(&obj, "snapshot_id") {
+            let Some(snap_id) = v.as_str() else {
+                return invalid("`snapshot_id` must be a `snap-*` string");
+            };
+            if let Err(err) = validate_opaque_id(ID_PREFIX_SNAP, snap_id) {
+                return HttpResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_snapshot_id",
+                    &format!("invalid snapshot_id: {err}"),
+                );
+            }
+            requested_snapshot_id = Some(snap_id.to_owned());
+        }
+        if let Some(v) = get_non_null(&obj, "wait") {
+            let Some(b) = v.as_bool() else {
+                return invalid("`wait` must be a boolean");
+            };
+            parsed.wait_ready = Some(b);
+        }
+        if let Some(v) = get_non_null(&obj, "wait_timeout_ms") {
+            let Some(ms) = v.as_u64() else {
+                return invalid("`wait_timeout_ms` must be an unsigned integer");
+            };
+            parsed.wait_timeout_ms = Some(ms);
+        }
+    }
+    if let Some(snap_id) = requested_snapshot_id {
+        let tenant_id = match auth {
+            AuthIdentity::Tenant(tid) => tid,
+            AuthIdentity::Admin | AuthIdentity::Unauthenticated => state
+                .backend
+                .query_job(job_id)
+                .ok()
+                .and_then(|q| q.create_request.map(|r| r.tenant_id))
+                .unwrap_or_else(|| {
+                    resolve_tenant_context(auth, req, None).unwrap_or(super::DEFAULT_TENANT_ID)
+                }),
+        };
+        let Some(digest) = state.snapshots.resolve(tenant_id, &snap_id) else {
+            return HttpResponse::error(
+                true,
+                404,
+                "Not Found",
+                "snapshot_not_found",
+                &format!("snapshot {snap_id} not found"),
+            );
+        };
+        parsed.manifest_digest = digest;
+    }
+    if let Some(wait_q) = match parse_bool_query_param(req, "wait") {
+        Ok(v) => v,
+        Err(msg) => return invalid(&msg),
+    } {
+        parsed.wait_ready = Some(wait_q);
+    }
+    if let Some(timeout_q) = req.query_param("wait_timeout_ms") {
+        let Ok(ms) = timeout_q.trim().parse::<u64>() else {
+            return invalid(&format!("invalid wait_timeout_ms `{timeout_q}`"));
+        };
+        parsed.wait_timeout_ms = Some(ms);
+    }
+    execute_create_sandbox(req, auth, state, parsed, "/v1/sandboxes/resume", None)
+}
+
+/// `POST /v1/snapshots/<snap_id>/clone`: explicitly create a new sandbox from an opaque `snap-*`
+/// snapshot ID, with optional create overrides and `Idempotency-Key` header.
+pub(super) fn handle_clone_snapshot(
+    snap_id: &str,
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    if let Err(err) = validate_opaque_id(ID_PREFIX_SNAP, snap_id) {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_snapshot_id",
+            &format!("invalid snapshot_id: {err}"),
+        );
+    }
+    let mut parsed = match parse_create_request(req) {
+        Ok(p) => p,
+        Err(err) => return map_create_parse_error(err),
+    };
+    if parsed.inline_given {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "`command`, `env` and `tty` cannot be combined with snapshot clone",
+        );
+    }
+    let body_tid = parsed.explicit_tenant_id.then_some(parsed.tenant_id);
+    let tenant_id = match resolve_tenant_context(auth, req, body_tid) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+    let Some(digest) = state.snapshots.resolve(tenant_id, snap_id) else {
+        return HttpResponse::error(
+            true,
+            404,
+            "Not Found",
+            "snapshot_not_found",
+            &format!("snapshot {snap_id} not found"),
+        );
+    };
+    parsed.tenant_id = tenant_id;
+    parsed.manifest_digest = digest;
+    execute_create_sandbox(req, auth, state, parsed, "/v1/snapshots/clone", None)
 }
 
 /// The fields of a fork's body; each means what it means in a create.
 const FORK_FIELDS: [&str; 8] = [
-    "request_id",
     "tier",
     "preemption_outcome",
-    "wait_ready",
+    "wait",
     "wait_timeout_ms",
-    "cpu_millis",
-    "memory_mib",
-    "spec_digest",
+    "vcpus",
+    "vcpus_limit",
+    "ram_mib",
+    "ram_mib_limit",
 ];
 
 /// `POST /v1/sandboxes/<id>/fork`: a new sandbox from a fork snapshot of a running one, in one
 /// request. It is a clone create in the parent's tenant and runtime whose manifest
-/// `create_sandbox` takes from the parent right before the append. The body is a JSON object or
-/// empty: the `key=value` lines a create also takes are refused as invalid JSON.
+/// `execute_create_sandbox` takes from the parent right before the append.
 pub(super) fn handle_fork(
     id_str: &str,
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
 ) -> HttpResponse {
     let parent = match parse_job_id(id_str) {
         Ok(id) => id,
         Err(msg) => {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_id", &msg);
+            return HttpResponse::error(true, 400, "Bad Request", "invalid_job_id", &msg);
         }
     };
     let q = match state.backend.query_job(parent) {
         Ok(q) => q,
-        Err(err) => return backend_unavailable_response(&err, wants_json),
+        Err(err) => return backend_unavailable_response(&err, true),
     };
     let record = q.create_request.filter(|r| {
         q.found
@@ -267,15 +439,14 @@ pub(super) fn handle_fork(
     });
     let Some(record) = record else {
         return HttpResponse::error(
-            wants_json,
+            true,
             404,
             "Not Found",
             "not_found",
             &format!("sandbox {parent} not found"),
         );
     };
-    let invalid =
-        |msg: &str| HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", msg);
+    let invalid = |msg: &str| HttpResponse::error(true, 400, "Bad Request", "invalid_request", msg);
     if record.runtime == JobRuntime::Vivid {
         return invalid(VIVID_NO_CHECKPOINT);
     }
@@ -285,40 +456,45 @@ pub(super) fn handle_fork(
     let Ok(body) = std::str::from_utf8(&req.body) else {
         return invalid("request body must be valid UTF-8");
     };
-    let mut obj = match body.trim() {
-        "" => JsonObject::new(),
-        text => match parse_json(text) {
+    let trimmed = body.trim();
+    let mut parsed = ParsedCreate::default();
+    if !trimmed.is_empty() {
+        let obj = match parse_json(trimmed) {
             Ok(JsonValue::Object(obj)) => obj,
             Ok(_) => return invalid("fork body must be a JSON object"),
             Err(e) => return invalid(&format!("invalid JSON: {e}")),
-        },
-    };
-    if let Some(key) = obj.keys().find(|k| !FORK_FIELDS.contains(&k.as_str())) {
-        return invalid(&format!(
-            "unknown fork field `{key}`: a fork takes {}",
-            FORK_FIELDS.join(", ")
-        ));
+        };
+        if let Some(key) = obj.keys().find(|k| !FORK_FIELDS.contains(&k.as_str())) {
+            return invalid(&format!(
+                "unknown fork field `{key}`: a fork takes {}",
+                FORK_FIELDS.join(", ")
+            ));
+        }
+        if let Err(err) = parse_create_json(trimmed, &mut parsed) {
+            return map_create_parse_error(err);
+        }
     }
-    obj.insert("tenant_id".into(), JsonValue::from(record.tenant_id));
-    obj.insert(
-        "runtime".into(),
-        JsonValue::from(job_runtime_str(record.runtime)),
-    );
-    // Inherit the parent's spec_digest when the fork declares none so the child cannot
-    // shed the parent's per-job net_policy or ColdBootOptions (Issue #1374).
-    if get_non_null(&obj, "spec_digest").is_none() && record.spec_digest != [0u8; 32] {
-        obj.insert(
-            "spec_digest".into(),
-            JsonValue::from(encode_hex(&record.spec_digest)),
-        );
+    if let Some(wait_q) = match parse_bool_query_param(req, "wait") {
+        Ok(v) => v,
+        Err(msg) => return invalid(&msg),
+    } {
+        parsed.wait_ready = Some(wait_q);
     }
-    let mut create = req.clone();
-    create.body = JsonValue::Object(obj).to_json_string().into_bytes();
-    create_sandbox(
-        &create,
+    if let Some(timeout_q) = req.query_param("wait_timeout_ms") {
+        let Ok(ms) = timeout_q.trim().parse::<u64>() else {
+            return invalid(&format!("invalid wait_timeout_ms `{timeout_q}`"));
+        };
+        parsed.wait_timeout_ms = Some(ms);
+    }
+    parsed.tenant_id = record.tenant_id;
+    parsed.runtime = record.runtime;
+    parsed.spec_digest = record.spec_digest;
+    execute_create_sandbox(
+        req,
         auth,
         state,
-        wants_json,
+        parsed,
+        "/v1/sandboxes/fork",
         Some((parent, record.spec_digest)),
     )
 }
@@ -330,64 +506,20 @@ fn made_by_fork(record: &JobCreateRequest, request_id: RequestId) -> bool {
     record.flags.claims_manifest() && record.creating_request_id() == request_id
 }
 
-/// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after every check
-/// made before the append, and the child's create record makes the manifest the tenant's as
-/// the log applies it (`CreateFlags::claims_manifest`). A retry is deduplicated and applies
-/// nothing: it returns the child, and a snapshot the tenant deleted in between stays deleted.
-/// A request id the log finds on another job is a conflict only then, after a snapshot that
-/// nobody comes to own.
-fn create_sandbox(
+/// Execute a cold create, snapshot clone, resume, or fork of a sandbox.
+fn execute_create_sandbox(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
-    wants_json: bool,
+    mut parsed: ParsedCreate,
+    route_tag: &str,
     fork_of: Option<(JobId, Digest)>,
 ) -> HttpResponse {
+    let wants_json = true;
     let accept_ns = stage_trace::stamp();
-    let parsed = parse_create_request(req);
-    let wants_shell = match parse_bool_query_param(req, "stream_shell") {
-        Ok(v) => v.unwrap_or(false),
-        Err(msg) => {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
-        }
-    };
-    if wants_shell
-        && let Ok(p) = &parsed
-        && let Err(msg) =
-            validate_sandbox_create(p.runtime, false, None, [("stream_shell", None)].into_iter())
-    {
-        return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
-    }
-    let stream_shell = wants_shell && console::console_upgrade_requested(req);
-    if stream_shell && let Err(response) = console::attach_options(req, wants_json) {
-        return response;
-    }
-    let mut parsed = match parsed {
-        Ok(p) => p,
-        Err(CreateParseError::InvalidRequest(msg)) => {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
-        }
-        Err(CreateParseError::InvalidJobKind(msg)) => {
-            return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_job_kind", &msg);
-        }
-        Err(CreateParseError::UnsupportedJobKind(msg)) => {
-            return HttpResponse::error(
-                wants_json,
-                501,
-                "Not Implemented",
-                "unsupported_job_kind",
-                &msg,
-            );
-        }
-        Err(CreateParseError::UnsupportedRuntime(msg)) => {
-            return HttpResponse::error(
-                wants_json,
-                501,
-                "Not Implemented",
-                "unsupported_runtime",
-                &msg,
-            );
-        }
+    let idempotency_key = match parse_idempotency_key_header(req) {
+        Ok(k) => k,
+        Err(resp) => return resp,
     };
     // Rollout rule: every decoder of create records (log replicas, schedulers, API fronts) must run
     // a build that knows `Function`, `Workflow` and `Batch` before any such record is accepted, and
@@ -482,22 +614,22 @@ fn create_sandbox(
         (false, _) => None,
         (true, Some(specs)) => Some(specs),
         (true, None) => {
-            let msg = if parsed.runtime == JobRuntime::Vivid {
-                "this API has no blob store (`--blob-dir`): cannot resolve `image`"
-            } else {
-                "this API has no blob store (`--blob-dir`): create with `spec_digest`"
-            };
             return HttpResponse::error(
                 wants_json,
                 501,
                 "Not Implemented",
                 "inline_spec_unavailable",
-                msg,
+                "image composition is not configured on this server",
             );
         }
     };
 
-    let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
+    let raw_request_id = match idempotency_key {
+        Some(ref key) => {
+            derive_request_id_from_idempotency_key(effective_tenant_id, route_tag, key)
+        }
+        None => generate_request_id(),
+    };
     let mut job_req = JobCreateRequest {
         gpu_count: 0,
         gpu_kind: rvisor_protocol::GpuKind::ANY,
@@ -505,7 +637,7 @@ fn create_sandbox(
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: parsed.kind,
         runtime: parsed.runtime,
-        shape_class: parsed.shape_class,
+        shape_class: 0,
         tenant_id: effective_tenant_id,
         request_id: raw_request_id,
         manifest_digest: parsed.manifest_digest,
@@ -514,7 +646,7 @@ fn create_sandbox(
         memory_mib: parsed.memory_mib,
         deadline_unix_ms,
         flags: CreateFlags::new(parsed.mode, parsed.tier, parsed.preemption_outcome, false),
-        policy_id: parsed.policy_id,
+        policy_id: 0,
         affinity_hint: AffinityHint::default(),
         job_id: parsed.job_id.unwrap_or(JobId::ZERO),
         batch_start_deadline_unix_ms,
@@ -666,10 +798,12 @@ fn create_sandbox(
                         .ok_or_else(|| request_id_conflict(wants_json))?,
                     None => {
                         job_req.flags = job_req.flags.with_claims_manifest(true);
-                        snapshot_job(parent, SnapshotMode::Fork, auth, state, false)
+                        let digest = snapshot_job(parent, SnapshotMode::Fork, auth, state, false)
                             .map_err(|err| snapshot_error_response(parent, err, wants_json))?
                             .manifest
-                            .digest
+                            .digest;
+                        state.snapshots.register(effective_tenant_id, digest);
+                        digest
                     }
                 };
             }
@@ -759,11 +893,6 @@ fn create_sandbox(
         (201, "Created")
     };
 
-    let spec_digest = verified_dedup_status
-        .as_ref()
-        .and_then(|q| q.create_request)
-        .map_or(parsed.spec_digest, |r| r.spec_digest);
-
     let effective_gpu_count = verified_dedup_status
         .as_ref()
         .and_then(|q| q.create_request)
@@ -774,7 +903,7 @@ fn create_sandbox(
             .as_ref()
             .and_then(|q| q.create_request)
             .is_some_and(|r| r.manifest_digest != [0; 32]);
-    let wait_ready = stream_shell || parsed.wait_ready.unwrap_or(false);
+    let wait_ready = parsed.wait_ready.unwrap_or(false);
     let wait_timeout_ms = parsed.wait_timeout_ms.unwrap_or_else(|| {
         default_wait_ready_timeout_ms(
             state.default_wait_timeout_ms,
@@ -802,15 +931,6 @@ fn create_sandbox(
                 ready_status.failed_code,
                 &ready_status.failed_message,
             );
-        }
-
-        if stream_shell && ready_status.ready {
-            let id = outcome.job_id.to_string();
-            let response = console::handle_attach(&id, req, auth, state, wants_json);
-            if response.upgrade.is_some() {
-                return response.with_header("X-Rvisor-Job-Id", id);
-            }
-            // Creation succeeded. Return its ID so the client can retry attach or terminate it.
         }
 
         let (runtime, tier, preemption, batch_deadline) = if outcome.deduplicated {
@@ -846,9 +966,8 @@ fn create_sandbox(
             Some(tier),
             Some(preemption),
         )
-        .with_spec_digest(spec_digest)
         .with_batch_start_deadline(batch_deadline);
-        return format_sandbox_response(&view, status_code, reason, wants_json, false);
+        return format_sandbox_response(&view, status_code, reason);
     }
 
     let view = if outcome.deduplicated {
@@ -857,18 +976,16 @@ fn create_sandbox(
         } else {
             match state.backend.query_job(outcome.job_id) {
                 Ok(q) if q.found => SandboxView::from_query_status(&q),
-                Ok(_) => SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption)
-                    .with_spec_digest(spec_digest),
+                Ok(_) => SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption),
                 Err(err) => return backend_unavailable_response(&err, wants_json),
             }
         }
     } else {
         SandboxView::pending(outcome.job_id, parsed.runtime, tier, preemption)
-            .with_spec_digest(spec_digest)
             .with_batch_start_deadline(job_req.batch_start_deadline_unix_ms)
     };
 
-    format_sandbox_response(&view, status_code, reason, wants_json, false)
+    format_sandbox_response(&view, status_code, reason)
 }
 
 /// Both a recorded create and its retry name a spec, and not the same one.
@@ -908,14 +1025,14 @@ pub(crate) fn compose_error_response(err: ComposeError, wants_json: bool) -> Htt
             400,
             "Bad Request",
             "unknown_image",
-            "`image` is not an image alias or the 66-hex id of a stored blob",
+            "unknown image",
         ),
         ComposeError::Store(err) => spec_store_unavailable(&err, wants_json),
     }
 }
 
 pub(crate) fn spec_store_unavailable(
-    err: &rvisor_blob::BlobError,
+    _err: &rvisor_blob::BlobError,
     wants_json: bool,
 ) -> HttpResponse {
     HttpResponse::error(
@@ -923,6 +1040,6 @@ pub(crate) fn spec_store_unavailable(
         503,
         "Service Unavailable",
         "spec_store_unavailable",
-        &err.to_string(),
+        "image store is temporarily unavailable",
     )
 }

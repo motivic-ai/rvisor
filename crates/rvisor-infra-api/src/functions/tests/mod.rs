@@ -166,20 +166,20 @@ fn store_revisions_rollback_retire_expected_revision_and_cap() {
     }
 
     // Failed updates leave current record, revisions, and highest_revision untouched.
+    // `expected_revision` checks against `entry.current.revision` (1), on both code and scaling PATCHes.
     assert!(matches!(
         store.update(
             1,
             "infer",
             FunctionPoolUpdate {
                 image: Some(Some("registry.local/infer:v2".into())),
-                queue_object_id: Some(102),
                 expected_revision: Some(99),
                 ..Default::default()
             },
         ),
         Err(FunctionPoolError::RevisionConflict {
             expected: 99,
-            actual: Some(2),
+            actual: Some(1),
         })
     ));
     assert!(matches!(
@@ -194,45 +194,49 @@ fn store_revisions_rollback_retire_expected_revision_and_cap() {
         ),
         Err(FunctionPoolError::RevisionConflict {
             expected: 2,
-            actual: None,
+            actual: Some(1),
         })
     ));
     assert_eq!(store.get(1, "infer").unwrap().min_replicas, 0);
     assert_eq!(store.revisions(1, "infer").unwrap().len(), 1);
 
-    // Create rev 2, roll back to rev 1: rev 2's queue stays reserved across rollback,
-    // and highest_revision never goes backwards (next revision is 3, not 2).
+    // Scaling PATCH with matching expected_revision == current revision (1) succeeds.
+    let scaled = store
+        .update(
+            1,
+            "infer",
+            FunctionPoolUpdate {
+                min_replicas: Some(1),
+                expected_revision: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scaled.revision, 1);
+    assert_eq!(scaled.min_replicas, 1);
+
+    let rev1_qid = store.get(1, "infer").unwrap().queue_object_id;
+    assert_ne!(rev1_qid, 0);
+
+    // Create rev 2 (auto-provisions a distinct non-zero queue_object_id), roll back to rev 1:
+    // rev 1's original queue_object_id is restored, and highest_revision never goes backwards (next is 3).
     let v2 = store
         .update(
             1,
             "infer",
             FunctionPoolUpdate {
                 image: Some(Some("registry.local/infer:v2".into())),
-                queue_object_id: Some(102),
-                expected_revision: Some(2),
+                expected_revision: Some(1),
                 ..Default::default()
             },
         )
         .unwrap();
     assert_eq!(v2.revision, 2);
-    assert_eq!(store.rollback(1, "infer", 1).unwrap().revision, 1);
-
-    let err = store
-        .update(
-            1,
-            "infer",
-            FunctionPoolUpdate {
-                image: Some(Some("registry.local/infer:v3".into())),
-                queue_object_id: Some(102),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        FunctionPoolError::InvalidInput(ref msg) if msg.contains("revision 2")
-    ));
-    assert_eq!(store.get(1, "infer").unwrap().revision, 1);
+    assert_ne!(v2.queue_object_id, 0);
+    assert_ne!(v2.queue_object_id, rev1_qid);
+    let rolled = store.rollback(1, "infer", 1).unwrap();
+    assert_eq!(rolled.revision, 1);
+    assert_eq!(rolled.queue_object_id, rev1_qid);
 
     let v3 = store
         .update(
@@ -240,13 +244,14 @@ fn store_revisions_rollback_retire_expected_revision_and_cap() {
             "infer",
             FunctionPoolUpdate {
                 image: Some(Some("registry.local/infer:v3".into())),
-                queue_object_id: Some(103),
-                expected_revision: Some(3),
+                expected_revision: Some(1),
                 ..Default::default()
             },
         )
         .unwrap();
     assert_eq!(v3.revision, 3);
+    assert_ne!(v3.queue_object_id, rev1_qid);
+    assert_ne!(v3.queue_object_id, v2.queue_object_id);
     store.retire_revision(1, "infer", 2).unwrap();
 
     // Cap: fill to MAX_FUNCTION_REVISIONS, reject overflow atomically, retire frees one slot
@@ -258,7 +263,6 @@ fn store_revisions_rollback_retire_expected_revision_and_cap() {
                 "infer",
                 FunctionPoolUpdate {
                     image: Some(Some(format!("registry.local/infer:q{q}"))),
-                    queue_object_id: Some(q),
                     ..Default::default()
                 },
             )
@@ -275,7 +279,6 @@ fn store_revisions_rollback_retire_expected_revision_and_cap() {
             "infer",
             FunctionPoolUpdate {
                 image: Some(Some("registry.local/infer:overflow".into())),
-                queue_object_id: Some(999),
                 ..Default::default()
             },
         )
@@ -296,7 +299,6 @@ fn store_revisions_rollback_retire_expected_revision_and_cap() {
             "infer",
             FunctionPoolUpdate {
                 image: Some(Some("registry.local/infer:after-retire".into())),
-                queue_object_id: Some(999),
                 ..Default::default()
             },
         )
@@ -594,7 +596,7 @@ pub(super) fn make_test_api_state_with_backend(
         admission_valid_ms: ADMISSION_VALID,
         admission_sample_stale: ADMISSION_SAMPLE_STALE,
         clock: None,
-        disable_internal_on_public_listener: false,
+        snapshots: crate::routes::SnapshotIdMap::new(),
     })
 }
 
@@ -801,13 +803,22 @@ fn oversized_strings_and_max_replicas_return_400_and_encode_failure_is_500() {
     let state = make_test_api_state(log, backing);
     let auth = AuthIdentity::Tenant(1);
 
+    // 0. Caller-supplied `queue_object_id` on create -> 400.
+    let req = test_http_req(
+        "POST",
+        "/v1/functions",
+        None,
+        r#"{"name":"ok-fn","queue_object_id":10,"image":"img:v1"}"#,
+    );
+    assert_eq!(dispatch_functions(&req, auth, &state).status, 400);
+
     // 1. Oversized `image` on create -> 400.
     let big_str = "a".repeat(MAX_ENCODED_STRING_LEN + 1);
     let req = test_http_req(
         "POST",
         "/v1/functions",
         None,
-        &format!(r#"{{"name":"ok-fn","queue_object_id":10,"image":"{big_str}"}}"#),
+        &format!(r#"{{"name":"ok-fn","image":"{big_str}"}}"#),
     );
     let resp = dispatch_functions(&req, auth, &state);
     assert_eq!(resp.status, 400);
@@ -817,7 +828,7 @@ fn oversized_strings_and_max_replicas_return_400_and_encode_failure_is_500() {
         "POST",
         "/v1/functions",
         None,
-        &format!(r#"{{"name":"ok-fn","queue_object_id":10,"spec_digest":"{big_str}"}}"#),
+        &format!(r#"{{"name":"ok-fn","spec_digest":"{big_str}"}}"#),
     );
     let resp = dispatch_functions(&req, auth, &state);
     assert_eq!(resp.status, 400);
@@ -828,19 +839,40 @@ fn oversized_strings_and_max_replicas_return_400_and_encode_failure_is_500() {
         "POST",
         "/v1/functions",
         None,
-        &format!(r#"{{"name":"ok-fn","queue_object_id":10,"max_replicas":{too_many}}}"#),
+        &format!(r#"{{"name":"ok-fn","image":"img:v1","max_replicas":{too_many}}}"#),
     );
     let resp = dispatch_functions(&req, auth, &state);
     assert_eq!(resp.status, 400);
 
-    // Create a valid pool, then verify PATCH rejects oversized strings and max_replicas with 400.
+    // Create a valid pool, then verify public response shape and PATCH rejections.
     let req = test_http_req(
         "POST",
         "/v1/functions",
         None,
-        r#"{"name":"ok-fn","queue_object_id":10,"image":"img:v1"}"#,
+        r#"{"name":"ok-fn","image":"img:v1"}"#,
     );
-    assert_eq!(dispatch_functions(&req, auth, &state).status, 201);
+    let create_resp = dispatch_functions(&req, auth, &state);
+    assert_eq!(create_resp.status, 201);
+    let create_json =
+        crate::json::parse_json(std::str::from_utf8(&create_resp.body).unwrap()).unwrap();
+    let create_obj = create_json.as_object().unwrap();
+    let fid = create_obj.get("id").and_then(JsonValue::as_str).unwrap();
+    assert!(
+        rvisor_common::id::validate_opaque_id(rvisor_common::id::ID_PREFIX_FUNC, fid).is_ok(),
+        "expected func-* id, got {fid}"
+    );
+    assert!(!create_obj.contains_key("queue_object_id"));
+    assert!(!create_obj.contains_key("spec_digest"));
+    assert!(!create_obj.contains_key("shape_class"));
+    assert!(!create_obj.contains_key("next_revision"));
+
+    let patch_qid = test_http_req(
+        "PATCH",
+        "/v1/functions/ok-fn",
+        None,
+        r#"{"queue_object_id":99}"#,
+    );
+    assert_eq!(dispatch_functions(&patch_qid, auth, &state).status, 400);
 
     let patch_img = test_http_req(
         "PATCH",
