@@ -37,10 +37,9 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         MADV_FREE => Madvise::Free,
         MADV_DONTFORK => Madvise::DontFork,
         MADV_DOFORK => Madvise::DoFork,
+        MADV_HUGEPAGE => Madvise::Hugepage,
         MADV_NORMAL | MADV_RANDOM | MADV_SEQUENTIAL | MADV_WILLNEED | MADV_MERGEABLE
-        | MADV_UNMERGEABLE | MADV_HUGEPAGE | MADV_NOHUGEPAGE | MADV_DONTDUMP | MADV_DODUMP => {
-            Madvise::Check
-        }
+        | MADV_UNMERGEABLE | MADV_NOHUGEPAGE | MADV_DONTDUMP | MADV_DODUMP => Madvise::Check,
         // Application-visible side effects we cannot honour yet.
         MADV_REMOVE => return Errno::ENOSYS.into(),
         MADV_HWPOISON => return Errno::EPERM.into(),

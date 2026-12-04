@@ -380,3 +380,179 @@ fn with_slab_pages_range_handles_oversized_alloc_and_dirty_drain() {
         assert_eq!(pool.live_regions(), 0);
     });
 }
+
+struct HugepageRecordingHost {
+    next_id: AtomicU64,
+    align: usize,
+    regions: Mutex<HashMap<RegionId, OwnedBuf>>,
+    advised: Mutex<Vec<(RegionId, usize, usize)>>,
+}
+
+impl HugepageRecordingHost {
+    fn new(align: usize) -> &'static Self {
+        Box::leak(Box::new(Self {
+            next_id: AtomicU64::new(1),
+            align,
+            regions: Mutex::new(HashMap::new()),
+            advised: Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn take_advised(&self) -> Vec<(RegionId, usize, usize)> {
+        std::mem::take(&mut *self.advised.lock().unwrap())
+    }
+}
+
+impl Host for HugepageRecordingHost {
+    fn page_size(&self) -> usize {
+        PAGE_SIZE
+    }
+
+    fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+        let actual = len
+            .div_ceil(PAGE_SIZE)
+            .checked_mul(PAGE_SIZE)
+            .ok_or(HostError::OutOfMemory)?;
+        let alloc_size = if self.align == PAGE_SIZE {
+            // Allocate an extra page if needed so we can intentionally offset by 4 KiB
+            // when testing non-2 MiB-aligned host mappings.
+            actual + PAGE_SIZE
+        } else {
+            actual
+        };
+        let layout =
+            Layout::from_size_align(alloc_size, self.align).map_err(|_| HostError::OutOfMemory)?;
+        // SAFETY: `alloc_size > 0` and `self.align` is a power of two >= PAGE_SIZE.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(HostError::OutOfMemory);
+        }
+        let mut base = ptr.expose_provenance();
+        if self.align == PAGE_SIZE && base.is_multiple_of(HUGEPAGE_BYTES) {
+            base += PAGE_SIZE;
+        }
+        let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        self.regions
+            .lock()
+            .unwrap()
+            .insert(id, OwnedBuf { ptr, layout });
+        Ok(HostRegion {
+            id,
+            base,
+            len: actual,
+        })
+    }
+
+    fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+        self.alloc_region(len)
+    }
+
+    fn map_readonly_private(&self, _: u64, _: u64, _: usize) -> Result<HostRegion, HostError> {
+        Err(HostError::Unsupported)
+    }
+
+    fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+        self.regions
+            .lock()
+            .unwrap()
+            .remove(&region)
+            .map(|_| ())
+            .ok_or(HostError::NotFound)
+    }
+
+    fn discard_pages(&self, _: RegionId, _: usize, _: usize) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn dirty_pages(
+        &self,
+        _: RegionId,
+        _: usize,
+        _: usize,
+        _: &mut [u64],
+    ) -> Result<usize, HostError> {
+        Ok(0)
+    }
+
+    fn advise_hugepage(&self, region: RegionId, offset: usize, len: usize) {
+        self.advised.lock().unwrap().push((region, offset, len));
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+        buf.fill(0);
+        Ok(())
+    }
+
+    fn monotonic_nanos(&self) -> u64 {
+        0
+    }
+
+    fn boottime_nanos(&self) -> u64 {
+        0
+    }
+
+    fn realtime_nanos(&self) -> u64 {
+        0
+    }
+
+    fn write_console(&self, _: &[u8]) {}
+}
+
+#[test]
+fn selective_hugepage_opt_in_skips_sparse_and_advises_aligned_dense_slices() {
+    let host = HugepageRecordingHost::new(HUGEPAGE_BYTES);
+    with_scoped_host(host, || {
+        let pool = ExtentPool::with_slab_pages_range(HUGEPAGE_PAGES, HUGEPAGE_PAGES * 4);
+
+        // Sparse `alloc_extent` MUST NEVER invoke `advise_hugepage`, even at >= 2 MiB.
+        let sparse_small = pool.alloc_extent(1).unwrap();
+        let sparse_2m = pool.alloc_extent(HUGEPAGE_PAGES).unwrap();
+        assert!(host.take_advised().is_empty());
+
+        // `alloc_dense_extent` below 2 MiB MUST NOT invoke `advise_hugepage`.
+        let dense_small = pool.alloc_dense_extent(HUGEPAGE_PAGES - 1).unwrap();
+        assert!(host.take_advised().is_empty());
+
+        // `alloc_dense_extent` at 2 MiB on a 2 MiB-aligned host region advises `[0, 2 MiB)`.
+        let dense_2m = pool.alloc_dense_extent(HUGEPAGE_PAGES).unwrap();
+        let calls = host.take_advised();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, 0);
+        assert_eq!(calls[0].2, HUGEPAGE_BYTES);
+
+        // Unaligned interior subrange of a 6 MiB dense extent advises only the aligned 2 MiB core.
+        let dense_6m = pool.alloc_dense_extent(HUGEPAGE_PAGES * 3).unwrap();
+        let _ = host.take_advised();
+        let interior = dense_6m.subrange(1, HUGEPAGE_PAGES * 3 - 2).unwrap();
+        assert!(pool.advise_hugepage_slice(interior));
+        let sub_calls = host.take_advised();
+        assert_eq!(sub_calls.len(), 1);
+        assert_eq!(sub_calls[0].1, HUGEPAGE_BYTES);
+        assert_eq!(sub_calls[0].2, HUGEPAGE_BYTES);
+
+        // Out-of-bounds or released slices MUST NOT advise neighboring slab pages.
+        let oob = ExtentSlice::new(dense_2m.extent, 0, HUGEPAGE_PAGES * 2);
+        assert!(!pool.advise_hugepage_slice(oob));
+        assert!(host.take_advised().is_empty());
+
+        for sl in [sparse_small, sparse_2m, dense_small, dense_2m, dense_6m] {
+            pool.release_range(sl).unwrap();
+        }
+        assert!(!pool.advise_hugepage_slice(dense_2m));
+        assert!(host.take_advised().is_empty());
+        assert_eq!(pool.live_frames(), 0);
+    });
+}
+
+#[test]
+fn advise_hugepage_slice_is_noop_when_host_region_base_is_not_2m_aligned() {
+    let host = HugepageRecordingHost::new(PAGE_SIZE);
+    with_scoped_host(host, || {
+        let pool = ExtentPool::new();
+        let dense = pool.alloc_dense_extent(HUGEPAGE_PAGES * 2).unwrap();
+        assert!(host.take_advised().is_empty());
+        assert!(!pool.advise_hugepage_slice(dense));
+        assert!(host.take_advised().is_empty());
+        pool.release_range(dense).unwrap();
+    });
+}

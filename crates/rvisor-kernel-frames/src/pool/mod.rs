@@ -12,11 +12,11 @@ use std::sync::{Mutex, RwLock};
 
 use rvisor_kernel_core::{ExtentRun, RegionId, host, try_host};
 
-use crate::PAGE_SIZE;
 use crate::dirty::DirtyPageSet;
 use crate::error::FrameError;
 use crate::raw_mem::raw_zero_guest;
 use crate::refcount::{DecOutcome, PageRange, RangeRefCounts};
+use crate::{HUGEPAGE_BYTES, HUGEPAGE_PAGES, PAGE_SIZE};
 
 use state::{BackingRegion, ExtentEntry, PoolState, checked_page_bytes, validate_host_region};
 
@@ -323,6 +323,77 @@ impl ExtentPool {
         state.live_frames += page_count as usize;
         state.host_allocs += 1;
         Ok(ExtentSlice::new(extent, 0, page_count))
+    }
+
+    /// Allocates a zero-initialized anonymous extent intended for large, dense data
+    /// (for example bulk-restored snapshot/GPU checkpoint backing).
+    ///
+    /// Identical to [`Self::alloc_extent`] for allocations smaller than [`HUGEPAGE_PAGES`]
+    /// (2 MiB), preserving baseline sparse RSS and 4 KiB dirty-page granularity. For
+    /// allocations of at least 2 MiB, issues a best-effort [`Self::advise_hugepage_slice`]
+    /// hint on the maximal 2 MiB-aligned interior subrange.
+    pub fn alloc_dense_extent(&self, page_count: u32) -> Result<ExtentSlice, FrameError> {
+        let slice = self.alloc_extent(page_count)?;
+        if page_count >= HUGEPAGE_PAGES {
+            let _ = self.advise_hugepage_slice(slice);
+        }
+        Ok(slice)
+    }
+
+    /// Best-effort `MADV_HUGEPAGE` opt-in for the maximal 2 MiB-aligned interior subrange
+    /// of `slice`.
+    ///
+    /// Returns `true` if a 2 MiB-aligned range (both host VA `base + offset` and backing
+    /// `offset` aligned to [`HUGEPAGE_BYTES`], length `>= HUGEPAGE_BYTES`) was passed to
+    /// [`rvisor_kernel_core::Host::advise_hugepage`]. Always returns `false` without
+    /// calling into `Host` for slices smaller than [`HUGEPAGE_PAGES`] or unaligned regions.
+    pub fn advise_hugepage_slice(&self, slice: ExtentSlice) -> bool {
+        if slice.page_count < HUGEPAGE_PAGES {
+            return false;
+        }
+        let target = {
+            let state = self.state.read().expect("ExtentPool lock poisoned");
+            let Some(entry) = state.extents.get(&slice.extent) else {
+                return false;
+            };
+            if !entry
+                .refs
+                .is_range_resident(slice.start_page, slice.page_count)
+            {
+                return false;
+            }
+            let Some(region) = state.regions.get(&entry.region_id) else {
+                return false;
+            };
+            if !region.host_region.base.is_multiple_of(HUGEPAGE_BYTES) {
+                return false;
+            }
+            let Some(abs_start_page) = entry.region_base_page.checked_add(slice.start_page) else {
+                return false;
+            };
+            let Some(abs_end_page) = abs_start_page.checked_add(slice.page_count) else {
+                return false;
+            };
+            let Some(byte_start) = (abs_start_page as usize).checked_mul(PAGE_SIZE) else {
+                return false;
+            };
+            let Some(byte_end) = (abs_end_page as usize).checked_mul(PAGE_SIZE) else {
+                return false;
+            };
+            if byte_end > region.host_region.len {
+                return false;
+            }
+            let Some(aligned_start) = byte_start.checked_next_multiple_of(HUGEPAGE_BYTES) else {
+                return false;
+            };
+            let aligned_end = byte_end & !(HUGEPAGE_BYTES - 1);
+            if aligned_end <= aligned_start {
+                return false;
+            }
+            (entry.region_id, aligned_start, aligned_end - aligned_start)
+        };
+        host().advise_hugepage(target.0, target.1, target.2);
+        true
     }
 
     /// Maps `page_count` 4 KiB pages privately (copy-on-write) from read-only

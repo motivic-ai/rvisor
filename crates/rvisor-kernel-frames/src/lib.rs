@@ -34,6 +34,12 @@ pub const PAGE_SIZE: usize = 4096;
 /// Log2 of [`PAGE_SIZE`] (`1 << 12 == 4096`).
 pub const PAGE_SHIFT: u32 = 12;
 
+/// Transparent hugepage granularity in bytes (2 MiB) used by selective dense-slab opt-in.
+pub const HUGEPAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Number of 4 KiB guest pages in one 2 MiB hugepage (`512`).
+pub const HUGEPAGE_PAGES: u32 = (HUGEPAGE_BYTES / PAGE_SIZE) as u32;
+
 pub use dirty::{DirtyPage, DirtyPageSet};
 pub use error::{FrameError, GuestAccessError};
 pub use pool::{ExtentId, ExtentPool, ExtentSlice, PoolStats};

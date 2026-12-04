@@ -247,6 +247,67 @@ impl<P: Platform> MmManager<P> {
             }
             return Ok(());
         }
+        if op == Madvise::Hugepage {
+            let (covered, anon_ranges) = {
+                let idx = slot
+                    .vma_index
+                    .try_read()
+                    .expect("mapping_lock guarantees exclusivity");
+                let vmas = &idx.entries()[idx.overlapping_range(start, end)];
+                let covered: u64 = vmas
+                    .iter()
+                    .map(|v| v.end.min(end) - v.start.max(start))
+                    .sum();
+                let anon_ranges: Vec<(u64, u64)> = vmas
+                    .iter()
+                    .filter(|v| matches!(v.kind, MappingKind::Anonymous | MappingKind::Brk))
+                    .map(|v| (v.start.max(start), v.end.min(end)))
+                    .filter(|&(s, e)| {
+                        e.saturating_sub(s) >= rvisor_kernel_frames::HUGEPAGE_BYTES as u64
+                    })
+                    .collect();
+                (covered, anon_ranges)
+            };
+            let mut slices_to_advise: Vec<ExtentSlice> = Vec::new();
+            if !anon_ranges.is_empty() {
+                let _active_r = self
+                    .active_lock
+                    .read(&self.as_table, as_handle)
+                    .ok_or(MmError::InvalidAddressSpace)?;
+                drop(map_w);
+                let active = slot
+                    .active
+                    .try_read()
+                    .expect("active_lock protects active runs");
+                for &(s, e) in &anon_ranges {
+                    let r = active.overlapping_range(s, e);
+                    for &run in &active.runs()[r] {
+                        let ov_start = run.start_va.max(s);
+                        let ov_end = run.end_va().min(e);
+                        if ov_end <= ov_start {
+                            continue;
+                        }
+                        let cnt = ((ov_end - ov_start) / PAGE_SIZE_U64) as u32;
+                        if cnt < rvisor_kernel_frames::HUGEPAGE_PAGES {
+                            continue;
+                        }
+                        let rel = ((ov_start - run.start_va) / PAGE_SIZE_U64) as u32;
+                        if let Ok(sub) = run.slice.subrange(rel, cnt) {
+                            slices_to_advise.push(sub);
+                        }
+                    }
+                }
+            } else {
+                drop(map_w);
+            }
+            for slice in slices_to_advise {
+                let _ = self.pool.advise_hugepage_slice(slice);
+            }
+            if covered < end - start {
+                return Err(MmError::NotMapped);
+            }
+            return Ok(());
+        }
         let (covered, discard) = {
             let idx = slot
                 .vma_index
