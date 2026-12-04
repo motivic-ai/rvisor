@@ -1,31 +1,30 @@
-# `rvisor-kernel-arch` — Package A1
+# `rvisor-kernel-arch`
 
-## Goal
+Swath: `platform` (shared contract crate; see root `AGENTS.md`).
 
-Complete the arm64 (`aarch64`) Linux architecture implementation in `rvisor-kernel-arch`, building on the step-0 register, FP state, syscall-number, and Rule H2 layout contracts:
+## Scope
 
-- **Signal frames:** Build and parse Linux arm64 `rt_sigframe` (`siginfo_t` + `ucontext_t` + `sigcontext` + `fpsimd_context` + end-marker record) preserving general registers, `sp`, `pc`, `pstate`, `tpidr_el0`, signal mask, altstack, and full NEON/FP state (`FpState`). Validate/sanitize `pstate` on `sigreturn` so userspace cannot forge privileged modes or interrupt masks.
-- **Signal-return trampoline bytes:** Provide the arm64 machine-code bytes (`mov x8, #139; svc #0`) mapped into the fixed Rule H2 trampoline page (`ARM64_LAYOUT.sigreturn_trampoline_page`) for handlers installed without `SA_RESTORER`.
-- **ELF64 and auxv helpers:** Provide arm64 ELF64 header/program-header validation constants and auxiliary vector (`auxv`) initial-stack builder helpers (16-byte aligned stack layout with `argc`, `argv`, `envp`, `auxv`, and `AT_RANDOM` bytes).
+Architecture-specific Linux ABI definitions and pure-Rust helpers for both `arm64` (`aarch64`) and `x86_64`:
 
-Keep the crate `#![forbid(unsafe_code)]`, architecture-agnostic to compile on macOS arm64, Linux arm64, and Linux x86-64, and shaped so an `x86_64` module can later implement `Arch` cleanly.
+- **Register sets, FP/vector state, CPU features, and syscalls (`src/arm64.rs`, `src/x86_64.rs`):** `Arch` trait implementations (`Arm64`, `X86_64`), general-purpose register structs, NEON/FP and XSAVE/FXSAVE state layouts, guest CPU feature masks, and Linux syscall number tables.
+- **Rule H2 address-space layouts (`src/layout.rs`):** Fixed `ARM64_LAYOUT` and `X86_64_LAYOUT` defining `user_mappable`, `low_reserved`, `vdso_reserved` (including the fixed `sigreturn_trampoline_page` / `sigreturn_trampoline_addr`), and `stub_reserved`. Every platform backend enforces these exact boundaries.
+- **Signal frames and trampolines (`src/arm64/`, `src/x86_64.rs`):** Builders and parsers for Linux `rt_sigframe` (`siginfo_t` + `ucontext_t` + FP/SIMD context) that validate and sanitize `pstate` / `rflags` on `rt_sigreturn`, plus the fixed signal-return trampoline machine-code bytes for handlers installed without `SA_RESTORER`.
+- **ELF64 and initial stack (`src/stack.rs`):** ELF64 header/program-header parsing and validation, plus the 16-byte-aligned initial stack and auxiliary vector (`auxv`, including `AT_RANDOM`) builder.
 
-## Needs Merged First
+This crate carries `#![forbid(unsafe_code)]` and compiles across macOS arm64, Linux arm64, and Linux x86-64.
 
-- Step 0 only (ready in Wave 1).
-
-## Acceptance Command
+## Test Commands
 
 ```sh
-cargo xtask test rvisor-kernel-arch acceptance_a1
+cargo xtask test rvisor-kernel-arch
 ```
 
-Fill in every test body in `tests/acceptance_a1.rs` against your API, do not drop or weaken any required behaviour, remove `#[ignore]` once passing, and run `cargo xtask check`.
+Tests cover `tests/arch_contracts.rs`, `tests/acceptance_a1.rs` (arm64), and `tests/acceptance_x86_64.rs` (x86-64).
 
 ## Known Hazards
 
-- **arm64 has no x86 legacy syscalls:** Do not add or assume `arch_prctl`, `dup2`, `open`, `pipe`, or `fork`; arm64 uses `TPIDR_EL0`, `dup3`, `openat`, `pipe2`, and `clone`.
-- **16-byte stack and `sigcontext` alignment:** Linux arm64 requires `sp` and `mcontext`/`__reserved` (`fpsimd_context`) to be 16-byte aligned; misaligned frames break glibc and musl signal handlers.
-- **`fpsimd_context` magic and terminator:** An arm64 signal frame's `__reserved` area is a sequence of `_aarch64_ctx` records (`FPSIMD_MAGIC = 0x46508001`, size 528) terminated by a zero `(0, 0)` record; omitting either breaks `rt_sigreturn` parsers and debuggers.
-- **`PSTATE` validation on `rt_sigreturn`:** Guest code controls its stack and can edit `ucontext.uc_mcontext.pstate` before calling `rt_sigreturn`; failing to reject or strip non-EL0t mode bits, DAIF interrupt mask bits, or RES0 bits allows privilege or state corruption.
-- **Fixed trampoline address (Rule H2):** Signal frames record the return address (`x30`), so the trampoline must sit at `ARM64_LAYOUT.sigreturn_trampoline_addr` on every platform and across restores/upgrades.
+- **arm64 has no x86 legacy syscalls:** Do not assume `arch_prctl`, `dup2`, `open`, `pipe`, or `fork` on arm64; arm64 uses `TPIDR_EL0`, `dup3`, `openat`, `pipe2`, and `clone`.
+- **16-byte stack and `sigcontext` alignment:** Both arm64 and x86-64 require 16-byte ABI stack alignment; Linux arm64 also requires `mcontext`/`__reserved` (`fpsimd_context`) to be 16-byte aligned, and x86-64 signal delivery must skip the 128-byte SysV red zone below `rsp`.
+- **`fpsimd_context` magic and terminator (arm64):** An arm64 signal frame's `__reserved` area is a sequence of `_aarch64_ctx` records (`FPSIMD_MAGIC = 0x46508001`, size 528) terminated by a zero `(0, 0)` record; omitting either breaks `rt_sigreturn` parsers and debuggers.
+- **`PSTATE` / `RFLAGS` validation on `rt_sigreturn`:** Guest code controls its stack and can edit saved flags before calling `rt_sigreturn`; failing to reject or strip privileged/system bits allows privilege or state corruption.
+- **Fixed trampoline address (Rule H2):** Signal frames record the return address (`x30` on arm64, return slot on x86-64), so the trampoline must sit at the layout's fixed `sigreturn_trampoline_addr` on every platform and across restores, clones, moves, and upgrades.

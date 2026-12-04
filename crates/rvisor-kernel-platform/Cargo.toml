@@ -98,3 +98,7 @@ harness = false
 [[bench]]
 name = "mm_range_piece"
 harness = false
+
+[[bench]]
+name = "vdso_x86_64"
+harness = false

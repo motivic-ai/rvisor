@@ -1,13 +1,13 @@
-# `rvisor-vivid` — Package V0
+# `rvisor-vivid`
 
 Swath: platform. The x86-64 machine is the platform-x86 lead's; the arm64 machine is the platform-arm64 lead's. Design: `docs/designs/vivid-machine.md`; where this brief and that document differ on the platform interface, the document and the code in `rvisor-kernel-platform/src/kvm/` are right.
 
-## Goal
+## Scope
 
-Vivid is a second job runtime beside the warden. The warden is a userspace Linux kernel for one process tree. Vivid is a virtual machine monitor: the guest brings its own kernel and this crate is the machine around it. V0 is the first machine, a Linux guest on x86-64 KVM that reaches an `exec` through the guest agent and survives snapshot and restore:
+Vivid is a second job runtime beside the warden (`JobRuntime::Vivid`). The warden is a userspace Linux kernel for one process tree. Vivid is a virtual machine monitor: the guest brings its own kernel and this crate is the machine around it, supporting Linux guests on x86-64 and arm64 KVM with `exec` through the guest agent, snapshot and restore (including lazy/partial RAM and mapped-memory restore), and `rvisor-vivid-monitor`:
 
 - **Machine loop:** one thread per vCPU on `VcpuFd::run`, exits dispatched to devices, pause and resume, power-off and reset.
-- **virtio over MMIO:** the transport, split virtqueues, and three devices: the console (`hvc0`), an optional root block device (`/dev/vda`), and an optional second console that is the guest agent's byte channel (`/dev/hvc1`, `MachineConfig::agent_channel`; the embedder's end is a `UnixStream` taken once with `take_agent_channel`, lossless in both directions with backpressure).
+- **virtio over MMIO:** the transport, split virtqueues, and devices: the console (`hvc0`), an optional root block device (`/dev/vda`), an optional second console that is the guest agent's byte channel (`/dev/hvc1`, `MachineConfig::agent_channel`; the embedder's end is a `UnixStream` taken once with `take_agent_channel`, lossless in both directions with backpressure), optional extra block devices, optional `virtio-pmem` mapped files, and optional `virtio-net` (`src/net.rs`, `tests/virtio_net.rs`).
   The device order is fixed, console, then root disk, then agent channel, because it decides which console a Linux guest calls `hvc1`.
   Further block devices (`MachineConfig::extra`, `ExtraDevices::disks`) come after those three in the order given, so with a root disk a guest names them `vdb`, `vdc` and so on; the saved configuration lists them and a restore takes the same list.
   Files mapped into the guest (`ExtraDevices::mapped`) come after the extra disks, one virtio-pmem device each: the file is mapped privately at a guest physical address above RAM and the guest sees `/dev/pmem0`, `/dev/pmem1` and so on, which a filesystem mounted with `dax` maps into processes without a copy.
@@ -47,7 +47,7 @@ Vivid is a second job runtime beside the warden. The warden is a userspace Linux
   The supported arm64 memory restore is therefore between hosts whose cores are all of one kind and whose machine views match. For a pool with mixed or unidentified cores, an operator or placement code must not take equal view digests alone as showing that a memory restore or a migration is safe, and that includes moving a vCPU between unlike cores of one host; cold starts are not affected (#2341).
   Restore compares this view and validates the ISA state before loading, mapping or preparing guest RAM.
 
-Not in V0: PCI, ACPI, firmware, Windows, virtio-net (the network swath adds it on this transport), device passthrough, memory ballooning, and the `JobRuntime` byte, which is proposed only after the V0 proof is on `main`.
+Not in Vivid: PCI, firmware, Windows, device passthrough, and memory ballooning.
 
 ## The boundary
 
@@ -56,14 +56,9 @@ Not in V0: PCI, ACPI, firmware, Windows, virtio-net (the network swath adds it o
 - Everything read from the guest is hostile input: register writes, queue addresses, descriptor chains, request headers. Validate before use, bound every loop by the queue size, and return an error. A guest must not be able to make the monitor panic.
 - Guest RAM is read and written only through `GuestRam`, by copy. Copy a descriptor or a header out once and use the copy; the guest can change the original between two reads.
 
-## Needs Merged First
+## Testing & Monitor
 
-- The KVM machine interface in `rvisor-kernel-platform` (`MachineArch::build`, exits, `irqfd`, `ioeventfd`, `GuestRam`), then `save` and `restore`.
-- For the boot tests, `cargo xtask fixtures --vivid`, which lands with the first of them.
-
-The transport, queue, console and block behaviours need neither KVM nor a guest kernel: test them against a `GuestRam` and a driver written in the test.
-
-## Acceptance Command
+The transport, queue, console, block, and net unit/integration behaviours need neither KVM nor a guest kernel and run against a `GuestRam` and test drivers. Full tests:
 
 ```sh
 cargo xtask test rvisor-vivid acceptance_v0
@@ -75,7 +70,7 @@ The word `agent=1` means the binary accepts `--agent` with either disk layout. I
 
 Once Ready the monitor serves one exec at a time in arrival order and returns the guest's result to the connection that asked, under its correlation id. The host deadline starts at control-server admission (`ControlCommand::Exec::admitted_at`). It includes time in both the control server queue (bounded by `WardenControlConfig::max_pending_commands`, default 256, refusing further Exec and Snapshot requests with `COMMAND_QUEUE_FULL`, `-7`) and the monitor's queue, and allows one second beyond the request's timeout for guest cleanup and the result to cross the console. An exec whose deadline passes in the queue never starts. A late reply cannot answer a later exec. Once the machine has started the supervisor writes no answer to an Exec or a Snapshot itself: a thread for each client with answers pending writes them in order, so a client that stops reading delays neither the lease fence, Terminate, the deadlines nor another client's answers, and loses its own when the control server's write timeout closes it. The monitor binds the control server with `send_buffer_size: Some(106_496)` (212,992 bytes effective on Linux after kernel doubling), so per-client socket buffering stays bounded independently of the host's `net.core.wmem_default`. An answer whose thread cannot be started is lost. When the machine ends the monitor calls `close_admission` so further Exec and Snapshot requests receive `INVALID_STATE` from the control server, fails every exec it holds, drains every already-admitted command to empty, waits up to 100 ms for pending answers to be written, and then sends `Exited`. These are attempts: a client that is not reading may get part of a frame and then the end of the stream. Without the flag the monitor reports Ready at machine start and refuses Exec. Snapshot is still refused and Terminate stops immediately. Before Ready the shared control server rejects Exec with its invalid-state error.
 
-The acceptance names include what a hostile guest may try: malformed and concurrently rewritten queues, a driver that ignores the transport's state machine, unbounded output, corrupt saved state, a fatal exit. Fill in every test body in `tests/acceptance_v0.rs` against your API, do not drop or weaken any required behaviour, remove `#[ignore]` once passing, and run `cargo xtask check`. Tests that need `/dev/kvm` or the guest fixture print the reason and return when it is absent; they never fail for a missing host feature and never pass silently on a host that has it.
+The acceptance tests cover what a hostile guest may try: malformed and concurrently rewritten queues, a driver that ignores the transport's state machine, unbounded output, corrupt saved state, and fatal exits. Tests that need `/dev/kvm` or the guest fixture print the reason and return when it is absent; they never fail for a missing host feature and never pass silently on a host that has it.
 
 The guest agent (`rvisor-vivid-agent`, in `rvisor-guest`) goes into the fixture with `cargo xtask fixtures --vivid --arch <x86_64|arm64> --vivid-agent built`, which builds it static for the guest's architecture. The fixture's init serves it on the device the kernel command line names (`rvisor.agent=/dev/hvc1`) and starts the console shell when the word is absent, so one image serves the tests that drive a shell and `tests/guest_agent.rs`, which drives the agent through the agent channel of a booted guest (`cargo test -p rvisor-vivid --test guest_agent -- --nocapture`; at the default location it skips, saying so, on a fixture built without the agent; a fixture named with `RVISOR_VIVID_FIXTURE` must have it).
 
@@ -93,7 +88,7 @@ The guest agent's tests run in that guest too: select `--test guest_agent`, buil
 
 ## Measurement
 
-The isolated comparison is Firecracker on the same host with the same kernel, root filesystem and workload, from a committed bench in this crate that takes the Firecracker binary as an argument and records its release: boot to first exec, exec latency, restore to useful work, host RAM per VM, virtio throughput. Results go in this crate's `BENCHMARKS.md` under the root rules. The end-to-end comparison through the SDK is devex's and lives in `rvisor-bench`.
+The isolated comparison is Firecracker on the same host with the same kernel, root filesystem and workload, from `benches/firecracker_compare.rs` (which takes the Firecracker binary as an argument and records its release): boot to first exec, exec latency, restore to useful work, host RAM per VM, virtio throughput. Other committed benches in `benches/` are `console_probe`, `restore_ram`, `restore_partial`, `mapped_cold`, `mapped_ahead`, and `root_layouts`. Results go in this crate's `BENCHMARKS.md` under the root rules. The end-to-end comparison through the SDK is devex's and lives in `rvisor-bench`.
 
 ## Known Hazards
 
@@ -101,7 +96,7 @@ The isolated comparison is Firecracker on the same host with the same kernel, ro
 - **`restore` runs once, on a freshly built machine** whose vCPUs have never entered the guest, built from the configuration stored beside the saved state.
 - **A device thread and a vCPU thread can touch the same queue.** Pause stops device threads at a queue boundary before state is saved.
 - **KVM records only guest writes as dirty.** What a device writes into guest RAM is not in KVM's dirty log; an incremental snapshot needs both.
-- **A Linux guest without ACPI never powers off on x86-64**: it halts with interrupts off and stays in the guest. Boot with `reboot=k` so that a reboot is a reset the monitor sees. How the guest asks for power-off there is an open question in the design document.
+- **x86-64 guest power-off uses minimal ACPI S5 (`src/x86_64/boot.rs`).** Linux guests with ACPI enabled power off cleanly via PM1a_CNT S5 (`MachineExit::PowerOff`). A guest booted without ACPI still halts with interrupts off and stays in the guest; boot with `reboot=k` so that a reboot is a reset (`MachineExit::Reset`) the monitor sees.
 - **arm64 boots a flat `Image` and a device tree (`src/arm64/`).** An arm64 `vmlinux` has virtual load addresses, so `load_elf_kernel` cannot place it; `arm64::load_image_kernel` takes the uncompressed `Image` (not `Image.gz`). Every device interrupt in the device tree is edge-triggered, because `Vm::irqfd` without a resample descriptor loses a level-triggered one (see the platform crate's `AGENTS.md`). The cpu nodes carry the MPIDR values KVM assigned (`Arm64::mpidr`), not the vCPU indices.
 - **The 8250 is polled and transmit-only, and its interrupt is never raised.** The kernel's own messages and `earlycon` work on it (the driver polls for those). It is not a console for user space: nothing can be read from it, and a write the driver hands to its interrupt path may never drain. The guest's console is `hvc0`; `console=ttyS0 console=hvc0` adds the kernel log on the 8250 and leaves `/dev/console` on `hvc0`.
 - **arm64 has no fatal exit a guest can reach.** There is no triple fault; a guest faulting without vectors loops inside KVM. PSCI `SYSTEM_OFF` ends the machine with `MachineExit::PowerOff` and `SYSTEM_RESET` with `MachineExit::Reset`; the mapping of every other exit to an error is unit-tested in `src/arm64/machine.rs`, not driven from a guest.
