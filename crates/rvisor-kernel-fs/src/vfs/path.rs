@@ -8,7 +8,10 @@ use crate::fs::CreateInodeSpec;
 use crate::mount::{PathHandle, PinnedPath};
 use crate::ops::FileKind;
 use crate::perm::{DacCred, MAY_EXEC, MAY_WRITE};
-use crate::walk::{LookupFlags, lookup_parent, lookup_parent_with_flags, lookup_path};
+use crate::walk::{
+    LookupFlags, lookup_parent, lookup_parent_with_cred, lookup_path, lookup_path_with_cred,
+};
+use crate::watch::{FsWatchEventKind, join_watch_path};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{FsContext, Mount};
 use rvisor_kernel_table::{Handle, RegisteredThread};
@@ -37,6 +40,34 @@ impl Vfs {
             cwd.as_handle(),
             path,
             flags,
+            Some(&self.walk_stats),
+        );
+        self.mounts.unpin_path(thread, root);
+        self.mounts.unpin_path(thread, cwd);
+        res
+    }
+
+    /// Resolve `path` relative to `fs_ctx` enforcing intermediate directory search
+    /// permissions for `cred` when [`LookupFlags::CHECK_DAC_SEARCH`] is set.
+    pub fn lookup_path_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        flags: LookupFlags,
+        cred: DacCred,
+    ) -> Result<PinnedPath, Errno> {
+        let (root, cwd) = self
+            .fs_contexts
+            .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
+        let res = lookup_path_with_cred(
+            &self.mounts,
+            thread,
+            root.as_handle(),
+            cwd.as_handle(),
+            path,
+            flags,
+            cred,
             Some(&self.walk_stats),
         );
         self.mounts.unpin_path(thread, root);
@@ -96,13 +127,14 @@ impl Vfs {
         let (root, cwd) = self
             .fs_contexts
             .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
-        let rp = lookup_parent_with_flags(
+        let rp = lookup_parent_with_cred(
             &self.mounts,
             thread,
             root.as_handle(),
             cwd.as_handle(),
             path,
             cred.lookup_flags(),
+            cred,
             Some(&self.walk_stats),
         );
         self.mounts.unpin_path(thread, root);
@@ -129,6 +161,16 @@ impl Vfs {
             let _ = fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, false)?;
             Ok(())
         })();
+        if res.is_ok() {
+            self.emit_watch_parent_child(
+                thread,
+                rp.parent.mount,
+                rp.parent.dentry,
+                &rp.name,
+                FsWatchEventKind::Created,
+                true,
+            );
+        }
         self.unpin_path(thread, rp.parent);
         res
     }
@@ -152,13 +194,14 @@ impl Vfs {
         let (root, cwd) = self
             .fs_contexts
             .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
-        let rp = lookup_parent_with_flags(
+        let rp = lookup_parent_with_cred(
             &self.mounts,
             thread,
             root.as_handle(),
             cwd.as_handle(),
             path,
             cred.lookup_flags(),
+            cred,
             Some(&self.walk_stats),
         );
         self.mounts.unpin_path(thread, root);
@@ -185,6 +228,16 @@ impl Vfs {
             }
             fs.rmdir(thread, rp.parent.dentry, &rp.name)
         })();
+        if res.is_ok() {
+            self.emit_watch_parent_child(
+                thread,
+                rp.parent.mount,
+                rp.parent.dentry,
+                &rp.name,
+                FsWatchEventKind::Deleted,
+                true,
+            );
+        }
         self.unpin_path(thread, rp.parent);
         res
     }
@@ -208,13 +261,14 @@ impl Vfs {
         let (root, cwd) = self
             .fs_contexts
             .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
-        let rp = lookup_parent_with_flags(
+        let rp = lookup_parent_with_cred(
             &self.mounts,
             thread,
             root.as_handle(),
             cwd.as_handle(),
             path,
             cred.lookup_flags(),
+            cred,
             Some(&self.walk_stats),
         );
         self.mounts.unpin_path(thread, root);
@@ -256,6 +310,16 @@ impl Vfs {
             }
             fs.unlink(thread, rp.parent.dentry, &rp.name)
         })();
+        if res.is_ok() {
+            self.emit_watch_parent_child(
+                thread,
+                rp.parent.mount,
+                rp.parent.dentry,
+                &rp.name,
+                FsWatchEventKind::Deleted,
+                false,
+            );
+        }
         self.unpin_path(thread, rp.parent);
         res
     }
@@ -358,6 +422,16 @@ impl Vfs {
             fs.create_entry(thread, parent, &rp.name, &spec, false)
                 .map(|_| ())
         })();
+        if res.is_ok() {
+            self.emit_watch_parent_child(
+                thread,
+                rp.parent.mount,
+                rp.parent.dentry,
+                &rp.name,
+                FsWatchEventKind::Created,
+                false,
+            );
+        }
         self.unpin_path(thread, rp.parent);
         res
     }
@@ -413,6 +487,16 @@ impl Vfs {
             let _ = fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, false)?;
             Ok(())
         })();
+        if res.is_ok() {
+            self.emit_watch_parent_child(
+                thread,
+                rp.parent.mount,
+                rp.parent.dentry,
+                &rp.name,
+                FsWatchEventKind::Created,
+                false,
+            );
+        }
         self.unpin_path(thread, rp.parent);
         res
     }
@@ -423,7 +507,18 @@ impl Vfs {
         fs_ctx: Handle<FsContext>,
         path: &[u8],
     ) -> Result<Vec<u8>, Errno> {
-        let pinned = self.lookup_path(thread, fs_ctx, path, LookupFlags::EMPTY)?;
+        self.readlink_with_cred(thread, fs_ctx, path, DacCred::ROOT)
+    }
+
+    /// `readlink(2)` enforcing DAC directory search permissions for `cred`.
+    pub fn readlink_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        cred: DacCred,
+    ) -> Result<Vec<u8>, Errno> {
+        let pinned = self.lookup_path_with_cred(thread, fs_ctx, path, cred.lookup_flags(), cred)?;
         let res = (|| {
             let fs = self
                 .mounts
@@ -519,6 +614,16 @@ impl Vfs {
             let _ = fs.link_inode(thread, rp.parent.dentry, &rp.name, target.inode, false)?;
             Ok(())
         })();
+        if res.is_ok() {
+            self.emit_watch_parent_child(
+                thread,
+                rp.parent.mount,
+                rp.parent.dentry,
+                &rp.name,
+                FsWatchEventKind::Created,
+                false,
+            );
+        }
         self.unpin_path(thread, rp.parent);
         self.unpin_path(thread, target);
         res
@@ -577,23 +682,25 @@ impl Vfs {
             .fs_contexts
             .pin_root_and_cwd(thread, &self.mounts, fs_ctx)?;
         let extra = cred.lookup_flags();
-        let old_rp = lookup_parent_with_flags(
+        let old_rp = lookup_parent_with_cred(
             &self.mounts,
             thread,
             root.as_handle(),
             old_dir.unwrap_or(cwd.as_handle()),
             oldpath,
             extra,
+            cred,
             Some(&self.walk_stats),
         );
         let new_rp = match &old_rp {
-            Ok(_) => lookup_parent_with_flags(
+            Ok(_) => lookup_parent_with_cred(
                 &self.mounts,
                 thread,
                 root.as_handle(),
                 new_dir.unwrap_or(cwd.as_handle()),
                 newpath,
                 extra,
+                cred,
                 Some(&self.walk_stats),
             ),
             Err(e) => Err(*e),
@@ -614,6 +721,8 @@ impl Vfs {
             }
         };
 
+        let mut did_rename = false;
+        let mut renamed_is_dir = false;
         let res = (|| {
             // Linux `do_renameat2`: `.` and `..` final components fail before mount
             // writability / `EXDEV` checks (`EEXIST` for `newpath` with `RENAME_NOREPLACE`,
@@ -690,8 +799,33 @@ impl Vfs {
                 flags,
                 old_rp.trailing_slash,
                 new_rp.trailing_slash,
-            )
+            )?;
+            did_rename = true;
+            if self.watches.has_watchers() {
+                renamed_is_dir =
+                    child_mode(thread, &fs, new_rp.parent.dentry, &new_rp.name).is_ok_and(is_dir);
+            }
+            Ok(())
         })();
+        if res.is_ok()
+            && did_rename
+            && self.watches.has_watchers()
+            && let (Some(old_parent), Some(new_parent)) = (
+                self.mounts
+                    .resolve_dentry_path(thread, old_rp.parent.mount, old_rp.parent.dentry),
+                self.mounts
+                    .resolve_dentry_path(thread, new_rp.parent.mount, new_rp.parent.dentry),
+            )
+        {
+            let src_path = join_watch_path(&old_parent, &old_rp.name);
+            let dst_path = join_watch_path(&new_parent, &new_rp.name);
+            self.watches.emit(
+                FsWatchEventKind::Renamed,
+                dst_path,
+                Some(src_path),
+                renamed_is_dir,
+            );
+        }
         self.unpin_path(thread, new_rp.parent);
         self.unpin_path(thread, old_rp.parent);
         res
@@ -703,7 +837,23 @@ impl Vfs {
         fs_ctx: Handle<FsContext>,
         path: &[u8],
     ) -> Result<Stat, Errno> {
-        self.stat_with_flags(thread, fs_ctx, path, LookupFlags::FOLLOW_LAST_SYMLINK)
+        self.stat_with_cred(thread, fs_ctx, path, DacCred::ROOT)
+    }
+
+    pub fn stat_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        cred: DacCred,
+    ) -> Result<Stat, Errno> {
+        self.stat_with_flags_cred(
+            thread,
+            fs_ctx,
+            path,
+            LookupFlags::FOLLOW_LAST_SYMLINK | cred.lookup_flags(),
+            cred,
+        )
     }
 
     pub fn lstat(
@@ -712,17 +862,28 @@ impl Vfs {
         fs_ctx: Handle<FsContext>,
         path: &[u8],
     ) -> Result<Stat, Errno> {
-        self.stat_with_flags(thread, fs_ctx, path, LookupFlags::EMPTY)
+        self.lstat_with_cred(thread, fs_ctx, path, DacCred::ROOT)
     }
 
-    fn stat_with_flags(
+    pub fn lstat_with_cred(
+        &self,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        cred: DacCred,
+    ) -> Result<Stat, Errno> {
+        self.stat_with_flags_cred(thread, fs_ctx, path, cred.lookup_flags(), cred)
+    }
+
+    fn stat_with_flags_cred(
         &self,
         thread: &RegisteredThread,
         fs_ctx: Handle<FsContext>,
         path: &[u8],
         flags: LookupFlags,
+        cred: DacCred,
     ) -> Result<Stat, Errno> {
-        let pinned = self.lookup_path(thread, fs_ctx, path, flags)?;
+        let pinned = self.lookup_path_with_cred(thread, fs_ctx, path, flags, cred)?;
         let res = self
             .mounts
             .get_fs_for_thread(thread, pinned.mount)
@@ -757,7 +918,7 @@ impl Vfs {
         } else {
             LookupFlags::EMPTY
         } | cred.lookup_flags();
-        let pinned = self.lookup_path(thread, fs_ctx, path, flags)?;
+        let pinned = self.lookup_path_with_cred(thread, fs_ctx, path, flags, cred)?;
         let res = self
             .mounts
             .get_fs_for_thread(thread, pinned.mount)

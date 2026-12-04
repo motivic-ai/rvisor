@@ -1,4 +1,5 @@
 use super::Vfs;
+use super::io::is_watchable_write_kind;
 use crate::abi::{O_DIRECT, O_NONBLOCK, OpenFlags};
 use crate::devfs::CHAR_DEV_PTMX;
 use crate::epoll::{
@@ -14,6 +15,7 @@ use crate::pipe::{PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::pty::{PtyIoctl, PtyIoctlResult};
 use crate::signalfd::{SFD_CLOEXEC, SFD_NONBLOCK, SignalFdStore};
 use crate::walk::LookupFlags;
+use crate::watch::FsWatchEventKind;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SigSet;
 use rvisor_kernel_core::kind::Task;
@@ -586,6 +588,21 @@ impl Vfs {
                     .with_pinned_file_ops(thread, pinned.handle(), |ops, ctx| ops.write(ctx, data)),
             }
         };
+        if let Ok(n) = res
+            && n > 0
+            && self.watches.has_watchers()
+            && is_watchable_write_kind(FileKind::from_raw(meta.kind))
+            && meta.mount.is_valid()
+            && meta.dentry.is_valid()
+        {
+            self.emit_watch_dentry(
+                thread,
+                meta.mount,
+                meta.dentry,
+                FsWatchEventKind::Modified,
+                false,
+            );
+        }
         self.unpin_file(thread, pinned);
         res
     }

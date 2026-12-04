@@ -7,6 +7,7 @@ use crate::mount::PathHandle;
 use crate::ops::FileKind;
 use crate::perm::{DacCred, MAY_WRITE, clear_suid_sgid_bits};
 use crate::walk::LookupFlags;
+use crate::watch::FsWatchEventKind;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::host;
 use rvisor_kernel_core::kind::{Dentry, FileContent, FsContext, Mount};
@@ -38,11 +39,12 @@ impl Vfs {
         new_len: u64,
         cred: DacCred,
     ) -> Result<(), Errno> {
-        let target = self.lookup_path(
+        let target = self.lookup_path_with_cred(
             thread,
             fs_ctx,
             path,
             LookupFlags::FOLLOW_LAST_SYMLINK | cred.lookup_flags(),
+            cred,
         )?;
         let res = (|| {
             let fs = self
@@ -111,6 +113,15 @@ impl Vfs {
             }
             Err(Errno::EINVAL)
         })();
+        if res.is_ok() {
+            self.emit_watch_dentry(
+                thread,
+                target.mount,
+                target.dentry,
+                FsWatchEventKind::Modified,
+                false,
+            );
+        }
         self.unpin_path(thread, target);
         res
     }
@@ -137,69 +148,81 @@ impl Vfs {
     ) -> Result<(), Errno> {
         let kill_suid = !cred.cap_fsetid;
         self.with_pinned_fd_meta(thread, fd_table, fd, |_handle, meta, flags, _off, fs| {
-            if !flags.is_writable() {
-                return Err(Errno::EINVAL);
-            }
-            let fs = fs.ok_or(Errno::EINVAL)?;
-            let kind = FileKind::from_raw(meta.kind);
-            if !is_reg(fs.read_inode_meta(meta.inode)?.mode) {
-                return Err(Errno::EINVAL);
-            }
-            if meta.mount.is_valid() {
-                self.check_mount_writable(thread, meta.mount)?;
-            }
-            if fs.has_backing_mutations() {
-                let truncatable_kind = kind == FileKind::REGULAR
-                    || kind == FileKind::EXTENT_FILE
-                    || kind.raw() >= FileKind::CUSTOM_BASE;
-                if !truncatable_kind {
+            let res = (|| {
+                if !flags.is_writable() {
                     return Err(Errno::EINVAL);
                 }
-                fs.setattr_in_backing(
-                    thread,
-                    meta.inode,
-                    &BackingSetattr {
-                        size: Some(new_len),
-                        ..BackingSetattr::default()
-                    },
-                )?;
-            }
-            if fs.truncate_inode(thread, meta.inode, new_len)? {
-                if kill_suid {
-                    let _ = fs.update_inode_meta(meta.inode, |m| {
-                        m.mode = clear_suid_sgid_bits(m.mode);
+                let fs = fs.ok_or(Errno::EINVAL)?;
+                let kind = FileKind::from_raw(meta.kind);
+                if !is_reg(fs.read_inode_meta(meta.inode)?.mode) {
+                    return Err(Errno::EINVAL);
+                }
+                if meta.mount.is_valid() {
+                    self.check_mount_writable(thread, meta.mount)?;
+                }
+                if fs.has_backing_mutations() {
+                    let truncatable_kind = kind == FileKind::REGULAR
+                        || kind == FileKind::EXTENT_FILE
+                        || kind.raw() >= FileKind::CUSTOM_BASE;
+                    if !truncatable_kind {
+                        return Err(Errno::EINVAL);
+                    }
+                    fs.setattr_in_backing(
+                        thread,
+                        meta.inode,
+                        &BackingSetattr {
+                            size: Some(new_len),
+                            ..BackingSetattr::default()
+                        },
+                    )?;
+                }
+                if fs.truncate_inode(thread, meta.inode, new_len)? {
+                    if kill_suid {
+                        let _ = fs.update_inode_meta(meta.inode, |m| {
+                            m.mode = clear_suid_sgid_bits(m.mode);
+                        });
+                    }
+                    if meta.dentry.is_valid() {
+                        fs.set_dentry_evictable(thread, meta.dentry, false);
+                    }
+                    return Ok(());
+                }
+                if kind == FileKind::REGULAR {
+                    self.mem_store
+                        .truncate_with_fs(meta.backend_id, new_len, Some(fs))?;
+                    let now = host().realtime_nanos();
+                    return fs.update_inode_meta(meta.inode, |m| {
+                        m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
+                        if kill_suid {
+                            m.mode = clear_suid_sgid_bits(m.mode);
+                        }
+                        m.mtime_ns = now;
+                        m.ctime_ns = now;
                     });
                 }
-                if meta.dentry.is_valid() {
-                    fs.set_dentry_evictable(thread, meta.dentry, false);
+                if fs.has_backing_mutations() && kind.raw() >= FileKind::CUSTOM_BASE {
+                    let now = host().realtime_nanos();
+                    return fs.update_inode_meta(meta.inode, |m| {
+                        m.size = new_len;
+                        if kill_suid {
+                            m.mode = clear_suid_sgid_bits(m.mode);
+                        }
+                        m.mtime_ns = now;
+                        m.ctime_ns = now;
+                    });
                 }
-                return Ok(());
+                Err(Errno::EINVAL)
+            })();
+            if res.is_ok() {
+                self.emit_watch_dentry(
+                    thread,
+                    meta.mount,
+                    meta.dentry,
+                    FsWatchEventKind::Modified,
+                    false,
+                );
             }
-            if kind == FileKind::REGULAR {
-                self.mem_store
-                    .truncate_with_fs(meta.backend_id, new_len, Some(fs))?;
-                let now = host().realtime_nanos();
-                return fs.update_inode_meta(meta.inode, |m| {
-                    m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
-                    if kill_suid {
-                        m.mode = clear_suid_sgid_bits(m.mode);
-                    }
-                    m.mtime_ns = now;
-                    m.ctime_ns = now;
-                });
-            }
-            if fs.has_backing_mutations() && kind.raw() >= FileKind::CUSTOM_BASE {
-                let now = host().realtime_nanos();
-                return fs.update_inode_meta(meta.inode, |m| {
-                    m.size = new_len;
-                    if kill_suid {
-                        m.mode = clear_suid_sgid_bits(m.mode);
-                    }
-                    m.mtime_ns = now;
-                    m.ctime_ns = now;
-                });
-            }
-            Err(Errno::EINVAL)
+            res
         })
     }
 
@@ -231,24 +254,36 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            let updated_pts = fs.update_inode_meta(target.inode, |m| {
+            let (updated_pts, target_is_dir) = fs.update_inode_meta(target.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
-                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
-                    m.backend_id,
-                    m.mode & S_ALLPERMS,
-                    m.uid,
-                    m.gid,
-                ))
+                (
+                    (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                        m.backend_id,
+                        m.mode & S_ALLPERMS,
+                        m.uid,
+                        m.gid,
+                    )),
+                    is_dir(m.mode),
+                )
             })?;
             if let Some((pty_id, mode, uid, gid)) = updated_pts {
                 self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
             }
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
-            Ok(())
+            Ok(target_is_dir)
         })();
+        if let Ok(target_is_dir) = res {
+            self.emit_watch_dentry(
+                thread,
+                target.mount,
+                target.dentry,
+                FsWatchEventKind::AttrChanged,
+                target_is_dir,
+            );
+        }
         self.unpin_path(thread, target);
-        res
+        res.map(|_| ())
     }
 
     /// Update permission mode bits on open descriptor `fd` (`fchmod`).
@@ -280,15 +315,18 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            let updated_pts = fs.update_inode_meta(meta.inode, |m| {
+            let (updated_pts, target_is_dir) = fs.update_inode_meta(meta.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
-                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
-                    m.backend_id,
-                    m.mode & S_ALLPERMS,
-                    m.uid,
-                    m.gid,
-                ))
+                (
+                    (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                        m.backend_id,
+                        m.mode & S_ALLPERMS,
+                        m.uid,
+                        m.gid,
+                    )),
+                    is_dir(m.mode),
+                )
             })?;
             if let Some((pty_id, mode, uid, gid)) = updated_pts {
                 self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
@@ -297,6 +335,13 @@ impl Vfs {
                 thread,
                 meta.dentry.is_valid().then_some(meta.dentry),
                 meta.inode,
+            );
+            self.emit_watch_dentry(
+                thread,
+                meta.mount,
+                meta.dentry,
+                FsWatchEventKind::AttrChanged,
+                target_is_dir,
             );
             Ok(())
         })
@@ -336,7 +381,7 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            let updated_pts = fs.update_inode_meta(target.inode, |m| {
+            let (updated_pts, target_is_dir) = fs.update_inode_meta(target.inode, |m| {
                 if let Some(u) = uid {
                     m.uid = u;
                 }
@@ -347,21 +392,33 @@ impl Vfs {
                     m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
-                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
-                    m.backend_id,
-                    m.mode & S_ALLPERMS,
-                    m.uid,
-                    m.gid,
-                ))
+                (
+                    (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                        m.backend_id,
+                        m.mode & S_ALLPERMS,
+                        m.uid,
+                        m.gid,
+                    )),
+                    is_dir(m.mode),
+                )
             })?;
             if let Some((pty_id, mode, uid, gid)) = updated_pts {
                 self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
             }
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
-            Ok(())
+            Ok(target_is_dir)
         })();
+        if let Ok(target_is_dir) = res {
+            self.emit_watch_dentry(
+                thread,
+                target.mount,
+                target.dentry,
+                FsWatchEventKind::AttrChanged,
+                target_is_dir,
+            );
+        }
         self.unpin_path(thread, target);
-        res
+        res.map(|_| ())
     }
 
     /// Update owner `uid` and/or `gid` on open descriptor `fd` (`fchown`).
@@ -393,7 +450,7 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            let updated_pts = fs.update_inode_meta(meta.inode, |m| {
+            let (updated_pts, target_is_dir) = fs.update_inode_meta(meta.inode, |m| {
                 if let Some(u) = uid {
                     m.uid = u;
                 }
@@ -404,12 +461,15 @@ impl Vfs {
                     m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
-                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
-                    m.backend_id,
-                    m.mode & S_ALLPERMS,
-                    m.uid,
-                    m.gid,
-                ))
+                (
+                    (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                        m.backend_id,
+                        m.mode & S_ALLPERMS,
+                        m.uid,
+                        m.gid,
+                    )),
+                    is_dir(m.mode),
+                )
             })?;
             if let Some((pty_id, mode, uid, gid)) = updated_pts {
                 self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
@@ -418,6 +478,13 @@ impl Vfs {
                 thread,
                 meta.dentry.is_valid().then_some(meta.dentry),
                 meta.inode,
+            );
+            self.emit_watch_dentry(
+                thread,
+                meta.mount,
+                meta.dentry,
+                FsWatchEventKind::AttrChanged,
+                target_is_dir,
             );
             Ok(())
         })
@@ -456,12 +523,21 @@ impl Vfs {
                     },
                 )?;
             }
-            apply_utimens(&fs, target.inode, atime, mtime)?;
+            let target_is_dir = apply_utimens(&fs, target.inode, atime, mtime)?;
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
-            Ok(())
+            Ok(target_is_dir)
         })();
+        if let Ok(target_is_dir) = res {
+            self.emit_watch_dentry(
+                thread,
+                target.mount,
+                target.dentry,
+                FsWatchEventKind::AttrChanged,
+                target_is_dir,
+            );
+        }
         self.unpin_path(thread, target);
-        res
+        res.map(|_| ())
     }
 
     /// Update `atime` and/or `mtime` on open descriptor `fd` (`futimens`).
@@ -492,11 +568,18 @@ impl Vfs {
                     },
                 )?;
             }
-            apply_utimens(fs, meta.inode, atime, mtime)?;
+            let target_is_dir = apply_utimens(fs, meta.inode, atime, mtime)?;
             fs.notify_metadata_changed(
                 thread,
                 meta.dentry.is_valid().then_some(meta.dentry),
                 meta.inode,
+            );
+            self.emit_watch_dentry(
+                thread,
+                meta.mount,
+                meta.dentry,
+                FsWatchEventKind::AttrChanged,
+                target_is_dir,
             );
             Ok(())
         })
@@ -713,7 +796,7 @@ fn apply_utimens(
     inode: Handle<rvisor_kernel_core::kind::Inode>,
     atime: UtimeSpec,
     mtime: UtimeSpec,
-) -> Result<(), Errno> {
+) -> Result<bool, Errno> {
     let now = host().realtime_nanos();
     fs.update_inode_meta(inode, |m| {
         match atime {
@@ -729,5 +812,6 @@ fn apply_utimens(
         if !matches!((atime, mtime), (UtimeSpec::Omit, UtimeSpec::Omit)) {
             m.ctime_ns = now;
         }
+        is_dir(m.mode)
     })
 }
