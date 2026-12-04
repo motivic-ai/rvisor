@@ -23,11 +23,9 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod linux_bench {
     use core::ffi::{c_char, c_int, c_long, c_ulong, c_void};
-    use std::fs::{self, File};
+    use std::fs::File;
     use std::hint::black_box;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
     use rvisor_kernel_core::{Host, HostRegion};
@@ -185,22 +183,11 @@ mod linux_bench {
         unsafe { syscall(SYS_IOCTL, fd as c_long, request as c_long, arg) }
     }
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            let pid = std::process::id();
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rvisor-bench-dirty-{pid}-{seq}"));
-            fs::create_dir_all(&path).expect("create bench temp dir");
-            Self(path)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("rvisor-bench-dirty-")
+            .tempdir()
+            .expect("create bench temp dir")
     }
 
     #[inline]
@@ -655,7 +642,7 @@ mod linux_bench {
     fn bench_region_kind(
         host: &LinuxHost,
         pm_fd: RawFd,
-        tmp: &TempDir,
+        tmp: &tempfile::TempDir,
         mib: usize,
         kind: RegionKind,
         pattern: Pattern,
@@ -669,7 +656,9 @@ mod linux_bench {
             RegionKind::PrivateAnon => (host.alloc_region(bytes).expect("alloc_region"), None),
             RegionKind::SharedMemfd => (host.alloc_backing(bytes).expect("alloc_backing"), None),
             RegionKind::PrivateFile => {
-                let path = tmp.0.join(format!("ro-{mib}m-{}.bin", pattern.label()));
+                let path = tmp
+                    .path()
+                    .join(format!("ro-{mib}m-{}.bin", pattern.label()));
                 let f = File::create(&path).expect("create file");
                 f.set_len(bytes as u64).expect("set_len");
                 drop(f);
@@ -1160,7 +1149,7 @@ mod linux_bench {
             "this benchmark assumes 4 KiB host pages"
         );
         let pm_fd = open_pagemap();
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
 
         println!(
             "=== Non-destructive dirty scan: /proc/self/pagemap pread(2048) vs PAGEMAP_SCAN ioctl ==="

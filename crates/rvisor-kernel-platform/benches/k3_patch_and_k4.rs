@@ -366,24 +366,11 @@ mod x86_64_k3_k4 {
     // TempDir & bounded subprocess helpers
     // -----------------------------------------------------------------------
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let pid = std::process::id();
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rvisor-k3k4-{tag}-{pid}-{seq}"));
-            fs::create_dir_all(&path).expect("create isolated temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(tag: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-k3k4-{tag}-"))
+            .tempdir()
+            .expect("create isolated temp dir")
     }
 
     fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<String> {
@@ -2318,8 +2305,8 @@ mod x86_64_k3_k4 {
 
     pub fn run() {
         let _ = K3_GUEST_MMAP_BASE;
-        let tmp = TempDir::new("bench");
-        let guest_bin = compile_guest(&tmp.0);
+        let tmp = temp_dir("bench");
+        let guest_bin = compile_guest(tmp.path());
         let guest_elf = fs::read(&guest_bin).expect("read scoreboard_guest");
         let sy_arg = SYSCALL_ITERS.to_string();
 
@@ -2332,9 +2319,9 @@ mod x86_64_k3_k4 {
 
         // 2. gVisor `runsc --platform=systrap`
         let runsc_systrap_ns = if let Some((ref runsc_path, _)) = runsc_info {
-            let root = TempDir::new("runsc-systrap");
+            let root = temp_dir("runsc-systrap");
             run_cmd_bounded(Command::new(runsc_path).args([
-                &format!("--root={}", root.0.display()),
+                &format!("--root={}", root.path().display()),
                 "--platform=systrap",
                 "--network=none",
                 "--rootless",

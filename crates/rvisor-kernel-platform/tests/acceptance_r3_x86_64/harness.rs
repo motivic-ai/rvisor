@@ -1,6 +1,5 @@
 pub(crate) use std::fs::{self, File};
 pub(crate) use std::io::Write;
-pub(crate) use std::path::PathBuf;
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) use std::sync::{Arc, Barrier};
 pub(crate) use std::thread;
@@ -28,24 +27,11 @@ pub(crate) fn fx_image<P: Platform + ?Sized>(plat: &P, fp: &FpState) -> Vec<u8> 
 
 pub(crate) const PAGE: usize = PAGE_SIZE as usize;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) struct TempDir(pub(crate) PathBuf);
-
-impl TempDir {
-    pub(crate) fn new() -> Self {
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-ptrace-x86-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+pub(crate) fn temp_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("rvisor-ptrace-x86-")
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 /// Copy `bytes` into a host region at `offset`.

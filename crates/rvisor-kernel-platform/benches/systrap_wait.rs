@@ -659,21 +659,11 @@ mod bench {
     // runsc rows
     // -----------------------------------------------------------------------
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let path =
-                std::env::temp_dir().join(format!("rvisor-systrap-wait-{}", std::process::id()));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("rvisor-systrap-wait-")
+            .tempdir()
+            .expect("create temp dir")
     }
 
     struct ChildGuard(Child);
@@ -801,7 +791,7 @@ mod bench {
         let set = allowed_cpus();
         let cpus = set.len();
         let host = LinuxHost::new();
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         for load in [Load::Idle, Load::Split, Load::Burn, Load::Pack] {
             let split = matches!(load, Load::Split).then(|| (set[0], set[cpus - 1]));
             if split.is_some() && cpus < 2 {
@@ -851,7 +841,7 @@ mod bench {
                 host.release_region(code.id).expect("release code");
                 host.release_region(data.id).expect("release data");
                 if let (Workload::Tight, Some(guest), None) = (workload, guest, split) {
-                    runsc_row(&cell, &tmp.0, guest, sandboxes);
+                    runsc_row(&cell, tmp.path(), guest, sandboxes);
                 }
             }
         }
@@ -865,15 +855,17 @@ mod bench {
         }
 
         let allowed = allowed_cpus();
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let runsc = runsc_version();
-        let guest = runsc.as_ref().and_then(|_| match compile_guest(&tmp.0) {
-            Ok(bin) => Some(bin),
-            Err(e) => {
-                println!("runsc guest: cc failed ({e}); runsc rows skipped");
-                None
-            }
-        });
+        let guest = runsc
+            .as_ref()
+            .and_then(|_| match compile_guest(tmp.path()) {
+                Ok(bin) => Some(bin),
+                Err(e) => {
+                    println!("runsc guest: cc failed ({e}); runsc rows skipped");
+                    None
+                }
+            });
         println!("=== SeccompTrapPlatform hand-off wait policies ===");
         println!(
             "allowed CPUs: {} | loadavg {} | window {} ms after {} ms warm-up | burn = {BURNERS_PER_CPU} busy threads per CPU | pack = {SANDBOXES_PER_CPU} sandboxes per CPU",

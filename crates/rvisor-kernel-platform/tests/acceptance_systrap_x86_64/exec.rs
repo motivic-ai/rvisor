@@ -527,8 +527,8 @@ fn systrap_x86_64_map_protect_unmap_and_readonly_file_offset() {
 
     // 4. Verify `entry.fd_offset + run.offset` on a `RegionKind::PrivateFile` backing
     //    and confirm `MAP_PRIVATE` CoW writes never modify the underlying file on disk.
-    let tmp = TempDir::new("ro-file");
-    let file_path = tmp.0.join("ro.bin");
+    let tmp = temp_dir("ro-file");
+    let file_path = tmp.path().join("ro.bin");
     let file_magic = 0x1122_3344_5566_7788u64;
     {
         let mut f = File::create(&file_path).expect("create ro file");

@@ -713,7 +713,7 @@ fn machine_x86_64_dirty_tracks_guest_writes_on_privately_mapped_piece() {
     };
     run_bounded(Duration::from_secs(10), move |note| {
         note("create backing file and reserved GuestRam".into());
-        let tmp = TempDir::new("kvm-dirty-map-piece");
+        let tmp = temp_dir("kvm-dirty-map-piece");
         let img_path = tmp.path().join("ram.img");
         let mut original = vec![0u8; 12 * PAGE];
         for p in 0..12usize {

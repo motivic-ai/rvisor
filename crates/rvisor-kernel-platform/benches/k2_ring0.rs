@@ -385,24 +385,11 @@ mod x86_64_k2 {
     // TempDir + bounded subprocess helpers (matching runsc_scoreboard.rs)
     // -----------------------------------------------------------------------
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let pid = std::process::id();
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rvisor-k2-{tag}-{pid}-{seq}"));
-            fs::create_dir_all(&path).expect("create isolated temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(tag: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-k2-{tag}-"))
+            .tempdir()
+            .expect("create isolated temp dir")
     }
 
     fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<String> {
@@ -2890,10 +2877,10 @@ mod x86_64_k2 {
     }
 
     pub fn run() {
-        let tmp = TempDir::new("bench");
-        let guest_bin = compile_scoreboard_guest(&tmp.0);
+        let tmp = temp_dir("bench");
+        let guest_bin = compile_scoreboard_guest(tmp.path());
         let guest_elf = fs::read(&guest_bin).expect("read scoreboard_guest");
-        let k2b_kernel_bin = compile_k2b_kernel(&tmp.0);
+        let k2b_kernel_bin = compile_k2b_kernel(tmp.path());
         let devnull = open_dev_null();
         let kvm_env = if host_is_virtualized() {
             "nested KVM"
@@ -2936,10 +2923,10 @@ mod x86_64_k2 {
                 ("systrap", "gVisor systrap (non-KVM comparator)"),
             ] {
                 let run_one = |mode: &str, arg: &str, discard_err: bool| {
-                    let root = TempDir::new(&format!("runsc-{plat}-{mode}"));
+                    let root = temp_dir(&format!("runsc-{plat}-{mode}"));
                     run_cmd_bounded(
                         Command::new(runsc_path).args([
-                            &format!("--root={}", root.0.display()),
+                            &format!("--root={}", root.path().display()),
                             &format!("--platform={plat}"),
                             "--network=none",
                             "--rootless",

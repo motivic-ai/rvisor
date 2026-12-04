@@ -585,8 +585,8 @@ fn kvm_x86_64_rule_h2_layout_readonly_sources_and_sigreturn_trampoline() {
     );
 
     // Verify read-only registered file source (`desc.base == 0`, mmap'd read-only once by KvmPlatform).
-    let tmp = TempDir::new("rofile");
-    let ro_path = tmp.0.join("ro.bin");
+    let tmp = temp_dir("rofile");
+    let ro_path = tmp.path().join("ro.bin");
     {
         let mut f = File::create(&ro_path).expect("create ro file");
         let mut data = vec![0u8; PAGE];
@@ -684,8 +684,8 @@ fn kvm_x86_64_protect_rejects_write_on_readonly_private_file_after_prot_none() {
     // +0x10: `mov [rdi], rax; syscall`
     write_bytes(code_backing.base, 0x10, &[0x48, 0x89, 0x07, 0x0f, 0x05]);
 
-    let tmp = TempDir::new("ro-protect");
-    let ro_path = tmp.0.join("ro.bin");
+    let tmp = temp_dir("ro-protect");
+    let ro_path = tmp.path().join("ro.bin");
     let expected = 0x1357_9bdf_2468_ace0u64;
     {
         let mut f = File::create(&ro_path).expect("create ro file");

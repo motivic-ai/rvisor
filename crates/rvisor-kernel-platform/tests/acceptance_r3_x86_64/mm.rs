@@ -86,8 +86,8 @@ fn x86_64_ptrace_map_protect_unmap_and_readonly_file_backings() {
     // 4. Read-only file source & map_readonly_private backings map via `MAP_PRIVATE | MAP_FIXED`
     //    (matching `resolve_map_source` and `arm64::PtracePlatform`), respecting `file_offset`
     //    and allowing private CoW writes in the stub without modifying the underlying file on disk.
-    let tmp = TempDir::new();
-    let ro_path = tmp.0.join("ro.bin");
+    let tmp = temp_dir();
+    let ro_path = tmp.path().join("ro.bin");
     {
         let mut f = File::create(&ro_path).expect("create ro file");
         let mut buf = vec![0u8; 2 * PAGE];

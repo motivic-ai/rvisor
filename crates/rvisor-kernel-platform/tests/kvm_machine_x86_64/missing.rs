@@ -25,7 +25,7 @@ fn machine_x86_64_missing_guest_read_and_write_fill_and_map_piece_dirty_tracking
     };
     run_bounded(Duration::from_secs(10), move |note| {
         note("setup backing file and reserved GuestRam".into());
-        let tmp = TempDir::new("kvm-missing-rw-dirty");
+        let tmp = temp_dir("kvm-missing-rw-dirty");
         let img_path = tmp.path().join("missing.img");
         let mut original = vec![0u8; 2 * PAGE];
         original[0..PAGE].fill(0x61);
@@ -167,7 +167,7 @@ fn machine_x86_64_missing_two_vcpus_fault_one_range_single_supply() {
             note(format!(
                 "start 2-vcpu missing test map_piece={use_map_piece}"
             ));
-            let tmp = TempDir::new("kvm-missing-2vcpu");
+            let tmp = temp_dir("kvm-missing-2vcpu");
             let img_path = tmp.path().join("unit.img");
             let mut unit = vec![0u8; 2 * PAGE];
             unit[0..PAGE].fill(0x73);

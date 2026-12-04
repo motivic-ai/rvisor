@@ -737,8 +737,8 @@ fn systrap_x86_64_ut_private_file_pages_are_never_patched() {
     }
     let env = ut::Env::new();
     let vcpu = env.vcpu();
-    let tmp = TempDir::new("ut-private");
-    let path = tmp.0.join("text.bin");
+    let tmp = temp_dir("ut-private");
+    let path = tmp.path().join("text.bin");
     fs::write(&path, ut::code_page()).expect("write text.bin");
     let src = env
         .host

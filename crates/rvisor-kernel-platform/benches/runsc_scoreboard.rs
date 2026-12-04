@@ -46,7 +46,6 @@ mod linux_scoreboard {
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -164,24 +163,11 @@ mod linux_scoreboard {
     const WRITEIO_ITERS: u64 = 20_000;
     const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let pid = std::process::id();
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rvisor-scoreboard-{tag}-{pid}-{seq}"));
-            fs::create_dir_all(&path).expect("create isolated temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(tag: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-scoreboard-{tag}-"))
+            .tempdir()
+            .expect("create isolated temp dir")
     }
 
     const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
@@ -881,8 +867,8 @@ mod linux_scoreboard {
     }
 
     pub fn run() {
-        let tmp = TempDir::new(arch_ops::ARCH_LABEL);
-        let guest_bin = compile_guest(&tmp.0);
+        let tmp = temp_dir(arch_ops::ARCH_LABEL);
+        let guest_bin = compile_guest(tmp.path());
         let elf_bytes = fs::read(&guest_bin).expect("read compiled guest ELF64");
         let iters_str = SYSCALL_ITERS.to_string();
         let pages_str = PAGEFAULT_PAGES.to_string();
@@ -973,7 +959,7 @@ mod linux_scoreboard {
         if let Some((ref runsc_path, _)) = runsc_info {
             for plat in ["systrap", "kvm", "ptrace"] {
                 let runsc = |mode: &str, arg: &str, stderr: Stdio| {
-                    let root = tmp.0.join(format!("runsc_{plat}_{mode}"));
+                    let root = tmp.path().join(format!("runsc_{plat}_{mode}"));
                     run_command_bounded_stderr(
                         Command::new(runsc_path)
                             .arg(format!("--root={}", root.display()))

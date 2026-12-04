@@ -227,8 +227,10 @@ pub fn close(fd: i32) -> Result<(), i32> {
 
 /// Create an anonymous memory-backed file descriptor via `memfd_create(2)`.
 pub fn memfd_create(name_nul: &[u8], flags: usize) -> Result<i32, i32> {
-    debug_assert!(name_nul.ends_with(&[0]));
-    // SAFETY: `name_nul` is NUL-terminated and valid for the duration of the syscall.
+    if !name_nul.ends_with(&[0]) {
+        return Err(Errno::EINVAL.raw());
+    }
+    // SAFETY: `name_nul` is verified NUL-terminated and valid for the duration of the syscall.
     decode_ret(unsafe { syscall2(SYS_MEMFD_CREATE, name_nul.as_ptr() as usize, flags) })
         .map(|fd| fd as i32)
 }
@@ -408,8 +410,10 @@ pub fn getrandom(mut buf: &mut [u8], flags: usize) -> Result<(), i32> {
 
 /// Open a NUL-terminated path via `openat(2)`.
 pub fn openat(dirfd: isize, path_nul: &[u8], flags: usize, mode: usize) -> Result<i32, i32> {
-    debug_assert!(path_nul.ends_with(&[0]));
-    // SAFETY: `path_nul` is NUL-terminated and valid for the duration of the syscall.
+    if !path_nul.ends_with(&[0]) {
+        return Err(Errno::EINVAL.raw());
+    }
+    // SAFETY: `path_nul` is verified NUL-terminated and valid for the duration of the syscall.
     decode_ret(unsafe {
         syscall4(
             SYS_OPENAT,
@@ -855,5 +859,16 @@ mod tests {
             errno_to_platform_error(Errno::EIO.raw()),
             PlatformError::Backend(Errno::EIO.raw())
         );
+    }
+
+    #[test]
+    fn memfd_create_and_openat_reject_missing_nul_terminator() {
+        assert_eq!(memfd_create(b"no-nul", 0), Err(Errno::EINVAL.raw()));
+        assert_eq!(memfd_create(b"", 0), Err(Errno::EINVAL.raw()));
+        assert_eq!(
+            openat(AT_FDCWD, b"no-nul", O_RDONLY, 0),
+            Err(Errno::EINVAL.raw())
+        );
+        assert_eq!(openat(AT_FDCWD, b"", O_RDONLY, 0), Err(Errno::EINVAL.raw()));
     }
 }

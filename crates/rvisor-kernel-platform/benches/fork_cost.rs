@@ -47,7 +47,6 @@ mod bench {
     use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_arch::Arch;
@@ -468,26 +467,11 @@ mod bench {
     // Part 2: the fork loop end to end
     // -----------------------------------------------------------------------
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "rvisor-fork-cost-{}-{}",
-                std::process::id(),
-                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("rvisor-fork-cost-")
+            .tempdir()
+            .expect("create temp dir")
     }
 
     struct ChildGuard(Option<Child>);
@@ -724,8 +708,8 @@ mod bench {
     fn end_to_end() {
         let n_rounds = env_usize("FORK_COST_ROUNDS", 5);
         let forks = env_usize("FORK_COST_FORKS", 300).to_string();
-        let tmp = TempDir::new();
-        let guest = compile_guest(&tmp.0);
+        let tmp = temp_dir();
+        let guest = compile_guest(tmp.path());
         let guest = guest.to_str().expect("utf-8 temp path");
         let warden = find_warden();
         let runsc = find_runsc();
