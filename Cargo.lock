@@ -1065,6 +1065,7 @@ dependencies = [
 name = "rvisor-conformance"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-blob",
  "rvisor-kernel-core",
  "rvisor-kernel-sys",
