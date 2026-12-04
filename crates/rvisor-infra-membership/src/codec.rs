@@ -3,7 +3,7 @@
 
 use rvisor_protocol::{
     GpuClass, GpuSlotClass, HostArch, HostCapabilities, HostProbe, JoinRequest, JoinResponse,
-    LeaseTerm, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, WireError, WorkerId,
+    LeaseTerm, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, WireError,
 };
 
 use crate::error::{RpcErrorCode, RpcErrorInfo};
@@ -45,15 +45,7 @@ pub(crate) fn put_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
     }
 }
 
-/// Encode an optional trailing [`LeaseTerm`] fence while keeping `None` byte-identical
-/// to legacy payloads lacking the optional trailing tag.
-pub(crate) fn put_trailing_opt_lease_term(out: &mut Vec<u8>, v: Option<LeaseTerm>) {
-    if let Some(lt) = v {
-        put_opt_u64(out, Some(lt.0));
-    }
-}
-
-pub(crate) fn put_host_probe(out: &mut Vec<u8>, probe: &HostProbe) {
+pub(crate) fn put_host_probe(out: &mut Vec<u8>, probe: &HostProbe) -> Result<(), WireError> {
     out.push(probe.arch as u8);
     out.extend_from_slice(&probe.cpu_feature_fingerprint);
     put_u32(out, probe.total_memory_mib);
@@ -67,6 +59,8 @@ pub(crate) fn put_host_probe(out: &mut Vec<u8>, probe: &HostProbe) {
     put_u32(out, probe.page_size_bytes);
     out.push(probe.user_va_bits);
     out.extend_from_slice(&probe.warden_build_digest);
+    put_gpu_classes(out, &probe.gpu_classes)?;
+    Ok(())
 }
 
 pub(crate) fn validate_gpu_classes(classes: &[GpuSlotClass]) -> Result<(), WireError> {
@@ -111,49 +105,13 @@ pub(crate) fn put_gpu_classes(
     Ok(())
 }
 
-/// Encode `classes` as a backward-compatible trailing section, emitting nothing when empty
-/// so legacy v1 payloads remain byte-identical.
-pub(crate) fn put_trailing_gpu_classes(
-    out: &mut Vec<u8>,
-    classes: &[GpuSlotClass],
-) -> Result<(), WireError> {
-    if !classes.is_empty() {
-        put_gpu_classes(out, classes)?;
-    }
-    Ok(())
-}
-
-/// Encode a backward-compatible trailing table of `(worker_id, gpu_classes)` entries for
-/// every worker whose `probe.gpu_classes` is non-empty. Emits nothing if none have classes.
-pub(crate) fn put_worker_gpu_classes_table<'a>(
-    out: &mut Vec<u8>,
-    workers: impl IntoIterator<Item = &'a WorkerRecord>,
-) -> Result<(), WireError> {
-    let entries: Vec<(WorkerId, &[GpuSlotClass])> = workers
-        .into_iter()
-        .filter(|w| !w.probe.gpu_classes.is_empty())
-        .map(|w| (w.worker_id, w.probe.gpu_classes.as_slice()))
-        .collect();
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let count = u32::try_from(entries.len())
-        .map_err(|_| WireError::InvalidField("worker_gpu_classes.count"))?;
-    put_u32(out, count);
-    for (wid, classes) in entries {
-        put_u64(out, wid);
-        put_gpu_classes(out, classes)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn put_join_request(out: &mut Vec<u8>, req: &JoinRequest) -> Result<(), WireError> {
     put_u16(out, req.min_protocol_version);
     put_u16(out, req.max_protocol_version);
     put_str(out, &req.identity, "join_request.identity")?;
     put_str(out, &req.listen_addr, "join_request.listen_addr")?;
     put_str(out, &req.tunnel_addr, "join_request.tunnel_addr")?;
-    put_host_probe(out, &req.probe);
+    put_host_probe(out, &req.probe)?;
     Ok(())
 }
 
@@ -198,7 +156,7 @@ pub(crate) fn put_worker_record(out: &mut Vec<u8>, rec: &WorkerRecord) -> Result
     put_str(out, &rec.identity, "worker_record.identity")?;
     put_str(out, &rec.listen_addr, "worker_record.listen_addr")?;
     put_str(out, &rec.tunnel_addr, "worker_record.tunnel_addr")?;
-    put_host_probe(out, &rec.probe);
+    put_host_probe(out, &rec.probe)?;
     put_locality(out, &rec.locality)?;
     put_u64(out, rec.lease_term.0);
     put_u64(out, rec.lease_renewal_seq);
@@ -283,7 +241,6 @@ pub(crate) fn put_membership_event(
         MembershipEvent::WorkerJoined(rec) => {
             out.push(1);
             put_worker_record(out, rec)?;
-            put_trailing_gpu_classes(out, &rec.probe.gpu_classes)?;
         }
         MembershipEvent::WorkerDraining {
             worker_id,
@@ -414,18 +371,6 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Decode an optional trailing [`LeaseTerm`] fence, accepting legacy payloads with
-    /// zero remaining bytes (`None`) as well as explicit `0` (`None`) and `1 + u64` (`Some`).
-    pub(crate) fn get_trailing_opt_lease_term(
-        &mut self,
-        field: &'static str,
-    ) -> Result<Option<LeaseTerm>, WireError> {
-        if self.remaining() == 0 {
-            return Ok(None);
-        }
-        self.get_opt_u64(field).map(|opt| opt.map(LeaseTerm))
-    }
-
     pub(crate) fn get_str(&mut self, field: &'static str) -> Result<String, WireError> {
         let len = self.get_u16()? as usize;
         let bytes = self.get_slice(len)?;
@@ -457,6 +402,7 @@ impl<'a> Cursor<'a> {
         let page_size_bytes = self.get_u32()?;
         let user_va_bits = self.get_u8()?;
         let warden_build_digest = self.get_array::<32>()?;
+        let gpu_classes = self.get_gpu_classes()?;
         Ok(HostProbe {
             arch,
             cpu_feature_fingerprint,
@@ -473,7 +419,7 @@ impl<'a> Cursor<'a> {
             page_size_bytes,
             user_va_bits,
             warden_build_digest,
-            gpu_classes: Vec::new(),
+            gpu_classes,
         })
     }
 
@@ -661,44 +607,9 @@ impl<'a> Cursor<'a> {
         Ok(classes)
     }
 
-    pub(crate) fn get_trailing_gpu_classes(&mut self) -> Result<Vec<GpuSlotClass>, WireError> {
-        if self.remaining() == 0 {
-            return Ok(Vec::new());
-        }
-        self.get_gpu_classes()
-    }
-
-    pub(crate) fn get_trailing_worker_gpu_classes_table(
-        &mut self,
-    ) -> Result<Vec<(WorkerId, Vec<GpuSlotClass>)>, WireError> {
-        if self.remaining() == 0 {
-            return Ok(Vec::new());
-        }
-        let count = self.get_u32()? as usize;
-        // Minimum encoded size per entry: 8 (worker_id) + 2 (gpu_classes len) = 10 bytes.
-        let min_bytes = count.saturating_mul(10);
-        if min_bytes > self.remaining() {
-            return Err(WireError::BufferTooShort {
-                expected: min_bytes,
-                actual: self.remaining(),
-            });
-        }
-        let mut entries = Vec::with_capacity(count.min(MAX_INITIAL_VEC_CAP));
-        for _ in 0..count {
-            let worker_id = self.get_u64()?;
-            let classes = self.get_gpu_classes()?;
-            entries.push((worker_id, classes));
-        }
-        Ok(entries)
-    }
-
     pub(crate) fn get_membership_event(&mut self) -> Result<MembershipEvent, WireError> {
         match self.get_u8()? {
-            1 => {
-                let mut rec = self.get_worker_record()?;
-                rec.probe.gpu_classes = self.get_trailing_gpu_classes()?;
-                Ok(MembershipEvent::WorkerJoined(rec))
-            }
+            1 => Ok(MembershipEvent::WorkerJoined(self.get_worker_record()?)),
             2 => Ok(MembershipEvent::WorkerDraining {
                 worker_id: self.get_u64()?,
                 lease_term: LeaseTerm(self.get_u64()?),
