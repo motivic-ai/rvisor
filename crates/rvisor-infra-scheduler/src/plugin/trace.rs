@@ -248,62 +248,87 @@ pub struct BatchDecisionTrace {
 }
 
 impl BatchDecisionTrace {
-    /// Serialize into canonical, dependency-free JSON for observability and audit logs.
+    /// Serialize into canonical RFC 8259 JSON for observability and audit logs.
     pub fn to_json(&self) -> String {
-        let mut s = String::with_capacity(256 + self.requests.len() * 192);
-        s.push('{');
-        s.push_str(&format!(
-            "\"schema_version\":{},\"batch_id\":{},\"plugin_name\":\"{}\",\"plugin_version\":{},\"seed\":{},\"worker_count\":{},\"request_count\":{},\"placed_count\":{},\"fallback_count\":{},\"fuel_budget\":{},\"fuel_consumed\":{},\"copy_latency_ns\":{},\"plugin_latency_ns\":{},\"validate_latency_ns\":{},\"total_latency_ns\":{},\"batch_fallback_reason\":\"{}\",\"requests\":[",
-            self.schema_version,
-            self.batch_id,
-            escape_json(&self.plugin_name),
-            self.plugin_version,
-            self.seed,
-            self.worker_count,
-            self.request_count,
-            self.placed_count,
-            self.fallback_count,
-            self.fuel_budget,
-            self.fuel_consumed,
-            self.copy_latency_ns,
-            self.plugin_latency_ns,
-            self.validate_latency_ns,
-            self.total_latency_ns,
-            escape_json(&self.batch_fallback_reason.as_label()),
-        ));
-        for (idx, r) in self.requests.iter().enumerate() {
-            if idx > 0 {
-                s.push(',');
-            }
-            let chosen = match r.chosen_worker_id {
-                Some(wid) => format!("\"{}\"", format_worker_id(wid)),
-                None => "null".to_owned(),
-            };
+        use rvisor_common::json::{Map, Value, to_string};
+
+        let mut root = Map::new();
+        root.insert("schema_version".into(), Value::from(self.schema_version));
+        root.insert("batch_id".into(), Value::from(self.batch_id));
+        root.insert("plugin_name".into(), Value::from(self.plugin_name.clone()));
+        root.insert("plugin_version".into(), Value::from(self.plugin_version));
+        root.insert("seed".into(), Value::from(self.seed));
+        root.insert("worker_count".into(), Value::from(self.worker_count));
+        root.insert("request_count".into(), Value::from(self.request_count));
+        root.insert("placed_count".into(), Value::from(self.placed_count));
+        root.insert("fallback_count".into(), Value::from(self.fallback_count));
+        root.insert("fuel_budget".into(), Value::from(self.fuel_budget));
+        root.insert("fuel_consumed".into(), Value::from(self.fuel_consumed));
+        root.insert("copy_latency_ns".into(), Value::from(self.copy_latency_ns));
+        root.insert(
+            "plugin_latency_ns".into(),
+            Value::from(self.plugin_latency_ns),
+        );
+        root.insert(
+            "validate_latency_ns".into(),
+            Value::from(self.validate_latency_ns),
+        );
+        root.insert(
+            "total_latency_ns".into(),
+            Value::from(self.total_latency_ns),
+        );
+        root.insert(
+            "batch_fallback_reason".into(),
+            Value::from(self.batch_fallback_reason.as_label()),
+        );
+
+        let mut reqs = Vec::with_capacity(self.requests.len());
+        for r in &self.requests {
             let sr = r.stage_rejections;
-            s.push_str(&format!(
-                "{{\"request_index\":{},\"job_id\":\"{}\",\"candidates_evaluated\":{},\"stage_rejections\":{{\"page_size\":{},\"va_width\":{},\"draining\":{},\"shape_class\":{},\"job_tier\":{},\"capacity\":{},\"vivid\":{},\"vivid_lazy_memory\":{},\"excluded\":{},\"region_pinned\":{},\"other_filter\":{}}},\"chosen_worker_id\":{},\"affinity_tier\":\"{}\",\"score\":{},\"fallback_reason\":\"{}\"}}",
-                r.request_index,
-                r.job_id,
-                r.candidates_evaluated,
-                sr.page_size,
-                sr.va_width,
-                sr.draining,
-                sr.shape_class,
-                sr.job_tier,
-                sr.capacity,
-                sr.vivid,
-                sr.vivid_lazy_memory,
-                sr.excluded,
-                sr.region_pinned,
-                sr.other_filter,
-                chosen,
-                r.affinity_tier.as_str(),
-                r.score,
-                escape_json(&r.fallback_reason.as_label()),
-            ));
+            let mut stage_rej = Map::new();
+            stage_rej.insert("page_size".into(), Value::from(sr.page_size));
+            stage_rej.insert("va_width".into(), Value::from(sr.va_width));
+            stage_rej.insert("draining".into(), Value::from(sr.draining));
+            stage_rej.insert("shape_class".into(), Value::from(sr.shape_class));
+            stage_rej.insert("job_tier".into(), Value::from(sr.job_tier));
+            stage_rej.insert("capacity".into(), Value::from(sr.capacity));
+            stage_rej.insert("vivid".into(), Value::from(sr.vivid));
+            stage_rej.insert(
+                "vivid_lazy_memory".into(),
+                Value::from(sr.vivid_lazy_memory),
+            );
+            stage_rej.insert("excluded".into(), Value::from(sr.excluded));
+            stage_rej.insert("region_pinned".into(), Value::from(sr.region_pinned));
+            stage_rej.insert("other_filter".into(), Value::from(sr.other_filter));
+
+            let mut req_obj = Map::new();
+            req_obj.insert("request_index".into(), Value::from(r.request_index));
+            req_obj.insert("job_id".into(), Value::from(r.job_id.to_string()));
+            req_obj.insert(
+                "candidates_evaluated".into(),
+                Value::from(r.candidates_evaluated),
+            );
+            req_obj.insert("stage_rejections".into(), Value::Object(stage_rej));
+            req_obj.insert(
+                "chosen_worker_id".into(),
+                match r.chosen_worker_id {
+                    Some(wid) => Value::from(format_worker_id(wid).to_string()),
+                    None => Value::Null,
+                },
+            );
+            req_obj.insert(
+                "affinity_tier".into(),
+                Value::from(r.affinity_tier.as_str()),
+            );
+            req_obj.insert("score".into(), Value::from(r.score));
+            req_obj.insert(
+                "fallback_reason".into(),
+                Value::from(r.fallback_reason.as_label()),
+            );
+            reqs.push(Value::Object(req_obj));
         }
-        s.push_str("]}");
-        s
+        root.insert("requests".into(), Value::Array(reqs));
+        to_string(&Value::Object(root))
     }
 
     /// Encode into a deterministic compact little-endian binary envelope.
@@ -451,22 +476,6 @@ impl BatchDecisionTrace {
     }
 }
 
-fn escape_json(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -517,86 +526,5 @@ impl<'a> Cursor<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decision_trace_binary_and_json_roundtrip() {
-        let mut rej = StageRejectionCounts::default();
-        rej.record(FilterReject::OnDemandTierExcludesReclaimable);
-        rej.record(FilterReject::InsufficientCapacity);
-        for reject in [
-            FilterReject::VividUnavailable,
-            FilterReject::VividLazyMemoryUnavailable,
-        ] {
-            assert_eq!(FilterReject::from_code(reject.code()), Some(reject));
-            rej.record(reject);
-        }
-        rej.record(FilterReject::VividLazyMemoryUnavailable);
-        let trace = BatchDecisionTrace {
-            schema_version: DECISION_TRACE_SCHEMA_VERSION,
-            batch_id: 99,
-            plugin_name: "pack".to_owned(),
-            plugin_version: 2,
-            seed: 12345,
-            worker_count: 10,
-            request_count: 1,
-            placed_count: 1,
-            fallback_count: 0,
-            fuel_budget: 50_000_000,
-            fuel_consumed: 4_200,
-            copy_latency_ns: 1_500,
-            plugin_latency_ns: 3_100,
-            validate_latency_ns: 400,
-            total_latency_ns: 5_000,
-            batch_fallback_reason: FallbackReason::None,
-            requests: vec![RequestDecisionTrace {
-                request_index: 0,
-                job_id: JobId::new(1, 7),
-                candidates_evaluated: 10,
-                stage_rejections: rej,
-                chosen_worker_id: Some(42),
-                affinity_tier: AffinityTier::Vpc,
-                score: 987_654,
-                fallback_reason: FallbackReason::None,
-            }],
-        };
-
-        let bin = trace.encode();
-        let decoded = BatchDecisionTrace::decode(&bin).expect("decode trace");
-        assert_eq!(decoded, trace);
-
-        let json = trace.to_json();
-        assert!(json.contains("\"plugin_name\":\"pack\""));
-        assert!(json.contains("\"job_id\":\"job-000g000000000007\""));
-        assert_eq!(
-            "job-000g000000000007".parse::<JobId>().ok(),
-            Some(JobId::new(1, 7))
-        );
-        assert!(json.contains("\"fuel_consumed\":4200"));
-        assert!(json.contains("\"affinity_tier\":\"vpc\""));
-        assert!(json.contains("\"job_tier\":1"));
-        assert!(json.contains("\"vivid\":1"));
-        assert!(json.contains("\"vivid_lazy_memory\":2"));
-        assert!(json.contains("\"chosen_worker_id\":\"worker-000000000001a\""));
-
-        // Trailing bytes rejected.
-        let mut with_trailing = bin.clone();
-        with_trailing.extend_from_slice(&[0xAA, 0xBB]);
-        assert_eq!(
-            BatchDecisionTrace::decode(&with_trailing),
-            Err(TraceDecodeError::TrailingBytes(2))
-        );
-
-        // Invalid AffinityTier discriminant (>= 5) rejected.
-        // In the single request record, affinity_tier sits 11 bytes before the end:
-        // affinity_tier (1 B) + score (8 B) + fallback (2 B) = 11 bytes.
-        let aff_pos = bin.len() - 11;
-        let mut bad_aff = bin;
-        bad_aff[aff_pos] = 5;
-        assert_eq!(
-            BatchDecisionTrace::decode(&bad_aff),
-            Err(TraceDecodeError::InvalidDiscriminant("affinity_tier", 5))
-        );
-    }
-}
+#[path = "trace_test.rs"]
+mod tests;

@@ -2059,6 +2059,8 @@ fn cancel_at_expiry(before_finish: bool) {
                 );
                 let (dispatches, _, _) = shared.lock_state().prepare_dispatches(
                     &shared.plugin_host,
+                    None,
+                    &shared.hook_chain_evals,
                     &shared.unsupported_kind_refusals,
                     1,
                     Instant::now(),
@@ -2274,6 +2276,8 @@ fn prepare_dispatches_skips_pending_jobs_with_exits_in_flight() {
             let flight = submit_exit(&shared, &mut state, job);
             let (dispatches, _, timed_out) = state.prepare_dispatches(
                 &shared.plugin_host,
+                None,
+                &shared.hook_chain_evals,
                 &shared.unsupported_kind_refusals,
                 1,
                 Instant::now(),
@@ -2287,6 +2291,8 @@ fn prepare_dispatches_skips_pending_jobs_with_exits_in_flight() {
         drop(flight);
         let (dispatches, _, _) = shared.lock_state().prepare_dispatches(
             &shared.plugin_host,
+            None,
+            &shared.hook_chain_evals,
             &shared.unsupported_kind_refusals,
             1,
             Instant::now(),

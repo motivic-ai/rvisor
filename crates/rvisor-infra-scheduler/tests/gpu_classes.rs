@@ -461,7 +461,7 @@ fn gpu_worker_ledger(
     worker_id: WorkerId,
     gpu_kind: Option<&str>,
     gpu_total: u16,
-    allocatable_ram_mib: u64,
+    allocatable_memory_mib: u64,
     sensitive_numa_isolated: bool,
 ) -> WorkerCapacityLedger {
     WorkerCapacityLedger::new(WorkerHardwareProfile {
@@ -478,7 +478,7 @@ fn gpu_worker_ledger(
         draining: false,
         sensitive_numa_isolated,
         allocatable_cpu_millis: 16_000,
-        allocatable_ram_mib,
+        allocatable_memory_mib,
         allocatable_disk_mib: 204_800,
     })
 }
@@ -495,7 +495,7 @@ fn gpu_worker_meta(
         binary_version: version,
         region_id,
         machine_class: "p5.48xlarge".to_string(),
-        cpu_perf_score: 1_300,
+        cpu_perf_score_milli: 1_300,
         gpu_kind: gpu_kind.map(str::to_owned),
         gpu_free,
         gpu_classes,

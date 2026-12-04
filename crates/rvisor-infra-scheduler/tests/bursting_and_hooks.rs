@@ -29,7 +29,7 @@ fn base_worker(worker_id: WorkerId) -> WorkerHardwareProfile {
         draining: false,
         sensitive_numa_isolated: false,
         allocatable_cpu_millis: 8_000,
-        allocatable_ram_mib: 16_384,
+        allocatable_memory_mib: 16_384,
         allocatable_disk_mib: 204_800,
     }
 }
@@ -153,9 +153,9 @@ fn two_ledger_invariants_on_demand_vs_spot_and_batch() {
         .place_job(JobId::new(0, 1), od, &estimator, 1_000)
         .expect("place on-demand");
     assert_eq!(snap.guaranteed_free_cpu_millis, 6_000);
-    assert_eq!(snap.guaranteed_free_ram_mib, 12_288);
+    assert_eq!(snap.guaranteed_free_memory_mib, 12_288);
     assert_eq!(snap.effective_free_cpu_millis, 6_000);
-    assert_eq!(snap.effective_free_ram_mib, 12_288);
+    assert_eq!(snap.effective_free_memory_mib, 12_288);
 
     // Place a Spot job: takes 0 guaranteed_free, decrements effective_free by 50% startup weight.
     let mut spot = on_demand_job(2_000, 4_000, 4_096, 8_192);
@@ -164,9 +164,9 @@ fn two_ledger_invariants_on_demand_vs_spot_and_batch() {
         .place_job(JobId::new(0, 2), spot, &estimator, 1_000)
         .expect("place spot");
     assert_eq!(snap.guaranteed_free_cpu_millis, 6_000);
-    assert_eq!(snap.guaranteed_free_ram_mib, 12_288);
+    assert_eq!(snap.guaranteed_free_memory_mib, 12_288);
     assert_eq!(snap.effective_free_cpu_millis, 5_000);
-    assert_eq!(snap.effective_free_ram_mib, 10_240);
+    assert_eq!(snap.effective_free_memory_mib, 10_240);
 
     // Place a Batch job: also takes 0 guaranteed_free, decrements effective_free by 50% startup weight.
     let mut batch = on_demand_job(1_000, 2_000, 2_048, 4_096);
@@ -175,9 +175,9 @@ fn two_ledger_invariants_on_demand_vs_spot_and_batch() {
         .place_job(JobId::new(0, 3), batch, &estimator, 1_000)
         .expect("place batch");
     assert_eq!(snap.guaranteed_free_cpu_millis, 6_000);
-    assert_eq!(snap.guaranteed_free_ram_mib, 12_288);
+    assert_eq!(snap.guaranteed_free_memory_mib, 12_288);
     assert_eq!(snap.effective_free_cpu_millis, 4_500);
-    assert_eq!(snap.effective_free_ram_mib, 9_216);
+    assert_eq!(snap.effective_free_memory_mib, 9_216);
 
     // Record a live heartbeat for Spot job showing nested cgroup memory (warden=512 + guest=7680 = 8192 MiB).
     assert!(ledger.record_heartbeat_observation(
@@ -195,9 +195,9 @@ fn two_ledger_invariants_on_demand_vs_spot_and_batch() {
     let snap = ledger.snapshot(&estimator, 2_000);
     // Spot now uses 8192 MiB effective RAM (nested warden+guest > interval peak 7800),
     // OnDemand uses 4096 (startup), Batch uses 1024 (startup) => total 13312 => free = 3072.
-    assert_eq!(snap.guaranteed_free_ram_mib, 12_288);
+    assert_eq!(snap.guaranteed_free_memory_mib, 12_288);
     assert_eq!(
-        snap.effective_free_ram_mib,
+        snap.effective_free_memory_mib,
         16_384 - (4_096 + 8_192 + 1_024)
     );
 
@@ -313,7 +313,7 @@ fn bursting_fallback_selects_the_vivid_worker_before_comparing_headroom() {
             WorkerCapacityLedger::new(base_worker(1)),
             WorkerCapacityLedger::new(WorkerHardwareProfile {
                 vivid: true,
-                allocatable_ram_mib: 4096,
+                allocatable_memory_mib: 4096,
                 ..base_worker(2)
             }),
         ],
@@ -434,7 +434,7 @@ fn eq_peak_hold_decay_math_and_core_ring_warm_start_across_estimator_swap() {
     }
 
     let warm_snap = ledger.snapshot(&MaxHistoryEstimator, 30_000);
-    assert_eq!(warm_snap.effective_free_ram_mib, 16_384 - 4_096);
+    assert_eq!(warm_snap.effective_free_memory_mib, 16_384 - 4_096);
     assert_eq!(warm_snap.effective_free_cpu_millis, 8_000 - 2_000);
 }
 
@@ -802,8 +802,8 @@ fn non_finite_cpu_perf_score_is_rejected_and_psi_pressure_guides_burst_headroom(
     let s2 = w2.snapshot(estimator.as_ref(), 1_000);
     assert_eq!(s1.max_psi_mem_some_avg10_bps, 6_000);
     assert_eq!(s2.max_psi_mem_some_avg10_bps, 0);
-    assert!(s1.effective_free_ram_mib > s2.effective_free_ram_mib);
-    assert!(s1.psi_adjusted_free_ram_mib() < s2.psi_adjusted_free_ram_mib());
+    assert!(s1.effective_free_memory_mib > s2.effective_free_memory_mib);
+    assert!(s1.psi_adjusted_free_memory_mib() < s2.psi_adjusted_free_memory_mib());
 
     // With k >= 2 over 2 workers and a seed that samples both, Po(k)C prefers w2.
     let fallback = BuiltinPlacementFallback { pokc_k: 8 };

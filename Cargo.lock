@@ -1265,6 +1265,7 @@ name = "rvisor-infra-scheduler"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-common",
  "rvisor-infra-ami",
  "rvisor-infra-log",
  "rvisor-infra-membership",
@@ -1272,6 +1273,7 @@ dependencies = [
  "rvisor-protocol",
  "sha2 0.11.2",
  "signal-hook",
+ "tempfile",
  "wasmtime",
 ]
 

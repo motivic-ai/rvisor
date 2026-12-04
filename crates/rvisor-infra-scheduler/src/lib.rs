@@ -6,7 +6,8 @@
 
 //! Scheduler host, Repo Rule 6 generated built-in filter stages, 64-byte/worker columnar SoA
 //! table, per-shard watermark-reconciled reservations, sticky restore affinity,
-//! and Wasmtime WebAssembly plugin host (`M5 C3 + C4`).
+//! Netfilter-style placement hook chains, cross-region blackout coordination,
+//! and Wasmtime WebAssembly plugin host.
 //!
 //! Supports both:
 //! - **Embedded colocated log mode** (default when `--log` is omitted): opens a
