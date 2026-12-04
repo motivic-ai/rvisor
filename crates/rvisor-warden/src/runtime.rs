@@ -910,6 +910,24 @@ impl RunningSandbox {
 
         let is_clone = matches!(options.mode, RestoreMode::Clone { .. });
         let manifest = rvisor_warden_snapshot::SnapshotManifest::load(store.as_ref(), manifest_id)?;
+        if manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "proc_meta_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported proc_meta_v1 blob (expected proc_meta_v2)".into(),
+            )));
+        }
+        if manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "console_fds_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported console_fds_v1 blob (expected console_fds_v2)".into(),
+            )));
+        }
         if is_clone && (!manifest.volume_mounts.is_empty() || !fs_override.volume_mounts.is_empty())
         {
             return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
@@ -1353,16 +1371,6 @@ impl RunningSandbox {
             Vec::new()
         };
         // 2. Load optional `/proc` metadata and `console_fds_v2` blobs from `manifest.fs_roots`.
-        if restored
-            .manifest
-            .fs_roots
-            .iter()
-            .any(|r| r.fs_kind == "proc_meta_v1")
-        {
-            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                "unsupported proc_meta_v1 blob (expected proc_meta_v2)".into(),
-            )));
-        }
         let proc_meta = match restored
             .manifest
             .fs_roots
@@ -1377,16 +1385,6 @@ impl RunningSandbox {
             }
             None => None,
         };
-        if restored
-            .manifest
-            .fs_roots
-            .iter()
-            .any(|r| r.fs_kind == "console_fds_v1")
-        {
-            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                "unsupported console_fds_v1 blob (expected console_fds_v2)".into(),
-            )));
-        }
         let console_fds = match restored
             .manifest
             .fs_roots
@@ -1616,7 +1614,7 @@ impl RunningSandbox {
                 let Some(space) = space else {
                     continue;
                 };
-                let origins: Vec<(u64, u64, Arc<VmaOrigin>)> = entry
+                let origins: Vec<(u64, u64, u64, Arc<VmaOrigin>)> = entry
                     .vmas
                     .iter()
                     .map(|v| {
@@ -1646,7 +1644,7 @@ impl RunningSandbox {
                                 v.deleted,
                             ))
                         };
-                        (v.start, v.end, orig)
+                        (v.start, v.end, v.file_offset, orig)
                     })
                     .collect();
                 let _ = mm.restore_vma_origins(space, &origins);

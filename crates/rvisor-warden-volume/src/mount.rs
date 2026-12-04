@@ -6,13 +6,15 @@
 //! [`VolumeTransport`], [`BlobUploader`], or [`BlobReader`] call.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{JobId, PlacementEpoch};
 
 use crate::cache::{
-    ActiveFileLease, DirtyPage, DirtyPageSnapshot, InodeCacheEntry, PAGE_SIZE, VolumeCacheState,
+    ActiveFileLease, CommittedExtent, DirtyPage, DirtyPageSnapshot, InodeCacheEntry,
+    MAX_EXTENT_UPLOAD_BYTES, PAGE_SIZE, VolumeCacheState,
 };
 use crate::dir_lease::{
     DirLeaseConfig, DirLeaseManager, LocalLookupResult, LocalMutationOutcome, LocalUnlinkOutcome,
@@ -21,9 +23,9 @@ use crate::dir_lease::{
 use crate::error::VolumeClientError;
 use crate::proto::{
     BlobSlice, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,
-    ExtentBacking, ExtentDelta, FileKind, HeldLease, InodeAttr, InodeId, LeaseEpoch, LeaseMode,
-    LockKind, LockOwner, LockResult, OpenFlags, OpenHandle, RecallNotice, VolumeFsyncMode,
-    VolumeId, VolumeRequest, VolumeResponse,
+    ExtentBacking, ExtentDelta, ExtentVersion, FileKind, HeldLease, InodeAttr, InodeId, LeaseEpoch,
+    LeaseMode, LockKind, LockOwner, LockResult, OpenFlags, OpenHandle, RecallNotice,
+    VolumeFsyncMode, VolumeId, VolumeRequest, VolumeResponse,
 };
 use crate::recall::{
     DEFAULT_RECALL_CHUNK_BYTES, DirRecallOutcome, FileRecallOutcome, RecallOutcome,
@@ -183,9 +185,51 @@ struct PublishStats {
 /// Uploaded dirty pages belonging to one newly created file inside a directory batch.
 struct UploadedBatchFile {
     inode: InodeId,
-    committed: Vec<(u64, u64, Extent, Vec<u8>)>,
+    committed: Vec<CommittedExtent>,
     new_size: u64,
     mtime_unix_ms: u64,
+    /// `true` when `CreateFile` created the inode empty (`extents = []`, `size = 0`) because its
+    /// coalesced extent list exceeded one `PublishDirBatch` frame, so all dirty pages (and any
+    /// trailing size extension) must be published via continuation `Publish` RPCs immediately
+    /// after `PublishDirBatch` commits.
+    split: bool,
+}
+
+/// One coalesced [`ExtentDelta`] produced by `upload_dirty_snapshots`, paired with the
+/// contiguous slice range of constituent [`DirtyPageSnapshot`]s.
+struct UploadedExtentRun {
+    delta: ExtentDelta,
+    snap_range: Range<usize>,
+}
+
+fn build_committed_extents(
+    runs: Vec<UploadedExtentRun>,
+    snaps: &[DirtyPageSnapshot],
+    version_for_run: impl Fn(&ExtentDelta, &[DirtyPageSnapshot]) -> ExtentVersion,
+) -> Vec<CommittedExtent> {
+    let mut committed = Vec::with_capacity(runs.len());
+    for run in runs {
+        let slice = &snaps[run.snap_range];
+        let version = version_for_run(&run.delta, slice);
+        let total_bytes: usize = slice.iter().map(|s| s.bytes.len()).sum();
+        let mut bytes = Vec::with_capacity(total_bytes);
+        let mut pages = Vec::with_capacity(slice.len());
+        for snap in slice {
+            bytes.extend_from_slice(&snap.bytes);
+            pages.push((snap.file_offset, snap.write_gen));
+        }
+        committed.push(CommittedExtent {
+            extent: Extent {
+                file_offset: run.delta.file_offset,
+                len: run.delta.len,
+                backing: run.delta.backing,
+                version,
+            },
+            bytes,
+            pages,
+        });
+    }
+    committed
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -822,6 +866,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     if let Some(new_size) = size {
                         entry.truncate_local(new_size);
                         entry.unpublished_size = false;
+                        entry.pending_trailing_truncate = false;
                     } else if !entry.has_unpublished_state() {
                         entry.local_size = attr.size;
                     }
@@ -1110,7 +1155,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     pub fn flush_dir_batch(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError> {
         let mut total_applied = 0u32;
 
-        let mut max_ops = self.config.dir_lease.effective_max_batch_ops();
+        let frame_limit = self.session.transport().max_frame_len();
+        let default_max_ops = self.config.dir_lease.effective_max_batch_ops();
+        let mut max_ops = default_max_ops;
         while let Some(mut batch) = self
             .dir_leases
             .begin_flush_batch_limited(dir_inode, max_ops)
@@ -1118,18 +1165,38 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             // Track uploaded dirty pages for locally created files so we promote them to clean
             // extents once `PublishDirBatch` commits.
             let mut uploaded_files: Vec<UploadedBatchFile> = Vec::new();
+            let mut retry_max_ops: Option<usize> = None;
 
-            for op in &mut batch.ops {
+            for (op_idx, op) in batch.ops.iter_mut().enumerate() {
                 if let DirBatchOp::CreateFile {
                     inode,
+                    name,
                     extents,
                     size,
                     mtime_unix_ms,
                     ..
                 } = op
                 {
+                    let fit = match crate::proto::create_file_extent_capacity(name, frame_limit) {
+                        Ok(fit) => fit,
+                        Err(err) => {
+                            if op_idx > 0 {
+                                retry_max_ops = Some(op_idx);
+                                break;
+                            }
+                            self.dir_leases
+                                .restore_failed_batch(batch.root_dir, batch.ops);
+                            return Err(err.into());
+                        }
+                    };
+
                     enum BatchCreateAction {
-                        Upload(Vec<DirtyPageSnapshot>, u64, u64),
+                        Upload {
+                            snaps: Vec<DirtyPageSnapshot>,
+                            local_size: u64,
+                            mtime: u64,
+                            split: bool,
+                        },
                         ClearUnlinked,
                         Skip,
                     }
@@ -1140,11 +1207,30 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                             Some(e) if e.unlinked && e.is_unreferenced() => {
                                 BatchCreateAction::ClearUnlinked
                             }
-                            Some(e) if e.has_unpublished_state() => BatchCreateAction::Upload(
-                                e.snapshot_dirty_chunk_for_publish(usize::MAX),
-                                e.local_size,
-                                e.dirty_mtime_unix_ms.unwrap_or(*mtime_unix_ms),
-                            ),
+                            Some(e) if e.has_unpublished_state() => {
+                                if e.coalesced_dirty_run_count() > fit {
+                                    // Coalesced extents exceed one `PublishDirBatch` frame.
+                                    // Create the inode empty (`extents = []`, `size = 0`) and
+                                    // immediately publish all dirty pages via frame-bounded
+                                    // `Publish` RPCs under an ephemeral write lease. Keeping the
+                                    // initial creation empty ensures the follow-up `AcquireLease`
+                                    // reply carries zero extents and stays well within the pager
+                                    // relay reply limit.
+                                    BatchCreateAction::Upload {
+                                        snaps: Vec::new(),
+                                        local_size: e.local_size,
+                                        mtime: e.dirty_mtime_unix_ms.unwrap_or(*mtime_unix_ms),
+                                        split: true,
+                                    }
+                                } else {
+                                    BatchCreateAction::Upload {
+                                        snaps: e.snapshot_dirty_chunk_for_publish(usize::MAX),
+                                        local_size: e.local_size,
+                                        mtime: e.dirty_mtime_unix_ms.unwrap_or(*mtime_unix_ms),
+                                        split: false,
+                                    }
+                                }
+                            }
                             Some(e) if e.unlinked => BatchCreateAction::ClearUnlinked,
                             _ => BatchCreateAction::Skip,
                         }
@@ -1155,27 +1241,22 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                             extents.clear();
                             *size = 0;
                         }
-                        BatchCreateAction::Upload(snaps, local_size, mtime) => {
-                            let (deltas, committed) = if snaps.is_empty() {
-                                (Vec::new(), Vec::new())
+                        BatchCreateAction::Upload {
+                            snaps,
+                            local_size,
+                            mtime,
+                            split,
+                        } => {
+                            let (deltas, committed, op_size) = if snaps.is_empty() {
+                                (Vec::new(), Vec::new(), if split { 0 } else { local_size })
                             } else {
                                 match self.upload_dirty_snapshots(&snaps) {
-                                    Ok(deltas) => {
-                                        let mut committed = Vec::with_capacity(snaps.len());
-                                        for (snap, delta) in snaps.into_iter().zip(deltas.iter()) {
-                                            committed.push((
-                                                snap.file_offset,
-                                                snap.write_gen,
-                                                Extent {
-                                                    file_offset: delta.file_offset,
-                                                    len: delta.len,
-                                                    backing: delta.backing.clone(),
-                                                    version: 1,
-                                                },
-                                                snap.bytes,
-                                            ));
-                                        }
-                                        (deltas, committed)
+                                    Ok(runs) => {
+                                        let deltas: Vec<ExtentDelta> =
+                                            runs.iter().map(|r| r.delta.clone()).collect();
+                                        let committed =
+                                            build_committed_extents(runs, &snaps, |_, _| 1);
+                                        (deltas, committed, local_size)
                                     }
                                     Err(err) => {
                                         self.dir_leases
@@ -1185,13 +1266,14 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                                 }
                             };
                             *extents = deltas;
-                            *size = local_size;
+                            *size = op_size;
                             *mtime_unix_ms = mtime;
                             uploaded_files.push(UploadedBatchFile {
                                 inode: *inode,
                                 committed,
-                                new_size: local_size,
+                                new_size: op_size,
                                 mtime_unix_ms: mtime,
+                                split,
                             });
                         }
                         BatchCreateAction::Skip => {}
@@ -1199,11 +1281,15 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 }
             }
 
+            if let Some(next_max) = retry_max_ops {
+                max_ops = next_max;
+                self.dir_leases
+                    .restore_failed_batch(batch.root_dir, batch.ops);
+                continue;
+            }
+
             // Include the uploaded extent descriptors in every frame measurement.
-            match crate::proto::dir_batch_prefix(
-                &batch.ops,
-                self.session.transport().max_frame_len(),
-            ) {
+            match crate::proto::dir_batch_prefix(&batch.ops, frame_limit) {
                 Ok(count) if count < batch.ops.len() => {
                     max_ops = count;
                     self.dir_leases
@@ -1225,6 +1311,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
             match rpc_res {
                 Ok(VolumeResponse::PublishDirBatch { applied }) => {
+                    let mut split_inodes: Vec<InodeId> = Vec::new();
                     // Clear unpublished markers and promote uploaded dirty pages to clean extents
                     // before removing the files from `dir_leases.unpublished_files` so no waiter
                     // observes `unpublished_file_root == None` while `created_under_dir_lease` or
@@ -1237,7 +1324,13 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                                 && let Some(entry) = cache.inodes.get_mut(inode)
                             {
                                 entry.created_under_dir_lease = None;
-                                entry.unpublished_size = false;
+                                let is_split = uploaded_files
+                                    .iter()
+                                    .any(|uf| uf.inode == *inode && uf.split);
+                                if !is_split {
+                                    entry.unpublished_size = false;
+                                    entry.pending_trailing_truncate = false;
+                                }
                                 entry.drop_unreferenced_unlinked_dirty();
                                 if !entry.has_unpublished_state() {
                                     entry.dirty_mtime_unix_ms = None;
@@ -1245,7 +1338,16 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                             }
                         }
                         for uf in uploaded_files {
+                            if uf.split {
+                                split_inodes.push(uf.inode);
+                            }
                             if let Some(entry) = cache.inodes.get_mut(&uf.inode) {
+                                if uf.split {
+                                    entry.attr.size = uf.new_size;
+                                    let needs_tail = entry.local_size > uf.new_size;
+                                    entry.unpublished_size = needs_tail;
+                                    entry.pending_trailing_truncate = needs_tail;
+                                }
                                 entry.mark_published(uf.committed, uf.new_size, uf.mtime_unix_ms);
                             }
                         }
@@ -1253,6 +1355,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     self.dir_leases
                         .complete_flush_batch(batch.root_dir, &batch.ops);
                     total_applied = total_applied.saturating_add(applied);
+                    max_ops = default_max_ops;
+
+                    for split_inode in split_inodes {
+                        self.publish_inode_internal(split_inode, usize::MAX, false)?;
+                    }
                 }
                 Ok(_) => {
                     self.dir_leases
@@ -2248,6 +2355,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 if let Some(entry) = cache.inodes.get_mut(&inode) {
                     entry.truncate_local(new_size);
                     entry.unpublished_size = false;
+                    entry.pending_trailing_truncate = false;
                     entry.attr = attr.clone();
                     entry.local_size = new_size;
                 }
@@ -3501,47 +3609,91 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     }
 
     /// Pack dirty page snapshots contiguously into one `upload_extent_data` call and return
-    /// aligned [`ExtentDelta`] descriptors referencing slices of the uploaded blob.
+    /// coalesced [`UploadedExtentRun`] descriptors referencing slices of the uploaded blob.
     fn upload_dirty_snapshots(
         &self,
         snaps: &[DirtyPageSnapshot],
-    ) -> Result<Vec<ExtentDelta>, VolumeClientError> {
-        let total_len: usize = snaps.iter().map(|s| s.bytes.len()).sum();
-        let mut packed = Vec::with_capacity(total_len);
-        for snap in snaps {
-            packed.extend_from_slice(&snap.bytes);
+    ) -> Result<Vec<UploadedExtentRun>, VolumeClientError> {
+        if snaps.is_empty() {
+            return Ok(Vec::new());
         }
 
-        let (blob_id, base_offset, uploaded_len) = self.uploader.upload_extent_data(&packed)?;
-        if (uploaded_len as usize) < total_len {
-            return Err(VolumeClientError::BlobIo(format!(
-                "uploader returned short slice {uploaded_len} < {total_len}"
-            )));
+        let mut runs: Vec<UploadedExtentRun> = Vec::new();
+        let mut batch_start = 0usize;
+
+        while batch_start < snaps.len() {
+            let mut batch_end = batch_start;
+            let mut batch_len = 0usize;
+            while batch_end < snaps.len() {
+                let page_len = snaps[batch_end].bytes.len();
+                if batch_end > batch_start
+                    && batch_len.saturating_add(page_len) > MAX_EXTENT_UPLOAD_BYTES
+                {
+                    break;
+                }
+                batch_len = batch_len.saturating_add(page_len);
+                batch_end += 1;
+            }
+
+            let mut packed = Vec::with_capacity(batch_len);
+            for snap in &snaps[batch_start..batch_end] {
+                packed.extend_from_slice(&snap.bytes);
+            }
+
+            let (blob_id, base_offset, uploaded_len) = self.uploader.upload_extent_data(&packed)?;
+            if (uploaded_len as usize) < batch_len {
+                return Err(VolumeClientError::BlobIo(format!(
+                    "uploader returned short slice {uploaded_len} < {batch_len}"
+                )));
+            }
+
+            let mut rel = 0u32;
+            let batch_run_start = runs.len();
+            for (rel_idx, snap) in snaps[batch_start..batch_end].iter().enumerate() {
+                let idx = batch_start + rel_idx;
+                let len_u32 = u32::try_from(snap.bytes.len()).map_err(|_| {
+                    VolumeClientError::InvalidArgument("dirty page exceeds u32".into())
+                })?;
+                let slice_off = base_offset.checked_add(rel).ok_or_else(|| {
+                    VolumeClientError::BlobIo("blob slice offset overflow".into())
+                })?;
+                let coalesced = if runs.len() > batch_run_start
+                    && let Some(last) = runs.last_mut()
+                    && let ExtentBacking::Blob(ref mut blob) = last.delta.backing
+                    && last.delta.file_offset.checked_add(last.delta.len) == Some(snap.file_offset)
+                    && blob.offset.checked_add(blob.len) == Some(slice_off)
+                    && let Some(new_blob_len) = blob.len.checked_add(len_u32)
+                {
+                    blob.len = new_blob_len;
+                    last.delta.len = u64::from(new_blob_len);
+                    last.snap_range.end = idx + 1;
+                    true
+                } else {
+                    false
+                };
+                if !coalesced {
+                    runs.push(UploadedExtentRun {
+                        delta: ExtentDelta {
+                            file_offset: snap.file_offset,
+                            len: u64::from(len_u32),
+                            backing: ExtentBacking::Blob(BlobSlice {
+                                blob_id,
+                                offset: slice_off,
+                                len: len_u32,
+                            }),
+                        },
+                        snap_range: idx..idx + 1,
+                    });
+                }
+                rel = rel.checked_add(len_u32).ok_or_else(|| {
+                    VolumeClientError::BlobIo("blob slice length overflow".into())
+                })?;
+            }
+
+            batch_start = batch_end;
         }
 
-        let mut deltas = Vec::with_capacity(snaps.len());
-        let mut rel = 0u32;
-        for snap in snaps {
-            let len_u32 = u32::try_from(snap.bytes.len())
-                .map_err(|_| VolumeClientError::InvalidArgument("dirty page exceeds u32".into()))?;
-            let slice_off = base_offset
-                .checked_add(rel)
-                .ok_or_else(|| VolumeClientError::BlobIo("blob slice offset overflow".into()))?;
-            deltas.push(ExtentDelta {
-                file_offset: snap.file_offset,
-                len: u64::from(len_u32),
-                backing: ExtentBacking::Blob(BlobSlice {
-                    blob_id,
-                    offset: slice_off,
-                    len: len_u32,
-                }),
-            });
-            rel = rel
-                .checked_add(len_u32)
-                .ok_or_else(|| VolumeClientError::BlobIo("blob slice length overflow".into()))?;
-        }
-
-        Ok(deltas)
+        Ok(runs)
     }
 
     /// Core publish implementation supporting both full single-shot publish and bounded
@@ -3559,7 +3711,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         }
 
         // Check whether any unpublished state exists and whether we hold a lease.
-        let (needs_publish, has_dirty, existing_epoch) = {
+        let (needs_publish, has_dirty, has_trailing_size, existing_epoch) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = cache.inodes.get(&inode) else {
                 return Ok(PublishStats::default());
@@ -3567,17 +3719,19 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             (
                 entry.needs_publish(),
                 entry.has_dirty_data(),
+                entry.pending_trailing_truncate && entry.local_size > entry.attr.size,
                 entry.lease.map(|l| l.epoch),
             )
         };
         if !needs_publish {
             return Ok(PublishStats::default());
         }
-        if !has_dirty {
-            // `needs_publish()` is true without dirty pages only when `unpublished_size` is set
-            // on a non-unlinked file whose directory lease was lost before the file was ever
-            // published. Never send a size-changing RPC for it; leave `unpublished_size` set so
-            // `sync_mount` / `flush_all_and_release_idle` report the lost inode.
+        if !has_dirty && !has_trailing_size {
+            // `needs_publish()` is true without dirty pages or a pending post-create size
+            // extension only when `unpublished_size` is set on a non-unlinked file whose
+            // directory lease was lost before the file was ever published. Never send a
+            // size-changing RPC for it; leave `unpublished_size` set so `sync_mount` /
+            // `flush_all_and_release_idle` report the lost inode.
             return Err(VolumeClientError::InconsistentState(format!(
                 "inode {inode} has unpublished local size after directory lease loss"
             )));
@@ -3672,13 +3826,29 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
         let mut stats = PublishStats::default();
         let mut rebase_attempts = 0usize;
+        let always_enforce_versions =
+            self.config.extent_conflict_policy != ExtentConflictPolicy::LastPublishWins;
+        let max_frame_len = self.session.transport().max_frame_len();
         loop {
             let (chunk, mtime_unix_ms) = {
                 let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = cache.inodes.get_mut(&inode) else {
                     break;
                 };
-                let chunk = entry.snapshot_dirty_chunk_for_publish(chunk_limit);
+                let chunk = match entry.snapshot_dirty_chunk_for_publish_bounded(
+                    chunk_limit,
+                    always_enforce_versions,
+                    max_frame_len,
+                ) {
+                    Ok(chunk) => chunk,
+                    Err(err) => {
+                        drop(cache);
+                        if acquired_ephemeral_lease {
+                            self.release_ephemeral_lease(inode, lease_epoch);
+                        }
+                        return Err(err.into());
+                    }
+                };
                 let mtime = entry.dirty_mtime_unix_ms.unwrap_or_else(now_unix_ms);
                 (chunk, mtime)
             };
@@ -3688,8 +3858,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             }
 
             let chunk_bytes: u64 = chunk.iter().map(|s| s.bytes.len() as u64).sum();
-            let deltas = match self.upload_dirty_snapshots(&chunk) {
-                Ok(deltas) => deltas,
+            let runs = match self.upload_dirty_snapshots(&chunk) {
+                Ok(runs) => runs,
                 Err(err) => {
                     if acquired_ephemeral_lease {
                         self.release_ephemeral_lease(inode, lease_epoch);
@@ -3697,10 +3867,10 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     return Err(err);
                 }
             };
+            let deltas: Vec<ExtentDelta> = runs.iter().map(|r| r.delta.clone()).collect();
 
-            let enforce_versions = self.config.extent_conflict_policy
-                != ExtentConflictPolicy::LastPublishWins
-                || chunk.iter().any(|s| s.strict_version_check);
+            let enforce_versions =
+                always_enforce_versions || chunk.iter().any(|s| s.strict_version_check);
             let expected_base_versions = if enforce_versions {
                 Some(
                     chunk
@@ -3715,7 +3885,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             let publish_res = self.rpc(VolumeRequest::Publish {
                 inode,
                 lease_epoch,
-                deltas: deltas.clone(),
+                deltas,
                 mtime_unix_ms,
                 expected_base_versions,
             });
@@ -3727,24 +3897,16 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 }) => {
                     rebase_attempts = 0;
                     let ver_map: HashMap<u64, u64> = committed_versions.into_iter().collect();
-                    let mut committed = Vec::with_capacity(chunk.len());
-                    for (snap, delta) in chunk.into_iter().zip(deltas) {
-                        let ver = ver_map
-                            .get(&delta.file_offset)
-                            .copied()
-                            .unwrap_or(snap.base_version + 1);
-                        committed.push((
-                            snap.file_offset,
-                            snap.write_gen,
-                            Extent {
-                                file_offset: delta.file_offset,
-                                len: delta.len,
-                                backing: delta.backing,
-                                version: ver,
-                            },
-                            snap.bytes,
-                        ));
-                    }
+                    let committed = build_committed_extents(runs, &chunk, |delta, slice| {
+                        ver_map.get(&delta.file_offset).copied().unwrap_or_else(|| {
+                            slice
+                                .iter()
+                                .map(|s| s.base_version)
+                                .max()
+                                .unwrap_or(0)
+                                .saturating_add(1)
+                        })
+                    });
 
                     let bytes_remaining = {
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -3841,6 +4003,76 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         return Err(rebase_err);
                     }
                     let _ = err;
+                }
+                Err(err) => {
+                    if acquired_ephemeral_lease {
+                        self.release_ephemeral_lease(inode, lease_epoch);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        // If a split `CreateFile` had a trailing local truncate extending past the last dirty
+        // page, publish that final size via `Truncate` under the active lease.
+        let pending_truncate = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.inodes.get(&inode).and_then(|entry| {
+                if entry.pending_trailing_truncate
+                    && entry.local_size > entry.attr.size
+                    && !entry.unlinked
+                {
+                    Some((
+                        entry.local_size,
+                        entry.dirty_mtime_unix_ms.unwrap_or_else(now_unix_ms),
+                    ))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((target_size, mtime_unix_ms)) = pending_truncate {
+            match self.rpc(VolumeRequest::Truncate {
+                inode,
+                new_size: target_size,
+                lease_epoch: Some(lease_epoch),
+                mtime_unix_ms,
+            }) {
+                Ok(VolumeResponse::Attr { attr }) => {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = cache.inodes.get_mut(&inode) {
+                        entry.attr = attr;
+                        entry.local_size = entry.local_size.max(entry.attr.size);
+                        if entry.local_size == entry.attr.size {
+                            entry.unpublished_size = false;
+                            entry.pending_trailing_truncate = false;
+                        }
+                        if !entry.has_unpublished_state() {
+                            entry.dirty_mtime_unix_ms = None;
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if acquired_ephemeral_lease {
+                        self.release_ephemeral_lease(inode, lease_epoch);
+                    }
+                    return Err(VolumeClientError::UnexpectedResponse("Attr"));
+                }
+                Err(err) if err.is_stale_lease_epoch() => {
+                    {
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = cache.inodes.get_mut(&inode)
+                            && entry.lease.is_none_or(|l| l.epoch == lease_epoch)
+                        {
+                            entry.mark_lease_revoked_preserve_dirty();
+                        }
+                    }
+                    self.session.untrack_file_lease_epoch(inode, lease_epoch);
+                    return Err(VolumeClientError::StaleLeaseEpoch {
+                        inode,
+                        expected: None,
+                        provided: lease_epoch,
+                    });
                 }
                 Err(err) => {
                     if acquired_ephemeral_lease {

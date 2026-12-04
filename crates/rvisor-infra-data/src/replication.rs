@@ -50,7 +50,7 @@ pub enum RegionHealth {
 }
 
 #[inline]
-fn is_connectivity_error(err: &DataError) -> bool {
+pub(crate) fn is_connectivity_error(err: &DataError) -> bool {
     matches!(
         err,
         DataError::Io(_) | DataError::Timeout(_) | DataError::Draining(_)
@@ -493,6 +493,23 @@ impl RegionConnPool {
         st.health
     }
 
+    /// Record a non-timeout reply received from a forwarded RPC (`Ok` or a decoded non-connectivity
+    /// peer error). Atomically resets counted failures and transitions `Degraded -> Recovering`
+    /// under the health mutex. Never promotes out of `Blackout` (reserved for `probe_region` and
+    /// explicit `set_health` overrides).
+    fn record_forward_reply(&self) -> RegionHealth {
+        let mut st = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        if let Some(hook) = tests::AT_FORWARD_REPLY.take() {
+            hook();
+        }
+        if st.health == RegionHealth::Degraded {
+            st.consecutive_failures = 0;
+            st.health = RegionHealth::Recovering;
+        }
+        st.health
+    }
+
     fn complete_recovery(&self) -> RegionHealth {
         let mut st = self.health.lock().unwrap_or_else(|e| e.into_inner());
         st.consecutive_failures = 0;
@@ -655,24 +672,19 @@ impl RemoteRegionPool {
         let timeout = read_timeout_for_request(opcode, payload);
         let mut conn = pool.checkout();
         let res = conn.call_raw_with_timeout(opcode, flags, payload, timeout);
-        let peer_timeout = conn.answered && matches!(res, Err(DataError::Timeout(_)));
-        pool.checkin(conn);
-        match &res {
-            Ok(_) => {
-                if pool.health() == RegionHealth::Degraded {
-                    pool.record_reachable();
-                }
+        let answered = conn.answered;
+        let peer_timeout = answered && matches!(res, Err(DataError::Timeout(_)));
+        let keep_conn = match &res {
+            Ok(_) => pool.record_forward_reply() != RegionHealth::Blackout,
+            Err(_) if peer_timeout => pool.record_timeout_answer() != RegionHealth::Blackout,
+            Err(err) if is_connectivity_error(err) => {
+                pool.record_failure() != RegionHealth::Blackout
             }
-            Err(_) if peer_timeout => {
-                pool.record_timeout_answer();
-            }
-            Err(err) => {
-                if is_connectivity_error(err) {
-                    pool.record_failure();
-                } else if pool.health() == RegionHealth::Degraded {
-                    pool.record_reachable();
-                }
-            }
+            Err(_) if answered => pool.record_forward_reply() != RegionHealth::Blackout,
+            Err(_) => pool.health() != RegionHealth::Blackout,
+        };
+        if keep_conn {
+            pool.checkin(conn);
         }
         res
     }
@@ -745,6 +757,8 @@ mod tests {
 
     thread_local! {
         pub(super) static AT_TIMEOUT_ANSWER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static AT_FORWARD_REPLY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::Cell::new(None) };
     }
 
@@ -1106,5 +1120,115 @@ mod tests {
     fn a_request_that_moves_a_cursor_is_not_retried() {
         assert!(!is_retryable_opcode(Opcode::RingSeek));
         assert!(!is_retryable_opcode(Opcode::RingFetch));
+    }
+
+    #[test]
+    fn a_forwarded_ok_reply_that_arrives_in_blackout_does_not_undo_blackout_or_pool_its_connection()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (holding, held) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let peer = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let (mut first, _) = listener.accept().unwrap();
+            let request = read_raw_frame(&mut first, &mut buf).unwrap().unwrap();
+            let _ = holding.send(());
+            for _ in 0..3 {
+                let (mut lost, _) = listener.accept().unwrap();
+                let _ = read_raw_frame(&mut lost, &mut buf);
+            }
+            let _ = released.recv_timeout(PEER_DONE);
+            let mut ok = frame(Opcode::CounterAdd, StatusCode::Ok, &7i64.to_le_bytes());
+            ok[12..20].copy_from_slice(&request.stream_id.to_le_bytes());
+            first.write_all(&ok).unwrap();
+        });
+        let pool = Arc::new(pool_of_one(addr));
+        let late = {
+            let pool = pool.clone();
+            thread::spawn(move || {
+                let mut add = 1u64.to_le_bytes().to_vec();
+                add.extend_from_slice(&1i64.to_le_bytes());
+                pool.forward_raw("home", Opcode::CounterAdd, 0, &add)
+            })
+        };
+        let peer_holds = held.recv_timeout(PEER_DONE);
+        for _ in 0..3 {
+            let _ = forward_add(&pool);
+        }
+        let before = region_state(&pool);
+        let _ = release.send(());
+        let res = late.join().unwrap();
+        assert!(
+            peer_holds.is_ok(),
+            "the peer did not read the first request"
+        );
+        assert_eq!(before, (RegionHealth::Blackout, 3, 0));
+        assert!(res.is_ok(), "expected Ok reply, got {res:?}");
+        assert_eq!(region_state(&pool), (RegionHealth::Blackout, 3, 0));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_forwarded_ok_reply_on_degraded_promotes_under_the_health_lock() {
+        let ok_reply = || {
+            Answer::Send(frame(
+                Opcode::CounterAdd,
+                StatusCode::Ok,
+                &7i64.to_le_bytes(),
+            ))
+        };
+        let (addr, requests_read) = conversing_peer(vec![Answer::Close, Answer::Close, ok_reply()]);
+        let pool = Arc::new(pool_of_one(addr));
+        for _ in 0..2 {
+            let _ = forward_add(&pool);
+        }
+        assert_eq!(region_state(&pool), (RegionHealth::Degraded, 2, 0));
+
+        let (reached, at_decision) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let forwarding = {
+            let pool = pool.clone();
+            thread::spawn(move || {
+                AT_FORWARD_REPLY.set(Some(Box::new(move || {
+                    let _ = reached.send(());
+                    let _ = held.recv_timeout(PEER_DONE);
+                })));
+                let mut add = 1u64.to_le_bytes().to_vec();
+                add.extend_from_slice(&1i64.to_le_bytes());
+                pool.forward_raw("home", Opcode::CounterAdd, 0, &add)
+            })
+        };
+        let deciding = at_decision.recv_timeout(PEER_DONE);
+        let locked = matches!(
+            pool.regions["home"].health.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        );
+        let _ = release.send(());
+        let res = forwarding.join().unwrap();
+        assert!(
+            deciding.is_ok(),
+            "the forward did not classify its Ok reply"
+        );
+        assert!(
+            locked,
+            "the Degraded -> Recovering transition ran outside the health lock"
+        );
+        assert!(res.is_ok(), "expected Ok reply, got {res:?}");
+        assert_eq!(region_state(&pool), (RegionHealth::Recovering, 0, 1));
+        assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(3));
+    }
+
+    #[test]
+    fn probe_region_still_promotes_blackout_to_recovering() {
+        let ping_ok = Answer::Send(frame(Opcode::Ping, StatusCode::Ok, &0u64.to_le_bytes()));
+        let (addr, requests_read) = conversing_peer(vec![ping_ok]);
+        let pool = pool_of_one(addr);
+        assert!(pool.set_region_health("home", RegionHealth::Blackout));
+        assert_eq!(region_state(&pool), (RegionHealth::Blackout, 3, 0));
+        let health = pool.probe_region("home").expect("probe succeeds");
+        assert_eq!(health, RegionHealth::Recovering);
+        assert_eq!(region_state(&pool), (RegionHealth::Recovering, 0, 1));
+        assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(1));
     }
 }

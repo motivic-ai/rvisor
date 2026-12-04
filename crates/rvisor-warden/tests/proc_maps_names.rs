@@ -214,11 +214,21 @@ fn main() {
     assert_ne!(ptr as isize, -1, "mmap /dev/zero failed");
     unsafe { close(fd) };
 
+    use std::os::unix::fs::MetadataExt;
+    let exe_dev_before = fs::metadata("/bin/maps-guest").expect("stat exe").dev();
+    let dz_dev_before = fs::metadata("/dev/zero").expect("stat /dev/zero").dev();
+    println!("DEVS_BEFORE={exe_dev_before},{dz_dev_before}");
     println!("READY");
     // Sleep briefly so the test harness takes a live snapshot while we are alive.
     std::thread::sleep(Duration::from_millis(400));
+    let exe_dev_after = fs::metadata("/bin/maps-guest").expect("stat exe after").dev();
+    let dz_dev_after = fs::metadata("/dev/zero").expect("stat /dev/zero after").dev();
+    println!("DEVS_AFTER={exe_dev_after},{dz_dev_after}");
     let maps = fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
     print!("---MAPS---\n{maps}---END---\n");
+    fs::remove_file("/bin/maps-guest").expect("unlink /bin/maps-guest after restore");
+    let maps_unlinked = fs::read_to_string("/proc/self/maps").expect("read maps after unlink");
+    print!("---MAPS_UNLINKED---\n{maps_unlinked}---END_UNLINKED---\n");
     std::hint::black_box(new_brk);
     std::hint::black_box(ptr);
 }
@@ -449,5 +459,106 @@ fn e2e_proc_self_maps_survives_execve_and_snapshot_restore() {
     assert!(
         restored_maps.lines().any(|l| l.ends_with(" [vvar]")),
         "restored /proc/self/maps missing [vvar]:\n{restored_maps}"
+    );
+
+    // Item 1: st_dev is preserved across restore, matches /proc/self/maps major:minor,
+    // and unlinking /bin/maps-guest AFTER restore immediately shows " (deleted)".
+    let devs_after_line = restored_maps
+        .lines()
+        .find(|l| l.starts_with("DEVS_AFTER="))
+        .expect("DEVS_AFTER line");
+    let mut devs_after = devs_after_line
+        .trim_start_matches("DEVS_AFTER=")
+        .split(',')
+        .map(|s| s.parse::<u64>().unwrap());
+    let exe_dev_after = devs_after.next().unwrap();
+    let dz_dev_after = devs_after.next().unwrap();
+    let fmt_dev = |d: u64| {
+        let maj = ((d >> 8) & 0xfff) | ((d >> 32) & !0xfff);
+        let min = (d & 0xff) | ((d >> 12) & !0xff);
+        format!("{maj:02x}:{min:02x}")
+    };
+    let maps_section = restored_maps
+        .split("---MAPS---\n")
+        .nth(1)
+        .unwrap()
+        .split("---END---")
+        .next()
+        .unwrap();
+    let exe_lines: Vec<&str> = maps_section
+        .lines()
+        .filter(|l| l.ends_with(" /bin/maps-guest"))
+        .collect();
+    assert!(!exe_lines.is_empty(), "missing exe lines:\n{maps_section}");
+    for line in &exe_lines {
+        let dev_col = line.split_whitespace().nth(3).unwrap();
+        assert_eq!(
+            dev_col,
+            fmt_dev(exe_dev_after),
+            "exe maps dev must match stat after restore:\n{line}"
+        );
+    }
+    let dz_line = maps_section
+        .lines()
+        .find(|l| l.ends_with(" /dev/zero"))
+        .expect("missing /dev/zero line");
+    assert_eq!(
+        dz_line.split_whitespace().nth(3).unwrap(),
+        fmt_dev(dz_dev_after),
+        "/dev/zero maps dev must match stat after restore:\n{dz_line}"
+    );
+
+    // Item 2: non-zero file offsets of private non-image mappings survive restore.
+    assert!(
+        exe_lines.iter().any(|l| l
+            .split_whitespace()
+            .nth(2)
+            .is_some_and(|off| off != "00000000")),
+        "expected non-zero file offset for /bin/maps-guest segment after restore:\n{maps_section}"
+    );
+
+    // Item 1 (deleted): unlinking /bin/maps-guest AFTER restore immediately shows " (deleted)".
+    let unlinked_section = restored_maps
+        .split("---MAPS_UNLINKED---\n")
+        .nth(1)
+        .unwrap()
+        .split("---END_UNLINKED---")
+        .next()
+        .unwrap();
+    assert!(
+        unlinked_section
+            .lines()
+            .any(|l| l.ends_with(" /bin/maps-guest (deleted)")),
+        "expected /bin/maps-guest (deleted) after post-restore unlink:\n{unlinked_section}"
+    );
+
+    // Item 5: proc_meta_v1 is refused upfront when loading the manifest (before SnapshotEngine::restore).
+    let mut v1_manifest = committed.manifest.clone();
+    for root_ref in &mut v1_manifest.fs_roots {
+        if root_ref.fs_kind == "proc_meta_v2" {
+            root_ref.fs_kind = "proc_meta_v1".to_string();
+        }
+    }
+    // Point memory_tree_root at a missing blob so if SnapshotEngine::restore ran first, it
+    // would fail with a missing-blob error instead of InvalidManifest("...proc_meta_v1...").
+    let mut missing = v1_manifest.memory_tree_root.unwrap().to_bytes();
+    missing[1] ^= 0xff;
+    v1_manifest.memory_tree_root = Some(rvisor_blob::BlobId::from_bytes(missing));
+    let (v1_id, _) = v1_manifest
+        .commit(store.as_ref())
+        .expect("commit v1 manifest");
+    let err = match RunningSandbox::restore_on_backend(
+        PlatformBackend::Auto,
+        &store,
+        &v1_id,
+        RestoreOptions::resume(1),
+    ) {
+        Ok(_) => panic!("proc_meta_v1 manifest must be refused"),
+        Err(err) => err,
+    };
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("proc_meta_v1"),
+        "expected early proc_meta_v1 refusal, got: {msg}"
     );
 }
