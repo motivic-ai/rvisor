@@ -3387,11 +3387,22 @@ fn run_session(
         (hook, None)
     } else {
         let command = if let Some(command) = config.gpu_scrub_command {
+            let scrub_uid = gpu_broker
+                .as_ref()
+                .map(|m| m.config().broker_uid)
+                .or(config.gpu_broker_uid);
+            let scrub_gid = gpu_broker
+                .as_ref()
+                .map(|m| m.config().broker_gid)
+                .or(config.gpu_broker_gid);
             Some(CommandGpuScrubber {
                 worker_binary: worker_binary()?,
                 command,
                 timeout: Duration::from_millis(config.gpu_scrub_timeout_ms),
                 stop: Arc::new(AtomicBool::new(false)),
+                uid: scrub_uid,
+                gid: scrub_gid,
+                temp_root: journal.dir().join("gpu-scrub-tmp"),
             })
         } else {
             None
@@ -3774,8 +3785,39 @@ fn open_host_gpu_cleanup(
     command: Option<CommandGpuScrubber>,
     recovery: io::Result<HashSet<JobId>>,
 ) -> io::Result<(GpuCleanupHook, Option<crate::hooks::ScrubThread>)> {
-    if slots.is_empty() && !broker_configured {
+    open_host_gpu_cleanup_with_log(
+        slots,
+        broker_root,
+        broker_configured,
+        mark_dir,
+        command,
+        recovery,
+        &mut io::stderr(),
+    )
+}
+
+fn open_host_gpu_cleanup_with_log(
+    slots: Vec<rvisor_warden_gpu::scrub::GpuSlotKey>,
+    broker_root: Option<&Path>,
+    broker_configured: bool,
+    mark_dir: PathBuf,
+    command: Option<CommandGpuScrubber>,
+    recovery: io::Result<HashSet<JobId>>,
+    log: &mut impl Write,
+) -> io::Result<(GpuCleanupHook, Option<crate::hooks::ScrubThread>)> {
+    if slots.is_empty() && !broker_configured && command.is_none() {
         return Ok((GpuCleanupHook::default_for_gpu_count(0), None));
+    }
+    if slots.is_empty() {
+        let _ = writeln!(log, "rvisor-worker: GPU slots at start: none found");
+    } else {
+        let listed: Vec<String> = slots.iter().map(|s| format!("{s:?}")).collect();
+        let _ = writeln!(
+            log,
+            "rvisor-worker: GPU slots at start: {} ({})",
+            slots.len(),
+            listed.join(", ")
+        );
     }
     let root = broker_root.unwrap_or(Path::new("/")).to_path_buf();
     let stop = command.as_ref().map(|cmd| cmd.stop.clone());
@@ -3802,6 +3844,32 @@ fn open_host_gpu_cleanup(
         GpuCleanupHook::with_persisted_adapter(adapter, None),
         thread,
     ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn open_host_gpu_cleanup_from_root_with_log(
+    root: &Path,
+    broker_configured: bool,
+    mark_dir: PathBuf,
+    command: Option<CommandGpuScrubber>,
+    recovery: io::Result<HashSet<JobId>>,
+    log: &mut impl Write,
+) -> io::Result<(GpuCleanupHook, Option<crate::hooks::ScrubThread>)> {
+    let inventory = host_gpu_inventory(root, log);
+    let slots = inventory
+        .nvidia
+        .as_ref()
+        .map(|nv| nv.assignable_slots())
+        .unwrap_or_default();
+    open_host_gpu_cleanup_with_log(
+        slots,
+        Some(root),
+        broker_configured,
+        mark_dir,
+        command,
+        recovery,
+        log,
+    )
 }
 
 pub(crate) fn signal_shutdown(
@@ -8104,6 +8172,128 @@ mod tests {
                 "{log}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu_scrub_opener_logs_mixed_inventory_and_scrubs_healthy_card() {
+        use rvisor_warden_gpu::{inventory::parse_gpu_uuid, scrub::GpuSlotKey};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TestTempDir::new("gpu-opener-mixed-inv");
+        let root = tmp.0.join("sysfs");
+        let gpus = root.join("proc/driver/nvidia/gpus");
+        fs::create_dir_all(&gpus).unwrap();
+        fs::write(
+            root.join("proc/driver/nvidia/version"),
+            "NVRM version: NVIDIA UNIX x86_64 580.105.08",
+        )
+        .unwrap();
+        let healthy_uuid = "GPU-22222222-3333-4444-5555-666666666666";
+        // Card 0: unreadable information directory
+        fs::create_dir_all(gpus.join("0000:00:00.0/information")).unwrap();
+        // Card 1: healthy
+        fs::create_dir(gpus.join("0000:01:00.0")).unwrap();
+        fs::write(
+            gpus.join("0000:01:00.0/information"),
+            format!(
+                "Model: NVIDIA H100\nDevice Minor: 1\nBus Location: 0000:01:00.0\nGPU UUID: {healthy_uuid}\n"
+            ),
+        )
+        .unwrap();
+        // Card 2: unusable UUID
+        fs::create_dir(gpus.join("0000:02:00.0")).unwrap();
+        fs::write(
+            gpus.join("0000:02:00.0/information"),
+            "Model: NVIDIA H100\nDevice Minor: 2\nBus Location: 0000:02:00.0\nGPU UUID: GPU-????\n",
+        )
+        .unwrap();
+
+        let scrub_cmd = tmp.0.join("stub-scrub.sh");
+        fs::write(
+            &scrub_cmd,
+            "#!/bin/sh\necho \"scrub: clean card=$1 covered_mib=1\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&scrub_cmd, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let worker_bin = std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .map(|dir| dir.join("rvisor-worker"))
+            .find(|exe| exe.is_file())
+            .expect("built rvisor-worker bundle");
+
+        let mut log = Vec::new();
+        let (hook, scrub_thread) = open_host_gpu_cleanup_from_root_with_log(
+            &root,
+            true,
+            tmp.0.join("clean-marks"),
+            Some(CommandGpuScrubber {
+                worker_binary: worker_bin,
+                command: scrub_cmd,
+                timeout: Duration::from_secs(10),
+                stop: Arc::new(AtomicBool::new(false)),
+                uid: None,
+                gid: None,
+                temp_root: tmp.0.join("scrub-tmp"),
+            }),
+            Ok(HashSet::new()),
+            &mut log,
+        )
+        .expect("open_host_gpu_cleanup_from_root_with_log");
+
+        let expected_slot = GpuSlotKey::whole_gpu(1, parse_gpu_uuid(healthy_uuid).unwrap());
+        let log_text = String::from_utf8(log).unwrap();
+        assert!(
+            log_text.contains("card 0000:00:00.0:"),
+            "expected unreadable card warning in opener log: {log_text}"
+        );
+        assert!(
+            log_text.contains("card 0000:02:00.0: no usable `GPU UUID`"),
+            "expected bad-UUID card warning in opener log: {log_text}"
+        );
+        assert!(
+            log_text.contains("rvisor-worker: GPU slots at start: 1 (")
+                && log_text.contains(&format!("{expected_slot:?}")),
+            "expected start slot list in opener log: {log_text}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let leased = loop {
+            if let Ok(slots) =
+                hook.acquire_clean_slots(JobId::new(1, 77), 1, rvisor_protocol::GpuKind::ANY)
+            {
+                break slots;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "healthy card was never scrubbed to Clean and leased"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(leased, vec![expected_slot]);
+        drop(scrub_thread);
+
+        // Also verify empty inventory logs `none found`.
+        let empty_root = tmp.0.join("empty-sysfs");
+        fs::create_dir_all(&empty_root).unwrap();
+        let mut empty_log = Vec::new();
+        let (_hook2, thread2) = open_host_gpu_cleanup_from_root_with_log(
+            &empty_root,
+            true,
+            tmp.0.join("clean-marks-empty"),
+            None,
+            Ok(HashSet::new()),
+            &mut empty_log,
+        )
+        .expect("open empty inventory");
+        drop(thread2);
+        let empty_text = String::from_utf8(empty_log).unwrap();
+        assert!(
+            empty_text.contains("rvisor-worker: GPU slots at start: none found"),
+            "expected none-found start line: {empty_text}"
+        );
     }
 
     #[test]

@@ -97,6 +97,9 @@ echo "scrub: clean card=$1${suffix-} covered_mib=1"
             command: self.0.join("scrub"),
             timeout,
             stop: stop.clone(),
+            uid: None,
+            gid: None,
+            temp_root: self.0.join("scrub-tmp"),
         };
         let adapter = Arc::new(
             PersistedGpuScrubAdapter::open(
@@ -1045,4 +1048,87 @@ fn gpu_scrub_split_verdict_survives_pipe_reads() {
     assert!(line.last_clean);
     line.append(b" \t\r\x0b\x0c\n");
     assert!(line.last_clean);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn timed_out_scrub_removes_its_tmpdir() {
+    let f = Fixture::new();
+    let recorded_tmpdir = f.0.join("recorded-tmpdir");
+    write_script(
+        &f.0.join("body"),
+        &format!(
+            "printf '%s' \"$TMPDIR\" > \"{}\"\n\
+             printf 'leftover' > \"$TMPDIR/artifact.tmp\"\n\
+             mkdir -p \"$TMPDIR/nested\" && printf 'x' > \"$TMPDIR/nested/file\"\n\
+             exec sleep 60\n",
+            recorded_tmpdir.display()
+        ),
+    );
+    let slot = card(1);
+    let (adapter, _scanner) = f.open(&[slot], "boot", Duration::from_millis(150));
+    until("timed out scrub recorded", || {
+        failure(&adapter, &slot)
+            .as_deref()
+            .is_some_and(|m| m.contains("timed out"))
+    });
+    let used_tmpdir = PathBuf::from(fs::read_to_string(&recorded_tmpdir).unwrap());
+    assert!(
+        used_tmpdir.starts_with(f.0.join("scrub-tmp")),
+        "TMPDIR {} must live under worker temp_root",
+        used_tmpdir.display()
+    );
+    assert!(
+        !used_tmpdir.exists(),
+        "timed-out scrub TMPDIR {} must be removed even after SIGKILL",
+        used_tmpdir.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn command_scrubber_runs_with_configured_uid_gid_and_tmpdir() {
+    let f = Fixture::new();
+    let uid = current_process_uid();
+    let gid = rustix::process::getgid().as_raw();
+    let observed = f.0.join("observed");
+    write_script(
+        &f.0.join("body"),
+        &format!(
+            "printf '%s %s %s' \"$(id -u)\" \"$(id -g)\" \"$TMPDIR\" > \"{}\"\n\
+             printf 'ok' > \"$TMPDIR/probe\"\n\
+             echo \"scrub: clean card=$1 covered_mib=1\"\n",
+            observed.display()
+        ),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut scrubber = CommandGpuScrubber {
+        worker_binary: std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .map(|dir| dir.join("rvisor-worker"))
+            .find(|exe| exe.is_file())
+            .expect("built worker bundle"),
+        command: f.0.join("scrub"),
+        timeout: COMMAND_TIMEOUT,
+        stop,
+        uid: Some(uid),
+        gid: Some(gid),
+        temp_root: f.0.join("scrub-tmp"),
+    };
+    let slot = card(2);
+    scrubber
+        .scrub(&slot)
+        .expect("scrub with configured uid/gid");
+    let raw = fs::read_to_string(&observed).unwrap();
+    let mut parts = raw.split_whitespace();
+    assert_eq!(parts.next().unwrap().parse::<u32>().unwrap(), uid);
+    assert_eq!(parts.next().unwrap().parse::<u32>().unwrap(), gid);
+    let tmpdir = PathBuf::from(parts.next().unwrap());
+    assert!(tmpdir.starts_with(f.0.join("scrub-tmp")));
+    assert!(
+        !tmpdir.exists(),
+        "per-scrub TMPDIR {} must be removed after clean exit",
+        tmpdir.display()
+    );
 }
