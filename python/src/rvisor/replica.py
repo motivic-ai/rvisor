@@ -243,8 +243,8 @@ def _resolve_future(
     namespace: str,
     data_client: DataClient | None,
 ) -> bool:
-    control = Future(future, namespace=namespace, codec="bytes", data_client=data_client)
     try:
+        control = Future(future, namespace=namespace, codec="bytes", data_client=data_client)
         control.result(encode_result(ok=ok, payload=payload, job_id=job_id, attempts=attempts))
         return True
     except FutureResolvedError:
@@ -336,7 +336,10 @@ def run_batch(
             args, kwargs = pickle.loads(args_bytes)
             if not isinstance(args, (tuple, list)) or not isinstance(kwargs, dict):
                 raise TypeError("call arguments must be a (args, kwargs) pair")
+            if not all(isinstance(k, str) for k in kwargs):
+                raise TypeError("keyword argument names must be strings")
             args_tuple = tuple(args)
+            kw_keys = tuple(sorted(kwargs.keys()))
         except Exception as exc:  # noqa: BLE001 - isolate bad args to this caller
             if _resolve_future(
                 future,
@@ -351,7 +354,7 @@ def run_batch(
             else:
                 failed.add(idx)
             continue
-        sig = (len(args_tuple), tuple(sorted(kwargs.keys())))
+        sig = (len(args_tuple), kw_keys)
         groups.setdefault(sig, []).append(
             _PreparedCall(
                 index=idx,

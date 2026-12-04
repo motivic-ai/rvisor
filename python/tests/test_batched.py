@@ -468,6 +468,70 @@ class BatchedExecutionTests(unittest.TestCase):
         self.assertEqual(pickle.loads(self._get_result(f1)["payload"]), 2)
         self.assertEqual(pickle.loads(self._get_result(f3)["payload"]), 4)
 
+    def test_future_open_rvisor_error_nacks_only_failed_message(self) -> None:
+        stop_flag = [False]
+
+        @rvisor.batched(max_batch_size=2, wait_ms=0)
+        def predict(items: list[int]) -> list[int]:
+            stop_flag[0] = True
+            return [x * 3 for x in items]
+
+        f1 = self._future("open-1")
+        m1 = _FakeMessage(_make_call("open-1", (4,)))
+        m2 = _FakeMessage(_make_call("open-2", (5,)))
+        fq = _FakeQueue([m1, m2, None])
+
+        orig_future = Future
+
+        def flaky_future(name: str, *args: object, **kwargs: object) -> Future:
+            if name == "open-2":
+                raise RvisorError("create_or_open_object unavailable")
+            return orig_future(name, *args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch("rvisor.replica.Future", side_effect=flaky_future):
+            served = serve(predict, fq, namespace=self.ns, job_id="job-open", stopped=lambda: stop_flag[0], data_client=self.data)  # type: ignore[arg-type]
+
+        self.assertEqual(served, 1)
+        self.assertEqual((m1.acked, m1.nacked), (1, 0))
+        self.assertEqual((m2.acked, m2.nacked), (0, 1))
+        self.assertEqual(pickle.loads(self._get_result(f1)["payload"]), 12)
+
+    def test_non_string_kwargs_keys_isolated_to_caller(self) -> None:
+        def inc(items: list[int]) -> list[int]:
+            return [x + 1 for x in items]
+
+        f_bad = self._future("badkw-1")
+        f_good = self._future("badkw-2")
+        bad_raw = encode_call(
+            call_id="c-badkw",
+            future="badkw-1",
+            args=pickle.dumps(((), {1: "a", "b": 2}), protocol=pickle.HIGHEST_PROTOCOL),
+            deadline_unix_ms=int((time.time() + 60.0) * 1000),
+        )
+        items = [(bad_raw, 1), (_make_call("badkw-2", (9,)), 1)]
+        served, failed = run_batch(inc, items, namespace=self.ns, job_id="job-badkw", data_client=self.data)
+        self.assertEqual((served, failed), (2, set()))
+        bad_ans = self._get_result(f_bad)
+        self.assertFalse(bad_ans["ok"])
+        self.assertIn(b"TypeError:", bad_ans["payload"])
+        self.assertEqual(pickle.loads(self._get_result(f_good)["payload"]), 10)
+
+    def test_in_flight_deadline_interrupts_batch_and_acks(self) -> None:
+        stop_flag = [False]
+
+        @rvisor.batched(max_batch_size=2, wait_ms=0)
+        def slow(items: list[int]) -> list[int]:
+            stop_flag[0] = True
+            time.sleep(2.0)
+            return items
+
+        self._future("slow-1")
+        m1 = _FakeMessage(_make_call("slow-1", (1,), deadline_in=0.15))
+        fq = _FakeQueue([m1, None])
+        served = serve(slow, fq, namespace=self.ns, job_id="job-slow", stopped=lambda: stop_flag[0], data_client=self.data)  # type: ignore[arg-type]
+        self.assertEqual(served, 1)
+        self.assertEqual((m1.acked, m1.nacked), (1, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
