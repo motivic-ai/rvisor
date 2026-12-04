@@ -2877,3 +2877,192 @@ backends:       native, systrap/threads, systrap/default, ptrace/threads, ptrace
 | Slope ratio vs native | 1.00x | 8.86x | 8.60x | 12.58x | 12.44x | 13.47x | 10.93x |
 === RUN 3 EXIT=0 LOADAVG_AFTER: 8.66 7.77 8.84 5/8420 3600250 ===
 ```
+
+---
+
+## Fork + Execve Page-Fault Reduction (`process_churn`, issue #1416 item 2)
+
+Compares `origin/main` (`base`, `25f1cf31`) against eager prefaulting on `fork` + `execve` (`final`):
+- **Execve (`ElfImage::Content`, Opt A):** On in-process page-table backends (`PlatformCaps::native_dirty_tracking == true`, i.e. KVM), `load_elf64` calls `MmManager::prefault_file_range` on each `PT_LOAD` segment after `mmap_file` / BSS `zero_user` / `mprotect`, mapping already-resident `FileContent` extents directly (read-only for `MAP_PRIVATE` writable segments to preserve CoW, and skipping already-backed CoW BSS tail pages).
+- **Fork (`MmManager::fork_cow_with_hints`, Opt C):** On `native_dirty_tracking == true`, `clone_inner` passes `ForkHints { ip, sp, prefault_child: true }` to eagerly duplicate the single active stack page (`sp - 8`, avoiding CoW write faults in both parent and child) and install bounded child mappings (`<= 64` runs / `<= 512` anonymous pages, or only `sp_page` for larger processes; `<= 1024` resident file pages prioritizing `ip`).
+- **Stub-process backends (`systrap`, `ptrace`, `native_dirty_tracking == false`):** Both optimizations are gated off so stub backends stay on their baseline lazy-fault path (see exploratory 3-way comparison below showing why eager prefaulting regressed `ptrace`).
+
+- **Command:** `cargo xtask fixtures --arch x86_64`, `cargo build --release -p rvisor-warden --bin rvisor-warden` (built at `base` and `final`), `cargo build --release -p rvisor-warden --bench process_churn`, then 3 interleaved rounds of `RVISOR_WARDEN_BIN=<warden> <process_churn_bin>` (`N ∈ {0, 200, 800}`, 1 warm-up + 5 timed runs per `(column, N)`).
+- **Commits:** `base` `25f1cf31347126d5f118cce5329b1a6d7bcff72f`, `final` (this commit on top of `25f1cf31347126d5f118cce5329b1a6d7bcff72f`).
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` / `bench` profile (optimised).
+- **Machine:** AMD Ryzen 9 9950X3D (16 physical cores / 32 logical CPUs, `x86_64`, 64-byte cache lines, 4 KiB pages), Ubuntu 24.04 under WSL2, **Linux `6.18.58.1-microsoft-standard-WSL2`**, nested `/dev/kvm` enabled.
+- **Host load (1m / 5m / 15m):** shared machine; R1 `base` `15.00 -> 9.23`, R1 `final` `9.23 -> 5.89`, R2 `base` `5.89 -> 7.12`, R2 `final` `7.12 -> 9.74`, R3 `base` `9.74 -> 12.84`, R3 `final` `12.84 -> 12.73`.
+- **Exit status:** `0` across all 6 runs.
+- **Not verified here:** `arm64`, bare-metal Linux (non-nested KVM), and an unshared/idle host.
+
+### Three-Round Interleaved Slope Summary (`(median(800) - median(0)) / 800`, us/iter)
+
+| Column | Variant | R1 (us/iter) | R2 (us/iter) | R3 (us/iter) | Median (us/iter) | Min..Max (us/iter) | Spread | Delta vs `base` (median) | Per-round delta (`final - base`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `native` | `base` | `263.3` | `267.2` | `278.7` | `267.2` | `263.3..278.7` | `15.4` | — | — |
+| `native` | `final` | `256.7` | `259.2` | `265.7` | `259.2` | `256.7..265.7` | `9.0` | `-8.0` (`-3.0%`) | `-6.6`, `-8.0`, `-13.0` |
+| `systrap` | `base` | `2469.3` | `2626.7` | `3195.1` | `2626.7` | `2469.3..3195.1` | `725.8` | — | — |
+| `systrap` | `final` | `2402.2` | `2539.8` | `2756.8` | `2539.8` | `2402.2..2756.8` | `354.6` | `-86.9` (`-3.3%`, overlaps) | `-67.1`, `-86.9`, `-438.3` |
+| `ptrace` | `base` | `2921.4` | `3344.8` | `3211.3` | `3211.3` | `2921.4..3344.8` | `423.4` | — | — |
+| `ptrace` | `final` | `2892.6` | `3091.1` | `3067.8` | `3067.8` | `2892.6..3091.1` | `198.5` | `-143.5` (`-4.5%`, overlaps) | `-28.8`, `-253.7`, `-143.5` |
+| `kvm` | `base` | `653.9` | `706.0` | `667.8` | `667.8` | `653.9..706.0` | `52.1` | — | — |
+| `kvm` | `final` | `487.7` | `513.8` | `524.0` | `513.8` | `487.7..524.0` | `36.3` | **`-154.0` (`-23.1%`)** | `-166.2`, `-192.2`, `-143.8` |
+
+### Exploratory 3-Way Comparison (Why Stub Backends Are Gated Off)
+
+In a prior 3-round interleaved run on the same machine (`loadavg_1m` `3.6..12.5`), we compared `base` (`25f1cf31`) vs `opt-a` (execve `prefault_file_range` on KVM + `prefault_file_window(entry_point)` on stub backends) vs `opt-ac` (`opt-a` + `ForkHints` eager stack copy & `prefault_file_window(ip)` on stub backends):
+
+| Column | `base` median (min..max) | `opt-a` median (min..max) | `opt-ac` median (min..max) | Finding |
+|---|---:|---:|---:|---|
+| `kvm` | `631.6` (`626.0..632.2`) | `590.9` (`580.0..594.8`, `-6.4%`) | **`514.4` (`507.1..522.8`, `-18.6%`)** | Both Opt A and Opt C win with zero overlap on KVM. |
+| `ptrace` | `2874.3` (`2808.7..2917.5`) | `3040.4` (`3013.0..3126.0`, **`+5.8%`**) | `3075.6` (`3025.5..3075.9`, **`+7.0%`**) | Both variants **regressed `ptrace`** with zero overlap due to extra remote `mmap` injections. |
+| `systrap` | `2441.2` (`2322.3..2460.6`) | `2454.0` (`2413.4..2541.3`, `+0.5%`) | `2469.9` (`2457.2..2551.2`, `+1.2%`) | Overlapping / slightly slower on `systrap`. |
+
+### What Was Decided
+
+**Adopted: Opt A (`ElfImage::Content` `prefault_file_range`) + Opt C (`ForkHints` eager 1-page stack CoW copy + bounded child prefaulting), gated strictly on `PlatformCaps::native_dirty_tracking == true` (in-process page-table backends such as KVM).**
+- **`kvm` (nested x86-64):** Clear non-overlapping win: slope drops from `653.9..706.0` (median `667.8 us/iter`, `2.40x..2.64x` native) to **`487.7..524.0` (median `513.8 us/iter`, `1.90x..1.98x` native)** — a `-154.0 us/iter` (`-23.1%`) median reduction with a `129.9 us/iter` min-to-max separation that is `2.5x` wider than the wider spread (`52.1 us/iter`).
+- **`systrap` and `ptrace`:** Eager prefaulting is gated off (`native_dirty_tracking == false`) so stub backends execute the exact baseline lazy-fault path with zero regression and zero extra remote `mmap` RPCs.
+
+### Raw Output (`base` vs `final`, Rounds 1–3)
+
+```text
+=== ROUND 1 VARIANT base LOADAVG_BEFORE: 15.00 12.95 11.32 2/624 2154287 ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         6.18.58.1-microsoft-standard-WSL2
+cpu:            AMD Ryzen 9 9950X3D 16-Core Processor
+logical_cpus:   32
+virtualization: yes (hypervisor flag; WSL2)
+loadavg_1m:     before=15.00 after=9.23
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 0.90 (0.86..1.26) | 22.60 (22.51..23.20) | 22.51 (22.23..22.90) | 65.01 (57.60..76.60) |
+| Wall time (N=200), ms | 53.36 (52.06..53.84) | 510.03 (502.12..520.70) | 601.20 (596.35..613.09) | 197.14 (191.39..204.42) |
+| Wall time (N=800), ms | 211.52 (208.52..221.10) | 1998.05 (1963.31..2022.46) | 2359.63 (2323.42..2368.38) | 588.11 (573.64..597.45) |
+| Slope (0..800), us/iter | 263.3 | 2469.3 | 2921.4 | 653.9 |
+| Slope ratio vs native | 1.00x | 9.38x | 11.10x | 2.48x |
+=== ROUND 1 VARIANT base EXIT=0 LOADAVG_AFTER: 9.23 11.73 10.97 2/596 2211062 ===
+=== ROUND 1 VARIANT final LOADAVG_BEFORE: 9.23 11.73 10.97 2/596 2211063 ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         6.18.58.1-microsoft-standard-WSL2
+cpu:            AMD Ryzen 9 9950X3D 16-Core Processor
+logical_cpus:   32
+virtualization: yes (hypervisor flag; WSL2)
+loadavg_1m:     before=9.23 after=5.89
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.01 (0.82..1.24) | 22.78 (22.39..24.10) | 22.35 (21.91..23.88) | 73.48 (64.45..77.62) |
+| Wall time (N=200), ms | 53.49 (52.05..55.56) | 491.63 (486.28..516.16) | 593.90 (588.35..612.51) | 155.65 (152.39..169.31) |
+| Wall time (N=800), ms | 206.39 (204.31..210.64) | 1944.52 (1942.14..3107.22) | 2336.45 (2299.40..2406.29) | 463.65 (456.79..496.06) |
+| Slope (0..800), us/iter | 256.7 | 2402.2 | 2892.6 | 487.7 |
+| Slope ratio vs native | 1.00x | 9.36x | 11.27x | 1.90x |
+=== ROUND 1 VARIANT final EXIT=0 LOADAVG_AFTER: 5.89 10.58 10.62 4/639 2272998 ===
+=== ROUND 2 VARIANT base LOADAVG_BEFORE: 5.89 10.58 10.62 4/639 2272999 ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         6.18.58.1-microsoft-standard-WSL2
+cpu:            AMD Ryzen 9 9950X3D 16-Core Processor
+logical_cpus:   32
+virtualization: yes (hypervisor flag; WSL2)
+loadavg_1m:     before=5.89 after=7.12
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.02 (0.85..1.13) | 23.27 (22.92..24.62) | 23.43 (22.69..29.77) | 72.93 (59.76..79.42) |
+| Wall time (N=200), ms | 53.70 (52.39..57.25) | 529.60 (510.25..976.36) | 687.46 (605.31..893.95) | 205.56 (190.76..219.19) |
+| Wall time (N=800), ms | 214.75 (207.32..219.26) | 2124.65 (1933.47..2846.68) | 2699.27 (2425.40..3637.03) | 637.70 (585.54..1152.04) |
+| Slope (0..800), us/iter | 267.2 | 2626.7 | 3344.8 | 706.0 |
+| Slope ratio vs native | 1.00x | 9.83x | 12.52x | 2.64x |
+=== ROUND 2 VARIANT base EXIT=0 LOADAVG_AFTER: 7.12 10.21 10.49 34/707 2336112 ===
+=== ROUND 2 VARIANT final LOADAVG_BEFORE: 7.12 10.21 10.49 36/707 2336113 ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         6.18.58.1-microsoft-standard-WSL2
+cpu:            AMD Ryzen 9 9950X3D 16-Core Processor
+logical_cpus:   32
+virtualization: yes (hypervisor flag; WSL2)
+loadavg_1m:     before=7.12 after=9.74
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 0.90 (0.87..1.04) | 22.41 (22.23..23.32) | 22.55 (22.02..23.29) | 74.46 (69.27..92.62) |
+| Wall time (N=200), ms | 52.75 (51.90..55.85) | 508.82 (486.40..555.71) | 623.78 (592.74..665.38) | 183.05 (176.71..196.90) |
+| Wall time (N=800), ms | 208.26 (205.27..223.05) | 2054.27 (1934.63..2368.13) | 2495.44 (2354.22..3094.25) | 485.48 (473.61..494.46) |
+| Slope (0..800), us/iter | 259.2 | 2539.8 | 3091.1 | 513.8 |
+| Slope ratio vs native | 1.00x | 9.80x | 11.93x | 1.98x |
+=== ROUND 2 VARIANT final EXIT=0 LOADAVG_AFTER: 9.74 10.76 10.68 1/658 2399688 ===
+=== ROUND 3 VARIANT base LOADAVG_BEFORE: 9.74 10.76 10.68 1/658 2399689 ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         6.18.58.1-microsoft-standard-WSL2
+cpu:            AMD Ryzen 9 9950X3D 16-Core Processor
+logical_cpus:   32
+virtualization: yes (hypervisor flag; WSL2)
+loadavg_1m:     before=9.74 after=12.84
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.01 (0.95..1.12) | 22.89 (22.80..24.57) | 23.29 (22.51..24.14) | 63.52 (56.92..72.22) |
+| Wall time (N=200), ms | 55.00 (53.11..69.38) | 598.94 (495.72..917.08) | 671.18 (622.04..811.21) | 202.17 (191.16..210.82) |
+| Wall time (N=800), ms | 223.94 (212.13..269.30) | 2578.98 (2029.64..3809.12) | 2592.34 (2466.53..2891.06) | 597.78 (589.81..635.65) |
+| Slope (0..800), us/iter | 278.7 | 3195.1 | 3211.3 | 667.8 |
+| Slope ratio vs native | 1.00x | 11.47x | 11.52x | 2.40x |
+=== ROUND 3 VARIANT base EXIT=0 LOADAVG_AFTER: 12.84 11.31 10.86 3/692 2463243 ===
+=== ROUND 3 VARIANT final LOADAVG_BEFORE: 12.84 11.31 10.86 4/692 2463244 ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         6.18.58.1-microsoft-standard-WSL2
+cpu:            AMD Ryzen 9 9950X3D 16-Core Processor
+logical_cpus:   32
+virtualization: yes (hypervisor flag; WSL2)
+loadavg_1m:     before=12.84 after=12.73
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.01 (0.90..1.06) | 22.70 (22.40..23.51) | 23.12 (22.69..23.18) | 64.38 (56.55..75.83) |
+| Wall time (N=200), ms | 54.12 (52.04..67.72) | 519.82 (499.54..640.91) | 608.85 (592.63..832.97) | 182.01 (150.60..206.88) |
+| Wall time (N=800), ms | 213.59 (209.02..250.30) | 2228.16 (2022.33..6965.98) | 2477.38 (2391.80..3407.79) | 483.57 (467.02..570.69) |
+| Slope (0..800), us/iter | 265.7 | 2756.8 | 3067.8 | 524.0 |
+| Slope ratio vs native | 1.00x | 10.37x | 11.55x | 1.97x |
+=== ROUND 3 VARIANT final EXIT=0 LOADAVG_AFTER: 12.73 11.35 10.89 3/626 2526312 ===
+```

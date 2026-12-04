@@ -26,8 +26,8 @@ use rvisor_kernel_core::{
 };
 use rvisor_kernel_frames::{ExtentId, ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_mm::{
-    FaultError, FaultResolution, FileBacking, FileExtentInit, MappingKind, MmConfig, MmError,
-    MmManager, PageInExtent, PageInOutcome,
+    FaultError, FaultResolution, FileBacking, FileExtentInit, ForkHints, MappingKind, MmConfig,
+    MmError, MmManager, PageInExtent, PageInOutcome,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, TableSet, held_lock_count};
 
@@ -4458,4 +4458,337 @@ fn f3_direct_private_zero_run_skips_file_content_and_supports_fork_cow() {
     mm.destroy_address_space(&thread, parent).unwrap();
     mm.destroy_file_content(&thread, fc).unwrap();
     assert_eq!(pool.live_frames(), 1, "only shared trampoline frame left");
+}
+
+#[test]
+fn f3_fork_cow_with_hints_eager_stack_and_bounded_prefault_on_native_dirty_tracking() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+    let pool = Arc::new(ExtentPool::new());
+    let caps = PlatformCaps {
+        arch: rvisor_kernel_arch::ArchKind::Arm64,
+        cpu_feature_masking: false,
+        native_dirty_tracking: true,
+        precise_fault_access: true,
+        device_mapping: false,
+        vcpu_thread_movable: true,
+        fp_state: rvisor_kernel_arch::arm64::Arm64::DEFAULT_FP_LAYOUT,
+    };
+    let platform = MockPlatform::new_custom(host, caps, ARM64_LAYOUT);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let parent = mm.create_address_space(&thread).unwrap();
+    let parent_space = mm.platform_space(parent).unwrap();
+
+    // 1. Anonymous stack (4 pages) and anonymous heap (4 pages), both backed and installed RW.
+    let stack_base = mm
+        .mmap_anonymous(
+            &thread,
+            parent,
+            0,
+            4 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    let heap_base = mm
+        .mmap_anonymous(
+            &thread,
+            parent,
+            0,
+            4 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE | MAP_ANONYMOUS,
+        )
+        .unwrap();
+    for i in 0..4u64 {
+        mm.copy_out(parent, stack_base + i * PAGE_U64, &[0xA0 + i as u8; 8])
+            .unwrap();
+        mm.handle_fault(parent, stack_base + i * PAGE_U64, Access::WRITE)
+            .unwrap();
+        mm.copy_out(parent, heap_base + i * PAGE_U64, &[0xB0 + i as u8; 8])
+            .unwrap();
+        mm.handle_fault(parent, heap_base + i * PAGE_U64, Access::WRITE)
+            .unwrap();
+    }
+
+    // 2. File-backed RX code VMA (2 pages) and MAP_PRIVATE RW data VMA (2 pages) with resident FileContent.
+    let mut fc_bytes = vec![0u8; 4 * PAGE_SIZE];
+    fc_bytes[0..8].copy_from_slice(b"CODEPG0!");
+    fc_bytes[PAGE_SIZE..PAGE_SIZE + 8].copy_from_slice(b"CODEPG1!");
+    fc_bytes[2 * PAGE_SIZE..2 * PAGE_SIZE + 8].copy_from_slice(b"DATAPG0!");
+    fc_bytes[3 * PAGE_SIZE..3 * PAGE_SIZE + 8].copy_from_slice(b"DATAPG1!");
+    let fc = mm.create_file_content(&thread).unwrap();
+    mm.write_file(fc, 0, &fc_bytes).unwrap();
+    let code_va = mm
+        .mmap_file(
+            &thread,
+            parent,
+            0,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::EXEC),
+            MAP_PRIVATE,
+            fc,
+            0,
+        )
+        .unwrap();
+    let data_va = mm
+        .mmap_file(
+            &thread,
+            parent,
+            0,
+            2 * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE,
+            fc,
+            2 * PAGE_U64,
+        )
+        .unwrap();
+
+    // Fork with hints pointing at code_va and top of stack (page 3: stack_base + 3*PAGE_U64).
+    let sp = stack_base + 4 * PAGE_U64;
+    let sp_page = stack_base + 3 * PAGE_U64;
+    let child = mm
+        .fork_cow_with_hints(
+            &thread,
+            parent,
+            ForkHints {
+                ip: code_va + 16,
+                sp,
+                prefault_child: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(held_lock_count(), 0);
+    let child_space = mm.platform_space(child).unwrap();
+
+    // Parent's active stack page stayed RW (zero write-protect, zero post-fork CoW fault),
+    // while other stack pages and heap pages were downgraded to RO.
+    assert_eq!(
+        platform.lookup_page(parent_space, sp_page).unwrap().prot,
+        Prot::READ.union(Prot::WRITE)
+    );
+    assert_eq!(
+        platform.lookup_page(parent_space, stack_base).unwrap().prot,
+        Prot::READ
+    );
+    assert_eq!(
+        platform.lookup_page(parent_space, heap_base).unwrap().prot,
+        Prot::READ
+    );
+
+    // Child's active stack page is ALREADY mapped RW (eagerly duplicated) with identical content;
+    // child's other stack & heap pages are ALREADY mapped RO;
+    // child's resident file-backed RX code and MAP_PRIVATE RW data are ALREADY mapped RX / RO!
+    assert_eq!(
+        platform.lookup_page(child_space, sp_page).unwrap().prot,
+        Prot::READ.union(Prot::WRITE)
+    );
+    assert_eq!(
+        platform.lookup_page(child_space, stack_base).unwrap().prot,
+        Prot::READ
+    );
+    assert_eq!(
+        platform.lookup_page(child_space, heap_base).unwrap().prot,
+        Prot::READ
+    );
+    assert_eq!(
+        platform.lookup_page(child_space, code_va).unwrap().prot,
+        Prot::READ.union(Prot::EXEC)
+    );
+    assert_eq!(
+        platform.lookup_page(child_space, data_va).unwrap().prot,
+        Prot::READ,
+        "MAP_PRIVATE writable file VMA must be prefaulted RO to preserve CoW"
+    );
+
+    // Run a child vCPU that reads code, reads data, reads heap, and writes sp_page with ZERO faults!
+    let vcpu = platform.new_vcpu(&vcpu_cfg(1)).unwrap();
+    let mut regs = Regs::default();
+    platform.push_op(
+        vcpu,
+        GuestOp::ExecFetch {
+            addr: code_va,
+            len: 8,
+        },
+    );
+    platform.push_op(vcpu, GuestOp::ReadU64(data_va));
+    platform.push_op(vcpu, GuestOp::ReadU64(heap_base));
+    platform.push_op(vcpu, GuestOp::WriteU64(sp_page, 0xCAFE_BABE_1234_5678));
+    let faults = run_vcpu_resolving_faults(&mm, &platform, child, vcpu, &mut regs)
+        .unwrap()
+        .len();
+    assert_eq!(
+        faults, 0,
+        "prefaulted child code/data/heap read + eager stack write must incur zero faults"
+    );
+
+    // Verify CoW isolation on eager stack page: parent still sees original bytes, child sees new bytes.
+    let mut parent_sp_bytes = [0u8; 8];
+    let mut child_sp_bytes = [0u8; 8];
+    mm.copy_in(parent, sp_page, &mut parent_sp_bytes).unwrap();
+    mm.copy_in(child, sp_page, &mut child_sp_bytes).unwrap();
+    assert_eq!(parent_sp_bytes, [0xA3u8; 8]);
+    assert_eq!(child_sp_bytes, 0xCAFE_BABE_1234_5678u64.to_le_bytes());
+
+    // Verify CoW isolation on prefaulted MAP_PRIVATE writable file VMA: child write triggers 1 CoW fault
+    // and does NOT modify parent or FileContent.
+    platform.push_op(vcpu, GuestOp::WriteU64(data_va, 0xDEAD_BEEF_0000_0001));
+    let data_faults = run_vcpu_resolving_faults(&mm, &platform, child, vcpu, &mut regs)
+        .unwrap()
+        .len();
+    assert_eq!(data_faults, 1);
+    let mut parent_data = [0u8; 8];
+    let mut child_data = [0u8; 8];
+    mm.copy_in(parent, data_va, &mut parent_data).unwrap();
+    mm.copy_in(child, data_va, &mut child_data).unwrap();
+    assert_eq!(&parent_data, b"DATAPG0!");
+    assert_eq!(child_data, 0xDEAD_BEEF_0000_0001u64.to_le_bytes());
+
+    platform.destroy_vcpu(vcpu).unwrap();
+    mm.destroy_address_space(&thread, child).unwrap();
+    mm.destroy_address_space(&thread, parent).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    assert_eq!(held_lock_count(), 0);
+    assert_eq!(pool.live_frames(), 1, "only shared trampoline frame left");
+}
+
+#[test]
+fn f3_fork_cow_with_hints_respects_stub_backend_and_large_process_cap() {
+    let host = mock_host();
+    let _guard = host.shared_guard();
+
+    // Case A: Stub backend (`native_dirty_tracking == false`) performs zero eager prefaulting.
+    {
+        let pool = Arc::new(ExtentPool::new());
+        let platform = MockPlatform::new_arm64_ptrace(host);
+        let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+        let thread = mm.quiescence().register();
+        let parent = mm.create_address_space(&thread).unwrap();
+        let parent_space = mm.platform_space(parent).unwrap();
+
+        let stack_base = mm
+            .mmap_anonymous(
+                &thread,
+                parent,
+                0,
+                2 * PAGE_U64,
+                Prot::READ.union(Prot::WRITE),
+                MAP_PRIVATE | MAP_ANONYMOUS,
+            )
+            .unwrap();
+        mm.copy_out(parent, stack_base + PAGE_U64, b"STACKPG1")
+            .unwrap();
+        mm.handle_fault(parent, stack_base + PAGE_U64, Access::WRITE)
+            .unwrap();
+
+        let child = mm
+            .fork_cow_with_hints(
+                &thread,
+                parent,
+                ForkHints {
+                    ip: 0,
+                    sp: stack_base + 2 * PAGE_U64,
+                    prefault_child: true,
+                },
+            )
+            .unwrap();
+        let child_space = mm.platform_space(child).unwrap();
+        assert_eq!(
+            platform
+                .lookup_page(parent_space, stack_base + PAGE_U64)
+                .unwrap()
+                .prot,
+            Prot::READ,
+            "stub backend must keep normal CoW downgrade on parent stack"
+        );
+        assert!(
+            platform
+                .lookup_page(child_space, stack_base + PAGE_U64)
+                .is_none(),
+            "stub backend must not eagerly map child pages on fork"
+        );
+
+        mm.destroy_address_space(&thread, child).unwrap();
+        mm.destroy_address_space(&thread, parent).unwrap();
+        assert_eq!(held_lock_count(), 0);
+        assert_eq!(pool.live_frames(), 1);
+    }
+
+    // Case B: Large process (> 512 anonymous pages) on `native_dirty_tracking == true`
+    // caps child anon prefaulting to ONLY the active stack page.
+    {
+        let pool = Arc::new(ExtentPool::new());
+        let caps = PlatformCaps {
+            arch: rvisor_kernel_arch::ArchKind::Arm64,
+            cpu_feature_masking: false,
+            native_dirty_tracking: true,
+            precise_fault_access: true,
+            device_mapping: false,
+            vcpu_thread_movable: true,
+            fp_state: rvisor_kernel_arch::arm64::Arm64::DEFAULT_FP_LAYOUT,
+        };
+        let platform = MockPlatform::new_custom(host, caps, ARM64_LAYOUT);
+        let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+        let thread = mm.quiescence().register();
+        let parent = mm.create_address_space(&thread).unwrap();
+
+        let big_pages = 600u64;
+        let big_va = mm
+            .mmap_anonymous(
+                &thread,
+                parent,
+                0,
+                big_pages * PAGE_U64,
+                Prot::READ.union(Prot::WRITE),
+                MAP_PRIVATE | MAP_ANONYMOUS,
+            )
+            .unwrap();
+        for p in 0..big_pages {
+            mm.copy_out(parent, big_va + p * PAGE_U64, &[1u8; 8])
+                .unwrap();
+        }
+        let stack_va = mm
+            .mmap_anonymous(
+                &thread,
+                parent,
+                0,
+                2 * PAGE_U64,
+                Prot::READ.union(Prot::WRITE),
+                MAP_PRIVATE | MAP_ANONYMOUS,
+            )
+            .unwrap();
+        let sp_page = stack_va + PAGE_U64;
+        mm.copy_out(parent, sp_page, b"BIGSTACK").unwrap();
+        mm.handle_fault(parent, sp_page, Access::WRITE).unwrap();
+
+        let child = mm
+            .fork_cow_with_hints(
+                &thread,
+                parent,
+                ForkHints {
+                    ip: 0,
+                    sp: stack_va + 2 * PAGE_U64,
+                    prefault_child: true,
+                },
+            )
+            .unwrap();
+        let child_space = mm.platform_space(child).unwrap();
+        assert_eq!(
+            platform.lookup_page(child_space, sp_page).unwrap().prot,
+            Prot::READ.union(Prot::WRITE),
+            "large process must still prefault active stack page RW"
+        );
+        assert!(
+            platform.lookup_page(child_space, big_va).is_none(),
+            "large process (>512 anon pages) must NOT eagerly map bulk anon pages"
+        );
+        // Trampoline (1 page) + sp_page (1 page) = 2 mapped pages total.
+        assert_eq!(platform.mapped_page_count(child_space), 2);
+
+        mm.destroy_address_space(&thread, child).unwrap();
+        mm.destroy_address_space(&thread, parent).unwrap();
+        assert_eq!(held_lock_count(), 0);
+        assert_eq!(pool.live_frames(), 1);
+    }
 }

@@ -73,6 +73,30 @@ pub const DEFAULT_FAULT_AROUND_MAX_PAGES: u32 = 512;
 /// Default [`MmConfig::file_fault_around_pages`].
 pub const DEFAULT_FILE_FAULT_AROUND_PAGES: u32 = 64;
 
+/// Maximum number of uninstalled `ActiveRun`s eagerly installed into the child's
+/// `Platform` space on `fork` when [`ForkHints::prefault_child`] is set.
+const FORK_PREFAULT_MAX_RUNS: usize = 64;
+/// Maximum total pages of uninstalled anonymous/CoW-private `ActiveRun`s eagerly
+/// installed into the child's `Platform` space on `fork`.
+const FORK_PREFAULT_MAX_ANON_PAGES: u64 = 512;
+/// Maximum total resident file-backed pages eagerly installed into the child's
+/// `Platform` space on `fork`.
+const FORK_PREFAULT_MAX_FILE_PAGES: u64 = 1024;
+
+/// Optional hints for [`MmManager::fork_cow_with_hints`] to avoid predictable
+/// post-`fork` guest page faults in both parent and child.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ForkHints {
+    /// Child instruction pointer after `fork` returns (`0` if unknown).
+    pub ip: u64,
+    /// Child stack pointer after `fork` returns (`0` if unknown).
+    pub sp: u64,
+    /// Eagerly duplicate the single private writable anonymous page at `sp`
+    /// so neither parent nor child faults on its first stack write, and
+    /// eagerly install bounded child mappings read-only into `Platform`.
+    pub prefault_child: bool,
+}
+
 impl Default for MmConfig {
     fn default() -> Self {
         Self {
@@ -2060,6 +2084,18 @@ impl<P: Platform> MmManager<P> {
         thread: &RegisteredThread,
         parent: Handle<AddressSpace>,
     ) -> Result<Handle<AddressSpace>, MmError> {
+        self.fork_cow_with_hints(thread, parent, ForkHints::default())
+    }
+
+    /// Like [`Self::fork_cow`], with optional [`ForkHints`] to eagerly duplicate
+    /// the active stack page and install bounded read-only mappings in the child
+    /// so `fork` + `execve` avoids predictable post-fork page faults.
+    pub fn fork_cow_with_hints(
+        &self,
+        thread: &RegisteredThread,
+        parent: Handle<AddressSpace>,
+        hints: ForkHints,
+    ) -> Result<Handle<AddressSpace>, MmError> {
         let parent_slot = self.get_slot(parent)?;
         self.platform_agrees(&parent_slot)?;
 
@@ -2163,6 +2199,22 @@ impl<P: Platform> MmManager<P> {
             .unwrap_or_else(|e| e.into_inner())
             .snapshot_slices();
 
+        // On remote-stub backends (`systrap`, `ptrace`, where `native_dirty_tracking`
+        // is false), every `Platform::map_extent` / `Platform::protect` is an IPC or
+        // injected syscall to the stub process; eager fork prefaulting regressed
+        // `ptrace` on `process_churn` by +5.8%..+7.0% and did not improve `systrap`.
+        // Gate eager fork prefaulting strictly on in-process page-table backends (KVM).
+        let do_prefault = hints.prefault_child && self.platform.caps().native_dirty_tracking;
+        let sp_page = if do_prefault && hints.sp != 0 {
+            Some(align_down(
+                hints.sp.saturating_sub(8),
+                self.layout.page_size,
+            ))
+        } else {
+            None
+        };
+        let mut did_eager_sp_copy = false;
+
         for run in &parent_user_runs {
             // File-backed MAP_SHARED runs and clean (unmodified) MAP_PRIVATE file runs are
             // faulted lazily by the child directly from `FileContent`; only anonymous runs
@@ -2178,11 +2230,50 @@ impl<P: Platform> MmManager<P> {
             {
                 sampled_trunc_seqs.insert(run.file_content, cell.load(Ordering::Acquire));
             }
-            if run.flags.is_private() && !pinned_slices.is_empty() {
-                // Any MAP_PRIVATE subrange overlapping an active pin MUST be eagerly
-                // copied for the child and NEVER write-protected or shared on parent!
-                for (sub, is_pinned) in split_run_by_pinned(*run, &pinned_slices) {
-                    let child_slice = if is_pinned {
+            let eager_sp_in_run = sp_page.filter(|&va| {
+                !run.file_content.is_valid()
+                    && run.flags.is_private()
+                    && run.vma_prot.write()
+                    && va >= run.start_va
+                    && va < run.end_va()
+            });
+            if run.flags.is_private() && (!pinned_slices.is_empty() || eager_sp_in_run.is_some()) {
+                // Any MAP_PRIVATE subrange overlapping an active pin (or the hinted
+                // active stack page) is eagerly copied for the child and NEVER
+                // write-protected or shared on parent!
+                let base_pieces = if !pinned_slices.is_empty() {
+                    split_run_by_pinned(*run, &pinned_slices)
+                } else {
+                    vec![(*run, false)]
+                };
+                let mut pieces: Vec<(ActiveRun, bool)> = Vec::with_capacity(base_pieces.len() + 2);
+                for (sub, is_pinned) in base_pieces {
+                    if !is_pinned
+                        && let Some(va) = eager_sp_in_run
+                        && va >= sub.start_va
+                        && va < sub.end_va()
+                    {
+                        did_eager_sp_copy = true;
+                        let rel = ((va - sub.start_va) / PAGE_SIZE_U64) as u32;
+                        let mut cur = sub;
+                        if rel > 0 {
+                            let (left, right) = cur.split_at_page(rel);
+                            pieces.push((left, false));
+                            cur = right;
+                        }
+                        if cur.page_count > 1 {
+                            let (mid, right) = cur.split_at_page(1);
+                            pieces.push((mid, true));
+                            pieces.push((right, false));
+                        } else {
+                            pieces.push((cur, true));
+                        }
+                    } else {
+                        pieces.push((sub, is_pinned));
+                    }
+                }
+                for (sub, eager_copy) in pieces {
+                    let child_slice = if eager_copy {
                         self.pool.duplicate_slice(sub.slice)
                     } else {
                         self.pool.share_range(sub.slice)
@@ -2199,7 +2290,7 @@ impl<P: Platform> MmManager<P> {
                                 sub.file_page,
                                 sub.is_cow_private,
                             ));
-                            if !is_pinned
+                            if !eager_copy
                                 && let Some(cur_prot) = sub.installed_prot
                                 && cur_prot.write()
                             {
@@ -2271,7 +2362,7 @@ impl<P: Platform> MmManager<P> {
                 .active
                 .try_write()
                 .expect("active_lock guarantees exclusivity");
-            if pinned_slices.is_empty() {
+            if pinned_slices.is_empty() && !did_eager_sp_copy {
                 let total = active.runs().len();
                 for run in active.runs_mut() {
                     if !run.flags.is_immutable()
@@ -2557,7 +2648,183 @@ impl<P: Platform> MmManager<P> {
         }
         self.release_slices(discarded_slices);
 
+        if do_prefault {
+            self.prefault_forked_child(child, hints.ip, sp_page);
+        }
+
         Ok(child)
+    }
+
+    /// Best-effort bounded prefault of a freshly forked child address space.
+    ///
+    /// Installs:
+    /// 1. Backed anonymous and CoW-private runs (all of them if within
+    ///    `FORK_PREFAULT_MAX_RUNS` / `FORK_PREFAULT_MAX_ANON_PAGES`, otherwise
+    ///    only the run containing `sp_page`), mapping shared private runs
+    ///    read-only and unshared private runs (such as the eagerly copied stack
+    ///    page) with their full VMA protection.
+    /// 2. Already-resident file-backed VMAs (prioritizing the VMA containing
+    ///    `ip`), capped at `FORK_PREFAULT_MAX_FILE_PAGES`, read-only for
+    ///    `MAP_PRIVATE`.
+    fn prefault_forked_child(&self, child: Handle<AddressSpace>, ip: u64, sp_page: Option<u64>) {
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "prefault_forked_child must be invoked with zero kernel locks held"
+        );
+        let Ok(child_slot) = self.get_slot(child) else {
+            return;
+        };
+
+        // 1. Install backed anonymous & CoW-private ActiveRuns under AddressSpaceActive (write).
+        // Caller guarantees `native_dirty_tracking == true` (in-process page tables).
+        if let Some(mut active_w) = self.active_lock.write(&self.as_table, child) {
+            let candidates: Vec<ActiveRun> = {
+                let active = child_slot
+                    .active
+                    .try_read()
+                    .expect("active_lock guarantees exclusivity");
+                let install_all = {
+                    let mut count = 0usize;
+                    let mut pages = 0u64;
+                    for r in active.runs() {
+                        if !r.flags.is_immutable() && r.installed_prot.is_none() {
+                            count += 1;
+                            pages += u64::from(r.page_count);
+                        }
+                    }
+                    count <= FORK_PREFAULT_MAX_RUNS && pages <= FORK_PREFAULT_MAX_ANON_PAGES
+                };
+                active
+                    .runs()
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        if r.flags.is_immutable() || r.installed_prot.is_some() {
+                            return false;
+                        }
+                        if install_all {
+                            true
+                        } else {
+                            sp_page.is_some_and(|va| va >= r.start_va && va < r.end_va())
+                        }
+                    })
+                    .collect()
+            };
+
+            let mut installed_updates: Vec<(u64, u64, Prot)> = Vec::with_capacity(candidates.len());
+            for run in candidates {
+                if run.vma_prot == Prot::NONE {
+                    continue;
+                }
+                let target_prot = if run.flags.is_private() && run.vma_prot.write() {
+                    if !run.file_content.is_valid()
+                        && !self.is_slice_externally_shared(&child_slot, run.slice)
+                    {
+                        run.vma_prot
+                    } else {
+                        Prot(run.vma_prot.0 & !Prot::WRITE.0)
+                    }
+                } else {
+                    run.vma_prot
+                };
+                if target_prot == Prot::NONE {
+                    continue;
+                }
+                let Ok(extent_run) = self.pool.extent_run(run.slice) else {
+                    break;
+                };
+                if target_prot.write() {
+                    let _ = self.pool.mark_slice_dirty(run.slice);
+                }
+                if self
+                    .platform
+                    .map_extent(
+                        child_slot.platform_space,
+                        run.guest_range(),
+                        extent_run,
+                        target_prot,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                installed_updates.push((run.start_va, run.end_va(), target_prot));
+            }
+
+            if !installed_updates.is_empty() {
+                let (c_backed, c_installed) = {
+                    let mut active = child_slot
+                        .active
+                        .try_write()
+                        .expect("active_lock guarantees exclusivity");
+                    for (start, end, prot) in installed_updates {
+                        let idx_range = active.split_boundaries(start, end);
+                        for i in idx_range {
+                            active.runs_mut()[i].installed_prot = Some(prot);
+                        }
+                    }
+                    let total = active.runs().len();
+                    active.finish_bulk_update(0..total);
+                    (active.backed_pages(), active.installed_pages())
+                };
+                self.bump_active_meta(&mut active_w, c_backed, c_installed);
+            }
+        }
+
+        // 2. Prefault already-resident file-backed VMAs (prioritizing `ip`),
+        // capped at `FORK_PREFAULT_MAX_FILE_PAGES`.
+        let mut file_ranges: Vec<(u64, u64, bool)> = Vec::new();
+        if let Some(map_r) = self.mapping_lock.read(&self.as_table, child) {
+            let idx = child_slot
+                .vma_index
+                .try_read()
+                .expect("mapping_lock guarantees reader safety");
+            for e in idx.entries() {
+                if !e.is_file_backed() || e.prot == Prot::NONE {
+                    continue;
+                }
+                let ro_prot = Prot(e.prot.0 & !Prot::WRITE.0);
+                if e.flags.is_private() && ro_prot == Prot::NONE {
+                    continue;
+                }
+                let contains_ip = ip != 0 && ip >= e.start && ip < e.end;
+                file_ranges.push((e.start, e.len(), contains_ip));
+            }
+            drop(map_r);
+        }
+        // Put the VMA containing `ip` first so even huge processes prefault their hot code.
+        file_ranges.sort_by_key(|&(_, _, has_ip)| !has_ip);
+
+        let page = self.layout.page_size;
+        let mut remaining_pages = FORK_PREFAULT_MAX_FILE_PAGES;
+        for (start, len, contains_ip) in file_ranges {
+            if remaining_pages == 0 {
+                break;
+            }
+            let vma_pages = len / page;
+            let (pf_start, pf_len) = if vma_pages <= remaining_pages {
+                (start, len)
+            } else if contains_ip {
+                let win_pages = u64::from(self.file_fault_around_pages).min(remaining_pages);
+                let win_bytes = win_pages * page;
+                let ip_page = align_down(ip, page);
+                let lo = (ip_page - (ip_page % win_bytes)).max(start);
+                let hi = lo.saturating_add(win_bytes).min(start + len);
+                if hi <= lo {
+                    continue;
+                }
+                (lo, hi - lo)
+            } else {
+                continue;
+            };
+            match self.prefault_file_range(child, pf_start, pf_len) {
+                Ok(installed) => {
+                    remaining_pages = remaining_pages.saturating_sub(installed.max(1));
+                }
+                Err(_) => break,
+            }
+        }
     }
 
     // =========================================================================
