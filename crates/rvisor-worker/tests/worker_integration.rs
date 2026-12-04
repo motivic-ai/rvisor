@@ -732,22 +732,24 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         }),
         105,
     );
-    let (_, term_resp) = read_worker_frame(&mut conn);
-    assert!(matches!(
-        term_resp,
-        WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered
-    ));
-
-    let (_, exit_msg) = read_worker_frame(&mut conn);
-    match exit_msg {
-        WorkerMessage::ExitReport(rep) => {
-            assert_eq!(rep.lease_term, LeaseTerm(5));
-            assert_eq!(rep.record.job_id, JobId::new(1, 1));
-            assert_eq!(rep.record.reason, ExitReason::Exited);
-            assert_eq!(rep.record.exit_code, 0);
-            assert_eq!(rep.record.worker_id, 11);
+    let mut saw_term_delivered = false;
+    let mut saw_exit_report = false;
+    while !saw_term_delivered || !saw_exit_report {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered => {
+                saw_term_delivered = true;
+            }
+            WorkerMessage::ExitReport(rep) => {
+                assert_eq!(rep.lease_term, LeaseTerm(5));
+                assert_eq!(rep.record.job_id, JobId::new(1, 1));
+                assert_eq!(rep.record.reason, ExitReason::Exited);
+                assert_eq!(rep.record.exit_code, 0);
+                assert_eq!(rep.record.worker_id, 11);
+                saw_exit_report = true;
+            }
+            other => panic!("expected TerminateResponse(Delivered) or ExitReport, got {other:?}"),
         }
-        other => panic!("expected ExitReport, got {other:?}"),
     }
     assert_eq!(
         fs::read_to_string(blob_dir.join("terminated-1.txt"))
@@ -779,11 +781,21 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         }),
         107,
     );
-    let (_, cancel_exited) = read_worker_frame(&mut conn);
-    assert!(matches!(
-        cancel_exited,
-        WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Exited
-    ));
+    // Drain any in-flight ExitReport retry for job (1, 1) that raced with ExitAck.
+    let cancel_exited = loop {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::ExitReport(rep) if rep.record.job_id == JobId::new(1, 1) => continue,
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(
+            cancel_exited,
+            WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Exited
+        ),
+        "expected CancelResponse(Exited), got {cancel_exited:?}"
+    );
 
     write_worker_msg(
         &mut conn,
@@ -796,11 +808,20 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         }),
         108,
     );
-    let (_, term_exited) = read_worker_frame(&mut conn);
-    assert!(matches!(
-        term_exited,
-        WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::AlreadyExited
-    ));
+    let term_exited = loop {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::ExitReport(rep) if rep.record.job_id == JobId::new(1, 1) => continue,
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(
+            term_exited,
+            WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::AlreadyExited
+        ),
+        "expected TerminateResponse(AlreadyExited), got {term_exited:?}"
+    );
 
     // Capacity was released: a fresh full-CPU sandbox now admits and starts cleanly.
     let item2 = make_spawn_item([0x33; 16], 3, 1, probe.total_cpu_millis, 64);
@@ -814,18 +835,24 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         109,
     );
     let (_, admit2) = read_worker_frame(&mut conn);
-    assert!(matches!(
-        admit2,
-        WorkerMessage::SpawnAdmitReply(r)
-            if r.job_id == JobId::new(1, 3) && r.decision == AdmitDecision::Admitted
-    ));
+    assert!(
+        matches!(
+            admit2,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.job_id == JobId::new(1, 3) && r.decision == AdmitDecision::Admitted
+        ),
+        "expected SpawnAdmitReply(Admitted) for job (1, 3), got {admit2:?}"
+    );
     let (_, ready2) = read_worker_frame(&mut conn);
-    assert!(matches!(
-        ready2,
-        WorkerMessage::SpawnReadyEvent(ev)
-            if ev.job_id == JobId::new(1, 3)
-                && matches!(ev.outcome, ReadyOutcome::Ready { .. })
-    ));
+    assert!(
+        matches!(
+            ready2,
+            WorkerMessage::SpawnReadyEvent(ref ev)
+                if ev.job_id == JobId::new(1, 3)
+                    && matches!(ev.outcome, ReadyOutcome::Ready { .. })
+        ),
+        "expected SpawnReadyEvent(Ready) for job (1, 3), got {ready2:?}"
+    );
 
     // Cleanly terminate sandbox 3 and ack before shutting down.
     write_worker_msg(
@@ -839,8 +866,24 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         }),
         110,
     );
-    let (_, _) = read_worker_frame(&mut conn);
-    let (_, _) = read_worker_frame(&mut conn);
+    let mut saw_term3 = false;
+    let mut saw_exit3 = false;
+    while !saw_term3 || !saw_exit3 {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered => {
+                saw_term3 = true;
+            }
+            WorkerMessage::ExitReport(rep) if rep.record.job_id == JobId::new(1, 3) => {
+                saw_exit3 = true;
+            }
+            other => {
+                panic!(
+                    "expected TerminateResponse(Delivered) or ExitReport for (1, 3), got {other:?}"
+                )
+            }
+        }
+    }
     write_worker_msg(
         &mut conn,
         &WorkerMessage::ExitAck {
@@ -851,7 +894,9 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         111,
     );
 
-    // Drain reports 0 active and 0 pending exits.
+    // Drain reports 0 active and 0 pending exits. Because the exit-outbox thread resends
+    // unacknowledged ExitReports every 250 ms asynchronously, drain any in-flight retry for
+    // job (1, 3) that raced with ExitAck (#2196).
     write_worker_msg(
         &mut conn,
         &WorkerMessage::DrainRequest(DrainRequest {
@@ -860,12 +905,21 @@ fn spawn_ready_terminate_exit_ack_and_capacity_release() {
         }),
         112,
     );
-    let (_, drain_resp) = read_worker_frame(&mut conn);
-    assert!(matches!(
-        drain_resp,
-        WorkerMessage::DrainResponse(r)
-            if r.accepted && r.active_jobs == 0 && r.pending_exits == 0
-    ));
+    let drain_resp = loop {
+        let (_, msg) = read_worker_frame(&mut conn);
+        match msg {
+            WorkerMessage::ExitReport(rep) if rep.record.job_id == JobId::new(1, 3) => continue,
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(
+            drain_resp,
+            WorkerMessage::DrainResponse(r)
+                if r.accepted && r.active_jobs == 0 && r.pending_exits == 0
+        ),
+        "expected DrainResponse(accepted, 0 active, 0 pending), got {drain_resp:?}"
+    );
 
     drop(conn);
     worker.kill_and_reap();
