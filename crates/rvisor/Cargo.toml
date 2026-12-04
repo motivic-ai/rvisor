@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+ring = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-common = { workspace = true }
 rvisor-image = { workspace = true }

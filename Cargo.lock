@@ -1036,6 +1036,7 @@ dependencies = [
 name = "rvisor"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rustix",
  "rvisor-blob",
  "rvisor-common",
