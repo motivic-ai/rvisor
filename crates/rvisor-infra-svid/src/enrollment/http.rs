@@ -19,7 +19,7 @@ use rvisor_common::json::{
     to_string,
 };
 
-use crate::identity::{SvidId, SvidRoleKind};
+use crate::identity::SvidId;
 use crate::service::ServiceMtlsListener;
 
 use super::service::{
@@ -303,7 +303,7 @@ fn handle_mint_join_token(
     peer_svid: Option<&SvidId>,
     now_secs: u64,
 ) -> HttpResponse {
-    if let Err(resp) = authorize_admin(config, req, peer_svid) {
+    if let Err(resp) = authorize_admin(service, config, req, peer_svid, now_secs) {
         return resp;
     }
 
@@ -354,11 +354,14 @@ fn handle_renew(
 }
 
 fn authorize_admin(
+    service: &WorkerEnrollmentService,
     config: &EnrollmentHttpConfig,
     req: &HttpRequest,
     peer_svid: Option<&SvidId>,
+    now_secs: u64,
 ) -> Result<(), HttpResponse> {
     if let Some(expected) = config.admin_bearer_token.as_deref()
+        && !expected.is_empty()
         && let Some(auth_hdr) = req.header("authorization")
         && let Some(token) = auth_hdr.strip_prefix("Bearer ")
         && ct_eq_secret(token.as_bytes(), expected.as_bytes())
@@ -367,22 +370,9 @@ fn authorize_admin(
     }
 
     if let Some(svid) = peer_svid {
-        if let Ok(role) = svid.role()
-            && matches!(
-                role.kind(),
-                SvidRoleKind::Api
-                    | SvidRoleKind::Scheduler
-                    | SvidRoleKind::Autoscaler
-                    | SvidRoleKind::Membership
-            )
-        {
-            return Ok(());
-        }
-        return Err(json_error_response(
-            403,
-            "Forbidden",
-            "mTLS peer role is not authorized to mint join tokens",
-        ));
+        return service
+            .authorize_admin_svid(svid, now_secs)
+            .map_err(|err| enrollment_error_response(&err));
     }
 
     Err(json_error_response(
@@ -527,10 +517,7 @@ fn control_plane_to_json(cp: &ControlPlaneEndpoints) -> Value {
 
 fn enroll_response_to_json(resp: &EnrollResponse) -> Value {
     let mut map = Map::new();
-    map.insert(
-        "version".to_owned(),
-        Value::Number(Number::from(resp.version)),
-    );
+    map.insert("version".to_owned(), Value::String(resp.version.clone()));
     map.insert(
         "worker_id".to_owned(),
         Value::String(resp.worker_id.clone()),

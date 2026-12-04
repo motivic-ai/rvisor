@@ -15,8 +15,8 @@ use super::tokens::{
     IssuedJoinToken, JoinTokenClaim, JoinTokenError, JoinTokenSpec, JoinTokenStore,
 };
 
-/// Current wire schema version for enrollment responses (`#2969` / `rvisor worker join`).
-pub const ENROLLMENT_SCHEMA_VERSION: u32 = 1;
+/// Default release version stamped on enrollment responses (`#2969` / `rvisor worker join`).
+pub const ENROLLMENT_SCHEMA_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Regional control-plane service endpoints returned to an enrolled worker.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,8 +38,8 @@ pub struct EnrollmentConfig {
     pub leaf_ttl_secs: i64,
     /// Regional control-plane endpoints returned in [`EnrollResponse`].
     pub control_plane: ControlPlaneEndpoints,
-    /// Schema version stamped on [`EnrollResponse`].
-    pub response_version: u32,
+    /// Release/schema version stamped on [`EnrollResponse`].
+    pub response_version: String,
 }
 
 impl EnrollmentConfig {
@@ -49,7 +49,7 @@ impl EnrollmentConfig {
             default_region: default_region.into(),
             leaf_ttl_secs: DEFAULT_LEAF_TTL_SECS,
             control_plane,
-            response_version: ENROLLMENT_SCHEMA_VERSION,
+            response_version: ENROLLMENT_SCHEMA_VERSION.to_owned(),
         }
     }
 }
@@ -94,7 +94,7 @@ impl fmt::Debug for EnrollRequest {
 /// trust anchor bundle, and control-plane endpoints.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EnrollResponse {
-    pub version: u32,
+    pub version: String,
     pub worker_id: String,
     pub spiffe_uri: String,
     pub svid_cert_pem: String,
@@ -290,7 +290,7 @@ impl WorkerEnrollmentService {
         let trust_bundle_pem = authority.trust_bundle_store().current().to_pem();
 
         Ok(EnrollResponse {
-            version: self.config.response_version,
+            version: self.config.response_version.clone(),
             worker_id,
             spiffe_uri: svid_id.to_spiffe_uri(),
             svid_cert_pem: leaf.cert_chain_pem(),
@@ -355,6 +355,49 @@ impl WorkerEnrollmentService {
             trust_bundle_pem,
             expires_at_unix_secs: u64::try_from(leaf.not_after_unix_secs).unwrap_or(0),
         })
+    }
+
+    /// Verifies that an mTLS peer [`SvidId`] belongs to this authority's trust domain,
+    /// holds an authorized control-plane role, and is not revoked in [`RevocationStore`].
+    pub fn authorize_admin_svid(
+        &self,
+        peer_svid: &SvidId,
+        now_unix_secs: u64,
+    ) -> Result<(), EnrollmentError> {
+        let trust_domain = self
+            .authority
+            .read()
+            .expect("TwoLoopAuthority lock poisoned")
+            .trust_domain()
+            .to_owned();
+        if peer_svid.trust_domain != trust_domain {
+            return Err(EnrollmentError::Forbidden(format!(
+                "peer trust domain {:?} does not match authority trust domain {:?}",
+                peer_svid.trust_domain, trust_domain
+            )));
+        }
+        let role = peer_svid
+            .role()
+            .map_err(|e| EnrollmentError::Forbidden(format!("invalid peer SVID role: {e}")))?;
+        if !matches!(
+            role.kind(),
+            SvidRoleKind::Api
+                | SvidRoleKind::Scheduler
+                | SvidRoleKind::Autoscaler
+                | SvidRoleKind::Membership
+        ) {
+            return Err(EnrollmentError::Forbidden(
+                "mTLS peer role is not authorized to mint join tokens".to_owned(),
+            ));
+        }
+        let spiffe_uri = peer_svid.to_spiffe_uri();
+        if let Err(revoked) = self
+            .revocations
+            .check_revoked(&spiffe_uri, &[], now_unix_secs)
+        {
+            return Err(EnrollmentError::Revoked(revoked.to_string()));
+        }
+        Ok(())
     }
 
     /// Exports all active root CA trust anchors as concatenated PEM `CERTIFICATE` blocks.

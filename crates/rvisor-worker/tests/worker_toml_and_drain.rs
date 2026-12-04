@@ -33,20 +33,20 @@ fn cli_config_loads_pr3094_worker_toml_and_respects_cli_overrides() {
 
     let rendered = format!(
         r#"
-version = 1
+version = "0.1.0"
 region = "us-west-2"
 az = "us-west-2a"
 spot = true
 private_addr = "127.0.0.1:0"
-advertise_addr = "10.0.1.25:7100"
-supervise = true
+advertise_addr = ""
+supervise = "systemd"
 
 [control_plane]
 api_internal_url = "https://api.us-west-2.rvisor.internal:8443"
 scheduler_addr = "10.0.0.10:7001"
-edge_addr = "10.0.0.11:7002"
+edge_addr = ""
 data_addr = "10.0.0.12:7003"
-registry_addr = "10.0.0.13:7004"
+registry_addr = ""
 volume_addr = "10.0.0.14:7005"
 
 [svid]

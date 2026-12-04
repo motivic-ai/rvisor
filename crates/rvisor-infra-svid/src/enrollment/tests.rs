@@ -328,4 +328,58 @@ fn http_routing_and_auth_enforcement() {
         handle_http_request(&svc, &cfg, &HttpRequest::new("GET", "/v1/enroll"), None).status,
         405
     );
+
+    // Empty admin_bearer_token must fail closed (401).
+    let empty_cfg = EnrollmentHttpConfig::default().with_admin_bearer_token("");
+    let mut empty_auth_req = HttpRequest::new("POST", "/v1/join-tokens");
+    empty_auth_req
+        .headers
+        .push(("Authorization".to_owned(), "Bearer ".to_owned()));
+    assert_eq!(
+        handle_http_request(&svc, &empty_cfg, &empty_auth_req, None).status,
+        401
+    );
+
+    // Control-plane mTLS SVID from wrong trust domain -> 403.
+    let wrong_td = SvidId::from_role("evil.other", &SvidRole::api("us-west", "api-1")).unwrap();
+    assert_eq!(
+        handle_http_request(
+            &svc,
+            &cfg,
+            &HttpRequest::new("POST", "/v1/join-tokens"),
+            Some(&wrong_td),
+        )
+        .status,
+        403
+    );
+
+    // Revoked control-plane mTLS SVID -> 403.
+    let api_svid =
+        SvidId::from_role("rvisor.test", &SvidRole::api("us-west", "api-revoked")).unwrap();
+    assert_eq!(
+        handle_http_request(
+            &svc,
+            &cfg,
+            &HttpRequest::new("POST", "/v1/join-tokens"),
+            Some(&api_svid),
+        )
+        .status,
+        201
+    );
+    svc.revocations().revoke_local(RevocationEntry {
+        target: RevocationTarget::SpiffeUri(api_svid.to_spiffe_uri()),
+        reason: RevocationReason::KeyCompromise,
+        revoked_at_unix_secs: 1_000,
+        expires_at_unix_secs: None,
+    });
+    assert_eq!(
+        handle_http_request(
+            &svc,
+            &cfg,
+            &HttpRequest::new("POST", "/v1/join-tokens"),
+            Some(&api_svid),
+        )
+        .status,
+        403
+    );
 }

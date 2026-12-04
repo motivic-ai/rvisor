@@ -59,13 +59,13 @@ pub struct TomlWorkerOverrides {
 /// Parsed representation of `/etc/rvisor/worker.toml`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkerTomlConfig {
-    pub version: Option<u32>,
+    pub version: Option<String>,
     pub region: Option<String>,
     pub az: Option<String>,
     pub spot: Option<bool>,
     pub private_addr: Option<String>,
     pub advertise_addr: Option<String>,
-    pub supervise: Option<bool>,
+    pub supervise: Option<String>,
     pub control_plane: TomlControlPlane,
     pub svid: TomlSvid,
     pub relays: TomlRelays,
@@ -143,14 +143,6 @@ pub fn parse_worker_toml(input: &str) -> Result<WorkerTomlConfig, String> {
         }
     }
 
-    if let Some(v) = cfg.version
-        && v != 1
-    {
-        return Err(format!(
-            "unsupported worker.toml version `{v}` (expected 1)"
-        ));
-    }
-
     Ok(cfg)
 }
 
@@ -177,15 +169,21 @@ fn apply_root(
     line_no: usize,
 ) -> Result<(), String> {
     match key {
-        "version" => cfg.version = Some(parse_u32(val_raw, line_no)?),
+        "version" => cfg.version = Some(parse_nonempty_string(val_raw, key, line_no)?),
         "region" => cfg.region = Some(parse_nonempty_string(val_raw, key, line_no)?),
-        "az" => cfg.az = Some(parse_nonempty_string(val_raw, key, line_no)?),
+        "az" => cfg.az = parse_optional_string(val_raw, line_no)?,
         "spot" => cfg.spot = Some(parse_bool(val_raw, line_no)?),
-        "private_addr" => cfg.private_addr = Some(parse_nonempty_string(val_raw, key, line_no)?),
-        "advertise_addr" => {
-            cfg.advertise_addr = Some(parse_nonempty_string(val_raw, key, line_no)?);
+        "private_addr" => cfg.private_addr = parse_optional_string(val_raw, line_no)?,
+        "advertise_addr" => cfg.advertise_addr = parse_optional_string(val_raw, line_no)?,
+        "supervise" => {
+            let mode = parse_nonempty_string(val_raw, key, line_no)?;
+            if !matches!(mode.as_str(), "auto" | "systemd" | "background") {
+                return Err(format!(
+                    "line {line_no}: invalid `supervise` mode `{mode}` (expected `auto`, `systemd`, or `background`)"
+                ));
+            }
+            cfg.supervise = Some(mode);
         }
-        "supervise" => cfg.supervise = Some(parse_bool(val_raw, line_no)?),
         other => return Err(format!("line {line_no}: unknown top-level key `{other}`")),
     }
     Ok(())
@@ -198,16 +196,12 @@ fn apply_control_plane(
     line_no: usize,
 ) -> Result<(), String> {
     match key {
-        "api_internal_url" => {
-            cp.api_internal_url = Some(parse_nonempty_string(val_raw, key, line_no)?);
-        }
-        "scheduler_addr" => {
-            cp.scheduler_addr = Some(parse_nonempty_string(val_raw, key, line_no)?);
-        }
-        "edge_addr" => cp.edge_addr = Some(parse_nonempty_string(val_raw, key, line_no)?),
-        "data_addr" => cp.data_addr = Some(parse_nonempty_string(val_raw, key, line_no)?),
-        "registry_addr" => cp.registry_addr = Some(parse_nonempty_string(val_raw, key, line_no)?),
-        "volume_addr" => cp.volume_addr = Some(parse_nonempty_string(val_raw, key, line_no)?),
+        "api_internal_url" => cp.api_internal_url = parse_optional_string(val_raw, line_no)?,
+        "scheduler_addr" => cp.scheduler_addr = parse_optional_string(val_raw, line_no)?,
+        "edge_addr" => cp.edge_addr = parse_optional_string(val_raw, line_no)?,
+        "data_addr" => cp.data_addr = parse_optional_string(val_raw, line_no)?,
+        "registry_addr" => cp.registry_addr = parse_optional_string(val_raw, line_no)?,
+        "volume_addr" => cp.volume_addr = parse_optional_string(val_raw, line_no)?,
         other => {
             return Err(format!(
                 "line {line_no}: unknown key `{other}` in [control_plane]"
@@ -229,8 +223,8 @@ fn apply_svid(svid: &mut TomlSvid, key: &str, val_raw: &str, line_no: usize) -> 
             svid.trust_bundle_path =
                 Some(PathBuf::from(parse_nonempty_string(val_raw, key, line_no)?));
         }
-        "renew_url" => svid.renew_url = Some(parse_nonempty_string(val_raw, key, line_no)?),
-        "trust_domain" => svid.trust_domain = Some(parse_nonempty_string(val_raw, key, line_no)?),
+        "renew_url" => svid.renew_url = parse_optional_string(val_raw, line_no)?,
+        "trust_domain" => svid.trust_domain = parse_optional_string(val_raw, line_no)?,
         other => return Err(format!("line {line_no}: unknown key `{other}` in [svid]")),
     }
     Ok(())
@@ -357,6 +351,15 @@ fn parse_key(raw: &str, line_no: usize) -> Result<String, String> {
         Ok(raw.to_owned())
     } else {
         Err(format!("line {line_no}: invalid bare key `{raw}`"))
+    }
+}
+
+fn parse_optional_string(raw: &str, line_no: usize) -> Result<Option<String>, String> {
+    let s = parse_string(raw, line_no)?;
+    if s.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(s))
     }
 }
 

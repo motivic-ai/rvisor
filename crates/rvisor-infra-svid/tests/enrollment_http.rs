@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rvisor_common::http1::{HttpLimits, HttpRequest, HttpResponse, read_response, write_request};
-use rvisor_common::json::{as_object, parse_slice, req_object, req_str, req_u64};
+use rvisor_common::json::{as_object, parse_slice, req_object, req_str};
 use rvisor_infra_svid::{
     ControlPlaneEndpoints, DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS,
     DEFAULT_ROOT_TTL_SECS, EnrollmentConfig, EnrollmentHttpConfig, EnrollmentHttpServer,
@@ -137,7 +137,10 @@ fn live_tcp_and_mtls_enrollment_renew_and_revocation_e2e() {
     assert_eq!(enroll_resp.status, 200);
     let enroll_json = parse_slice(&enroll_resp.body, 64 * 1024).unwrap();
     let enroll_obj = as_object(&enroll_json).unwrap();
-    assert_eq!(req_u64(enroll_obj, "version").unwrap(), 1);
+    assert_eq!(
+        req_str(enroll_obj, "version").unwrap(),
+        env!("CARGO_PKG_VERSION")
+    );
     let worker_id = req_str(enroll_obj, "worker_id").unwrap().to_owned();
     assert!(worker_id.starts_with("worker-"));
     let spiffe_uri = req_str(enroll_obj, "spiffe_uri").unwrap().to_owned();
