@@ -7,6 +7,11 @@
 
 mod admission;
 mod gateway;
+mod tcp;
+#[cfg(test)]
+mod tests;
+mod timers;
+mod udp;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -273,7 +278,7 @@ impl HostSocketUplink {
     }
 
     fn post(&self, msg: Msg) {
-        if matches!(msg, Msg::Frame(..)) && !self.is_running() {
+        if self.shared.stop.load(Ordering::Acquire) || !self.is_running() {
             return;
         }
         let was_empty = {
