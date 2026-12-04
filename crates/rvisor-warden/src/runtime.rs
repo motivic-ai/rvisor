@@ -458,6 +458,7 @@ const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
 /// exit, termination, lease fence expiry, or unexpected drop.
 pub struct RunningSandbox {
     pub(crate) executor: crate::exec::GuestExecutor,
+    exec_manager: crate::exec::ExecManager,
     quiescence: Arc<QuiescenceDomain>,
     pool: Weak<ExtentPool>,
     guestfs: Arc<GuestFs>,
@@ -2265,6 +2266,7 @@ impl RunningSandbox {
             exec_env,
             Arc::clone(&exited),
         );
+        let exec_manager = crate::exec::ExecManager::new(executor.clone());
         let live_snapshot: Arc<dyn LiveSnapshotOps> = Arc::new(LiveSnapshotState {
             tasks: Arc::clone(&tasks),
             quiescence: Arc::clone(&quiescence),
@@ -2291,6 +2293,7 @@ impl RunningSandbox {
         });
         let mut sandbox = Self {
             executor,
+            exec_manager,
             quiescence,
             pool: pool_weak,
             guestfs,
@@ -2333,6 +2336,20 @@ impl RunningSandbox {
     /// Execute a separate guest process in this sandbox and collect both output streams.
     pub fn exec(&self, request: rvisor_protocol::WardenExec) -> rvisor_protocol::WardenExecResult {
         self.executor.exec(request)
+    }
+
+    /// Managed background and live-streaming guest exec controller for this sandbox.
+    pub fn exec_manager(&self) -> &crate::exec::ExecManager {
+        &self.exec_manager
+    }
+
+    /// Start a managed background or live-streaming guest exec session in this sandbox.
+    pub fn start_exec(
+        &self,
+        request: rvisor_protocol::WardenExec,
+        options: crate::exec::ExecStartOptions,
+    ) -> Result<crate::exec::ExecHandle, crate::exec::ExecError> {
+        self.exec_manager.start(request, options)
     }
 
     /// Whether this sandbox has a warden-managed console terminal (`--tty`).
@@ -2446,7 +2463,7 @@ impl RunningSandbox {
     /// Kill all guest groups before waking tasks blocked in the GPU broker.
     pub fn send_sigkill(&self) -> Result<bool, Errno> {
         let result = self.control.send_sigkill(&self.quiescence.register());
-        self.executor.kill_all();
+        self.exec_manager.kill_all();
         abandon_gpu_broker(&self.installed_gpus);
         result
     }
@@ -2567,7 +2584,7 @@ impl RunningSandbox {
         let breaches = Arc::clone(&self.lease_breaches);
         let console_output = Arc::clone(&self.console_output);
         let installed_gpus = self.installed_gpus.clone();
-        let executor = self.executor.clone();
+        let exec_manager = self.exec_manager.clone();
         guardian.set_breach_callback(Arc::new(move |ev: &DeadlineBreachEvent| {
             breaches
                 .lock()
@@ -2575,7 +2592,7 @@ impl RunningSandbox {
                 .push(ev.clone());
             console_output.discard();
             let _ = control.send_sigkill(&quiescence.register());
-            executor.kill_all();
+            exec_manager.kill_all();
             abandon_gpu_broker(&installed_gpus);
         }));
         let watchdog = guardian.spawn_watchdog(max_poll_interval).map_err(|err| {
@@ -2740,6 +2757,7 @@ impl RunningSandbox {
     }
 
     fn stop_background_workers(&mut self) {
+        self.exec_manager.shutdown();
         if let Some(watchdog) = self.lease_watchdog.take() {
             watchdog.shutdown();
         }
