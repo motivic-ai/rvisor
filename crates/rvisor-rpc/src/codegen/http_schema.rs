@@ -184,6 +184,15 @@ pub fn parse_http_schema(raw: &str) -> Result<HttpSchema, String> {
                     let v = v.trim();
                     if k == "name" {
                         model.name = unquote(v, line_no)?;
+                    } else if k == "fields"
+                        && let Some(inner) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                    {
+                        let inner = inner.trim();
+                        if !inner.is_empty() {
+                            for item in split_top_level_braced(inner) {
+                                model.fields.push(parse_field_table(item, line_no)?);
+                            }
+                        }
                     }
                 }
             }
@@ -535,6 +544,39 @@ fn split_top_level(s: &str, delim: char) -> Vec<&str> {
         }
     }
     out.push(&s[start..]);
+    out
+}
+
+fn split_top_level_braced(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_quotes = false;
+    let mut escape = false;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escape = true,
+            '"' => in_quotes = !in_quotes,
+            '{' if !in_quotes => depth += 1,
+            '}' if !in_quotes => depth = depth.saturating_sub(1),
+            ',' if !in_quotes && depth == 0 => {
+                let piece = s[start..idx].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
     out
 }
 
