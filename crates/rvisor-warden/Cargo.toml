@@ -88,3 +88,7 @@ harness = false
 [[bench]]
 name = "process_churn"
 harness = false
+
+[[bench]]
+name = "slab_growth"
+harness = false

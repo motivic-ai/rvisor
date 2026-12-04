@@ -247,7 +247,10 @@ impl BackingRegion {
             return;
         }
         let region_id = self.region_id();
-        for (word_idx, slot) in self.dirty_bits.iter().enumerate() {
+        let used_words = (self.used_end as usize)
+            .div_ceil(64)
+            .min(self.dirty_bits.len());
+        for (word_idx, slot) in self.dirty_bits[..used_words].iter().enumerate() {
             let mut bits = slot.swap(0, Ordering::SeqCst);
             let base_page = (word_idx as u32) * 64;
             while bits != 0 {
@@ -285,6 +288,8 @@ struct PoolState {
     /// Best-fit index of reusable free subranges in live anonymous regions:
     /// `(free_len_pages, region_id, start_page)`.
     free_index: BTreeSet<(u32, RegionId, u32)>,
+    /// Total 4 KiB page capacity across all live reusable (anonymous) backing regions.
+    live_anon_slab_pages: u64,
     live_frames: usize,
     reclaimed_free_frames: usize,
     host_allocs: u64,
@@ -300,6 +305,7 @@ impl PoolState {
             regions: HashMap::new(),
             extents: HashMap::new(),
             free_index: BTreeSet::new(),
+            live_anon_slab_pages: 0,
             live_frames: 0,
             reclaimed_free_frames: 0,
             host_allocs: 0,
@@ -436,6 +442,10 @@ pub struct ExtentPool {
     /// Minimum anonymous backing region allocation size in 4 KiB pages (`1` by default;
     /// wardens typically configure `512` = 2 MiB slabs to avoid per-page `memfd` FDs).
     min_slab_pages: u32,
+    /// Maximum anonymous backing region allocation size in 4 KiB pages. When greater than
+    /// `min_slab_pages`, each new anonymous slab grows logarithmically with total live
+    /// anonymous slab capacity (`min -> min -> 2*min -> 4*min -> ...`) up to this cap.
+    max_slab_pages: u32,
     /// Dirty pages flushed from backing regions that were fully released before `drain_dirty`.
     /// Lock ordering: always acquired strictly after `state` (or alone), never before `state`.
     detached_dirty: Mutex<DirtyPageSet>,
@@ -453,16 +463,48 @@ impl ExtentPool {
         Self::with_min_slab_pages(1)
     }
 
-    /// Creates an extent pool that slab-allocates anonymous backing regions of at least
-    /// `min_slab_pages` 4 KiB pages (clamped to `>= 1`), placing the excess pages onto the
-    /// reusable free list so page-by-page demand faults carve from existing host regions
-    /// instead of creating one `memfd` FD per 4 KiB page.
+    /// Creates an extent pool that slab-allocates fixed-size anonymous backing regions of
+    /// at least `min_slab_pages` 4 KiB pages (clamped to `>= 1`), placing the excess pages
+    /// onto the reusable free list so page-by-page demand faults carve from existing host
+    /// regions instead of creating one `memfd` FD per 4 KiB page.
     pub fn with_min_slab_pages(min_slab_pages: u32) -> Self {
+        Self::with_slab_pages_range(min_slab_pages, min_slab_pages)
+    }
+
+    /// Creates an extent pool that grows anonymous backing slabs logarithmically from
+    /// `min_slab_pages` up to `max_slab_pages` 4 KiB pages (clamping `min >= 1` and
+    /// `max >= min`).
+    ///
+    /// When `max_slab_pages > min_slab_pages`, each new anonymous slab is sized from the
+    /// pool's current live anonymous slab capacity (`min -> min -> 2*min -> 4*min -> ... -> max`),
+    /// capping host `memfd` FDs, host mappings, and KVM memslots for large working sets while
+    /// keeping small sandboxes at `min_slab_pages` and shrinking back down automatically when
+    /// large slabs are released. Untouched tail pages past `used_end` stay sparse and uncommitted.
+    pub fn with_slab_pages_range(min_slab_pages: u32, max_slab_pages: u32) -> Self {
+        let min_slab_pages = min_slab_pages.max(1);
+        let max_slab_pages = max_slab_pages.max(min_slab_pages);
         Self {
             state: RwLock::new(PoolState::new()),
-            min_slab_pages: min_slab_pages.max(1),
+            min_slab_pages,
+            max_slab_pages,
             detached_dirty: Mutex::new(DirtyPageSet::new()),
         }
+    }
+
+    /// Target slab size (in 4 KiB pages) for the next anonymous backing allocation given
+    /// the current total capacity across live anonymous backing regions.
+    #[inline]
+    fn next_slab_pages(&self, live_anon_slab_pages: u64) -> u32 {
+        if self.min_slab_pages == self.max_slab_pages || live_anon_slab_pages == 0 {
+            return self.min_slab_pages;
+        }
+        let target = live_anon_slab_pages
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX);
+        target.clamp(
+            u64::from(self.min_slab_pages),
+            u64::from(self.max_slab_pages),
+        ) as u32
     }
 
     /// Returns a snapshot of current frame/extent/region accounting and lifetime counters.
@@ -508,9 +550,12 @@ impl ExtentPool {
         let byte_len = checked_page_bytes(page_count)?;
 
         // Fast path: check if a reclaimed anonymous subrange can satisfy this allocation.
-        let reused = {
+        let (reused, live_anon_slab_pages) = {
             let mut state = self.state.write().expect("ExtentPool lock poisoned");
-            state.take_free_range(page_count)
+            match state.take_free_range(page_count) {
+                Some(r) => (Some(r), 0),
+                None => (None, state.live_anon_slab_pages),
+            }
         };
 
         if let Some((region_id, start_page, host_region, used_pages)) = reused {
@@ -543,7 +588,8 @@ impl ExtentPool {
         }
 
         // Slow path: allocate a fresh zero-initialized shareable backing region from Host with NO lock held.
-        let alloc_pages = page_count.max(self.min_slab_pages);
+        let target_slab_pages = self.next_slab_pages(live_anon_slab_pages);
+        let alloc_pages = page_count.max(target_slab_pages);
         let alloc_bytes = checked_page_bytes(alloc_pages)?;
         let host_region = host().alloc_backing(alloc_bytes)?;
         if let Err(err) = validate_host_region(host_region, alloc_bytes) {
@@ -558,6 +604,7 @@ impl ExtentPool {
         region.live_pages = page_count;
         region.used_end = page_count;
         state.regions.insert(region_id, region);
+        state.live_anon_slab_pages += u64::from(alloc_pages);
         if alloc_pages > page_count {
             state.add_free_range(
                 region_id,
@@ -746,6 +793,9 @@ impl ExtentPool {
                         .regions
                         .remove(&region_id)
                         .expect("backing region must exist");
+                    if region.reusable {
+                        state.live_anon_slab_pages -= u64::from(region.total_pages);
+                    }
                     state.remove_region_free_ranges(region_id, &region.free_ranges);
                     // Preserve any undrained dirty pages before releasing the region.
                     if region.has_dirty.load(Ordering::SeqCst) {
@@ -1666,6 +1716,140 @@ mod tests {
             pool.release_range(ext.subrange(0, 2).unwrap()).unwrap();
             pool.release_range(ext.subrange(4, 2).unwrap()).unwrap();
             assert_eq!(pool.live_frames(), 0);
+        });
+    }
+
+    #[test]
+    fn with_slab_pages_range_doubles_to_cap_and_shrinks_on_release() {
+        with_scoped_host(unit_host(), || {
+            // Clamping: min=0 -> 1, max < min -> min.
+            let clamped = ExtentPool::with_slab_pages_range(0, 0);
+            assert_eq!(clamped.min_slab_pages, 1);
+            assert_eq!(clamped.max_slab_pages, 1);
+            let inverted = ExtentPool::with_slab_pages_range(16, 4);
+            assert_eq!(inverted.min_slab_pages, 16);
+            assert_eq!(inverted.max_slab_pages, 16);
+
+            // Growing range [4, 32] pages:
+            // Expected slab sequence: 4, 4, 8, 16, 32, 32 (cumulative: 4, 8, 16, 32, 64, 96).
+            let pool = ExtentPool::with_slab_pages_range(4, 32);
+            let mut slices = Vec::new();
+            let mut slab_sizes = Vec::new();
+            let mut prev_cap = 0usize;
+
+            for _ in 0..96 {
+                let before_allocs = pool.stats().host_allocs;
+                slices.push(pool.alloc_extent(1).unwrap());
+                let st = pool.stats();
+                if st.host_allocs > before_allocs {
+                    let cap = st.live_frames + st.reclaimed_free_frames;
+                    slab_sizes.push(cap - prev_cap);
+                    prev_cap = cap;
+                }
+            }
+            assert_eq!(slab_sizes, vec![4, 4, 8, 16, 32, 32]);
+            assert_eq!(pool.stats().live_regions, 6);
+            assert_eq!(pool.stats().live_frames, 96);
+            assert_eq!(pool.stats().reclaimed_free_frames, 0);
+
+            // Verify `live_anon_slab_pages` matches total slab capacity.
+            assert_eq!(pool.state.read().unwrap().live_anon_slab_pages, 96);
+
+            // Release the last 64 slices (the two 32-page slabs) so `live_anon_slab_pages` drops to 32.
+            for sl in slices.drain(32..) {
+                pool.release_range(sl).unwrap();
+            }
+            assert_eq!(pool.stats().live_regions, 4);
+            assert_eq!(pool.state.read().unwrap().live_anon_slab_pages, 32);
+
+            // Release all remaining slices: live_anon_slab_pages drops to 0.
+            for sl in slices.drain(..) {
+                pool.release_range(sl).unwrap();
+            }
+            let st_empty = pool.stats();
+            assert_eq!(st_empty.live_frames, 0);
+            assert_eq!(st_empty.live_regions, 0);
+            assert_eq!(st_empty.reclaimed_free_frames, 0);
+            assert_eq!(st_empty.host_releases, 6);
+            assert_eq!(pool.state.read().unwrap().live_anon_slab_pages, 0);
+
+            // Next allocation after full release restarts at `min_slab_pages` (4), NOT `max` (32).
+            let fresh = pool.alloc_extent(1).unwrap();
+            let st_fresh = pool.stats();
+            assert_eq!(st_fresh.live_regions, 1);
+            assert_eq!(st_fresh.live_frames + st_fresh.reclaimed_free_frames, 4);
+            assert_eq!(pool.state.read().unwrap().live_anon_slab_pages, 4);
+
+            // Sparse tail invariant: only page 0 was handed out, so `used_end == 1`.
+            {
+                let state = pool.state.read().unwrap();
+                let region = state.regions.values().next().unwrap();
+                assert_eq!(region.total_pages, 4);
+                assert_eq!(region.used_end, 1);
+            }
+
+            // Dropping the pool with a live slice releases all regions cleanly.
+            let _ = fresh;
+            drop(pool);
+        });
+    }
+
+    #[test]
+    fn with_min_slab_pages_keeps_fixed_slab_size() {
+        with_scoped_host(unit_host(), || {
+            let pool = ExtentPool::with_min_slab_pages(8);
+            let mut slices = Vec::new();
+            let mut slab_sizes = Vec::new();
+            let mut prev_cap = 0usize;
+
+            for _ in 0..32 {
+                let before_allocs = pool.stats().host_allocs;
+                slices.push(pool.alloc_extent(1).unwrap());
+                let st = pool.stats();
+                if st.host_allocs > before_allocs {
+                    let cap = st.live_frames + st.reclaimed_free_frames;
+                    slab_sizes.push(cap - prev_cap);
+                    prev_cap = cap;
+                }
+            }
+            assert_eq!(slab_sizes, vec![8, 8, 8, 8]);
+            assert_eq!(pool.stats().live_regions, 4);
+
+            for sl in slices {
+                pool.release_range(sl).unwrap();
+            }
+            assert_eq!(pool.stats().live_frames, 0);
+            assert_eq!(pool.stats().live_regions, 0);
+        });
+    }
+
+    #[test]
+    fn with_slab_pages_range_handles_oversized_alloc_and_dirty_drain() {
+        with_scoped_host(unit_host(), || {
+            let pool = ExtentPool::with_slab_pages_range(4, 32);
+            // Oversized single alloc (40 pages > max 32) allocates 40 pages directly.
+            let big = pool.alloc_extent(40).unwrap();
+            assert_eq!(pool.stats().live_regions, 1);
+            assert_eq!(pool.stats().live_frames, 40);
+            assert_eq!(pool.stats().reclaimed_free_frames, 0);
+            assert_eq!(pool.state.read().unwrap().live_anon_slab_pages, 40);
+
+            // Next slab is clamped to max=32 (next_power_of_two(40)=64 -> clamped to 32).
+            let small = pool.alloc_extent(1).unwrap();
+            assert_eq!(pool.stats().live_regions, 2);
+            assert_eq!(pool.stats().reclaimed_free_frames, 31);
+            assert_eq!(pool.state.read().unwrap().live_anon_slab_pages, 72);
+
+            // Write to page 0 of `small` and verify `drain_dirty` finds it despite sparse tail.
+            pool.write_u64(small.extent, 0, 0xDEAD_BEEF).unwrap();
+            let drained = pool.drain_dirty();
+            assert_eq!(drained.len(), 1);
+            assert!(drained.contains(pool.dirty_page_for(small.extent, 0).unwrap()));
+
+            pool.release_range(big).unwrap();
+            pool.release_range(small).unwrap();
+            assert_eq!(pool.live_frames(), 0);
+            assert_eq!(pool.live_regions(), 0);
         });
     }
 }

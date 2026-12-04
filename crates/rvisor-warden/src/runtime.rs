@@ -15,7 +15,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SigInfo;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
-use rvisor_kernel_frames::ExtentPool;
+use rvisor_kernel_frames::{ExtentPool, PoolStats};
 use rvisor_kernel_fs::{CgroupController, FdTable, Vfs, VfsSnapshot};
 use rvisor_kernel_mm::{MmManager, VmaOrigin};
 use rvisor_kernel_net::addr::JobId as NetJobId;
@@ -62,10 +62,17 @@ use crate::tasks::WardenSpawner;
 use crate::tty::{TtyHandle, TtySize};
 use crate::vdso::GuestVdso;
 
-/// Default 2 MiB (512 x 4 KiB pages) slab size for `ExtentPool` anonymous backing
-/// regions so large multi-megabyte guest working sets avoid per-page `memfd` FD
-/// exhaustion (`EMFILE`) and stay well within KVM memslot limits.
+/// Minimum 2 MiB (512 x 4 KiB pages) slab size for `ExtentPool` anonymous backing
+/// regions so small sandboxes start with a single 2 MiB `memfd` while avoiding
+/// per-page `memfd` FD exhaustion (`EMFILE`).
 const WARDEN_EXTENT_SLAB_PAGES: u32 = 512;
+
+/// Maximum 1 GiB (262,144 x 4 KiB pages) slab size for `ExtentPool` anonymous backing
+/// regions. Slabs double logarithmically from `WARDEN_EXTENT_SLAB_PAGES` up to this
+/// cap (`2 MiB -> 2 MiB -> 4 MiB -> 8 MiB -> ... -> 1 GiB`), keeping a 4 GiB sandbox
+/// to 13 `memfd`s / KVM memslots and a 64 GiB sparse reservation to 73 `memfd`s with
+/// zero RSS overhead for untouched tail pages (see `BENCHMARKS.md`, `slab_growth`).
+const WARDEN_EXTENT_MAX_SLAB_PAGES: u32 = 262_144;
 
 /// Mask stripping the 4-bit extent-tree object namespace prefix to recover a raw object ID.
 const OBJECT_ID_RAW_MASK: u64 = (1u64 << 60) - 1;
@@ -372,6 +379,7 @@ const DEFAULT_LEASE_WATCHDOG_POLL: Duration = Duration::from_millis(50);
 pub struct RunningSandbox {
     pub(crate) executor: crate::exec::GuestExecutor,
     quiescence: Arc<QuiescenceDomain>,
+    pool: Weak<ExtentPool>,
     guestfs: Arc<GuestFs>,
     cgroup_controller: Option<Arc<CgroupController>>,
     host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
@@ -768,7 +776,10 @@ impl RunningSandbox {
         }
 
         let quiescence = QuiescenceDomain::new();
-        let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
+        let pool = Arc::new(ExtentPool::with_slab_pages_range(
+            WARDEN_EXTENT_SLAB_PAGES,
+            WARDEN_EXTENT_MAX_SLAB_PAGES,
+        ));
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
         let mm = Arc::new(MmManager::new(
             tasks.table_set(),
@@ -999,7 +1010,10 @@ impl RunningSandbox {
         let _ = ensure_host_initialized();
 
         let quiescence = QuiescenceDomain::new();
-        let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
+        let pool = Arc::new(ExtentPool::with_slab_pages_range(
+            WARDEN_EXTENT_SLAB_PAGES,
+            WARDEN_EXTENT_MAX_SLAB_PAGES,
+        ));
         let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence))?);
         let mm = Arc::new(MmManager::new(
             tasks.table_set(),
@@ -1973,6 +1987,7 @@ impl RunningSandbox {
         let runner_gate = Arc::clone(&teardown_gate);
         let runner_commit_gate = Arc::clone(&commit_gate);
         let runner_mm_weak = Arc::downgrade(&mm);
+        let pool_weak = Arc::downgrade(&pool);
 
         // RAII guard ensuring that if `thread::Builder::spawn` fails before the closure
         // executes, all kernel objects (Task, ThreadGroup, AddressSpace, lazy FileContents,
@@ -2218,6 +2233,7 @@ impl RunningSandbox {
         let mut sandbox = Self {
             executor,
             quiescence,
+            pool: pool_weak,
             guestfs,
             cgroup_controller,
             host_cgroup_bridge,
@@ -2309,6 +2325,12 @@ impl RunningSandbox {
     /// `SnapshotExtentBacking` attached to this sandbox (zeroes for cold boots).
     pub fn backing_stats(&self) -> BackingStatsSnapshot {
         self.live_snapshot.backing_stats()
+    }
+
+    /// Snapshot of live [`ExtentPool`] frame/extent/region accounting while this
+    /// sandbox is still alive (`None` once the runner thread has dropped the pool).
+    pub fn pool_stats(&self) -> Option<PoolStats> {
+        self.pool.upgrade().map(|p| p.stats())
     }
 
     /// Return the formatted kernel fatal error (e.g. `Fault(OutOfMemory)`) if any guest

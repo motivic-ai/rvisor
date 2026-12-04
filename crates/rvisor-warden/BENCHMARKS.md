@@ -3066,3 +3066,71 @@ backends:       native, systrap, ptrace, kvm
 | Slope ratio vs native | 1.00x | 10.37x | 11.55x | 1.97x |
 === ROUND 3 VARIANT final EXIT=0 LOADAVG_AFTER: 12.73 11.35 10.89 3/626 2526312 ===
 ```
+
+## `slab_growth` — Growing `ExtentPool` slabs (Issue #1935 Option 2)
+
+- **Command:** `cargo bench -p rvisor-warden --bench slab_growth`
+- **Base commit:** `276f3a4dd` (with `ExtentPool::with_slab_pages_range` and `crates/rvisor-warden/benches/slab_growth.rs`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (optimised)
+- **Machine:** Linux `6.18.58.1-microsoft-standard-WSL2`, `x86_64`, `AMD Ryzen 9 9950X3D 16-Core Processor` (32 logical CPUs, 78 GiB shared RAM, `/dev/kvm` enabled, `RLIMIT_NOFILE soft=10240 hard=1048576`)
+- **Scope note:** 4 GiB (`2048 x 2 MiB` extents, `1,048,576` 4 KiB pages) was physically touched in 3 interleaved rounds per platform (`KvmPlatform`, `SeccompTrapPlatform`, `PtracePlatform`). 64 GiB was measured as a sparse `ExtentPool` reservation (`32,768 x 2 MiB` extents, 0 physical pages touched); 64 GiB physical page touch was **not** run on this shared 78 GiB host.
+
+### Decision
+
+Set `WARDEN_EXTENT_MAX_SLAB_PAGES = 262_144` (**1 GiB**) in `crates/rvisor-warden/src/runtime.rs` (`ExtentPool::with_slab_pages_range(512, 262_144)` on both cold boot and snapshot restore):
+
+1. **Zero sparse RSS penalty:** Touching 1 page in a 1 GiB `memfd` consumes `+4 KiB` `VmRSS` / `RssShmem` (identical to 64 MiB and 256 MiB), and bounding `BackingRegion::drain_dirty_into` by `used_end` keeps single-page `drain_dirty` constant at `0.20 us`.
+2. **157x fewer `memfd`s & KVM memslots at 4 GiB:** `13` vs `2,048` at fixed 2 MiB (`23` at 256 MiB, `69` at 64 MiB), cutting `KvmPlatform` 4 GiB `alloc+map` from `172.1 ms` to `1.7 ms` (**101x faster**).
+3. **Eliminates `SeccompTrapPlatform` 64-slot FD-cache thrashing:** `grow-64MiB` (`69` memfds) still exceeds the 64-slot cache (`45.7 ms`), whereas `grow-256MiB` (`23` memfds, `5.9 ms`) and `grow-1GiB` (`13` memfds, `5.2 ms`, **12.4x faster** than fixed 2 MiB) stay completely cache-resident; `1 GiB` keeps the sandbox inside the 64-slot FD cache up to ~55 GiB.
+4. **Fits `ulimit -n = 1024` at 64 GiB:** `73` `memfd`s at 64 GiB sparse reservation with `0 KiB` RSS delta (vs `263` at 256 MiB and `1,029` at 64 MiB which exceeds default `ulimit -n = 1024`).
+
+### Raw output
+
+```text
+=== slab_growth benchmark (Issue #1935 Option 2) ===
+arch:          x86_64
+kernel:        6.18.58.1-microsoft-standard-WSL2
+cpu:           AMD Ryzen 9 9950X3D 16-Core Processor
+logical_cpus:  32
+rlimit_nofile: soft=10240 hard=1048576
+workload_4g:   2048 x 2048 KiB extents (4 GiB touched, 3 interleaved rounds)
+
+--- Part 1: Sparse 1-page allocation RSS & dirty-drain overhead ---
+| Slab size    |     Slab MiB |     VmRSS dKiB |  RssShmem dKiB | drain_dirty us |
+|---|---:|---:|---:|---:|
+| fixed-2MiB   |            2 |             68 |              4 |           0.77 |
+| grow-64MiB   |           64 |              4 |              4 |           0.20 |
+| grow-256MiB  |          256 |              4 |              4 |           0.20 |
+| grow-1GiB    |         1024 |              4 |              4 |           0.20 |
+
+--- Part 2 (KvmPlatform): 4 GiB touched anonymous memory (3 interleaved rounds) ---
+| Config       |  memfds | memslots |           alloc+map ms |          touch 4GiB ms |         drain_dirty ms |            teardown ms |
+|---|---:|---:|---:|---:|---:|---:|
+| fixed-2MiB   |    2048 |     2048 |   172.1 (165.5..188.0) | 2355.2 (2220.6..3245.5) |      39.7 (39.4..69.3) |   213.5 (183.1..217.6) |
+| grow-64MiB   |      69 |       69 |         6.2 (5.9..6.8) | 2339.9 (2169.7..3114.8) |      37.0 (36.5..58.0) |   203.4 (183.7..249.6) |
+| grow-256MiB  |      23 |       23 |         2.6 (2.4..3.0) | 2307.5 (2228.0..2617.1) |      37.3 (36.3..50.0) |   198.8 (188.1..203.1) |
+| grow-1GiB    |      13 |       13 |         1.7 (1.6..1.8) | 2190.8 (2159.0..2207.5) |      39.3 (35.7..39.3) |   197.5 (196.8..199.4) |
+
+--- Part 2 (SeccompTrapPlatform): 4 GiB touched anonymous memory (3 interleaved rounds) ---
+| Config       |  memfds | memslots |           alloc+map ms |          touch 4GiB ms |         drain_dirty ms |            teardown ms |
+|---|---:|---:|---:|---:|---:|---:|
+| fixed-2MiB   |    2048 |      n/a |      64.7 (51.3..66.7) | 2179.1 (2138.8..2248.5) |      44.6 (44.0..45.0) |   870.5 (815.0..898.1) |
+| grow-64MiB   |      69 |      n/a |      45.7 (37.2..46.0) | 2256.7 (2210.0..2447.5) |      42.5 (41.6..42.7) |   748.7 (729.3..787.8) |
+| grow-256MiB  |      23 |      n/a |         5.9 (5.4..6.2) | 2111.7 (2111.0..2611.1) |      43.5 (42.2..58.4) |   785.0 (757.8..891.1) |
+| grow-1GiB    |      13 |      n/a |         5.2 (5.1..5.3) | 2204.9 (2108.7..2252.7) |      45.5 (42.3..45.7) |   790.2 (779.0..866.3) |
+
+--- Part 2 (PtracePlatform): 4 GiB touched anonymous memory (3 interleaved rounds) ---
+| Config       |  memfds | memslots |           alloc+map ms |          touch 4GiB ms |         drain_dirty ms |            teardown ms |
+|---|---:|---:|---:|---:|---:|---:|
+| fixed-2MiB   |    2048 |      n/a |   165.7 (162.1..178.0) | 2136.8 (2081.5..2269.9) |      44.4 (43.4..44.7) |   754.7 (735.2..755.9) |
+| grow-64MiB   |      69 |      n/a |   135.6 (134.5..151.1) | 2088.4 (2077.4..2176.2) |      41.4 (40.0..41.6) |   720.6 (717.4..721.5) |
+| grow-256MiB  |      23 |      n/a |   135.3 (132.8..140.7) | 2082.3 (2055.0..2138.9) |      42.0 (41.9..42.5) |   736.8 (729.8..741.8) |
+| grow-1GiB    |      13 |      n/a |   133.5 (132.7..137.3) | 2127.1 (2083.1..2140.7) |      44.0 (43.8..44.2) |   744.4 (744.0..757.2) |
+
+--- Part 3: 64 GiB sparse ExtentPool reservation (0 pages touched) ---
+| Config       |     memfds |     VmRSS dKiB |  RssShmem dKiB |     alloc ms |
+|---|---:|---:|---:|---:|
+| grow-64MiB   |       1029 |              0 |              0 |        10.21 |
+| grow-256MiB  |        263 |              0 |              0 |         4.52 |
+| grow-1GiB    |         73 |              0 |              0 |         3.47 |
+```
