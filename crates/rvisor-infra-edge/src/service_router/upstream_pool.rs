@@ -48,6 +48,7 @@ pub(super) struct UpstreamPool {
     connect_timeout: Duration,
     slots: RwLock<HashMap<ReplicaKey, Arc<ReplicaConnSlot>>>,
     last_reconciled_gen: AtomicU64,
+    last_multi_gens: RwLock<Vec<(usize, u64)>>,
 }
 
 impl UpstreamPool {
@@ -56,6 +57,7 @@ impl UpstreamPool {
             connect_timeout,
             slots: RwLock::new(HashMap::new()),
             last_reconciled_gen: AtomicU64::new(0),
+            last_multi_gens: RwLock::new(Vec::new()),
         }
     }
 
@@ -88,6 +90,35 @@ impl UpstreamPool {
         }
         self.last_reconciled_gen
             .fetch_max(topo_gen, Ordering::Release);
+    }
+
+    /// Multi-pool variant of [`Self::sync_with_pool`]: evicts cached connection slots only for
+    /// replicas absent from ALL active pools (primary + every configured variant pool), so
+    /// requests to one variant never evict another variant's warm upstream connections.
+    pub(super) fn sync_with_pools(&self, pools: &[Arc<ServicePool>]) {
+        {
+            let gens = self.last_multi_gens.read().unwrap();
+            if gens.len() == pools.len()
+                && gens.iter().zip(pools.iter()).all(|(&(ptr, g), p)| {
+                    ptr == (Arc::as_ptr(p) as usize) && g == p.topology_generation()
+                })
+            {
+                return;
+            }
+        }
+        let mut new_gens = Vec::with_capacity(pools.len());
+        let mut live: HashSet<ReplicaKey> = HashSet::new();
+        for pool in pools {
+            new_gens.push((Arc::as_ptr(pool) as usize, pool.topology_generation()));
+            for (replica_id, addr) in pool.replica_addrs() {
+                live.insert(ReplicaKey { replica_id, addr });
+            }
+        }
+        {
+            let mut map = self.slots.write().unwrap();
+            map.retain(|k, _| live.contains(k));
+        }
+        *self.last_multi_gens.write().unwrap() = new_gens;
     }
 
     #[cfg(test)]

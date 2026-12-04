@@ -6,6 +6,8 @@ use rvisor_protocol::{JobId, TenantId};
 
 use crate::proxy_tier::{BalancingPolicy, ExposureMode};
 
+use super::variants::ApiVariantRouting;
+
 /// Errors returned by HTTP API client operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ApiClientError {
@@ -129,6 +131,9 @@ pub struct ApiReplicaPoolTarget {
     /// `POST /v1/sandboxes/<owner_job_id>/resume` when zero ready replicas are present.
     pub auto_resume: bool,
     pub replicas: Vec<ApiReplicaEntry>,
+    /// Optional declarative multi-variant pool routing (`variants` / `variant_rules` /
+    /// `default_variant` on `GET /v1/ingress/lookup`). `None` for standard single-pool services.
+    pub variant_routing: Option<ApiVariantRouting>,
 }
 
 /// Target variant returned by `GET /v1/ingress/lookup`.

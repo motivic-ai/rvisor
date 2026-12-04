@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_common::json as common_json;
-use rvisor_protocol::JobId;
+use rvisor_protocol::{JobId, TenantId};
 
 use crate::blackout::derive_sandbox_ipv6;
 use crate::proxy_tier::{BalancingPolicy, ExposureMode, HashKeySource};
@@ -13,6 +13,7 @@ use super::types::{
     ApiClientError, ApiDomainKind, ApiIngressLookup, ApiIngressTarget, ApiOwnershipState,
     ApiReplicaEntry, ApiReplicaPoolTarget, ApiReplicaState, ApiSingleJobTarget, ApiTlsMode,
 };
+use super::variants::parse_optional_variant_routing;
 
 // ===========================================================================
 // 7. Wire JSON Parsers & Helpers
@@ -167,101 +168,16 @@ pub(super) fn parse_ingress_lookup(
             })
         }
         "replica_pool" => {
-            let service_id = required_str(target_obj, "service_id")?.to_owned();
-            let pool_tenant_id = optional_u64(target_obj, "tenant_id")?.unwrap_or(tenant_id);
-            let balancing_policy = parse_balancing_policy(
-                target_obj.get("balancing_policy").ok_or_else(|| {
-                    ApiClientError::InvalidResponse("missing `balancing_policy` field".into())
-                })?,
+            let pool_target = parse_replica_pool_target(
+                target_obj,
+                Some(obj),
+                tenant_id,
                 default_staleness_ms,
+                default_drain_timeout_ms,
+                data_prefix_48,
+                true,
             )?;
-            let scale_from_zero = optional_bool(target_obj, "scale_from_zero")?.unwrap_or(false);
-            let drain_timeout_ms =
-                optional_u64(target_obj, "drain_timeout_ms")?.unwrap_or(default_drain_timeout_ms);
-            let hold_timeout_ms = match optional_u64(target_obj, "hold_timeout_ms")? {
-                Some(0) => {
-                    return Err(ApiClientError::InvalidResponse(
-                        "field `hold_timeout_ms` must be positive".into(),
-                    ));
-                }
-                other => other,
-            };
-            let max_held = match optional_u64(target_obj, "max_held")? {
-                Some(0) => {
-                    return Err(ApiClientError::InvalidResponse(
-                        "field `max_held` must be positive".into(),
-                    ));
-                }
-                Some(v) => Some(u32::try_from(v).map_err(|_| {
-                    ApiClientError::InvalidResponse(format!("max_held out of u32 range: {v}"))
-                })?),
-                None => None,
-            };
-            let owner_job_id_raw = match optional_str(target_obj, "owner_job_id")? {
-                Some(raw) => Some(raw),
-                None => match optional_str(target_obj, "resume_job_id")? {
-                    Some(raw) => Some(raw),
-                    None => optional_str(obj, "owner_job_id")?,
-                },
-            };
-            let owner_job_id = match owner_job_id_raw {
-                Some(raw) => Some(parse_job_id(raw)?),
-                None => None,
-            };
-            let auto_resume = optional_bool(target_obj, "auto_resume")?.unwrap_or(false);
-            if auto_resume && owner_job_id.is_none() {
-                return Err(ApiClientError::InvalidResponse(
-                    "`auto_resume` requires `owner_job_id`".into(),
-                ));
-            }
-
-            let replicas_arr = common_json::req_array(target_obj, "replicas")
-                .map_err(|e| ApiClientError::InvalidResponse(e.to_string()))?;
-            let mut replicas = Vec::with_capacity(replicas_arr.len());
-            for item in replicas_arr {
-                let r_obj = item.as_object().ok_or_else(|| {
-                    ApiClientError::InvalidResponse("replica entry is not a JSON object".into())
-                })?;
-                let job_id = parse_job_id(required_str(r_obj, "job_id")?)?;
-                let endpoint = parse_replica_endpoint(r_obj, job_id, data_prefix_48)?;
-                let state = match required_str(r_obj, "state")? {
-                    "ready" | "healthy" => ApiReplicaState::Healthy,
-                    "draining" => ApiReplicaState::Draining,
-                    "unhealthy" => ApiReplicaState::Unhealthy,
-                    other => {
-                        return Err(ApiClientError::InvalidResponse(format!(
-                            "unknown replica state `{other}`"
-                        )));
-                    }
-                };
-                let reported_load_score = match optional_u64(r_obj, "reported_load_score")? {
-                    Some(v) => Some(u32::try_from(v).map_err(|_| {
-                        ApiClientError::InvalidResponse(format!(
-                            "reported_load_score out of u32 range: {v}"
-                        ))
-                    })?),
-                    None => None,
-                };
-                replicas.push(ApiReplicaEntry {
-                    job_id,
-                    endpoint,
-                    state,
-                    reported_load_score,
-                });
-            }
-
-            ApiIngressTarget::ReplicaPool(ApiReplicaPoolTarget {
-                service_id,
-                tenant_id: pool_tenant_id,
-                balancing_policy,
-                scale_from_zero,
-                drain_timeout_ms,
-                hold_timeout_ms,
-                max_held,
-                owner_job_id,
-                auto_resume,
-                replicas,
-            })
+            ApiIngressTarget::ReplicaPool(pool_target)
         }
         other => {
             return Err(ApiClientError::InvalidResponse(format!(
@@ -282,6 +198,128 @@ pub(super) fn parse_ingress_lookup(
         cert_tenant_id,
         ownership_state,
         target,
+    })
+}
+
+pub(super) fn parse_replica_pool_target(
+    target_obj: &json::Map<String, json::Value>,
+    parent_obj: Option<&json::Map<String, json::Value>>,
+    default_tenant_id: TenantId,
+    default_staleness_ms: u64,
+    default_drain_timeout_ms: u64,
+    data_prefix_48: [u8; 6],
+    allow_variants: bool,
+) -> Result<ApiReplicaPoolTarget, ApiClientError> {
+    let service_id = required_str(target_obj, "service_id")?.to_owned();
+    let pool_tenant_id = optional_u64(target_obj, "tenant_id")?.unwrap_or(default_tenant_id);
+    let balancing_policy = parse_balancing_policy(
+        target_obj.get("balancing_policy").ok_or_else(|| {
+            ApiClientError::InvalidResponse("missing `balancing_policy` field".into())
+        })?,
+        default_staleness_ms,
+    )?;
+    let scale_from_zero = optional_bool(target_obj, "scale_from_zero")?.unwrap_or(false);
+    let drain_timeout_ms =
+        optional_u64(target_obj, "drain_timeout_ms")?.unwrap_or(default_drain_timeout_ms);
+    let hold_timeout_ms = match optional_u64(target_obj, "hold_timeout_ms")? {
+        Some(0) => {
+            return Err(ApiClientError::InvalidResponse(
+                "field `hold_timeout_ms` must be positive".into(),
+            ));
+        }
+        other => other,
+    };
+    let max_held = match optional_u64(target_obj, "max_held")? {
+        Some(0) => {
+            return Err(ApiClientError::InvalidResponse(
+                "field `max_held` must be positive".into(),
+            ));
+        }
+        Some(v) => Some(u32::try_from(v).map_err(|_| {
+            ApiClientError::InvalidResponse(format!("max_held out of u32 range: {v}"))
+        })?),
+        None => None,
+    };
+    let owner_job_id_raw = match optional_str(target_obj, "owner_job_id")? {
+        Some(raw) => Some(raw),
+        None => match optional_str(target_obj, "resume_job_id")? {
+            Some(raw) => Some(raw),
+            None => match parent_obj {
+                Some(parent) => optional_str(parent, "owner_job_id")?,
+                None => None,
+            },
+        },
+    };
+    let owner_job_id = match owner_job_id_raw {
+        Some(raw) => Some(parse_job_id(raw)?),
+        None => None,
+    };
+    let auto_resume = optional_bool(target_obj, "auto_resume")?.unwrap_or(false);
+    if auto_resume && owner_job_id.is_none() {
+        return Err(ApiClientError::InvalidResponse(
+            "`auto_resume` requires `owner_job_id`".into(),
+        ));
+    }
+
+    let replicas_arr = common_json::req_array(target_obj, "replicas")
+        .map_err(|e| ApiClientError::InvalidResponse(e.to_string()))?;
+    let mut replicas = Vec::with_capacity(replicas_arr.len());
+    for item in replicas_arr {
+        let r_obj = item.as_object().ok_or_else(|| {
+            ApiClientError::InvalidResponse("replica entry is not a JSON object".into())
+        })?;
+        let job_id = parse_job_id(required_str(r_obj, "job_id")?)?;
+        let endpoint = parse_replica_endpoint(r_obj, job_id, data_prefix_48)?;
+        let state = match required_str(r_obj, "state")? {
+            "ready" | "healthy" => ApiReplicaState::Healthy,
+            "draining" => ApiReplicaState::Draining,
+            "unhealthy" => ApiReplicaState::Unhealthy,
+            other => {
+                return Err(ApiClientError::InvalidResponse(format!(
+                    "unknown replica state `{other}`"
+                )));
+            }
+        };
+        let reported_load_score = match optional_u64(r_obj, "reported_load_score")? {
+            Some(v) => Some(u32::try_from(v).map_err(|_| {
+                ApiClientError::InvalidResponse(format!(
+                    "reported_load_score out of u32 range: {v}"
+                ))
+            })?),
+            None => None,
+        };
+        replicas.push(ApiReplicaEntry {
+            job_id,
+            endpoint,
+            state,
+            reported_load_score,
+        });
+    }
+
+    let variant_routing = if allow_variants {
+        parse_optional_variant_routing(
+            target_obj,
+            pool_tenant_id,
+            default_staleness_ms,
+            default_drain_timeout_ms,
+            data_prefix_48,
+        )?
+    } else {
+        None
+    };
+
+    Ok(ApiReplicaPoolTarget {
+        service_id,
+        tenant_id: pool_tenant_id,
+        balancing_policy,
+        scale_from_zero,
+        drain_timeout_ms,
+        hold_timeout_ms,
+        max_held,
+        owner_job_id,
+        auto_resume,
+        replicas,
+        variant_routing,
     })
 }
 
@@ -457,7 +495,7 @@ pub(super) fn required_bool(
     common_json::req_bool(obj, key).map_err(|e| ApiClientError::InvalidResponse(e.to_string()))
 }
 
-fn optional_bool(
+pub(super) fn optional_bool(
     obj: &json::Map<String, json::Value>,
     key: &str,
 ) -> Result<Option<bool>, ApiClientError> {
