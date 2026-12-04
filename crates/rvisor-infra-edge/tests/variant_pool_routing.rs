@@ -483,14 +483,17 @@ fn independent_per_variant_scale_from_zero_and_signals() {
         assert!(wakeup.woken_services().is_empty());
 
         // Cold variant llama-70b holds request, wakes ONLY svc-llm--llama-70b.
-        let wake_notified = wakeup.notify.notified();
+        let mut wake_notified = std::pin::pin!(wakeup.notify.notified());
+        wake_notified.as_mut().enable();
         let llama_req = tokio::spawn(async move {
             send_h1(addr, "/v1/chat", &[("X-Rvisor-Variant", "llama-70b")]).await
         });
 
-        tokio::time::timeout(Duration::from_secs(2), wake_notified)
-            .await
-            .expect("llama-70b wakeup should fire");
+        if wakeup.woken_services().is_empty() {
+            tokio::time::timeout(Duration::from_secs(2), wake_notified)
+                .await
+                .expect("llama-70b wakeup should fire");
+        }
         assert_eq!(
             wakeup.woken_services(),
             vec!["svc-llm--llama-70b".to_owned()]

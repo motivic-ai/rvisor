@@ -700,37 +700,59 @@ impl ApiIngressDirectory {
                             };
                             for entry in &vr.variants {
                                 let v_svc_id = &entry.target.service_id;
-                                let vpool = match st.pools_by_service.get(v_svc_id) {
-                                    Some(existing) => {
-                                        let p = Arc::clone(existing);
-                                        p.set_policy(entry.target.balancing_policy.clone());
-                                        p.set_scale_from_zero(entry.target.scale_from_zero);
-                                        p
+                                let variant_has_newer = st
+                                    .applied_version_by_service
+                                    .get(v_svc_id)
+                                    .is_some_and(|&v| lookup.directory_version < v);
+                                let vpool = if variant_has_newer {
+                                    match st.pools_by_service.get(v_svc_id) {
+                                        Some(existing) => Arc::clone(existing),
+                                        None => {
+                                            let p = Arc::new(ServicePool::new(
+                                                v_svc_id.clone(),
+                                                entry.target.tenant_id,
+                                                entry.target.balancing_policy.clone(),
+                                                entry.target.scale_from_zero,
+                                            ));
+                                            st.pools_by_service
+                                                .insert(v_svc_id.clone(), Arc::clone(&p));
+                                            p
+                                        }
                                     }
-                                    None => {
-                                        let p = Arc::new(ServicePool::new(
-                                            v_svc_id.clone(),
-                                            entry.target.tenant_id,
-                                            entry.target.balancing_policy.clone(),
-                                            entry.target.scale_from_zero,
-                                        ));
-                                        st.pools_by_service
-                                            .insert(v_svc_id.clone(), Arc::clone(&p));
-                                        p
-                                    }
+                                } else {
+                                    let p = match st.pools_by_service.get(v_svc_id) {
+                                        Some(existing) => {
+                                            let p = Arc::clone(existing);
+                                            p.set_policy(entry.target.balancing_policy.clone());
+                                            p.set_scale_from_zero(entry.target.scale_from_zero);
+                                            p
+                                        }
+                                        None => {
+                                            let p = Arc::new(ServicePool::new(
+                                                v_svc_id.clone(),
+                                                entry.target.tenant_id,
+                                                entry.target.balancing_policy.clone(),
+                                                entry.target.scale_from_zero,
+                                            ));
+                                            st.pools_by_service
+                                                .insert(v_svc_id.clone(), Arc::clone(&p));
+                                            p
+                                        }
+                                    };
+                                    p.set_hold_settings(
+                                        entry.target.hold_timeout_ms.map(Duration::from_millis),
+                                        entry.target.max_held.map(|n| n as usize),
+                                    );
+                                    reconcile_replica_pool(&p, &entry.target, now_ms);
+                                    st.single_job_services.remove(v_svc_id);
+                                    st.applied_version_by_service
+                                        .insert(v_svc_id.clone(), lookup.directory_version);
+                                    p
                                 };
-                                vpool.set_hold_settings(
-                                    entry.target.hold_timeout_ms.map(Duration::from_millis),
-                                    entry.target.max_held.map(|n| n as usize),
-                                );
-                                reconcile_replica_pool(&vpool, &entry.target, now_ms);
-                                st.single_job_services.remove(v_svc_id);
                                 st.hostnames_by_service
                                     .entry(v_svc_id.clone())
                                     .or_default()
                                     .insert(cache_key.to_owned());
-                                st.applied_version_by_service
-                                    .insert(v_svc_id.clone(), lookup.directory_version);
                                 vr_cfg.variants.insert(entry.variant.clone(), vpool);
                             }
                             st.variant_routing_by_service
@@ -742,6 +764,7 @@ impl ApiIngressDirectory {
                     ApiIngressTarget::SingleJob(target) => {
                         reconcile_single_job_pool(&pool, target);
                         st.single_job_services.insert(service_id.clone());
+                        st.variant_routing_by_service.remove(&service_id);
                     }
                 }
                 st.applied_version_by_service

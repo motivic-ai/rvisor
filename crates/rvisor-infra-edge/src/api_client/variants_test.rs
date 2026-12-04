@@ -288,3 +288,71 @@ fn directory_reconciles_variant_pools_in_place_preserving_in_flight_leases() {
     drop(lease);
     assert_eq!(llama_pool_2.total_in_flight(), 0);
 }
+
+#[test]
+fn directory_does_not_downgrade_variant_pool_with_newer_applied_version() {
+    let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+        "127.0.0.1:9".parse().unwrap(),
+    )));
+
+    // First, apply a direct v20 lookup for `svc-llm--llama-70b` with port 9200.
+    let newer_job = JobId::new(1, 99);
+    let newer_direct_json = format!(
+        r#"{{
+        "routable": true,
+        "hostname": "llama-direct.apps.rvisor.local",
+        "directory_epoch": "0123456789abcdef",
+        "directory_version": 20,
+        "tenant_id": 42,
+        "domain_kind": "platform_wildcard",
+        "exposure_mode": "shared_proxy",
+        "ownership_state": "platform_wildcard",
+        "target": {{
+            "kind": "replica_pool",
+            "service_id": "svc-llm--llama-70b",
+            "tenant_id": 42,
+            "balancing_policy": "round_robin",
+            "scale_from_zero": false,
+            "replicas": [
+                {{ "job_id": "{newer_job}", "endpoint": "127.0.0.1:9200", "state": "ready" }}
+            ]
+        }}
+    }}"#
+    );
+    let newer_direct = parse_ingress_lookup(
+        newer_direct_json.as_bytes(),
+        30_000,
+        30_000,
+        DEFAULT_DATA_PREFIX_48,
+    )
+    .unwrap();
+    dir.apply_lookup_to_cache("llama-direct.apps.rvisor.local", newer_direct)
+        .expect("apply direct v20");
+
+    // Now apply an older v15 parent lookup naming `svc-llm--llama-70b` with stale port 9101.
+    let older_parent = parse_ingress_lookup(
+        multi_variant_lookup_json(15, 9101, true).as_bytes(),
+        30_000,
+        30_000,
+        DEFAULT_DATA_PREFIX_48,
+    )
+    .unwrap();
+    dir.apply_lookup_to_cache("llm.apps.rvisor.local", older_parent)
+        .expect("apply parent v15");
+
+    // Variant pool must retain its newer v20 replica (job 1-99 on port 9200) and NOT be downgraded!
+    let vr = dir
+        .variant_routing_for_service("svc-llm")
+        .expect("variant routing present");
+    let llama_pool = vr.variants.get("llama-70b").expect("llama variant present");
+    let snap = llama_pool.replica_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].0, JobId::new(1, 99));
+    let ctx = RequestContext::from_client_addr("127.0.0.1:40001".parse::<SocketAddr>().unwrap());
+    let lease = llama_pool.acquire_replica(&ctx).expect("acquire replica");
+    assert_eq!(lease.replica_id(), JobId::new(1, 99));
+    assert_eq!(
+        lease.addr(),
+        "127.0.0.1:9200".parse::<SocketAddr>().unwrap()
+    );
+}
