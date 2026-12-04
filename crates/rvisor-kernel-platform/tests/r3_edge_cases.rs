@@ -1,37 +1,16 @@
 //! Additional unit, edge-case, concurrency, and measurement tests for Package R3.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_core::{Host, HostError};
 use rvisor_kernel_platform::{BackingRegistry, PortableHost};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-{prefix}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-{prefix}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 #[test]
@@ -58,7 +37,7 @@ fn portable_host_alloc_private_dirty_clocks_and_console() {
     assert_eq!(bm[0] & 1, 1);
 
     // Private read-only source mapping from temp file.
-    let tmp = TempDir::new("portable-host");
+    let tmp = temp_dir("portable-host");
     let path = tmp.path().join("data.bin");
     let mut bytes = vec![0x11u8; 4096 * 3];
     bytes[4096..8192].fill(0x22);
@@ -160,7 +139,7 @@ fn linux_host_validation_multiword_bitmap_console_and_drop_cleanup() {
         assert_eq!(host.alloc_backing(0), Err(HostError::InvalidArgument));
 
         // Multi-word bitmap (> 64 pages = 70 pages) on a private file mapping.
-        let tmp = TempDir::new("linux-multiword");
+        let tmp = temp_dir("linux-multiword");
         let path = tmp.path().join("big.bin");
         let ps = host.page_size();
         let num_host_pages = 70;
@@ -747,7 +726,7 @@ mod arm64_ptrace_tests {
             .destroy_address_space(space)
             .expect("destroy_address_space");
         assert!(
-            !Path::new(&format!("/proc/{stub_pid}")).exists(),
+            !std::path::Path::new(&format!("/proc/{stub_pid}")).exists(),
             "/proc/{stub_pid} must disappear immediately after destroy"
         );
 
@@ -858,7 +837,7 @@ mod arm64_ptrace_tests {
             })
             .expect("vcpu");
 
-        let tmp = TempDir::new("ptrace-ro-src");
+        let tmp = temp_dir("ptrace-ro-src");
         let file_path = tmp.path().join("ro.bin");
         let mut file_bytes = vec![0u8; 4096];
         file_bytes[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());

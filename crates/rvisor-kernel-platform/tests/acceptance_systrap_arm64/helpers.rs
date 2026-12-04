@@ -7,8 +7,7 @@ use rvisor_kernel_core::{
 };
 use rvisor_kernel_platform::{LinuxHost, SeccompTrapPlatform};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -154,8 +153,6 @@ pub(crate) const PAYLOAD_VDSO_MONO_LOOP: [u32; 17] = [
     0xD400_0001, // svc  #0
 ];
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// The tests in this binary run in parallel and share one fd table. Every test holds
 /// `fd_shared()` for its whole body; a test that counts this process's own fds holds
 /// `fd_exclusive()` instead, so no other test opens or closes an fd while it counts.
@@ -182,22 +179,11 @@ pub(crate) fn open_fds() -> std::collections::BTreeMap<u32, String> {
         .collect()
 }
 
-pub(crate) struct TempDir(pub(crate) PathBuf);
-
-impl TempDir {
-    pub(crate) fn new(tag: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-systrap-arm64-{tag}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create isolated temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+pub(crate) fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-systrap-arm64-{tag}-"))
+        .tempdir()
+        .expect("create isolated temp dir")
 }
 
 pub(crate) fn write_region_insns(base: usize, byte_offset: usize, insns: &[u32]) {

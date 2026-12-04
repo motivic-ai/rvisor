@@ -22,6 +22,7 @@ test-device = []
 
 [dev-dependencies]
 rvisor-kernel-platform = { workspace = true, features = ["test-device"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

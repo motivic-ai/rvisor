@@ -7,7 +7,10 @@ use rvisor_kernel_abi::signal::{
 use rvisor_kernel_core::{Access, Exit, PlatformError, SignalInfo};
 
 use super::runner::classify_stop_signal;
-use super::{errno_to_platform, pick_nth_cpu_in_mask};
+use super::{
+    LocalSpinBackoff, SPIN_MAX_LEVEL, SpinBackoff, errno_to_platform, pick_nth_cpu_in_mask,
+    platform_err_to_errno,
+};
 
 #[test]
 fn classify_stop_signal_restricts_exit_fault_to_page_fault_segv_codes() {
@@ -86,4 +89,74 @@ fn errno_to_platform_maps_standard_errnos_consistently() {
         errno_to_platform(Errno::EIO.raw()),
         PlatformError::Backend(Errno::EIO.raw())
     );
+}
+
+#[test]
+fn platform_err_to_errno_covers_all_variants() {
+    assert_eq!(
+        platform_err_to_errno(PlatformError::Backend(Errno::EIO.raw())),
+        Errno::EIO.raw()
+    );
+    assert_eq!(
+        platform_err_to_errno(PlatformError::Backend(Errno::EPERM.raw())),
+        Errno::EPERM.raw()
+    );
+    assert_eq!(
+        platform_err_to_errno(PlatformError::OutOfMemory),
+        Errno::ENOMEM.raw()
+    );
+    assert_eq!(
+        platform_err_to_errno(PlatformError::InvalidArgument),
+        Errno::EINVAL.raw()
+    );
+    assert_eq!(
+        platform_err_to_errno(PlatformError::InvalidAddress),
+        Errno::EINVAL.raw()
+    );
+    assert_eq!(
+        platform_err_to_errno(PlatformError::Unsupported),
+        Errno::EOPNOTSUPP.raw()
+    );
+}
+
+#[test]
+fn spin_backoff_and_local_spin_backoff_enforce_exponential_skip_cap_and_hit_reset() {
+    let atomic = SpinBackoff::default();
+    let mut local = LocalSpinBackoff::default();
+
+    assert!(atomic.try_spin());
+    assert!(local.try_spin());
+
+    for level in 1..=SPIN_MAX_LEVEL {
+        atomic.miss();
+        local.miss();
+        let expected_skips = (1u32 << level) - 1;
+        for _ in 0..expected_skips {
+            assert!(!atomic.try_spin(), "atomic level {level}");
+            assert!(!local.try_spin(), "local level {level}");
+        }
+        assert!(atomic.try_spin(), "atomic spin after level {level}");
+        assert!(local.try_spin(), "local spin after level {level}");
+    }
+
+    // Further misses stay capped at SPIN_MAX_LEVEL.
+    let max_skips = (1u32 << SPIN_MAX_LEVEL) - 1;
+    atomic.miss();
+    local.miss();
+    for _ in 0..max_skips {
+        assert!(!atomic.try_spin());
+        assert!(!local.try_spin());
+    }
+    assert!(atomic.try_spin());
+    assert!(local.try_spin());
+
+    // `hit` resets backoff level to 0 so the next miss skips only once.
+    atomic.hit();
+    local.hit();
+    atomic.miss();
+    local.miss();
+    assert!(!atomic.try_spin());
+    assert!(!local.try_spin());
+    assert!(atomic.try_spin());
+    assert!(local.try_spin());
 }

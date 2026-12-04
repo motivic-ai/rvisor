@@ -1382,6 +1382,7 @@ dependencies = [
  "rvisor-kernel-frames",
  "rvisor-kernel-platform",
  "sha2 0.11.2",
+ "tempfile",
 ]
 
 [[package]]

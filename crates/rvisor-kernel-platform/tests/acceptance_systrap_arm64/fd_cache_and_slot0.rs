@@ -250,13 +250,13 @@ fn systrap_arm64_raced_device_maps_never_leave_the_descriptor_in_the_stub() {
     let worker = plat.new_vcpu(&VcpuConfig::default()).expect("worker");
     let base = 0x1000_0000u64;
     let n = 500u64;
-    let dir = TempDir::new("raced-device");
+    let dir = temp_dir("raced-device");
     let dev = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(true)
-        .open(dir.0.join("device"))
+        .open(dir.path().join("device"))
         .expect("device file");
     dev.set_len(base + 2 * n * PAGE_SIZE).expect("size device");
     let ino = dev.metadata().expect("metadata").ino();
@@ -433,8 +433,8 @@ fn systrap_arm64_pipelined_slot0_destroy_before_run_leaves_zero_leaks() {
         return;
     }
     let _fds = fd_shared();
-    let tmp = TempDir::new("pipelined-slot0");
-    let log_path = tmp.0.join("child.log");
+    let tmp = temp_dir("pipelined-slot0");
+    let log_path = tmp.path().join("child.log");
     let log = File::create(&log_path).expect("create child log");
     let mut child = KillOnDrop(
         std::process::Command::new(std::env::current_exe().expect("current_exe"))
