@@ -35,6 +35,22 @@ pub enum MtlsTransportError {
     InvalidServerName(String),
 }
 
+impl MtlsTransportError {
+    /// Returns `true` when the handshake failed because the peer sent bytes that are not valid
+    /// TLS records (for example `rustls::Error::InvalidMessage(InvalidContentType)` from a
+    /// non-TLS protocol connecting to the listener), rather than a TLS peer/certificate error.
+    pub fn is_non_tls_protocol_error(&self) -> bool {
+        match self {
+            Self::Tls(rustls::Error::InvalidMessage(_)) => true,
+            Self::Io(io_err) => io_err
+                .get_ref()
+                .and_then(|err| err.downcast_ref::<rustls::Error>())
+                .is_some_and(|tls| matches!(tls, rustls::Error::InvalidMessage(_))),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for MtlsTransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

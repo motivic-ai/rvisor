@@ -138,7 +138,9 @@ impl MockTerminateWorker {
                         if stream.read_exact(&mut hdr_buf).is_err() {
                             continue;
                         }
-                        let hdr = FrameHeader::decode(&hdr_buf).expect("decode worker header");
+                        let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
+                            continue;
+                        };
                         let mut full =
                             Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
                         full.extend_from_slice(&hdr_buf);
@@ -147,8 +149,9 @@ impl MockTerminateWorker {
                             continue;
                         }
                         full.extend_from_slice(&payload);
-                        let (_, msg) =
-                            WorkerMessage::decode_frame(&full).expect("decode worker msg");
+                        let Ok((_, msg)) = WorkerMessage::decode_frame(&full) else {
+                            continue;
+                        };
                         if let WorkerMessage::TerminateRequest(req) = msg {
                             recv_c.lock().unwrap().push(req);
                             let reply = WorkerMessage::TerminateResponse(TerminateResponse {

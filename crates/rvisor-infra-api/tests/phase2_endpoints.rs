@@ -176,14 +176,18 @@ impl MockWorker {
                 if stream.read_exact(&mut hdr_buf).is_err() {
                     continue;
                 }
-                let hdr = FrameHeader::decode(&hdr_buf).expect("frame header");
+                let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
+                    continue;
+                };
                 let mut full = hdr_buf.to_vec();
                 let mut payload = vec![0u8; hdr.payload_len as usize];
                 if stream.read_exact(&mut payload).is_err() {
                     continue;
                 }
                 full.extend_from_slice(&payload);
-                let (_, msg) = WorkerMessage::decode_frame(&full).expect("worker message");
+                let Ok((_, msg)) = WorkerMessage::decode_frame(&full) else {
+                    continue;
+                };
                 let reply = match msg {
                     WorkerMessage::SnapshotRequest(req) => {
                         snaps_c.lock().unwrap().push(req);
