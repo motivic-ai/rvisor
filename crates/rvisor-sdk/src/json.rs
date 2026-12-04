@@ -37,14 +37,6 @@ impl JsonNumber {
             Self::Float(_) => None,
         }
     }
-
-    pub fn as_f64(&self) -> f64 {
-        match *self {
-            Self::Uint(v) => v as f64,
-            Self::Int(v) => v as f64,
-            Self::Float(v) => v,
-        }
-    }
 }
 
 /// Dynamic JSON value.
@@ -113,13 +105,6 @@ impl JsonValue {
     pub fn to_json_string(&self) -> String {
         let mut out = String::new();
         write_json_value(self, &mut out);
-        out
-    }
-
-    /// Serialize this JSON value with 2-space indentation.
-    pub fn to_json_pretty(&self) -> String {
-        let mut out = String::new();
-        write_json_pretty(self, &mut out, 0);
         out
     }
 }
@@ -232,58 +217,6 @@ fn write_json_value(val: &JsonValue, out: &mut String) {
                 out.push(':');
                 write_json_value(v, out);
             }
-            out.push('}');
-        }
-    }
-}
-
-fn write_indent(out: &mut String, depth: usize) {
-    for _ in 0..depth {
-        out.push_str("  ");
-    }
-}
-
-fn write_json_pretty(val: &JsonValue, out: &mut String, depth: usize) {
-    match val {
-        JsonValue::Null => out.push_str("null"),
-        JsonValue::Bool(true) => out.push_str("true"),
-        JsonValue::Bool(false) => out.push_str("false"),
-        JsonValue::Number(n) => write_json_number(n, out),
-        JsonValue::String(s) => write_escaped_string(s, out),
-        JsonValue::Array(items) => {
-            if items.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push_str("[\n");
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(",\n");
-                }
-                write_indent(out, depth + 1);
-                write_json_pretty(item, out, depth + 1);
-            }
-            out.push('\n');
-            write_indent(out, depth);
-            out.push(']');
-        }
-        JsonValue::Object(map) => {
-            if map.is_empty() {
-                out.push_str("{}");
-                return;
-            }
-            out.push_str("{\n");
-            for (idx, (k, v)) in map.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(",\n");
-                }
-                write_indent(out, depth + 1);
-                write_escaped_string(k, out);
-                out.push_str(": ");
-                write_json_pretty(v, out, depth + 1);
-            }
-            out.push('\n');
-            write_indent(out, depth);
             out.push('}');
         }
     }
