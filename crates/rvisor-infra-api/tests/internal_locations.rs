@@ -361,7 +361,6 @@ fn pool_of(tenant_id: u64, service_id: &str, jobs: &[JobId]) -> IngressTarget {
     IngressTarget::ReplicaPool {
         service_id: service_id.into(),
         tenant_id,
-        network_id: tenant_id,
         balancing_policy: BalancingPolicy::RoundRobin,
         scale_from_zero: false,
         drain_timeout_ms: 1_000,

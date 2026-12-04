@@ -1524,22 +1524,12 @@ fn handle_ingress_upsert_route(
                     let (existing, pool_version) =
                         state.ingress.service_pool(auth_tid, &patch.service_id);
                     let IngressTarget::ReplicaPool {
-                        network_id: resolved_net,
                         replicas: resolved_reps,
                         ..
                     } = patch.clone().resolve(existing.as_ref())
                     else {
                         unreachable!()
                     };
-                    if resolved_net != auth_tid {
-                        return HttpResponse::error(
-                            true,
-                            403,
-                            "Forbidden",
-                            "forbidden",
-                            "network_id does not match tenant's owned network",
-                        );
-                    }
                     if resolved_reps
                         .iter()
                         .any(|rep| matches!(rep.address, ReplicaAddress::Endpoint(_)))
@@ -2219,13 +2209,6 @@ fn parse_ingress_target_json(
                     .ok_or_else(|| "`tenant_id` must be an unsigned integer".to_owned())?,
                 None => tenant_id,
             };
-            let network_id = match get_non_null(target_obj, "network_id") {
-                Some(v) => Some(
-                    v.as_u64()
-                        .ok_or_else(|| "`network_id` must be an unsigned integer".to_owned())?,
-                ),
-                None => None,
-            };
             let balancing_policy = match get_non_null(target_obj, "balancing_policy") {
                 Some(v) => Some(parse_balancing_policy(Some(v))?),
                 None => None,
@@ -2340,7 +2323,6 @@ fn parse_ingress_target_json(
             Ok(ParsedIngressTarget::ReplicaPool(ReplicaPoolPatch {
                 service_id,
                 tenant_id: pool_tid,
-                network_id,
                 balancing_policy,
                 scale_from_zero,
                 drain_timeout_ms,
@@ -2563,7 +2545,6 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
         IngressTarget::ReplicaPool {
             service_id,
             tenant_id,
-            network_id,
             balancing_policy,
             scale_from_zero,
             drain_timeout_ms,
@@ -2576,7 +2557,6 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
             obj.insert("auth_mode".into(), JsonValue::from(auth_mode.as_str()));
             obj.insert("service_id".into(), JsonValue::from(service_id.as_str()));
             obj.insert("tenant_id".into(), JsonValue::from(*tenant_id));
-            obj.insert("network_id".into(), JsonValue::from(*network_id));
             let mut bp = JsonObject::new();
             bp.insert("kind".into(), JsonValue::from(balancing_policy.kind_str()));
             if let BalancingPolicy::BoundedConsistentHash { key, load_bound } = balancing_policy {
@@ -2665,9 +2645,13 @@ fn ingress_lookup_to_json(rec: &IngressLookupRecord, directory_epoch: &str) -> J
         JsonValue::from(rec.exposure_mode.as_str()),
     );
     let mut target = ingress_target_to_json(&rec.target);
-    // A single job's mode is declared but not enforced until the warden check lands.
-    if let (IngressTarget::SingleJob { .. }, JsonValue::Object(t)) = (&rec.target, &mut target) {
-        t.remove("auth_mode");
+    // A single job's mode is declared but not enforced until the warden check lands;
+    // the hostname lookup answer carries no `network_id` for either target kind (#2329).
+    if let JsonValue::Object(t) = &mut target {
+        t.remove("network_id");
+        if matches!(rec.target, IngressTarget::SingleJob { .. }) {
+            t.remove("auth_mode");
+        }
     }
     obj.insert("target".into(), target);
     obj.insert("cert_id".into(), JsonValue::from(rec.cert_id));
@@ -2959,7 +2943,8 @@ mod tests {
         let state = srv.test_state();
 
         // 1. First-write race: service does not exist when tenant reads; admin inserts it with
-        //    foreign network_id=77 before the write lock. Handler retries, re-runs B3, and refuses.
+        //    an admin-managed `endpoint` replica before the write lock. Handler retries, re-runs
+        //    B3, and refuses.
         {
             let dir_hook = dir.clone();
             let attempts = Arc::new(AtomicUsize::new(0));
@@ -2976,13 +2961,17 @@ mod tests {
                             IngressTarget::ReplicaPool {
                                 service_id: "svc-race-first".to_owned(),
                                 tenant_id: 10,
-                                network_id: 77,
                                 balancing_policy: BalancingPolicy::RoundRobin,
                                 scale_from_zero: false,
                                 drain_timeout_ms: 10_000,
                                 hold_timeout_ms: None,
                                 max_held: None,
-                                replicas: vec![],
+                                replicas: vec![ReplicaEndpoint {
+                                    job_id: job1,
+                                    address: ReplicaAddress::Endpoint("10.0.0.9:8080".to_owned()),
+                                    state: ReplicaState::Ready,
+                                    reported_load_score: 0,
+                                }],
                                 auth_mode: ServiceAuthMode::BearerToken,
                             },
                             None,
@@ -3019,7 +3008,6 @@ mod tests {
             IngressTarget::ReplicaPool {
                 service_id: "svc-race-ok".to_owned(),
                 tenant_id: 10,
-                network_id: 10,
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: false,
                 drain_timeout_ms: 10_000,
@@ -3052,7 +3040,6 @@ mod tests {
                             IngressTarget::ReplicaPool {
                                 service_id: "svc-race-ok".to_owned(),
                                 tenant_id: 10,
-                                network_id: 10,
                                 balancing_policy: BalancingPolicy::LeastInFlight,
                                 scale_from_zero: true,
                                 drain_timeout_ms: 4321,
@@ -3127,7 +3114,6 @@ mod tests {
                         IngressTarget::ReplicaPool {
                             service_id: "svc-race-exhaust".to_owned(),
                             tenant_id: 10,
-                            network_id: 10,
                             balancing_policy: BalancingPolicy::RoundRobin,
                             scale_from_zero: false,
                             drain_timeout_ms: 10_000 + u32::try_from(attempt).unwrap(),

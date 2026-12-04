@@ -1796,20 +1796,13 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
         json_str(&lookup("a.apps.rvisor.local").body, "auth_mode").as_deref(),
         Some("bearer_token")
     );
-    patch_via("a.apps.rvisor.local", r#""network_id":77"#);
-    assert_eq!(
-        json_u64(&lookup("b.apps.rvisor.local").body, "network_id"),
-        Some(77)
-    );
-    // Restore tenant 10's own network_id before tenant 10 empties replicas omitting `network_id`.
-    patch_via("a.apps.rvisor.local", r#""network_id":10"#);
-    assert_eq!(
-        json_u64(&lookup("b.apps.rvisor.local").body, "network_id"),
-        Some(10)
+    assert!(
+        !lookup("b.apps.rvisor.local").body.contains("network_id"),
+        "replica_pool lookup must omit network_id: {}",
+        lookup("b.apps.rvisor.local").body
     );
 
-    // 5. Explicit `"replicas": []` empties both hostnames (works for tenant caller
-    //    omitting `network_id` when the service is on the caller's owned network).
+    // 5. Explicit `"replicas": []` empties both hostnames.
     let empty_resp = http_req(
         addr,
         Some(&key_a),
@@ -1888,7 +1881,16 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
         json_str(&lc.body, "auth_mode").as_deref(),
         Some("bearer_token")
     );
-    assert_eq!(json_u64(&lc.body, "network_id"), Some(10));
+    assert!(
+        !recreate.body.contains("network_id"),
+        "replica_pool write reply must omit network_id: {}",
+        recreate.body
+    );
+    assert!(
+        !lc.body.contains("network_id"),
+        "replica_pool lookup must omit network_id: {}",
+        lc.body
+    );
 }
 
 #[test]
@@ -2131,94 +2133,43 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     );
     assert_eq!(lookup("b2.apps.rvisor.local").status, 404);
 
-    // Case (a3): Admin writes a foreign network_id (77) on tenant 10's service (with tenant 10's own job);
-    // tenant 10 omits both `network_id` and `replicas`.
-    let seed_foreign_net = http_req(
+    // Case (a3): Sending `network_id` on a replica_pool is ignored (like any unknown key):
+    // it is neither stored nor returned in write or lookup replies, and does not block tenant patches (#2329).
+    let seed_with_net = http_req(
         addr,
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
         &format!(
-            r#"{{"hostname":"a3.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-foreign-net","network_id":77,"replicas":[{{"job_id":"{job_a}","port":19503,"state":"ready"}}]}}}}"#
+            r#"{{"hostname":"a3.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-ignored-net","network_id":77,"replicas":[{{"job_id":"{job_a}","port":19503,"state":"ready"}}]}}}}"#
         ),
     );
-    assert_eq!(
-        seed_foreign_net.status, 201,
-        "body={}",
-        seed_foreign_net.body
+    assert_eq!(seed_with_net.status, 201, "body={}", seed_with_net.body);
+    assert!(
+        !seed_with_net.body.contains("network_id"),
+        "replica_pool write reply must omit network_id: {}",
+        seed_with_net.body
     );
-    let v_before_a3 = dir.directory_version();
-    let r_a3 = http_req(
-        addr,
-        Some(&key_a),
-        "POST",
-        "/v1/ingress/routes",
-        r#"{"hostname":"b3.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-net"}}"#,
+    let lookup_a3 = lookup("a3.apps.rvisor.local");
+    assert_eq!(lookup_a3.status, 200, "body={}", lookup_a3.body);
+    assert!(
+        !lookup_a3.body.contains("network_id"),
+        "replica_pool lookup must omit network_id: {}",
+        lookup_a3.body
     );
-    assert_eq!(
-        r_a3.status, 403,
-        "case (a3) must reject inherited foreign network_id; body={}",
-        r_a3.body
-    );
-    assert!(r_a3.body.contains("network_id"), "body={}", r_a3.body);
-    assert_eq!(lookup("b3.apps.rvisor.local").status, 404);
-    assert_eq!(dir.directory_version(), v_before_a3);
-
-    // Case (b): On that same service with network_id=77, tenant 10 PUTs `"replicas": []`
-    // omitting `network_id`. Must still be refused because resolved network_id (77) != 10.
-    let r_b = http_req(
-        addr,
-        Some(&key_a),
-        "PUT",
-        "/v1/ingress/routes",
-        r#"{"hostname":"b3.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-net","replicas":[]}}"#,
-    );
-    assert_eq!(
-        r_b.status, 403,
-        "case (b) must reject inherited network_id with empty replicas; body={}",
-        r_b.body
-    );
-    assert!(r_b.body.contains("network_id"), "body={}", r_b.body);
-    assert_eq!(lookup("b3.apps.rvisor.local").status, 404);
-    assert_eq!(dir.directory_version(), v_before_a3);
-
-    // Case (a4): Foreign network_id with already-empty replicas, tenant omits both fields.
-    let seed_foreign_net_empty = http_req(
-        addr,
-        Some(ADMIN_KEY),
-        "POST",
-        "/v1/ingress/routes",
-        r#"{"hostname":"a4.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-foreign-net-empty","network_id":77,"replicas":[]}}"#,
-    );
-    assert_eq!(
-        seed_foreign_net_empty.status, 201,
-        "body={}",
-        seed_foreign_net_empty.body
-    );
-    let r_a4 = http_req(
-        addr,
-        Some(&key_a),
-        "POST",
-        "/v1/ingress/routes",
-        r#"{"hostname":"b4.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-net-empty"}}"#,
-    );
-    assert_eq!(
-        r_a4.status, 403,
-        "case (a4) must reject inherited foreign network_id on empty pool; body={}",
-        r_a4.body
-    );
-    assert!(r_a4.body.contains("network_id"), "body={}", r_a4.body);
-    assert_eq!(lookup("b4.apps.rvisor.local").status, 404);
-
-    // Positive check: tenant 10 overriding both fields to its own network & empty replicas succeeds.
     let r_ok = http_req(
         addr,
         Some(&key_a),
-        "PUT",
+        "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"b3.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-net","network_id":10,"replicas":[]}}"#,
+        r#"{"hostname":"b3.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-ignored-net","network_id":"ignored"}}"#,
     );
     assert_eq!(r_ok.status, 201, "body={}", r_ok.body);
+    assert!(
+        !r_ok.body.contains("network_id"),
+        "replica_pool write reply must omit network_id: {}",
+        r_ok.body
+    );
 }
 
 #[test]
@@ -2246,30 +2197,6 @@ fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
     let v0 = dir.directory_version();
 
     let bad_targets: &[(&str, &str)] = &[
-        (
-            "network_id string",
-            r#""service_id":"svc-types","network_id":"abc""#,
-        ),
-        (
-            "network_id bool",
-            r#""service_id":"svc-types","network_id":true"#,
-        ),
-        (
-            "network_id negative",
-            r#""service_id":"svc-types","network_id":-1"#,
-        ),
-        (
-            "network_id float",
-            r#""service_id":"svc-types","network_id":1.5"#,
-        ),
-        (
-            "network_id array",
-            r#""service_id":"svc-types","network_id":[]"#,
-        ),
-        (
-            "network_id object",
-            r#""service_id":"svc-types","network_id":{}"#,
-        ),
         (
             "target.tenant_id string",
             r#""service_id":"svc-types","tenant_id":"10""#,
@@ -2478,7 +2405,11 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
     );
     assert_eq!(lookup.status, 200, "body={}", lookup.body);
     assert_eq!(json_u64(&lookup.body, "tenant_id"), Some(20));
-    assert_eq!(json_u64(&lookup.body, "network_id"), Some(20));
+    assert!(
+        !lookup.body.contains("network_id"),
+        "replica_pool lookup must omit network_id: {}",
+        lookup.body
+    );
     assert!(
         lookup.body.contains(r#""kind":"round_robin""#),
         "{}",
