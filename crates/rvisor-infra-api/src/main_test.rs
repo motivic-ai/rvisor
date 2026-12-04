@@ -277,7 +277,7 @@ fn tunnel_token_key_file_validates_regular_non_symlink_and_min_len() {
     assert!(!err.contains("0123456789abcdef"), "error leaked key: {err}");
 
     // Directory rejected as non-regular file.
-    let err = read_tunnel_token_key_file(&dir).unwrap_err();
+    let err = read_tunnel_token_key_file(dir).unwrap_err();
     assert!(err.contains("regular file"), "{err}");
 
     // Symlink rejected on Unix.
