@@ -16,6 +16,7 @@ use rvisor_infra_svid::pem::{
     PemReloadOutcome, PemReloadTrigger, PemSvidError, PemSvidReloadHandle, PemSvidReloader,
     SvidPemPaths, spawn_pem_reloader,
 };
+use rvisor_infra_svid::service::ServiceMtlsError;
 use rvisor_infra_svid::{
     ParsedCert, PeerPolicy, RotatingSvidStore, SvidRole, SvidRoleKind, SvidServerCertVerifier,
     TrustBundleStore,
@@ -46,7 +47,17 @@ pub fn parse_server_name(host: &str) -> Result<ServerName<'static>, WorkerDataEr
     })
 }
 
-pub(crate) fn map_pem_svid_error(paths: &SvidPemPaths, err: PemSvidError) -> WorkerDataError {
+pub(crate) fn map_service_mtls_error(
+    paths: &SvidPemPaths,
+    err: ServiceMtlsError,
+) -> WorkerDataError {
+    match err {
+        ServiceMtlsError::Pem(pem_err) => map_pem_svid_error(paths, pem_err),
+        other => WorkerDataError::InvalidConfig(other.to_string()),
+    }
+}
+
+fn map_pem_svid_error(paths: &SvidPemPaths, err: PemSvidError) -> WorkerDataError {
     match err {
         PemSvidError::ChainVerificationFailed(_) => WorkerDataError::InvalidConfig(format!(
             "{} against trust bundle {} ({err})",

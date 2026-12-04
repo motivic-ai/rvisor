@@ -20,10 +20,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::wire::rvdt::{
     DATA_FRAME_MAGIC, DATA_PROTO_VERSION, FLAG_RESPONSE, FLAG_STREAM_END, FRAME_HEADER_LEN,
     OP_CANCEL_STREAM, OP_CLOSE_SESSION, OP_COUNTER_ADD, OP_COUNTER_CAS, OP_CREATE_OR_OPEN,
-    OP_DICT_CLEAR, OP_DICT_GET, OP_FUTURE_ACK_NOTIFICATION, OP_FUTURE_RESOLVE,
-    OP_HEARTBEAT_SESSION, OP_HELLO, OP_LOCK_ACQUIRE, OP_LOCK_CHECK, OP_LOCK_RELEASE, OP_LOCK_RENEW,
-    OP_OPEN_SESSION, OP_PING, OP_QUEUE_NACK, OP_QUEUE_PUT, OP_QUEUE_STATS, OP_RING_APPEND,
-    OP_RING_STATS,
+    OP_DICT_GET, OP_DICT_SCAN, OP_FUTURE_ACK_NOTIFICATION, OP_FUTURE_RESOLVE, OP_HEARTBEAT_SESSION,
+    OP_HELLO, OP_LOCK_ACQUIRE, OP_LOCK_CHECK, OP_LOCK_RELEASE, OP_LOCK_RENEW, OP_OPEN_OBJECT,
+    OP_OPEN_SESSION, OP_PING, OP_QUEUE_NACK, OP_QUEUE_PEEK, OP_QUEUE_PUT, OP_QUEUE_STATS,
+    OP_RING_APPEND, OP_RING_STATS,
 };
 
 use super::guardian::{DEFAULT_SAFETY_MARGIN, LeaseGuardian};
@@ -37,6 +37,11 @@ pub(super) const MAX_CREATE_PAYLOAD: usize = 64 * 1024;
 pub(super) const MAX_LOCK_PAYLOAD: usize = 64 * 1024;
 /// Minimum valid `CreateOrOpenObject` prefix (`kind: u8` + `ns_len: u32` + `name_len: u32` + `session_id: u64`).
 pub(super) const MIN_CREATE_PAYLOAD: usize = 1 + 4 + 4 + 8;
+/// Minimum valid `OpenObject` payload (`ns_len: u32` + `name_len: u32` + `kind: u8`).
+pub(super) const MIN_OPEN_PAYLOAD: usize = 4 + 4 + 1;
+/// Response prefix length (`object_id: u64` + `created: u8` + `kind: u8`) needed to capture the
+/// resolved object kind from an `OpenObject` (`kind == 0`) reply.
+pub(super) const OPEN_OBJECT_RESP_KIND_LEN: usize = 10;
 /// Minimum valid `LockAcquire` payload (`object_id: u64` + `holder_len: u32` + `mode: u8` + `ttl_ms: u64` + `wait_ms: u32`).
 pub(super) const MIN_LOCK_ACQUIRE_PAYLOAD: usize = 8 + 4 + 1 + 8 + 4;
 /// Minimum valid `LockRelease` payload (`object_id: u64` + `holder_len: u32` + `fencing_token: u64`).
@@ -69,6 +74,8 @@ pub(super) const LOCK_MODE_SHARED: u8 = 3;
 /// upstream socket:
 /// - `CreateOrOpenObject` must name [`Self::namespace`] exactly and use `session_id == 0` or a
 ///   session opened by this sandbox.
+/// - `OpenObject` must name [`Self::namespace`] exactly and only resolves existing objects in that
+///   namespace.
 /// - `HeartbeatSession` / `CloseSession` require a session opened by this sandbox.
 /// - Ring, Queue, Dict, Counter, Lock, and Future operations require an `object_id` opened in
 ///   [`Self::namespace`] or pre-authorized in [`Self::allowed_objects`].
@@ -272,6 +279,7 @@ pub(super) enum OpcodeClass {
     OpenSession,
     SessionIdPrefix,
     CreateOrOpen,
+    OpenObject,
     ObjectIdPrefix,
     Forbidden,
 }
@@ -290,15 +298,33 @@ pub(super) const fn classify_opcode(op: u16) -> OpcodeClass {
         OP_OPEN_SESSION => OpcodeClass::OpenSession,
         OP_HEARTBEAT_SESSION | OP_CLOSE_SESSION => OpcodeClass::SessionIdPrefix,
         OP_CREATE_OR_OPEN => OpcodeClass::CreateOrOpen,
+        OP_OPEN_OBJECT => OpcodeClass::OpenObject,
         OP_RING_APPEND..=OP_RING_STATS
         | OP_QUEUE_PUT..=OP_QUEUE_NACK
         | OP_QUEUE_STATS
-        | OP_DICT_GET..=OP_DICT_CLEAR
+        | OP_QUEUE_PEEK
+        | OP_DICT_GET..=OP_DICT_SCAN
         | OP_COUNTER_ADD..=OP_COUNTER_CAS
         | OP_LOCK_ACQUIRE..=OP_LOCK_CHECK
         | OP_FUTURE_RESOLVE..=OP_FUTURE_ACK_NOTIFICATION => OpcodeClass::ObjectIdPrefix,
         _ => OpcodeClass::Forbidden,
     }
+}
+
+/// Extract `(namespace, kind)` from an `OpenObject` (`0x000C`) payload:
+/// `namespace: str, name: str, kind: u8` (exact length, rejecting trailing bytes).
+pub(super) fn parse_open_object_scope_fields(payload: &[u8]) -> Option<(&str, u8)> {
+    let mut off = 0usize;
+    let ns_len = read_u32(payload, &mut off)? as usize;
+    let ns_bytes = read_slice(payload, &mut off, ns_len)?;
+    let namespace = std::str::from_utf8(ns_bytes).ok()?;
+    let name_len = read_u32(payload, &mut off)? as usize;
+    let _name_bytes = read_slice(payload, &mut off, name_len)?;
+    let kind_raw = read_slice(payload, &mut off, 1)?[0];
+    if off != payload.len() {
+        return None;
+    }
+    Some((namespace, kind_raw))
 }
 
 /// Extract `(kind, namespace, session_id)` from a `CreateOrOpenObject` (`0x0006`) payload:

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -112,6 +112,9 @@ pub struct WorkerDataConfig {
     /// active adaptive-spin RTT.
     pub session_poll_interval: Duration,
     /// Optional custom `SO_PEERCRED` check applied to Unix socket connections.
+    ///
+    /// When `None`, connections are still authenticated against the daemon's own effective UID
+    /// (same-UID only).
     pub peer_cred_validator: Option<PeerCredValidator>,
 }
 
@@ -316,6 +319,7 @@ impl WorkerDataDaemon {
         }
 
         let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         self.start_with_listener(listener, Some(path))
     }
 

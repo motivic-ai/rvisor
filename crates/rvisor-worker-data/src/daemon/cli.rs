@@ -8,14 +8,15 @@ use std::time::{Duration, Instant};
 
 use rvisor_common::cli::format_version;
 use rvisor_common::cli::lexopt::{Arg, Parser, ValueExt};
-use rvisor_infra_svid::pem::{PemSvidReloader, SvidPemPaths, load_svid_from_pem_files};
+use rvisor_infra_svid::pem::SvidPemPaths;
+use rvisor_infra_svid::service::ServicePemBootstrap;
 use rvisor_protocol::BINARY_VERSION_TAG;
 use rvisor_ring::{RingConfig, RingPairConfig, SpinPolicy};
 
 use crate::error::WorkerDataError;
 use crate::mtls::{
     DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, DEFAULT_SVID_RELOAD_INTERVAL_MS,
-    build_data_upstream_client_tls, map_pem_svid_error, parse_server_name, spawn_tls_reloader,
+    build_data_upstream_client_tls, map_service_mtls_error, parse_server_name, spawn_tls_reloader,
 };
 use crate::proto::{
     DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_BUDGET,
@@ -383,12 +384,12 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
                 &tls.trust_bundle_path,
                 &tls.trust_domain,
             );
-            let loaded =
-                load_svid_from_pem_files(&paths).map_err(|e| map_pem_svid_error(&paths, e))?;
-            let reloader = PemSvidReloader::from_loaded(paths, &loaded);
+            let loaded = ServicePemBootstrap::load_from_paths(paths.clone(), &tls.trust_domain, "")
+                .map_err(|e| map_service_mtls_error(&paths, e))?;
+            let reloader = loaded.reloader();
             let client_cfg = build_data_upstream_client_tls(
-                Arc::clone(reloader.resolver()),
-                reloader.trust_bundle().clone(),
+                Arc::clone(&loaded.resolver),
+                loaded.trust_bundle.clone(),
                 &tls.trust_domain,
                 &tls.region,
                 Some(&tls.shard),

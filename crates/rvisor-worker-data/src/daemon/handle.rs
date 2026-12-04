@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_ring::{RingEndpoint, RingPair, peer_cred};
+use rvisor_ring::{PeerCred, RingEndpoint, RingPair, peer_cred};
 
 use crate::error::WorkerDataError;
 
@@ -316,13 +316,19 @@ pub(super) fn accept_unix_loop(
                         let _ = stream.set_write_timeout(Some(HANDSHAKE_SOCK_TIMEOUT));
 
                         // Authenticate connecting peer credentials via `SO_PEERCRED` before
-                        // allocating shared-memory rings.
+                        // allocating shared-memory rings. Default to same-UID when no custom
+                        // validator is configured.
                         let Ok(cred) = peer_cred(&stream) else {
                             return;
                         };
-                        if let Some(validator) = &conn_shared.config.peer_cred_validator
-                            && validator(cred).is_err()
-                        {
+                        let cred_check = match &conn_shared.config.peer_cred_validator {
+                            Some(validator) => validator(cred),
+                            None => validate_peer_cred_same_uid(
+                                cred,
+                                rustix::process::geteuid().as_raw(),
+                            ),
+                        };
+                        if cred_check.is_err() {
                             return;
                         }
 
@@ -371,3 +377,20 @@ impl Drop for SessionPermit {
         self.shared.active_sessions.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
+/// Default `SO_PEERCRED` peer check enforced when `WorkerDataConfig::peer_cred_validator` is
+/// `None`: rejects any local peer whose effective UID does not match `expected_uid`.
+pub(super) fn validate_peer_cred_same_uid(cred: PeerCred, expected_uid: u32) -> Result<(), String> {
+    if cred.uid == expected_uid {
+        Ok(())
+    } else {
+        Err(format!(
+            "peer uid {} does not match daemon euid {expected_uid}",
+            cred.uid
+        ))
+    }
+}
+
+#[cfg(test)]
+#[path = "handle_test.rs"]
+mod tests;

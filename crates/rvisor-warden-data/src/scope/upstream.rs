@@ -6,15 +6,16 @@ use std::time::Instant;
 use rvisor_protocol::wire::rvdt::{
     DATA_FRAME_MAGIC, DATA_PROTO_VERSION, FLAG_CANCEL, FLAG_GRANT, FLAG_RESPONSE, FRAME_HEADER_LEN,
     KNOWN_FLAGS_MASK, MAX_DATA_FRAME_LEN, OP_CANCEL_STREAM, OP_CREATE_OR_OPEN, OP_LOCK_ACQUIRE,
-    OP_LOCK_RELEASE, OP_LOCK_RENEW, OP_OPEN_SESSION, STATUS_INVALID_ARGUMENT, STATUS_INVALID_FRAME,
-    STATUS_OK, STATUS_UNAUTHORIZED,
+    OP_LOCK_RELEASE, OP_LOCK_RENEW, OP_OPEN_OBJECT, OP_OPEN_SESSION, STATUS_INVALID_ARGUMENT,
+    STATUS_INVALID_FRAME, STATUS_OK, STATUS_UNAUTHORIZED,
 };
 
 use super::rx::{CaptureKind, PendingLockOp, apply_capture};
 use super::{
     MAX_CREATE_PAYLOAD, MAX_LOCK_PAYLOAD, MIN_CREATE_PAYLOAD, MIN_LOCK_ACQUIRE_PAYLOAD,
-    MIN_LOCK_RELEASE_PAYLOAD, MIN_LOCK_RENEW_PAYLOAD, OpcodeClass, ScopeState, classify_opcode,
-    make_error_frame, parse_create_or_open_scope_fields, parse_lock_request_fields, unix_now_ms,
+    MIN_LOCK_RELEASE_PAYLOAD, MIN_LOCK_RENEW_PAYLOAD, MIN_OPEN_PAYLOAD, OPEN_OBJECT_RESP_KIND_LEN,
+    OpcodeClass, ScopeState, classify_opcode, make_error_frame, parse_create_or_open_scope_fields,
+    parse_lock_request_fields, parse_open_object_scope_fields, unix_now_ms,
 };
 
 /// Action returned by [`UpstreamFrameFilter::check_upstream_request`] for one validated
@@ -29,6 +30,7 @@ pub(crate) struct UpstreamRequestAction {
 #[derive(Debug)]
 enum PendingUpstreamCapture {
     Create { stream_id: u64, kind_raw: u8 },
+    OpenObject { stream_id: u64, kind_raw: u8 },
     Session { stream_id: u64 },
     Lock { stream_id: u64, op: PendingLockOp },
 }
@@ -65,6 +67,7 @@ impl UpstreamFrameFilter {
         let version = u16::from_le_bytes([raw_frame[4], raw_frame[5]]);
         let flags = u16::from_le_bytes([raw_frame[6], raw_frame[7]]);
         let opcode = u16::from_le_bytes([raw_frame[8], raw_frame[9]]);
+        let status = u16::from_le_bytes([raw_frame[10], raw_frame[11]]);
         let stream_id = u64::from_le_bytes(raw_frame[12..20].try_into().unwrap());
         let payload_len = u32::from_le_bytes(raw_frame[20..24].try_into().unwrap()) as usize;
 
@@ -72,6 +75,7 @@ impl UpstreamFrameFilter {
             || version != DATA_PROTO_VERSION
             || (flags & !KNOWN_FLAGS_MASK) != 0
             || (flags & (FLAG_RESPONSE | FLAG_GRANT)) != 0
+            || status != STATUS_OK
             || payload_len > MAX_DATA_FRAME_LEN as usize
             || FRAME_HEADER_LEN.checked_add(payload_len) != Some(raw_frame.len())
         {
@@ -206,6 +210,47 @@ impl UpstreamFrameFilter {
                     }),
                 })
             }
+            OpcodeClass::OpenObject => {
+                if payload.len() < MIN_OPEN_PAYLOAD {
+                    return Err(make_error_frame(
+                        opcode,
+                        stream_id,
+                        STATUS_INVALID_FRAME,
+                        "truncated OpenObject payload",
+                    ));
+                }
+                if payload.len() > MAX_CREATE_PAYLOAD {
+                    return Err(make_error_frame(
+                        opcode,
+                        stream_id,
+                        STATUS_INVALID_ARGUMENT,
+                        "OpenObject payload exceeds sandbox limit",
+                    ));
+                }
+                let Some((namespace, kind_raw)) = parse_open_object_scope_fields(payload) else {
+                    return Err(make_error_frame(
+                        opcode,
+                        stream_id,
+                        STATUS_INVALID_FRAME,
+                        "malformed OpenObject payload",
+                    ));
+                };
+                if namespace != scope.namespace() {
+                    return Err(make_error_frame(
+                        opcode,
+                        stream_id,
+                        STATUS_UNAUTHORIZED,
+                        "namespace not permitted in sandbox scope",
+                    ));
+                }
+                Ok(UpstreamRequestAction {
+                    target_object_id: 0,
+                    pending: Some(PendingUpstreamCapture::OpenObject {
+                        stream_id,
+                        kind_raw,
+                    }),
+                })
+            }
             OpcodeClass::ObjectIdPrefix => {
                 if payload.len() < 8 {
                     return Err(make_error_frame(
@@ -321,9 +366,17 @@ impl UpstreamFrameFilter {
             PendingUpstreamCapture::Create {
                 stream_id: expected_sid,
                 kind_raw,
-            } if opcode == OP_CREATE_OR_OPEN && stream_id == expected_sid => {
-                CaptureKind::Object { kind_raw }
-            }
+            } if opcode == OP_CREATE_OR_OPEN && stream_id == expected_sid => CaptureKind::Object {
+                kind_raw,
+                read_resp_kind: false,
+            },
+            PendingUpstreamCapture::OpenObject {
+                stream_id: expected_sid,
+                kind_raw,
+            } if opcode == OP_OPEN_OBJECT && stream_id == expected_sid => CaptureKind::Object {
+                kind_raw,
+                read_resp_kind: kind_raw == 0 && payload.len() >= OPEN_OBJECT_RESP_KIND_LEN,
+            },
             PendingUpstreamCapture::Session {
                 stream_id: expected_sid,
             } if opcode == OP_OPEN_SESSION && stream_id == expected_sid => CaptureKind::Session,
