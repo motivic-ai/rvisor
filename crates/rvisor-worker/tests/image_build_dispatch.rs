@@ -753,6 +753,8 @@ fn recovered_build_exit_without_result_file_downgrades_to_failed() {
                 exit_journal_path,
                 runtime: JobRuntime::Bare,
                 is_image_build: true,
+                process_pid: 0,
+                process_start_ticks: 0,
             }],
             completed_requests: Vec::new(),
             exit_outbox: Vec::new(),

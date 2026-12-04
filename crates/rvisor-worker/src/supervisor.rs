@@ -28,6 +28,103 @@ use rvisor_warden_control::{
 use crate::console::{self, Console};
 use crate::hooks::{JobSpawnContext, current_process_uid};
 use crate::journal::{ActiveSandboxRecord, now_unix_ms, read_exit_journal};
+
+fn exit_record_matches_active(rec: &ExitRecord, active: &ActiveSandboxRecord) -> bool {
+    rec.job_id == active.job_id && rec.attempt == active.attempt && rec.epoch == active.epoch
+}
+
+fn read_exit_journal_for_active(active: &ActiveSandboxRecord) -> Option<ExitRecord> {
+    let rec = read_exit_journal(&active.exit_journal_path)?;
+    if exit_record_matches_active(&rec, active) {
+        Some(rec)
+    } else {
+        eprintln!(
+            "rvisor-worker: ignoring mismatched exit journal at {} (expected {}/{:?}/{:?}, found {}/{:?}/{:?})",
+            active.exit_journal_path.display(),
+            active.job_id,
+            active.attempt,
+            active.epoch,
+            rec.job_id,
+            rec.attempt,
+            rec.epoch
+        );
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_start_ticks(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let mut fields = stat.get(rparen + 1..)?.split_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X" | "x") {
+        return None;
+    }
+    // Field 3 is `state` (already consumed); field 22 (`starttime`) is 19 fields later.
+    fields.nth(18)?.parse::<u64>().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_start_ticks(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn peer_pid_of_unix_stream(stream: &UnixStream) -> u32 {
+    rustix::net::sockopt::socket_peercred(stream)
+        .ok()
+        .and_then(|cred| u32::try_from(cred.pid.as_raw_nonzero().get()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_pid_of_unix_stream(_stream: &UnixStream) -> u32 {
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn kill_verified_process(pid: u32, expected_start_ticks: u64) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    let Some(observed_ticks) = process_start_ticks(pid) else {
+        return;
+    };
+    if expected_start_ticks != 0 && observed_ticks != expected_start_ticks {
+        return;
+    }
+    let Some(raw_pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    let _ = rustix::process::kill_process(raw_pid, rustix::process::Signal::KILL);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match process_start_ticks(pid) {
+            None => return,
+            Some(ticks) if ticks != observed_ticks => return,
+            Some(_) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_verified_process(_pid: u32, _expected_start_ticks: u64) {}
+
+fn ensure_unresponsive_process_terminated(active: &ActiveSandboxRecord, connected_peer_pid: u32) {
+    if active.process_pid != 0 {
+        kill_verified_process(active.process_pid, active.process_start_ticks);
+    }
+    if connected_peer_pid != 0 && connected_peer_pid != active.process_pid {
+        kill_verified_process(connected_peer_pid, 0);
+    }
+}
 use crate::net;
 use crate::pool::PrestartedWarden;
 use crate::stage_trace;
@@ -674,7 +771,7 @@ pub fn probe_and_reattach_with_version(
     active: &ActiveSandboxRecord,
     warden_protocol_version: u16,
 ) -> RecoveryOutcome {
-    if let Some(rec) = read_exit_journal(&active.exit_journal_path) {
+    if let Some(rec) = read_exit_journal_for_active(active) {
         return RecoveryOutcome::RecoveredExit {
             record: rec,
             consume_exit_journal: true,
@@ -682,7 +779,9 @@ pub fn probe_and_reattach_with_version(
     }
 
     let mut saw_socket_eof = false;
+    let mut connected_peer_pid = 0u32;
     if let Ok(mut stream) = UnixStream::connect(&active.control_socket_path) {
+        connected_peer_pid = peer_pid_of_unix_stream(&stream);
         let _ = stream.set_read_timeout(Some(REATTACH_PROBE_TIMEOUT));
         let _ = stream.set_write_timeout(Some(REATTACH_PROBE_TIMEOUT));
         let mut reader = WardenFrameReader::new();
@@ -714,8 +813,14 @@ pub fn probe_and_reattach_with_version(
                                 warden_protocol_version,
                             ));
                             control.mark_ready();
+                            let mut record = active.clone();
+                            if record.process_pid == 0 && connected_peer_pid != 0 {
+                                record.process_pid = connected_peer_pid;
+                                record.process_start_ticks =
+                                    process_start_ticks(connected_peer_pid).unwrap_or(0);
+                            }
                             return RecoveryOutcome::StillAlive(ReattachedWarden {
-                                record: active.clone(),
+                                record,
                                 read_stream: stream,
                                 reader,
                                 control,
@@ -733,9 +838,10 @@ pub fn probe_and_reattach_with_version(
                             &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
                             2,
                         );
-                        if let Some(rec) = try_read_followup_exited(
+                        if let Some(rec) = try_read_followup_exited_for_active(
                             &mut stream,
                             &mut reader,
+                            active,
                             EXITED_FOLLOWUP_TIMEOUT,
                         ) {
                             return RecoveryOutcome::RecoveredExit {
@@ -743,10 +849,17 @@ pub fn probe_and_reattach_with_version(
                                 consume_exit_journal: true,
                             };
                         }
-                        if let Some(rec) = wait_for_exit_journal(
-                            &active.exit_journal_path,
-                            EXIT_JOURNAL_GRACE_WAIT,
-                        ) {
+                        if let Some(rec) =
+                            wait_for_exit_journal_for_active(active, EXIT_JOURNAL_GRACE_WAIT)
+                        {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        drop(stream);
+                        ensure_unresponsive_process_terminated(active, connected_peer_pid);
+                        if let Some(rec) = read_exit_journal_for_active(active) {
                             return RecoveryOutcome::RecoveredExit {
                                 record: rec,
                                 consume_exit_journal: true,
@@ -754,10 +867,12 @@ pub fn probe_and_reattach_with_version(
                         }
                         return RecoveryOutcome::RecoveredExit {
                             record: synthesized_exit(active, ExitReason::Failed, -1),
-                            consume_exit_journal: true,
+                            consume_exit_journal: false,
                         };
                     }
-                    Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
+                    Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec)))
+                        if exit_record_matches_active(&rec, active) =>
+                    {
                         return RecoveryOutcome::RecoveredExit {
                             record: rec,
                             consume_exit_journal: true,
@@ -766,9 +881,10 @@ pub fn probe_and_reattach_with_version(
                     Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Exited))) => {
                         // Real `rvisor-warden-control` immediately sends a follow-up
                         // `Exited(ExitRecord)` frame right after `Status(Exited)`.
-                        if let Some(rec) = try_read_followup_exited(
+                        if let Some(rec) = try_read_followup_exited_for_active(
                             &mut stream,
                             &mut reader,
+                            active,
                             EXITED_FOLLOWUP_TIMEOUT,
                         ) {
                             return RecoveryOutcome::RecoveredExit {
@@ -777,10 +893,17 @@ pub fn probe_and_reattach_with_version(
                             };
                         }
                         // Fall back to waiting briefly for the warden's atomic exit-journal rename.
-                        if let Some(rec) = wait_for_exit_journal(
-                            &active.exit_journal_path,
-                            EXIT_JOURNAL_GRACE_WAIT,
-                        ) {
+                        if let Some(rec) =
+                            wait_for_exit_journal_for_active(active, EXIT_JOURNAL_GRACE_WAIT)
+                        {
+                            return RecoveryOutcome::RecoveredExit {
+                                record: rec,
+                                consume_exit_journal: true,
+                            };
+                        }
+                        drop(stream);
+                        ensure_unresponsive_process_terminated(active, connected_peer_pid);
+                        if let Some(rec) = read_exit_journal_for_active(active) {
                             return RecoveryOutcome::RecoveredExit {
                                 record: rec,
                                 consume_exit_journal: true,
@@ -805,11 +928,21 @@ pub fn probe_and_reattach_with_version(
 
     // Re-check exit journal (with a brief grace wait on EOF for the atomic rename race).
     let recovered = if saw_socket_eof {
-        wait_for_exit_journal(&active.exit_journal_path, EXIT_JOURNAL_GRACE_WAIT)
+        wait_for_exit_journal_for_active(active, EXIT_JOURNAL_GRACE_WAIT)
     } else {
-        read_exit_journal(&active.exit_journal_path)
+        read_exit_journal_for_active(active)
     };
     if let Some(rec) = recovered {
+        return RecoveryOutcome::RecoveredExit {
+            record: rec,
+            consume_exit_journal: true,
+        };
+    }
+
+    // Never report a silent placement as `Killed` (or remove its files) while its
+    // supervised process may still be alive (#2551).
+    ensure_unresponsive_process_terminated(active, connected_peer_pid);
+    if let Some(rec) = read_exit_journal_for_active(active) {
         return RecoveryOutcome::RecoveredExit {
             record: rec,
             consume_exit_journal: true,
@@ -1202,6 +1335,8 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         }
     };
 
+    let child_pid = child.id();
+    let child_start_ticks = process_start_ticks(child_pid).unwrap_or(0);
     let active_rec = ActiveSandboxRecord {
         job_id: spec.item.job_id,
         request_id: spec.item.request_id,
@@ -1214,6 +1349,8 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         exit_journal_path: spec.exit_journal_path,
         runtime,
         is_image_build: matches!(spec.item.source, SpawnSource::ImageBuild { .. }),
+        process_pid: child_pid,
+        process_start_ticks: child_start_ticks,
     };
 
     // Negotiate up to max_warden_protocol_version via Hello when above the initial
@@ -1249,6 +1386,14 @@ fn try_launch_warden_until_ready(
     let (mut child, mut stream, is_prestarted_pool) =
         if let Some(prestarted) = spec.prestarted.take() {
             let (child, stream, _sock, _ej) = prestarted.into_parts();
+            let child_pid = child.id();
+            shared.record_sandbox_process_identity(
+                spec.item.job_id,
+                spec.item.attempt,
+                spec.item.epoch,
+                child_pid,
+                process_start_ticks(child_pid).unwrap_or(0),
+            );
             (child, stream, true)
         } else {
             let _ = fs::remove_file(&spec.socket_path);
@@ -1340,6 +1485,14 @@ fn try_launch_warden_until_ready(
                     if let (Some(hub), Some(console)) = (console_hub, &spec.console) {
                         hub.adopt(&mut c, console);
                     }
+                    let child_pid = c.id();
+                    shared.record_sandbox_process_identity(
+                        spec.item.job_id,
+                        spec.item.attempt,
+                        spec.item.epoch,
+                        child_pid,
+                        process_start_ticks(child_pid).unwrap_or(0),
+                    );
                     c
                 }
                 Err(err) => {
@@ -1581,7 +1734,11 @@ fn try_launch_warden_until_ready(
                     after_spawn_ran: true,
                 };
             }
-            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
+            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec)))
+                if rec.job_id == spec.item.job_id
+                    && rec.attempt == spec.item.attempt
+                    && rec.epoch == spec.item.epoch =>
+            {
                 if can_retry_gpu {
                     return LaunchAttemptOutcome::RetryableFailure {
                         child: Some(child),
@@ -1591,6 +1748,14 @@ fn try_launch_warden_until_ready(
                     };
                 }
                 return LaunchAttemptOutcome::ExitedBeforeReady { child, record: rec };
+            }
+            Ok(FrameRead::Frame(_, WardenControlMessage::Exited(_))) => {
+                return LaunchAttemptOutcome::RetryableFailure {
+                    child: Some(child),
+                    code: -1,
+                    message: "warden reported Exited for mismatched placement before Ready".into(),
+                    after_spawn_ran: true,
+                };
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::RenewLeaseAck)) => {
                 spec.control.record_renew_ack();
@@ -1875,16 +2040,19 @@ fn monitor_warden_until_exit(
 
         match reader.read_next(&mut read_stream) {
             Ok(FrameRead::Frame(_, WardenControlMessage::Exited(rec))) => {
-                stage_trace::emit("warden_exited", rec.job_id);
-                socket_exit = Some(rec);
+                if exit_record_matches_active(&rec, &active) {
+                    stage_trace::emit("warden_exited", rec.job_id);
+                    socket_exit = Some(rec);
+                }
                 break;
             }
             Ok(FrameRead::Frame(_, WardenControlMessage::Status(WardenStatus::Exited))) => {
                 // Real `rvisor-warden-control` immediately sends a follow-up
                 // `Exited(ExitRecord)` frame right after `Status(Exited)`.
-                socket_exit = try_read_followup_exited(
+                socket_exit = try_read_followup_exited_for_active(
                     &mut read_stream,
                     &mut reader,
+                    &active,
                     EXITED_FOLLOWUP_TIMEOUT,
                 );
                 break;
@@ -1923,9 +2091,10 @@ fn monitor_warden_until_exit(
                     child_status = Some(status);
                     child = None;
                     // Drain any buffered `Exited` frame sent just before process exit.
-                    socket_exit = try_read_followup_exited(
+                    socket_exit = try_read_followup_exited_for_active(
                         &mut read_stream,
                         &mut reader,
+                        &active,
                         Duration::from_millis(50),
                     );
                     break;
@@ -1954,9 +2123,9 @@ fn monitor_warden_until_exit(
     let journal_exit = if socket_exit.is_some() {
         None
     } else if forced_kill {
-        read_exit_journal(&active.exit_journal_path)
+        read_exit_journal_for_active(&active)
     } else {
-        wait_for_exit_journal(&active.exit_journal_path, EXIT_JOURNAL_GRACE_WAIT)
+        wait_for_exit_journal_for_active(&active, EXIT_JOURNAL_GRACE_WAIT)
     };
 
     let exit_record = if let Some(rec) = socket_exit {
@@ -2005,6 +2174,16 @@ fn kill_supervised(
     wait_child_with_grace(child, grace)
 }
 
+fn try_read_followup_exited_for_active(
+    stream: &mut UnixStream,
+    reader: &mut WardenFrameReader,
+    active: &ActiveSandboxRecord,
+    timeout: Duration,
+) -> Option<ExitRecord> {
+    let rec = try_read_followup_exited(stream, reader, timeout)?;
+    exit_record_matches_active(&rec, active).then_some(rec)
+}
+
 fn try_read_followup_exited(
     stream: &mut UnixStream,
     reader: &mut WardenFrameReader,
@@ -2025,14 +2204,17 @@ fn try_read_followup_exited(
     }
 }
 
-fn wait_for_exit_journal(path: &Path, grace: Duration) -> Option<ExitRecord> {
-    if let Some(rec) = read_exit_journal(path) {
+fn wait_for_exit_journal_for_active(
+    active: &ActiveSandboxRecord,
+    grace: Duration,
+) -> Option<ExitRecord> {
+    if let Some(rec) = read_exit_journal_for_active(active) {
         return Some(rec);
     }
     let start = Instant::now();
     while start.elapsed() < grace {
         thread::sleep(EXIT_JOURNAL_POLL_STEP);
-        if let Some(rec) = read_exit_journal(path) {
+        if let Some(rec) = read_exit_journal_for_active(active) {
             return Some(rec);
         }
     }
@@ -2132,6 +2314,8 @@ mod tests {
             exit_journal_path: dir.join(format!("s-1-{seq:x}-3.exit")),
             runtime: JobRuntime::Rvisor,
             is_image_build: false,
+            process_pid: 0,
+            process_start_ticks: 0,
         }
     }
 
@@ -2499,5 +2683,226 @@ mod tests {
         };
         assert_eq!(control.finalize_exit(&mut rec), None);
         assert_eq!(rec.reason, ExitReason::Exited);
+    }
+
+    #[test]
+    fn probe_reattach_rejects_mismatched_exit_journal_for_different_placement() {
+        let tmp = TempDir::new("rvisor-2551-mismatch-exit");
+        let active = sample_active(&tmp.0, 10);
+
+        // Write an ExitRecord belonging to a different job_id, then wrong attempt, then wrong epoch
+        // into `active.exit_journal_path` (#2551). None may be accepted as `active`'s exit.
+        for (label, foreign) in [
+            (
+                "wrong-job",
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: JobId::new(1, 999),
+                    reason: ExitReason::Exited,
+                    worker_id: active.worker_id,
+                    epoch: active.epoch,
+                    attempt: active.attempt,
+                    exit_code: 0,
+                    exited_at_unix_ms: 1_700_000_000_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                },
+            ),
+            (
+                "wrong-attempt",
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: active.job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: active.worker_id,
+                    epoch: active.epoch,
+                    attempt: Attempt(active.attempt.0 + 1),
+                    exit_code: 0,
+                    exited_at_unix_ms: 1_700_000_000_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                },
+            ),
+            (
+                "wrong-epoch",
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: active.job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: active.worker_id,
+                    epoch: PlacementEpoch(active.epoch.0 + 1),
+                    attempt: active.attempt,
+                    exit_code: 0,
+                    exited_at_unix_ms: 1_700_000_000_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                },
+            ),
+        ] {
+            let encoded = foreign.encode().unwrap();
+            fs::write(&active.exit_journal_path, encoded).unwrap();
+            match probe_and_reattach_with_version(&active, rvisor_protocol::PROTOCOL_VERSION) {
+                RecoveryOutcome::RecoveredExit {
+                    record,
+                    consume_exit_journal,
+                } => {
+                    assert_eq!(record.job_id, active.job_id, "{label}: wrong job_id");
+                    assert_eq!(record.attempt, active.attempt, "{label}: wrong attempt");
+                    assert_eq!(record.epoch, active.epoch, "{label}: wrong epoch");
+                    assert_eq!(record.reason, ExitReason::Killed, "{label}: wrong reason");
+                    assert!(
+                        !consume_exit_journal,
+                        "{label}: mismatched exit journal must not be consumed"
+                    );
+                }
+                RecoveryOutcome::StillAlive(_) => {
+                    panic!("{label}: expected RecoveredExit, got StillAlive");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ChildGuard(Option<Child>);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn silent_peer_helper_for_2551() {
+        let Ok(sock_path) = std::env::var("RVISOR_TEST_2551_SILENT_SOCK") else {
+            return;
+        };
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind silent test socket");
+        let _accepted = listener.accept();
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_reattach_kills_unresponsive_child_and_respects_start_ticks_on_pid_reuse() {
+        let tmp = TempDir::new("rvisor-2551-kill-unresponsive");
+
+        // 1. Spawn a real child holding no responsive control socket, record its (pid, start_ticks),
+        //    and verify recovery SIGKILLs it before returning Killed.
+        let mut child = ChildGuard(Some(
+            Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep child"),
+        ));
+        let pid = child.0.as_ref().unwrap().id();
+        let ticks = process_start_ticks(pid).expect("child start ticks");
+        let mut active = sample_active(&tmp.0, 20);
+        active.process_pid = pid;
+        active.process_start_ticks = ticks;
+
+        let RecoveryOutcome::RecoveredExit {
+            record,
+            consume_exit_journal,
+        } = probe_and_reattach_with_version(&active, rvisor_protocol::PROTOCOL_VERSION)
+        else {
+            panic!("expected RecoveredExit for unresponsive child");
+        };
+        assert_eq!(record.job_id, active.job_id);
+        assert_eq!(record.reason, ExitReason::Killed);
+        assert!(!consume_exit_journal);
+        assert!(
+            process_start_ticks(pid).is_none(),
+            "unresponsive process pid {pid} must be dead before recovery returns Killed"
+        );
+        let status = child.0.take().unwrap().wait().expect("reap killed child");
+        assert_eq!(status.signal(), Some(9), "expected SIGKILL, got {status:?}");
+
+        // 2. PID-reuse safety: if recorded start_ticks does not match the live process at `pid`,
+        //    recovery must NOT kill that unrelated process.
+        let other = ChildGuard(Some(
+            Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn unrelated child"),
+        ));
+        let other_pid = other.0.as_ref().unwrap().id();
+        let other_ticks = process_start_ticks(other_pid).expect("unrelated start ticks");
+        let mut stale_active = sample_active(&tmp.0, 21);
+        stale_active.process_pid = other_pid;
+        stale_active.process_start_ticks = other_ticks.wrapping_add(12_345);
+
+        let _ = probe_and_reattach_with_version(&stale_active, rvisor_protocol::PROTOCOL_VERSION);
+        let still_alive = process_start_ticks(other_pid) == Some(other_ticks);
+        drop(other);
+        assert!(
+            still_alive,
+            "recovery must not signal a reused PID whose /proc/<pid>/stat starttime does not match"
+        );
+
+        // 3. SO_PEERCRED fallback: a separate process listening on control_socket_path that
+        //    accepts our connection and never answers QueryStatus is killed even when
+        //    active.process_pid == 0.
+        let silent_active = sample_active(&tmp.0, 22);
+        let test_exe = std::env::current_exe().expect("current_exe");
+        let mut silent = ChildGuard(Some(
+            Command::new(&test_exe)
+                .args([
+                    "--exact",
+                    "supervisor::tests::silent_peer_helper_for_2551",
+                    "--nocapture",
+                ])
+                .env(
+                    "RVISOR_TEST_2551_SILENT_SOCK",
+                    &silent_active.control_socket_path,
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn silent peer child"),
+        ));
+        let silent_pid = silent.0.as_ref().unwrap().id();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !silent_active.control_socket_path.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "silent peer helper never bound control socket"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let RecoveryOutcome::RecoveredExit {
+            record,
+            consume_exit_journal,
+        } = probe_and_reattach_with_version(&silent_active, rvisor_protocol::PROTOCOL_VERSION)
+        else {
+            panic!("expected RecoveredExit for silent socket peer");
+        };
+        assert_eq!(record.job_id, silent_active.job_id);
+        assert_eq!(record.reason, ExitReason::Killed);
+        assert!(!consume_exit_journal);
+        assert!(
+            process_start_ticks(silent_pid).is_none(),
+            "silent socket peer pid {silent_pid} must be dead before recovery returns Killed"
+        );
+        let status = silent
+            .0
+            .take()
+            .unwrap()
+            .wait()
+            .expect("reap killed silent peer");
+        assert_eq!(status.signal(), Some(9), "expected SIGKILL, got {status:?}");
     }
 }

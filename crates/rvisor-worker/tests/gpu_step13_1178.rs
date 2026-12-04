@@ -368,6 +368,8 @@ fn sample_sandbox_record(dir: &Path, job_id: JobId, epoch: PlacementEpoch) -> Ac
         exit_journal_path: dir.join(format!("warden-{}-{}.exit", job_id.shard, job_id.sequence)),
         runtime: JobRuntime::Rvisor,
         is_image_build: false,
+        process_pid: 0,
+        process_start_ticks: 0,
     }
 }
 

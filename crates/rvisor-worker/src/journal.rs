@@ -20,7 +20,7 @@ use rvisor_protocol::{
 };
 
 const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
-const JOURNAL_VERSION: u16 = 5;
+const JOURNAL_VERSION: u16 = 6;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
 const LOCK_FILENAME: &str = "worker.lock";
 
@@ -69,6 +69,12 @@ pub struct ActiveSandboxRecord {
     pub exit_journal_path: PathBuf,
     pub runtime: JobRuntime,
     pub is_image_build: bool,
+    /// Host PID of the supervised warden/monitor/bare process once spawned (`0` before spawn).
+    pub process_pid: u32,
+    /// Linux `/proc/<pid>/stat` field 22 (`starttime` in clock ticks) captured when
+    /// `process_pid` was recorded (`0` if unavailable or non-Linux), preventing PID-reuse
+    /// confusion during crash recovery.
+    pub process_start_ticks: u64,
 }
 
 /// Undelivered exit outbox entry pairing an [`ExitRecord`] with its job result
@@ -245,6 +251,8 @@ fn encode_journal(data: &JournalData) -> io::Result<Vec<u8>> {
         put_path(&mut payload, &s.exit_journal_path)?;
         payload.push(s.runtime as u8);
         payload.push(u8::from(s.is_image_build));
+        payload.extend_from_slice(&s.process_pid.to_le_bytes());
+        payload.extend_from_slice(&s.process_start_ticks.to_le_bytes());
     }
 
     let completed_len = u32::try_from(data.completed_requests.len())
@@ -362,6 +370,8 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
                 ));
             }
         };
+        let process_pid = cur.get_u32()?;
+        let process_start_ticks = cur.get_u64()?;
         active_jobs.push(ActiveSandboxRecord {
             job_id,
             request_id,
@@ -377,6 +387,8 @@ fn decode_journal(bytes: &[u8]) -> io::Result<JournalData> {
             exit_journal_path,
             runtime,
             is_image_build,
+            process_pid,
+            process_start_ticks,
         });
     }
 
@@ -611,6 +623,8 @@ mod tests {
                 exit_journal_path: tmp.0.join("s-3-64-5.exit"),
                 runtime: JobRuntime::Bare,
                 is_image_build: true,
+                process_pid: 4242,
+                process_start_ticks: 987_654,
             }],
             completed_requests: vec![
                 CompletedRequestRecord {
