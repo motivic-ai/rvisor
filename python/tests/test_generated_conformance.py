@@ -98,7 +98,7 @@ class GeneratedConformanceTest(unittest.TestCase):
         cls.server.close()
 
     def test_schema_surface(self) -> None:
-        self.assertEqual(len(gen.ENDPOINTS), 54)
+        self.assertEqual(len(gen.ENDPOINTS), 73)
         self.assertEqual(gen.IDEMPOTENCY_KEY_HEADER, "Idempotency-Key")
         for ep in gen.ENDPOINTS.values():
             self.assertFalse(ep["path"].startswith("/v1/frontend"))

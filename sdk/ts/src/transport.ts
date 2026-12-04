@@ -77,7 +77,7 @@ export class FetchTransport implements HttpTransport {
     method: string,
     url: string,
     headers: Record<string, string>,
-    body: string | undefined,
+    body: BodyInit | undefined,
     params?: HttpRequestParams,
   ): Promise<{ resp: Response; cleanup: () => void }> {
     const timeoutMs = params?.timeoutMs ?? this.defaultTimeoutMs;
@@ -210,6 +210,146 @@ export class FetchTransport implements HttpTransport {
     }
   }
 
+  async requestBytes(
+    method: string,
+    path: string,
+    params?: HttpRequestParams,
+  ): Promise<Uint8Array> {
+    const url = this.buildUrl(path, params?.query);
+    const headers = this.buildHeaders({
+      ...params,
+      headers: {
+        Accept: "application/octet-stream",
+        ...(params?.headers ?? {}),
+      },
+    });
+    const { resp, cleanup } = await this.openFetch(
+      method,
+      url,
+      headers,
+      undefined,
+      params,
+    );
+    try {
+      if (!resp.ok) {
+        await this.throwApiError(resp);
+      }
+      const buf = await resp.arrayBuffer();
+      return new Uint8Array(buf);
+    } finally {
+      cleanup();
+    }
+  }
+
+  async sendBytes<T>(
+    method: string,
+    path: string,
+    payload: Uint8Array,
+    params?: HttpRequestParams,
+  ): Promise<T> {
+    const url = this.buildUrl(path, params?.query);
+    const headers = this.buildHeaders({
+      ...params,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        ...(params?.headers ?? {}),
+      },
+    });
+    const { resp, cleanup } = await this.openFetch(
+      method,
+      url,
+      headers,
+      payload as unknown as BodyInit,
+      params,
+    );
+    try {
+      if (!resp.ok) {
+        await this.throwApiError(resp);
+      }
+      const text = await resp.text();
+      if (text.length === 0) {
+        return {} as T;
+      }
+      return JSON.parse(text) as T;
+    } finally {
+      cleanup();
+    }
+  }
+
+  async *streamNdjson<T>(
+    method: string,
+    path: string,
+    params?: HttpRequestParams,
+  ): AsyncGenerator<T, void, undefined> {
+    const url = this.buildUrl(path, params?.query);
+    const headers = this.buildHeaders({
+      ...params,
+      headers: {
+        Accept: "application/x-ndjson, text/event-stream, application/json",
+        ...(params?.headers ?? {}),
+      },
+    });
+    let body: string | undefined;
+    if (params?.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(params.body);
+    }
+
+    const { resp, cleanup } = await this.openFetch(
+      method,
+      url,
+      headers,
+      body,
+      params,
+    );
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let streamCompleted = false;
+    try {
+      if (!resp.ok) {
+        await this.throwApiError(resp);
+      }
+      if (!resp.body) {
+        streamCompleted = true;
+        return;
+      }
+
+      reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          streamCompleted = true;
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf("\n");
+        while (nl !== -1) {
+          const rawLine = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          nl = buffer.indexOf("\n");
+          const item = parseJsonStreamLine<T>(rawLine);
+          if (item !== undefined) {
+            yield item;
+          }
+        }
+      }
+      const tail = (buffer + decoder.decode()).trim();
+      const lastItem = parseJsonStreamLine<T>(tail);
+      if (lastItem !== undefined) {
+        yield lastItem;
+      }
+    } finally {
+      if (reader !== undefined) {
+        if (!streamCompleted) {
+          await reader.cancel().catch(() => {});
+        }
+        reader.releaseLock();
+      }
+      cleanup();
+    }
+  }
+
   async *streamLogs(
     sandboxId: string,
     query?: GetSandboxLogsQuery,
@@ -283,6 +423,17 @@ export class FetchTransport implements HttpTransport {
       cleanup();
     }
   }
+}
+
+function parseJsonStreamLine<T>(rawLine: string): T | undefined {
+  if (rawLine.length === 0 || rawLine.startsWith(":") || rawLine.startsWith("event:")) {
+    return undefined;
+  }
+  const line = rawLine.startsWith("data:") ? rawLine.slice(5).trim() : rawLine;
+  if (line.length === 0) {
+    return undefined;
+  }
+  return JSON.parse(line) as T;
 }
 
 function parseStreamLogLine(rawLine: string): SandboxLogEntry | undefined {

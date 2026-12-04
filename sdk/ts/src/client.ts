@@ -1,3 +1,4 @@
+import { BillingClient } from "./billing.ts";
 import { GeneratedApiClient } from "./generated.ts";
 import type {
   AliasBinding,
@@ -50,7 +51,10 @@ import type {
   WorkflowRun,
   WorkflowRunListResponse,
 } from "./generated.ts";
+import { JobGroupClient } from "./groups.ts";
 import { Sandbox } from "./sandbox.ts";
+import type { SandboxFromIdOptions } from "./sandbox.ts";
+import { SecretsClient } from "./secrets.ts";
 import { FetchTransport } from "./transport.ts";
 import type { FetchTransportConfig } from "./transport.ts";
 
@@ -59,10 +63,16 @@ export interface RvisorClientConfig extends FetchTransportConfig {}
 export class RvisorClient {
   readonly transport: FetchTransport;
   readonly api: GeneratedApiClient;
+  readonly groups: JobGroupClient;
+  readonly secrets: SecretsClient;
+  readonly billing: BillingClient;
 
   constructor(config: RvisorClientConfig) {
     this.transport = new FetchTransport(config);
     this.api = new GeneratedApiClient(this.transport);
+    this.groups = new JobGroupClient(this.transport);
+    this.secrets = new SecretsClient(this.transport);
+    this.billing = new BillingClient(this.transport);
   }
 
   async healthz(options?: RequestOptions): Promise<HealthResponse> {
@@ -87,9 +97,11 @@ export class RvisorClient {
     return this.api.listSandboxes(query, options);
   }
 
-  async getSandbox(id: string, options?: RequestOptions): Promise<Sandbox> {
-    const record = await this.api.getSandbox(id, options);
-    return new Sandbox(this, record);
+  async getSandbox(
+    id: string,
+    options?: SandboxFromIdOptions,
+  ): Promise<Sandbox> {
+    return Sandbox.fromId(this, id, options);
   }
 
   async cloneSnapshot(

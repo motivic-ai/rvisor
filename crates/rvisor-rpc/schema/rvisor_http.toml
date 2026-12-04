@@ -63,6 +63,50 @@ values = ["pending", "running", "succeeded", "failed"]
 name = "ServiceTokenScope"
 values = ["sandboxes:read", "sandboxes:write", "functions:read", "functions:write", "workflows:read", "workflows:write", "ingress:write", "admin"]
 
+[[enum]]
+name = "GroupPlacementMode"
+values = ["independent", "gang"]
+
+[[enum]]
+name = "GroupLocality"
+values = ["none", "same_host", "same_az", "spread"]
+
+[[enum]]
+name = "GroupFateSharing"
+values = ["independent", "terminate_group", "checkpoint_restart"]
+
+[[enum]]
+name = "GpuInterconnectTier"
+values = ["none", "pcie", "nvlink", "nvswitch", "nvlink_fabric"]
+
+[[enum]]
+name = "FsFileKind"
+values = ["regular", "directory", "symlink", "fifo", "char_dev", "block_dev", "socket", "other"]
+
+[[enum]]
+name = "FsWatchEventKind"
+values = ["created", "modified", "deleted", "renamed", "attr_changed", "overflow"]
+
+[[enum]]
+name = "ExecStateKind"
+values = ["running", "exited", "failed"]
+
+[[enum]]
+name = "SecretMountMode"
+values = ["egress", "env"]
+
+[[enum]]
+name = "SecretSubstitutionScope"
+values = ["headers", "body", "headers_and_body"]
+
+[[enum]]
+name = "BucketProvider"
+values = ["s3", "r2", "gcs"]
+
+[[enum]]
+name = "BucketMountMode"
+values = ["ro", "rw"]
+
 # ---------------------------------------------------------------------------
 # Common, Health & Quotas
 # ---------------------------------------------------------------------------
@@ -132,6 +176,14 @@ fields = [
   { name = "env", ty = "map<string>" },
   { name = "labels", ty = "map<string>" },
   { name = "batch_start_deadline_unix_ms", ty = "u64" },
+  { name = "idle_timeout_ms", ty = "u64" },
+  { name = "auto_pause", ty = "bool" },
+  { name = "auto_resume", ty = "bool" },
+  { name = "regions", ty = "list<string>" },
+  { name = "region_fallback", ty = "bool" },
+  { name = "egress_secrets", ty = "list<SecretMount>" },
+  { name = "env_secrets", ty = "list<string>" },
+  { name = "bucket_mounts", ty = "list<CloudBucketMount>" },
 ]
 
 [[model]]
@@ -152,6 +204,15 @@ fields = [
   { name = "created_unix_ms", ty = "u64", required = true },
   { name = "updated_unix_ms", ty = "u64", required = true },
   { name = "deduplicated", ty = "bool" },
+  { name = "idle_timeout_ms", ty = "u64" },
+  { name = "auto_pause", ty = "bool" },
+  { name = "auto_resume", ty = "bool" },
+  { name = "regions", ty = "list<string>" },
+  { name = "region_fallback", ty = "bool" },
+  { name = "placed_region", ty = "string" },
+  { name = "egress_secrets", ty = "list<SecretMount>" },
+  { name = "env_secrets", ty = "list<string>" },
+  { name = "bucket_mounts", ty = "list<CloudBucketMount>" },
 ]
 
 [[model]]
@@ -639,6 +700,315 @@ fields = [
 name = "ServiceTokenListResponse"
 fields = [
   { name = "items", ty = "list<ServiceToken>", required = true },
+]
+
+# ---------------------------------------------------------------------------
+# Wave 2B: JobGroups (#2901)
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "GpuAffinitySpec"
+fields = [
+  { name = "min_interconnect", ty = "GpuInterconnectTier" },
+  { name = "require_same_az", ty = "bool" },
+  { name = "require_same_nvlink_fabric", ty = "bool" },
+  { name = "require_single_nvlink_island", ty = "bool" },
+  { name = "min_nvlink_links_per_gpu", ty = "u16" },
+]
+
+[[model]]
+name = "JobGroupMember"
+fields = [
+  { name = "rank", ty = "u16", required = true },
+  { name = "job_id", ty = "string", required = true },
+  { name = "alias", ty = "string", required = true },
+  { name = "state", ty = "SandboxState", required = true },
+  { name = "worker_id", ty = "string" },
+  { name = "region", ty = "string" },
+]
+
+[[model]]
+name = "CreateJobGroupRequest"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "image", ty = "string", required = true },
+  { name = "world_size", ty = "u16", required = true },
+  { name = "command", ty = "list<string>" },
+  { name = "vcpus", ty = "f64" },
+  { name = "ram_mib", ty = "u32" },
+  { name = "tier", ty = "JobTier" },
+  { name = "runtime", ty = "JobRuntime" },
+  { name = "placement", ty = "GroupPlacementMode" },
+  { name = "locality", ty = "GroupLocality" },
+  { name = "anti_affinity_host", ty = "bool" },
+  { name = "fate_sharing", ty = "GroupFateSharing" },
+  { name = "gpu_affinity", ty = "GpuAffinitySpec" },
+  { name = "master_port", ty = "u16" },
+  { name = "env", ty = "map<string>" },
+  { name = "labels", ty = "map<string>" },
+  { name = "regions", ty = "list<string>" },
+  { name = "region_fallback", ty = "bool" },
+  { name = "wait", ty = "bool" },
+  { name = "wait_timeout_ms", ty = "u64" },
+]
+
+[[model]]
+name = "JobGroup"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "name", ty = "string", required = true },
+  { name = "world_size", ty = "u16", required = true },
+  { name = "placement", ty = "GroupPlacementMode", required = true },
+  { name = "locality", ty = "GroupLocality", required = true },
+  { name = "anti_affinity_host", ty = "bool", required = true },
+  { name = "fate_sharing", ty = "GroupFateSharing", required = true },
+  { name = "gpu_affinity", ty = "GpuAffinitySpec" },
+  { name = "master_addr", ty = "string", required = true },
+  { name = "master_port", ty = "u16", required = true },
+  { name = "members", ty = "list<JobGroupMember>", required = true },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "JobGroupListResponse"
+fields = [
+  { name = "items", ty = "list<JobGroup>", required = true },
+  { name = "next_cursor", ty = "string" },
+]
+
+# ---------------------------------------------------------------------------
+# Wave 2B: Direct FS (#2893)
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "FsStat"
+fields = [
+  { name = "kind", ty = "FsFileKind", required = true },
+  { name = "size", ty = "u64", required = true },
+  { name = "mode", ty = "u32", required = true },
+  { name = "uid", ty = "u32", required = true },
+  { name = "gid", ty = "u32", required = true },
+  { name = "nlink", ty = "u64", required = true },
+  { name = "ino", ty = "u64", required = true },
+  { name = "atime_ns", ty = "i64", required = true },
+  { name = "mtime_ns", ty = "i64", required = true },
+  { name = "ctime_ns", ty = "i64", required = true },
+  { name = "symlink_target", ty = "string" },
+]
+
+[[model]]
+name = "FsDirEntry"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "kind", ty = "FsFileKind", required = true },
+  { name = "ino", ty = "u64", required = true },
+  { name = "size", ty = "u64", required = true },
+  { name = "mode", ty = "u32", required = true },
+  { name = "mtime_ns", ty = "i64", required = true },
+]
+
+[[model]]
+name = "FsLsResponse"
+fields = [
+  { name = "path", ty = "string", required = true },
+  { name = "entries", ty = "list<FsDirEntry>", required = true },
+]
+
+[[model]]
+name = "FsMkdirRequest"
+fields = [
+  { name = "path", ty = "string", required = true },
+  { name = "mode", ty = "u32" },
+  { name = "parents", ty = "bool" },
+  { name = "as_root", ty = "bool" },
+]
+
+[[model]]
+name = "FsMvRequest"
+fields = [
+  { name = "src", ty = "string", required = true },
+  { name = "dst", ty = "string", required = true },
+  { name = "replace", ty = "bool" },
+  { name = "as_root", ty = "bool" },
+]
+
+[[model]]
+name = "FsOpResponse"
+fields = [
+  { name = "ok", ty = "bool", required = true },
+  { name = "path", ty = "string", required = true },
+]
+
+[[model]]
+name = "FsWatchEvent"
+fields = [
+  { name = "watch_id", ty = "u64", required = true },
+  { name = "seq", ty = "u64", required = true },
+  { name = "kind", ty = "FsWatchEventKind", required = true },
+  { name = "path", ty = "string", required = true },
+  { name = "old_path", ty = "string" },
+  { name = "is_dir", ty = "bool", required = true },
+]
+
+# ---------------------------------------------------------------------------
+# Wave 2B: Unified ExecHandle (#2894)
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "ExecStartRequest"
+fields = [
+  { name = "command", ty = "list<string>", required = true },
+  { name = "env", ty = "map<string>" },
+  { name = "workdir", ty = "string" },
+  { name = "timeout_ms", ty = "u64" },
+  { name = "stdin", ty = "string" },
+  { name = "detached", ty = "bool" },
+  { name = "stream", ty = "bool" },
+  { name = "max_output_buffer_bytes", ty = "u32" },
+]
+
+[[model]]
+name = "ExecStartedResponse"
+fields = [
+  { name = "exec_id", ty = "string", required = true },
+  { name = "pid", ty = "u32" },
+  { name = "state", ty = "ExecStateKind", required = true },
+]
+
+[[model]]
+name = "ExecStatusResponse"
+fields = [
+  { name = "exec_id", ty = "string", required = true },
+  { name = "state", ty = "ExecStateKind", required = true },
+  { name = "pid", ty = "u32" },
+  { name = "exit_code", ty = "i32" },
+  { name = "signal", ty = "i32" },
+  { name = "error_code", ty = "i32" },
+  { name = "error_message", ty = "string" },
+  { name = "stdout_bytes", ty = "u64", required = true },
+  { name = "stderr_bytes", ty = "u64", required = true },
+  { name = "stdout_dropped_bytes", ty = "u64", required = true },
+  { name = "stderr_dropped_bytes", ty = "u64", required = true },
+]
+
+[[model]]
+name = "ExecOutputResponse"
+fields = [
+  { name = "exec_id", ty = "string", required = true },
+  { name = "stdout", ty = "string", required = true },
+  { name = "stdout_offset", ty = "u64", required = true },
+  { name = "stdout_next_offset", ty = "u64", required = true },
+  { name = "stderr", ty = "string", required = true },
+  { name = "stderr_offset", ty = "u64", required = true },
+  { name = "stderr_next_offset", ty = "u64", required = true },
+  { name = "done", ty = "bool", required = true },
+]
+
+[[model]]
+name = "ExecKillRequest"
+fields = [
+  { name = "signal", ty = "i32" },
+]
+
+[[model]]
+name = "ExecKillResponse"
+fields = [
+  { name = "exec_id", ty = "string", required = true },
+  { name = "signaled", ty = "bool", required = true },
+  { name = "signal", ty = "i32", required = true },
+]
+
+# ---------------------------------------------------------------------------
+# Wave 2B: Secrets (#2896) & CloudBucketMount (#2898)
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "SecretMount"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "mode", ty = "SecretMountMode", required = true },
+  { name = "allowed_hosts", ty = "list<string>" },
+  { name = "placeholder", ty = "string" },
+  { name = "scope", ty = "SecretSubstitutionScope" },
+  { name = "env_var", ty = "string" },
+]
+
+[[model]]
+name = "PutSecretRequest"
+fields = [
+  { name = "value", ty = "string", required = true },
+  { name = "description", ty = "string" },
+  { name = "allowed_hosts", ty = "list<string>" },
+]
+
+[[model]]
+name = "SecretMetadata"
+fields = [
+  { name = "name", ty = "string", required = true },
+  { name = "version", ty = "u64", required = true },
+  { name = "description", ty = "string" },
+  { name = "allowed_hosts", ty = "list<string>" },
+  { name = "created_unix_ms", ty = "u64", required = true },
+  { name = "updated_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "SecretListResponse"
+fields = [
+  { name = "items", ty = "list<SecretMetadata>", required = true },
+  { name = "next_cursor", ty = "string" },
+]
+
+[[model]]
+name = "CloudBucketMount"
+fields = [
+  { name = "provider", ty = "BucketProvider", required = true },
+  { name = "bucket", ty = "string", required = true },
+  { name = "prefix", ty = "string" },
+  { name = "mount_path", ty = "string", required = true },
+  { name = "mode", ty = "BucketMountMode" },
+  { name = "endpoint", ty = "string" },
+  { name = "region", ty = "string" },
+  { name = "credentials_secret", ty = "string" },
+]
+
+# ---------------------------------------------------------------------------
+# Wave 2B: Billing & Quotas (#2903)
+# ---------------------------------------------------------------------------
+
+[[model]]
+name = "BillingUsageSummary"
+fields = [
+  { name = "tenant_id", ty = "string", required = true },
+  { name = "period_start_unix_ms", ty = "u64", required = true },
+  { name = "period_end_unix_ms", ty = "u64", required = true },
+  { name = "cpu_ms", ty = "u64", required = true },
+  { name = "memory_mib_ms", ty = "u64", required = true },
+  { name = "gpu_ms", ty = "u64", required = true },
+  { name = "egress_bytes", ty = "u64", required = true },
+  { name = "storage_gib_hours", ty = "f64", required = true },
+  { name = "total_cost_micros", ty = "u64", required = true },
+  { name = "credit_balance_micros", ty = "i64" },
+]
+
+[[model]]
+name = "BillingDebitEntry"
+fields = [
+  { name = "id", ty = "string", required = true },
+  { name = "job_id", ty = "string" },
+  { name = "resource", ty = "string", required = true },
+  { name = "quantity", ty = "f64", required = true },
+  { name = "unit", ty = "string", required = true },
+  { name = "amount_micros", ty = "i64", required = true },
+  { name = "timestamp_unix_ms", ty = "u64", required = true },
+]
+
+[[model]]
+name = "BillingLedgerResponse"
+fields = [
+  { name = "items", ty = "list<BillingDebitEntry>", required = true },
+  { name = "next_cursor", ty = "string" },
 ]
 
 # ---------------------------------------------------------------------------
@@ -1282,3 +1652,265 @@ path_params = [
   { name = "id", ty = "string" },
 ]
 response = "DeleteResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Wave 2B JobGroups (#2901)
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "create_job_group"
+method = "POST"
+path = "/v1/job-groups"
+tag = "job-groups"
+summary = "Create a gang-scheduled job group"
+request = "CreateJobGroupRequest"
+response = "JobGroup"
+idempotent = true
+
+[[endpoint]]
+name = "list_job_groups"
+method = "GET"
+path = "/v1/job-groups"
+tag = "job-groups"
+summary = "List job groups"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+]
+response = "JobGroupListResponse"
+
+[[endpoint]]
+name = "get_job_group"
+method = "GET"
+path = "/v1/job-groups/{group_id}"
+tag = "job-groups"
+summary = "Get a job group"
+path_params = [
+  { name = "group_id", ty = "string" },
+]
+response = "JobGroup"
+
+[[endpoint]]
+name = "delete_job_group"
+method = "DELETE"
+path = "/v1/job-groups/{group_id}"
+tag = "job-groups"
+summary = "Delete a job group"
+path_params = [
+  { name = "group_id", ty = "string" },
+]
+response = "DeleteResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Wave 2B Direct FS (#2893)
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "fs_stat"
+method = "GET"
+path = "/v1/sandboxes/{job_id}/fs/stat"
+tag = "fs"
+summary = "Stat a path in a sandbox filesystem"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+query_params = [
+  { name = "path", ty = "string" },
+  { name = "follow_symlinks", ty = "bool" },
+  { name = "as_root", ty = "bool" },
+]
+response = "FsStat"
+
+[[endpoint]]
+name = "fs_ls"
+method = "GET"
+path = "/v1/sandboxes/{job_id}/fs/ls"
+tag = "fs"
+summary = "List directory entries in a sandbox filesystem"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+query_params = [
+  { name = "path", ty = "string" },
+  { name = "as_root", ty = "bool" },
+]
+response = "FsLsResponse"
+
+[[endpoint]]
+name = "fs_mkdir"
+method = "POST"
+path = "/v1/sandboxes/{job_id}/fs/mkdir"
+tag = "fs"
+summary = "Create a directory in a sandbox filesystem"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+request = "FsMkdirRequest"
+response = "FsOpResponse"
+
+[[endpoint]]
+name = "fs_rm"
+method = "DELETE"
+path = "/v1/sandboxes/{job_id}/fs"
+tag = "fs"
+summary = "Remove a file or directory in a sandbox filesystem"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+query_params = [
+  { name = "path", ty = "string" },
+  { name = "recursive", ty = "bool" },
+  { name = "force", ty = "bool" },
+  { name = "as_root", ty = "bool" },
+]
+response = "DeleteResponse"
+
+[[endpoint]]
+name = "fs_mv"
+method = "POST"
+path = "/v1/sandboxes/{job_id}/fs/mv"
+tag = "fs"
+summary = "Move or rename a path in a sandbox filesystem"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+request = "FsMvRequest"
+response = "FsOpResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Wave 2B Unified ExecHandle (#2894)
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "exec_start"
+method = "POST"
+path = "/v1/sandboxes/{job_id}/exec/start"
+tag = "exec"
+summary = "Start a managed streaming or detached exec handle"
+path_params = [
+  { name = "job_id", ty = "string" },
+]
+request = "ExecStartRequest"
+response = "ExecStartedResponse"
+
+[[endpoint]]
+name = "exec_poll"
+method = "GET"
+path = "/v1/sandboxes/{job_id}/exec/{exec_id}"
+tag = "exec"
+summary = "Poll status of a managed exec handle"
+path_params = [
+  { name = "job_id", ty = "string" },
+  { name = "exec_id", ty = "string" },
+]
+response = "ExecStatusResponse"
+
+[[endpoint]]
+name = "exec_output"
+method = "GET"
+path = "/v1/sandboxes/{job_id}/exec/{exec_id}/output"
+tag = "exec"
+summary = "Fetch buffered stdout/stderr output from a managed exec handle"
+path_params = [
+  { name = "job_id", ty = "string" },
+  { name = "exec_id", ty = "string" },
+]
+query_params = [
+  { name = "stdout_offset", ty = "u64" },
+  { name = "stderr_offset", ty = "u64" },
+  { name = "max_bytes", ty = "u32" },
+]
+response = "ExecOutputResponse"
+
+[[endpoint]]
+name = "exec_kill"
+method = "POST"
+path = "/v1/sandboxes/{job_id}/exec/{exec_id}/kill"
+tag = "exec"
+summary = "Send a POSIX signal to a managed exec handle"
+path_params = [
+  { name = "job_id", ty = "string" },
+  { name = "exec_id", ty = "string" },
+]
+request = "ExecKillRequest"
+response = "ExecKillResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Wave 2B Secrets (#2896)
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "put_secret"
+method = "PUT"
+path = "/v1/secrets/{name}"
+tag = "secrets"
+summary = "Create or update a tenant secret"
+path_params = [
+  { name = "name", ty = "string" },
+]
+request = "PutSecretRequest"
+response = "SecretMetadata"
+
+[[endpoint]]
+name = "list_secrets"
+method = "GET"
+path = "/v1/secrets"
+tag = "secrets"
+summary = "List tenant secrets"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+]
+response = "SecretListResponse"
+
+[[endpoint]]
+name = "get_secret"
+method = "GET"
+path = "/v1/secrets/{name}"
+tag = "secrets"
+summary = "Get tenant secret metadata"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "SecretMetadata"
+
+[[endpoint]]
+name = "delete_secret"
+method = "DELETE"
+path = "/v1/secrets/{name}"
+tag = "secrets"
+summary = "Delete a tenant secret"
+path_params = [
+  { name = "name", ty = "string" },
+]
+response = "DeleteResponse"
+
+# ---------------------------------------------------------------------------
+# Endpoints: Wave 2B Billing (#2903)
+# ---------------------------------------------------------------------------
+
+[[endpoint]]
+name = "get_billing_usage"
+method = "GET"
+path = "/v1/billing/usage"
+tag = "billing"
+summary = "Get tenant billing usage summary"
+query_params = [
+  { name = "start_unix_ms", ty = "u64" },
+  { name = "end_unix_ms", ty = "u64" },
+]
+response = "BillingUsageSummary"
+
+[[endpoint]]
+name = "list_billing_ledger"
+method = "GET"
+path = "/v1/billing/ledger"
+tag = "billing"
+summary = "List tenant billing debit ledger entries"
+query_params = [
+  { name = "cursor", ty = "string" },
+  { name = "limit", ty = "u32" },
+  { name = "start_unix_ms", ty = "u64" },
+  { name = "end_unix_ms", ty = "u64" },
+]
+response = "BillingLedgerResponse"

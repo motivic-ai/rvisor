@@ -652,6 +652,226 @@
         "status": 409,
         "code": "tunnel_conflict"
       }
+    },
+    {
+      "id": "sandbox_create_wave2b",
+      "operation": "create_sandbox",
+      "path_params": {},
+      "query": {},
+      "idempotency_key": "idem-create-w2b-001",
+      "request_body": {
+        "image": "alpine:3.20",
+        "idle_timeout_ms": 300000,
+        "auto_pause": true,
+        "auto_resume": true,
+        "regions": ["us-east-1", "us-west-2"],
+        "region_fallback": true,
+        "egress_secrets": [
+          {
+            "name": "openai-key",
+            "mode": "egress",
+            "allowed_hosts": ["api.openai.com"],
+            "scope": "headers"
+          }
+        ],
+        "env_secrets": ["db-password"],
+        "bucket_mounts": [
+          {
+            "provider": "s3",
+            "bucket": "datasets",
+            "prefix": "v1/",
+            "mount_path": "/mnt/data",
+            "mode": "ro",
+            "region": "us-west-2"
+          }
+        ]
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-create-w2b-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "sbx-01JW2B000000000000001",
+        "state": "running",
+        "image": "alpine:3.20",
+        "vcpus": 1,
+        "ram_mib": 512,
+        "tier": "on-demand",
+        "runtime": "rvisor",
+        "preemption": "stop",
+        "created_unix_ms": 1733340060000,
+        "updated_unix_ms": 1733340060000,
+        "idle_timeout_ms": 300000,
+        "auto_pause": true,
+        "auto_resume": true,
+        "regions": ["us-east-1", "us-west-2"],
+        "region_fallback": true,
+        "placed_region": "us-west-2"
+      }
+    },
+    {
+      "id": "job_group_create",
+      "operation": "create_job_group",
+      "path_params": {},
+      "query": {},
+      "idempotency_key": "idem-grp-001",
+      "request_body": {
+        "name": "train-8xh100",
+        "image": "pytorch:2.5",
+        "world_size": 4,
+        "placement": "gang",
+        "locality": "same_az",
+        "anti_affinity_host": true,
+        "fate_sharing": "terminate_group",
+        "gpu_affinity": {
+          "min_interconnect": "nvswitch",
+          "require_same_az": true
+        }
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/job-groups",
+      "expect_query": {},
+      "expect_headers": {
+        "idempotency-key": "idem-grp-001"
+      },
+      "mock_status": 200,
+      "mock_response": {
+        "id": "group-01JGRP0000000000001",
+        "name": "train-8xh100",
+        "world_size": 4,
+        "placement": "gang",
+        "locality": "same_az",
+        "anti_affinity_host": true,
+        "fate_sharing": "terminate_group",
+        "gpu_affinity": {
+          "min_interconnect": "nvswitch",
+          "require_same_az": true
+        },
+        "master_addr": "rank-0.train-8xh100.mesh.rvisor.internal",
+        "master_port": 29500,
+        "members": [
+          {
+            "rank": 0,
+            "job_id": "sbx-01JMEM0000000000001",
+            "alias": "rank-0",
+            "state": "running"
+          }
+        ],
+        "created_unix_ms": 1733340060000,
+        "updated_unix_ms": 1733340060000
+      }
+    },
+    {
+      "id": "fs_stat",
+      "operation": "fs_stat",
+      "path_params": {
+        "job_id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {
+        "path": "/workspace/hello.txt",
+        "follow_symlinks": true
+      },
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/fs/stat",
+      "expect_query": {
+        "path": "/workspace/hello.txt",
+        "follow_symlinks": "true"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "kind": "regular",
+        "size": 11,
+        "mode": 420,
+        "uid": 0,
+        "gid": 0,
+        "nlink": 1,
+        "ino": 42,
+        "atime_ns": 1733340000000000000,
+        "mtime_ns": 1733340000000000000,
+        "ctime_ns": 1733340000000000000
+      }
+    },
+    {
+      "id": "exec_start",
+      "operation": "exec_start",
+      "path_params": {
+        "job_id": "sbx-01JABC1234567890XYZ01"
+      },
+      "query": {},
+      "request_body": {
+        "command": ["sh", "-c", "echo hi"],
+        "detached": true,
+        "stream": true
+      },
+      "expect_method": "POST",
+      "expect_path": "/v1/sandboxes/sbx-01JABC1234567890XYZ01/exec/start",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "exec_id": "exec-01JEXEC000000000001",
+        "pid": 123,
+        "state": "running"
+      }
+    },
+    {
+      "id": "secret_put",
+      "operation": "put_secret",
+      "path_params": {
+        "name": "openai-key"
+      },
+      "query": {},
+      "request_body": {
+        "value": "sk-test-value",
+        "allowed_hosts": ["api.openai.com"]
+      },
+      "expect_method": "PUT",
+      "expect_path": "/v1/secrets/openai-key",
+      "expect_query": {},
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "name": "openai-key",
+        "version": 1,
+        "allowed_hosts": ["api.openai.com"],
+        "created_unix_ms": 1733340070000,
+        "updated_unix_ms": 1733340070000
+      }
+    },
+    {
+      "id": "billing_usage_get",
+      "operation": "get_billing_usage",
+      "path_params": {},
+      "query": {
+        "start_unix_ms": 1733300000000,
+        "end_unix_ms": 1733386400000
+      },
+      "request_body": null,
+      "expect_method": "GET",
+      "expect_path": "/v1/billing/usage",
+      "expect_query": {
+        "start_unix_ms": "1733300000000",
+        "end_unix_ms": "1733386400000"
+      },
+      "expect_headers": {},
+      "mock_status": 200,
+      "mock_response": {
+        "tenant_id": "ten-01JTEN000000000000001",
+        "period_start_unix_ms": 1733300000000,
+        "period_end_unix_ms": 1733386400000,
+        "cpu_ms": 120000,
+        "memory_mib_ms": 61440000,
+        "gpu_ms": 0,
+        "egress_bytes": 1048576,
+        "storage_gib_hours": 1.5,
+        "total_cost_micros": 42000,
+        "credit_balance_micros": 958000
+      }
     }
   ]
 }
