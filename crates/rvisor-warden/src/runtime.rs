@@ -2624,6 +2624,40 @@ impl RunningSandbox {
         self.guestfs.publish_maintenance(id, kind, deadline_ns)
     }
 
+    /// Publish a maintenance notice with an optional single-token `reason`
+    /// (for example `"quota_exhausted"`), bumping `/run/rvisor/events` and
+    /// dispatching any catchable signals registered on `/run/rvisor/signal`
+    /// for `EventKey::Maintenance`.
+    pub fn publish_maintenance_notice_with_reason(
+        &self,
+        id: impl Into<String>,
+        kind: MaintenanceKind,
+        deadline_ns: u64,
+        reason: Option<String>,
+    ) -> Result<u64, Errno> {
+        self.guestfs
+            .publish_maintenance_with_reason(id, kind, deadline_ns, reason)
+    }
+
+    /// Publish a graceful termination notice (`id = "terminate"`,
+    /// `MaintenanceKind::Terminate`) into `/run/rvisor/maintenance` for `grace_ms`,
+    /// bumping `/run/rvisor/events` and dispatching any `/run/rvisor/signal`
+    /// registration for `EventKey::Maintenance`.
+    pub fn publish_termination_notice(
+        &self,
+        reason: Option<&str>,
+        grace_ms: u32,
+    ) -> Result<u64, Errno> {
+        let grace_ns = u64::from(grace_ms).saturating_mul(1_000_000);
+        let deadline_ns = monotonic_nanos().saturating_add(grace_ns);
+        self.publish_maintenance_notice_with_reason(
+            "terminate",
+            MaintenanceKind::Terminate,
+            deadline_ns,
+            reason.map(str::to_owned),
+        )
+    }
+
     /// Start the background [`rvisor_warden_snapshot::PassScheduler`] driver thread
     /// enforcing `policy` (timed & dirty-threshold `Full` -> `Delta` passes) while
     /// honoring `/run/rvisor/hold` up to [`BackgroundPassConfig::from_policy`]'s

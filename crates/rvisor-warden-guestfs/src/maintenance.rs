@@ -70,6 +70,12 @@ pub struct ActiveMaintenance {
     pub deadline_ns: u64,
     /// Monotonic timestamp when this notice was published/updated.
     pub published_at_ns: u64,
+    /// Optional single-token reason (e.g., `"quota_exhausted"`, `"preempted"`).
+    ///
+    /// When `None`, `/run/rvisor/maintenance` emits the 3-field line
+    /// `<id> <kind> <remaining_ms>`. When `Some(reason)`, it emits the 4-field line
+    /// `<id> <kind> <remaining_ms> <reason>`.
+    pub reason: Option<String>,
 }
 
 impl ActiveMaintenance {
@@ -96,15 +102,20 @@ impl MaintenanceState {
         })
     }
 
-    /// Publish or update a maintenance event with an absolute monotonic `deadline_ns`.
-    pub(crate) fn publish(
+    /// Publish or update a maintenance event with an absolute monotonic `deadline_ns`
+    /// and an optional single-token `reason`.
+    pub(crate) fn publish_with_reason(
         &self,
         id: impl Into<String>,
         kind: MaintenanceKind,
         deadline_ns: u64,
+        reason: Option<String>,
     ) -> Result<(), Errno> {
         let id = id.into();
         validate_single_token(&id)?;
+        if let Some(ref r) = reason {
+            validate_single_token(r)?;
+        }
         let now_ns = host().monotonic_nanos();
         let mut guard = self.entries.lock().unwrap();
         guard.retain(|_, e| e.deadline_ns > now_ns);
@@ -116,6 +127,7 @@ impl MaintenanceState {
                     kind,
                     deadline_ns,
                     published_at_ns: now_ns,
+                    reason,
                 },
             );
         } else {
@@ -188,7 +200,15 @@ impl AttrOps for MaintenanceAttr {
         let (now_ns, active) = self.state.active_snapshot_with_now();
         for ev in active {
             if let Some(rem_ms) = ev.remaining_ms(now_ns) {
-                let _ = writeln!(out, "{} {} {}", ev.id, ev.kind.as_str(), rem_ms);
+                match ev.reason.as_deref() {
+                    Some(reason) => {
+                        let _ =
+                            writeln!(out, "{} {} {} {}", ev.id, ev.kind.as_str(), rem_ms, reason);
+                    }
+                    None => {
+                        let _ = writeln!(out, "{} {} {}", ev.id, ev.kind.as_str(), rem_ms);
+                    }
+                }
             }
         }
         Ok(())
@@ -198,3 +218,7 @@ impl AttrOps for MaintenanceAttr {
         Err(Errno::EACCES)
     }
 }
+
+#[cfg(test)]
+#[path = "maintenance_test.rs"]
+mod tests;
