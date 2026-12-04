@@ -231,12 +231,6 @@ pub(crate) struct VdsoFreezeGuard<'a> {
     vdso: &'a GuestVdso,
 }
 
-impl VdsoFreezeGuard<'_> {
-    /// Explicitly thaw the `vvar` page (equivalent to `drop(self)`).
-    #[allow(dead_code)]
-    pub(crate) fn thaw(self) {}
-}
-
 impl Drop for VdsoFreezeGuard<'_> {
     fn drop(&mut self) {
         self.vdso.thaw();
@@ -472,7 +466,7 @@ mod tests {
             // The recalibration thread's tick, landing while the snapshot is being taken.
             vdso.calibrate();
             assert!(!page(&vdso).is_calibrated(), "recalibrated while frozen");
-            guard.thaw();
+            drop(guard);
             assert!(page(&vdso).is_calibrated());
         }
         vdso.shutdown();
