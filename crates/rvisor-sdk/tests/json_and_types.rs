@@ -138,9 +138,8 @@ fn env_resolution_follows_canonical_precedence() {
 
 #[test]
 fn api_key_file_env_is_read_after_api_key_env() {
-    let dir = std::env::temp_dir().join(format!("rvisor-sdk-key-file-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = |name: &str| dir.join(name).display().to_string();
+    let dir = common::tempdir("rvisor-sdk-key-file-");
+    let path = |name: &str| dir.path().join(name).display().to_string();
     std::fs::write(path("good.key"), "file-key\n").unwrap();
     std::fs::write(path("bad.key"), "two keys\n").unwrap();
     let cfg = |vars: &[(&str, String)]| {
@@ -163,7 +162,6 @@ fn api_key_file_env_is_read_after_api_key_env() {
             Err(Error::InvalidConfig(_))
         ));
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

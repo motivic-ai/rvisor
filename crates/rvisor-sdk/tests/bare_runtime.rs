@@ -5,11 +5,9 @@
 mod common;
 use common::parse_json;
 
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -21,32 +19,11 @@ use rvisor_sdk::{
 const ADMIN_KEY: &str = "rvk_sdk_bare_runtime_admin";
 const SPEC_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-sdk-bare-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct Api {
     child: Child,
     http: String,
     rpc: Option<String>,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for Api {
@@ -73,11 +50,11 @@ fn start_api(admin_key: Option<&str>, with_rpc: bool) -> Option<Api> {
         eprintln!("skipping: build `rvisor-infra-api` first (cargo build --bin rvisor-infra-api)");
         return None;
     };
-    let dir = TempDir::new("api");
+    let dir = common::tempdir("rvisor-sdk-bare-api-");
     let mut cmd = Command::new(bin);
     cmd.args(["--listen", "127.0.0.1:0"])
         .arg("--state-dir")
-        .arg(dir.0.join("state"))
+        .arg(dir.path().join("state"))
         .args(["--ready-timeout-ms", "200"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

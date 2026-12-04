@@ -1,10 +1,7 @@
 use std::collections::HashMap;
-use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -12,33 +9,11 @@ use std::time::Duration;
 use super::assets::MISSING_DIST_MESSAGE;
 use super::{DashboardConfig, DashboardServer, parse_api_url};
 
-struct TestTempDir {
-    path: PathBuf,
-}
-
-impl TestTempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self { path },
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("failed to create test temp dir `{}`: {e}", path.display()),
-            }
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn tempdir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("failed to create test temp dir")
 }
 
 struct RawHttpResponse {
@@ -139,8 +114,8 @@ impl Drop for StubUpstream {
     }
 }
 
-fn make_dist_dir() -> TestTempDir {
-    let dir = TestTempDir::new("rvisor-dash-dist");
+fn make_dist_dir() -> tempfile::TempDir {
+    let dir = tempdir("rvisor-dash-dist");
     fs::write(
         dir.path().join("index.html"),
         b"<!doctype html><h1>dash</h1>",
@@ -188,7 +163,7 @@ fn parse_api_url_validates_schemes_and_hosts() {
 #[test]
 fn static_serving_assets_spa_fallback_and_security_filters() {
     let dist = make_dist_dir();
-    let outside = TestTempDir::new("rvisor-dash-outside");
+    let outside = tempdir("rvisor-dash-outside");
     let outside_file = outside.path().join("secret.txt");
     fs::write(&outside_file, b"top-secret").unwrap();
     #[cfg(unix)]
@@ -300,7 +275,7 @@ fn static_serving_assets_spa_fallback_and_security_filters() {
 
 #[test]
 fn missing_dist_returns_503() {
-    let base = TestTempDir::new("rvisor-dash-missing");
+    let base = tempdir("rvisor-dash-missing");
     let mut cfg = DashboardConfig::new("http://127.0.0.1:1");
     cfg.dist_dir = base.path().join("does-not-exist");
     let server = DashboardServer::start(cfg).unwrap();

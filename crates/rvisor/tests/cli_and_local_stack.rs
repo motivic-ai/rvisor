@@ -12,39 +12,18 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 fn rvisor_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor")
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let n = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-cli-test-{}-{}-{n}",
-            std::process::id(),
-            label
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-cli-test-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -146,7 +125,7 @@ fn local_smoke_sim_and_strict_g1_succeed() {
 
 #[test]
 fn local_smoke_sim_creates_a_missing_tmpdir() {
-    let tmp = TempDir::new("missing-tmpdir");
+    let tmp = tempdir("missing-tmpdir");
     let missing = tmp.path().join("missing");
     let out = Command::new(rvisor_bin())
         .args(["local", "smoke", "--mode", "sim", "--json"])
@@ -163,7 +142,7 @@ fn local_smoke_sim_creates_a_missing_tmpdir() {
 
 #[test]
 fn a_refused_atomic_write_leaves_the_file_that_was_in_its_way() {
-    let tmp = TempDir::new("atomic");
+    let tmp = tempdir("atomic");
     let out = Command::new("sh")
         .arg("-c")
         .arg(r#": > "$1/.marker.tmp.$$.0" && exec "$0" local up --mode sim --env-file "$1/marker" --exit-on-stdin-eof"#)
@@ -186,7 +165,7 @@ fn a_refused_atomic_write_leaves_the_file_that_was_in_its_way() {
 
 #[test]
 fn local_up_sim_and_full_cli_lifecycle() {
-    let tmp = TempDir::new("local-up");
+    let tmp = tempdir("local-up");
     let addr_file = tmp.path().join("api.addr");
     let env_file = tmp.path().join("stack.env");
 
@@ -511,7 +490,7 @@ fn strict_g1_returns_exit_code_4_for_exec_snapshot_fork() {
 
 #[test]
 fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
-    let tmp = TempDir::new("head-and-cli");
+    let tmp = tempdir("head-and-cli");
     let addr_file = tmp.path().join("api.addr");
 
     let mut stack = ChildGuard::new(
@@ -672,7 +651,7 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
 #[cfg(unix)]
 #[test]
 fn local_up_prints_and_writes_rvisor_data_url_when_data_bin_available() {
-    let tmp = TempDir::new("local-up-data");
+    let tmp = tempdir("local-up-data");
     let bin_dir = tmp.path().join("bin");
     let addr_file = tmp.path().join("api.addr");
     let env_file = tmp.path().join("stack.env");
@@ -894,7 +873,7 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
         return;
     }
 
-    let tmp = TempDir::new("m5-real-cli");
+    let tmp = tempdir("m5-real-cli");
     let addr_file = tmp.path().join("api.addr");
     let state_dir = tmp.path().join("state");
     let admin_key = "rvk_test_m5_cli_admin_key";
@@ -1212,7 +1191,7 @@ fn local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp() {
         eprintln!("skipping: build the local-stack binaries first (cargo xtask e2e)");
         return;
     };
-    let tmp = TempDir::new("rvrp-real-cli");
+    let tmp = tempdir("rvrp-real-cli");
     let env_file = tmp.path().join("stack.env");
     let admin_key = "rvk_test_rvrp_cli_admin_key";
     let mut stack = ChildGuard::new(

@@ -11,3 +11,4 @@ pub mod machines;
 #[cfg(unix)]
 mod shell;
 pub mod sim;
+pub(crate) mod util;

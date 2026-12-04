@@ -5,11 +5,9 @@
 //!
 //! Skips (with a note) when `rvisor-infra-api` has not been built in this target profile.
 
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,32 +15,11 @@ use rvisor_sdk::{Client, ClientConfig, CreateSandboxRequest, Error, JobTier, gen
 
 const ADMIN_KEY: &str = "rvk_sdk_batch_test_admin";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-sdk-batch-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct Api {
     child: Child,
     http: String,
     rpc: Option<String>,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for Api {
@@ -69,15 +46,18 @@ fn start_api(enable_batch_tier: bool, with_rpc: bool) -> Option<Api> {
         eprintln!("skipping: build `rvisor-infra-api` first (cargo build --bin rvisor-infra-api)");
         return None;
     };
-    let dir = TempDir::new(if enable_batch_tier {
-        "enabled"
-    } else {
-        "disabled"
-    });
+    let dir = tempfile::Builder::new()
+        .prefix(if enable_batch_tier {
+            "rvisor-sdk-batch-enabled-"
+        } else {
+            "rvisor-sdk-batch-disabled-"
+        })
+        .tempdir()
+        .expect("create temporary directory");
     let mut cmd = Command::new(bin);
     cmd.args(["--listen", "127.0.0.1:0"])
         .arg("--state-dir")
-        .arg(dir.0.join("state"))
+        .arg(dir.path().join("state"))
         .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

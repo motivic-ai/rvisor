@@ -7,11 +7,9 @@
 mod common;
 use common::parse_json;
 
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -25,31 +23,10 @@ const SAMPLE_CERT_PEM: &str =
     "-----BEGIN CERTIFICATE-----\nMIIBTESTCERTDATA\n-----END CERTIFICATE-----\n";
 const SAMPLE_SECRET_KEY: &str = "-----BEGIN PRIVATE KEY-----\nSUPER_SECRET_PRIVATE_KEY_MATERIAL_98765\n-----END PRIVATE KEY-----\n";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-sdk-ingress-certs-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct LiveApi {
     child: Child,
     http_url: String,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for LiveApi {
@@ -76,11 +53,11 @@ fn start_live_api() -> Option<LiveApi> {
         eprintln!("skipping live test: build `rvisor-infra-api` first");
         return None;
     };
-    let dir = TempDir::new("live");
+    let dir = common::tempdir("rvisor-sdk-ingress-certs-live-");
     let mut cmd = Command::new(bin);
     cmd.args(["--listen", "127.0.0.1:0"])
         .arg("--state-dir")
-        .arg(dir.0.join("state"))
+        .arg(dir.path().join("state"))
         .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

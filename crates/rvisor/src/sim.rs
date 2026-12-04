@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::json::{JsonObject, JsonValue, parse_json};
+use crate::util::connect_addr_for_bind;
 use rvisor_sdk::{
     Attempt, CertificateMetadata, CreateMode, ExitReason, IssuedServiceToken, JobId, JobRuntime,
     JobTier, PlacementEpoch, PreemptionOutcome, RevokedServiceToken, SandboxExit, SandboxInfo,
@@ -198,17 +199,6 @@ impl SimServer {
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
-    }
-}
-
-fn connect_addr_for_bind(addr: SocketAddr) -> SocketAddr {
-    if addr.ip().is_unspecified() {
-        match addr.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port()),
-        }
-    } else {
-        addr
     }
 }
 

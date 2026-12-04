@@ -8,46 +8,33 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_infra_ami::{MachineCatalogSnapshot, MachineRegistry};
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 struct TempFixtureDir {
-    root: PathBuf,
+    root: tempfile::TempDir,
 }
 
 impl TempFixtureDir {
     fn new(label: &str) -> Self {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "rvisor-machines-cli-{}-{}-{}",
-            label,
-            std::process::id(),
-            id
-        ));
-        fs::create_dir_all(&root).expect("create temp fixture dir");
+        let root = tempfile::Builder::new()
+            .prefix(&format!("rvisor-machines-cli-{label}-"))
+            .tempdir()
+            .expect("create temp fixture dir");
         Self { root }
     }
 
     fn path(&self) -> &Path {
-        &self.root
+        self.root.path()
     }
 
     fn write(&self, rel: &str, contents: &str) -> PathBuf {
-        let full = self.root.join(rel);
+        let full = self.root.path().join(rel);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).expect("create parent dirs");
         }
         fs::write(&full, contents).expect("write fixture file");
         full
-    }
-}
-
-impl Drop for TempFixtureDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 

@@ -10,31 +10,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const KEY: &str = "rvk_test_remote_listen_key";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-remote-listen-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-remote-listen-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Close stdin (`--exit-on-stdin-eof`), then SIGTERM the exact PID so `rvisor`'s Drop kills its
@@ -109,8 +94,8 @@ fn expect_refusal(args: &[&str], needle: &str) {
 
 #[test]
 fn non_loopback_listen_without_a_key_is_refused() {
-    let tmp = TempDir::new("refuse");
-    let key_file = tmp.0.join("api.key");
+    let tmp = tempdir("refuse");
+    let key_file = tmp.path().join("api.key");
     fs::write(&key_file, format!("{KEY}\n")).unwrap();
     let key_file = key_file.to_str().unwrap();
     for listen in ["0.0.0.0", "192.0.2.1:0", "[2001:db8::1]:0"] {
@@ -130,7 +115,7 @@ fn non_loopback_listen_without_a_key_is_refused() {
         ],
         "only one of",
     );
-    let empty = tmp.0.join("empty.key");
+    let empty = tmp.path().join("empty.key");
     fs::write(&empty, "\n").unwrap();
     expect_refusal(
         &["--api-key-file", empty.to_str().unwrap()],
@@ -180,12 +165,12 @@ fn listen_with_key_file_serves_that_address_behind_the_key() {
     let Some(bin_dir) = control_plane_bins() else {
         return;
     };
-    let tmp = TempDir::new("serve");
-    let key_file = tmp.0.join("api.key");
-    let stderr_file = tmp.0.join("stderr.log");
-    let env_file = tmp.0.join("stack.env");
-    let client_env = tmp.0.join("client.env");
-    let state_dir = tmp.0.join("state");
+    let tmp = tempdir("serve");
+    let key_file = tmp.path().join("api.key");
+    let stderr_file = tmp.path().join("stderr.log");
+    let env_file = tmp.path().join("stack.env");
+    let client_env = tmp.path().join("client.env");
+    let state_dir = tmp.path().join("state");
     let mut child = local_up(&[
         "--mode",
         "real",

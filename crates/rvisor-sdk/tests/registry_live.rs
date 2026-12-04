@@ -12,7 +12,6 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,32 +25,11 @@ use rvisor_sdk::registry::{
 };
 use rvisor_sdk::{ClientConfig, Error, RegistryClient};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-sdk-registry-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct LiveRegistry {
     child: Child,
     url: String,
     blob_dir: PathBuf,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for LiveRegistry {
@@ -81,10 +59,10 @@ fn start_registry(label: &str) -> Option<LiveRegistry> {
         );
         return None;
     };
-    let dir = TempDir::new(label);
-    let blob_dir = dir.0.join("blobs");
-    let state_dir = dir.0.join("state");
-    let addr_file = dir.0.join("registry.addr");
+    let dir = common::tempdir(&format!("rvisor-sdk-registry-{label}-"));
+    let blob_dir = dir.path().join("blobs");
+    let state_dir = dir.path().join("state");
+    let addr_file = dir.path().join("registry.addr");
     fs::create_dir_all(&blob_dir).unwrap();
     fs::create_dir_all(&state_dir).unwrap();
 

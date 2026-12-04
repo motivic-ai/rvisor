@@ -1,4 +1,3 @@
-use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -16,37 +15,25 @@ use super::health::write_file_atomic;
 use super::stack::LocalStack;
 
 pub struct TempDirGuard {
-    pub(super) path: PathBuf,
+    inner: tempfile::TempDir,
 }
 
 impl TempDirGuard {
     pub fn new(prefix: &str) -> io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(env::temp_dir())?;
-        loop {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        let base = std::env::temp_dir();
+        fs::create_dir_all(&base)?;
+        let inner = tempfile::Builder::new()
+            .prefix(&format!("{prefix}-"))
+            .tempdir_in(&base)?;
+        Ok(Self { inner })
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.inner.path()
     }
 
-    pub fn remove(mut self) -> io::Result<()> {
-        fs::remove_dir_all(std::mem::take(&mut self.path))
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+    pub fn remove(self) -> io::Result<()> {
+        self.inner.close()
     }
 }
 
@@ -393,13 +380,7 @@ pub(super) fn pick_ephemeral_port() -> Result<u16, String> {
 /// flag to `true`, allowing `rvisor local up` to exit cleanly and drop every tracked
 /// [`ChildGuard`] (killing and reaping all spawned child PIDs without killing by name).
 pub fn install_termination_flag() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    {
-        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&flag));
-        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&flag));
-    }
-    flag
+    crate::util::install_termination_flag()
 }
 
 pub fn format_env_file(stack: &LocalStack, api_key: Option<&str>) -> String {

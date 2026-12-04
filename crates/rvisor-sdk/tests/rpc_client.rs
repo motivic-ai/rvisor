@@ -10,7 +10,6 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -21,32 +20,18 @@ use rvisor_sdk::{
 
 const ADMIN_KEY: &str = "rvk_sdk_rpc_test_admin";
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-sdk-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn tempdir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-sdk-{label}-"))
+        .tempdir()
+        .expect("create temporary directory")
 }
 
 struct Api {
     child: Child,
     http: String,
     rpc: String,
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for Api {
@@ -73,11 +58,11 @@ fn start_api(tls: Option<(&Path, &Path)>, rpc_listen: &str) -> Option<Api> {
         eprintln!("skipping: build `rvisor-infra-api` first (cargo build --bin rvisor-infra-api)");
         return None;
     };
-    let dir = TempDir::new("api");
+    let dir = tempdir("api");
     let mut cmd = Command::new(bin);
     cmd.args(["--listen", "127.0.0.1:0", "--rpc-listen", rpc_listen])
         .arg("--state-dir")
-        .arg(dir.0.join("state"))
+        .arg(dir.path().join("state"))
         .args(["--api-key", ADMIN_KEY, "--ready-timeout-ms", "200"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -395,11 +380,11 @@ fn reconnects_after_the_api_restarts_on_the_same_port() {
 #[test]
 fn rvrps_tls13_with_ca_cert_and_server_name() {
     let tls = common::generate_ephemeral_localhost_tls();
-    let dir = TempDir::new("tls");
+    let dir = tempdir("tls");
     let (cert, key, ca) = (
-        dir.0.join("cert.pem"),
-        dir.0.join("key.pem"),
-        dir.0.join("ca.pem"),
+        dir.path().join("cert.pem"),
+        dir.path().join("key.pem"),
+        dir.path().join("ca.pem"),
     );
     fs::write(&cert, &tls.server_cert_pem).unwrap();
     fs::write(&key, &tls.server_key_pem).unwrap();
@@ -437,7 +422,7 @@ fn rvrps_tls13_with_ca_cert_and_server_name() {
     let e = wrong_name.get_sandbox(created.job_id).unwrap_err();
     assert!(e.to_string().contains("not valid for name"), "{e}");
 
-    let other_ca = dir.0.join("other-ca.pem");
+    let other_ca = dir.path().join("other-ca.pem");
     fs::write(
         &other_ca,
         common::generate_ephemeral_localhost_tls().ca_cert_pem,
