@@ -29,7 +29,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
@@ -535,6 +535,20 @@ const STATUS_SIGNING_FAILED: u8 = 6;
 #[cfg(unix)]
 const STATUS_TRANSPORT: u8 = 7;
 
+/// Maximum concurrent client handler threads spawned by [`UnixSocketRemoteSignerServer`].
+#[cfg(unix)]
+pub const MAX_SIGNER_CONNS: usize = 64;
+
+#[cfg(unix)]
+struct ConnPermit(Arc<AtomicUsize>);
+
+#[cfg(unix)]
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Unix domain socket IPC server wrapping [`WorkerRemoteSigner`].
 ///
 /// Cleans up its socket file (and temporary directory if created via
@@ -600,7 +614,7 @@ impl UnixSocketRemoteSignerServer {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("rvisor-t9-signer-{}-{id}", std::process::id()));
+            std::env::temp_dir().join(format!("rvisor-tls-signer-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let socket_path = dir.join("signer.sock");
         match Self::bind_inner(socket_path, Some(dir.clone()), worker, pinned_job_id) {
@@ -626,6 +640,8 @@ impl UnixSocketRemoteSignerServer {
         let shutdown_bg = Arc::clone(&shutdown);
         let client_threads = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
         let client_threads_bg = Arc::clone(&client_threads);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_conns_bg = Arc::clone(&active_conns);
 
         let accept_thread = thread::Builder::new()
             .name("worker-signer-uds".into())
@@ -640,11 +656,36 @@ impl UnixSocketRemoteSignerServer {
                         }
                         continue;
                     };
+                    // Prune finished client JoinHandles before spawning a new thread.
+                    {
+                        let mut guard = client_threads_bg.lock().unwrap();
+                        let mut i = 0;
+                        while i < guard.len() {
+                            if guard[i].is_finished() {
+                                let done = guard.swap_remove(i);
+                                let _ = done.join();
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                    // Enforce concurrent handler cap via atomic permit counter.
+                    let acquired = active_conns_bg
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            (cur < MAX_SIGNER_CONNS).then_some(cur + 1)
+                        })
+                        .is_ok();
+                    if !acquired {
+                        drop(stream);
+                        continue;
+                    }
+                    let permit = ConnPermit(Arc::clone(&active_conns_bg));
                     let worker_c = Arc::clone(&worker);
                     let shutdown_c = Arc::clone(&shutdown_bg);
                     if let Ok(handle) = thread::Builder::new()
                         .name("worker-signer-uds-conn".into())
                         .spawn(move || {
+                            let _permit = permit;
                             handle_uds_client(stream, &worker_c, pinned_job_id, &shutdown_c);
                         })
                     {
@@ -951,6 +992,39 @@ mod tests {
                 &payload
             ),
             Err(RemoteSignError::SchemeMismatch)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uds_signer_server_prunes_finished_handles_and_uses_tls_temp_prefix() {
+        let worker = WorkerRemoteSigner::new(PerJobRateLimit::default());
+        let server = UnixSocketRemoteSignerServer::start_in_temp_dir(worker).unwrap();
+        let path_str = server.socket_path().to_string_lossy();
+        assert!(
+            path_str.contains("rvisor-tls-signer-"),
+            "unexpected temp dir prefix: {path_str}"
+        );
+        assert!(
+            !path_str.contains("rvisor-t9-signer-"),
+            "milestone jargon must not appear in temp dir prefix: {path_str}"
+        );
+
+        // Open and immediately close 20 sequential connections; pruning must keep
+        // retained JoinHandles well below total historical connections.
+        for _ in 0..20 {
+            let client = server.connect_client().unwrap();
+            drop(client);
+            thread::sleep(Duration::from_millis(2));
+        }
+        // One more connect triggers pruning of prior finished handles.
+        let last = server.connect_client().unwrap();
+        drop(last);
+        thread::sleep(Duration::from_millis(10));
+        let retained = server.client_threads.lock().unwrap().len();
+        assert!(
+            retained <= 4,
+            "finished JoinHandles should be pruned, found {retained} retained"
         );
     }
 }

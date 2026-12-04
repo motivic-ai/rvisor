@@ -22,7 +22,7 @@ use crate::addr::{JobId, SandboxNetworkIdentity};
 use crate::icmp::{IcmpEngine, IcmpIngressAction, IcmpRxMessage, IcmpSocketId};
 use crate::iface::{ETH0_IFINDEX, InterfaceTable, LO_IFINDEX, RT_TABLE_LOCAL, RT_TABLE_MAIN};
 use crate::nat::{
-    DomainGuardrail, DomainPolicy, EgressPortBlock, GuardrailVerdict, NatOutcome, NatTable,
+    DomainGuardrail, DomainPolicy, EgressPortBlock, GuardrailStage, NatOutcome, NatTable,
 };
 use crate::procfs::{
     InterfaceCounters, SysctlConfig, format_proc_net_dev, format_proc_net_route,
@@ -47,7 +47,7 @@ use crate::wire::nic::{
     CapturedFrame, ChecksumMode, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_RX_CSUM,
     NIC_FLAG_TX_CSUM, NicFrameMeta, TxFrameSink,
 };
-use crate::wire::tcp::parse_tcp_from_ip;
+use crate::wire::tcp::{TCP_RST, parse_tcp_from_ip};
 use crate::wire::udp::parse_udp_from_ip;
 
 pub use harness::{
@@ -318,7 +318,84 @@ impl NetStack {
     }
 
     pub fn tcp_disconnect_failed_connect(&self, sock: TcpSocketId) -> Option<ConnHandle> {
-        self.tcp.disconnect_failed_connect(sock)
+        let h = self.tcp.disconnect_failed_connect(sock);
+        if let Some(h) = h {
+            self.guardrail.lock().unwrap().remove_flow(h);
+        }
+        h
+    }
+
+    /// Flush any guardrail-buffered outbound prefix for an `Allowed` flow `h` through TCP.
+    ///
+    /// Returns `Ok(true)` if the entire buffered prefix was accepted by TCP, `Ok(false)` if
+    /// TCP stopped early (e.g. `EAGAIN`) with the unsent remainder re-queued inside the
+    /// guardrail flow state, or `Err(e)` on a fatal TCP error.
+    fn flush_guardrail_pending(
+        &self,
+        sock: TcpSocketId,
+        h: ConnHandle,
+        now_us: u64,
+        all_actions: &mut DeferredActions,
+    ) -> Result<bool, Errno> {
+        let Some(buf) = self.guardrail.lock().unwrap().take_pending_tx(h) else {
+            return Ok(true);
+        };
+        let mut sent = 0usize;
+        let mut last_err = None;
+        while sent < buf.len() {
+            let (res, actions) =
+                self.with_tx(now_us, |tx| self.tcp.send(sock, &buf[sent..], now_us, tx));
+            all_actions.extend(actions);
+            match res {
+                Ok(0) => break,
+                Ok(n) => sent += n,
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if sent < buf.len() {
+            if let Some(e) = last_err
+                && e != Errno::EAGAIN
+            {
+                self.guardrail.lock().unwrap().remove_flow(h);
+                return Err(e);
+            }
+            self.guardrail
+                .lock()
+                .unwrap()
+                .restore_pending_tx(h, buf[sent..].to_vec());
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Remove guardrail state for TCP flows that have transitioned to `Closed` or been freed
+    /// (e.g. via peer RST or timer expiry). Never holds the guardrail lock across TCP shard locks.
+    fn prune_closed_guardrail_flows(&self) {
+        let handles = {
+            let g = self.guardrail.lock().unwrap();
+            if g.flow_count() == 0 {
+                return;
+            }
+            g.flow_handles()
+        };
+        let dead: Vec<ConnHandle> = handles
+            .into_iter()
+            .filter(|&h| {
+                matches!(
+                    self.tcp.state(TcpSocketId::Conn(h)),
+                    None | Some(TcpState::Closed)
+                )
+            })
+            .collect();
+        if !dead.is_empty() {
+            let mut g = self.guardrail.lock().unwrap();
+            for h in dead {
+                g.remove_flow(h);
+            }
+        }
     }
 
     pub fn tcp_send(
@@ -327,27 +404,56 @@ impl NetStack {
         data: &[u8],
         now_us: u64,
     ) -> Result<(usize, DeferredActions), Errno> {
-        // Check in-stack egress domain guardrail for non-loopback flows!
+        let mut all_actions = DeferredActions::new();
+        let mut data_offset = 0usize;
+
+        // Check in-stack egress domain guardrail for connected non-loopback flows.
+        // Bytes are buffered inside the guardrail while `Pending` so zero pre-verdict
+        // bytes hit the wire, and flushed in order once `Allowed`.
         if let Some(h) = self.tcp.resolve_conn(sock) {
+            let is_connected = matches!(
+                self.tcp.state(sock),
+                Some(TcpState::Established | TcpState::CloseWait)
+            );
             let is_loopback = self
                 .tcp
                 .tuple_row(sock)
                 .map(|t| t.remote_addr().is_loopback())
                 .unwrap_or(false);
-            if !is_loopback {
-                let verdict = self
-                    .guardrail
-                    .lock()
-                    .unwrap()
-                    .inspect_outbound_bytes(h, data);
-                if matches!(verdict, GuardrailVerdict::Denied(_)) {
-                    let _ = self.with_tx(now_us, |tx| self.tcp.close(sock, now_us, tx));
-                    return Err(Errno::EACCES);
+            if is_connected && !is_loopback {
+                let stage = self.guardrail.lock().unwrap().stage_outbound(h, data);
+                match stage {
+                    GuardrailStage::PassThrough => {}
+                    GuardrailStage::BufferedPending(n) => {
+                        return Ok((n, all_actions));
+                    }
+                    GuardrailStage::Denied(_) => {
+                        let _ = self.with_tx(now_us, |tx| self.tcp.close(sock, now_us, tx));
+                        return Err(Errno::EACCES);
+                    }
+                    GuardrailStage::AllowedWithBuffered { staged_from_chunk } => {
+                        let fully_flushed =
+                            self.flush_guardrail_pending(sock, h, now_us, &mut all_actions)?;
+                        if !fully_flushed || staged_from_chunk >= data.len() {
+                            return Ok((staged_from_chunk, all_actions));
+                        }
+                        data_offset = staged_from_chunk;
+                    }
+                    GuardrailStage::FlushPendingBeforeSend => {
+                        let fully_flushed =
+                            self.flush_guardrail_pending(sock, h, now_us, &mut all_actions)?;
+                        if !fully_flushed {
+                            if data.is_empty() {
+                                return Ok((0, all_actions));
+                            }
+                            return Err(Errno::EAGAIN);
+                        }
+                    }
                 }
             }
         }
-        let mut total = 0usize;
-        let mut all_actions = DeferredActions::new();
+
+        let mut total = data_offset;
         loop {
             let (res, actions) =
                 self.with_tx(now_us, |tx| self.tcp.send(sock, &data[total..], now_us, tx));
@@ -385,20 +491,28 @@ impl NetStack {
         shut_wr: bool,
         now_us: u64,
     ) -> Result<DeferredActions, Errno> {
+        let mut flush_actions = DeferredActions::new();
+        if shut_wr && let Some(h) = self.tcp.resolve_conn(sock) {
+            let _ = self.flush_guardrail_pending(sock, h, now_us, &mut flush_actions);
+        }
         let (r, tx_actions) = self.with_tx(now_us, |tx| {
             self.tcp.shutdown(sock, shut_rd, shut_wr, now_us, tx)
         });
         let mut actions = r?;
+        actions.extend(flush_actions);
         actions.extend(tx_actions);
         Ok(actions)
     }
 
     pub fn tcp_close(&self, sock: TcpSocketId, now_us: u64) -> Result<DeferredActions, Errno> {
+        let mut flush_actions = DeferredActions::new();
         if let Some(h) = self.tcp.resolve_conn(sock) {
+            let _ = self.flush_guardrail_pending(sock, h, now_us, &mut flush_actions);
             self.guardrail.lock().unwrap().remove_flow(h);
         }
         let (r, tx_actions) = self.with_tx(now_us, |tx| self.tcp.close(sock, now_us, tx));
         let mut actions = r?;
+        actions.extend(flush_actions);
         actions.extend(tx_actions);
         Ok(actions)
     }
@@ -882,6 +996,7 @@ impl NetStack {
             self.tcp.poll_all_timers(now_us, tx, &mut actions);
             actions
         });
+        self.prune_closed_guardrail_flows();
         actions.extend(tx_actions);
         if self.has_pending_loopback() {
             actions.extend(self.drain_loopback(now_us));
@@ -1253,6 +1368,9 @@ impl NetStack {
                     actions,
                     batch_mode,
                 );
+                if (seg.flags & TCP_RST) != 0 {
+                    self.prune_closed_guardrail_flows();
+                }
             }
             IP_PROTO_UDP => {
                 let Some(dgram) = parse_udp_from_ip(&ip_pkt, csum_mode) else {

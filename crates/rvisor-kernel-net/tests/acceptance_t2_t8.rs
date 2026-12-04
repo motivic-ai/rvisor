@@ -40,7 +40,8 @@ use rvisor_kernel_net::wire::nic::{
     ChecksumMode, NIC_FLAG_DEDICATED_INGRESS, NicFrameMeta, SlabTxSink,
 };
 use rvisor_kernel_net::wire::tcp::{
-    TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN, TcpOptions, TcpTxParams, build_ip_tcp_vec, parse_ip_tcp,
+    TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TcpOptions, TcpTxParams, build_ip_tcp_vec,
+    parse_ip_tcp,
 };
 use rvisor_kernel_net::wire::udp::{build_ip_udp_vec, parse_ip_udp};
 
@@ -1070,4 +1071,223 @@ fn t2_multicore_sharded_dataplane_stress_no_deadlocks() {
     assert_eq!(engine.total_live_connections(), 64);
     let _ = SandboxEpoch(1);
     let _ = SandboxNetworkIdentity::new_default(JobId::new(1, 1));
+}
+
+#[test]
+fn guardrail_buffers_pending_bytes_without_pre_verdict_wire_leak() {
+    let policy = DomainPolicy::allowlist_only(&["api.allowed.dev"]);
+    let mut net = TestNet::new_default();
+    net.stack.set_domain_policy(policy);
+    let (sock, _) = net.create_active_established_v4(443, 0x1000, TcpOptions::default());
+    // Drain handshake frames.
+    let _ = net.drain_all_tx();
+
+    let hello_bad = build_test_tls_client_hello("evil.exfil.test", 512);
+    let mut denied = false;
+    for chunk in hello_bad.chunks(1) {
+        match net.stack.tcp_send(sock, chunk, net.now_us) {
+            Ok((n, _)) => {
+                assert_eq!(n, 1);
+                // While verdict is Pending, ZERO payload frames may be transmitted!
+                let frames = net.drain_all_tx();
+                for f in &frames {
+                    let seg = parse_ip_tcp(&f.bytes, ChecksumMode::Software).unwrap();
+                    assert!(
+                        seg.payload.is_empty(),
+                        "pre-verdict TCP payload leaked onto wire while Pending!"
+                    );
+                }
+            }
+            Err(e) => {
+                assert_eq!(e, Errno::EACCES);
+                denied = true;
+                break;
+            }
+        }
+    }
+    assert!(denied, "disallowed split ClientHello must return EACCES");
+
+    // Even after EACCES/close, ZERO payload bytes of the denied request may appear on wire.
+    let after = net.drain_all_tx();
+    for f in &after {
+        let seg = parse_ip_tcp(&f.bytes, ChecksumMode::Software).unwrap();
+        assert!(
+            seg.payload.is_empty(),
+            "denied payload leaked onto wire during close!"
+        );
+    }
+    assert_eq!(
+        net.stack.guardrail().lock().unwrap().flow_count(),
+        0,
+        "denied flow must be removed from guardrail immediately"
+    );
+}
+
+#[test]
+fn guardrail_flushes_allowed_prefix_in_order_across_partial_writes_and_eagain() {
+    let policy = DomainPolicy::allowlist_only(&["api.allowed.dev"]);
+    let mut net = TestNet::new_default();
+    net.stack.set_domain_policy(policy);
+    let (sock, mut peer) = net.create_active_established_v4(443, 0x2000, TcpOptions::default());
+    let _ = net.drain_all_tx();
+
+    // Shrink SO_SNDBUF to 4096 bytes so flushing a buffered prefix + trailing data hits EAGAIN.
+    let sndbuf: i32 = 4096;
+    net.stack
+        .tcp_setsockopt(
+            sock,
+            rvisor_kernel_net::abi::SOL_SOCKET,
+            7, /* SO_SNDBUF */
+            &sndbuf.to_ne_bytes(),
+            net.now_us,
+        )
+        .unwrap();
+
+    // Build an allowed PQ ClientHello (~2600 bytes) plus 6000 bytes of follow-up application data.
+    let mut full_stream = build_test_tls_client_hello("api.allowed.dev", 2500);
+    let tail: Vec<u8> = (0..6000).map(|i| (i % 251) as u8).collect();
+    full_stream.extend_from_slice(&tail);
+
+    let mut received = Vec::new();
+    let collect_and_ack = |net: &mut TestNet,
+                           peer: &mut rvisor_kernel_net::stack::PeerConnState,
+                           rx: &mut Vec<u8>| {
+        let frames = net.drain_all_tx();
+        for f in frames {
+            let seg = parse_ip_tcp(&f.bytes, ChecksumMode::Software).unwrap();
+            if !seg.payload.is_empty() {
+                rx.extend_from_slice(seg.payload);
+                peer.peer_ack = seg.seq.wrapping_add(seg.payload.len() as u32);
+            }
+        }
+        if !rx.is_empty() {
+            let ack_pkt = build_ip_tcp_vec(
+                &TcpTxParams {
+                    src_ip: &peer.peer_ip,
+                    dst_ip: &peer.local_ip,
+                    src_port: peer.peer_port,
+                    dst_port: peer.local_port,
+                    seq: peer.peer_seq,
+                    ack: peer.peer_ack,
+                    flags: TCP_ACK,
+                    window: 65535,
+                    ttl: 64,
+                    ipv4_id: 100,
+                    dscp_ecn: 0,
+                    options: &TcpOptions::default(),
+                    csum: ChecksumMode::Software,
+                },
+                &[],
+            );
+            let meta = NicFrameMeta::new(0, 0, ack_pkt.len() as u32);
+            net.stack
+                .process_rx_batch(&[(meta, ack_pkt.as_slice())], net.now_us);
+        }
+    };
+
+    // Send in 1000-byte chunks, retrying on EAGAIN after peer ACKs free SO_SNDBUF.
+    let mut offset = 0usize;
+    let mut eagain_seen = false;
+    while offset < full_stream.len() {
+        let end = (offset + 1000).min(full_stream.len());
+        match net
+            .stack
+            .tcp_send(sock, &full_stream[offset..end], net.now_us)
+        {
+            Ok((n, _)) => {
+                assert!(n > 0);
+                offset += n;
+            }
+            Err(Errno::EAGAIN) => {
+                eagain_seen = true;
+                collect_and_ack(&mut net, &mut peer, &mut received);
+            }
+            Err(e) => panic!("unexpected tcp_send error: {e:?}"),
+        }
+    }
+    // Drain any remaining buffered bytes / in-flight segments.
+    for _ in 0..8 {
+        let _ = net.stack.tcp_send(sock, &[], net.now_us);
+        collect_and_ack(&mut net, &mut peer, &mut received);
+        if received.len() >= full_stream.len() {
+            break;
+        }
+    }
+
+    assert!(
+        eagain_seen,
+        "test should exercise EAGAIN/partial-write path under small SO_SNDBUF"
+    );
+    assert_eq!(
+        received, full_stream,
+        "reconstructed wire stream must match sent bytes exactly with zero duplication or loss"
+    );
+}
+
+#[test]
+fn guardrail_cleans_up_flows_on_deny_close_rst_and_failed_connect() {
+    let policy = DomainPolicy::allowlist_only(&["api.allowed.dev"]);
+    let mut net = TestNet::new_default();
+    net.stack.set_domain_policy(policy);
+
+    // 1. Flow cleaned up on tcp_close.
+    let (s1, _) = net.create_active_established_v4(443, 0x3000, TcpOptions::default());
+    net.stack
+        .tcp_send(s1, &[0x16, 0x03, 0x01], net.now_us)
+        .unwrap();
+    assert_eq!(net.stack.guardrail().lock().unwrap().flow_count(), 1);
+    net.stack.tcp_close(s1, net.now_us).unwrap();
+    let _ = net.drain_all_tx();
+    assert_eq!(net.stack.guardrail().lock().unwrap().flow_count(), 0);
+
+    // 2. Flow cleaned up on peer TCP_RST.
+    let (s2, peer2) = net.create_active_established_v4(443, 0x4000, TcpOptions::default());
+    net.stack
+        .tcp_send(s2, &[0x16, 0x03, 0x01], net.now_us)
+        .unwrap();
+    assert_eq!(net.stack.guardrail().lock().unwrap().flow_count(), 1);
+    let rst_pkt = build_ip_tcp_vec(
+        &TcpTxParams {
+            src_ip: &peer2.peer_ip,
+            dst_ip: &peer2.local_ip,
+            src_port: peer2.peer_port,
+            dst_port: peer2.local_port,
+            seq: peer2.peer_seq,
+            ack: peer2.peer_ack,
+            flags: TCP_RST | TCP_ACK,
+            window: 0,
+            ttl: 64,
+            ipv4_id: 200,
+            dscp_ecn: 0,
+            options: &TcpOptions::default(),
+            csum: ChecksumMode::Software,
+        },
+        &[],
+    );
+    let meta = NicFrameMeta::new(0, 0, rst_pkt.len() as u32);
+    net.stack
+        .process_rx_batch(&[(meta, rst_pkt.as_slice())], net.now_us);
+    assert_eq!(
+        net.stack.guardrail().lock().unwrap().flow_count(),
+        0,
+        "peer RST must prune flow from guardrail"
+    );
+
+    // 3. Flow cleaned up on tcp_disconnect_failed_connect.
+    let s3 = net.stack.tcp_socket(AF_INET).unwrap();
+    let remote = SocketAddr::new(TEST_PEER_IPV4, 443);
+    let (h3, _) = net.stack.tcp_connect(s3, remote, net.now_us).unwrap();
+    // Simulate a flow entry registered for h3, then disconnect failed connect.
+    net.stack
+        .guardrail()
+        .lock()
+        .unwrap()
+        .inspect_outbound_bytes(h3, &[0x16, 0x03]);
+    assert_eq!(net.stack.guardrail().lock().unwrap().flow_count(), 1);
+    assert_eq!(net.stack.tcp_disconnect_failed_connect(s3), Some(h3));
+    assert_eq!(
+        net.stack.guardrail().lock().unwrap().flow_count(),
+        0,
+        "disconnect_failed_connect must remove flow from guardrail"
+    );
 }

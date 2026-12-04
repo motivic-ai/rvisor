@@ -514,6 +514,9 @@ pub struct Ipv4Reassembler {
     timeout_us: u64,
 }
 
+/// Default maximum number of buffered fragments per in-flight IPv4 reassembly context.
+pub const MAX_FRAGS_PER_PACKET: usize = 64;
+
 impl Default for Ipv4Reassembler {
     fn default() -> Self {
         Self::new(
@@ -590,13 +593,22 @@ impl Ipv4Reassembler {
         }
         let frag_off = parsed.frag_offset_bytes as usize;
         let frag_end = frag_off.checked_add(parsed.payload.len())?;
-        if frag_end > 65_535 {
+        // An IPv4 packet's total length (header + payload) cannot exceed 65,535 bytes (RFC 791).
+        let min_hdr_len = if frag_off == 0 {
+            parsed.header_len
+        } else {
+            IPV4_HDR_LEN
+        };
+        if min_hdr_len.checked_add(frag_end)? > 65_535 {
             return None;
         }
 
+        let initial_hdr_bytes = if frag_off == 0 { parsed.header_len } else { 0 };
+        let initial_needed = parsed.payload.len().checked_add(initial_hdr_bytes)?;
+
         // Sweep stale entries if nearing limits.
         if self.contexts.len() >= self.max_contexts
-            || self.total_buffered_bytes + parsed.payload.len() > self.max_bytes
+            || self.total_buffered_bytes + initial_needed > self.max_bytes
         {
             self.expire(now_us);
         }
@@ -610,7 +622,7 @@ impl Ipv4Reassembler {
 
         if !self.contexts.contains_key(&key) {
             if self.contexts.len() >= self.max_contexts
-                || self.total_buffered_bytes + parsed.payload.len() > self.max_bytes
+                || self.total_buffered_bytes + initial_needed > self.max_bytes
             {
                 return None;
             }
@@ -629,11 +641,19 @@ impl Ipv4Reassembler {
         let mut complete_len = None;
         {
             let ctx = self.contexts.get_mut(&key)?;
-            if frag_off == 0 && ctx.first_hdr.is_empty() {
-                ctx.first_hdr = frame[..parsed.header_len].to_vec();
+            // Enforce hdr_len + payload_end <= 65,535 against both the existing first header
+            // and any already-buffered tail offset when fragment 0 arrives with IP options.
+            if !ctx.first_hdr.is_empty() && ctx.first_hdr.len().checked_add(frag_end)? > 65_535 {
+                return None;
             }
-            if !parsed.more_fragments {
-                ctx.total_payload_len = Some(frag_end);
+            if frag_off == 0 && ctx.first_hdr.is_empty() {
+                let existing_max_end = ctx
+                    .total_payload_len
+                    .or_else(|| ctx.chunks.last().map(|(o, d)| o + d.len()))
+                    .unwrap_or(0);
+                if parsed.header_len.checked_add(existing_max_end)? > 65_535 {
+                    return None;
+                }
             }
 
             // Reject overlapping fragments (RFC 5722 / strict Linux anti-evasion) or ignore exact dup.
@@ -649,13 +669,31 @@ impl Ipv4Reassembler {
                 }
             }
 
-            if self.total_buffered_bytes + parsed.payload.len() > self.max_bytes {
+            if ctx.chunks.len() >= MAX_FRAGS_PER_PACKET {
                 return None;
             }
+
+            let hdr_bytes = if frag_off == 0 && ctx.first_hdr.is_empty() {
+                parsed.header_len
+            } else {
+                0
+            };
+            let needed_bytes = parsed.payload.len() + hdr_bytes;
+            if self.total_buffered_bytes + needed_bytes > self.max_bytes {
+                return None;
+            }
+
+            if hdr_bytes > 0 {
+                ctx.first_hdr = frame[..parsed.header_len].to_vec();
+            }
+            if !parsed.more_fragments {
+                ctx.total_payload_len = Some(frag_end);
+            }
+
             let pos = ctx.chunks.partition_point(|(off, _)| *off < frag_off);
             ctx.chunks.insert(pos, (frag_off, parsed.payload.to_vec()));
-            ctx.buffered_bytes += parsed.payload.len();
-            self.total_buffered_bytes += parsed.payload.len();
+            ctx.buffered_bytes += needed_bytes;
+            self.total_buffered_bytes += needed_bytes;
 
             if let Some(total) = ctx.total_payload_len
                 && !ctx.first_hdr.is_empty()
@@ -680,14 +718,14 @@ impl Ipv4Reassembler {
         self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(ctx.buffered_bytes);
 
         let hdr_len = ctx.first_hdr.len();
-        let total_ip_len = hdr_len + total;
+        let total_ip_len = hdr_len.checked_add(total)?;
+        let len_u16 = u16::try_from(total_ip_len).ok()?;
         let mut out = Vec::with_capacity(total_ip_len);
         out.extend_from_slice(&ctx.first_hdr);
         for (_, chunk) in ctx.chunks {
             out.extend_from_slice(&chunk);
         }
         // Clear MF & fragment offset, update total length & recompute IPv4 header checksum.
-        let len_u16 = u16::try_from(total_ip_len).unwrap_or(0);
         out[2..4].copy_from_slice(&len_u16.to_be_bytes());
         out[6] &= 0x40; // preserve DF if set, clear MF + offset
         out[7] = 0;
@@ -769,5 +807,69 @@ mod tests {
         assert!(reasm.insert(&f2, &p2, 10_000).is_none());
         assert_eq!(reasm.expire(10_000 + DEFAULT_FRAG_TIMEOUT_US), 1);
         assert_eq!(reasm.active_contexts(), 0);
+        assert_eq!(reasm.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn ipv4_fragment_rejects_hdr_plus_payload_over_65535_and_caps_frag_count() {
+        let mut reasm = Ipv4Reassembler::default();
+        let src = IpAddrBytes::v4(10, 0, 0, 1);
+        let dst = IpAddrBytes::v4(10, 0, 0, 2);
+
+        // Build a final fragment whose frag_end = 65_520 (<= 65_535) so hdr_len (20) + frag_end = 65_540 > 65_535.
+        let frag_off_units: u16 = 8189; // 8189 * 8 = 65_512
+        let payload_len = 8usize; // frag_end = 65_520 -> 20 + 65_520 = 65_540 > 65_535
+        let mut oversize = vec![0u8; 20 + payload_len];
+        write_ipv4_header(
+            &mut oversize,
+            &src,
+            &dst,
+            IP_PROTO_UDP,
+            20 + payload_len,
+            99,
+            false,
+            64,
+            0,
+            ChecksumMode::Software,
+        );
+        oversize[6..8].copy_from_slice(&frag_off_units.to_be_bytes());
+        oversize[10..12].copy_from_slice(&[0, 0]);
+        let c = ipv4_header_checksum(&oversize[..20]);
+        oversize[10..12].copy_from_slice(&c.to_be_bytes());
+        let p_over = parse_ip_packet(&oversize, ChecksumMode::Software).unwrap();
+        assert!(reasm.insert(&oversize, &p_over, 1000).is_none());
+        assert_eq!(
+            reasm.active_contexts(),
+            0,
+            "oversized hdr_len + frag_end > 65535 fragment must be rejected before creating context"
+        );
+
+        // Cap fragment count per packet at MAX_FRAGS_PER_PACKET and account for first_hdr.len().
+        let mut reasm2 = Ipv4Reassembler::default();
+        for i in 0..(MAX_FRAGS_PER_PACKET + 10) {
+            let mut frag = vec![0u8; 20 + 8];
+            write_ipv4_header(
+                &mut frag,
+                &src,
+                &dst,
+                IP_PROTO_UDP,
+                28,
+                77,
+                false,
+                64,
+                0,
+                ChecksumMode::Software,
+            );
+            let flags_off = IPV4_FLAG_MF | (i as u16);
+            frag[6..8].copy_from_slice(&flags_off.to_be_bytes());
+            frag[10..12].copy_from_slice(&[0, 0]);
+            let cs = ipv4_header_checksum(&frag[..20]);
+            frag[10..12].copy_from_slice(&cs.to_be_bytes());
+            let parsed = parse_ip_packet(&frag, ChecksumMode::Software).unwrap();
+            assert!(reasm2.insert(&frag, &parsed, 1000).is_none());
+        }
+        assert_eq!(reasm2.active_contexts(), 1);
+        // Buffered bytes must equal 20 (first_hdr) + MAX_FRAGS_PER_PACKET * 8 (payloads).
+        assert_eq!(reasm2.buffered_bytes(), 20 + MAX_FRAGS_PER_PACKET * 8);
     }
 }
