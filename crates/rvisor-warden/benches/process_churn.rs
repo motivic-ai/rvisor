@@ -45,7 +45,6 @@ mod linux {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -143,26 +142,19 @@ mod linux {
     // Isolation helpers: unique TempDir & RAII ChildGuard
     // -----------------------------------------------------------------------
 
-    struct TempDir(PathBuf);
+    struct TempDir(tempfile::TempDir);
 
     impl TempDir {
         fn new(prefix: &str) -> Result<Self, String> {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-            fs::create_dir(&dir)
-                .map_err(|e| format!("failed to create temp dir {}: {e}", dir.display()))?;
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .map_err(|e| format!("failed to create temp dir: {e}"))?;
             Ok(Self(dir))
         }
 
         fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path()
         }
     }
 

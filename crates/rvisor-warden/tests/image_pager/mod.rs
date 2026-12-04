@@ -9,7 +9,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,33 +23,25 @@ use rvisor_worker_pager::{
 
 pub const BUCKET: &str = "images";
 
-pub struct TempDir(pub PathBuf);
+pub struct TempDir(pub PathBuf, tempfile::TempDir);
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-img-pager-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("rvisor-img-pager-{label}-"))
+            .tempdir()
+            .expect("create temp dir");
+        let path = dir.path().to_path_buf();
+        Self(path, dir)
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        self.1.path()
     }
 
     /// The effective uid of this process (the owner of a file it just created).
     pub fn uid(&self) -> u32 {
         fs::metadata(&self.0).expect("stat temp dir").uid()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

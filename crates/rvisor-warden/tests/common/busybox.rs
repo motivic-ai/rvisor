@@ -1,6 +1,5 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The busybox fixture, or `None` (test skipped) when it has not been built.
 /// Under CI (`CI` set) a missing fixture fails instead.
@@ -31,17 +30,16 @@ pub fn busybox() -> Option<Vec<u8>> {
 }
 
 /// Host directory with `/bin/busybox` and `/bin/<applet> -> busybox` symlinks.
-pub struct RootDir(pub PathBuf);
+pub struct RootDir(pub PathBuf, #[allow(dead_code)] tempfile::TempDir);
 
 impl RootDir {
     pub fn with_busybox(elf: &[u8], applets: &[&str]) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-m2-busybox-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let bin = dir.join("bin");
+        let dir = tempfile::Builder::new()
+            .prefix("rvisor-m2-busybox-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().to_path_buf();
+        let bin = path.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("busybox"), elf).unwrap();
         std::fs::set_permissions(bin.join("busybox"), std::fs::Permissions::from_mode(0o755))
@@ -49,12 +47,6 @@ impl RootDir {
         for applet in applets {
             std::os::unix::fs::symlink("busybox", bin.join(applet)).unwrap();
         }
-        Self(dir)
-    }
-}
-
-impl Drop for RootDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Self(path, dir)
     }
 }

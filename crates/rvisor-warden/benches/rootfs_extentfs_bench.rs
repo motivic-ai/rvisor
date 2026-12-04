@@ -8,9 +8,8 @@
 
 use std::fs;
 use std::os::unix::fs::{FileExt, PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rvisor_blob::{BlobStore, LocalDirStore};
@@ -28,22 +27,20 @@ use rvisor_warden::runtime::ensure_host_initialized;
 const BIG_LEN: usize = 16 * 1024 * 1024;
 const GREETING: &[u8] = b"hello from an RVIM rootfs\n";
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-rootfs-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-rootfs-{label}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -58,7 +55,7 @@ fn ingest_tree(
     extra: &[(&str, &[u8])],
     working_dir: &str,
 ) -> (Arc<dyn BlobStore>, RvimExtentImageSource) {
-    let root = tmp.0.join("rootfs");
+    let root = tmp.path().join("rootfs");
     for dir in ["etc", "bin", "data", "proc", "dev", "tmp"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
@@ -75,7 +72,8 @@ fn ingest_tree(
         fs::write(root.join(path), bytes).unwrap();
         fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let config = ImageConfig {
         working_dir: working_dir.into(),
         ..ImageConfig::default()
@@ -159,7 +157,7 @@ fn bench_rootfs_pread_cold_warm_vs_host() {
     let tmp = TempDir::new("bench");
     let (_store, source) = ingest_tree(&tmp, &[], "");
     let source = Arc::new(source);
-    let host_file = fs::File::open(tmp.0.join("rootfs/data/big")).unwrap();
+    let host_file = fs::File::open(tmp.path().join("rootfs/data/big")).unwrap();
 
     let ino = source.reader().resolve_path("/data/big").unwrap().unwrap();
     let extents = source.file_extents(u64::from(ino.0)).unwrap();
@@ -387,7 +385,7 @@ mod live {
 
     pub fn bench_guest_image_read_path() {
         let tmp = TempDir::new("readbench");
-        let bin = build_fixture(&tmp.0, "read_bench");
+        let bin = build_fixture(tmp.path(), "read_bench");
         let elf = fs::read(&bin).unwrap();
         let payload = pattern(PAYLOAD_LEN);
         let (store, source) = ingest_tree(
@@ -396,7 +394,7 @@ mod live {
             "",
         );
         let image = source.reader().image_id();
-        let host_file = tmp.0.join("rootfs/data/payload");
+        let host_file = tmp.path().join("rootfs/data/payload");
         let scratch = TempDir::new("readbench-scratch");
         let runsc = runsc();
         match &runsc {
@@ -415,14 +413,17 @@ mod live {
             for (col, name) in columns.iter().enumerate() {
                 let args = [
                     host_file.as_os_str(),
-                    scratch.0.as_os_str(),
+                    scratch.path().as_os_str(),
                     RAND_OPS.as_ref(),
                 ];
                 let kv = match (*name, &runsc) {
                     ("native", _) => host_read_bench(Command::new(&bin).args(args), name),
                     ("runsc", Some((runsc, _))) => host_read_bench(
                         Command::new(runsc)
-                            .arg(format!("--root={}", scratch.0.join("runsc-root").display()))
+                            .arg(format!(
+                                "--root={}",
+                                scratch.path().join("runsc-root").display()
+                            ))
                             .args(["--platform=systrap", "--rootless", "--ignore-cgroups"])
                             .args(["--network=none", "--overlay2=none", "do", "-quiet"])
                             .arg("-force-overlay=false")
@@ -439,7 +440,7 @@ mod live {
                         Command::new(&warden)
                             .args(["--platform", "systrap", "--image", &hex(&image)])
                             .arg("--blob-dir")
-                            .arg(tmp.0.join("blobs"))
+                            .arg(tmp.path().join("blobs"))
                             .args(["--", "/bin/read-bench", "/data/payload", "/tmp", RAND_OPS]),
                         name,
                     ),

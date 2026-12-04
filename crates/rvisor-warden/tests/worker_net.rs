@@ -40,21 +40,20 @@ const NO_MESH: [u64; 4] = [0; 4];
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -547,7 +546,7 @@ fn guest_elf() -> &'static [u8] {
     static ELF: OnceLock<Vec<u8>> = OnceLock::new();
     ELF.get_or_init(|| {
         let tmp = TempDir::new("rvisor-worker-net-guest-build");
-        let (src, bin) = (tmp.0.join("guest.rs"), tmp.0.join("guest"));
+        let (src, bin) = (tmp.path().join("guest.rs"), tmp.path().join("guest"));
         fs::write(&src, format!("{GUEST_SRC}{ALSO_IN_GUEST}\n")).expect("write guest source");
         let child = Command::new("rustc")
             .args(["--edition=2024", "--target", "x86_64-unknown-linux-musl"])
@@ -606,12 +605,13 @@ fn put_spec_with_options(
 
 fn put_image_spec(blob_dir: &Path, argv: &[&str]) -> BlobId {
     let root = TempDir::new("rvisor-worker-net-image");
-    let exe = root.0.join("net-guest");
+    let exe = root.path().join("net-guest");
     fs::write(&exe, guest_elf()).unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
     let store = LocalDirStore::open(blob_dir).unwrap();
     let image =
-        rvisor_image::ingest_dir(&store, &root.0, Default::default(), &Default::default()).unwrap();
+        rvisor_image::ingest_dir(&store, root.path(), Default::default(), &Default::default())
+            .unwrap();
     put_guest_spec(&store, image.image_id, "/net-guest", argv)
 }
 
@@ -934,13 +934,13 @@ impl Worker {
         tunnel_key: [u8; 32],
     ) -> Self {
         let tmp = TempDir::new(label);
-        let journal_dir = tmp.0.join("journal");
+        let journal_dir = tmp.path().join("journal");
         fs::create_dir_all(&journal_dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let cfg = WorkerConfig {
             control_plane: listener.local_addr().unwrap().to_string(),
             listen: "127.0.0.1:0".into(),
-            blob_dir: tmp.0.join("blobs"),
+            blob_dir: tmp.path().join("blobs"),
             journal_dir,
             warden_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_rvisor-warden"))),
             identity: Some(label.into()),
@@ -997,12 +997,12 @@ impl Worker {
     }
 
     fn blob_dir(&self) -> PathBuf {
-        self.tmp.0.join("blobs")
+        self.tmp.path().join("blobs")
     }
 
     /// `.nic` files of sandboxes (`s-*`); idle pooled wardens (`p-*`) keep theirs.
     fn leftover_nic_sockets(&self) -> Vec<PathBuf> {
-        fs::read_dir(self.tmp.0.join("journal"))
+        fs::read_dir(self.tmp.path().join("journal"))
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|x| x == "nic"))
@@ -1694,9 +1694,9 @@ fn nic_impostor_helper() {
 fn the_warden_takes_a_nic_only_from_its_parent() {
     let _serial = serial();
     let tmp = TempDir::new("rvisor-worker-net-impostor");
-    let blob_dir = tmp.0.join("blobs");
+    let blob_dir = tmp.path().join("blobs");
     let spec = put_spec(&blob_dir, &["serve", PORT]);
-    let (control, nic) = (tmp.0.join("w.sock"), tmp.0.join("w.nic"));
+    let (control, nic) = (tmp.path().join("w.sock"), tmp.path().join("w.nic"));
     let mut warden = ChildGuard(Some(
         Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
             .arg("--control-socket")
@@ -1704,7 +1704,7 @@ fn the_warden_takes_a_nic_only_from_its_parent() {
             .arg("--blob-dir")
             .arg(&blob_dir)
             .arg("--exit-journal")
-            .arg(tmp.0.join("w.exit"))
+            .arg(tmp.path().join("w.exit"))
             .arg("--nic-socket")
             .arg(&nic)
             .stdin(Stdio::null())
@@ -2126,7 +2126,7 @@ fn two_workers_real_wardens_resolve_cold_alias_and_talk_tcp_across_tunnel() {
     const TUNNEL_KEY: [u8; 32] = [0x42; 32];
 
     let key_dir = TempDir::new("rvisor-worker-net-two-worker-key");
-    let key_file = key_dir.0.join("api.key");
+    let key_file = key_dir.path().join("api.key");
     fs::write(&key_file, format!("{TOKEN}\n")).expect("write API key file");
 
     let api = InternalApiServer::start(TOKEN);
@@ -2229,7 +2229,7 @@ fn two_workers_real_wardens_isolate_unshared_mesh_and_other_tenant_across_tunnel
     const TUNNEL_KEY: [u8; 32] = [0x43; 32];
 
     let key_dir = TempDir::new("rvisor-worker-net-two-worker-iso-key");
-    let key_file = key_dir.0.join("api.key");
+    let key_file = key_dir.path().join("api.key");
     fs::write(&key_file, format!("{TOKEN}\n")).expect("write API key file");
 
     let api = InternalApiServer::start(TOKEN);

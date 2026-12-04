@@ -16,7 +16,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -36,24 +35,20 @@ const HOST_ARCH: HostArch = if cfg!(target_arch = "x86_64") {
 
 const GUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).expect("create tempdir");
-        Self(p)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create tempdir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -137,7 +132,7 @@ fn cat_file_elf() -> &'static [u8] {
             return fs::read(&prebuilt).expect("read prebuilt cat-file");
         }
         let tmp = TempDir::new("rvisor-build-cat-file");
-        let out = tmp.0.join("cat-file");
+        let out = tmp.path().join("cat-file");
         let status = Command::new("rustc")
             .args([
                 "--edition=2024",
@@ -238,8 +233,8 @@ fn maps_guest_elf() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
         let tmp = TempDir::new("rvisor-build-maps-guest");
-        let src = tmp.0.join("maps_guest.rs");
-        let out = tmp.0.join("maps_guest");
+        let src = tmp.path().join("maps_guest.rs");
+        let out = tmp.path().join("maps_guest");
         fs::write(&src, MAPS_GUEST_SRC).expect("write maps_guest.rs");
         let status = Command::new("rustc")
             .args([
@@ -274,14 +269,14 @@ fn write_exec(dir: &Path, rel: &str, bytes: &[u8]) {
 fn e2e_proc_self_maps_reports_exe_and_stack() {
     let console = ConsoleGuard::install();
     let root = TempDir::new("rvisor-maps-rootfs");
-    write_exec(&root.0, "bin/cat-file", cat_file_elf());
+    write_exec(root.path(), "bin/cat-file", cat_file_elf());
 
     let boot = resolve_rootfs_elf(
         Path::new("/bin/cat-file"),
         &[OsString::from("/proc/self/maps")],
     );
     let fs_cfg = SandboxFsConfig {
-        root: RootSource::HostDir(root.0.clone()),
+        root: RootSource::HostDir(root.path().to_path_buf()),
         ..SandboxFsConfig::default()
     };
     let mut sandbox = RunningSandbox::launch_with_fs(PlatformBackend::Auto, boot, fs_cfg)
@@ -339,13 +334,13 @@ fn e2e_proc_self_maps_reports_exe_and_stack() {
 fn e2e_proc_self_maps_survives_execve_and_snapshot_restore() {
     let console = ConsoleGuard::install();
     let root = TempDir::new("rvisor-maps-exec-rootfs");
-    write_exec(&root.0, "bin/cat-file", cat_file_elf());
-    write_exec(&root.0, "bin/maps-guest", maps_guest_elf());
+    write_exec(root.path(), "bin/cat-file", cat_file_elf());
+    write_exec(root.path(), "bin/maps-guest", maps_guest_elf());
 
     // 1. execve replaces the executable's mappings with the new image's path.
     let exec_boot = resolve_rootfs_elf(Path::new("/bin/maps-guest"), &[OsString::from("exec")]);
     let exec_fs = SandboxFsConfig {
-        root: RootSource::HostDir(root.0.clone()),
+        root: RootSource::HostDir(root.path().to_path_buf()),
         ..SandboxFsConfig::default()
     };
     let mut sandbox = RunningSandbox::launch_with_fs(PlatformBackend::Auto, exec_boot, exec_fs)
@@ -377,7 +372,7 @@ fn e2e_proc_self_maps_survives_execve_and_snapshot_restore() {
     console.clear();
     let tmp = TempDir::new("rvisor-maps-snap-blobs");
     let store: Arc<dyn BlobStore> =
-        Arc::new(LocalDirStore::open(tmp.0.join("blobs")).expect("open LocalDirStore"));
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("open LocalDirStore"));
     let snap_boot = ResolvedColdBoot {
         rootfs: None,
         elf_bytes: maps_guest_elf().to_vec(),

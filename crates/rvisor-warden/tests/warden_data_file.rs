@@ -12,7 +12,6 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,21 +27,20 @@ const COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -163,9 +161,9 @@ fn warden_binary_serves_rvisor_data_file_when_data_socket_is_configured() {
     }
 
     let tmp = TempDir::new("rvisor-warden-data-file");
-    let guest = compile_guest(&tmp.0).expect("compile data_guest");
+    let guest = compile_guest(tmp.path()).expect("compile data_guest");
 
-    let sock = tmp.0.join("data.sock");
+    let sock = tmp.path().join("data.sock");
     let server = DataServer::bind(
         ListenEndpoint::Unix(sock.clone()),
         Arc::new(DataService::in_memory()),
@@ -233,7 +231,7 @@ fn warden_binary_omits_rvisor_data_file_without_data_socket() {
     }
 
     let tmp = TempDir::new("rvisor-warden-no-data");
-    let guest = compile_guest(&tmp.0).expect("compile data_guest");
+    let guest = compile_guest(tmp.path()).expect("compile data_guest");
 
     let (status, stdout, stderr) = run_bounded(
         Command::new(WARDEN_BIN)

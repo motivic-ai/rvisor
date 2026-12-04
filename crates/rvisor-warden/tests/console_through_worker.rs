@@ -9,9 +9,8 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,22 +32,21 @@ const LEASE: LeaseTerm = LeaseTerm(1);
 const LEADER: LeaderTerm = LeaderTerm(1);
 const EPOCH: PlacementEpoch = PlacementEpoch(1);
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(dir.join("blobs")).unwrap();
-        fs::create_dir_all(dir.join("journal")).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{prefix}-"))
+            .tempdir()
+            .expect("create temp dir");
+        fs::create_dir_all(dir.path().join("blobs")).unwrap();
+        fs::create_dir_all(dir.path().join("journal")).unwrap();
         Self(dir)
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -146,8 +144,8 @@ fn frame(s: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
 #[test]
 fn guest_stdio_reaches_an_attached_client_through_the_worker() {
     let tmp = TempDir::new("rvisor-console-real-warden");
-    let store = LocalDirStore::open(tmp.0.join("blobs")).unwrap();
-    let (image, _) = store.put_data(&probe_elf(&tmp.0)).unwrap();
+    let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
+    let (image, _) = store.put_data(&probe_elf(tmp.path())).unwrap();
     let (spec, _) = store
         .put_cold_boot_spec(&ColdBootSpec {
             image,
@@ -158,7 +156,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
         })
         .unwrap();
 
-    let launcher = tmp.0.join("warden-systrap.sh");
+    let launcher = tmp.path().join("warden-systrap.sh");
     fs::write(
         &launcher,
         format!(
@@ -170,12 +168,12 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
 
     let cp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr_file = tmp.0.join("worker.addr");
+    let addr_file = tmp.path().join("worker.addr");
     let cfg = WorkerConfig {
         control_plane: cp_listener.local_addr().unwrap().to_string(),
         listen: "127.0.0.1:0".into(),
-        blob_dir: tmp.0.join("blobs"),
-        journal_dir: tmp.0.join("journal"),
+        blob_dir: tmp.path().join("blobs"),
+        journal_dir: tmp.path().join("journal"),
         warden_bin: Some(launcher),
         identity: Some("console-worker".into()),
         reclaimable: false,

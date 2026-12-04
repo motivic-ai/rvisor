@@ -40,9 +40,8 @@ mod linux_e2e {
     use std::fs;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -63,21 +62,20 @@ mod linux_e2e {
     };
     use rvisor_warden_control::{ExitJournal, WardenJobDir};
 
-    struct TempDir(PathBuf);
+    struct TempDir(tempfile::TempDir);
 
     impl TempDir {
         fn new(prefix: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-            fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
+            Self(
+                tempfile::Builder::new()
+                    .prefix(&format!("{prefix}-"))
+                    .tempdir()
+                    .expect("create temp dir"),
+            )
         }
-    }
 
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+        fn path(&self) -> &Path {
+            self.0.path()
         }
     }
 
@@ -336,11 +334,11 @@ mod linux_e2e {
     #[test]
     fn e2e_job_dir_reattach_survives_worker_disconnect_renews_lease_and_terminates() {
         let tmp = TempDir::new("rvisor-warden-e2e-reattach");
-        let blob_dir = tmp.0.join("blobs");
+        let blob_dir = tmp.path().join("blobs");
         fs::create_dir_all(&blob_dir).unwrap();
 
         let job_id = JobId::new(0x0007, 0x0000_0000_0000_0042);
-        let layout = WardenJobDir::for_job(&tmp.0, job_id);
+        let layout = WardenJobDir::for_job(tmp.path(), job_id);
         // Intentionally do NOT pre-create `layout.job_dir()` so we verify `--job-dir` creates it.
         assert!(!layout.job_dir().exists());
 
@@ -477,11 +475,11 @@ mod linux_e2e {
     #[test]
     fn e2e_guest_exit_while_worker_disconnected_writes_atomic_exit_journal() {
         let tmp = TempDir::new("rvisor-warden-e2e-disconnected-exit");
-        let blob_dir = tmp.0.join("blobs");
+        let blob_dir = tmp.path().join("blobs");
         fs::create_dir_all(&blob_dir).unwrap();
 
         let job_id = JobId::new(0x0009, 0x0000_0000_0000_0105);
-        let layout = WardenJobDir::for_job(&tmp.0, job_id);
+        let layout = WardenJobDir::for_job(tmp.path(), job_id);
 
         // Guest sleeps 200ms then exits cleanly with code 42.
         let spec_blob = ingest_guest_spec(&blob_dir, &build_delayed_exit_elf(200_000_000, 42));

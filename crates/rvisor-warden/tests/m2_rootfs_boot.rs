@@ -14,9 +14,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,22 +39,26 @@ use rvisor_warden_snapshot::CaptureOptions;
 
 const GUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::set_permissions(self.0.join("ro"), fs::Permissions::from_mode(0o755));
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::set_permissions(self.0.path().join("ro"), fs::Permissions::from_mode(0o755));
     }
 }
 
@@ -105,7 +108,7 @@ fn probe_elf() -> &'static [u8] {
     static ELF: OnceLock<Vec<u8>> = OnceLock::new();
     ELF.get_or_init(|| {
         let tmp = TempDir::new("rvisor-rootfs-probe-build");
-        let out = tmp.0.join("rootfs_probe");
+        let out = tmp.path().join("rootfs_probe");
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guests/rootfs_probe.rs");
         let child = Command::new("rustc")
             .args(["--edition=2024", "--target", target_triple()])
@@ -258,8 +261,8 @@ fn run_in_process(root: RootSource, args: &[&str], job: JobId) -> String {
 #[test]
 fn rootfs_cli_boot_reads_root_tmp_proc_sys_cgroup_run_rvisor_and_stdio() {
     let tmp = TempDir::new("rvisor-m2-rootfs-cli");
-    make_rootfs(&tmp.0);
-    let root = tmp.0.to_str().unwrap();
+    make_rootfs(tmp.path());
+    let root = tmp.path().to_str().unwrap();
     let (status, out, err) = run_warden(
         warden(&["--rootfs", root, "--run", "/bin/probe", "--", "stdin"]),
         b"piped-stdin\n",
@@ -280,17 +283,26 @@ fn rootfs_cli_boot_reads_root_tmp_proc_sys_cgroup_run_rvisor_and_stdio() {
 #[test]
 fn rootfs_in_process_boot_exits_zero_with_zero_live_frames() {
     let tmp = TempDir::new("rvisor-m2-rootfs-inproc");
-    make_rootfs(&tmp.0);
-    let out = run_in_process(RootSource::HostDir(tmp.0.clone()), &[], JobId::new(7, 42));
+    make_rootfs(tmp.path());
+    let out = run_in_process(
+        RootSource::HostDir(tmp.path().to_path_buf()),
+        &[],
+        JobId::new(7, 42),
+    );
     assert_probe_output(&out, "hello-rootfs", "job-003g00000000001a");
 }
 
 #[test]
 fn rootfs_missing_executable_fails_cleanly() {
     let tmp = TempDir::new("rvisor-m2-rootfs-missing");
-    make_rootfs(&tmp.0);
+    make_rootfs(tmp.path());
     let (status, out, err) = run_warden(
-        warden(&["--rootfs", tmp.0.to_str().unwrap(), "--run", "/bin/absent"]),
+        warden(&[
+            "--rootfs",
+            tmp.path().to_str().unwrap(),
+            "--run",
+            "/bin/absent",
+        ]),
         b"",
     );
     assert_eq!(status.code(), Some(125), "stdout:\n{out}\nstderr:\n{err}");
@@ -414,7 +426,7 @@ fn extentfs_image_root_boots_probe_and_copies_up_writes() {
 #[test]
 fn direct_run_platform_flag_selects_backend_and_rejects_unknown() {
     let tmp = TempDir::new("rvisor-m2-platform-run");
-    let elf = tmp.0.join("probe");
+    let elf = tmp.path().join("probe");
     fs::write(&elf, probe_elf()).unwrap();
     fs::set_permissions(&elf, fs::Permissions::from_mode(0o755)).unwrap();
     let elf = elf.to_str().unwrap();
@@ -460,8 +472,8 @@ struct ControlWarden {
 impl ControlWarden {
     fn start(prefix: &str, probe_args: &[&str], job_id: JobId) -> Self {
         let tmp = TempDir::new(prefix);
-        let sock = tmp.0.join("w.sock");
-        let blobs = tmp.0.join("blobs");
+        let sock = tmp.path().join("w.sock");
+        let blobs = tmp.path().join("blobs");
         let store = LocalDirStore::open(&blobs).unwrap();
         let (image, _) = store.put_data(probe_elf()).unwrap();
         let mut argv = vec!["/bin/probe".to_owned()];
@@ -482,7 +494,7 @@ impl ControlWarden {
             .arg("--blob-dir")
             .arg(&blobs)
             .arg("--exit-journal")
-            .arg(tmp.0.join("exit.journal"))
+            .arg(tmp.path().join("exit.journal"))
             .env("RVISOR_PLATFORM", "bogus")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -623,10 +635,10 @@ fn control_socket_snapshot_is_refused_after_the_guest_changes_tmp() {
 #[test]
 fn stdin_read_blocks_until_sigterm_interrupts_it() {
     let tmp = TempDir::new("rvisor-m2-stdin-sigterm");
-    make_rootfs(&tmp.0);
+    make_rootfs(tmp.path());
     let mut cmd = warden(&[
         "--rootfs",
-        tmp.0.to_str().unwrap(),
+        tmp.path().to_str().unwrap(),
         "--run",
         "/bin/probe",
         "--",
@@ -689,7 +701,8 @@ fn snapshot_held_probe(root: Option<&Path>, args: &[&str]) -> Result<(), String>
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let options = CaptureOptions::durable_full(JobId::new(1, 1), native_arch());
     // The worker's Snapshot goes through this handle, not `RunningSandbox::snapshot_live`.
     let detached = sandbox
@@ -742,8 +755,8 @@ fn live_snapshot_is_refused_for_a_populated_root() {
     // Step 4C: `HostDir` populates a `TmpFs` root, and the ELF loader pages
     // `/bin/probe` out of `TmpFs`; mmap-paged `TmpFs` remains fail-closed.
     let tmp = TempDir::new("rvisor-m2-snapshot-root");
-    make_rootfs(&tmp.0);
-    let err = snapshot_held_probe(Some(&tmp.0), &["idle"]).unwrap_err();
+    make_rootfs(tmp.path());
+    let err = snapshot_held_probe(Some(tmp.path()), &["idle"]).unwrap_err();
     assert!(err.contains("guest mapped a tmpfs file"), "{err}");
 }
 

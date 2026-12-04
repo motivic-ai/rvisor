@@ -22,7 +22,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -88,24 +87,20 @@ impl Row {
     }
 }
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-shell-bench-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-shell-bench-{tag}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -278,15 +273,15 @@ impl Ctx {
             .env("HOME", "/root")
             .env("TERM", "vt100")
             .env("HISTFILE", "")
-            .env("TMPDIR", &self.tmp.0)
+            .env("TMPDIR", self.tmp.path())
             .env("debian_chroot", MARKER);
         cmd
     }
 
     fn files(&self, name: &str) -> (PathBuf, PathBuf) {
         (
-            self.out.0.join(format!("{name}.out")),
-            self.out.0.join(format!("{name}.err")),
+            self.out.path().join(format!("{name}.out")),
+            self.out.path().join(format!("{name}.err")),
         )
     }
 }
@@ -537,7 +532,7 @@ fn bash_only_root(root: &Path) -> Result<TempDir, String> {
     let dir = TempDir::new("bash-root");
     let lib = "usr/lib/x86_64-linux-gnu";
     for d in ["usr/bin", lib, "lib64", "root"] {
-        fs::create_dir_all(dir.0.join(d)).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir.path().join(d)).map_err(|e| e.to_string())?;
     }
     for f in [
         "usr/bin/bash".to_owned(),
@@ -545,10 +540,10 @@ fn bash_only_root(root: &Path) -> Result<TempDir, String> {
         format!("{lib}/libc.so.6"),
         "lib64/ld-linux-x86-64.so.2".to_owned(),
     ] {
-        fs::copy(root.join(&f), dir.0.join(&f)).map_err(|e| format!("copy {f}: {e}"))?;
+        fs::copy(root.join(&f), dir.path().join(&f)).map_err(|e| format!("copy {f}: {e}"))?;
     }
     for (link, to) in [("bin", "usr/bin"), ("lib", "usr/lib")] {
-        std::os::unix::fs::symlink(to, dir.0.join(link)).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(to, dir.path().join(link)).map_err(|e| e.to_string())?;
     }
     Ok(dir)
 }
@@ -811,7 +806,7 @@ pub fn run() {
             if col == Col::Rvisor {
                 let mut split = [
                     (Row::CopyRoot, ctx.root.clone()),
-                    (Row::EmptyRoot, ctx.empty_root.0.clone()),
+                    (Row::EmptyRoot, ctx.empty_root.path().to_path_buf()),
                 ];
                 if i % 2 == 1 {
                     split.reverse();
@@ -823,7 +818,7 @@ pub fn run() {
                     let mut cmd = Command::new(&ctx.warden);
                     cmd.env_clear()
                         .env("PATH", PATH_ENV)
-                        .env("TMPDIR", &ctx.tmp.0)
+                        .env("TMPDIR", ctx.tmp.path())
                         .args([
                             "--platform".as_ref(),
                             "systrap".as_ref(),
@@ -873,7 +868,7 @@ pub fn run() {
         }
     }
     if let Some(dir) = &ctx.bash_root {
-        match bash_only_pss(&ctx, &dir.0) {
+        match bash_only_pss(&ctx, dir.path()) {
             Ok((pss, detail)) => {
                 cells
                     .entry((Row::PssBashOnly, Col::Rvisor))

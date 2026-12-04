@@ -9,9 +9,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_frames::ExtentPool;
@@ -26,21 +25,20 @@ use rvisor_warden::NicSource;
 use rvisor_warden::fs_mount::{DEFAULT_NIC_RESOLV_CONF, RootSource, SandboxFs, SandboxFsConfig};
 use rvisor_warden::runtime::ensure_host_initialized;
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -194,22 +192,22 @@ fn empty_root_writes_resolv_conf_only_when_nic_attached() {
 #[test]
 fn host_dir_replaces_dangling_resolv_conf_symlink_and_preserves_without_nic() {
     let tmp = TempDir::new("rvisor-resolv-hostdir");
-    fs::create_dir_all(tmp.0.join("etc")).expect("mkdir etc");
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir etc");
     symlink(
         "/run/systemd/resolve/stub-resolv.conf",
-        tmp.0.join("etc/resolv.conf"),
+        tmp.path().join("etc/resolv.conf"),
     )
     .expect("create dangling symlink");
 
     // Without NIC, the dangling symlink remains untouched (open returns ENOENT).
-    let without = build_fs(RootSource::HostDir(tmp.0.clone()), false);
+    let without = build_fs(RootSource::HostDir(tmp.path().to_path_buf()), false);
     assert_eq!(
         read_vfs_file(&without, b"/etc/resolv.conf"),
         Err(Errno::ENOENT)
     );
 
     // With NIC, the dangling symlink is unlinked and replaced with a regular file.
-    let with = build_fs(RootSource::HostDir(tmp.0.clone()), true);
+    let with = build_fs(RootSource::HostDir(tmp.path().to_path_buf()), true);
     assert_eq!(
         read_vfs_file(&with, b"/etc/resolv.conf").expect("read /etc/resolv.conf"),
         DEFAULT_NIC_RESOLV_CONF

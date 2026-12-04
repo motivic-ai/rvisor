@@ -7,8 +7,7 @@
 //! Multi-task guests through `rvisor-warden`: one host thread and vCPU per guest
 //! task, a live snapshot that stops all of them, and leak-free teardown.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,24 +25,20 @@ const HOST_ARCH: HostArch = if cfg!(target_arch = "x86_64") {
     HostArch::Arm64
 };
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-m2-multitask-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
+        Self(
+            tempfile::Builder::new()
+                .prefix("rvisor-m2-multitask-")
+                .tempdir()
+                .unwrap(),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -63,7 +58,7 @@ fn proc_model(dir: &TempDir) -> Vec<u8> {
     if fresh {
         return std::fs::read(&prebuilt).unwrap();
     }
-    let out = dir.0.join("proc-model");
+    let out = dir.path().join("proc-model");
     let status = std::process::Command::new("rustc")
         .current_dir(&root)
         .args([
@@ -173,7 +168,7 @@ fn live_snapshot_of_multitask_guest_is_refused_without_hanging() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let store: Arc<dyn BlobStore> =
-        Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open LocalDirStore"));
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
     let started = Instant::now();
     // Step 4C: live snapshots now capture multi-task sandboxes via `RVPT0002`
     // in `manifest.table_entries` rather than refusing >1 live task.

@@ -11,8 +11,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,24 +33,20 @@ const HOST_ARCH: HostArch = if cfg!(target_arch = "x86_64") {
 
 const GUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct TempDirGuard(PathBuf);
+struct TempDirGuard(tempfile::TempDir);
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).expect("create tempdir");
-        Self(p)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create tempdir"),
+        )
     }
-}
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -236,8 +231,8 @@ fn build_guest_elf() -> &'static [u8] {
     static ELF: OnceLock<Vec<u8>> = OnceLock::new();
     ELF.get_or_init(|| {
         let dir = TempDirGuard::new("rvisor-user-guest-build");
-        let src = dir.0.join("guest.rs");
-        let out = dir.0.join("guest");
+        let src = dir.path().join("guest.rs");
+        let out = dir.path().join("guest");
         fs::write(&src, GUEST_SRC).expect("write guest.rs");
         let target = if cfg!(target_arch = "x86_64") {
             "x86_64-unknown-linux-musl"
@@ -269,19 +264,19 @@ fn build_guest_elf() -> &'static [u8] {
 
 fn ingest_test_image(store: &dyn BlobStore, image_user: &str) -> rvisor_blob::BlobId {
     let root = TempDirGuard::new("rvisor-user-rootfs");
-    fs::create_dir_all(root.0.join("bin")).unwrap();
-    fs::create_dir_all(root.0.join("etc")).unwrap();
-    let guest_path = root.0.join("bin/guest");
+    fs::create_dir_all(root.path().join("bin")).unwrap();
+    fs::create_dir_all(root.path().join("etc")).unwrap();
+    let guest_path = root.path().join("bin/guest");
     fs::write(&guest_path, build_guest_elf()).unwrap();
     fs::set_permissions(&guest_path, fs::Permissions::from_mode(0o755)).unwrap();
 
     fs::write(
-        root.0.join("etc/passwd"),
+        root.path().join("etc/passwd"),
         "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000:Alice:/home/alice:/bin/sh\n",
     )
     .unwrap();
     fs::write(
-        root.0.join("etc/group"),
+        root.path().join("etc/group"),
         "root:x:0:\nwheel:x:10:alice\nstaff:x:50:alice\n",
     )
     .unwrap();
@@ -293,7 +288,7 @@ fn ingest_test_image(store: &dyn BlobStore, image_user: &str) -> rvisor_blob::Bl
         working_dir: "/".into(),
         user: image_user.into(),
     };
-    ingest_dir(store, &root.0, cfg, &IngestOptions::default())
+    ingest_dir(store, root.path(), cfg, &IngestOptions::default())
         .expect("ingest test rootfs")
         .image_id
 }
@@ -303,7 +298,7 @@ fn cold_boot_user_numeric_named_fail_closed_and_snapshot_restore() {
     let console = ConsoleGuard::install();
     let tmp = TempDirGuard::new("rvisor-cold-boot-user");
     let store: Arc<dyn BlobStore> =
-        Arc::new(LocalDirStore::open(tmp.0.join("blobs")).expect("open LocalDirStore"));
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("open LocalDirStore"));
     let image_id = ingest_test_image(store.as_ref(), "");
 
     // 1. Numeric user "1000:2000" via ColdBootOptions::user.

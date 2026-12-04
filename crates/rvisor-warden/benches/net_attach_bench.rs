@@ -14,7 +14,6 @@ mod bench {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -36,21 +35,20 @@ fn main() {
 }
 "#;
 
-    struct TempDir(PathBuf);
+    struct TempDir(tempfile::TempDir);
 
     impl TempDir {
         fn new(prefix: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-            fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
+            Self(
+                tempfile::Builder::new()
+                    .prefix(&format!("{prefix}-"))
+                    .tempdir()
+                    .expect("create temp dir"),
+            )
         }
-    }
 
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+        fn path(&self) -> &Path {
+            self.0.path()
         }
     }
 
@@ -167,7 +165,7 @@ fn main() {
     pub fn run() {
         const RUNS: usize = 20;
         let tmp = TempDir::new("rvisor-warden-net-attach-bench");
-        let elf = build_idle_guest(&tmp.0);
+        let elf = build_idle_guest(tmp.path());
         let mut bins = vec![(
             "this build",
             PathBuf::from(env!("CARGO_BIN_EXE_rvisor-warden")),

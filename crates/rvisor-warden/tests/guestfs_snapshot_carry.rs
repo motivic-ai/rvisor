@@ -7,9 +7,7 @@
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::Path;
     use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -49,25 +47,20 @@ mod linux_x86_64 {
     const FD_CLOEXEC: i32 = 1;
     const SEEK_SET: u64 = 0;
 
-    struct TempDirGuard(PathBuf);
+    struct TempDirGuard(tempfile::TempDir);
 
     impl TempDirGuard {
         fn new(prefix: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-            fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
+            Self(
+                tempfile::Builder::new()
+                    .prefix(&format!("{prefix}-"))
+                    .tempdir()
+                    .expect("create temp dir"),
+            )
         }
 
         fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path()
         }
     }
 

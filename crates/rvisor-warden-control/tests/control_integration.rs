@@ -8,9 +8,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,21 +25,20 @@ use rvisor_warden_control::{
     read_frame, write_frame,
 };
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -94,7 +93,7 @@ fn recv_msg(stream: &mut UnixStream) -> (u64, WardenControlMessage) {
 fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
     use rvisor_protocol::{PROTOCOL_VERSION, WardenExec, WardenExecResult};
     let tmp = TempDir::new("rvisor-exec");
-    let sock = tmp.0.join("control");
+    let sock = tmp.path().join("control");
     let server = WardenControlServer::bind(&sock).unwrap();
     let mut observer = connect_client(&sock);
     let start = sample_start(30_000);
@@ -225,7 +224,7 @@ fn expect_error(client: &mut UnixStream, corr_id: u64, expected: i32) {
 #[test]
 fn admission_exec_timestamp_precedes_receive() {
     let tmp = TempDir::new("rvisor-exec-time");
-    let server = WardenControlServer::bind(tmp.0.join("control")).unwrap();
+    let server = WardenControlServer::bind(tmp.path().join("control")).unwrap();
     let mut client = start_running(&server);
     let before_send = Instant::now();
     write_frame(&mut client, 2, &exec_message()).unwrap();
@@ -240,7 +239,7 @@ fn admission_exec_timestamp_precedes_receive() {
 #[test]
 fn admission_close_preserves_queued_work_and_lifecycle() {
     let tmp = TempDir::new("rvisor-close-admission");
-    let server = WardenControlServer::bind(tmp.0.join("control")).unwrap();
+    let server = WardenControlServer::bind(tmp.path().join("control")).unwrap();
     server.close_admission();
     let mut client = start_running(&server);
     write_frame(&mut client, 2, &exec_message()).unwrap();
@@ -282,7 +281,7 @@ fn admission_close_preserves_queued_work_and_lifecycle() {
 fn admission_limit_is_shared_and_released_on_receive() {
     let tmp = TempDir::new("rvisor-admission-limit");
     let server = WardenControlServer::bind_with_config(
-        tmp.0.join("control"),
+        tmp.path().join("control"),
         WardenControlConfig {
             max_pending_commands: 2,
             ..WardenControlConfig::default()
@@ -358,7 +357,7 @@ fn command_waker_fires_on_queued_commands_and_shutdown() {
     use std::sync::atomic::AtomicUsize;
 
     let tmp = TempDir::new("rvisor-cmd-waker");
-    let server = WardenControlServer::bind(tmp.0.join("control")).unwrap();
+    let server = WardenControlServer::bind(tmp.path().join("control")).unwrap();
     let wakes = Arc::new(AtomicUsize::new(0));
     let w = Arc::clone(&wakes);
     server.set_command_waker(Some(Arc::new(move || {
@@ -411,7 +410,7 @@ fn command_waker_fires_on_queued_commands_and_shutdown() {
 fn terminate_requested_in_idle_starting_and_running() {
     for (start, ready) in [(false, false), (true, false), (true, true)] {
         let tmp = TempDir::new("rvisor-terminate-requested");
-        let sock = tmp.0.join("control");
+        let sock = tmp.path().join("control");
         let server = WardenControlServer::bind(&sock).unwrap();
         let handle = server.handle();
         let mut client = connect_client(&sock);
@@ -446,8 +445,8 @@ fn terminate_requested_in_idle_starting_and_running() {
 #[test]
 fn cold_boot_handshake_status_terminate_exited_and_journal() {
     let tmp = TempDir::new("rvisor-wc-handshake");
-    let sock_path = tmp.0.join("warden.sock");
-    let journal_path = tmp.0.join("exit.journal");
+    let sock_path = tmp.path().join("warden.sock");
+    let journal_path = tmp.path().join("exit.journal");
 
     let server = WardenControlServer::bind(&sock_path).expect("bind control server");
     assert!(sock_path.exists());
@@ -530,7 +529,7 @@ fn cold_boot_handshake_status_terminate_exited_and_journal() {
     drop(server);
 
     assert!(!sock_path.exists(), "socket file must be removed on drop");
-    let remaining: Vec<OsString> = fs::read_dir(&tmp.0)
+    let remaining: Vec<OsString> = fs::read_dir(tmp.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
@@ -540,7 +539,7 @@ fn cold_boot_handshake_status_terminate_exited_and_journal() {
 #[test]
 fn worker_disconnect_and_reconnect_while_running_and_after_exit() {
     let tmp = TempDir::new("rvisor-wc-reconnect");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     // Worker 1 boots the sandbox and disconnects cleanly.
@@ -643,7 +642,7 @@ fn worker_disconnect_and_reconnect_while_running_and_after_exit() {
 #[test]
 fn worker_disconnect_during_startup_before_ready() {
     let tmp = TempDir::new("rvisor-wc-drop-boot");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     {
@@ -682,7 +681,7 @@ fn worker_disconnect_during_startup_before_ready() {
 #[test]
 fn spontaneous_exit_broadcasts_to_multiple_connected_clients_once() {
     let tmp = TempDir::new("rvisor-wc-broadcast");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     let mut client_a = connect_client(&sock_path);
@@ -729,7 +728,7 @@ fn spontaneous_exit_broadcasts_to_multiple_connected_clients_once() {
 #[test]
 fn exited_frame_survives_immediate_server_drop() {
     let tmp = TempDir::new("rvisor-wc-drop-after-exit");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     let mut conn = connect_client(&sock_path);
@@ -770,7 +769,7 @@ fn exited_frame_survives_immediate_server_drop() {
 #[test]
 fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
     let tmp = TempDir::new("rvisor-wc-malformed");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let cfg = WardenControlConfig {
         max_payload_len: 1024,
         frame_read_timeout: Duration::from_millis(120),
@@ -985,7 +984,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
 #[test]
 fn duplicate_start_and_start_failed_recovery() {
     let tmp = TempDir::new("rvisor-wc-start-fail");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     let mut conn = connect_client(&sock_path);
@@ -1076,7 +1075,7 @@ fn duplicate_start_and_start_failed_recovery() {
 #[test]
 fn socket_cleanup_on_drop_and_duplicate_bind_preserves_live_socket() {
     let tmp = TempDir::new("rvisor-wc-cleanup");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
 
     let server1 = WardenControlServer::bind(&sock_path).unwrap();
     assert!(sock_path.exists());
@@ -1109,7 +1108,7 @@ fn socket_cleanup_on_drop_and_duplicate_bind_preserves_live_socket() {
 #[test]
 fn atomic_exit_journal_concurrent_readers_never_observe_truncation() {
     let tmp = TempDir::new("rvisor-wc-atomic-journal");
-    let journal_path = tmp.0.join("exit.journal");
+    let journal_path = tmp.path().join("exit.journal");
     let done = Arc::new(AtomicBool::new(false));
 
     let reader_path = journal_path.clone();
@@ -1141,7 +1140,7 @@ fn atomic_exit_journal_concurrent_readers_never_observe_truncation() {
     assert_eq!(final_rec.exit_code, 63);
 
     // Zero leftover temporary files in the directory.
-    let entries: Vec<OsString> = fs::read_dir(&tmp.0)
+    let entries: Vec<OsString> = fs::read_dir(tmp.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
@@ -1151,7 +1150,7 @@ fn atomic_exit_journal_concurrent_readers_never_observe_truncation() {
 #[test]
 fn max_clients_limit_rejects_excess_connections_cleanly() {
     let tmp = TempDir::new("rvisor-wc-max-clients");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let cfg = WardenControlConfig {
         max_clients: 2,
         ..WardenControlConfig::default()
@@ -1203,7 +1202,7 @@ fn max_clients_limit_rejects_excess_connections_cleanly() {
 #[test]
 fn shutdown_unblocks_recv_command_and_handle_works_across_threads() {
     let tmp = TempDir::new("rvisor-wc-shutdown-recv");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = Arc::new(WardenControlServer::bind(&sock_path).unwrap());
 
     assert_eq!(server.try_recv_command().unwrap(), None);
@@ -1255,7 +1254,7 @@ fn shutdown_unblocks_recv_command_and_handle_works_across_threads() {
 #[test]
 fn renew_lease_extends_monotonic_fence_without_shortening_and_rejects_idle() {
     let tmp = TempDir::new("rvisor-wc-renew-lease");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
     let handle = server.handle();
 
@@ -1334,7 +1333,7 @@ fn renew_lease_extends_monotonic_fence_without_shortening_and_rejects_idle() {
 #[test]
 fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() {
     let tmp = TempDir::new("rvisor-wc-console-resize");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     let mut conn = connect_client(&sock_path);
@@ -1404,7 +1403,7 @@ fn console_resize_delivered_while_starting_and_running_and_ignored_while_idle() 
 #[test]
 fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
     let tmp = TempDir::new("rvisor-wc-reattach");
-    let job_dir = rvisor_warden_control::WardenJobDir::for_job(&tmp.0, JobId::new(3, 99));
+    let job_dir = rvisor_warden_control::WardenJobDir::for_job(tmp.path(), JobId::new(3, 99));
     job_dir.ensure_dirs().unwrap();
     let sock_path = job_dir.control_socket_path();
 
@@ -1526,7 +1525,7 @@ fn worker_reattach_survives_disconnect_extends_lease_and_recovers_exited() {
 #[test]
 fn stale_unix_socket_is_unlinked_on_bind_while_regular_file_is_refused() {
     let tmp = TempDir::new("rvisor-wc-stale-sock");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
 
     // Create a stale socket file by binding a raw UnixListener and dropping it without unlinking.
     {
@@ -1546,7 +1545,7 @@ fn stale_unix_socket_is_unlinked_on_bind_while_regular_file_is_refused() {
     drop(server);
 
     // A regular file at the socket path must NOT be deleted on bind.
-    let regular_path = tmp.0.join("not-a-socket");
+    let regular_path = tmp.path().join("not-a-socket");
     fs::write(&regular_path, b"keep-me").unwrap();
     assert!(WardenControlServer::bind(&regular_path).is_err());
     assert_eq!(fs::read(&regular_path).unwrap(), b"keep-me");
@@ -1555,7 +1554,7 @@ fn stale_unix_socket_is_unlinked_on_bind_while_regular_file_is_refused() {
 #[test]
 fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
     let tmp = TempDir::new("rvisor-wc-guest-ready-order");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     // Calling notify_guest_ready while Idle is rejected without recording readiness.
@@ -1688,7 +1687,7 @@ fn guest_ready_rejected_before_ready_and_broadcast_once_idempotently() {
 #[test]
 fn guest_ready_replayed_once_to_late_clients() {
     let tmp = TempDir::new("rvisor-wc-guest-ready-replay");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     let mut starter = connect_client(&sock_path);
@@ -1783,7 +1782,7 @@ fn guest_ready_never_sent_after_exited() {
 
     // Case 1: notify_guest_ready called AFTER notify_exited must be a no-op.
     {
-        let sock_path = tmp.0.join("after-exit.sock");
+        let sock_path = tmp.path().join("after-exit.sock");
         let server = WardenControlServer::bind(&sock_path).unwrap();
         let mut conn = connect_client(&sock_path);
         write_frame(
@@ -1839,7 +1838,7 @@ fn guest_ready_never_sent_after_exited() {
 
     // Case 2: notify_guest_ready called BEFORE notify_exited; late clients after exit get Exited only.
     {
-        let sock_path = tmp.0.join("ready-then-exit.sock");
+        let sock_path = tmp.path().join("ready-then-exit.sock");
         let server = WardenControlServer::bind(&sock_path).unwrap();
         let mut conn = connect_client(&sock_path);
         write_frame(
@@ -1941,7 +1940,7 @@ fn fill_server_send_buffer(stalled: &mut UnixStream) {
 #[test]
 fn guest_ready_stalled_client_does_not_block_state_queries_or_healthy_clients() {
     let tmp = TempDir::new("rvisor-wc-guest-ready-stalled");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let cfg = WardenControlConfig {
         write_timeout: Duration::from_secs(2),
         ..WardenControlConfig::default()
@@ -2009,7 +2008,7 @@ fn guest_ready_and_exited_concurrent_broadcast_preserves_ordering() {
     let rec = sample_exit(0, ExitReason::Exited);
 
     for iter in 0..200u64 {
-        let sock_path = tmp.0.join(format!("warden-{iter}.sock"));
+        let sock_path = tmp.path().join(format!("warden-{iter}.sock"));
         let server = WardenControlServer::bind(&sock_path).unwrap();
 
         let mut clients = [connect_client(&sock_path), connect_client(&sock_path)];
@@ -2114,7 +2113,7 @@ fn wait_connected_clients(server: &WardenControlServer, expected: usize) {
 fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_hello() {
     let tmp = TempDir::new("rvisor-wc-guest-ready-idle-hello");
     for iter in 0..10u64 {
-        let sock_path = tmp.0.join(format!("warden-{iter}.sock"));
+        let sock_path = tmp.path().join(format!("warden-{iter}.sock"));
         let server = WardenControlServer::bind(&sock_path).unwrap();
 
         let mut starter = connect_client(&sock_path);
@@ -2190,7 +2189,7 @@ fn guest_ready_idle_client_gets_hello_ack_before_single_replay_after_hello() {
 #[test]
 fn guest_ready_reaches_a_client_only_after_its_first_frame() {
     let tmp = TempDir::new("rvisor-wc-guest-ready-first-frame");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     let mut starter = connect_client(&sock_path);
@@ -2250,7 +2249,7 @@ fn guest_ready_reaches_a_client_only_after_its_first_frame() {
 #[test]
 fn guest_ready_follows_the_answer_to_any_first_frame() {
     let tmp = TempDir::new("rvisor-wc-guest-ready-any-frame");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let server = WardenControlServer::bind(&sock_path).unwrap();
 
     let mut starter = connect_client(&sock_path);
@@ -2366,7 +2365,7 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
     use rvisor_protocol::{WardenExec, WardenExecResult};
 
     let tmp = TempDir::new("rvisor-wc-write-timeout-close");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let cfg = WardenControlConfig {
         write_timeout: Duration::from_millis(60),
         ..WardenControlConfig::default()
@@ -2503,7 +2502,7 @@ fn send_buffer_size_stalls_unread_payload_independently_of_host_default() {
     use rvisor_protocol::{WardenExec, WardenExecResult};
 
     let tmp = TempDir::new("rvisor-wc-sndbuf-stall");
-    let sock_path = tmp.0.join("warden.sock");
+    let sock_path = tmp.path().join("warden.sock");
     let write_timeout = Duration::from_millis(80);
     let cfg = WardenControlConfig {
         write_timeout,

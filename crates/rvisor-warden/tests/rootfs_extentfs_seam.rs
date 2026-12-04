@@ -7,7 +7,6 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rvisor_blob::{BlobStore, LocalDirStore};
@@ -30,22 +29,20 @@ use rvisor_warden::runtime::ensure_host_initialized;
 const BIG_LEN: usize = 16 * 1024 * 1024;
 const GREETING: &[u8] = b"hello from an RVIM rootfs\n";
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-rootfs-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-rootfs-{label}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -63,7 +60,7 @@ fn ingest_tree(
     extra: &[(&str, &[u8])],
     working_dir: &str,
 ) -> (Arc<dyn BlobStore>, RvimExtentImageSource) {
-    let root = tmp.0.join("rootfs");
+    let root = tmp.path().join("rootfs");
     for dir in ["etc", "bin", "data", "proc", "dev", "tmp"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
@@ -80,7 +77,8 @@ fn ingest_tree(
         fs::write(root.join(path), bytes).unwrap();
         fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let config = ImageConfig {
         working_dir: working_dir.into(),
         ..ImageConfig::default()
@@ -623,7 +621,7 @@ mod live {
         tmp: &TempDir,
         working_dir: &str,
     ) -> (Arc<dyn BlobStore>, RvimExtentImageSource) {
-        let elf = build_cat_file(&tmp.0);
+        let elf = build_cat_file(tmp.path());
         ingest_tree(tmp, &[("bin/busybox", &elf)], working_dir)
     }
 
@@ -685,7 +683,7 @@ mod live {
 
     fn run_fd_owner_guest(mode: &str) -> String {
         let tmp = TempDir::new(mode);
-        let elf = fs::read(build_guest(&tmp.0, "tests/guests/unshared_files.rs")).unwrap();
+        let elf = fs::read(build_guest(tmp.path(), "tests/guests/unshared_files.rs")).unwrap();
         let (store, source) = ingest_tree(&tmp, &[("bin/probe", &elf)], "/");
         let boot = resolve_image_boot(
             &store,
@@ -727,7 +725,7 @@ mod live {
         use rvisor_warden_snapshot::TableImageIndex;
 
         let tmp = TempDir::new("snapshot-unshared");
-        let elf = fs::read(build_guest(&tmp.0, "tests/guests/unshared_files.rs")).unwrap();
+        let elf = fs::read(build_guest(tmp.path(), "tests/guests/unshared_files.rs")).unwrap();
         let (store, source) = ingest_tree(&tmp, &[("bin/probe", &elf)], "/");
         let boot = resolve_image_boot(
             &store,
@@ -815,7 +813,7 @@ mod live {
         use rvisor_kernel_fs::VfsSnapshot;
 
         let tmp = TempDir::new("unused-fd-table");
-        let elf = fs::read(build_guest(&tmp.0, "tests/guests/rebind_listener.rs")).unwrap();
+        let elf = fs::read(build_guest(tmp.path(), "tests/guests/rebind_listener.rs")).unwrap();
         let (store, source) = ingest_tree(&tmp, &[("bin/probe", &elf)], "/");
         let boot = resolve_image_boot(
             &store,
@@ -900,7 +898,7 @@ mod live {
 
     fn run_image_checkpoint(dirty_tail: bool) {
         let tmp = TempDir::new("restore");
-        let elf = fs::read(build_fixture(&tmp.0, "image_checkpoint")).unwrap();
+        let elf = fs::read(build_fixture(tmp.path(), "image_checkpoint")).unwrap();
         let (store, source) = ingest_tree(&tmp, &[("bin/probe", &elf)], "/");
         let image = source.reader().image_id();
         let mut argv = vec!["/bin/probe".into()];
@@ -926,7 +924,7 @@ mod live {
         };
         // A pre-seeded index can have missing children in a distinct destination.
         let destination: Arc<dyn BlobStore> =
-            Arc::new(LocalDirStore::open(tmp.0.join("snapshot-store")).unwrap());
+            Arc::new(LocalDirStore::open(tmp.path().join("snapshot-store")).unwrap());
         destination
             .put(&image, &store.get_verified(&image).unwrap())
             .unwrap();
@@ -1125,7 +1123,7 @@ mod live {
             .arg("--image")
             .arg(hex(&source.reader().image_id()))
             .arg("--blob-dir")
-            .arg(tmp.0.join("blobs"))
+            .arg(tmp.path().join("blobs"))
             .args(["--", "/bin/busybox", "/etc/greeting", "/etc/meta"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

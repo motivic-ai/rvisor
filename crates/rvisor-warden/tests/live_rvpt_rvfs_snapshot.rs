@@ -12,8 +12,7 @@
 //! 3. Multi-thread (`clone`) live snapshot/restore (`RVPT0002`).
 //! 4. Multi-process (`fork`) live snapshot/restore (`RVPT0002` + multi-space).
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,24 +31,20 @@ const HOST_ARCH: HostArch = if cfg!(target_arch = "x86_64") {
 
 const GUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct TempDirGuard(PathBuf);
+struct TempDirGuard(tempfile::TempDir);
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&p).expect("create tempdir");
-        Self(p)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create tempdir"),
+        )
     }
-}
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -377,8 +372,8 @@ fn main() {
 
 fn build_guest(source: &str) -> Vec<u8> {
     let dir = TempDirGuard::new("rvisor-step4c-guest-build");
-    let src = dir.0.join("guest.rs");
-    let out = dir.0.join("guest");
+    let src = dir.path().join("guest.rs");
+    let out = dir.path().join("guest");
     std::fs::write(&src, source).expect("write guest.rs");
     let target = if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-linux-musl"
@@ -418,7 +413,7 @@ fn run_live_snapshot_round_trip(
     let console = ConsoleGuard::install();
     let tmp = TempDirGuard::new(&format!("rvisor-step4c-{mode}"));
     let store: Arc<dyn BlobStore> =
-        Arc::new(LocalDirStore::open(tmp.0.join("blobs")).expect("open LocalDirStore"));
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("open LocalDirStore"));
 
     let mut argv = vec![execfn.as_bytes().to_vec(), mode.as_bytes().to_vec()];
     for a in extra_args {
@@ -562,7 +557,8 @@ fn snapshot_fd_tables(mode: &str) {
         execfn: b"/probe".to_vec(),
         tty: false,
     };
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let guest = RunningSandbox::launch_on_backend(PlatformBackend::Auto, boot).unwrap();
     if matches!(mode, "inherited" | "retired") {
         assert!(

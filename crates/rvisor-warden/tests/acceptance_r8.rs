@@ -16,7 +16,6 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,21 +26,20 @@ use rvisor_protocol::{
     WardenControlMessage, WardenStartColdBoot, WardenTerminate,
 };
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -169,7 +167,7 @@ fn load_fixture(name: &str) -> Vec<u8> {
     // Plain `cargo test --workspace` may run before `cargo xtask fixtures`; compile
     // the fixture on demand inside an RAII TempDir so panics never leak artifacts.
     let build_dir = TempDir::new("rvisor-r8-fixture");
-    let tmp_out = build_dir.0.join(name);
+    let tmp_out = build_dir.path().join(name);
 
     let status = Command::new("rustc")
         .current_dir(&workspace_root)
@@ -314,9 +312,9 @@ fn run_fixture_cold_boot_and_sigterm(fixture_name: &str, platform_override: Opti
     let fixture_bytes = load_fixture(fixture_name);
 
     let tmp = TempDir::new("rvisor-r8");
-    let sock_path = tmp.0.join("warden.sock");
-    let blob_dir = tmp.0.join("blobs");
-    let journal_path = tmp.0.join("exit.journal");
+    let sock_path = tmp.path().join("warden.sock");
+    let blob_dir = tmp.path().join("blobs");
+    let journal_path = tmp.path().join("exit.journal");
 
     // Populate B0 LocalDirStore with the fixture ELF data blob and ColdBootSpec index blob.
     let store = LocalDirStore::open(&blob_dir).expect("open LocalDirStore");

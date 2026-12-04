@@ -5,9 +5,8 @@
 //! layout, are Linux's (issue 384). `fixtures/xsave_signals.rs` runs natively first, so
 //! its expectations are the host kernel's, then under every backend this host has.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,24 +14,20 @@ use rvisor_kernel_sys::TaskExit;
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "rvisor-xsave-signals-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
+        Self(
+            tempfile::Builder::new()
+                .prefix("rvisor-xsave-signals-")
+                .tempdir()
+                .unwrap(),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -47,7 +42,7 @@ impl Drop for Reaped {
 
 fn build_fixture(dir: &TempDir) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let out = dir.0.join("xsave-signals");
+    let out = dir.path().join("xsave-signals");
     let status = Command::new("rustc")
         .current_dir(&root)
         .args(["--edition=2024", "--target", "x86_64-unknown-linux-musl"])
@@ -169,7 +164,7 @@ fn vector_state_and_signal_frame_survive_handlers_as_on_linux() {
 
 fn build_named_fixture(dir: &TempDir, src_name: &str, bin_name: &str) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let out = dir.0.join(bin_name);
+    let out = dir.path().join(bin_name);
     let status = Command::new("rustc")
         .current_dir(&root)
         .args(["--edition=2024", "--target", "x86_64-unknown-linux-musl"])
@@ -276,7 +271,8 @@ fn vector_state_survives_live_snapshot_restore_across_backends() {
 
     for (idx, backend) in available_backends().into_iter().enumerate() {
         let store: Arc<dyn BlobStore> = Arc::new(
-            LocalDirStore::open(dir.0.join(format!("blobs-{idx}"))).expect("open LocalDirStore"),
+            LocalDirStore::open(dir.path().join(format!("blobs-{idx}")))
+                .expect("open LocalDirStore"),
         );
         let (buf, _lock) = console_capture();
         let boot = ResolvedColdBoot {

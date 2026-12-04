@@ -16,7 +16,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,21 +46,20 @@ const ENOTTY: i32 = 25;
 const STANDIN_GPUS: [(u32, u32, u16); 2] = [(3, 0x300, 0x2B85), (5, 0x500, 0x1111)];
 const CARD_INFO_SIZE: usize = 72;
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("{prefix}-"))
+                .tempdir()
+                .expect("create temp dir"),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -195,13 +193,13 @@ impl Broker {
 fn guest_elf() -> &'static Path {
     static ELF: OnceLock<PathBuf> = OnceLock::new();
     ELF.get_or_init(|| {
-        static BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let out = dir.join("gpu_probe");
-        let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let build_dir = TempDir(dir.join(format!("gpu_probe_build.{}.{seq}", std::process::id())));
-        fs::create_dir_all(&build_dir.0).expect("create probe build dir");
-        let partial = build_dir.0.join("gpu_probe");
+        let build_dir = tempfile::Builder::new()
+            .prefix("gpu_probe_build.")
+            .tempdir_in(dir)
+            .expect("create probe build dir");
+        let partial = build_dir.path().join("gpu_probe");
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guests/gpu_probe.rs");
         let child = Command::new("rustc")
             .args(["--edition=2024", "--target", "x86_64-unknown-linux-musl"])
@@ -256,7 +254,7 @@ fn run_warden(gpu_args: &[&str], mode: &str) -> (ExitStatus, String, String) {
 
 /// `<tmp>/dev` with FIFO stand-ins (pollable, unlike regular files) for every node.
 fn standin_dev(tmp: &TempDir) -> PathBuf {
-    let dev = tmp.0.join("dev");
+    let dev = tmp.path().join("dev");
     fs::create_dir_all(&dev).unwrap();
     for name in ["nvidiactl", "nvidia-uvm", "nvidia3", "nvidia5"] {
         let status = Command::new("mkfifo").arg(dev.join(name)).status().unwrap();
@@ -276,7 +274,7 @@ fn nvidia_gpu(minor: u32) -> String {
 fn nvidia_card_info_reaches_a_standin_broker_through_the_warden() {
     let tmp = TempDir::new("rvisor-warden-gpu-nvidia");
     let dev = standin_dev(&tmp);
-    let broker = Broker::spawn("standin", tmp.0.join("gpuio.sock"), &dev);
+    let broker = Broker::spawn("standin", tmp.path().join("gpuio.sock"), &dev);
     let gpu = nvidia_gpu(3);
     let (status, out, err) = run_warden(
         &[
@@ -361,7 +359,7 @@ fn gpu_start_fails_cleanly_when_the_broker_cannot_serve_the_gpu_set() {
         let tmp = TempDir::new("rvisor-warden-gpu-refuse");
         let dev = standin_dev(&tmp);
         fs::remove_file(dev.join("nvidia5")).unwrap();
-        let broker = Broker::spawn("standin", tmp.0.join("gpuio.sock"), &dev);
+        let broker = Broker::spawn("standin", tmp.path().join("gpuio.sock"), &dev);
         let gpu = spec.replace("{UUID}", UUID);
         let flags = nvidia_flags(broker.socket.to_str().unwrap(), &gpu, dev.to_str().unwrap());
         let (status, out, err) = run_warden(&flags, "nvidia");
@@ -370,7 +368,7 @@ fn gpu_start_fails_cleanly_when_the_broker_cannot_serve_the_gpu_set() {
     }
 
     let tmp = TempDir::new("rvisor-warden-gpu-refuse");
-    let absent = tmp.0.join("absent.sock");
+    let absent = tmp.path().join("absent.sock");
     let gpu = nvidia_gpu(3);
     let flags = nvidia_flags(absent.to_str().unwrap(), &gpu, "/dev");
     let (status, out, err) = run_warden(&flags, "nvidia");
@@ -398,7 +396,11 @@ fn sandbox_without_gpu_flags_has_no_gpu_device_files() {
 
 /// The discrete adapter (else the largest VRAM budget), from a throwaway broker.
 fn pick_dxg_luid(tmp: &TempDir) -> String {
-    let broker = Broker::spawn("real", tmp.0.join("probe.sock"), Path::new(DXG_DEVICE_PATH));
+    let broker = Broker::spawn(
+        "real",
+        tmp.path().join("probe.sock"),
+        Path::new(DXG_DEVICE_PATH),
+    );
     let transport = GpuioBrokerTransport::attach_active(&broker.socket).unwrap();
     let fd = transport.open_device(DXG_DEVICE_PATH, 2).unwrap();
     let adapters = probe_host_adapters(&transport, fd).unwrap();
@@ -428,7 +430,11 @@ fn dxg_query_adapter_info_reaches_the_live_device_through_the_warden() {
     let tmp = TempDir::new("rvisor-warden-gpu-dxg");
     let luid = pick_dxg_luid(&tmp);
 
-    let broker = Broker::spawn("real", tmp.0.join("gpuio.sock"), Path::new(DXG_DEVICE_PATH));
+    let broker = Broker::spawn(
+        "real",
+        tmp.path().join("gpuio.sock"),
+        Path::new(DXG_DEVICE_PATH),
+    );
     let socket = broker.socket.to_str().unwrap();
     let (status, out, err) = run_warden(&["--gpu-broker", socket, "--dxg-adapter", &luid], "dxg");
     assert!(
@@ -447,7 +453,7 @@ fn dxg_query_adapter_info_reaches_the_live_device_through_the_warden() {
 
     let broker = Broker::spawn(
         "real",
-        tmp.0.join("gpuio2.sock"),
+        tmp.path().join("gpuio2.sock"),
         Path::new(DXG_DEVICE_PATH),
     );
     let socket = broker.socket.to_str().unwrap();
@@ -480,14 +486,14 @@ fn control_warden(
     tmp: &TempDir,
     gpu_args: &[&str],
 ) -> (ChildGuard, UnixStream, mpsc::Receiver<String>) {
-    let sock = tmp.0.join("w.sock");
+    let sock = tmp.path().join("w.sock");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
     cmd.arg("--control-socket")
         .arg(&sock)
         .arg("--blob-dir")
-        .arg(tmp.0.join("blobs"))
+        .arg(tmp.path().join("blobs"))
         .arg("--exit-journal")
-        .arg(tmp.0.join("exit.journal"))
+        .arg(tmp.path().join("exit.journal"))
         .args(gpu_args)
         .env_remove("RVISOR_PLATFORM")
         .stdin(Stdio::null())
@@ -536,8 +542,8 @@ fn lines_until(lines: &mpsc::Receiver<String>, want: &str) -> Vec<String> {
 fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
     let tmp = TempDir::new("rvisor-warden-gpu-control");
     let dev = standin_dev(&tmp);
-    let broker = Broker::spawn("standin", tmp.0.join("gpuio.sock"), &dev);
-    let store = LocalDirStore::open(tmp.0.join("blobs")).unwrap();
+    let broker = Broker::spawn("standin", tmp.path().join("gpuio.sock"), &dev);
+    let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
     let (image, _) = store.put_data(&fs::read(guest_elf()).unwrap()).unwrap();
     let (spec_blob, _) = store
         .put_cold_boot_spec(&ColdBootSpec {
@@ -637,7 +643,7 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
 #[test]
 fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
     let tmp = TempDir::new("rvisor-warden-gpu-manifest");
-    let store = LocalDirStore::open(tmp.0.join("blobs")).unwrap();
+    let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
     let non_gpu_manifest = SnapshotManifest {
         format_version: 3,
         schema_epoch: 1,
@@ -665,7 +671,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
     };
     let (manifest_id, _) = non_gpu_manifest.commit(&store).unwrap();
 
-    let broker = tmp.0.join("absent.sock");
+    let broker = tmp.path().join("absent.sock");
     let flags = [
         "--gpu-broker",
         broker.to_str().unwrap(),
@@ -772,7 +778,7 @@ fn sandbox_fs_wires_mappable_gpus_and_nvidia_driver_layer_for_empty_and_rvim_ima
     let dev = standin_dev(&tmp);
 
     // Build a validated synthetic host driver layer tree matching DRIVER.
-    let layer_dir = tmp.0.join("driver-layer");
+    let layer_dir = tmp.path().join("driver-layer");
     let lib_dir = layer_dir.join("usr/lib/x86_64-linux-gnu");
     let bin_dir = layer_dir.join("usr/bin");
     fs::create_dir_all(&lib_dir).unwrap();
@@ -802,12 +808,13 @@ fn sandbox_fs_wires_mappable_gpus_and_nvidia_driver_layer_for_empty_and_rvim_ima
     .unwrap();
 
     // Build an RVIM image containing stale copies of libcuda to verify clean replacement.
-    let img_root = tmp.0.join("img-root");
+    let img_root = tmp.path().join("img-root");
     let img_lib = img_root.join("usr/lib/x86_64-linux-gnu");
     fs::create_dir_all(&img_lib).unwrap();
     fs::write(img_lib.join(&libcuda_name), b"stale-image-libcuda").unwrap();
     symlink("libcuda.so.000.00.00", img_lib.join("libcuda.so.1")).unwrap();
-    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let ingested = ingest_dir(
         store.as_ref(),
         &img_root,
@@ -840,7 +847,11 @@ fn sandbox_fs_wires_mappable_gpus_and_nvidia_driver_layer_for_empty_and_rvim_ima
     ];
 
     for (label, root) in cases {
-        let broker = Broker::spawn("standin", tmp.0.join(format!("gpuio-{label}.sock")), &dev);
+        let broker = Broker::spawn(
+            "standin",
+            tmp.path().join(format!("gpuio-{label}.sock")),
+            &dev,
+        );
         let gpus = make_gpus(&broker.socket, &layer_dir);
 
         let quiescence = QuiescenceDomain::new();
@@ -967,9 +978,9 @@ fn sandbox_fs_wires_mappable_gpus_and_nvidia_driver_layer_for_empty_and_rvim_ima
     }
 
     // Invalid driver layer (empty directory missing required libcuda) fails cleanly before broker attach.
-    let empty_layer = tmp.0.join("empty-layer");
+    let empty_layer = tmp.path().join("empty-layer");
     fs::create_dir_all(&empty_layer).unwrap();
-    let bad_gpus = make_gpus(&tmp.0.join("unused.sock"), &empty_layer);
+    let bad_gpus = make_gpus(&tmp.path().join("unused.sock"), &empty_layer);
     let quiescence = QuiescenceDomain::new();
     let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
     let pool = Arc::new(ExtentPool::new());

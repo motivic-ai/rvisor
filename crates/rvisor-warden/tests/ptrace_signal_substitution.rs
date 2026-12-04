@@ -8,9 +8,8 @@
 //! substitution on `PTRACE_CONT` and `PTRACE_DETACH`.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -19,24 +18,20 @@ use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 
-struct TempDir(PathBuf);
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-ptrace-sub-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix("rvisor-ptrace-sub-")
+                .tempdir()
+                .unwrap(),
+        )
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -44,7 +39,7 @@ fn ptrace_sub_elf() -> &'static [u8] {
     static ELF: OnceLock<Vec<u8>> = OnceLock::new();
     ELF.get_or_init(|| {
         let dir = TempDir::new();
-        let out = dir.0.join("ptrace_sub");
+        let out = dir.path().join("ptrace_sub");
         let src =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/guests/ptrace_signal_sub.rs");
         let target = if cfg!(target_arch = "aarch64") {
@@ -68,7 +63,7 @@ fn ptrace_sub_elf() -> &'static [u8] {
 #[test]
 fn ptrace_signal_substitution_matches_linux() {
     let dir = TempDir::new();
-    let bin_dir = dir.0.join("bin");
+    let bin_dir = dir.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let guest_path = bin_dir.join("ptrace_sub");
     std::fs::write(&guest_path, ptrace_sub_elf()).unwrap();
@@ -92,7 +87,7 @@ fn ptrace_signal_substitution_matches_linux() {
     let mut sandbox = RunningSandbox::launch_with_fs(
         PlatformBackend::Auto,
         boot,
-        SandboxFsConfig::with_root(RootSource::HostDir(dir.0.clone())),
+        SandboxFsConfig::with_root(RootSource::HostDir(dir.path().to_path_buf())),
     )
     .expect("launch ptrace_sub guest");
 
