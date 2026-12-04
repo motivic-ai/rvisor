@@ -1162,6 +1162,13 @@ fn corrupt_and_truncated_image_index_payloads_rejected_without_panic() {
         Err(ImageError::UnsupportedVersion(_))
     ));
 
+    let mut v1_ver = valid_payload.clone();
+    v1_ver[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        ImageIndex::decode_payload(valid_refs.clone(), &v1_ver),
+        Err(ImageError::UnsupportedVersion(1))
+    ));
+
     // 6. Structural invariant violations in `ImageIndex::validate`:
     let valid_blob = valid_refs[0];
 

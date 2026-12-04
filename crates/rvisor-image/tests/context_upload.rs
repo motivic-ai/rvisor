@@ -2196,9 +2196,8 @@ fn pin_ingest_rootfs_tar_pax_mtime_regression() {
         &IngestOptions::default(),
     )
     .unwrap();
-    // Pinned against commit e65f7e3c before strict context-upload PAX mtime parsing was added:
-    // existing `ingest_rootfs_tar` image IDs must remain unchanged.
-    const EXPECTED_ID: &str = "81c0376e74a4ea033dbf8fc08c81fa788f0173d32c314111d9159361f1ce13fbc8";
+    // Pinned RVIM v2 content-addressed image ID for PAX mtime regression coverage.
+    const EXPECTED_ID: &str = "81f21ff2a256adfebc4768b40d5795db77ff8496cfa33b2c489b6ff6b8537cd645";
     assert_eq!(hex_encode(&res.image_id.to_bytes()), EXPECTED_ID);
     let _ = BlobId::from_bytes(res.image_id.to_bytes());
 }

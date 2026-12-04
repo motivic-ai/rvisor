@@ -6,7 +6,7 @@
 //!
 //! Run with:
 //! ```sh
-//! cargo test --release -p rvisor-image --test overlay_executor_bench -- --ignored --nocapture
+//! cargo bench -p rvisor-image --bench overlay_executor_bench
 //! ```
 
 use std::fs;
@@ -116,8 +116,6 @@ impl StepRunner for BenchBuildRunner {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
 fn bench_overlay_commit_and_build_executor() {
     let opts = IngestOptions::default(); // 8 MiB blob_cap, 64 KiB small-file packing
 
@@ -487,12 +485,26 @@ fn time_patch_calls(n: u64) -> f64 {
 }
 
 /// Commit time of n one-patch calls on one file: linear is ~4x per 4x calls.
-#[test]
-#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
 fn bench_many_patch_calls_scale_linearly() {
     for n in [4_000u64, 16_000, 64_000] {
         let runs: Vec<f64> = (0..TRIALS).map(|_| time_patch_calls(n)).collect();
         let (med, min, max) = median_min_max(&runs);
         println!("{n} patch calls: commit {med:.3} ms [{min:.3} .. {max:.3}]");
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+    let run_all = args.is_empty();
+    let run_overlay = run_all || args.iter().any(|a| a.contains("overlay"));
+    let run_patches = run_all || args.iter().any(|a| a.contains("patch"));
+    if run_overlay {
+        bench_overlay_commit_and_build_executor();
+    }
+    if run_patches {
+        bench_many_patch_calls_scale_linearly();
     }
 }

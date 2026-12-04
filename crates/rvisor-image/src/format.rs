@@ -16,7 +16,7 @@
 //! ```text
 //! Header (32 bytes, 8-byte aligned):
 //!   0..4   magic           = b"RVIM"
-//!   4..6   version         = 1u16 (no xattrs) or 2u16 (with trailing xattrs section)
+//!   4..6   version         = 2u16
 //!   6..8   flags           = 0u16 (reserved)
 //!   8..12  root_inode      = 1u32
 //!   12..16 inode_count     : u32 (>= 1)
@@ -33,7 +33,7 @@
 //! Variable tail:
 //!   string_pool : string_pool_len bytes (raw POSIX names and symlink targets)
 //!   config      : config_len bytes (ImageConfig UTF-8 length-prefixed lists and strings)
-//!   xattrs      : (version == 2 only) length-prefixed per-inode extended attributes table,
+//!   xattrs      : length-prefixed per-inode extended attributes table (0u32 when empty),
 //!                 strictly sorted by ascending inode_id and ascending unique xattr name
 //! ```
 
@@ -47,14 +47,8 @@ use crate::error::ImageError;
 /// Binary magic header identifying an `ImageIndex` payload (`"RVIM"`).
 pub const IMAGE_MAGIC: [u8; 4] = *b"RVIM";
 
-/// Current `ImageIndex` binary payload format version (`2`, adding optional trailing xattrs).
-///
-/// Images with no extended attributes continue to encode as version `1` for 100% byte-level
-/// compatibility with existing `RVIM` v1 digests and readers.
+/// Current (and sole supported) `ImageIndex` binary payload format version (`2`).
 pub const IMAGE_VERSION: u16 = 2;
-
-/// Minimum supported `ImageIndex` binary payload format version.
-pub const MIN_IMAGE_VERSION: u16 = 1;
 
 /// Standard Linux extended attribute name for file capabilities (`security.capability`).
 pub const XATTR_SECURITY_CAPABILITY: &[u8] = b"security.capability";
@@ -836,11 +830,10 @@ impl ImageIndex {
         }
     }
 
-    /// Encode this image index into its binary `RVIM` payload (excluding the `RVIX` envelope).
+    /// Encode this image index into its binary `RVIM` v2 payload (excluding the `RVIX` envelope).
     ///
-    /// When no inode carries extended attributes, emits `version = 1` (100% byte-identical to
-    /// `RVIM` v1). When at least one inode carries extended attributes, emits `version = 2` with
-    /// the deterministic trailing xattrs section appended after `config`.
+    /// Always emits `version = IMAGE_VERSION` (`2`) with the deterministic trailing xattrs section
+    /// appended after `config` (a 4-byte `0u32` count when no inode carries extended attributes).
     pub fn encode_payload(&self) -> Result<Vec<u8>, ImageError> {
         self.validate()?;
 
@@ -849,16 +842,8 @@ impl ImageIndex {
         let config_len = u32::try_from(config_bytes.len())
             .map_err(|_| ImageError::InvalidFormat("encoded config exceeds u32".into()))?;
 
-        let has_xattrs = self.has_xattrs();
-        let version: u16 = if has_xattrs {
-            IMAGE_VERSION
-        } else {
-            MIN_IMAGE_VERSION
-        };
         let mut xattr_bytes = Vec::new();
-        if has_xattrs {
-            encode_xattrs(&mut xattr_bytes, &self.xattrs)?;
-        }
+        encode_xattrs(&mut xattr_bytes, &self.xattrs)?;
 
         let inode_count = self.inodes.len() as u32;
         let dirent_count = self.dirents.len() as u32;
@@ -876,7 +861,7 @@ impl ImageIndex {
 
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&IMAGE_MAGIC);
-        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&IMAGE_VERSION.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
         out.extend_from_slice(&ROOT_INODE_ID.0.to_le_bytes());
         out.extend_from_slice(&inode_count.to_le_bytes());
@@ -896,9 +881,7 @@ impl ImageIndex {
         }
         out.extend_from_slice(&self.string_pool);
         out.extend_from_slice(&config_bytes);
-        if has_xattrs {
-            out.extend_from_slice(&xattr_bytes);
-        }
+        out.extend_from_slice(&xattr_bytes);
 
         debug_assert_eq!(out.len(), total_len);
         Ok(out)
@@ -932,7 +915,7 @@ impl ImageIndex {
         }
 
         let version = u16::from_le_bytes([payload[4], payload[5]]);
-        if !(MIN_IMAGE_VERSION..=IMAGE_VERSION).contains(&version) {
+        if version != IMAGE_VERSION {
             return Err(ImageError::UnsupportedVersion(version));
         }
 
@@ -1001,12 +984,6 @@ impl ImageIndex {
                 actual: payload.len(),
             });
         }
-        if version == MIN_IMAGE_VERSION && payload.len() > expected_total {
-            return Err(ImageError::InvalidFormat(format!(
-                "image payload has {} trailing bytes",
-                payload.len() - expected_total
-            )));
-        }
 
         let mut inodes = Vec::with_capacity(inode_count);
         let (inode_chunks, _) =
@@ -1031,11 +1008,7 @@ impl ImageIndex {
 
         let string_pool = payload[pool_start..config_start].to_vec();
         let config = decode_config(&payload[config_start..expected_total])?;
-        let xattrs = if version == IMAGE_VERSION {
-            decode_xattrs(&payload[expected_total..], inode_count)?
-        } else {
-            BTreeMap::new()
-        };
+        let xattrs = decode_xattrs(&payload[expected_total..], inode_count)?;
 
         let index = Self {
             config,
@@ -1205,11 +1178,6 @@ fn decode_xattrs(
 ) -> Result<BTreeMap<ImageInodeId, Vec<ImageXattr>>, ImageError> {
     let mut cursor = 0usize;
     let inode_xattr_count = read_u32(bytes, &mut cursor)? as usize;
-    if inode_xattr_count == 0 {
-        return Err(ImageError::InvalidFormat(
-            "v2 image xattrs section must contain at least one inode entry".into(),
-        ));
-    }
     if inode_xattr_count > inode_count {
         return Err(ImageError::InvalidFormat(format!(
             "xattrs inode count {inode_xattr_count} exceeds inode_count {inode_count}"

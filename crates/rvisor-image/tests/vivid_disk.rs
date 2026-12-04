@@ -18,7 +18,7 @@ use rvisor_image::{
 
 #[path = "support/vivid_images.rs"]
 mod vivid_images;
-use vivid_images::{ImageTreeBuilder, NodeSpec, build_rich_image, build_synthetic_image};
+use vivid_images::{ImageTreeBuilder, NodeSpec, build_rich_image};
 
 struct TempDir {
     path: PathBuf,
@@ -1146,99 +1146,6 @@ fn cleanup_after_injected_failure_between_mke2fs_and_debugfs() {
     );
     assert_eq!(dir_entry_count(&out_dir), 0);
     assert_eq!(dir_entry_count(&work_dir), 0);
-}
-
-#[test]
-#[ignore = "measurement: synthetic 300 MiB / 20k files and 1 GiB / 100k files"]
-fn measure_synthetic_large_images() {
-    let tmp = TempDir::new("measure");
-    let real_tools = root_disk_tools().expect("root_disk_tools");
-
-    let cases = [
-        ("300MiB-20k", 200usize, 100usize, 15_728usize),
-        ("1GiB-100k", 500usize, 200usize, 10_752usize),
-    ];
-
-    for (label, dirs, files_per_dir, file_size) in cases {
-        let case_dir = tmp.path.join(label);
-        fs::create_dir_all(&case_dir).unwrap();
-        let store = LocalDirStore::open(case_dir.join("store")).expect("open store");
-
-        let gen_start = Instant::now();
-        let (image_id, index) = build_synthetic_image(&store, dirs, files_per_dir, file_size);
-        let gen_dur = gen_start.elapsed();
-
-        let min_size = min_root_disk_size(&index, &[]).expect("min_root_disk_size");
-        let work_dir = case_dir.join("work");
-        let out = case_dir.join("disk.ext4");
-
-        // Run 1: clean timing with real mke2fs and real debugfs.
-        let mut opts = RootDiskOptions::new(min_size, work_dir.clone());
-        opts.tool_timeout = Duration::from_secs(600);
-        let stats = build_root_disk_with_tools(&store, &image_id, &opts, &out, &real_tools)
-            .expect("build_root_disk");
-        run_e2fsck(&out);
-
-        // Run 2: measure exact peak work_dir size at the handoff between mke2fs and debugfs
-        // (when staging + xattrs + debugfs script are all present on disk) without running debugfs.
-        let peak_file = case_dir.join("peak.txt");
-        let probe_debugfs = case_dir.join("probe-debugfs.sh");
-        let probe_script = format!(
-            "#!/bin/sh\n\
-             apparent=$(du -sb \"{}\") \n\
-             alloc=$(du -s --block-size=1 \"{}\") \n\
-             printf '%s\\n%s\\n' \"$apparent\" \"$alloc\" > \"{}\"\n\
-             exit 0\n",
-            work_dir.display(),
-            work_dir.display(),
-            peak_file.display()
-        );
-        fs::write(&probe_debugfs, probe_script).unwrap();
-        fs::set_permissions(&probe_debugfs, Permissions::from_mode(0o755)).unwrap();
-        let probe_out = case_dir.join("probe.ext4");
-        let probe_tools = RootDiskTools {
-            mke2fs: real_tools.mke2fs.clone(),
-            debugfs: probe_debugfs,
-        };
-        let _ = build_root_disk_with_tools(&store, &image_id, &opts, &probe_out, &probe_tools)
-            .expect("probe run");
-        let peak_text = fs::read_to_string(&peak_file).unwrap_or_default();
-        let mut peak_lines = peak_text.lines();
-        let peak_apparent: u64 = peak_lines
-            .next()
-            .and_then(|l| l.split_whitespace().next())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let peak_alloc: u64 = peak_lines
-            .next()
-            .and_then(|l| l.split_whitespace().next())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let _ = fs::remove_file(&probe_out);
-
-        let out_meta = fs::metadata(&out).unwrap();
-        let total = stats.stage_duration + stats.mke2fs_duration + stats.debugfs_duration;
-        println!(
-            "MEASURE {label}: files={} inodes={} logical_mib={:.1} disk_mib={:.1} \
-             stage_s={:.3} mke2fs_s={:.3} debugfs_s={:.3} total_s={:.3} \
-             peak_work_apparent_mib={:.1} peak_work_alloc_mib={:.1} \
-             out_alloc_mib={:.1} out_apparent_mib={:.1} (gen_s={:.3})",
-            dirs * files_per_dir,
-            stats.inode_count,
-            stats.staged_bytes as f64 / (1024.0 * 1024.0),
-            stats.size_bytes as f64 / (1024.0 * 1024.0),
-            stats.stage_duration.as_secs_f64(),
-            stats.mke2fs_duration.as_secs_f64(),
-            stats.debugfs_duration.as_secs_f64(),
-            total.as_secs_f64(),
-            peak_apparent as f64 / (1024.0 * 1024.0),
-            peak_alloc as f64 / (1024.0 * 1024.0),
-            (out_meta.blocks() * 512) as f64 / (1024.0 * 1024.0),
-            out_meta.len() as f64 / (1024.0 * 1024.0),
-            gen_dur.as_secs_f64(),
-        );
-        let _ = fs::remove_dir_all(&case_dir);
-    }
 }
 
 fn options(writer: RootDiskWriter, size_bytes: u64, work_dir: PathBuf) -> RootDiskOptions {

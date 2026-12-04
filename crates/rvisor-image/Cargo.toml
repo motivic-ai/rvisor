@@ -46,3 +46,15 @@ harness = false
 [[bench]]
 name = "ingest_dedup"
 harness = false
+
+[[bench]]
+name = "overlay_executor_bench"
+harness = false
+
+[[bench]]
+name = "storage_runsc_bench"
+harness = false
+
+[[bench]]
+name = "vivid_disk_measure"
+harness = false
