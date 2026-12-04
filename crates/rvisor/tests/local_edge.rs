@@ -246,13 +246,13 @@ fn local_edge_routes_to_sandbox() {
     let key = fs::read_to_string(env["RVISOR_API_KEY_FILE"]).unwrap();
     let api = env["RVISOR_API_URL"];
     let client = Client::new(ClientConfig::new(api).with_api_key(key.trim())).unwrap();
-    assert_eq!(client.list_workers().unwrap().len(), 1);
+    assert_eq!(client.admin().list_workers().unwrap().len(), 1);
 
     let pids: Vec<_> = fs::read_to_string(&pid_file)
         .unwrap()
         .lines()
         .map(|l| {
-            let entry = rvisor_sdk::parse_json(l).unwrap();
+            let entry = rvisor::json::parse_json(l).unwrap();
             (
                 entry.get("name").unwrap().as_str().unwrap().to_owned(),
                 PathBuf::from(format!(

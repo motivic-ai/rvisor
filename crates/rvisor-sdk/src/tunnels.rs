@@ -129,14 +129,25 @@ pub struct TunnelCurrent {
 }
 
 impl TunnelCurrent {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("tunnel_id".into(), JsonValue::from(self.tunnel_id.as_str()));
         obj.insert("auth".into(), JsonValue::from(self.auth.as_str()));
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for tunnel conflict `current`".into())
         })?;
@@ -165,14 +176,25 @@ pub struct TunnelGenerationCurrent {
 }
 
 impl TunnelGenerationCurrent {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("tunnel_id".into(), JsonValue::from(self.tunnel_id.as_str()));
         obj.insert("generation".into(), JsonValue::from(self.generation));
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for tunnel generation conflict `current`".into())
         })?;
@@ -223,13 +245,23 @@ pub struct TunnelInfo {
 
 impl TunnelInfo {
     /// Serialize to JSON including `"token"` (or `null` for public tunnels).
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         self.to_json_value_with_token(true)
     }
 
     /// Serialize to JSON omitting `"token"` for token-authenticated tunnels
     /// (used by CLI `tunnels --json` without `--show-tokens`).
-    pub fn to_json_value_redacted(&self) -> JsonValue {
+    /// Serialize to JSON with any bearer token redacted.
+    pub fn to_json_string_redacted(&self) -> String {
+        self.to_json_value_redacted().to_json_string()
+    }
+
+    pub(crate) fn to_json_value_redacted(&self) -> JsonValue {
         self.to_json_value_with_token(false)
     }
 
@@ -258,7 +290,13 @@ impl TunnelInfo {
     }
 
     /// Strict parser for tunnel JSON objects.
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for tunnel".into()))?;
@@ -374,7 +412,12 @@ pub struct TunnelList {
 }
 
 impl TunnelList {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "tunnels".into(),
@@ -383,7 +426,12 @@ impl TunnelList {
         JsonValue::Object(obj)
     }
 
-    pub fn to_json_value_redacted(&self) -> JsonValue {
+    /// Serialize to JSON with any bearer token redacted.
+    pub fn to_json_string_redacted(&self) -> String {
+        self.to_json_value_redacted().to_json_string()
+    }
+
+    pub(crate) fn to_json_value_redacted(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "tunnels".into(),
@@ -397,7 +445,13 @@ impl TunnelList {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for tunnel list".into()))?;
@@ -422,13 +476,24 @@ pub struct DeleteTunnelResponse {
 }
 
 impl DeleteTunnelResponse {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("removed".into(), JsonValue::from(self.removed));
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for delete tunnel response".into())
         })?;

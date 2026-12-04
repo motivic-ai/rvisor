@@ -7,6 +7,7 @@
 //!    including uppercase normalization, plain-text response fallback, `404 snapshot_not_found` -> exit 3,
 //!    and strict client-side digest validation without hitting the network (exit 2).
 
+use rvisor::json::{JsonValue, parse_json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
@@ -14,8 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-
-use rvisor_sdk::{JsonValue, parse_json};
 
 fn rvisor_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor")
@@ -192,7 +191,7 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 
     // Human `rvisor get` prints `last_snapshot: <hex64>`.
     let out_human = Command::new(rvisor_bin())
-        .args(["--url", &url, "get", "job-0000000000000001"])
+        .args(["--url", &url, "sandbox", "get", "job-0000000000000001"])
         .output()
         .expect("run get human");
     assert!(
@@ -208,7 +207,14 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 
     // JSON `rvisor get --json` includes `"last_snapshot"`.
     let out_json = Command::new(rvisor_bin())
-        .args(["--url", &url, "get", "job-0000000000000001", "--json"])
+        .args([
+            "--url",
+            &url,
+            "sandbox",
+            "get",
+            "job-0000000000000001",
+            "--json",
+        ])
         .output()
         .expect("run get --json");
     assert!(out_json.status.success());
@@ -223,7 +229,14 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 
     // `rvisor resume 0:1` omits `manifest_digest` so the API defaults to `last_snapshot`.
     let out_resume = Command::new(rvisor_bin())
-        .args(["--url", &url, "resume", "job-0000000000000001", "--json"])
+        .args([
+            "--url",
+            &url,
+            "sandbox",
+            "resume",
+            "job-0000000000000001",
+            "--json",
+        ])
         .output()
         .expect("run resume");
     assert!(
@@ -267,7 +280,7 @@ fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
             "--url",
             &url,
             "snapshot",
-            "delete",
+            "rm",
             &digest_a.to_uppercase(),
             "--json",
         ])
@@ -294,7 +307,7 @@ fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
         .args([
             "--url",
             &url,
-            "snapshots",
+            "snapshot",
             "rm",
             &digest_b,
             "--tenant-id",
@@ -316,7 +329,7 @@ fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
 
     // Plain-text fallback `deleted <hex64>\n`.
     let out_c = Command::new(rvisor_bin())
-        .args(["--url", &url, "snapshot", "delete", &digest_c, "--json"])
+        .args(["--url", &url, "snapshot", "rm", &digest_c, "--json"])
         .output()
         .expect("run snapshot delete plain-text");
     assert!(out_c.status.success());
@@ -332,7 +345,7 @@ fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
 
     // 404 snapshot_not_found -> exit code 3 (EXIT_NOT_FOUND).
     let out_404 = Command::new(rvisor_bin())
-        .args(["--url", &url, "snapshot", "delete", &digest_missing])
+        .args(["--url", &url, "snapshot", "rm", &digest_missing])
         .output()
         .expect("run snapshot delete 404");
     assert_eq!(out_404.status.code(), Some(3));
@@ -350,7 +363,7 @@ fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
 
     // Invalid digest fails client-side with exit code 2 (EXIT_USAGE) without hitting the network.
     let out_bad = Command::new(rvisor_bin())
-        .args(["--url", &url, "snapshot", "delete", "not-hex"])
+        .args(["--url", &url, "snapshot", "rm", "not-hex"])
         .output()
         .expect("run snapshot delete bad digest");
     assert_eq!(out_bad.status.code(), Some(2));

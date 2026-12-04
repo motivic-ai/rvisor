@@ -11,6 +11,9 @@
 //! - strict parsing of every malformed field & response invariant
 //! - `TunnelToken` / `TunnelInfo` / `Tunnel` / `Error` never print the secret through `Debug` or `Display`
 
+mod common;
+use common::{JsonObject, JsonValue, parse_json};
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -20,9 +23,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_sdk::{
-    Client, ClientConfig, DeleteTunnelResponse, Error, JobId, JsonObject, JsonValue,
-    MAX_TUNNELS_PER_SANDBOX, TunnelAuth, TunnelCurrent, TunnelGenerationCurrent, TunnelInfo,
-    TunnelList, TunnelToken, parse_json, validate_tunnel_id, validate_tunnel_port,
+    Client, ClientConfig, DeleteTunnelResponse, Error, JobId, MAX_TUNNELS_PER_SANDBOX, TunnelAuth,
+    TunnelCurrent, TunnelGenerationCurrent, TunnelInfo, TunnelList, TunnelToken,
+    validate_tunnel_id, validate_tunnel_port,
 };
 
 const TEST_JOB_ID: &str = "job-0000000000000001";
@@ -843,7 +846,7 @@ fn strict_parsing_rejects_every_malformed_field() {
         "created_at_unix_ms": 1700000000000
     }"#;
     let base_val = parse_json(valid_token_json).unwrap();
-    let parsed = TunnelInfo::from_json_value(&base_val).unwrap();
+    let parsed = TunnelInfo::from_json_str(&base_val.to_json_string()).unwrap();
     assert_eq!(parsed.port, 8080);
 
     // Public tunnel with null token or omitted token succeeds.
@@ -851,14 +854,14 @@ fn strict_parsing_rejects_every_malformed_field() {
     pub_obj.insert("auth".into(), JsonValue::from("public"));
     pub_obj.insert("token".into(), JsonValue::Null);
     assert!(
-        TunnelInfo::from_json_value(&JsonValue::Object(pub_obj.clone()))
+        TunnelInfo::from_json_str(&JsonValue::Object(pub_obj.clone()).to_json_string())
             .unwrap()
             .token
             .is_none()
     );
     pub_obj.remove("token");
     assert!(
-        TunnelInfo::from_json_value(&JsonValue::Object(pub_obj.clone()))
+        TunnelInfo::from_json_str(&JsonValue::Object(pub_obj.clone()).to_json_string())
             .unwrap()
             .token
             .is_none()
@@ -878,7 +881,7 @@ fn strict_parsing_rejects_every_malformed_field() {
         let mut obj = base_val.as_object().unwrap().clone();
         obj.remove(key);
         assert!(
-            TunnelInfo::from_json_value(&JsonValue::Object(obj)).is_err(),
+            TunnelInfo::from_json_str(&JsonValue::Object(obj).to_json_string()).is_err(),
             "missing `{key}` must fail"
         );
     }
@@ -917,7 +920,7 @@ fn strict_parsing_rejects_every_malformed_field() {
         let mut obj = base_val.as_object().unwrap().clone();
         obj.insert(key.into(), bad_val.clone());
         assert!(
-            TunnelInfo::from_json_value(&JsonValue::Object(obj)).is_err(),
+            TunnelInfo::from_json_str(&JsonValue::Object(obj).to_json_string()).is_err(),
             "`{key}`={bad_val:?} must fail"
         );
     }
@@ -931,22 +934,14 @@ fn strict_parsing_rejects_every_malformed_field() {
     ] {
         let mut obj = pub_obj.clone();
         obj.insert("token".into(), bad_tok);
-        let err = TunnelInfo::from_json_value(&JsonValue::Object(obj)).unwrap_err();
+        let err = TunnelInfo::from_json_str(&JsonValue::Object(obj).to_json_string()).unwrap_err();
         assert!(!err.to_string().contains("rvt_secret_should_not_leak"));
     }
 
     // List, Delete, Current, and validators.
-    assert!(TunnelList::from_json_value(&parse_json(r#"{"tunnels":"bad"}"#).unwrap()).is_err());
-    assert!(
-        DeleteTunnelResponse::from_json_value(&parse_json(r#"{"removed":"true"}"#).unwrap())
-            .is_err()
-    );
-    assert!(
-        TunnelCurrent::from_json_value(
-            &parse_json(r#"{"tunnel_id":"short","auth":"token"}"#).unwrap()
-        )
-        .is_err()
-    );
+    assert!(TunnelList::from_json_str(r#"{"tunnels":"bad"}"#).is_err());
+    assert!(DeleteTunnelResponse::from_json_str(r#"{"removed":"true"}"#).is_err());
+    assert!(TunnelCurrent::from_json_str(r#"{"tunnel_id":"short","auth":"token"}"#).is_err());
     assert!(validate_tunnel_port(0).is_err());
     assert!(validate_tunnel_id(&"A".repeat(32)).is_err());
 }
@@ -1310,8 +1305,8 @@ fn rotate_public_tunnel_returns_tunnel_not_token_auth() {
 
 #[test]
 fn malformed_tunnel_generation_conflict_current_is_rejected() {
-    let valid = TunnelGenerationCurrent::from_json_value(
-        &parse_json(r#"{"tunnel_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":3}"#).unwrap(),
+    let valid = TunnelGenerationCurrent::from_json_str(
+        r#"{"tunnel_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":3}"#,
     )
     .unwrap();
     assert_eq!(valid.generation, 3);
@@ -1324,7 +1319,7 @@ fn malformed_tunnel_generation_conflict_current_is_rejected() {
         r#"{"generation":2}"#,
     ] {
         assert!(
-            TunnelGenerationCurrent::from_json_value(&parse_json(bad_json).unwrap()).is_err(),
+            TunnelGenerationCurrent::from_json_str(bad_json).is_err(),
             "expected error for {bad_json}"
         );
     }

@@ -2,6 +2,9 @@
 
 //! Unit and live `rvisor-infra-api` tests for `runtime: rvisor | bare` (#603).
 
+mod common;
+use common::parse_json;
+
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -12,7 +15,7 @@ use std::time::Duration;
 
 use rvisor_sdk::{
     Client, ClientConfig, CreateSandboxRequest, CreateTenantRequest, Error, JobRuntime,
-    PreemptionOutcome, SandboxInfo, job_runtime_str, parse_digest, parse_job_runtime, parse_json,
+    PreemptionOutcome, SandboxInfo, job_runtime_str, parse_digest, parse_job_runtime,
 };
 
 const ADMIN_KEY: &str = "rvk_sdk_bare_runtime_admin";
@@ -135,10 +138,12 @@ fn parse_and_format_job_runtime() {
             "unexpected error for `{bad}`: {err}"
         );
     }
-    assert!(rvisor_sdk::functions::parse_job_runtime("vivid").is_err());
-    assert!(rvisor_sdk::functions::parse_job_runtime("VIVID").is_err());
-    assert!(rvisor_sdk::workflows::parse_job_runtime("vivid").is_err());
-    assert!(rvisor_sdk::workflows::parse_job_runtime("VIVID").is_err());
+    assert!(
+        CreateSandboxRequest::new()
+            .with_runtime(JobRuntime::Vivid)
+            .validate()
+            .is_ok()
+    );
 }
 
 #[test]
@@ -146,10 +151,11 @@ fn sandbox_info_parses_runtime_in_json_and_kv_and_allows_omission() {
     let json_bare =
         parse_json(r#"{"job_id":"job-0000000000000001","state":"pending","runtime":"bare"}"#)
             .unwrap();
-    let info = SandboxInfo::from_json_value(&json_bare).unwrap();
+    let info = SandboxInfo::from_json_str(&json_bare.to_json_string()).unwrap();
     assert_eq!(info.runtime, Some(JobRuntime::Bare));
     assert!(
-        info.to_json_value()
+        parse_json(&info.to_json_string())
+            .unwrap()
             .to_json_string()
             .contains(r#""runtime":"bare""#)
     );
@@ -157,42 +163,29 @@ fn sandbox_info_parses_runtime_in_json_and_kv_and_allows_omission() {
     let json_rvisor =
         parse_json(r#"{"job_id":"job-0000000000000002","state":"running","runtime":"rvisor"}"#)
             .unwrap();
-    let info = SandboxInfo::from_json_value(&json_rvisor).unwrap();
+    let info = SandboxInfo::from_json_str(&json_rvisor.to_json_string()).unwrap();
     assert_eq!(info.runtime, Some(JobRuntime::Rvisor));
 
     let json_vivid =
         parse_json(r#"{"job_id":"job-000000000000000b","state":"pending","runtime":"vivid"}"#)
             .unwrap();
-    let info = SandboxInfo::from_json_value(&json_vivid).unwrap();
+    let info = SandboxInfo::from_json_str(&json_vivid.to_json_string()).unwrap();
     assert_eq!(info.runtime, Some(JobRuntime::Vivid));
     assert!(
-        info.to_json_value()
+        parse_json(&info.to_json_string())
+            .unwrap()
             .to_json_string()
             .contains(r#""runtime":"vivid""#)
     );
-    assert!(info.to_kv_text().contains("runtime=vivid\n"));
-
     let json_omitted =
         parse_json(r#"{"job_id":"job-0000000000000003","state":"pending"}"#).unwrap();
-    let info = SandboxInfo::from_json_value(&json_omitted).unwrap();
+    let info = SandboxInfo::from_json_str(&json_omitted.to_json_string()).unwrap();
     assert_eq!(info.runtime, None);
 
     let json_null =
         parse_json(r#"{"job_id":"job-000000000000000y","state":"pending","runtime":null}"#)
             .unwrap();
-    let info = SandboxInfo::from_json_value(&json_null).unwrap();
-    assert_eq!(info.runtime, None);
-
-    let kv_bare = "job_id=job-0000000000000004\nstate=pending\nruntime=bare\n";
-    let info = SandboxInfo::from_kv_text(kv_bare).unwrap();
-    assert_eq!(info.runtime, Some(JobRuntime::Bare));
-
-    let kv_vivid = "job_id=job-000000000000000c\nstate=pending\nruntime=vivid\n";
-    let info = SandboxInfo::from_kv_text(kv_vivid).unwrap();
-    assert_eq!(info.runtime, Some(JobRuntime::Vivid));
-
-    let kv_omitted = "job_id=job-0000000000000005\nstate=pending\n";
-    let info = SandboxInfo::from_kv_text(kv_omitted).unwrap();
+    let info = SandboxInfo::from_json_str(&json_null.to_json_string()).unwrap();
     assert_eq!(info.runtime, None);
 
     for bad_payload in [
@@ -204,7 +197,7 @@ fn sandbox_info_parses_runtime_in_json_and_kv_and_allows_omission() {
     ] {
         let bad_json = parse_json(bad_payload).unwrap();
         assert!(
-            SandboxInfo::from_json_value(&bad_json).is_err(),
+            SandboxInfo::from_json_str(&bad_json.to_json_string()).is_err(),
             "expected error for `{bad_payload}`"
         );
     }
@@ -243,7 +236,7 @@ fn with_runtime_does_not_clobber_preemption_outcome() {
 fn create_sandbox_request_serializes_vivid_runtime() {
     let req = CreateSandboxRequest::new().with_runtime(JobRuntime::Vivid);
     assert_eq!(req.runtime, Some(JobRuntime::Vivid));
-    let json = req.to_json_value([0x11; 16]).unwrap().to_json_string();
+    let json = req.to_json_string([0x11; 16]).unwrap();
     assert!(
         json.contains(r#""runtime":"vivid""#),
         "expected runtime=vivid in payload: {json}"
@@ -259,8 +252,14 @@ fn live_bare_runtime_auth_lifecycle_and_visibility() {
     let admin = Client::new(ClientConfig::new(&api.http).with_api_key(ADMIN_KEY)).unwrap();
 
     // Create a tenant and issue a tenant API key.
-    admin.create_tenant(&CreateTenantRequest::new(1)).unwrap();
-    let issued = admin.issue_tenant_key(1, Some("tenant-key"), None).unwrap();
+    admin
+        .admin()
+        .create_tenant(&CreateTenantRequest::new(1))
+        .unwrap();
+    let issued = admin
+        .admin()
+        .issue_tenant_key(1, Some("tenant-key"), None)
+        .unwrap();
     let tenant = Client::new(ClientConfig::new(&api.http).with_api_key(&issued.api_key)).unwrap();
 
     // 1. Tenant key is refused with 403 forbidden_runtime for bare runtime.

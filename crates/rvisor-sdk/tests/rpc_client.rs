@@ -323,7 +323,7 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
         created.job_id
     );
     assert!(matches!(
-        rpc_only.list_workers(),
+        rpc_only.admin().list_workers(),
         Err(Error::InvalidConfig(_))
     ));
     let rpc_only_tpl = rpc_only

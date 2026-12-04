@@ -3,6 +3,7 @@
 //! CLI integration tests for `rvisor ingress acme-set|acme-get|cert-store|cert-list|cert-get`
 //! against both the in-process simulator (`SimServer`) and (when built) live `rvisor-infra-api`.
 
+use rvisor::json::{JsonValue, parse_json};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -12,7 +13,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use rvisor::sim::{SimConfig, SimServer};
-use rvisor_sdk::{JsonValue, parse_json};
 
 const SAMPLE_CERT_PEM: &str =
     "-----BEGIN CERTIFICATE-----\nMIIBCLICERTDATA\n-----END CERTIFICATE-----\n";
@@ -97,6 +97,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
         key,
         &[
             "--json",
+            "admin",
             "ingress",
             "acme-set",
             "cli.example.com",
@@ -126,7 +127,13 @@ fn cli_ingress_acme_and_certs_against_sim() {
     let r_get = run_cli(
         &url,
         key,
-        &["ingress", "acme-get", "cli.example.com", "tok_cli_1"],
+        &[
+            "admin",
+            "ingress",
+            "acme-get",
+            "cli.example.com",
+            "tok_cli_1",
+        ],
     );
     assert!(
         r_get.status.success(),
@@ -141,6 +148,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
         &url,
         key,
         &[
+            "admin",
             "ingress",
             "acme-set",
             "cli.example.com",
@@ -155,6 +163,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
         key,
         &[
             "--json",
+            "admin",
             "ingress",
             "acme-set",
             "--",
@@ -185,6 +194,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
         key,
         &[
             "--json",
+            "admin",
             "ingress",
             "acme-get",
             "--",
@@ -215,6 +225,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
         key,
         &[
             "--json",
+            "admin",
             "ingress",
             "cert-store",
             "77",
@@ -243,7 +254,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
     assert!(v_store.get("private_key").is_none());
 
     // 3. cert-list (human & JSON).
-    let r_list_json = run_cli(&url, key, &["--json", "ingress", "cert-list"]);
+    let r_list_json = run_cli(&url, key, &["--json", "admin", "ingress", "cert-list"]);
     assert!(r_list_json.status.success());
     assert_no_key_leak(&r_list_json, "cert-list json");
     let v_list = parse_json(std::str::from_utf8(&r_list_json.stdout).unwrap().trim()).unwrap();
@@ -257,14 +268,14 @@ fn cli_ingress_acme_and_certs_against_sim() {
         Some(77)
     );
 
-    let r_list_text = run_cli(&url, key, &["ingress", "cert-list"]);
+    let r_list_text = run_cli(&url, key, &["admin", "ingress", "cert-list"]);
     assert!(r_list_text.status.success());
     assert_no_key_leak(&r_list_text, "cert-list human");
     let s_list = String::from_utf8_lossy(&r_list_text.stdout);
     assert!(s_list.contains("cert_id=77"));
 
     // 4. cert-get (human & JSON).
-    let r_get_cert = run_cli(&url, key, &["ingress", "cert-get", "77"]);
+    let r_get_cert = run_cli(&url, key, &["admin", "ingress", "cert-get", "77"]);
     assert!(r_get_cert.status.success());
     assert_no_key_leak(&r_get_cert, "cert-get human");
     let s_cert = String::from_utf8_lossy(&r_get_cert.stdout);
@@ -277,6 +288,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
         key,
         &[
             "--json",
+            "admin",
             "ingress",
             "cert-store",
             "88",
@@ -304,7 +316,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
     let r_list_wc = run_cli(
         &url,
         key,
-        &["--json", "ingress", "cert-list", "--tenant", "0"],
+        &["--json", "admin", "ingress", "cert-list", "--tenant", "0"],
     );
     assert!(
         r_list_wc.status.success(),
@@ -330,7 +342,9 @@ fn cli_ingress_acme_and_certs_against_sim() {
     let r_get_wc = run_cli(
         &url,
         key,
-        &["--json", "ingress", "cert-get", "88", "--tenant", "0"],
+        &[
+            "--json", "admin", "ingress", "cert-get", "88", "--tenant", "0",
+        ],
     );
     assert!(
         r_get_wc.status.success(),
@@ -356,7 +370,14 @@ fn cli_ingress_acme_and_certs_against_sim() {
     let r_missing_key = run_cli(
         &url,
         key,
-        &["ingress", "cert-store", "78", "--cert-file", cert_path_s],
+        &[
+            "admin",
+            "ingress",
+            "cert-store",
+            "78",
+            "--cert-file",
+            cert_path_s,
+        ],
     );
     assert_eq!(r_missing_key.status.code(), Some(2));
 
@@ -364,6 +385,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
         &url,
         key,
         &[
+            "admin",
             "ingress",
             "cert-store",
             "78",
@@ -381,6 +403,7 @@ fn cli_ingress_acme_and_certs_against_sim() {
         &url,
         key,
         &[
+            "admin",
             "ingress",
             "cert-store",
             "0",
@@ -468,7 +491,7 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     let r_reg = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "ingress", "domain-register", host],
+        &["--json", "admin", "ingress", "domain-register", host],
     );
     assert!(r_reg.status.success());
     let v_reg = parse_json(std::str::from_utf8(&r_reg.stdout).unwrap().trim()).unwrap();
@@ -482,6 +505,7 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         Some(admin_key),
         &[
             "--json",
+            "admin",
             "ingress",
             "acme-set",
             host,
@@ -498,7 +522,7 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     let r_acme_get = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "ingress", "acme-get", host, "live_tok"],
+        &["--json", "admin", "ingress", "acme-get", host, "live_tok"],
     );
     assert!(r_acme_get.status.success());
     let v_acme = parse_json(std::str::from_utf8(&r_acme_get.stdout).unwrap().trim()).unwrap();
@@ -512,6 +536,7 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         Some(admin_key),
         &[
             "--json",
+            "admin",
             "ingress",
             "domain-verify",
             host,
@@ -526,6 +551,7 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         Some(admin_key),
         &[
             "--json",
+            "admin",
             "ingress",
             "cert-store",
             "501",
@@ -547,7 +573,7 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     let r_list = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "ingress", "cert-list"],
+        &["--json", "admin", "ingress", "cert-list"],
     );
     assert!(r_list.status.success());
     assert_no_key_leak(&r_list, "live cert-list");
@@ -555,7 +581,7 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     let r_get = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "ingress", "cert-get", "501"],
+        &["--json", "admin", "ingress", "cert-get", "501"],
     );
     assert!(r_get.status.success());
     assert_no_key_leak(&r_get, "live cert-get");
@@ -568,6 +594,7 @@ fn cli_ingress_acme_and_certs_against_live_api() {
         Some(admin_key),
         &[
             "--json",
+            "admin",
             "ingress",
             "cert-store",
             "502",
@@ -588,7 +615,7 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     let r_list_wc = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "ingress", "cert-list", "--tenant", "0"],
+        &["--json", "admin", "ingress", "cert-list", "--tenant", "0"],
     );
     assert!(
         r_list_wc.status.success(),
@@ -616,7 +643,9 @@ fn cli_ingress_acme_and_certs_against_live_api() {
     let r_get_wc = run_cli(
         &api.http_url,
         Some(admin_key),
-        &["--json", "ingress", "cert-get", "502", "--tenant", "0"],
+        &[
+            "--json", "admin", "ingress", "cert-get", "502", "--tenant", "0",
+        ],
     );
     assert!(
         r_get_wc.status.success(),

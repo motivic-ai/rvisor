@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use crate::json::{JsonNumber, JsonObject, JsonValue, parse_json};
 #[cfg(target_os = "linux")]
 use rvisor_infra_ami::collect_linux_host_facts;
 use rvisor_infra_ami::{
@@ -19,7 +20,6 @@ use rvisor_infra_ami::{
     MachineQuery, MachineRegistry, StagePercentiles, SysfsProbePaths, VerifyTolerances,
     VersionRolloutWindow, collect_host_hardware_facts, cpu_caps, evaluate_ami_candidate,
 };
-use rvisor_sdk::{JsonNumber, JsonObject, JsonValue, parse_json};
 
 use crate::cli::{EXIT_ERROR, EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE};
 

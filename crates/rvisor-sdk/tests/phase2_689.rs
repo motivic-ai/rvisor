@@ -6,6 +6,9 @@
 //!    top-level JSON serialization, and RVRP->HTTP fallback).
 //! 3. Direct interactive attach tickets (`POST /v1/sandboxes/<id>/attach-ticket`).
 
+mod common;
+use common::parse_json;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,8 +24,7 @@ use rvisor_sdk::{
     ApiVersionInfo, AttachKind, AttachTargetKind, AttachTicketRequest, AttachTicketResponse,
     BINARY_VERSION, BINARY_VERSION_TAG, Client, ClientConfig, CreateSandboxRequest, Error,
     GpuRequirement, GuestArch, GuestOs, JobId, JobSchedulingConstraints, ResourceRange,
-    X_RVISOR_BINARY_VERSION_HEADER, attach_ticket_request_to_json,
-    attach_ticket_response_from_json, generate_request_id, parse_json,
+    X_RVISOR_BINARY_VERSION_HEADER, generate_request_id,
 };
 
 const ADMIN_KEY: &str = "rvk_sdk_phase2_689_admin";
@@ -271,7 +273,7 @@ fn constraints_builders_validation_and_json_serialization() {
         .with_sensitive(false);
 
     req.validate().expect("valid constraints");
-    let json = req.to_json_value(generate_request_id()).unwrap();
+    let json = parse_json(&req.to_json_string(generate_request_id()).unwrap()).unwrap();
     assert_eq!(json.get("arch").and_then(|v| v.as_str()), Some("aarch64"));
     assert_eq!(json.get("os").and_then(|v| v.as_str()), Some("linux"));
     assert_eq!(
@@ -298,7 +300,8 @@ fn constraints_builders_validation_and_json_serialization() {
         .with_ram_mib(512)
         .with_sensitive(true);
     sensitive_ok.validate().expect("sensitive fixed is valid");
-    let sensitive_json = sensitive_ok.to_json_value(generate_request_id()).unwrap();
+    let sensitive_json =
+        parse_json(&sensitive_ok.to_json_string(generate_request_id()).unwrap()).unwrap();
     assert_eq!(
         sensitive_json.get("sensitive").and_then(|v| v.as_bool()),
         Some(true)
@@ -404,7 +407,7 @@ fn api_version_info_json_and_plaintext_parsing() {
         r#"{"binary_version":1,"binary_version_tag":"v1","protocol_version":2,"record_version":3}"#,
     )
     .unwrap();
-    let info = ApiVersionInfo::from_json_value(&val, Some("v1".into())).unwrap();
+    let info = ApiVersionInfo::from_json_str(&val.to_json_string(), Some("v1".into())).unwrap();
     assert_eq!(info.binary_version, 1);
     assert_eq!(info.binary_version_tag, "v1");
     assert_eq!(info.protocol_version, Some(2));
@@ -426,31 +429,69 @@ fn api_version_info_json_and_plaintext_parsing() {
 
 #[test]
 fn attach_ticket_json_serialization_and_validation() {
+    let srv = MockServer::start(|req| {
+        let parsed = parse_json(&req.body).unwrap();
+        assert_eq!(parsed.get("kind").and_then(|v| v.as_str()), Some("exec"));
+        assert_eq!(parsed.get("offset").and_then(|v| v.as_u64()), Some(128));
+        assert_eq!(
+            parsed.get("kill_on_close").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        match req.path.as_str() {
+            "/v1/sandboxes/job-0000000000000007/attach-ticket" => (
+                200,
+                "OK",
+                "application/json",
+                vec![],
+                r#"{
+                    "ticket": "ed25519.payload.sig",
+                    "target_addr": "127.0.0.1:7443",
+                    "target_kind": "edge",
+                    "session_id": "0123456789abcdef0123456789abcdef",
+                    "expires_at_unix_ms": 1700000030000,
+                    "fallback_attach_url": "/v1/sandboxes/job-0000000000000007/attach"
+                }"#
+                .to_owned(),
+            ),
+            "/v1/sandboxes/job-0000000000000008/attach-ticket" => (
+                200,
+                "OK",
+                "application/json",
+                vec![],
+                r#"{
+                    "ticket": "tok",
+                    "target_addr": "127.0.0.1:7443",
+                    "target_kind": "worker",
+                    "session_id": "short",
+                    "expires_at_unix_ms": 1700000030000,
+                    "fallback_attach_url": "/v1/sandboxes/job-0000000000000008/attach"
+                }"#
+                .to_owned(),
+            ),
+            _ => (
+                200,
+                "OK",
+                "application/json",
+                vec![],
+                r#"{
+                    "ticket": "tok",
+                    "target_addr": "127.0.0.1:7443",
+                    "target_kind": "worker",
+                    "session_id": "0123456789abcdef0123456789abcdef",
+                    "expires_at_unix_ms": 1700000030000,
+                    "fallback_attach_url": "/wrong/path"
+                }"#
+                .to_owned(),
+            ),
+        }
+    });
+    let client = Client::connect(&srv.addr).unwrap();
     let req = AttachTicketRequest {
         kind: AttachKind::Exec,
         offset: 128,
         kill_on_close: true,
     };
-    let req_json = attach_ticket_request_to_json(&req);
-    assert_eq!(req_json.get("kind").and_then(|v| v.as_str()), Some("exec"));
-    assert_eq!(req_json.get("offset").and_then(|v| v.as_u64()), Some(128));
-    assert_eq!(
-        req_json.get("kill_on_close").and_then(|v| v.as_bool()),
-        Some(true)
-    );
-
-    let ok_json = parse_json(
-        r#"{
-            "ticket": "ed25519.payload.sig",
-            "target_addr": "127.0.0.1:7443",
-            "target_kind": "edge",
-            "session_id": "0123456789abcdef0123456789abcdef",
-            "expires_at_unix_ms": 1700000030000,
-            "fallback_attach_url": "/v1/sandboxes/job-0000000000000007/attach"
-        }"#,
-    )
-    .unwrap();
-    let parsed = attach_ticket_response_from_json(&ok_json).unwrap();
+    let parsed = client.issue_attach_ticket(JobId::new(0, 7), &req).unwrap();
     assert_eq!(
         parsed,
         AttachTicketResponse {
@@ -462,33 +503,8 @@ fn attach_ticket_json_serialization_and_validation() {
             fallback_attach_url: "/v1/sandboxes/job-0000000000000007/attach".into(),
         }
     );
-
-    // Invalid session_id or fallback_attach_url must be rejected.
-    let bad_session = parse_json(
-        r#"{
-            "ticket": "tok",
-            "target_addr": "127.0.0.1:7443",
-            "target_kind": "worker",
-            "session_id": "short",
-            "expires_at_unix_ms": 1700000030000,
-            "fallback_attach_url": "/v1/sandboxes/job-0000000000000007/attach"
-        }"#,
-    )
-    .unwrap();
-    assert!(attach_ticket_response_from_json(&bad_session).is_err());
-
-    let bad_fallback = parse_json(
-        r#"{
-            "ticket": "tok",
-            "target_addr": "127.0.0.1:7443",
-            "target_kind": "worker",
-            "session_id": "0123456789abcdef0123456789abcdef",
-            "expires_at_unix_ms": 1700000030000,
-            "fallback_attach_url": "/wrong/path"
-        }"#,
-    )
-    .unwrap();
-    assert!(attach_ticket_response_from_json(&bad_fallback).is_err());
+    assert!(client.issue_attach_ticket(JobId::new(0, 8), &req).is_err());
+    assert!(client.issue_attach_ticket(JobId::new(0, 9), &req).is_err());
 }
 
 #[test]

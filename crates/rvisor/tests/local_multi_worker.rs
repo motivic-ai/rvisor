@@ -2,6 +2,7 @@
 
 //! Multi-worker `rvisor local up --workers N` and `rvisor local smoke --workers N` integration tests.
 
+use rvisor::json::parse_json;
 use std::collections::BTreeSet;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use std::time::Duration;
 use rvisor::local::{LocalMode, LocalStack, LocalUpOptions, TempDirGuard, WorkerKind};
 use rvisor_sdk::{
     Client, ClientConfig, CreateSandboxRequest, JobTier, PreemptionOutcome, WaitOptions,
-    generate_request_id, parse_json,
+    generate_request_id,
 };
 
 fn rvisor_bin() -> &'static Path {
@@ -86,7 +87,7 @@ fn local_up_multi_null_workers_registers_two_workers_and_reaps_on_drop() {
     let api_addr = stack.api_addr();
     let client = Client::new(ClientConfig::new(stack.api_url())).expect("build client");
 
-    let workers = client.list_workers().expect("list workers");
+    let workers = client.admin().list_workers().expect("list workers");
     assert_eq!(
         workers.len(),
         2,
@@ -158,8 +159,8 @@ fn local_smoke_multi_null_workers_reports_two_workers() {
             "null",
             "--workers",
             "2",
-            "--startup-timeout-ms",
-            "15000",
+            "--startup-timeout",
+            "15000ms",
         ])
         .arg("--bin-dir")
         .arg(&bin_dir)

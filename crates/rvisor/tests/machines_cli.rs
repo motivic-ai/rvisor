@@ -3,6 +3,7 @@
 //! Hermetic black-box CLI integration tests for `rvisor machines` subcommands
 //! (`ls`, `show`, `cpu-class`, `check-version`, `probe`, `hillclimb`) backed by `rvisor-infra-ami`.
 
+use rvisor::json::{JsonValue, parse_json};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,6 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_infra_ami::{MachineCatalogSnapshot, MachineRegistry};
-use rvisor_sdk::{JsonValue, parse_json};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -75,7 +75,7 @@ fn machines_ls_table_and_json_deterministic_and_complete() {
     let builtin = MachineRegistry::builtin();
 
     // Human table mode
-    let out = run_rvisor(&["machines", "ls"]);
+    let out = run_rvisor(&["admin", "machines", "ls"]);
     assert!(
         out.status.success(),
         "stderr={}",
@@ -105,7 +105,7 @@ fn machines_ls_table_and_json_deterministic_and_complete() {
     assert!(stdout.contains("8x nvidia-h100"));
 
     // JSON mode (both local --json and global --json)
-    let out_json = run_rvisor(&["machines", "ls", "--json"]);
+    let out_json = run_rvisor(&["admin", "machines", "ls", "--json"]);
     assert!(out_json.status.success());
     let val = parse_json(std::str::from_utf8(&out_json.stdout).unwrap().trim()).unwrap();
     let obj = val.as_object().unwrap();
@@ -211,7 +211,7 @@ fn machines_ls_table_and_json_deterministic_and_complete() {
     );
 
     // Global --json produces identical output
-    let out_global = run_rvisor(&["--json", "machines", "ls"]);
+    let out_global = run_rvisor(&["--json", "admin", "machines", "ls"]);
     assert!(out_global.status.success());
     assert_eq!(out_global.stdout, out_json.stdout);
 }
@@ -219,7 +219,14 @@ fn machines_ls_table_and_json_deterministic_and_complete() {
 #[test]
 fn machines_ls_filters_and_rejects_invalid_inputs() {
     // --provider bare-metal
-    let out = run_rvisor(&["machines", "ls", "--provider", "bare-metal", "--json"]);
+    let out = run_rvisor(&[
+        "admin",
+        "machines",
+        "ls",
+        "--provider",
+        "bare-metal",
+        "--json",
+    ]);
     assert!(out.status.success());
     let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
     let machines = val
@@ -241,6 +248,7 @@ fn machines_ls_filters_and_rejects_invalid_inputs() {
 
     // --arch aarch64 --min-cpu-perf 1.25
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "ls",
         "--arch",
@@ -270,6 +278,7 @@ fn machines_ls_filters_and_rejects_invalid_inputs() {
 
     // --cpu-class zen5 --sensitive
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "ls",
         "--cpu-class",
@@ -297,7 +306,14 @@ fn machines_ls_filters_and_rejects_invalid_inputs() {
     assert_eq!(names, vec!["bm-zen5-32c", "m8a.16xlarge"]);
 
     // --gpu nvidia-h100:8 and --gpu nvidia-l40s
-    let out = run_rvisor(&["machines", "ls", "--gpu", "nvidia-h100:8", "--json"]);
+    let out = run_rvisor(&[
+        "admin",
+        "machines",
+        "ls",
+        "--gpu",
+        "nvidia-h100:8",
+        "--json",
+    ]);
     assert!(out.status.success());
     let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
     assert_eq!(
@@ -308,7 +324,7 @@ fn machines_ls_filters_and_rejects_invalid_inputs() {
         Some(1)
     );
 
-    let out = run_rvisor(&["machines", "ls", "--gpu", "nvidia-l40s", "--json"]);
+    let out = run_rvisor(&["admin", "machines", "ls", "--gpu", "nvidia-l40s", "--json"]);
     assert!(out.status.success());
     let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
     assert_eq!(
@@ -321,15 +337,15 @@ fn machines_ls_filters_and_rejects_invalid_inputs() {
 
     // Invalid filter rejections must fail with exit code 2
     let bad_invocations: &[&[&str]] = &[
-        &["machines", "ls", "--provider", "azure"],
-        &["machines", "ls", "--arch", "mips"],
-        &["machines", "ls", "--min-cpu-perf", "NaN"],
-        &["machines", "ls", "--min-cpu-perf", "inf"],
-        &["machines", "ls", "--min-cpu-perf", "-1.0"],
-        &["machines", "ls", "--gpu", "nvidia-h100:0"],
-        &["machines", "ls", "--gpu", ":4"],
-        &["machines", "ls", "--gpu", "nvidia-h100:abc"],
-        &["machines", "ls", "--bogus-flag"],
+        &["admin", "machines", "ls", "--provider", "azure"],
+        &["admin", "machines", "ls", "--arch", "mips"],
+        &["admin", "machines", "ls", "--min-cpu-perf", "NaN"],
+        &["admin", "machines", "ls", "--min-cpu-perf", "inf"],
+        &["admin", "machines", "ls", "--min-cpu-perf", "-1.0"],
+        &["admin", "machines", "ls", "--gpu", "nvidia-h100:0"],
+        &["admin", "machines", "ls", "--gpu", ":4"],
+        &["admin", "machines", "ls", "--gpu", "nvidia-h100:abc"],
+        &["admin", "machines", "ls", "--bogus-flag"],
     ];
     for args in bad_invocations {
         let out = run_rvisor(args);
@@ -345,7 +361,7 @@ fn machines_ls_filters_and_rejects_invalid_inputs() {
 #[test]
 fn machines_show_known_and_unknown() {
     // Human output
-    let out = run_rvisor(&["machines", "show", "bm-zen5-32c"]);
+    let out = run_rvisor(&["admin", "machines", "show", "bm-zen5-32c"]);
     assert!(
         out.status.success(),
         "stderr={}",
@@ -360,7 +376,7 @@ fn machines_show_known_and_unknown() {
     assert!(human.contains("not offered"));
 
     // JSON output
-    let out = run_rvisor(&["machines", "show", "m8a.16xlarge", "--json"]);
+    let out = run_rvisor(&["admin", "machines", "show", "m8a.16xlarge", "--json"]);
     assert!(out.status.success());
     let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
     let obj = val.as_object().unwrap();
@@ -375,7 +391,7 @@ fn machines_show_known_and_unknown() {
     assert_eq!(obj.get("gpu_kind"), Some(&JsonValue::Null));
 
     // Unknown machine type
-    let out = run_rvisor(&["machines", "show", "nonexistent.99xlarge"]);
+    let out = run_rvisor(&["admin", "machines", "show", "nonexistent.99xlarge"]);
     assert_eq!(out.status.code(), Some(3));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("nonexistent.99xlarge"),
@@ -387,7 +403,7 @@ fn machines_show_known_and_unknown() {
 #[test]
 fn machines_cpu_class_known_and_unknown() {
     // zen5 human
-    let out = run_rvisor(&["machines", "cpu-class", "zen5"]);
+    let out = run_rvisor(&["admin", "machines", "cpu-class", "zen5"]);
     assert!(out.status.success());
     let human = String::from_utf8_lossy(&out.stdout);
     assert!(human.contains("class_name: zen5"));
@@ -397,7 +413,7 @@ fn machines_cpu_class_known_and_unknown() {
     assert!(human.contains("bm-zen5-32c"));
 
     // graviton4 json
-    let out = run_rvisor(&["machines", "cpu-class", "graviton4", "--json"]);
+    let out = run_rvisor(&["admin", "machines", "cpu-class", "graviton4", "--json"]);
     assert!(out.status.success());
     let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
     let obj = val.as_object().unwrap();
@@ -425,7 +441,7 @@ fn machines_cpu_class_known_and_unknown() {
     assert!(machines.contains(&"bm-graviton4-32c"));
 
     // Unknown class returns non-zero and lists valid classes
-    let out = run_rvisor(&["machines", "cpu-class", "pentium4"]);
+    let out = run_rvisor(&["admin", "machines", "cpu-class", "pentium4"]);
     assert_eq!(out.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("pentium4"));
@@ -437,6 +453,7 @@ fn machines_cpu_class_known_and_unknown() {
 fn machines_check_version_pass_fail_malformed_and_json() {
     // In-window pass (human)
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "check-version",
         "--current",
@@ -453,6 +470,7 @@ fn machines_check_version_pass_fail_malformed_and_json() {
 
     // In-window pass (json)
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "check-version",
         "--current",
@@ -480,6 +498,7 @@ fn machines_check_version_pass_fail_malformed_and_json() {
 
     // Skew violation (human) -> exit 1
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "check-version",
         "--current",
@@ -492,6 +511,7 @@ fn machines_check_version_pass_fail_malformed_and_json() {
 
     // Skew violation (json) -> valid JSON + exit 1
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "check-version",
         "--current",
@@ -511,6 +531,7 @@ fn machines_check_version_pass_fail_malformed_and_json() {
 
     // Custom --max-skew allows v8 against v10
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "check-version",
         "--current",
@@ -525,6 +546,7 @@ fn machines_check_version_pass_fail_malformed_and_json() {
     // Malformed version tags -> exit 2
     for bad in ["v0", "10", "v01", "v", "v-1"] {
         let out = run_rvisor(&[
+            "admin",
             "machines",
             "check-version",
             "--current",
@@ -543,17 +565,17 @@ fn machines_check_version_pass_fail_malformed_and_json() {
 #[test]
 fn machines_help_flags_succeed() {
     for args in [
-        &["machines", "--help"][..],
-        &["machines", "-h"][..],
-        &["help", "machines"][..],
-        &["machines", "ls", "--help"][..],
-        &["machines", "show", "--help"][..],
-        &["machines", "cpu-class", "--help"][..],
-        &["machines", "check-version", "--help"][..],
-        &["machines", "probe", "--help"][..],
-        &["machines", "hillclimb", "--help"][..],
-        &["machines", "help", "probe"][..],
-        &["machines", "help", "hillclimb"][..],
+        &["admin", "machines", "--help"][..],
+        &["admin", "machines", "-h"][..],
+        &["admin", "machines", "--help"][..],
+        &["admin", "machines", "ls", "--help"][..],
+        &["admin", "machines", "show", "--help"][..],
+        &["admin", "machines", "cpu-class", "--help"][..],
+        &["admin", "machines", "check-version", "--help"][..],
+        &["admin", "machines", "probe", "--help"][..],
+        &["admin", "machines", "hillclimb", "--help"][..],
+        &["admin", "machines", "help", "probe"][..],
+        &["admin", "machines", "help", "hillclimb"][..],
     ] {
         let out = run_rvisor(args);
         assert!(
@@ -619,6 +641,7 @@ flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
 
     // 1. Human probe output
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "probe",
         "--sysfs-root",
@@ -643,6 +666,7 @@ flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
 
     // 2. JSON probe output
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "probe",
         "--sysfs-root",
@@ -675,6 +699,7 @@ flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
 
     // 3. --verify matching profile (human + json) -> exit 0
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "probe",
         "--sysfs-root",
@@ -694,6 +719,7 @@ flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
     assert!(String::from_utf8_lossy(&out.stdout).contains("verify: PASS"));
 
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "probe",
         "--sysfs-root",
@@ -725,6 +751,7 @@ flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
 
     // 4. --verify mismatched profile (human + json) -> exit 1
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "probe",
         "--sysfs-root",
@@ -744,6 +771,7 @@ flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
     );
 
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "probe",
         "--sysfs-root",
@@ -779,6 +807,7 @@ flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
 
     // 5. --verify unknown machine type -> exit 3 (matching `machines show`)
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "probe",
         "--sysfs-root",
@@ -804,6 +833,7 @@ flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
     let catalog_str = catalog_path.to_str().unwrap();
 
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "probe",
         "--sysfs-root",
@@ -832,7 +862,7 @@ flags\t\t: fpu sse4_2 aes pclmulqdq avx2 avx512f avx512_vnni avx512_bf16
 #[cfg(target_os = "linux")]
 #[test]
 fn machines_probe_live_linux_host_smoke() {
-    let out = run_rvisor(&["machines", "probe", "--json"]);
+    let out = run_rvisor(&["admin", "machines", "probe", "--json"]);
     assert!(
         out.status.success(),
         "live probe failed: stderr={}",
@@ -912,6 +942,7 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
 
     // Human table mode -> exit 0
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "hillclimb",
         "--baseline",
@@ -933,6 +964,7 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
 
     // Markdown mode -> exit 0
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "hillclimb",
         "--baseline",
@@ -946,6 +978,7 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
 
     // JSON mode -> exit 0
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "hillclimb",
         "--baseline",
@@ -991,6 +1024,7 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
     );
     let hold_path = fx.write("cand-hold.json", &hold_json);
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "hillclimb",
         "--baseline",
@@ -1030,6 +1064,7 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
     let reject_str = reject_path.to_str().unwrap();
 
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "hillclimb",
         "--baseline",
@@ -1068,6 +1103,7 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
 
     // Policy override: raise max_stage_p95_regression_ms to 400 -> now promotes (exit 0)
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "hillclimb",
         "--baseline",
@@ -1092,6 +1128,7 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
     let budget_path = fx.write("budget.json", r#"{"max_kernel_boot_ms": 500}"#);
     let budget_str = budget_path.to_str().unwrap();
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "hillclimb",
         "--baseline",
@@ -1114,6 +1151,7 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
     );
 
     let out = run_rvisor(&[
+        "admin",
         "machines",
         "hillclimb",
         "--baseline",
@@ -1134,9 +1172,10 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
     let missing_str = missing_path.to_str().unwrap();
 
     for args in [
-        &["machines", "hillclimb"][..],
-        &["machines", "hillclimb", "--baseline", baseline_str][..],
+        &["admin", "machines", "hillclimb"][..],
+        &["admin", "machines", "hillclimb", "--baseline", baseline_str][..],
         &[
+            "admin",
             "machines",
             "hillclimb",
             "--baseline",
@@ -1145,6 +1184,7 @@ fn machines_hillclimb_promote_hold_reject_policy_and_malformed() {
             promote_str,
         ][..],
         &[
+            "admin",
             "machines",
             "hillclimb",
             "--baseline",
@@ -1203,6 +1243,7 @@ fn machines_hillclimb_reads_manifest_host_features() {
     };
     let hillclimb = |baseline: &str, candidate: &str| {
         run_rvisor(&[
+            "admin",
             "machines",
             "hillclimb",
             "--baseline",

@@ -236,30 +236,7 @@ fn validate_optional_tenant_id(tenant_id: Option<u64>) -> Result<()> {
 // Enums & Wire Helpers
 // ============================================================================
 
-/// Convert [`JobRuntime`] to its wire string (`"rvisor"`, `"bare"` or `"vivid"`).
-pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
-    match runtime {
-        JobRuntime::Rvisor => "rvisor",
-        JobRuntime::Bare => "bare",
-        JobRuntime::Vivid => "vivid",
-    }
-}
-
-/// Parse [`JobRuntime`] from its wire string (`"rvisor"` or `"bare"`; `"vivid"` is sandboxes-only
-/// and refused by name).
-pub fn parse_job_runtime(raw: &str) -> Result<JobRuntime> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "rvisor" => Ok(JobRuntime::Rvisor),
-        "bare" => Ok(JobRuntime::Bare),
-        "vivid" => Err(Error::InvalidInput(
-            "runtime `vivid` is not supported for workflows: expected `rvisor` or `bare`"
-                .to_owned(),
-        )),
-        other => Err(Error::InvalidInput(format!(
-            "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
-        ))),
-    }
-}
+pub use crate::types::{job_runtime_str, parse_job_runtime};
 
 /// Lifecycle state of a workflow run.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -375,7 +352,12 @@ pub struct WorkflowDefinition {
 }
 
 impl WorkflowDefinition {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
         obj.insert("name".into(), JsonValue::from(self.name.as_str()));
@@ -414,7 +396,13 @@ impl WorkflowDefinition {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for WorkflowDefinition".into()))?;
@@ -453,6 +441,11 @@ impl WorkflowDefinition {
         let runtime_str = req_str(obj, "runtime", "WorkflowDefinition")?;
         let runtime = parse_job_runtime(&runtime_str)
             .map_err(|e| Error::Protocol(format!("invalid WorkflowDefinition.runtime: {e}")))?;
+        if runtime == JobRuntime::Vivid {
+            return Err(Error::Protocol(
+                "invalid WorkflowDefinition.runtime: `vivid` is not supported for workflows".into(),
+            ));
+        }
         let created_at_unix_ms = req_u64(obj, "created_at_unix_ms", "WorkflowDefinition")?;
         let updated_at_unix_ms = req_u64(obj, "updated_at_unix_ms", "WorkflowDefinition")?;
         Ok(Self {
@@ -481,7 +474,12 @@ pub struct WorkflowListResponse {
 }
 
 impl WorkflowListResponse {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "workflows".into(),
@@ -496,7 +494,13 @@ impl WorkflowListResponse {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for WorkflowListResponse".into())
         })?;
@@ -594,7 +598,12 @@ impl CreateWorkflowRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         validate_workflow_name(&self.name)?;
         validate_optional_tenant_id(self.tenant_id)?;
         if let Some(ref desc) = self.description {
@@ -731,7 +740,12 @@ impl PatchWorkflowRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         validate_optional_tenant_id(self.tenant_id)?;
         if let Some(Some(ref desc)) = self.description {
             validate_description(desc)?;
@@ -806,7 +820,12 @@ pub struct DeleteWorkflowResponse {
 }
 
 impl DeleteWorkflowResponse {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("deleted".into(), JsonValue::Bool(self.deleted));
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
@@ -818,7 +837,13 @@ impl DeleteWorkflowResponse {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for DeleteWorkflowResponse".into())
         })?;
@@ -851,7 +876,12 @@ pub struct WorkflowStepRecord {
 }
 
 impl WorkflowStepRecord {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("step_key".into(), JsonValue::from(self.step_key.as_str()));
         obj.insert("attempt".into(), JsonValue::from(self.attempt));
@@ -872,7 +902,13 @@ impl WorkflowStepRecord {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for WorkflowStepRecord".into()))?;
@@ -915,7 +951,12 @@ pub struct WorkflowRun {
 }
 
 impl WorkflowRun {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("run_id".into(), JsonValue::from(self.run_id.as_str()));
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
@@ -961,7 +1002,13 @@ impl WorkflowRun {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for WorkflowRun".into()))?;
@@ -1018,7 +1065,12 @@ pub struct WorkflowRunListResponse {
 }
 
 impl WorkflowRunListResponse {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "runs".into(),
@@ -1028,7 +1080,13 @@ impl WorkflowRunListResponse {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for WorkflowRunListResponse".into())
         })?;
@@ -1072,7 +1130,12 @@ impl StartWorkflowRunRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         validate_optional_tenant_id(self.tenant_id)?;
         if let Some(ref key) = self.idempotency_key {
             validate_idempotency_key(key)?;
@@ -1110,7 +1173,12 @@ impl ClaimWorkflowRunnerRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         validate_optional_tenant_id(self.tenant_id)?;
         if self.attempt == 0 {
             return Err(Error::InvalidInput("`attempt` must be >= 1".to_owned()));
@@ -1180,7 +1248,12 @@ impl RecordWorkflowStepRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         validate_optional_tenant_id(self.tenant_id)?;
         if let Some(ref digest) = self.output_digest {
             validate_output_digest(digest)?;
@@ -1238,7 +1311,12 @@ pub struct WorkflowStepCheckpointResponse {
 }
 
 impl WorkflowStepCheckpointResponse {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("run_id".into(), JsonValue::from(self.run_id.as_str()));
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
@@ -1257,7 +1335,13 @@ impl WorkflowStepCheckpointResponse {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for WorkflowStepCheckpointResponse".into())
         })?;

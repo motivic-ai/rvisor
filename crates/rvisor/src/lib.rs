@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! `rvisor` CLI, in-process Issue #4 simulator, and local stack orchestrator (Package I2).
+//! `rvisor` CLI, in-process simulator, local stack launcher, and dashboard proxy.
 
 pub mod cli;
 pub mod dashboard;
+#[doc(hidden)]
+pub mod json;
 pub mod local;
 pub mod machines;
 #[cfg(unix)]

@@ -6,6 +6,7 @@
 //! 3. `rvisor sandbox create` with `#794` scheduling constraint flags (wire JSON + client-side validation).
 //! 4. `rvisor sandbox attach-ticket <ID> [--kind pty|exec] [--offset N] [--kill-on-close] [--json]` (`POST /v1/sandboxes/<id>/attach-ticket`).
 
+use rvisor::json::{JsonValue, parse_json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
@@ -15,7 +16,6 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_protocol::{BINARY_VERSION, BINARY_VERSION_TAG};
-use rvisor_sdk::{JsonValue, parse_json};
 
 fn rvisor_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor")
@@ -284,7 +284,7 @@ fn cli_sandbox_create_with_794_constraints_wire_json_and_validation() {
             "avx512f",
             "--cpu-score",
             "1.5",
-            "--cpu",
+            "--cpu-class",
             "zen5",
             "--gpu",
             "h100:2",
@@ -353,7 +353,7 @@ fn cli_sandbox_create_with_794_constraints_wire_json_and_validation() {
     );
     assert_eq!(obj.get("sensitive"), None);
 
-    // Sensitive sandbox sends `"sensitive": true` and omits burst limit fields.
+    // Dedicated sandbox sends `"sensitive": true` and omits burst limit fields.
     let out_sens = Command::new(rvisor_bin())
         .args([
             "--url",
@@ -364,7 +364,7 @@ fn cli_sandbox_create_with_794_constraints_wire_json_and_validation() {
             "2.0",
             "--ram-mib",
             "1024",
-            "--sensitive",
+            "--dedicated",
             "--json",
         ])
         .output()
@@ -396,14 +396,14 @@ fn cli_sandbox_create_with_794_constraints_wire_json_and_validation() {
         &[
             "sandbox",
             "create",
-            "--sensitive",
+            "--dedicated",
             "--vcpus",
             "1.0",
             "--vcpus-limit",
             "2.0",
         ][..],
         &["sandbox", "create", "--vcpus", "0.05"][..],
-        &["sandbox", "create", "--cpu-millis", "500", "--vcpus", "1.0"][..],
+        &["sandbox", "create", "--cpu", "500m", "--vcpus", "1.0"][..],
         &["sandbox", "create", "--arch", "arm64"][..],
     ] {
         let out = Command::new(rvisor_bin())
@@ -430,100 +430,10 @@ fn cli_sandbox_create_with_794_constraints_wire_json_and_validation() {
 }
 
 #[test]
-fn cli_sandbox_attach_ticket_json_and_human() {
-    let srv = MockApiServer::start();
-    let url = srv.url();
-
+fn cli_rejects_removed_attach_ticket_command() {
     let out = Command::new(rvisor_bin())
-        .args([
-            "--url",
-            &url,
-            "sandbox",
-            "attach-ticket",
-            "job-000000000000001a",
-            "--kind",
-            "exec",
-            "--offset",
-            "128",
-            "--kill-on-close",
-            "--json",
-        ])
+        .args(["attach-ticket", "job-000000000000001a"])
         .output()
-        .expect("run attach-ticket --json");
-    assert!(
-        out.status.success(),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).expect("valid JSON");
-    let obj = val.as_object().unwrap();
-    assert_eq!(
-        obj.get("job_id").and_then(JsonValue::as_str),
-        Some("job-000000000000001a")
-    );
-    assert_eq!(
-        obj.get("ticket").and_then(JsonValue::as_str),
-        Some("ed25519.mock.ticket")
-    );
-    assert_eq!(
-        obj.get("target_addr").and_then(JsonValue::as_str),
-        Some("127.0.0.1:7443")
-    );
-    assert_eq!(
-        obj.get("target_kind").and_then(JsonValue::as_str),
-        Some("worker")
-    );
-    assert_eq!(
-        obj.get("session_id").and_then(JsonValue::as_str),
-        Some("0123456789abcdef0123456789abcdef")
-    );
-    assert_eq!(
-        obj.get("expires_at_unix_ms").and_then(JsonValue::as_u64),
-        Some(1_900_000_000_000)
-    );
-    assert_eq!(
-        obj.get("fallback_attach_url").and_then(JsonValue::as_str),
-        Some("/v1/sandboxes/job-000000000000001a/attach")
-    );
-
-    let reqs = srv.take_requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].method, "POST");
-    assert_eq!(
-        reqs[0].path,
-        "/v1/sandboxes/job-000000000000001a/attach-ticket"
-    );
-    let req_wire = parse_json(&reqs[0].body).expect("valid request JSON");
-    let req_obj = req_wire.as_object().unwrap();
-    assert_eq!(
-        req_obj.get("kind").and_then(JsonValue::as_str),
-        Some("exec")
-    );
-    assert_eq!(req_obj.get("offset").and_then(JsonValue::as_u64), Some(128));
-    assert_eq!(
-        req_obj.get("kill_on_close").and_then(JsonValue::as_bool),
-        Some(true)
-    );
-
-    // Human-readable output
-    let out_human = Command::new(rvisor_bin())
-        .args([
-            "--url",
-            &url,
-            "sandbox",
-            "attach-ticket",
-            "job-000000000000001a",
-        ])
-        .output()
-        .expect("run attach-ticket human");
-    assert!(out_human.status.success());
-    let stdout_human = String::from_utf8_lossy(&out_human.stdout);
-    assert!(stdout_human.contains("job_id: job-000000000000001a"));
-    assert!(stdout_human.contains("target_addr: 127.0.0.1:7443"));
-    assert!(
-        stdout_human.contains("fallback_attach_url: /v1/sandboxes/job-000000000000001a/attach")
-    );
-    assert!(stdout_human.contains("ticket: ed25519.mock.ticket"));
+        .expect("run removed attach-ticket");
+    assert_eq!(out.status.code(), Some(2));
 }

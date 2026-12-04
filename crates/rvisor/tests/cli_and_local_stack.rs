@@ -6,6 +6,7 @@
 //! Shared-machine isolation: ephemeral port `0`, fresh PID+counter temporary directories,
 //! and RAII `ChildGuard` reaping every spawned subprocess by PID.
 
+use rvisor::json::{JsonValue, parse_json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -14,8 +15,6 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use rvisor_sdk::{JsonValue, parse_json};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -137,24 +136,12 @@ fn local_smoke_sim_and_strict_g1_succeed() {
         Some("simulated-ok")
     );
 
+    // `--strict-g1` was removed in Wave 2A; passing it must exit with usage error (2).
     let strict = Command::new(rvisor_bin())
         .args(["local", "smoke", "--mode", "sim", "--strict-g1", "--json"])
         .output()
-        .expect("run rvisor local smoke strict-g1");
-    assert!(
-        strict.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&strict.stderr)
-    );
-    let strict_json =
-        parse_json(&String::from_utf8_lossy(&strict.stdout)).expect("parse strict-g1 json");
-    assert_eq!(
-        strict_json
-            .as_object()
-            .and_then(|o| o.get("m2_m3_status"))
-            .and_then(|v| v.as_str()),
-        Some("strict-g1-501")
-    );
+        .expect("run rvisor local smoke --strict-g1");
+    assert_eq!(strict.status.code(), Some(2));
 }
 
 #[test]
@@ -253,7 +240,7 @@ fn local_up_sim_and_full_cli_lifecycle() {
     assert!(String::from_utf8_lossy(&health.stdout).contains("\"ok\""));
 
     // Create without required API key fails (401 -> exit code 1).
-    let unauth = run_cli(&url, None, &["create", "--json"]);
+    let unauth = run_cli(&url, None, &["sandbox", "create", "--json"]);
     assert_eq!(unauth.status.code(), Some(1));
 
     // Create sandbox with explicit request_id (idempotent).
@@ -263,6 +250,7 @@ fn local_up_sim_and_full_cli_lifecycle() {
         Some("test-secret-key"),
         &[
             "--json",
+            "sandbox",
             "create",
             "--request-id",
             req_id,
@@ -270,10 +258,10 @@ fn local_up_sim_and_full_cli_lifecycle() {
             "spot",
             "--preemption-outcome",
             "stop",
-            "--cpu-millis",
-            "1000",
-            "--memory-mib",
-            "512",
+            "--cpu",
+            "1000m",
+            "--memory",
+            "512Mi",
         ],
     );
     assert!(
@@ -293,7 +281,7 @@ fn local_up_sim_and_full_cli_lifecycle() {
     let c2 = run_cli(
         &url,
         Some("test-secret-key"),
-        &["--json", "create", "--request-id", req_id],
+        &["--json", "sandbox", "create", "--request-id", req_id],
     );
     assert!(c2.status.success());
     let c2_json = parse_json(&String::from_utf8_lossy(&c2.stdout)).expect("parse retry json");
@@ -306,11 +294,15 @@ fn local_up_sim_and_full_cli_lifecycle() {
     );
 
     // List sandboxes and workers.
-    let ls = run_cli(&url, Some("test-secret-key"), &["--json", "ls"]);
+    let ls = run_cli(&url, Some("test-secret-key"), &["--json", "sandbox", "ls"]);
     assert!(ls.status.success());
     assert!(String::from_utf8_lossy(&ls.stdout).contains(&job_id));
 
-    let workers = run_cli(&url, Some("test-secret-key"), &["--json", "workers"]);
+    let workers = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["--json", "admin", "workers"],
+    );
     assert!(workers.status.success());
     let workers_json = parse_json(std::str::from_utf8(&workers.stdout).unwrap()).unwrap();
     let first_worker = workers_json
@@ -346,7 +338,7 @@ fn local_up_sim_and_full_cli_lifecycle() {
         Some(4096)
     );
 
-    let workers_human = run_cli(&url, Some("test-secret-key"), &["workers"]);
+    let workers_human = run_cli(&url, Some("test-secret-key"), &["admin", "workers"]);
     assert!(workers_human.status.success());
     let workers_human_out = String::from_utf8_lossy(&workers_human.stdout);
     assert!(workers_human_out.contains("REGION"));
@@ -380,12 +372,16 @@ fn local_up_sim_and_full_cli_lifecycle() {
     let snap = run_cli(
         &url,
         Some("test-secret-key"),
-        &["--json", "snapshot", &job_id, "--mode", "fork"],
+        &["--json", "snapshot", "create", &job_id, "--mode", "live"],
     );
     assert!(snap.status.success());
     assert!(String::from_utf8_lossy(&snap.stdout).contains("snapshot_id"));
 
-    let forked = run_cli(&url, Some("test-secret-key"), &["--json", "fork", &job_id]);
+    let forked = run_cli(
+        &url,
+        Some("test-secret-key"),
+        &["--json", "sandbox", "fork", &job_id],
+    );
     assert!(forked.status.success());
     let forked_json = parse_json(&String::from_utf8_lossy(&forked.stdout)).expect("fork json");
     let forked_id = forked_json
@@ -400,14 +396,21 @@ fn local_up_sim_and_full_cli_lifecycle() {
     let term = run_cli(
         &url,
         Some("test-secret-key"),
-        &["--json", "terminate", &job_id, "--grace-ms", "2000"],
+        &[
+            "--json",
+            "sandbox",
+            "terminate",
+            &job_id,
+            "--grace",
+            "2000ms",
+        ],
     );
     assert!(term.status.success());
 
     let waited = run_cli(
         &url,
         Some("test-secret-key"),
-        &["--json", "wait", &job_id, "--timeout-ms", "5000"],
+        &["--json", "sandbox", "wait", &job_id, "--timeout", "5000ms"],
     );
     assert!(waited.status.success());
     let waited_json = parse_json(&String::from_utf8_lossy(&waited.stdout)).expect("wait json");
@@ -423,7 +426,7 @@ fn local_up_sim_and_full_cli_lifecycle() {
     let missing = run_cli(
         &url,
         Some("test-secret-key"),
-        &["get", "job-000000000000yghz"],
+        &["sandbox", "get", "job-000000000000yghz"],
     );
     assert_eq!(missing.status.code(), Some(3));
 
@@ -431,7 +434,7 @@ fn local_up_sim_and_full_cli_lifecycle() {
     let batch = run_cli(
         &url,
         Some("test-secret-key"),
-        &["create", "--tier", "batch"],
+        &["sandbox", "create", "--tier", "batch"],
     );
     assert_eq!(batch.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&batch.stderr).contains("JobTier::Batch"));
@@ -440,22 +443,22 @@ fn local_up_sim_and_full_cli_lifecycle() {
     let bad_within = run_cli(
         &url,
         Some("test-secret-key"),
-        &["create", "--tier", "spot", "--within-ms", "60000"],
+        &["sandbox", "create", "--tier", "spot", "--within", "60000ms"],
     );
     assert_eq!(bad_within.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_within.stderr).contains("within_ms"));
 
     let create_help = Command::new(rvisor_bin())
-        .args(["create", "--help"])
+        .args(["sandbox", "create", "--help"])
         .output()
-        .expect("run create --help");
+        .expect("run sandbox create --help");
     assert!(create_help.status.success());
     let help_text = String::from_utf8_lossy(&create_help.stdout);
     assert!(
         help_text.contains("--tier <on-demand|spot|batch>"),
         "{help_text}"
     );
-    assert!(help_text.contains("--within-ms <MS>"), "{help_text}");
+    assert!(help_text.contains("--within <DUR>"), "{help_text}");
 
     // Closing stdin causes `--exit-on-stdin-eof` to shut down cleanly.
     drop(stack.inner_mut().stdin.take());
@@ -468,34 +471,14 @@ fn local_up_sim_and_full_cli_lifecycle() {
 
 #[test]
 fn strict_g1_returns_exit_code_4_for_exec_snapshot_fork() {
-    let tmp = TempDir::new("strict-g1");
-    let addr_file = tmp.path().join("api.addr");
+    let srv = rvisor::sim::SimServer::start(rvisor::sim::SimConfig {
+        strict_g1: true,
+        ..rvisor::sim::SimConfig::default()
+    })
+    .expect("start strict-g1 sim");
+    let url = srv.api_url();
 
-    let mut stack = ChildGuard::new(
-        Command::new(rvisor_bin())
-            .args([
-                "local",
-                "up",
-                "--mode",
-                "sim",
-                "--strict-g1",
-                "--port",
-                "0",
-                "--addr-file",
-                addr_file.to_str().unwrap(),
-                "--exit-on-stdin-eof",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn strict-g1 local up"),
-    );
-
-    let addr = wait_for_nonempty_file(&addr_file, Duration::from_secs(5));
-    let url = format!("http://{addr}");
-
-    let created = run_cli(&url, None, &["--json", "create"]);
+    let created = run_cli(&url, None, &["--json", "sandbox", "create"]);
     assert!(created.status.success());
     let job_id = parse_json(&String::from_utf8_lossy(&created.stdout))
         .unwrap()
@@ -513,17 +496,17 @@ fn strict_g1_returns_exit_code_4_for_exec_snapshot_fork() {
         Some(4)
     );
     assert_eq!(
-        run_cli(&url, None, &["snapshot", &job_id]).status.code(),
+        run_cli(&url, None, &["snapshot", "create", &job_id])
+            .status
+            .code(),
         Some(4)
     );
     assert_eq!(
-        run_cli(&url, None, &["fork", &job_id]).status.code(),
+        run_cli(&url, None, &["sandbox", "fork", &job_id])
+            .status
+            .code(),
         Some(4)
     );
-
-    drop(stack.inner_mut().stdin.take());
-    let status = stack.inner_mut().wait().expect("wait strict-g1 exit");
-    assert!(status.success());
 }
 
 #[test]
@@ -585,7 +568,7 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
     }
 
     // 2. CLI create + resume via canonical --job-id flag, plus JOB_ID table header in `ls`.
-    let created = run_cli(&url, None, &["--json", "create"]);
+    let created = run_cli(&url, None, &["--json", "sandbox", "create"]);
     assert!(created.status.success());
     let job_id = parse_json(&String::from_utf8_lossy(&created.stdout))
         .unwrap()
@@ -595,20 +578,22 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
         .unwrap()
         .to_owned();
 
-    let ls_text = run_cli(&url, None, &["ls"]);
+    let ls_text = run_cli(&url, None, &["sandbox", "ls", "--wide"]);
     assert!(ls_text.status.success());
     let ls_stdout = String::from_utf8_lossy(&ls_text.stdout);
     assert!(
-        ls_stdout.contains("JOB_ID"),
-        "expected JOB_ID header in `rvisor ls`, got:\n{ls_stdout}"
+        ls_stdout.contains("ID"),
+        "expected ID header in `rvisor sandbox ls --wide`, got:\n{ls_stdout}"
     );
     assert!(
         ls_stdout.contains(" worker-0000000000001 "),
-        "expected the worker's id in `rvisor ls`, got:\n{ls_stdout}"
+        "expected the worker's id in `rvisor sandbox ls --wide`, got:\n{ls_stdout}"
     );
 
     // Only a stopped job is resumed: a running one is refused, and so is one that exited.
-    let resume = ["--json", "create", "--mode", "resume", "--job-id", &job_id];
+    let resume = [
+        "--json", "sandbox", "create", "--mode", "resume", "--job-id", &job_id,
+    ];
     let refused = run_cli(&url, None, &resume);
     assert!(!refused.status.success());
     assert!(
@@ -616,7 +601,11 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
         "expected conflict for a running job, got: {}",
         String::from_utf8_lossy(&refused.stderr)
     );
-    let stopped = run_cli(&url, None, &["snapshot", &job_id, "--mode", "stop"]);
+    let stopped = run_cli(
+        &url,
+        None,
+        &["snapshot", "create", &job_id, "--mode", "stop"],
+    );
     assert!(stopped.status.success());
     let resumed = run_cli(&url, None, &resume);
     assert!(
@@ -633,7 +622,7 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
         .to_owned();
     assert_eq!(resumed_id, job_id);
     assert!(
-        run_cli(&url, None, &["terminate", &job_id])
+        run_cli(&url, None, &["sandbox", "terminate", &job_id])
             .status
             .success()
     );
@@ -646,7 +635,7 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
     );
 
     // 3. CLI usage error returns exit code 2 (and preserves --job-id flag name in error).
-    let missing_val = run_cli(&url, None, &["create", "--job-id"]);
+    let missing_val = run_cli(&url, None, &["sandbox", "create", "--job-id"]);
     assert_eq!(missing_val.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&missing_val.stderr).contains("--job-id"),
@@ -657,10 +646,14 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
     // 4. The id is `job-` and 16 characters; the old `<shard>:<sequence>` form is a usage error.
     assert_eq!(job_id.len(), 20, "{job_id}");
     assert!(job_id.starts_with("job-"), "{job_id}");
-    assert!(run_cli(&url, None, &["get", &job_id]).status.success());
+    assert!(
+        run_cli(&url, None, &["sandbox", "get", &job_id])
+            .status
+            .success()
+    );
     for args in [
-        &["get", "0:1"][..],
-        &["create", "--mode", "resume", "--job-id", "0:1"][..],
+        &["sandbox", "get", "0:1"][..],
+        &["sandbox", "create", "--mode", "resume", "--job-id", "0:1"][..],
     ] {
         let old_form = run_cli(&url, None, args);
         assert_eq!(old_form.status.code(), Some(2), "{args:?}");
@@ -770,13 +763,14 @@ fn cli_and_sdk_frontend_readonly_surface() {
         None,
         &[
             "--json",
+            "sandbox",
             "create",
             "--tier",
             "on-demand",
-            "--cpu-millis",
-            "750",
-            "--memory-mib",
-            "512",
+            "--cpu",
+            "750m",
+            "--memory",
+            "512Mi",
         ],
     );
     assert!(create_out.status.success());
@@ -793,25 +787,34 @@ fn cli_and_sdk_frontend_readonly_surface() {
     // SDK client methods
     let client =
         rvisor_sdk::Client::new(rvisor_sdk::ClientConfig::new(&url)).expect("create sdk client");
-    let fe_sbs = client.frontend_sandboxes().expect("frontend_sandboxes");
+    let fe_sbs = client
+        .admin()
+        .frontend_sandboxes()
+        .expect("frontend_sandboxes");
     assert_eq!(fe_sbs.surface, "frontend_readonly_v1");
     assert_eq!(fe_sbs.summary.total, 1);
     assert_eq!(fe_sbs.summary.running, 1);
     assert_eq!(fe_sbs.sandboxes.len(), 1);
     assert_eq!(fe_sbs.sandboxes[0].info.job_id, job_id);
 
-    let fe_one = client.frontend_sandbox(job_id).expect("frontend_sandbox");
+    let fe_one = client
+        .admin()
+        .frontend_sandbox(job_id)
+        .expect("frontend_sandbox");
     assert_eq!(fe_one.surface, "frontend_readonly_v1");
     assert_eq!(fe_one.sandbox.tenant_id, Some(1));
     assert_eq!(fe_one.sandbox.cpu_millis, Some(750));
     assert_eq!(fe_one.sandbox.memory_mib, Some(512));
 
-    let fe_workers = client.frontend_workers().expect("frontend_workers");
+    let fe_workers = client.admin().frontend_workers().expect("frontend_workers");
     assert_eq!(fe_workers.surface, "frontend_readonly_v1");
     assert_eq!(fe_workers.summary.total, 1);
     assert_eq!(fe_workers.summary.ready, 1);
 
-    let fe_quotas = client.frontend_quotas(Some(1)).expect("frontend_quotas");
+    let fe_quotas = client
+        .admin()
+        .frontend_quotas(Some(1))
+        .expect("frontend_quotas");
     assert_eq!(fe_quotas.surface, "frontend_readonly_v1");
     assert_eq!(fe_quotas.quotas.len(), 1);
     assert_eq!(fe_quotas.quotas[0].tenant_id, 1);
@@ -820,72 +823,19 @@ fn cli_and_sdk_frontend_readonly_surface() {
 
     // tenant_id=0 is forbidden on the real server (`DEFAULT_TENANT_ID = 1`), so 404.
     assert!(matches!(
-        client.frontend_quotas(Some(0)),
-        Err(rvisor_sdk::Error::NotFound { .. })
+        client.admin().frontend_quotas(Some(0)),
+        Err(rvisor_sdk::Error::InvalidInput(_))
     ));
 
-    // CLI commands (`frontend sandboxes|sandbox|workers|quotas` and `quotas` shorthand)
-    let cli_sbs = run_cli(&url, None, &["--json", "frontend", "sandboxes"]);
-    assert!(cli_sbs.status.success());
-    let cli_sbs_json = parse_json(std::str::from_utf8(&cli_sbs.stdout).unwrap()).unwrap();
-    assert_eq!(
-        cli_sbs_json
-            .as_object()
-            .unwrap()
-            .get("surface")
-            .and_then(JsonValue::as_str),
-        Some("frontend_readonly_v1")
-    );
+    // Legacy `rvisor frontend` CLI command is removed; `rvisor admin quotas` remains.
+    let removed_fe = run_cli(&url, None, &["frontend", "sandboxes"]);
+    assert_eq!(removed_fe.status.code(), Some(2));
 
-    let cli_one = run_cli(&url, None, &["--json", "frontend", "sandbox", &job_id_str]);
-    assert!(cli_one.status.success());
-
-    let cli_workers = run_cli(&url, None, &["frontend", "workers"]);
-    assert!(cli_workers.status.success());
-    let cli_workers_out = String::from_utf8_lossy(&cli_workers.stdout);
-    assert!(cli_workers_out.contains("frontend_readonly_v1"));
-    assert!(cli_workers_out.contains("REGION"));
-    assert!(cli_workers_out.contains("AZ"));
-    assert!(cli_workers_out.contains("local-a"));
-    assert!(
-        cli_workers_out.contains("\nworker-0000000000001 "),
-        "{cli_workers_out}"
+    let cli_quotas = run_cli(
+        &url,
+        None,
+        &["--json", "admin", "quotas", "--tenant-id", "1"],
     );
-
-    let cli_workers_json = run_cli(&url, None, &["--json", "frontend", "workers"]);
-    assert!(cli_workers_json.status.success());
-    let fe_workers_val =
-        parse_json(std::str::from_utf8(&cli_workers_json.stdout).unwrap()).unwrap();
-    let fe_first_worker = fe_workers_val
-        .as_object()
-        .unwrap()
-        .get("workers")
-        .and_then(JsonValue::as_array)
-        .unwrap()[0]
-        .as_object()
-        .unwrap();
-    assert_eq!(
-        fe_first_worker.get("worker_id").and_then(JsonValue::as_str),
-        Some("worker-0000000000001")
-    );
-    assert_eq!(
-        fe_first_worker.get("region_id").and_then(JsonValue::as_str),
-        Some("local")
-    );
-    assert_eq!(
-        fe_first_worker.get("az_id").and_then(JsonValue::as_str),
-        Some("local-a")
-    );
-    assert_eq!(
-        fe_first_worker.get("cpus").and_then(JsonValue::as_u64),
-        Some(4)
-    );
-    assert_eq!(
-        fe_first_worker.get("mem_mb").and_then(JsonValue::as_u64),
-        Some(4096)
-    );
-
-    let cli_quotas = run_cli(&url, None, &["--json", "quotas", "--tenant-id", "1"]);
     assert!(cli_quotas.status.success());
     let cli_quotas_json = parse_json(std::str::from_utf8(&cli_quotas.stdout).unwrap()).unwrap();
     assert_eq!(
@@ -968,8 +918,8 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
                 addr_file.to_str().unwrap(),
                 "--api-key",
                 admin_key,
-                "--startup-timeout-ms",
-                "15000",
+                "--startup-timeout",
+                "15000ms",
                 "--exit-on-stdin-eof",
             ])
             .stdin(Stdio::piped())
@@ -983,7 +933,7 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
     let url = format!("http://{addr}");
 
     // Create a sandbox via CLI first.
-    let created = run_cli(&url, Some(admin_key), &["--json", "create"]);
+    let created = run_cli(&url, Some(admin_key), &["--json", "sandbox", "create"]);
     assert!(
         created.status.success(),
         "create failed: {}",
@@ -1002,14 +952,18 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
     let set_out = run_cli(
         &url,
         Some(admin_key),
-        &["--json", "alias", "set", "api-v1", &job_id_str],
+        &["--json", "admin", "alias", "set", "api-v1", &job_id_str],
     );
     assert!(
         set_out.status.success(),
         "alias set: {}",
         String::from_utf8_lossy(&set_out.stderr)
     );
-    let get_out = run_cli(&url, Some(admin_key), &["--json", "alias", "get", "api-v1"]);
+    let get_out = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "admin", "alias", "get", "api-v1"],
+    );
     assert!(get_out.status.success());
     assert_eq!(
         parse_json(std::str::from_utf8(&get_out.stdout).unwrap())
@@ -1020,16 +974,16 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
             .and_then(JsonValue::as_str),
         Some(job_id_str.as_str())
     );
-    let list_out = run_cli(&url, Some(admin_key), &["alias", "list"]);
+    let list_out = run_cli(&url, Some(admin_key), &["admin", "alias", "list"]);
     assert!(list_out.status.success());
     assert!(String::from_utf8_lossy(&list_out.stdout).contains("api-v1"));
     let del_out = run_cli(
         &url,
         Some(admin_key),
-        &["--json", "alias", "delete", "api-v1"],
+        &["--json", "admin", "alias", "delete", "api-v1"],
     );
     assert!(del_out.status.success());
-    let missing_alias = run_cli(&url, Some(admin_key), &["alias", "get", "api-v1"]);
+    let missing_alias = run_cli(&url, Some(admin_key), &["admin", "alias", "get", "api-v1"]);
     assert_eq!(missing_alias.status.code(), Some(3));
 
     // 2. CLI `rvisor tenant create|list|get|issue-key|keys|quotas`
@@ -1038,6 +992,7 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
         Some(admin_key),
         &[
             "--json",
+            "admin",
             "tenant",
             "create",
             "77",
@@ -1051,16 +1006,28 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
         "tenant create: {}",
         String::from_utf8_lossy(&t_create.stderr)
     );
-    let t_list = run_cli(&url, Some(admin_key), &["tenant", "list"]);
+    let t_list = run_cli(&url, Some(admin_key), &["admin", "tenant", "list"]);
     assert!(t_list.status.success());
     assert!(String::from_utf8_lossy(&t_list.stdout).contains("cli-acme"));
     let t_issue = run_cli(
         &url,
         Some(admin_key),
-        &["--json", "tenant", "issue-key", "77", "--label", "ci"],
+        &[
+            "--json",
+            "admin",
+            "tenant",
+            "issue-key",
+            "77",
+            "--label",
+            "ci",
+        ],
     );
     assert!(t_issue.status.success());
-    let t_keys = run_cli(&url, Some(admin_key), &["--json", "tenant", "keys", "77"]);
+    let t_keys = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "admin", "tenant", "keys", "77"],
+    );
     assert!(t_keys.status.success());
     assert_eq!(
         parse_json(std::str::from_utf8(&t_keys.stdout).unwrap())
@@ -1072,9 +1039,13 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
             .map(<[_]>::len),
         Some(2)
     );
-    let t_get = run_cli(&url, Some(admin_key), &["--json", "tenant", "get", "77"]);
+    let t_get = run_cli(
+        &url,
+        Some(admin_key),
+        &["--json", "admin", "tenant", "get", "77"],
+    );
     assert!(t_get.status.success());
-    let t_quotas = run_cli(&url, Some(admin_key), &["tenant", "quotas", "77"]);
+    let t_quotas = run_cli(&url, Some(admin_key), &["admin", "tenant", "quotas", "77"]);
     assert!(t_quotas.status.success());
     assert!(String::from_utf8_lossy(&t_quotas.stdout).contains("tenant_id=77"));
 
@@ -1083,7 +1054,7 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
     let d_reg = run_cli(
         &url,
         Some(admin_key),
-        &["--json", "ingress", "domain-register", host],
+        &["--json", "admin", "ingress", "domain-register", host],
     );
     assert!(
         d_reg.status.success(),
@@ -1101,7 +1072,7 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
     let d_get = run_cli(
         &url,
         Some(admin_key),
-        &["--json", "ingress", "domain-get", host],
+        &["--json", "admin", "ingress", "domain-get", host],
     );
     assert!(d_get.status.success());
     let d_ver = run_cli(
@@ -1109,6 +1080,7 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
         Some(admin_key),
         &[
             "--json",
+            "admin",
             "ingress",
             "domain-verify",
             host,
@@ -1126,6 +1098,7 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
         Some(admin_key),
         &[
             "--json",
+            "admin",
             "ingress",
             "route-set",
             host,
@@ -1143,7 +1116,7 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
     let r_lk = run_cli(
         &url,
         Some(admin_key),
-        &["--json", "ingress", "lookup", host],
+        &["--json", "admin", "ingress", "lookup", host],
     );
     assert!(
         r_lk.status.success(),
@@ -1169,7 +1142,7 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
             .and_then(JsonValue::as_u64),
         Some(8080)
     );
-    let r_lk_text = run_cli(&url, Some(admin_key), &["ingress", "lookup", host]);
+    let r_lk_text = run_cli(&url, Some(admin_key), &["admin", "ingress", "lookup", host]);
     assert!(r_lk_text.status.success());
     let r_lk_stdout = String::from_utf8_lossy(&r_lk_text.stdout);
     assert!(
@@ -1179,19 +1152,19 @@ fn cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack() {
     let r_del = run_cli(
         &url,
         Some(admin_key),
-        &["--json", "ingress", "route-delete", host],
+        &["--json", "admin", "ingress", "route-delete", host],
     );
     assert!(r_del.status.success());
     let d_rev = run_cli(
         &url,
         Some(admin_key),
-        &["--json", "ingress", "domain-revoke", host],
+        &["--json", "admin", "ingress", "domain-revoke", host],
     );
     assert!(d_rev.status.success());
 
     // Usage error exit code 2 on forbidden URL chars and path traversal segments.
     for bad in ["../bad", ".", ".."] {
-        let bad_alias = run_cli(&url, Some(admin_key), &["alias", "get", bad]);
+        let bad_alias = run_cli(&url, Some(admin_key), &["admin", "alias", "get", bad]);
         assert_eq!(
             bad_alias.status.code(),
             Some(2),
@@ -1253,7 +1226,7 @@ fn local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp() {
             .arg(&bin_dir)
             .arg("--env-file")
             .arg(&env_file)
-            .args(["--api-key", admin_key, "--startup-timeout-ms", "15000"])
+            .args(["--api-key", admin_key, "--startup-timeout", "15000ms"])
             .arg("--exit-on-stdin-eof")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -1275,20 +1248,32 @@ fn local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp() {
 
     // `--url rvrp://...` has no HTTP endpoint at all, so these calls can only succeed over RVRP.
     let rpc = |args: &[&str]| run_cli(&rpc_url, Some(admin_key), args);
-    let job = json_str(&rpc(&["--json", "create", "--tier", "spot"]), "job_id");
-    assert_eq!(json_str(&rpc(&["--json", "get", &job]), "job_id"), job);
-    let ls = rpc(&["--json", "ls"]);
+    let job = json_str(
+        &rpc(&["--json", "sandbox", "create", "--tier", "spot"]),
+        "job_id",
+    );
+    assert_eq!(
+        json_str(&rpc(&["--json", "sandbox", "get", &job]), "job_id"),
+        job
+    );
+    let ls = rpc(&["--json", "sandbox", "ls"]);
     assert!(String::from_utf8_lossy(&ls.stdout).contains(&job));
     assert!(rpc(&["health"]).status.success());
     assert_eq!(
-        rpc(&["get", "job-0000000000xsnjfz"]).status.code(),
+        rpc(&["sandbox", "get", "job-0000000000xsnjfz"])
+            .status
+            .code(),
         Some(3),
         "RVRP NotFound maps to exit code 3"
     );
-    assert_eq!(rpc(&["workers"]).status.code(), Some(2), "HTTP-only call");
-    let term = json_str(&rpc(&["--json", "terminate", &job]), "status");
+    assert_eq!(
+        rpc(&["admin", "workers"]).status.code(),
+        Some(2),
+        "HTTP-only call"
+    );
+    let term = json_str(&rpc(&["--json", "sandbox", "terminate", &job]), "status");
     assert_eq!(term, "delivered");
-    let waited = rpc(&["--json", "wait", &job, "--timeout-ms", "10000"]);
+    let waited = rpc(&["--json", "sandbox", "wait", &job, "--timeout", "10000ms"]);
     assert!(waited.status.success());
     assert!(String::from_utf8_lossy(&waited.stdout).contains("\"exit_code\":0"));
 
@@ -1297,19 +1282,23 @@ fn local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp() {
         .env("RVISOR_API_URL", &api_url)
         .env("RVISOR_RPC_URL", &rpc_url)
         .env("RVISOR_API_KEY", admin_key)
-        .args(["--json", "create"])
+        .args(["--json", "sandbox", "create"])
         .output()
         .unwrap();
     let job2 = json_str(&both, "job_id");
     assert_eq!(
         json_str(
-            &run_cli(&api_url, Some(admin_key), &["--json", "get", &job2]),
+            &run_cli(
+                &api_url,
+                Some(admin_key),
+                &["--json", "sandbox", "get", &job2]
+            ),
             "job_id"
         ),
         job2
     );
     assert!(
-        run_cli(&api_url, Some(admin_key), &["workers"])
+        run_cli(&api_url, Some(admin_key), &["admin", "workers"])
             .status
             .success()
     );
@@ -1329,7 +1318,7 @@ fn local_smoke_real_reports_rvrp_endpoint() {
         ])
         .arg("--bin-dir")
         .arg(&bin_dir)
-        .args(["--startup-timeout-ms", "15000"])
+        .args(["--startup-timeout", "15000ms"])
         .output()
         .unwrap();
     assert!(json_str(&out, "rpc_url").starts_with("rvrp://"));
@@ -1341,7 +1330,7 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
     let url = srv.api_url();
 
     // Create a running sandbox.
-    let created = run_cli(&url, None, &["--json", "create"]);
+    let created = run_cli(&url, None, &["--json", "sandbox", "create"]);
     assert!(created.status.success());
     let job_id = json_str(&created, "job_id");
 
@@ -1349,7 +1338,7 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
     let snap_fork = run_cli(
         &url,
         None,
-        &["--json", "snapshot", &job_id, "--mode", "fork"],
+        &["--json", "snapshot", "create", &job_id, "--mode", "live"],
     );
     assert!(
         snap_fork.status.success(),
@@ -1374,7 +1363,10 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
         Some("fork")
     );
     assert_eq!(
-        json_str(&run_cli(&url, None, &["--json", "get", &job_id]), "state"),
+        json_str(
+            &run_cli(&url, None, &["--json", "sandbox", "get", &job_id]),
+            "state"
+        ),
         "running"
     );
 
@@ -1382,7 +1374,7 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
     let snap_text = run_cli(
         &url,
         None,
-        &["sandbox", "snapshot", &job_id, "--mode", "fork"],
+        &["sandbox", "snapshot", &job_id, "--mode", "live"],
     );
     assert!(snap_text.status.success());
     let snap_stdout = String::from_utf8_lossy(&snap_text.stdout);
@@ -1395,15 +1387,16 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
         None,
         &[
             "--json",
+            "sandbox",
             "clone",
             "--manifest-digest",
             &manifest_digest,
             "--tier",
             "spot",
-            "--cpu-millis",
-            "500",
-            "--memory-mib",
-            "256",
+            "--cpu",
+            "500m",
+            "--memory",
+            "256Mi",
             "--name",
             "clone-1",
             "--wait-ready",
@@ -1427,7 +1420,7 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
     assert!(String::from_utf8_lossy(&cloned_text.stdout).contains("job_id:"));
 
     // 3. Stop-mode snapshot transitions sandbox to `stopped`, then `resume` restores same job_id.
-    let stop = ["--json", "snapshot", &job_id, "--mode", "stop"];
+    let stop = ["--json", "snapshot", "create", &job_id, "--mode", "stop"];
     let snap_stop = run_cli(&url, None, &stop);
     assert!(
         snap_stop.status.success(),
@@ -1442,13 +1435,13 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
         json_str(&snap_stop, "snapshot_id")
     );
     let snapshot_refused = |mode: &str, code: &str| {
-        let out = run_cli(&url, None, &["snapshot", &job_id, "--mode", mode]);
+        let out = run_cli(&url, None, &["snapshot", "create", &job_id, "--mode", mode]);
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(&format!("HTTP 409 ({code})")), "{stderr}");
     };
-    snapshot_refused("fork", "not_running");
-    let stopped_info = run_cli(&url, None, &["--json", "get", &job_id]);
+    snapshot_refused("live", "not_running");
+    let stopped_info = run_cli(&url, None, &["--json", "sandbox", "get", &job_id]);
     assert_eq!(json_str(&stopped_info, "state"), "stopped");
     assert_eq!(json_str(&stopped_info, "last_snapshot"), stop_digest);
 
@@ -1467,7 +1460,7 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
 
     // 3b. `rvisor snapshot delete <hex64>` deletes the manifest and returns 404 on repeat.
     let stop_digest = json_str(&run_cli(&url, None, &stop), "manifest_digest");
-    let del_ok = run_cli(&url, None, &["--json", "snapshot", "delete", &stop_digest]);
+    let del_ok = run_cli(&url, None, &["--json", "snapshot", "rm", &stop_digest]);
     assert!(
         del_ok.status.success(),
         "snapshot delete failed: {}",
@@ -1475,41 +1468,55 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
     );
     assert_eq!(json_str(&del_ok, "manifest_digest"), stop_digest);
     assert_eq!(
-        run_cli(&url, None, &["snapshot", "delete", &stop_digest])
+        run_cli(&url, None, &["snapshot", "rm", &stop_digest])
             .status
             .code(),
         Some(3)
     );
     snapshot_refused("stop", "stop_not_recorded");
-    let info = run_cli(&url, None, &["--json", "get", &job_id]);
+    let info = run_cli(&url, None, &["--json", "sandbox", "get", &job_id]);
     assert_eq!(json_str(&info, "state"), "stopped");
     assert_eq!(json_str(&info, "last_snapshot"), stop_digest);
 
     assert!(
-        run_cli(&url, None, &["terminate", &job_id])
+        run_cli(&url, None, &["sandbox", "terminate", &job_id])
             .status
             .success()
     );
-    for mode in ["stop", "fork"] {
+    for mode in ["stop", "live"] {
         snapshot_refused(mode, "not_running");
-        let info = run_cli(&url, None, &["--json", "get", &job_id]);
+        let info = run_cli(&url, None, &["--json", "sandbox", "get", &job_id]);
         assert_eq!(json_str(&info, "state"), "exited");
         assert_eq!(json_str(&info, "last_snapshot"), stop_digest);
     }
 
     // 4. Error cases: missing --manifest-digest on clone, invalid snapshot mode, missing ID on resume.
-    assert_eq!(run_cli(&url, None, &["clone"]).status.code(), Some(2));
     assert_eq!(
-        run_cli(&url, None, &["clone", "--manifest-digest", "not-hex"])
-            .status
-            .code(),
+        run_cli(&url, None, &["sandbox", "clone"]).status.code(),
         Some(2)
     );
     assert_eq!(
-        run_cli(&url, None, &["snapshot", &job_id, "--mode", "bogus"])
-            .status
-            .code(),
+        run_cli(
+            &url,
+            None,
+            &["sandbox", "clone", "--manifest-digest", "not-hex"]
+        )
+        .status
+        .code(),
         Some(2)
     );
-    assert_eq!(run_cli(&url, None, &["resume"]).status.code(), Some(2));
+    assert_eq!(
+        run_cli(
+            &url,
+            None,
+            &["snapshot", "create", &job_id, "--mode", "bogus"]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_cli(&url, None, &["sandbox", "resume"]).status.code(),
+        Some(2)
+    );
 }

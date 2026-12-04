@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rvisor_sdk::{
     Client, ClientConfig, DEFAULT_EXEC_TIMEOUT_MS, Error, ExecRequest, ExecResponse, JobId,
-    MAX_EXEC_TIMEOUT_MS, parse_json,
+    MAX_EXEC_TIMEOUT_MS,
 };
 
 type ResponseFn = Box<dyn FnOnce(&str, &str, &str) -> Vec<u8> + Send>;
@@ -185,14 +185,11 @@ fn exec_error_mappings_prefer_error_code_and_preserve_api_fields() {
         "408 Request Timeout",
         r#"{"error":"exec_timeout","message":"command timed out","timeout_ms":450}"#.into(),
     ));
-    // 408 exec_timeout plain text without timeout_ms
-    replies.push(Box::new(|_, _, _| {
-        http_reply(
-            "408 Request Timeout",
-            "text/plain",
-            "error=exec_timeout\nmessage=timed out\n",
-        )
-    }));
+    // 408 exec_timeout JSON without timeout_ms
+    replies.push(json_reply(
+        "408 Request Timeout",
+        r#"{"error":"exec_timeout","message":"timed out"}"#.into(),
+    ));
     // 408 request_timeout stays HttpStatus (not a timeout variant)
     replies.push(json_reply(
         "408 Request Timeout",
@@ -503,31 +500,18 @@ fn exec_limit_and_payload_too_large_scoping_and_non_413_codes() {
 }
 
 #[test]
-fn plain_text_and_json_timeout_ms_parsing_rejects_invalid_values() {
+fn json_timeout_ms_parsing_rejects_invalid_values() {
     let mut replies: Vec<ResponseFn> = Vec::new();
-    // Plain-text valid ASCII digits
-    replies.push(Box::new(|_, _, _| {
-        http_reply(
-            "408 Request Timeout",
-            "text/plain",
-            "error=exec_timeout\nmessage=timed out\ntimeout_ms=450\n",
-        )
-    }));
-    // Plain-text non-ASCII / signed / fractional values must yield timeout_ms=None
-    for bad in ["+450", "-5", "1.5", "²", "٢", "abc", ""] {
-        let body = format!("error=exec_timeout\nmessage=timed out\ntimeout_ms={bad}\n");
-        replies.push(Box::new(move |_, _, _| {
-            http_reply("408 Request Timeout", "text/plain", &body)
-        }));
-    }
-    // JSON error body with wrong-type timeout_ms -> timeout_ms=None
+    replies.push(json_reply(
+        "408 Request Timeout",
+        r#"{"error":"exec_timeout","message":"timed out","timeout_ms":450}"#.to_owned(),
+    ));
     for bad_json in ["true", "false", "-5", "1.5", r#""450""#, "null"] {
         replies.push(json_reply(
             "408 Request Timeout",
             format!(r#"{{"error":"exec_timeout","message":"timed out","timeout_ms":{bad_json}}}"#),
         ));
     }
-    // JSON 200 body with wrong-type timeout_ms -> timeout_ms=None
     for bad_json in ["true", "false", "-5", "1.5", r#""450""#, "null"] {
         replies.push(json_reply(
             "200 OK",
@@ -540,26 +524,16 @@ fn plain_text_and_json_timeout_ms_parsing_rejects_invalid_values() {
     let id = JobId::new(0, 1);
     let req = ExecRequest::new(["/bin/true"]);
 
-    // Plain-text ASCII digits
     let err = client.exec_sandbox(id, &req).unwrap_err();
     assert!(err.is_timeout());
     assert_eq!(err.timeout_ms(), Some(450));
 
-    // Plain-text invalid values
-    for _ in 0..7 {
-        let err = client.exec_sandbox(id, &req).unwrap_err();
-        assert!(err.is_timeout(), "err={err:?}");
-        assert_eq!(err.timeout_ms(), None, "err={err:?}");
-    }
-
-    // JSON 408 error body wrong types
     for _ in 0..6 {
         let err = client.exec_sandbox(id, &req).unwrap_err();
         assert!(err.is_timeout(), "err={err:?}");
         assert_eq!(err.timeout_ms(), None, "err={err:?}");
     }
 
-    // JSON 200 body wrong types
     for _ in 0..6 {
         let resp = client.exec_sandbox(id, &req).unwrap();
         assert_eq!(resp.exit_code, 0);
@@ -632,12 +606,10 @@ fn exec_timeout_ms_validation_happens_before_request_and_response_parses_optiona
     assert_eq!(r_legacy.stdout, "legacy");
 
     // Round-trip ExecResponse JSON with and without timeout_ms.
-    let parsed_with = ExecResponse::from_json_value(&r_min.to_json_value()).unwrap();
+    let parsed_with = ExecResponse::from_json_str(&r_min.to_json_string()).unwrap();
     assert_eq!(parsed_with.timeout_ms, Some(1));
-    let parsed_without = ExecResponse::from_json_value(
-        &parse_json(r#"{"exit_code":0,"stdout":"","stderr":""}"#).unwrap(),
-    )
-    .unwrap();
+    let parsed_without =
+        ExecResponse::from_json_str(r#"{"exit_code":0,"stdout":"","stderr":""}"#).unwrap();
     assert_eq!(parsed_without.timeout_ms, None);
 }
 

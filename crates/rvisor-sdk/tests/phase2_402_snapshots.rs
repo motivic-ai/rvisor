@@ -10,6 +10,9 @@
 //!    and `resume_last_snapshot(id)`), omitting `manifest_digest` on the wire so the control plane
 //!    defaults to `last_snapshot`.
 
+mod common;
+use common::parse_json;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -20,7 +23,7 @@ use std::time::Duration;
 
 use rvisor_sdk::{
     ApiDeletedSnapshot, Client, ClientConfig, CreateSandboxRequest, Error, JobId, SandboxInfo,
-    parse_digest, parse_json, validate_snapshot_manifest_digest,
+    parse_digest, validate_snapshot_manifest_digest,
 };
 
 #[derive(Clone, Debug)]
@@ -173,8 +176,10 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
         ("GET", "/v1/sandboxes/job-0000000000000003") => (
             200,
             "OK",
-            "text/plain",
-            format!("job_id=job-0000000000000003\nstate=stopped\nlast_snapshot={snap_upper_c}\n"),
+            "application/json",
+            format!(
+                r#"{{"job_id":"job-0000000000000003","state":"stopped","last_snapshot":"{snap_upper_c}"}}"#
+            ),
         ),
         ("GET", "/v1/sandboxes") => (
             200,
@@ -199,19 +204,15 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
     assert_eq!(stopped.last_snapshot.as_deref(), Some(snap_hex.as_str()));
 
     // JSON round-trip preserves last_snapshot.
-    let roundtrip = SandboxInfo::from_json_value(&stopped.to_json_value()).expect("roundtrip");
+    let roundtrip = SandboxInfo::from_json_str(&stopped.to_json_string()).expect("roundtrip");
     assert_eq!(roundtrip.last_snapshot, stopped.last_snapshot);
-
-    // KV round-trip preserves last_snapshot.
-    let kv_roundtrip = SandboxInfo::from_kv_text(&stopped.to_kv_text()).expect("kv roundtrip");
-    assert_eq!(kv_roundtrip.last_snapshot, stopped.last_snapshot);
 
     let running = client.get_sandbox(JobId::new(0, 2)).expect("get 0:2");
     assert_eq!(running.last_snapshot, None);
 
-    let kv_stopped = client.get_sandbox(JobId::new(0, 3)).expect("get 0:3");
+    let upper_stopped = client.get_sandbox(JobId::new(0, 3)).expect("get 0:3");
     assert_eq!(
-        kv_stopped.last_snapshot.as_deref(),
+        upper_stopped.last_snapshot.as_deref(),
         Some(snap_lower.as_str())
     );
 
@@ -226,14 +227,14 @@ fn sandbox_info_last_snapshot_json_list_and_kv() {
     )
     .expect("parse json");
     assert!(matches!(
-        SandboxInfo::from_json_value(&bad_val),
+        SandboxInfo::from_json_str(&bad_val.to_json_string()),
         Err(Error::Protocol(_))
     ));
     let bad_type =
         parse_json(r#"{"job_id":"job-0000000000000009","state":"stopped","last_snapshot":123}"#)
             .expect("parse json");
     assert!(matches!(
-        SandboxInfo::from_json_value(&bad_type),
+        SandboxInfo::from_json_str(&bad_type.to_json_string()),
         Err(Error::Protocol(_))
     ));
 }

@@ -5,6 +5,8 @@
 //! Live tests spawn a real `rvisor-infra-registry` subprocess on `127.0.0.1:0`
 //! and skip cleanly when `rvisor-infra-registry` has not been built in this target profile.
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -14,7 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_sdk::json::parse_json;
 use rvisor_sdk::registry::{
     BuildEntry, BuildListResponse, ClearBaseImageResponse, CreateFamilyResponse,
     DeleteBuildResponse, DeleteProfileResponse, DeleteSnapshotResponse, DeleteTemplateResponse,
@@ -242,12 +243,7 @@ fn client_side_validation_before_network() {
 
 #[test]
 fn json_parsing_roundtrips_all_registry_schemas() {
-    let tmpl = TemplateEntry::from_json_value(
-        &parse_json(
-            r#"{"name":"py3","current_manifest":"d/11","schema_epoch":2,"pinned_manifests":[{"schema_epoch":1,"manifest":"d/00"}],"shape_class":4,"min_build":"0.2.0"}"#,
-        )
-        .unwrap(),
-    )
+    let tmpl = TemplateEntry::from_json_str(r#"{"name":"py3","current_manifest":"d/11","schema_epoch":2,"pinned_manifests":[{"schema_epoch":1,"manifest":"d/00"}],"shape_class":4,"min_build":"0.2.0"}"#)
     .unwrap();
     assert_eq!(tmpl.name, "py3");
     assert_eq!(tmpl.schema_epoch, 2);
@@ -255,139 +251,85 @@ fn json_parsing_roundtrips_all_registry_schemas() {
     assert_eq!(tmpl.shape_class, Some(4));
     assert_eq!(tmpl.min_build.as_deref(), Some("0.2.0"));
 
-    let res = TemplateResolution::from_json_value(
-        &parse_json(r#"{"name":"py3","schema_epoch":1,"manifest":"d/00"}"#).unwrap(),
-    )
-    .unwrap();
+    let res =
+        TemplateResolution::from_json_str(r#"{"name":"py3","schema_epoch":1,"manifest":"d/00"}"#)
+            .unwrap();
     assert_eq!(res.manifest, "d/00");
     assert_eq!(res.shape_class, None);
 
-    let del_t = DeleteTemplateResponse::from_json_value(
-        &parse_json(r#"{"deleted":true,"name":"py3"}"#).unwrap(),
-    )
-    .unwrap();
+    let del_t = DeleteTemplateResponse::from_json_str(r#"{"deleted":true,"name":"py3"}"#).unwrap();
     assert!(del_t.deleted);
 
-    let ret_t = RetireTemplateEpochResponse::from_json_value(
-        &parse_json(r#"{"retired":true,"name":"py3","schema_epoch":1}"#).unwrap(),
+    let ret_t = RetireTemplateEpochResponse::from_json_str(
+        r#"{"retired":true,"name":"py3","schema_epoch":1}"#,
     )
     .unwrap();
     assert!(ret_t.retired);
 
-    let bld = BuildEntry::from_json_value(
-        &parse_json(
-            r#"{"build_version":"0.2.0","build_index":"i/aa","min_schema_epoch":1,"max_schema_epoch":3,"active":true}"#,
-        )
-        .unwrap(),
-    )
+    let bld = BuildEntry::from_json_str(r#"{"build_version":"0.2.0","build_index":"i/aa","min_schema_epoch":1,"max_schema_epoch":3,"active":true}"#)
     .unwrap();
     assert_eq!(bld.build_version, "0.2.0");
     assert_eq!(bld.min_schema_epoch, 1);
     assert_eq!(bld.max_schema_epoch, 3);
     assert!(bld.active);
 
-    let blist = BuildListResponse::from_json_value(
-        &parse_json(
-            r#"{"builds":[{"build_version":"0.2.0","build_index":"i/aa","min_schema_epoch":1,"max_schema_epoch":3,"active":false}]}"#,
-        )
-        .unwrap(),
-    )
+    let blist = BuildListResponse::from_json_str(r#"{"builds":[{"build_version":"0.2.0","build_index":"i/aa","min_schema_epoch":1,"max_schema_epoch":3,"active":false}]}"#)
     .unwrap();
     assert_eq!(blist.builds.len(), 1);
     assert!(!blist.builds[0].active);
 
-    let del_b = DeleteBuildResponse::from_json_value(
-        &parse_json(r#"{"deleted":true,"build_version":"0.2.0"}"#).unwrap(),
-    )
-    .unwrap();
+    let del_b =
+        DeleteBuildResponse::from_json_str(r#"{"deleted":true,"build_version":"0.2.0"}"#).unwrap();
     assert!(del_b.deleted);
     assert_eq!(del_b.build_version, "0.2.0");
     assert_eq!(ret_t.schema_epoch, 1);
 
-    let snap = RegistrySnapshot::from_json_value(
-        &parse_json(
-            r#"{"snapshot_id":"s1","tenant_id":7,"manifest":"d/22","created_unix_ms":1000,"expires_unix_ms":null}"#,
-        )
-        .unwrap(),
-    )
+    let snap = RegistrySnapshot::from_json_str(r#"{"snapshot_id":"s1","tenant_id":7,"manifest":"d/22","created_unix_ms":1000,"expires_unix_ms":null}"#)
     .unwrap();
     assert_eq!(snap.tenant_id, 7);
     assert_eq!(snap.expires_unix_ms, None);
 
-    let del_s = DeleteSnapshotResponse::from_json_value(
-        &parse_json(r#"{"deleted":true,"snapshot_id":"s1"}"#).unwrap(),
-    )
-    .unwrap();
+    let del_s =
+        DeleteSnapshotResponse::from_json_str(r#"{"deleted":true,"snapshot_id":"s1"}"#).unwrap();
     assert!(del_s.deleted);
 
-    let cf = CreateFamilyResponse::from_json_value(
-        &parse_json(r#"{"family_id":3,"base_image":"d/33"}"#).unwrap(),
-    )
-    .unwrap();
+    let cf = CreateFamilyResponse::from_json_str(r#"{"family_id":3,"base_image":"d/33"}"#).unwrap();
     assert_eq!(cf.family_id, 3);
     assert_eq!(cf.base_image.as_deref(), Some("d/33"));
 
-    let fl = FamilyListResponse::from_json_value(
-        &parse_json(
-            r#"{"count":1,"families":[{"family_id":3,"base_image":null,"live_snapshot_count":2,"total_written_bytes":100,"dead_snapshot_bytes":20,"created_unix_ms":500,"earliest_death_ms":600,"last_death_ms":700}]}"#,
-        )
-        .unwrap(),
-    )
+    let fl = FamilyListResponse::from_json_str(r#"{"count":1,"families":[{"family_id":3,"base_image":null,"live_snapshot_count":2,"total_written_bytes":100,"dead_snapshot_bytes":20,"created_unix_ms":500,"earliest_death_ms":600,"last_death_ms":700}]}"#)
     .unwrap();
     assert_eq!(fl.count, 1);
     assert_eq!(fl.families[0].earliest_death_ms, Some(600));
 
-    let lease = FamilySnapshotLease::from_json_value(
-        &parse_json(
-            r#"{"family_id":3,"snapshot_id":"d/44","pinned":true,"pin_count":1,"lease_expires_ms":0,"added_delta_bytes":4096}"#,
-        )
-        .unwrap(),
-    )
+    let lease = FamilySnapshotLease::from_json_str(r#"{"family_id":3,"snapshot_id":"d/44","pinned":true,"pin_count":1,"lease_expires_ms":0,"added_delta_bytes":4096}"#)
     .unwrap();
     assert!(lease.pinned);
     assert_eq!(lease.added_delta_bytes, 4096);
 
-    let drop_s = DropFamilySnapshotResponse::from_json_value(
-        &parse_json(r#"{"dropped":true,"family_id":3,"snapshot_id":"d/44"}"#).unwrap(),
+    let drop_s = DropFamilySnapshotResponse::from_json_str(
+        r#"{"dropped":true,"family_id":3,"snapshot_id":"d/44"}"#,
     )
     .unwrap();
     assert!(drop_s.dropped);
 
-    let clear_b = ClearBaseImageResponse::from_json_value(
-        &parse_json(r#"{"family_id":3,"base_image":null}"#).unwrap(),
-    )
-    .unwrap();
+    let clear_b =
+        ClearBaseImageResponse::from_json_str(r#"{"family_id":3,"base_image":null}"#).unwrap();
     assert_eq!(clear_b.base_image, None);
 
-    let prof = ProfileHint::from_json_value(
-        &parse_json(
-            r#"{"target_blob":"d/55","workload_key":"api","tenant_id":9,"profile_blob_id":"d/66","hot_set_hint_blob_id":"d/77","generation":2,"lease_expires_ms":9999}"#,
-        )
-        .unwrap(),
-    )
+    let prof = ProfileHint::from_json_str(r#"{"target_blob":"d/55","workload_key":"api","tenant_id":9,"profile_blob_id":"d/66","hot_set_hint_blob_id":"d/77","generation":2,"lease_expires_ms":9999}"#)
     .unwrap();
     assert_eq!(prof.hot_set_hint_blob_id.as_deref(), Some("d/77"));
     assert_eq!(prof.generation, 2);
 
-    let del_p = DeleteProfileResponse::from_json_value(&parse_json(r#"{"removed":true}"#).unwrap())
-        .unwrap();
+    let del_p = DeleteProfileResponse::from_json_str(r#"{"removed":true}"#).unwrap();
     assert!(del_p.removed);
 
-    let gc = GcReport::from_json_value(
-        &parse_json(
-            r#"{"mark_start_ms":1,"root_count":2,"marked_count":3,"scanned_count":4,"deleted_count":5,"deleted_bytes":6,"skipped_fresh_count":7,"skipped_reserved_count":8,"skipped_version_race_count":9,"dangling_ref_count":0}"#,
-        )
-        .unwrap(),
-    )
+    let gc = GcReport::from_json_str(r#"{"mark_start_ms":1,"root_count":2,"marked_count":3,"scanned_count":4,"deleted_count":5,"deleted_bytes":6,"skipped_fresh_count":7,"skipped_reserved_count":8,"skipped_version_race_count":9,"dangling_ref_count":0}"#)
     .unwrap();
     assert_eq!(gc.deleted_bytes, 6);
 
-    let fgc = FamilyGcReport::from_json_value(
-        &parse_json(
-            r#"{"dead_families_purged":1,"live_families_swept":2,"blobs_deleted":3,"bytes_deleted":4,"blobs_condemned_to_staging":5,"bytes_condemned_to_staging":6,"metadata_bytes_read":7,"index_blobs_read":8,"max_reclaim_lag_ms":9,"failed_families":[{"family_id":10,"error":"boom"}]}"#,
-        )
-        .unwrap(),
-    )
+    let fgc = FamilyGcReport::from_json_str(r#"{"dead_families_purged":1,"live_families_swept":2,"blobs_deleted":3,"bytes_deleted":4,"blobs_condemned_to_staging":5,"bytes_condemned_to_staging":6,"metadata_bytes_read":7,"index_blobs_read":8,"max_reclaim_lag_ms":9,"failed_families":[{"family_id":10,"error":"boom"}]}"#)
     .unwrap();
     assert_eq!(fgc.failed_families.len(), 1);
     assert_eq!(fgc.failed_families[0].family_id, 10);

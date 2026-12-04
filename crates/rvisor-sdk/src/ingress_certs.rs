@@ -36,7 +36,12 @@ pub struct AcmeChallengeRecord {
 }
 
 impl AcmeChallengeRecord {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("hostname".into(), JsonValue::from(self.hostname.as_str()));
         obj.insert("token".into(), JsonValue::from(self.token.as_str()));
@@ -51,7 +56,13 @@ impl AcmeChallengeRecord {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for ACME challenge record".into())
         })?;
@@ -151,7 +162,12 @@ impl StoreCertificateRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         if self.cert_id == 0 {
             return Err(Error::InvalidInput(
                 "cert_id must be a non-zero unsigned integer".into(),
@@ -214,7 +230,12 @@ pub struct CertificateMetadata {
 }
 
 impl CertificateMetadata {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
         obj.insert("cert_id".into(), JsonValue::from(self.cert_id));
@@ -236,7 +257,13 @@ impl CertificateMetadata {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for certificate metadata".into())
         })?;
@@ -288,7 +315,12 @@ pub struct CertificateList {
 }
 
 impl CertificateList {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
         obj.insert(
@@ -303,7 +335,13 @@ impl CertificateList {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for certificate list".into()))?;

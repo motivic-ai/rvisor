@@ -1,4 +1,4 @@
-use crate::client::{Client, append_tenant_query, ensure_success};
+use crate::client::{AdminClient, Client, append_tenant_query, ensure_success};
 use crate::error::{Error, Result};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::types::validate_path_segment;
@@ -104,7 +104,12 @@ pub struct CronTrigger {
 }
 
 impl CronTrigger {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("schedule_id".into(), JsonValue::from(self.schedule_id));
         obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
@@ -162,7 +167,13 @@ impl CronTrigger {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for cron trigger".into()))?;
@@ -247,7 +258,12 @@ pub struct CronTriggerList {
 }
 
 impl CronTriggerList {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "triggers".into(),
@@ -261,7 +277,13 @@ impl CronTriggerList {
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for cron trigger list".into()))?;
@@ -284,14 +306,25 @@ pub struct DeleteCronTriggerResponse {
 }
 
 impl DeleteCronTriggerResponse {
-    pub fn to_json_value(&self) -> JsonValue {
+    /// Serialize this value to a JSON string.
+    pub fn to_json_string(&self) -> String {
+        self.to_json_value().to_json_string()
+    }
+
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("deleted".into(), JsonValue::from(self.deleted));
         obj.insert("name".into(), JsonValue::from(self.name.as_str()));
         JsonValue::Object(obj)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+    /// Parse this value from a JSON string.
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        let val = crate::json::parse_json(s.trim())?;
+        Self::from_json_value(&val)
+    }
+
+    pub(crate) fn from_json_value(val: &JsonValue) -> Result<Self> {
         let obj = val.as_object().ok_or_else(|| {
             Error::Protocol("expected JSON object for delete cron trigger response".into())
         })?;
@@ -374,7 +407,12 @@ impl CreateCronTriggerRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         let name = validate_cron_trigger_name(&self.name)?;
         let expr = validate_cron_expr_basic(&self.expr)?;
         validate_optional_target(&self.target_function, "target_function")?;
@@ -488,7 +526,12 @@ impl UpdateCronTriggerRequest {
         self
     }
 
-    pub fn to_json_value(&self) -> Result<JsonValue> {
+    /// Validate and serialize this request to a JSON string.
+    pub fn to_json_string(&self) -> Result<String> {
+        Ok(self.to_json_value()?.to_json_string())
+    }
+
+    pub(crate) fn to_json_value(&self) -> Result<JsonValue> {
         let expr = match self.expr.as_deref() {
             Some(raw) => Some(validate_cron_expr_basic(raw)?),
             None => None,
@@ -570,15 +613,6 @@ impl Client {
         CronTriggerList::from_json_value(&val)
     }
 
-    /// `GET /v1/internal/triggers/cron[?tenant_id=<id>]` — admin-only discovery listing cron triggers across tenants.
-    pub fn list_internal_cron_triggers(&self, tenant_id: Option<u64>) -> Result<CronTriggerList> {
-        let path = append_tenant_query("/v1/internal/triggers/cron".to_owned(), tenant_id)?;
-        let resp = self.http()?.request("GET", &path, &[], None)?;
-        ensure_success(&path, &resp, &[200])?;
-        let val = parse_json(resp.body_str()?.trim())?;
-        CronTriggerList::from_json_value(&val)
-    }
-
     /// `GET /v1/triggers/cron/<name>[?tenant_id=<id>]` — fetch one cron trigger.
     pub fn get_cron_trigger(&self, name: &str, tenant_id: Option<u64>) -> Result<CronTrigger> {
         let seg = validate_path_segment(name, "name")?;
@@ -620,5 +654,16 @@ impl Client {
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         DeleteCronTriggerResponse::from_json_value(&val)
+    }
+}
+
+impl AdminClient {
+    /// `GET /v1/internal/triggers/cron[?tenant_id=<id>]` — admin-only discovery listing cron triggers across tenants.
+    pub fn list_internal_cron_triggers(&self, tenant_id: Option<u64>) -> Result<CronTriggerList> {
+        let path = append_tenant_query("/v1/internal/triggers/cron".to_owned(), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        CronTriggerList::from_json_value(&val)
     }
 }
