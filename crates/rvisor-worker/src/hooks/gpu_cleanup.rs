@@ -10,7 +10,7 @@ use rvisor_protocol::JobId;
 use rvisor_warden_gpu::nvidia::GpuUuid;
 use rvisor_warden_gpu::scrub::{CleanMarkStoreError, GpuHealthChecker, GpuScrubber, GpuSlotKey};
 
-use super::gpu_scrub_cmd::{PersistedGpuScrubAdapter, unfinished_cleanup};
+use super::gpu_scrub_adapter::{PersistedGpuScrubAdapter, unfinished_cleanup};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum GpuCleanupReason {

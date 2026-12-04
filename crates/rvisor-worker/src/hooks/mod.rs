@@ -5,6 +5,7 @@
 //! composable per-job lifecycle hooks.
 
 mod gpu_cleanup;
+mod gpu_scrub_adapter;
 mod gpu_scrub_cmd;
 mod lifecycle;
 mod spec_validator;
@@ -14,15 +15,18 @@ mod tls_signer;
 mod tests;
 
 #[cfg(all(test, target_os = "linux"))]
+mod gpu_scrub_cmd_tests;
+#[cfg(all(test, target_os = "linux"))]
 mod gpu_scrub_tests;
 
 pub use gpu_cleanup::{
     DefaultGpuCleanupAdapter, GpuBrokerCleaner, GpuCleanupHook, GpuCleanupReason, GpuCleanupReport,
     GpuScrubAdapter, GpuSlotState,
 };
-pub use gpu_scrub_cmd::PersistedGpuScrubAdapter;
+pub use gpu_scrub_adapter::PersistedGpuScrubAdapter;
+pub(crate) use gpu_scrub_adapter::ScrubThread;
 pub(crate) use gpu_scrub_cmd::{
-    CommandGpuScrubber, DefaultHostGpuHealthChecker, DefaultHostGpuScrubber, ScrubThread,
+    CommandGpuScrubber, DefaultHostGpuHealthChecker, DefaultHostGpuScrubber,
 };
 pub(crate) use lifecycle::current_process_uid;
 pub use lifecycle::{
@@ -55,7 +59,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(all(test, target_os = "linux"))]
-use gpu_scrub_cmd::{LastOutputLine, ScrubWake};
+use gpu_scrub_adapter::ScrubWake;
+#[cfg(all(test, target_os = "linux"))]
+use gpu_scrub_cmd::LastOutputLine;
 #[cfg(all(test, target_os = "linux"))]
 use std::collections::HashSet;
 #[cfg(all(test, target_os = "linux"))]
