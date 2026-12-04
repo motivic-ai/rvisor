@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -665,25 +665,16 @@ pub(crate) fn build_wakeup_body(
     queued: u64,
     in_flight: u64,
 ) -> String {
-    let mut obj = BTreeMap::new();
+    let mut obj = json::Map::new();
     obj.insert(
         "service_id".to_owned(),
-        json::JsonValue::String(service_id.to_owned()),
+        json::Value::String(service_id.to_owned()),
     );
-    obj.insert(
-        "timeout_ms".to_owned(),
-        json::JsonValue::Number(json::JsonNumber::Uint(timeout_ms)),
-    );
-    obj.insert(
-        "queued".to_owned(),
-        json::JsonValue::Number(json::JsonNumber::Uint(queued)),
-    );
-    obj.insert(
-        "in_flight".to_owned(),
-        json::JsonValue::Number(json::JsonNumber::Uint(in_flight)),
-    );
-    obj.insert("wait".to_owned(), json::JsonValue::Bool(false));
-    json::JsonValue::Object(obj).to_json_string()
+    obj.insert("timeout_ms".to_owned(), json::Value::from(timeout_ms));
+    obj.insert("queued".to_owned(), json::Value::from(queued));
+    obj.insert("in_flight".to_owned(), json::Value::from(in_flight));
+    obj.insert("wait".to_owned(), json::Value::Bool(false));
+    json::to_string(&json::Value::Object(obj))
 }
 
 pub(crate) fn parse_wakeup_response(

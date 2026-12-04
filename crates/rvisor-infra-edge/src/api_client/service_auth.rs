@@ -106,7 +106,7 @@ pub(super) fn parse_service_auth_snapshot(
     }
     let entries = obj
         .get("tokens")
-        .and_then(json::JsonValue::as_array)
+        .and_then(json::Value::as_array)
         .ok_or_else(|| bad("missing `tokens` array"))?;
     let mut tokens = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -130,16 +130,7 @@ pub(super) fn parse_service_auth_snapshot(
 }
 
 pub(crate) fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    let digits = hex.as_bytes();
-    if digits.len() != 2 * N {
-        return None;
-    }
-    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let mut out = [0u8; N];
-    for (i, [hi, lo]) in digits.as_chunks::<2>().0.iter().enumerate() {
-        out[i] = (nibble(*hi)? << 4) | nibble(*lo)?;
-    }
-    Some(out)
+    rvisor_common::hex::decode_array(hex).ok()
 }
 
 /// Background poller keeping a [`HashedServiceAuth`] fed from the API on a fixed cadence.

@@ -1,29 +1,19 @@
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
 
-pub struct TempDir(pub PathBuf);
+pub struct TempDir(pub PathBuf, #[allow(dead_code)] tempfile::TempDir);
 
 impl TempDir {
     pub fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "rvisor-edge-tun-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("create temporary directory: {e}"),
-            }
-        }
+        let dir = tempfile::Builder::new()
+            .prefix("rvisor-edge-tun-")
+            .tempdir()
+            .expect("create temporary directory");
+        let path = dir.path().to_path_buf();
+        Self(path, dir)
     }
-}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    #[allow(dead_code)]
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 }

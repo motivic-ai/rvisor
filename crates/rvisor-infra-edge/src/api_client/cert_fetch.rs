@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt;
 
 use rvisor_protocol::TenantId;
@@ -75,20 +74,14 @@ impl HttpCertFetchClient {
     ) -> Result<FetchedCertMaterial, ApiClientError> {
         let normalized_host = normalize_cache_key(hostname)
             .ok_or_else(|| ApiClientError::InvalidInput("empty hostname".into()))?;
-        let mut obj = BTreeMap::new();
+        let mut obj = json::Map::new();
         obj.insert(
             "hostname".to_owned(),
-            json::JsonValue::String(normalized_host.clone()),
+            json::Value::String(normalized_host.clone()),
         );
-        obj.insert(
-            "tenant_id".to_owned(),
-            json::JsonValue::Number(json::JsonNumber::Uint(tenant_id)),
-        );
-        obj.insert(
-            "cert_id".to_owned(),
-            json::JsonValue::Number(json::JsonNumber::Uint(cert_id)),
-        );
-        let body = json::JsonValue::Object(obj).to_json_string();
+        obj.insert("tenant_id".to_owned(), json::Value::from(tenant_id));
+        obj.insert("cert_id".to_owned(), json::Value::from(cert_id));
+        let body = json::to_string(&json::Value::Object(obj));
         let token = self
             .config
             .signer_token

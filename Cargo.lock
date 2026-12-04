@@ -1213,6 +1213,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-pki-types",
+ "rvisor-common",
  "rvisor-infra-log",
  "rvisor-infra-svid",
  "rvisor-kernel-abi",
@@ -1229,8 +1230,8 @@ dependencies = [
  "rvisor-protocol",
  "rvisor-ring",
  "rvisor-worker-switch",
- "socket2",
  "tappers",
+ "tempfile",
  "tokio",
  "tokio-rustls",
 ]

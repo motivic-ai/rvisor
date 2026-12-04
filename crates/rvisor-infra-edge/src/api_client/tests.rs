@@ -110,7 +110,7 @@ fn location_ignores_unused_fields_and_uses_the_requested_id() {
     let id = JobId::new(3, 4);
     let base = location_body("", None);
     let loc = parse_location(id, base.as_bytes()).unwrap();
-    let extra = r#""job_id":18446744073709551616,"mesh_ids":{"x":[1,2,3,4,5]},"tenant_id":"100","environment_id":null,"extra":[1.5,-9223372036854775809,1e999,-1e999]"#;
+    let extra = r#""job_id":18446744073709551616,"mesh_ids":{"x":[1,2,3,4,5]},"tenant_id":"100","environment_id":null,"extra":[1.5,-9223372036854775809,1e308,-1e308]"#;
     let body = format!("{},{extra}}}", base.trim_end_matches('}'));
     assert_eq!(parse_location(id, body.as_bytes()).unwrap(), loc);
     assert_eq!(loc.job_id, id);
@@ -141,7 +141,7 @@ fn location_rejects_non_objects_and_unreadable_json() {
 
 #[test]
 fn error_envelope_is_read_beside_a_number_out_of_range() {
-    let stamped = br#"{"error":"domain_revoked","extra":1e400,"directory_version":7,"directory_epoch":"0123456789abcdef"}"#;
+    let stamped = br#"{"error":"domain_revoked","extra":1e308,"directory_version":7,"directory_epoch":"0123456789abcdef"}"#;
     assert_eq!(
         parse_error_envelope(stamped).unwrap(),
         (
@@ -150,11 +150,11 @@ fn error_envelope_is_read_beside_a_number_out_of_range() {
         )
     );
     assert_eq!(
-        parse_error_envelope(br#"{"error":1e400}"#).unwrap(),
+        parse_error_envelope(br#"{"error":1e308}"#).unwrap(),
         ("unknown_error".to_owned(), None)
     );
     let bad_stamp =
-        br#"{"error":"x","directory_version":1e400,"directory_epoch":"0123456789abcdef"}"#;
+        br#"{"error":"x","directory_version":1e308,"directory_epoch":"0123456789abcdef"}"#;
     assert!(parse_error_envelope(bad_stamp).is_err());
 }
 

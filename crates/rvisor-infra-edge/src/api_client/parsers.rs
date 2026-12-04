@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rvisor_common::json as common_json;
 use rvisor_protocol::JobId;
 
 use crate::blackout::derive_sandbox_ipv6;
@@ -47,7 +47,7 @@ fn parse_directory_epoch(raw: &str) -> Result<u64, ApiClientError> {
 }
 
 pub(super) fn required_directory_stamp(
-    obj: &BTreeMap<String, json::JsonValue>,
+    obj: &json::Map<String, json::Value>,
 ) -> Result<(u64, u64), ApiClientError> {
     let version = required_u64(obj, "directory_version")?;
     let epoch = parse_directory_epoch(required_str(obj, "directory_epoch")?)?;
@@ -55,7 +55,7 @@ pub(super) fn required_directory_stamp(
 }
 
 pub(super) fn optional_directory_stamp(
-    obj: &BTreeMap<String, json::JsonValue>,
+    obj: &json::Map<String, json::Value>,
 ) -> Result<Option<(u64, u64)>, ApiClientError> {
     if !obj.contains_key("directory_version") {
         return Ok(None);
@@ -71,7 +71,7 @@ pub(super) fn parse_error_envelope(
     {
         let code = obj
             .get("error")
-            .and_then(json::JsonValue::as_str)
+            .and_then(json::Value::as_str)
             .unwrap_or("unknown_error")
             .to_owned();
         let stamp = optional_directory_stamp(obj)?;
@@ -132,12 +132,8 @@ pub(super) fn parse_ingress_lookup(
         }
     };
 
-    let target_obj = obj
-        .get("target")
-        .and_then(json::JsonValue::as_object)
-        .ok_or_else(|| {
-            ApiClientError::InvalidResponse("missing or non-object `target` field".into())
-        })?;
+    let target_obj = common_json::req_object(obj, "target")
+        .map_err(|e| ApiClientError::InvalidResponse(e.to_string()))?;
 
     let target = match required_str(target_obj, "kind")? {
         "single_job" => {
@@ -202,12 +198,8 @@ pub(super) fn parse_ingress_lookup(
                 None => None,
             };
 
-            let replicas_arr = target_obj
-                .get("replicas")
-                .and_then(json::JsonValue::as_array)
-                .ok_or_else(|| {
-                    ApiClientError::InvalidResponse("missing or non-array `replicas` field".into())
-                })?;
+            let replicas_arr = common_json::req_array(target_obj, "replicas")
+                .map_err(|e| ApiClientError::InvalidResponse(e.to_string()))?;
             let mut replicas = Vec::with_capacity(replicas_arr.len());
             for item in replicas_arr {
                 let r_obj = item.as_object().ok_or_else(|| {
@@ -299,7 +291,7 @@ pub(super) fn parse_location(
 }
 
 fn parse_replica_endpoint(
-    r_obj: &BTreeMap<String, json::JsonValue>,
+    r_obj: &json::Map<String, json::Value>,
     job_id: JobId,
     data_prefix_48: [u8; 6],
 ) -> Result<SocketAddr, ApiClientError> {
@@ -335,7 +327,7 @@ fn parse_replica_endpoint(
 }
 
 fn parse_balancing_policy(
-    val: &json::JsonValue,
+    val: &json::Value,
     default_staleness_ms: u64,
 ) -> Result<BalancingPolicy, ApiClientError> {
     if let Some(shorthand) = val.as_str() {
@@ -426,68 +418,45 @@ pub fn parse_job_id(raw: &str) -> Result<JobId, ApiClientError> {
 }
 
 pub(super) fn required_str<'a>(
-    obj: &'a BTreeMap<String, json::JsonValue>,
+    obj: &'a json::Map<String, json::Value>,
     key: &str,
 ) -> Result<&'a str, ApiClientError> {
-    obj.get(key)
-        .and_then(json::JsonValue::as_str)
-        .ok_or_else(|| ApiClientError::InvalidResponse(format!("missing string field `{key}`")))
+    common_json::req_str(obj, key).map_err(|e| ApiClientError::InvalidResponse(e.to_string()))
 }
 
 pub(super) fn optional_str<'a>(
-    obj: &'a BTreeMap<String, json::JsonValue>,
+    obj: &'a json::Map<String, json::Value>,
     key: &str,
 ) -> Result<Option<&'a str>, ApiClientError> {
-    match obj.get(key) {
-        None | Some(json::JsonValue::Null) => Ok(None),
-        Some(json::JsonValue::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(ApiClientError::InvalidResponse(format!(
-            "field `{key}` must be a string or null"
-        ))),
-    }
+    common_json::opt_str(obj, key).map_err(|e| ApiClientError::InvalidResponse(e.to_string()))
 }
 
 pub(super) fn required_bool(
-    obj: &BTreeMap<String, json::JsonValue>,
+    obj: &json::Map<String, json::Value>,
     key: &str,
 ) -> Result<bool, ApiClientError> {
-    obj.get(key)
-        .and_then(json::JsonValue::as_bool)
-        .ok_or_else(|| ApiClientError::InvalidResponse(format!("missing bool field `{key}`")))
+    common_json::req_bool(obj, key).map_err(|e| ApiClientError::InvalidResponse(e.to_string()))
 }
 
 fn optional_bool(
-    obj: &BTreeMap<String, json::JsonValue>,
+    obj: &json::Map<String, json::Value>,
     key: &str,
 ) -> Result<Option<bool>, ApiClientError> {
-    match obj.get(key) {
-        None | Some(json::JsonValue::Null) => Ok(None),
-        Some(json::JsonValue::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(ApiClientError::InvalidResponse(format!(
-            "field `{key}` must be a bool or null"
-        ))),
-    }
+    common_json::opt_bool(obj, key).map_err(|e| ApiClientError::InvalidResponse(e.to_string()))
 }
 
 pub(super) fn required_u64(
-    obj: &BTreeMap<String, json::JsonValue>,
+    obj: &json::Map<String, json::Value>,
     key: &str,
 ) -> Result<u64, ApiClientError> {
-    obj.get(key)
-        .and_then(json::JsonValue::as_u64)
-        .ok_or_else(|| ApiClientError::InvalidResponse(format!("missing u64 field `{key}`")))
+    common_json::req_u64(obj, key).map_err(|e| ApiClientError::InvalidResponse(e.to_string()))
 }
 
 pub(super) fn optional_u64(
-    obj: &BTreeMap<String, json::JsonValue>,
+    obj: &json::Map<String, json::Value>,
     key: &str,
 ) -> Result<Option<u64>, ApiClientError> {
-    match obj.get(key) {
-        None | Some(json::JsonValue::Null) => Ok(None),
-        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
-            ApiClientError::InvalidResponse(format!("field `{key}` must be a u64 or null"))
-        }),
-    }
+    common_json::opt_u64(obj, key).map_err(|e| ApiClientError::InvalidResponse(e.to_string()))
 }
 
 pub(super) fn current_unix_ms() -> u64 {
