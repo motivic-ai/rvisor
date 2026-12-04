@@ -31,6 +31,7 @@ fn cli_create_inspect_and_ls_expose_runtime() {
             &url,
             "--api-key",
             ADMIN_KEY,
+            "sandbox",
             "create",
             "--runtime",
             "bare",
@@ -66,6 +67,7 @@ fn cli_create_inspect_and_ls_expose_runtime() {
             &url,
             "--api-key",
             ADMIN_KEY,
+            "sandbox",
             "create",
             "--runtime",
             "rvisor",
@@ -81,11 +83,19 @@ fn cli_create_inspect_and_ls_expose_runtime() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("runtime: rvisor"), "stdout={stdout}");
 
-    // 3. `rvisor inspect <bare_id>` human + JSON.
+    // 3. `rvisor sandbox get <bare_id>` human + JSON.
     let out = Command::new(rvisor_bin())
-        .args(["--url", &url, "--api-key", ADMIN_KEY, "inspect", &bare_id])
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            ADMIN_KEY,
+            "sandbox",
+            "get",
+            &bare_id,
+        ])
         .output()
-        .expect("run inspect");
+        .expect("run sandbox get");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("runtime: bare"), "stdout={stdout}");
@@ -96,12 +106,13 @@ fn cli_create_inspect_and_ls_expose_runtime() {
             &url,
             "--api-key",
             ADMIN_KEY,
-            "inspect",
+            "sandbox",
+            "get",
             &bare_id,
             "--json",
         ])
         .output()
-        .expect("run inspect --json");
+        .expect("run sandbox get --json");
     assert!(out.status.success());
     let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
     assert_eq!(
@@ -112,11 +123,11 @@ fn cli_create_inspect_and_ls_expose_runtime() {
         Some("bare")
     );
 
-    // 4. `rvisor ls` human table + JSON.
+    // 4. `rvisor ps --wide` human table + `rvisor sandbox ls --json`.
     let out = Command::new(rvisor_bin())
-        .args(["--url", &url, "--api-key", ADMIN_KEY, "ls"])
+        .args(["--url", &url, "--api-key", ADMIN_KEY, "ps", "--wide"])
         .output()
-        .expect("run ls");
+        .expect("run ps --wide");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("RUNTIME"), "stdout={stdout}");
@@ -124,9 +135,17 @@ fn cli_create_inspect_and_ls_expose_runtime() {
     assert!(stdout.contains("rvisor"), "stdout={stdout}");
 
     let out = Command::new(rvisor_bin())
-        .args(["--url", &url, "--api-key", ADMIN_KEY, "ls", "--json"])
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            ADMIN_KEY,
+            "sandbox",
+            "ls",
+            "--json",
+        ])
         .output()
-        .expect("run ls --json");
+        .expect("run sandbox ls --json");
     assert!(out.status.success());
     let val = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
     let arr = val
@@ -157,7 +176,7 @@ fn cli_rejects_invalid_runtime_and_bare_without_admin_key() {
 
     // 1. Invalid runtime value fails client-side before hitting the server.
     let out = Command::new(rvisor_bin())
-        .args(["--url", &url, "create", "--runtime", "vm"])
+        .args(["--url", &url, "sandbox", "create", "--runtime", "vm"])
         .output()
         .expect("run create --runtime vm");
     assert!(!out.status.success());
@@ -169,6 +188,7 @@ fn cli_rejects_invalid_runtime_and_bare_without_admin_key() {
         .args([
             "--url",
             &url,
+            "sandbox",
             "create",
             "--runtime",
             "bare",
@@ -202,6 +222,7 @@ fn cli_bare_runtime_rejects_zero_spec_digest_and_move_preemption() {
             &url,
             "--api-key",
             ADMIN_KEY,
+            "sandbox",
             "create",
             "--runtime",
             "bare",
@@ -224,6 +245,7 @@ fn cli_bare_runtime_rejects_zero_spec_digest_and_move_preemption() {
             &url,
             "--api-key",
             ADMIN_KEY,
+            "sandbox",
             "create",
             "--runtime",
             "bare",
@@ -258,6 +280,7 @@ fn cli_vivid_runtime_hits_sim_501_and_is_rejected_for_functions_and_workflows() 
             &url,
             "--api-key",
             ADMIN_KEY,
+            "sandbox",
             "create",
             "--runtime",
             "vivid",

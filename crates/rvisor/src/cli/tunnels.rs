@@ -112,9 +112,9 @@ fn cmd_tunnel(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     }
 
     let id_str = id_arg
-        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel <job_id> <port> [--public]"))?;
+        .ok_or_else(|| CliExit::usage("usage: rvisor tunnel create <job_id> <port> [--public]"))?;
     let port_str = port_arg
-        .ok_or_else(|| CliExit::usage("usage: rvisor sandbox tunnel <job_id> <port> [--public]"))?;
+        .ok_or_else(|| CliExit::usage("usage: rvisor tunnel create <job_id> <port> [--public]"))?;
     let id = parse_job_id(&id_str).map_err(CliExit::from_sdk)?;
     let port = parse_tunnel_port_arg(&port_str)?;
     let auth = if public {

@@ -169,9 +169,9 @@ pub(crate) fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
                 .into_iter()
                 .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
                 .ok_or_else(|| {
-                    CliExit::usage(
-                        "`rvisor shell` needs `[job_id]`, `--image <ref>`, or `--spec-digest <64-HEX>`",
-                    )
+                    CliExit::usage(format!(
+                        "`rvisor shell` needs `[job_id]`, `--image <ref>`, `--spec-digest <64-HEX>`, or `{ENV_SPEC_DIGEST}`"
+                    ))
                 })?;
             req.spec_digest = Some(parse_digest(raw_digest.trim()).map_err(CliExit::from_sdk)?);
         }

@@ -92,6 +92,9 @@ pub(crate) fn cmd_snapshot_create(
         }
         println!("snapshot_id: {}", resp.snapshot_id);
         println!("manifest_digest: {}", resp.manifest_digest);
+        if let Some(parts) = resp.captured_parts {
+            println!("captured_parts: {parts}");
+        }
     }
     Ok(EXIT_OK)
 }

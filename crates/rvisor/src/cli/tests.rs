@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    BINARY_VERSION, BINARY_VERSION_TAG, GpuRequirement, GuestArch, GuestOs, SchedulingConstraints,
-    SnapshotMode, VersionInfo,
+    BINARY_VERSION, BINARY_VERSION_TAG, GpuRequirement, GuestArch, GuestOs, ResourceRange,
+    SchedulingConstraints, SnapshotMode, VersionInfo,
 };
 
 use super::args::{EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_USAGE, GlobalOpts};
@@ -100,14 +100,16 @@ fn create_args_accepts_uniform_resource_flags_and_rejects_legacy() {
     )
     .unwrap()
     .expect("parsed create args");
-    assert_eq!(req.cpu_millis, Some(500));
-    assert_eq!(req.memory_mib, Some(256));
+    assert_eq!(req.cpu_millis, None);
+    assert_eq!(req.memory_mib, None);
     assert_eq!(
         req.constraints,
         Some(SchedulingConstraints {
             sensitive: true,
             arch: Some(GuestArch::Aarch64),
             os: GuestOs::Linux,
+            vcpus_millis: ResourceRange::fixed(500),
+            ram_mib: ResourceRange::fixed(256),
             disk_mib: 10 * 1024,
             gpu: Some(GpuRequirement {
                 kind: "h100".to_owned(),

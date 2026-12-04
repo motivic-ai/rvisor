@@ -1,6 +1,6 @@
 use rvisor_protocol::{JobRuntime, JobTier};
 
-use crate::client::{AdminClient, Client, append_tenant_query, ensure_success};
+use crate::client::{AdminClient, Client, append_tenant_query_allow_zero, ensure_success};
 use crate::error::{Error, Result};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::types::{
@@ -1465,7 +1465,7 @@ impl Client {
 
     /// `GET /v1/functions[?tenant_id=<id>]` — list function pools visible to the caller.
     pub fn list_functions(&self, tenant_id: Option<u64>) -> Result<FunctionPoolList> {
-        let path = append_tenant_query("/v1/functions".to_owned(), tenant_id)?;
+        let path = append_tenant_query_allow_zero("/v1/functions".to_owned(), tenant_id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -1483,7 +1483,7 @@ impl Client {
     /// `GET /v1/functions/<name>[?tenant_id=<id>]` — fetch one function pool.
     pub fn get_function(&self, name: &str, tenant_id: Option<u64>) -> Result<FunctionPool> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_tenant_query(format!("/v1/functions/{seg}"), tenant_id)?;
+        let path = append_tenant_query_allow_zero(format!("/v1/functions/{seg}"), tenant_id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -1497,7 +1497,7 @@ impl Client {
         tenant_id: Option<u64>,
     ) -> Result<FunctionStatus> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_tenant_query(format!("/v1/functions/{seg}/status"), tenant_id)?;
+        let path = append_tenant_query_allow_zero(format!("/v1/functions/{seg}/status"), tenant_id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -1512,7 +1512,7 @@ impl Client {
         tenant_id: Option<u64>,
     ) -> Result<FunctionPool> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_tenant_query(format!("/v1/functions/{seg}"), tenant_id)?;
+        let path = append_tenant_query_allow_zero(format!("/v1/functions/{seg}"), tenant_id);
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -1534,7 +1534,8 @@ impl Client {
         if revision == 0 {
             return Err(Error::InvalidInput("`revision` must be >= 1".into()));
         }
-        let path = append_tenant_query(format!("/v1/functions/{seg}/rollback"), tenant_id)?;
+        let path =
+            append_tenant_query_allow_zero(format!("/v1/functions/{seg}/rollback"), tenant_id);
         let mut body = JsonObject::new();
         body.insert("revision".into(), JsonValue::from(revision));
         let payload = JsonValue::Object(body).to_json_string();
@@ -1561,10 +1562,10 @@ impl Client {
         if revision == 0 {
             return Err(Error::InvalidInput("`revision` must be >= 1".into()));
         }
-        let path = append_tenant_query(
+        let path = append_tenant_query_allow_zero(
             format!("/v1/functions/{seg}/revisions/{revision}"),
             tenant_id,
-        )?;
+        );
         let resp = self
             .http()?
             .request_with_idempotency("DELETE", &path, &[], None, false)?;
@@ -1580,7 +1581,7 @@ impl Client {
         tenant_id: Option<u64>,
     ) -> Result<DeleteFunctionPoolResponse> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_tenant_query(format!("/v1/functions/{seg}"), tenant_id)?;
+        let path = append_tenant_query_allow_zero(format!("/v1/functions/{seg}"), tenant_id);
         let resp = self.http()?.request("DELETE", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;

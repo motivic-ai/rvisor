@@ -169,11 +169,13 @@ pub(crate) fn parse_create_args(
             }
             "--cpu" => {
                 let raw = next_value(args, &mut i, "--cpu")?;
-                req.cpu_millis = Some(parse_cpu_millis(&raw, "--cpu")?);
+                cf.vcpus_millis = Some(parse_cpu_millis(&raw, "--cpu")?);
+                cf.any_set = true;
             }
             "--memory" => {
                 let raw = next_value(args, &mut i, "--memory")?;
-                req.memory_mib = Some(parse_size_mib(&raw, "--memory")?);
+                cf.ram_mib = Some(u64::from(parse_size_mib(&raw, "--memory")?));
+                cf.any_set = true;
             }
             "--disk" => {
                 let raw = next_value(args, &mut i, "--disk")?;

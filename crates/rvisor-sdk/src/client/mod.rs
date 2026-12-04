@@ -285,3 +285,10 @@ pub(crate) fn append_tenant_query(path: String, tenant_id: Option<u64>) -> Resul
         Some(tid) => Ok(format!("{path}?tenant_id={tid}")),
     }
 }
+
+pub(crate) fn append_tenant_query_allow_zero(path: String, tenant_id: Option<u64>) -> String {
+    match tenant_id {
+        None => path,
+        Some(tid) => format!("{path}?tenant_id={tid}"),
+    }
+}

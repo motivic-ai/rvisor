@@ -136,24 +136,12 @@ fn local_smoke_sim_and_strict_g1_succeed() {
         Some("simulated-ok")
     );
 
+    // `--strict-g1` was removed in Wave 2A; passing it must exit with usage error (2).
     let strict = Command::new(rvisor_bin())
-        .args(["local", "smoke", "--mode", "sim", "--json"])
+        .args(["local", "smoke", "--mode", "sim", "--strict-g1", "--json"])
         .output()
-        .expect("run rvisor local smoke strict-g1");
-    assert!(
-        strict.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&strict.stderr)
-    );
-    let strict_json =
-        parse_json(&String::from_utf8_lossy(&strict.stdout)).expect("parse strict-g1 json");
-    assert_eq!(
-        strict_json
-            .as_object()
-            .and_then(|o| o.get("m2_m3_status"))
-            .and_then(|v| v.as_str()),
-        Some("strict-g1-501")
-    );
+        .expect("run rvisor local smoke --strict-g1");
+    assert_eq!(strict.status.code(), Some(2));
 }
 
 #[test]
@@ -461,16 +449,16 @@ fn local_up_sim_and_full_cli_lifecycle() {
     assert!(String::from_utf8_lossy(&bad_within.stderr).contains("within_ms"));
 
     let create_help = Command::new(rvisor_bin())
-        .args(["create", "--help"])
+        .args(["sandbox", "create", "--help"])
         .output()
-        .expect("run create --help");
+        .expect("run sandbox create --help");
     assert!(create_help.status.success());
     let help_text = String::from_utf8_lossy(&create_help.stdout);
     assert!(
         help_text.contains("--tier <on-demand|spot|batch>"),
         "{help_text}"
     );
-    assert!(help_text.contains("--within-ms <MS>"), "{help_text}");
+    assert!(help_text.contains("--within <DUR>"), "{help_text}");
 
     // Closing stdin causes `--exit-on-stdin-eof` to shut down cleanly.
     drop(stack.inner_mut().stdin.take());
@@ -483,31 +471,12 @@ fn local_up_sim_and_full_cli_lifecycle() {
 
 #[test]
 fn strict_g1_returns_exit_code_4_for_exec_snapshot_fork() {
-    let tmp = TempDir::new("strict-g1");
-    let addr_file = tmp.path().join("api.addr");
-
-    let mut stack = ChildGuard::new(
-        Command::new(rvisor_bin())
-            .args([
-                "local",
-                "up",
-                "--mode",
-                "sim",
-                "--port",
-                "0",
-                "--addr-file",
-                addr_file.to_str().unwrap(),
-                "--exit-on-stdin-eof",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn strict-g1 local up"),
-    );
-
-    let addr = wait_for_nonempty_file(&addr_file, Duration::from_secs(5));
-    let url = format!("http://{addr}");
+    let srv = rvisor::sim::SimServer::start(rvisor::sim::SimConfig {
+        strict_g1: true,
+        ..rvisor::sim::SimConfig::default()
+    })
+    .expect("start strict-g1 sim");
+    let url = srv.api_url();
 
     let created = run_cli(&url, None, &["--json", "sandbox", "create"]);
     assert!(created.status.success());
@@ -538,10 +507,6 @@ fn strict_g1_returns_exit_code_4_for_exec_snapshot_fork() {
             .code(),
         Some(4)
     );
-
-    drop(stack.inner_mut().stdin.take());
-    let status = stack.inner_mut().wait().expect("wait strict-g1 exit");
-    assert!(status.success());
 }
 
 #[test]

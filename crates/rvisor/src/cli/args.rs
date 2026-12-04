@@ -118,14 +118,13 @@ impl CliExit {
     pub(crate) fn from_sdk(err: Error) -> Self {
         let code = match &err {
             Error::InvalidConfig(_) | Error::InvalidInput(_) => EXIT_USAGE,
-            Error::NotFound { .. } => EXIT_NOT_FOUND,
+            Error::NotFound { .. } | Error::TunnelGone { .. } => EXIT_NOT_FOUND,
             Error::NotImplemented { .. } => EXIT_NOT_IMPLEMENTED,
             Error::Timeout(_) | Error::ExecTimeout { .. } => EXIT_TIMEOUT,
             Error::RevisionConflict { .. }
             | Error::TunnelConflict { .. }
             | Error::TunnelGenerationConflict { .. }
             | Error::TunnelNotTokenAuth { .. }
-            | Error::TunnelGone { .. }
             | Error::TunnelLimit { .. }
             | Error::Transport(_)
             | Error::Protocol(_)
@@ -144,13 +143,21 @@ impl CliExit {
     /// Maps an SDK error from a console command so missing/disabled console routes
     /// produce an actionable message instead of a raw HTTP status.
     pub(crate) fn from_console(err: Error) -> Self {
-        match err {
-            Error::NotImplemented { .. } => Self {
-                code: EXIT_NOT_IMPLEMENTED,
-                message: Some("server does not support interactive console attach".into()),
-            },
-            other => Self::from_sdk(other),
-        }
+        let hint = match &err {
+            Error::NotImplemented { .. } => {
+                "the worker hosting this sandbox, or its control plane, predates the console"
+            }
+            e if worker_unavailable(e) => {
+                "the worker is busy or restarting; gave up after retrying for 3 s"
+            }
+            e if e.status_code() == Some(409) && e.error_code() == Some("worker_job_not_found") => {
+                "a worker on another machine also answers this when it does not have the API's --peer-key-file"
+            }
+            _ => return Self::from_sdk(err),
+        };
+        let mut exit = Self::from_sdk(err);
+        exit.message = exit.message.map(|m| format!("{m} ({hint})"));
+        exit
     }
 }
 

@@ -215,6 +215,7 @@ fn cli_ingress_route_set_rejects_invalid_auth_mode_and_token_rejects_zero_tenant
         .args([
             "--url",
             &url,
+            "admin",
             "ingress",
             "route-set",
             "app.apps.rvisor.local",

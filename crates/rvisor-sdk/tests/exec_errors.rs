@@ -185,14 +185,11 @@ fn exec_error_mappings_prefer_error_code_and_preserve_api_fields() {
         "408 Request Timeout",
         r#"{"error":"exec_timeout","message":"command timed out","timeout_ms":450}"#.into(),
     ));
-    // 408 exec_timeout plain text without timeout_ms
-    replies.push(Box::new(|_, _, _| {
-        http_reply(
-            "408 Request Timeout",
-            "text/plain",
-            "error=exec_timeout\nmessage=timed out\n",
-        )
-    }));
+    // 408 exec_timeout JSON without timeout_ms
+    replies.push(json_reply(
+        "408 Request Timeout",
+        r#"{"error":"exec_timeout","message":"timed out"}"#.into(),
+    ));
     // 408 request_timeout stays HttpStatus (not a timeout variant)
     replies.push(json_reply(
         "408 Request Timeout",

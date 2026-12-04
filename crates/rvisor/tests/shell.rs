@@ -410,7 +410,7 @@ fn a_server_silent_after_heartbeats_is_given_up_on_and_the_sandbox_terminated() 
     let mut pty = Pty::open(24, 80);
     let before = pty.termios();
     let screen = pty.screen();
-    let mut child = pty.spawn(&mut stack.rvisor(&["shell", "--heartbeat-timeout", "0.5"]));
+    let mut child = pty.spawn(&mut stack.rvisor(&["shell", "--heartbeat-timeout", "500ms"]));
     let at = screen.wait_for(0, b"[resize 24x80]\r\n");
     // Quiet for a few heartbeat periods: heartbeats keep it alive.
     thread::sleep(Duration::from_millis(800));
@@ -433,7 +433,7 @@ fn a_server_that_sends_no_heartbeats_is_not_given_up_on_while_quiet() {
     let stack = Stack::with_heartbeat(Duration::ZERO);
     let mut pty = Pty::open(24, 80);
     let screen = pty.screen();
-    let mut child = pty.spawn(&mut stack.rvisor(&["shell", "--heartbeat-timeout", "0.2"]));
+    let mut child = pty.spawn(&mut stack.rvisor(&["shell", "--heartbeat-timeout", "200ms"]));
     let at = screen.wait_for(0, b"[resize 24x80]\r\n");
     thread::sleep(Duration::from_millis(1000));
     assert!(

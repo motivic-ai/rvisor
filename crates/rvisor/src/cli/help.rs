@@ -176,7 +176,14 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
         ),
         "function" => println!(
             "USAGE:\n\
-             \x20 rvisor function <create|ls|get|update|status|rollback|retire|rm> [ARGS...]"
+             \x20 rvisor function create <name> [OPTIONS]\n\
+             \x20 rvisor function ls [--tenant-id <N>] [--json]\n\
+             \x20 rvisor function get <name> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor function update <name> [OPTIONS]\n\
+             \x20 rvisor function status <name> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor function rollback <name> --revision <N> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor function retire <name> --revision <N> [--tenant-id <N>] [--json]\n\
+             \x20 rvisor function rm <name> [--tenant-id <N>] [--json]"
         ),
         "workflow" => println!(
             "USAGE:\n\

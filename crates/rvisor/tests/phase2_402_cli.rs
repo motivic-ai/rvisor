@@ -191,7 +191,7 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 
     // Human `rvisor get` prints `last_snapshot: <hex64>`.
     let out_human = Command::new(rvisor_bin())
-        .args(["--url", &url, "get", "job-0000000000000001"])
+        .args(["--url", &url, "sandbox", "get", "job-0000000000000001"])
         .output()
         .expect("run get human");
     assert!(
@@ -207,7 +207,14 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 
     // JSON `rvisor get --json` includes `"last_snapshot"`.
     let out_json = Command::new(rvisor_bin())
-        .args(["--url", &url, "get", "job-0000000000000001", "--json"])
+        .args([
+            "--url",
+            &url,
+            "sandbox",
+            "get",
+            "job-0000000000000001",
+            "--json",
+        ])
         .output()
         .expect("run get --json");
     assert!(out_json.status.success());
@@ -222,7 +229,14 @@ fn cli_get_and_resume_surface_last_snapshot_and_default_resume() {
 
     // `rvisor resume 0:1` omits `manifest_digest` so the API defaults to `last_snapshot`.
     let out_resume = Command::new(rvisor_bin())
-        .args(["--url", &url, "resume", "job-0000000000000001", "--json"])
+        .args([
+            "--url",
+            &url,
+            "sandbox",
+            "resume",
+            "job-0000000000000001",
+            "--json",
+        ])
         .output()
         .expect("run resume");
     assert!(
@@ -293,7 +307,7 @@ fn cli_snapshot_delete_json_human_tenant_404_and_validation() {
         .args([
             "--url",
             &url,
-            "snapshots",
+            "snapshot",
             "rm",
             &digest_b,
             "--tenant-id",

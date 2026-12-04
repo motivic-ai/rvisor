@@ -182,7 +182,11 @@ fn write_json_number(n: &JsonNumber, out: &mut String) {
         }
         JsonNumber::Float(v) => {
             if v.is_finite() {
+                let start = out.len();
                 let _ = write!(out, "{v}");
+                if !out[start..].contains(['.', 'e', 'E']) {
+                    out.push_str(".0");
+                }
             } else {
                 out.push_str("null");
             }
