@@ -4,6 +4,133 @@ Recorded per Issue #51 and root `AGENTS.md` to document reproducible latency/thr
 
 ---
 
+## Arm64 Selective 2 MiB Hugepages (`MADV_HUGEPAGE` / `MADV_COLLAPSE`, #2885)
+
+Evaluates opt-in 2 MiB hugepages on large known-dense `PrivateAnon` and `SharedMemfd` slabs while keeping `MADV_NOHUGEPAGE` / 4 KiB granularity as the default for sparse VMAs and read-only `PrivateFile` CoW backings.
+
+### Environment
+
+- **Host hardware:** Apple Silicon (arm64), macOS
+- **Container:** Docker Desktop `rvisor-dev:arm64` (`--platform linux/arm64`, default Docker seccomp profile), Linux `6.12.54-linuxkit` aarch64, 11 vCPUs, 7.8 GiB RAM, 4 KiB host pages
+- **THP sysfs:** `enabled = [always]`, `shmem_enabled = [never]`, `defrag = [madvise]`, `hugepages-2048kB/enabled = [inherit]`, `nr_hugepages = 0`
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised)
+- **Commit:** `7b27393c7`
+
+Not measured here: bare-metal arm64 Linux, hosts with `transparent_hugepage/shmem_enabled = advise`, 1–4 GiB live GPU checkpoint restore (`helper_resume_ms` on RTX 5090), and KVM `KVM_MEM_LOG_DIRTY_PAGES` hugepage splitting (no `/dev/kvm` in the Mac Docker VM).
+
+### Command
+
+```sh
+cargo bench -p rvisor-kernel-platform --bench hugepage_eval
+```
+
+Run three times back to back with the same compiled binary (5 alternating trials per variant per run; 64 MiB dense slabs, 16 MiB sparse guard with 16 touched 4 KiB pages, 524,288 strided TLB reads).
+
+### Three-Run Summary (median of the 3 runs' medians, with min–max of run medians)
+
+**Part A — Dense `PrivateAnon` via `LinuxHost` (64 MiB):**
+
+| Variant | `fill` (ms) | `tlb` (ms) | `dirty` (ms) | `discard` (ms) | `minflt` | `AnonHugePages` |
+|---|---:|---:|---:|---:|---:|---:|
+| `anon_default` (`MADV_NOHUGEPAGE`) | 18.80 (16.45–19.85) | 4.74 (4.72–4.77) | 0.07 (0.07–0.08) | 2.37 (2.36–3.00) | 16,384 | 0 kB |
+| `anon_advise_hugepage` (`MADV_HUGEPAGE`) | **1.61** (1.51–1.63) | **4.05** (4.00–4.09) | **0.01** (0.01–0.01) | **0.14** (0.12–0.15) | **32** | 65,536 kB |
+| `anon_collapse_hugepage` (fill + `MADV_COLLAPSE`) | 17.35 (14.12–20.20) + 26.25 collapse | 4.09 (3.96–4.11) | 0.01 (0.01–0.01) | 0.14 (0.10–0.14) | 16,384 | 65,536 kB |
+
+**Part B — Dense `SharedMemfd` via `LinuxHost` (64 MiB, `shmem_enabled = [never]`):**
+
+| Variant | `fill` (ms) | `collapse` (ms) | `2nd_fault` (ms) | `2nd_tlb` (ms) | `dirty` (ms) | `flt` (warden/2nd) | `ShmemPmdMapped` (w/2nd) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `memfd_default` | 18.74 (18.29–19.39) | 0.00 | 1.77 (1.76–1.85) | 4.68 (4.68–4.73) | 0.19 (0.18–0.20) | 16,384 / 1,024 | 0 / 0 kB |
+| `memfd_advise_hugepage` | 19.20 (18.39–19.20) | 0.00 | 1.94 (1.69–2.07) | 4.53 (4.51–4.70) | 0.21 (0.19–0.22) | 16,384 / 1,024 | 0 / 0 kB |
+| `memfd_collapse_hugepage` | 18.34 (17.42–18.85) | 23.92 (22.77–28.26) | **0.22** (0.21–0.28) | **4.00** (3.91–4.05) | **0.02** (0.01–0.02) | 16,384 / **32** | **65,536 / 65,536 kB** |
+
+**Part C — Sparse Small-Sandbox Density & CoW Guard (16 MiB, 16 sparse 4 KiB touches, identical across all 3 runs):**
+
+| Variant | `dirty_pages` | `Rss` | `Pss` | Huge PMDs |
+|---|---:|---:|---:|---:|
+| `sparse_anon_default` (`MADV_NOHUGEPAGE`) | 16 | 64 kB | 64 kB | 0 kB |
+| `sparse_anon_HUGEPAGE` (demonstrates opt-in need) | **4,096** (256×) | 16,384 kB | 16,384 kB | 16,384 kB |
+| `sparse_memfd_default` | 16 | 64 kB | 64 kB | 0 kB |
+| `sparse_privfile_default` (`MADV_NOHUGEPAGE`) | 16 | 64 kB | 64 kB | 0 kB |
+
+**Part D — Real arm64 `SeccompTrapPlatform` Guest (64 MiB at 2 MiB-aligned VA `0x1_0000_0000`, 3 stubs per slab):**
+
+| Variant | `collapse` (ms) | `1st_fault` (ms) | `1st_tlb` (ms) | `1st_write` (ms) | `3stub_total` (ms) | Stub `ShmemPmdMapped` |
+|---|---:|---:|---:|---:|---:|---:|
+| `systrap_default` | 0.00 | 2.56 (1.83–2.84) | 4.64 (4.50–4.71) | 12.00 (11.26–12.72) | 41.51 (34.81–44.77) | 0 kB |
+| `systrap_collapse` | 28.18 (25.93–33.63) | **0.38** (0.37–0.46) | **4.23** (4.11–4.30) | **0.30** (0.30–0.33) | **30.03** (27.69–37.01) | **65,536 kB** |
+
+### Decisions
+
+1. **Keep 2 MiB host VA alignment for `>= 2 MiB` 2 MiB-multiple mappings in `LinuxHost` (`alloc_region`, `alloc_backing`, `SharedMemfd` `import_region`) with plain-`mmap` fallback.** Before this change, `alloc_backing(64 MiB)` after a 4 KiB allocation landed misaligned (`slab_mod_2MiB = 0x160000`), which prevents both `MADV_HUGEPAGE` (even under `shmem_enabled = advise`) and `MADV_COLLAPSE` from ever forming 2 MiB PMDs on `SharedMemfd`. Alignment stays `0x0` in all runs with zero regression on small (`< 2 MiB`) or sparse allocations.
+2. **Keep `MADV_NOHUGEPAGE` as the default for `PrivateAnon` and `PrivateFile`, and refuse `PrivateFile` in `advise_hugepage` / `collapse_hugepage`.** Part C proves that `MADV_HUGEPAGE` on a sparse 16 MiB `PrivateAnon` region inflates `dirty_pages` and RSS **256×** (`16 -> 4,096` pages, `64 kB -> 16,384 kB`), while defaults hold exact 4 KiB granularity (`16` dirty pages, `64 kB` PSS).
+3. **Keep opt-in `LinuxHost::advise_hugepage` and `LinuxHost::collapse_hugepage`.**
+   - On large dense **`PrivateAnon`** regions, pre-fill `advise_hugepage` is a decisive win on stock hosts: **11.7×** faster dense populate (`18.80 -> 1.61 ms`, `16,384 -> 32` minor faults), **1.17×** faster strided TLB reads, **7×** faster `dirty_pages`, and **16.9×** faster `discard_pages`, with exact 4 KiB single-page `discard_pages` splitting verified (`16,384 -> 16,383`).
+   - On **`SharedMemfd`**, `MADV_HUGEPAGE` is a verified no-op when `shmem_enabled = [never]`, whereas post-fill `collapse_hugepage` succeeds even under `shmem_enabled = [never]` and propagates 2 MiB `ShmemPmdMapped` into every 2 MiB-aligned downstream `SeccompTrapPlatform` guest stub with **zero** stub-side `madvise`, cutting guest read faults **6.7×** (`2.56 -> 0.38 ms`) and guest write (`page_mkwrite`) faults **40×** (`12.00 -> 0.30 ms`), while preserving exact 4 KiB `FALLOC_FL_PUNCH_HOLE` single-page discard granularity (`16,384 -> 16,383`).
+   - Because `MADV_COLLAPSE` itself costs ~24–28 ms per 64 MiB (~375–440 ms/GiB), **do not** call `collapse_hugepage` unconditionally on one-shot single-stub restores when `shmem_enabled = [never]`; it wins on multi-stub shared template/warm-pool slabs (breaking even at ~2 stubs and cutting 3-stub total from `41.51 -> 30.03 ms`), while one-shot GPU/memory restore should enable `shmem_enabled = advise` on the host so `advise_hugepage` faults 2 MiB folios directly without the collapse copy.
+4. **No `[contract]` `rvisor_kernel_core::Host` change yet:** keep these helpers on `LinuxHost` until `kernel`, `platform-x86`, and `gpu` confirm the shared trait seam on #2885.
+
+<details><summary>Raw output, Runs 1–3 of hugepage_eval at 7b27393c7</summary>
+
+```text
+========== RUN 1 ==========
+=== hugepage_eval (#2885) ===
+arch=aarch64 host_page_size=4096
+thp.enabled=[always] madvise never
+thp.shmem_enabled=always within_size advise [never] deny force
+thp.defrag=always defer defer+madvise [madvise] never
+thp.2048kB=always [inherit] madvise never
+alloc_backing_alignment_after_4k: guard=0xffffb20b5000 slab=0xffffadc00000 slab_mod_2MiB=0x0
+
+=== Part A: Dense PrivateAnon via LinuxHost (64 MiB, 5 trials, alternating) ===
+  anon_advise_hugepage advised=true
+  anon_collapse_hugepage collapsed=true
+  anon_default (NOHUGEPAGE)  fill= 16.45ms (13.52..19.01) memset= 3.85ms collapse= 0.00ms tlb= 4.74ms (4.66..4.78) dirty= 0.07ms discard= 2.36ms minflt=16384 Rss=65536kB AnonHuge=0kB
+  anon_advise_hugepage       fill=  1.51ms (1.46..5.59) memset= 2.81ms collapse= 0.00ms tlb= 4.09ms (4.04..4.12) dirty= 0.01ms discard= 0.12ms minflt=32 Rss=65536kB AnonHuge=65536kB
+  anon_collapse_hugepage     fill= 14.12ms (13.87..21.85) memset= 2.64ms collapse=20.71ms tlb= 4.09ms (3.85..4.16) dirty= 0.01ms discard= 0.10ms minflt=16384 Rss=65536kB AnonHuge=65536kB
+
+=== Part B: Dense SharedMemfd via LinuxHost (64 MiB, 5 trials, alternating) ===
+  memfd_advise_hugepage advised=true
+  memfd_collapse_hugepage collapsed=true (reg_base_mod2M=0x0)
+  memfd_default            fill=18.29ms (16.04..23.75) collapse= 0.00ms (0.00..0.00) 2nd_fault= 1.76ms (1.46..3.03) 2nd_tlb= 4.68ms (4.28..4.81) dirty= 0.19ms flt=16384/1024 w_pmd=0kB 2nd_pmd=0kB
+  memfd_advise_hugepage    fill=18.39ms (16.67..26.30) collapse= 0.00ms (0.00..0.00) 2nd_fault= 1.69ms (1.53..2.15) 2nd_tlb= 4.51ms (4.37..4.82) dirty= 0.19ms flt=16384/1024 w_pmd=0kB 2nd_pmd=0kB
+  memfd_collapse_hugepage  fill=17.42ms (13.93..18.06) collapse=22.77ms (21.74..28.81) 2nd_fault= 0.22ms (0.21..0.31) 2nd_tlb= 4.05ms (3.88..7.13) dirty= 0.02ms flt=16384/32 w_pmd=65536kB 2nd_pmd=65536kB
+
+=== Part C: Sparse Small-Sandbox Density & CoW Guard (16 MiB, 16 sparse 4 KiB touches) ===
+  sparse_anon_default      dirty=16    Rss=64    kB Pss=64    kB AnonHuge=0kB
+  sparse_anon_HUGEPAGE     dirty=4096  Rss=16384 kB Pss=16384 kB AnonHuge=16384kB (proves why default stays NOHUGEPAGE)
+  sparse_memfd_default     dirty=16    Rss=64    kB Pss=64    kB ShmemPmd=0kB
+  sparse_privfile_default  dirty=16    Rss=64    kB Pss=64    kB AnonHuge=0kB
+
+=== Part D: Real arm64 SeccompTrapPlatform Guest (64 MiB at 2 MiB-aligned VA, 5 trials) ===
+  systrap_default   collapse= 0.00ms            1st_fault= 2.84ms (2.70..5.71) 1st_tlb= 4.71ms (4.63..6.32) 1st_write=12.72ms (10.70..22.68) 3stub_total=44.77ms (43.73..75.09) stub_pmd=0kB
+  systrap_collapse  collapse=33.63ms (25.22..39.82) 1st_fault= 0.46ms (0.30..0.51) 1st_tlb= 4.30ms (4.01..4.47) 1st_write= 0.33ms (0.29..0.44) 3stub_total=37.01ms (27.26..42.77) stub_pmd=65536kB
+
+========== RUN 2 ==========
+  anon_default (NOHUGEPAGE)  fill= 19.85ms (14.21..36.22) memset= 4.70ms collapse= 0.00ms tlb= 4.77ms (4.29..5.20) dirty= 0.08ms discard= 3.00ms minflt=16384 Rss=65536kB AnonHuge=0kB
+  anon_advise_hugepage       fill=  1.63ms (1.41..6.86) memset= 2.47ms collapse= 0.00ms tlb= 4.00ms (3.70..4.15) dirty= 0.01ms discard= 0.14ms minflt=32 Rss=65536kB AnonHuge=65536kB
+  anon_collapse_hugepage     fill= 20.20ms (15.37..23.80) memset= 2.91ms collapse=29.57ms tlb= 3.96ms (3.77..4.33) dirty= 0.01ms discard= 0.14ms minflt=16384 Rss=65536kB AnonHuge=65536kB
+  memfd_default            fill=18.74ms (17.42..20.79) collapse= 0.00ms (0.00..0.00) 2nd_fault= 1.77ms (1.63..1.79) 2nd_tlb= 4.73ms (4.45..4.81) dirty= 0.20ms flt=16384/1024 w_pmd=0kB 2nd_pmd=0kB
+  memfd_advise_hugepage    fill=19.20ms (17.31..22.37) collapse= 0.00ms (0.00..0.00) 2nd_fault= 1.94ms (1.68..2.61) 2nd_tlb= 4.53ms (4.48..5.78) dirty= 0.21ms flt=16384/1024 w_pmd=0kB 2nd_pmd=0kB
+  memfd_collapse_hugepage  fill=18.85ms (17.58..19.95) collapse=23.92ms (23.02..26.11) 2nd_fault= 0.21ms (0.20..0.23) 2nd_tlb= 4.00ms (3.94..4.45) dirty= 0.02ms flt=16384/32 w_pmd=65536kB 2nd_pmd=65536kB
+  systrap_default   collapse= 0.00ms            1st_fault= 1.83ms (1.59..2.49) 1st_tlb= 4.50ms (3.88..4.67) 1st_write=11.26ms (8.29..12.57) 3stub_total=34.81ms (29.59..43.97) stub_pmd=0kB
+  systrap_collapse  collapse=25.93ms (23.10..39.56) 1st_fault= 0.38ms (0.27..0.56) 1st_tlb= 4.23ms (4.05..4.56) 1st_write= 0.30ms (0.27..0.33) 3stub_total=27.69ms (24.77..41.75) stub_pmd=65536kB
+
+========== RUN 3 ==========
+  anon_default (NOHUGEPAGE)  fill= 18.80ms (15.67..24.56) memset= 5.67ms collapse= 0.00ms tlb= 4.72ms (4.66..4.76) dirty= 0.07ms discard= 2.37ms minflt=16384 Rss=65536kB AnonHuge=0kB
+  anon_advise_hugepage       fill=  1.61ms (1.58..2.02) memset= 2.67ms collapse= 0.00ms tlb= 4.05ms (4.01..4.08) dirty= 0.01ms discard= 0.15ms minflt=32 Rss=65536kB AnonHuge=65536kB
+  anon_collapse_hugepage     fill= 17.35ms (13.41..19.28) memset= 4.70ms collapse=26.25ms tlb= 4.11ms (4.01..4.25) dirty= 0.01ms discard= 0.14ms minflt=16384 Rss=65536kB AnonHuge=65536kB
+  memfd_default            fill=19.39ms (17.90..21.45) collapse= 0.00ms (0.00..0.00) 2nd_fault= 1.85ms (1.50..2.29) 2nd_tlb= 4.68ms (4.56..5.02) dirty= 0.18ms flt=16384/1024 w_pmd=0kB 2nd_pmd=0kB
+  memfd_advise_hugepage    fill=19.20ms (16.36..40.82) collapse= 0.00ms (0.00..0.00) 2nd_fault= 2.07ms (1.58..15.67) 2nd_tlb= 4.70ms (4.66..4.88) dirty= 0.22ms flt=16384/1024 w_pmd=0kB 2nd_pmd=0kB
+  memfd_collapse_hugepage  fill=18.34ms (13.54..22.01) collapse=28.26ms (24.68..29.87) 2nd_fault= 0.28ms (0.27..0.30) 2nd_tlb= 3.91ms (3.85..3.96) dirty= 0.01ms flt=16384/32 w_pmd=65536kB 2nd_pmd=65536kB
+  systrap_default   collapse= 0.00ms            1st_fault= 2.56ms (2.02..3.25) 1st_tlb= 4.64ms (4.62..4.74) 1st_write=12.00ms (8.88..14.35) 3stub_total=41.51ms (34.74..62.44) stub_pmd=0kB
+  systrap_collapse  collapse=28.18ms (26.29..44.74) 1st_fault= 0.37ms (0.31..0.41) 1st_tlb= 4.11ms (4.08..4.35) 1st_write= 0.30ms (0.29..0.32) 3stub_total=30.03ms (28.48..46.55) stub_pmd=65536kB
+```
+
+</details>
+
+---
+
 ## Arm64 `SeccompTrapPlatform`: cheaper `map` (fd cache, `pwrite64` reply)
 
 A 4 KiB `map` used to cost more than twice a `protect`. That came from two costs on every `map`:
