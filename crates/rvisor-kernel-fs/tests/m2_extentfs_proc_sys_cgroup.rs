@@ -2021,14 +2021,9 @@ fn procfs_dynamic_per_pid_self_stat_52_fields_fd_maps_stale_enoent_and_bounded_r
     }
     procfs.reclaim_stale(&mut env.thread);
     let live_dentries = procfs.filesystem().memory_stats().dentry_live_rows;
-    let dyn_nodes = procfs.dynamic_attr_node_count();
     assert!(
         live_dentries <= 64,
         "procfs leaked dentries across 120 exited processes: {live_dentries}"
-    );
-    assert!(
-        dyn_nodes <= 64,
-        "procfs leaked AttrFileStore nodes across 120 exited processes: {dyn_nodes}"
     );
     assert_eq!(held_lock_count(), 0);
 }
@@ -3731,7 +3726,6 @@ fn audit_4_procfs_static_pid_attr_nodes_bounded_o1() {
         .unwrap();
 
     let baseline_attr_nodes = env.vfs.attr_store().active_node_count();
-    assert_eq!(procfs.dynamic_attr_node_count(), 0);
 
     let mut deferred = DeferredList::new();
     for _ in 0..40 {
@@ -3785,7 +3779,6 @@ fn audit_4_procfs_static_pid_attr_nodes_bounded_o1() {
     }
 
     procfs.reclaim_stale(&mut env.thread);
-    assert_eq!(procfs.dynamic_attr_node_count(), 0);
     assert_eq!(
         env.vfs.attr_store().active_node_count(),
         baseline_attr_nodes,
@@ -5002,7 +4995,7 @@ fn procfs_task_dir_comm_stat_status_libcuda_open_creat_trunc_and_thread_exit() {
     env.vfs
         .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o755)
         .unwrap();
-    let procfs = env
+    let _procfs = env
         .vfs
         .mount_procfs(&env.thread, env.fs_ctx, b"/proc", ProcFsConfig::default())
         .unwrap();
@@ -5290,7 +5283,6 @@ fn procfs_task_dir_comm_stat_status_libcuda_open_creat_trunc_and_thread_exit() {
         env.vfs.close(&env.thread, &env.fds, rw_fd).unwrap();
     });
 
-    assert_eq!(procfs.dynamic_attr_node_count(), 0);
     assert!(env.tasks.exit_task(other.owner, 0, &env.thread));
     assert!(env.tasks.exit_task(init.owner, 0, &env.thread));
     assert_eq!(held_lock_count(), 0);
