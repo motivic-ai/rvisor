@@ -9,10 +9,10 @@ Reproducible benchmarks for:
 ## Command
 
 ```sh
-cargo test --release -p rvisor-worker-data --test bench -- --ignored --nocapture --test-threads=1
+cargo bench -p rvisor-worker-data --bench worker_data
 ```
 
-Benchmark source: [`tests/bench.rs`](tests/bench.rs).
+Benchmark source: [`benches/worker_data.rs`](benches/worker_data.rs) (moved from `tests/bench.rs`; optional case filter arguments may be passed after `--`, e.g. `cargo bench -p rvisor-worker-data --bench worker_data -- bench_upstream_forward`).
 
 ---
 

@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+bench = []
+
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-lease = { workspace = true }
@@ -70,6 +73,7 @@ harness = false
 [[bench]]
 name = "rvrp"
 harness = false
+required-features = ["bench"]
 
 [[bench]]
 name = "shutdown"

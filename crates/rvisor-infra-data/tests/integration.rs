@@ -4446,7 +4446,7 @@ fn queue_max_wait_durable_wal_restart_and_snapshot_restore() {
 
         snap_bytes = svc
             .encode_snapshot(10, rvisor_protocol::LeaderTerm(1))
-            .expect("encode RVDS v3 snapshot");
+            .expect("encode RVDS v4 snapshot");
     }
 
     // 1. Restart from WAL on disk at t=40_000 (BEFORE short-1/short-2's 40_100 expiry):
@@ -4482,7 +4482,7 @@ fn queue_max_wait_durable_wal_restart_and_snapshot_restore() {
         assert_eq!(got[0].payload, b"unlimited");
     }
 
-    // 2. Separately restore into a fresh service from the RVDS v3 snapshot at t=40_500 and verify
+    // 2. Separately restore into a fresh service from the RVDS v4 snapshot at t=40_500 and verify
     //    the exact same behaviour (expired stay gone, medium expires at 41_000, counted once).
     {
         let snap_clock = Arc::new(ManualClock::new(40_500));
@@ -4496,7 +4496,7 @@ fn queue_max_wait_durable_wal_restart_and_snapshot_restore() {
             .unwrap(),
         );
         svc.restore_snapshot(&snap_bytes)
-            .expect("restore RVDS v3 snapshot");
+            .expect("restore RVDS v4 snapshot");
         let (_srv, mut c) = serve_and_connect(svc);
         let q = c.create_or_open(&req).unwrap().object_id;
         let st = c.queue_stats(q).unwrap();

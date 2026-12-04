@@ -8,7 +8,7 @@
 //! difference is the server runtime and framing.
 //!
 //! ```sh
-//! cargo bench -p rvisor-infra-data --bench rvrp
+//! cargo bench -p rvisor-infra-data --bench rvrp --features bench
 //! ```
 
 use std::env;

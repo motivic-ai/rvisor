@@ -38,5 +38,9 @@ harness = false
 name = "python_data_3col"
 harness = false
 
+[[bench]]
+name = "shm_vs_unix"
+harness = false
+
 [lints]
 workspace = true

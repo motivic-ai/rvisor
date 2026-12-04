@@ -4,11 +4,9 @@
 //!
 //! Run optimised benchmarks with:
 //! ```sh
-//! cargo test --release -p rvisor-worker-data --test bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-worker-data --bench worker_data
+//! cargo bench -p rvisor-worker-data --bench worker_data -- bench_shm_queue_single_reader_vs_multi_reader
 //! ```
-//!
-//! Iteration counts scale down automatically under `debug_assertions` so
-//! `cargo xtask test rvisor-worker-data` (`--include-ignored`) completes rapidly.
 
 #[allow(dead_code, unused_imports)]
 #[path = "../../rvisor-warden-data/src/lib.rs"]
@@ -119,8 +117,6 @@ fn summarize_ns(samples: &mut [u64]) -> (f64, u64, u64, u64) {
 // Benchmark 1: Direct Single-Reader ShmRing Queue vs Competing Multi-Reader
 // ===========================================================================
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-data --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_shm_queue_single_reader_vs_multi_reader() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -360,8 +356,6 @@ fn bench_shm_queue_single_reader_vs_multi_reader() {
 // Benchmark 2: WardenDataClient <-> WorkerDataDaemon Ring over RingPair
 // ===========================================================================
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-data --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_warden_daemon_ring_throughput_and_rtt() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -668,8 +662,6 @@ fn bench_warden_daemon_ring_throughput_and_rtt() {
 // Benchmark 3: LeaseGuardian Local Deadline Check Latency (ns/op)
 // ===========================================================================
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-data --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_lease_guardian_local_check_latency() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -832,8 +824,6 @@ fn peek_ns_per_op(idle: impl AsFd, iters: usize) -> f64 {
     start.elapsed().as_nanos() as f64 / iters as f64
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-data --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_upstream_forward_and_pooled_connection_check() {
     let mode = if cfg!(debug_assertions) {
         "debug"
@@ -899,5 +889,48 @@ fn bench_upstream_forward_and_pooled_connection_check() {
             check_ns,
             100.0 * check_ns / forward_ns
         );
+    }
+}
+
+fn main() {
+    let cases: &[(&str, fn())] = &[
+        (
+            "bench_shm_queue_single_reader_vs_multi_reader",
+            bench_shm_queue_single_reader_vs_multi_reader,
+        ),
+        (
+            "bench_warden_daemon_ring_throughput_and_rtt",
+            bench_warden_daemon_ring_throughput_and_rtt,
+        ),
+        (
+            "bench_lease_guardian_local_check_latency",
+            bench_lease_guardian_local_check_latency,
+        ),
+        (
+            "bench_upstream_forward_and_pooled_connection_check",
+            bench_upstream_forward_and_pooled_connection_check,
+        ),
+    ];
+
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+
+    let mut ran = 0usize;
+    for &(name, func) in cases {
+        if filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())) {
+            func();
+            ran += 1;
+        }
+    }
+    if ran == 0 {
+        let valid: Vec<&str> = cases.iter().map(|(n, _)| *n).collect();
+        eprintln!(
+            "no rvisor-worker-data bench matched filters {:?}\nvalid cases: {}",
+            filters,
+            valid.join(", ")
+        );
+        std::process::exit(1);
     }
 }

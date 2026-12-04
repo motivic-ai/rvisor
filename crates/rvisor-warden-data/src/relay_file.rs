@@ -10,20 +10,26 @@
 //!
 //! ## Worker-Local `RVDT` v2 Behavioral Differences
 //!
-//! Compared to the regional `rvisor-infra-data` server, the worker-local shared-memory fast path
-//! has the following intentional behavioral differences:
+//! Opcodes and objects routed upstream (e.g. `Dict`, `Counter`, `Lock`, `Future`, durable/regional
+//! objects) are forwarded as raw `RVDT` v2 frames to `rvisor-infra-data` with full upstream
+//! semantics (`wait_ms`, `FLAG_CANCEL`, `max_wait_ms`, Raft durability). Compared to upstream
+//! `rvisor-infra-data`, the worker-local shared-memory fast path (`Ring` and `Queue` objects hosted
+//! in `WorkerDataDaemon`) has the following intentional local-SHM boundary differences:
 //!
-//! - **`wait_ms` is ignored**: `RingFetch` and `QueueGet` execute synchronously against local
+//! - **`wait_ms` is ignored**: local `RingFetch` and `QueueGet` execute synchronously against
 //!   shared memory and never long-poll; `wait_ms` is parsed for wire compatibility and ignored.
 //! - **`FLAG_CANCEL` is ignored**: `FLAG_CANCEL` is accepted in the `RVDT` v2 flag mask for wire
 //!   compatibility, but because local shared-memory RPCs complete immediately without in-flight
 //!   server waits, it has no effect.
+//! - **`RingFetch` local-vs-upstream behavior**: reader cursors for local rings are tracked in
+//!   `WorkerDataDaemon` rather than upstream `rvisor-infra-data`, and an explicit `from_seq`
+//!   (`from_seq != u64::MAX`) past `tail_seq` returns `STATUS_INVALID_ARGUMENT` rather than
+//!   returning an empty batch or waiting.
+//! - **`QueuePut` `max_wait_ms`**: non-zero `max_wait_ms` returns `STATUS_INVALID_ARGUMENT` on the
+//!   worker-local shared-memory fast path (supported on upstream `rvisor-infra-data`).
 //! - **Per-sandbox `created` bit**: `CreateOrOpenObject`'s `created` response bit indicates
 //!   whether *this sandbox* had not yet opened the object (per-sandbox grant tracking), rather
 //!   than whether `WorkerDataDaemon` newly created the object across all sandboxes.
-//! - **`from_seq > tail_seq` returns `InvalidArgument`**: `RingFetch` with an explicit `from_seq`
-//!   (`from_seq != u64::MAX`) selects the start under the ring lock; seeking past
-//!   `tail_seq` returns `STATUS_INVALID_ARGUMENT` rather than returning an empty batch or waiting.
 //!
 //! ## What an error status means for a write
 //!

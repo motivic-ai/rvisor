@@ -5,10 +5,10 @@ Reproducible throughput, latency, WAL codec/snapshot, and internal indexing-desi
 ## Command
 
 ```sh
-cargo test --release -p rvisor-lease --test bench -- --ignored --nocapture --test-threads=1
+cargo bench -p rvisor-lease --bench lease
 ```
 
-Benchmark source: [`tests/bench.rs`](tests/bench.rs).
+Benchmark source: [`benches/lease.rs`](benches/lease.rs) (moved from `tests/bench.rs`; optional case filter arguments may be passed after `--`, e.g. `cargo bench -p rvisor-lease --bench lease -- bench_1`).
 
 ---
 
