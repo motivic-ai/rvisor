@@ -303,7 +303,7 @@ impl DirectFsHandle {
                 thread,
                 fs_ctx,
                 path_bytes,
-                OpenFlags::RDONLY | OpenFlags::DIRECTORY | OpenFlags::NOFOLLOW,
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
                 0,
                 cred,
             )?;

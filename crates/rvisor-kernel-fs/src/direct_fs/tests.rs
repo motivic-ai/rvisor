@@ -275,6 +275,13 @@ fn recursive_rm_does_not_follow_symlinks() {
         assert_eq!(lst.kind, DirectFileKind::Symlink);
         assert_eq!(lst.symlink_target.as_deref(), Some("/keep"));
 
+        // `ls` follows symlinked directories (e.g. `/bin -> usr/bin`).
+        let via_link = fs
+            .ls("/victim/link_to_keep", DirectFsOptions::default())
+            .unwrap();
+        assert_eq!(via_link.len(), 1);
+        assert_eq!(via_link[0].name, "precious.txt");
+
         // rm -rf /victim must delete /victim and the symlink, NOT /keep/precious.txt!
         fs.rm(
             "/victim",
