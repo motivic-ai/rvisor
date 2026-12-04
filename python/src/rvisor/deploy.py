@@ -182,6 +182,7 @@ class DeployedFunction:
         self._tenant_id = tenant_id
         self._namespace: str | None = None
         self._admission: Any = None
+        self._admitted_until: float = 0.0
         self._default_timeout: float = 30.0
 
     def with_options(self, *, timeout: float | None = None) -> DeployedFunction:

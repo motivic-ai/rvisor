@@ -289,6 +289,13 @@ class DeployedFunctionTests(unittest.TestCase):
         self.assertEqual((refused({"retry-after": "1"}).code, refused({"retry-after": "1"}).retry_after_s), ("queue_full", 1))
         self.assertIsNone(refused({}).retry_after_s)
 
+    def test_with_options_before_first_call(self) -> None:
+        fn = self.function("add")
+        updated = fn.with_options(timeout=5.5)
+        self.assertEqual(updated._default_timeout, 5.5)
+        self.assertEqual(updated._admitted_until, 0.0)
+        self.assertEqual(fn._default_timeout, 30.0)
+
     def test_a_replica_without_its_environment_says_so(self) -> None:
         env = {k: v for k, v in os.environ.items() if not k.startswith("RVISOR_")}
         env["PYTHONPATH"] = str(Path(rvisor.__file__).resolve().parents[1])
