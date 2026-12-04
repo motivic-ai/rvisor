@@ -7,5 +7,8 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

@@ -572,6 +572,8 @@ fn read_frame<R: Read>(
     let hdr = match FrameHeader::decode(&hdr_buf) {
         Ok(h) => h,
         Err(WireError::FrameTooLarge { len, .. }) => {
+            // `FrameHeader` wire layout: magic [0..4], version [4..6], flags [6..8],
+            // payload_len [8..12], correlation_id [12..20] (u64 LE).
             let correlation_id = u64::from_le_bytes(hdr_buf[12..20].try_into().unwrap());
             return Err(FrameReadError::Fatal {
                 correlation_id,

@@ -24,38 +24,27 @@ mod linux_live {
     use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
     const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
     const POLL_SLICE: Duration = Duration::from_millis(10);
 
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
     /// RAII temporary working directory cleaned up on drop.
-    struct TempWorkDir(PathBuf);
+    struct TempWorkDir(tempfile::TempDir);
 
     impl TempWorkDir {
         fn new(label: &str) -> Self {
-            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!(
-                "rvisor-guest-live-warden-{}-{}-{id}",
-                std::process::id(),
-                label
-            ));
-            fs::create_dir_all(&path).expect("create temp work dir");
-            Self(path)
+            Self(
+                tempfile::Builder::new()
+                    .prefix(&format!("rvisor-guest-live-warden-{label}-"))
+                    .tempdir()
+                    .expect("create temp work dir"),
+            )
         }
 
         fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempWorkDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path()
         }
     }
 

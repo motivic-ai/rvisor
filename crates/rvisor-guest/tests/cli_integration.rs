@@ -6,7 +6,6 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -69,28 +68,24 @@ fn wait_until_child_opens(pid: u32, target_path: &Path, timeout: Duration) {
     }
 }
 
-static NEXT_CLI_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_rvisor-guest")
 }
 
 struct CliFixture {
-    root: PathBuf,
+    root: tempfile::TempDir,
     guest_dir: PathBuf,
     cgroup_dir: PathBuf,
 }
 
 impl CliFixture {
     fn new(label: &str) -> Self {
-        let id = NEXT_CLI_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "rvisor-guest-cli-{}-{}-{id}",
-            std::process::id(),
-            label
-        ));
-        let guest_dir = root.join("run-rvisor");
-        let cgroup_dir = root.join("cgroup");
+        let root = tempfile::Builder::new()
+            .prefix(&format!("rvisor-guest-cli-{label}-"))
+            .tempdir()
+            .expect("create cli fixture temp dir");
+        let guest_dir = root.path().join("run-rvisor");
+        let cgroup_dir = root.path().join("cgroup");
         fs::create_dir_all(guest_dir.join("meta")).unwrap();
         fs::create_dir_all(&cgroup_dir).unwrap();
 
@@ -143,12 +138,6 @@ impl CliFixture {
             .args(args)
             .output()
             .expect("spawn rvisor-guest")
-    }
-}
-
-impl Drop for CliFixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -472,7 +461,7 @@ fn cli_maintenance_hold_snapshot_fork_lifetime_and_limits() {
 
     // `limits` (also works when RVISOR_GUEST_DIR points to a non-existent path!)
     let limits = Command::new(bin_path())
-        .env("RVISOR_GUEST_DIR", fx.root.join("no-guest-dir"))
+        .env("RVISOR_GUEST_DIR", fx.root.path().join("no-guest-dir"))
         .env("RVISOR_CGROUP_DIR", &fx.cgroup_dir)
         .args(["limits", "--json"])
         .output()
@@ -491,7 +480,7 @@ fn cli_maintenance_hold_snapshot_fork_lifetime_and_limits() {
     let missing = Command::new(bin_path())
         .env_remove("RVISOR_GUEST_DIR")
         .arg("--root")
-        .arg(fx.root.join("missing-rvisor"))
+        .arg(fx.root.path().join("missing-rvisor"))
         .arg("info")
         .output()
         .unwrap();
@@ -601,11 +590,11 @@ fn cli_signal_get_set_clear_and_rejections() {
 
 #[test]
 fn cli_version_flags_and_subcommand_without_sandbox() {
-    let nonexistent = std::env::temp_dir().join(format!(
-        "rvisor-guest-nonexistent-{}-{}",
-        std::process::id(),
-        NEXT_CLI_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
+    let nonexistent_root = tempfile::Builder::new()
+        .prefix("rvisor-guest-nonexistent-")
+        .tempdir()
+        .expect("create nonexistent parent temp dir");
+    let nonexistent = nonexistent_root.path().join("missing");
     let expected_text = format!("rvisor-guest {}", rvisor_guest::BINARY_VERSION_TAG);
 
     for args in [&["-V"][..], &["--version"][..], &["version"][..]] {

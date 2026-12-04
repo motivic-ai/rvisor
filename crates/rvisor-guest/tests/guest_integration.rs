@@ -5,7 +5,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,25 +15,21 @@ use rvisor_guest::{
 };
 use rvisor_protocol::{JobId, JobTier};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
 /// RAII temporary sandbox fixture with separate simulated `rvisor/` and `cgroup/` roots.
 struct FakeSandbox {
-    root: PathBuf,
+    root: tempfile::TempDir,
     guest_dir: PathBuf,
     cgroup_dir: PathBuf,
 }
 
 impl FakeSandbox {
     fn new(label: &str) -> Self {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "rvisor-guest-test-{}-{}-{id}",
-            std::process::id(),
-            label
-        ));
-        let guest_dir = root.join("run-rvisor");
-        let cgroup_dir = root.join("cgroup");
+        let root = tempfile::Builder::new()
+            .prefix(&format!("rvisor-guest-test-{label}-"))
+            .tempdir()
+            .expect("create temp sandbox dir");
+        let guest_dir = root.path().join("run-rvisor");
+        let cgroup_dir = root.path().join("cgroup");
         fs::create_dir_all(guest_dir.join("meta")).expect("create guest meta dir");
         fs::create_dir_all(&cgroup_dir).expect("create cgroup dir");
 
@@ -101,7 +96,6 @@ impl Drop for FakeSandbox {
                 }
             }
         }
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -506,8 +500,8 @@ fn cgroup_limits_reads_full_and_partial_hierarchies() {
 #[test]
 fn missing_sandbox_dir_vs_missing_files_and_malformed_inputs() {
     let sb = FakeSandbox::new("errors");
-    let nonexistent_guest = sb.root.join("does-not-exist-rvisor");
-    let nonexistent_cgroup = sb.root.join("does-not-exist-cgroup");
+    let nonexistent_guest = sb.root.path().join("does-not-exist-rvisor");
+    let nonexistent_cgroup = sb.root.path().join("does-not-exist-cgroup");
 
     // open() fails eagerly with NotInsideSandbox.
     let err = GuestInterface::open(&nonexistent_guest, &sb.cgroup_dir).unwrap_err();
@@ -573,7 +567,7 @@ fn missing_sandbox_dir_vs_missing_files_and_malformed_inputs() {
     assert!(outside.read_cgroup_limits().unwrap_err().is_not_found());
 
     // A regular file at guest_dir also counts as NotInsideSandbox.
-    let file_as_dir = sb.root.join("not-a-dir");
+    let file_as_dir = sb.root.path().join("not-a-dir");
     fs::write(&file_as_dir, "plain file").unwrap();
     assert!(
         GuestInterface::open(&file_as_dir, &sb.cgroup_dir)

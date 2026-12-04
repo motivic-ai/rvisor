@@ -29,28 +29,16 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard {
@@ -334,8 +322,8 @@ fn load_fixture(name: &str) -> Vec<u8> {
 
     // Plain `cargo test --workspace` may run before `cargo xtask fixtures`; compile
     // the fixture on demand inside an RAII TempDir so panics never leak artifacts.
-    let build_dir = TempDir::new("rvisor-i1-fixture");
-    let tmp_out = build_dir.0.join(name);
+    let build_dir = temp_dir("rvisor-i1-fixture");
+    let tmp_out = build_dir.path().join(name);
     let status = Command::new("rustc")
         .current_dir(&root)
         .args([
@@ -458,11 +446,11 @@ fn body_indicates_exited(body: &str) -> bool {
 fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
     let fixture_bytes = load_fixture(fixture_name);
 
-    let tmp = TempDir::new(&format!("rvisor-i1-{fixture_name}"));
-    let sched_state = tmp.0.join("sched-state");
-    let api_state = tmp.0.join("api-state");
-    let blob_dir = tmp.0.join("blobs");
-    let journal_dir = tmp.0.join("worker-journal");
+    let tmp = temp_dir(&format!("rvisor-i1-{fixture_name}"));
+    let sched_state = tmp.path().join("sched-state");
+    let api_state = tmp.path().join("api-state");
+    let blob_dir = tmp.path().join("blobs");
+    let journal_dir = tmp.path().join("worker-journal");
     for d in [&sched_state, &api_state, &blob_dir, &journal_dir] {
         fs::create_dir_all(d).unwrap();
     }
@@ -491,8 +479,8 @@ fn run_gate_g1_end_to_end(fixture_name: &str, request_id_hex: &str) {
     let spec_digest_hex = hex_encode(&spec_blob.digest);
     let image_digest_hex = hex_encode(&image_blob.digest);
 
-    let sched_addr_file = tmp.0.join("sched.addr");
-    let api_addr_file = tmp.0.join("api.addr");
+    let sched_addr_file = tmp.path().join("sched.addr");
+    let api_addr_file = tmp.path().join("api.addr");
 
     let mut sched = ChildGuard::spawn(
         Command::new(workspace_bin("rvisor-infra-scheduler"))

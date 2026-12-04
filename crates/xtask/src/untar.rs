@@ -242,24 +242,12 @@ fn copy_exact(tar: &mut impl Read, out: &mut impl io::Write, len: u64) -> Result
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("xtask-untar-{}-{n}", std::process::id()));
-            fs::create_dir(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("xtask-untar-")
+            .tempdir()
+            .unwrap()
     }
 
     fn entry(name: &str, kind: u8, link: &str, mode: u32, uid: u32, body: &[u8]) -> Vec<u8> {
@@ -286,8 +274,8 @@ mod tests {
 
     #[test]
     fn unpacks_a_tree_and_lists_what_it_left_out() {
-        let tmp = TempDir::new();
-        let root = tmp.0.join("root");
+        let tmp = temp_dir();
+        let root = tmp.path().join("root");
         let pax =
             b"30 mtime=1700000000.123456789\n21 path=usr/bin/long\n29 SCHILY.xattr.user.k=value\n";
         let tar = archive(&[
@@ -336,9 +324,9 @@ mod tests {
 
     #[test]
     fn refuses_members_that_would_land_outside_the_destination() {
-        let outside = TempDir::new();
-        let target = outside.0.to_str().unwrap();
-        fs::write(outside.0.join("secret"), "s").unwrap();
+        let outside = temp_dir();
+        let target = outside.path().to_str().unwrap();
+        fs::write(outside.path().join("secret"), "s").unwrap();
         let mut prefixed = entry("escape", b'0', "", 0o644, 0, b"x");
         prefixed[345..347].copy_from_slice(b"..");
         let cases: [&[Vec<u8>]; 10] = [
@@ -373,29 +361,29 @@ mod tests {
             ],
         ];
         for (i, entries) in cases.iter().enumerate() {
-            let tmp = TempDir::new();
-            let err = unpack(&archive(entries)[..], &tmp.0.join("root")).unwrap_err();
+            let tmp = temp_dir();
+            let err = unpack(&archive(entries)[..], &tmp.path().join("root")).unwrap_err();
             assert!(
                 err.contains("refusing") || err.contains("exists"),
                 "{i}: {err}"
             );
-            assert!(!tmp.0.join("escape").exists(), "case {i}");
+            assert!(!tmp.path().join("escape").exists(), "case {i}");
         }
-        let left: Vec<_> = fs::read_dir(&outside.0).unwrap().collect();
+        let left: Vec<_> = fs::read_dir(outside.path()).unwrap().collect();
         assert_eq!(left.len(), 1);
-        assert_eq!(fs::read(outside.0.join("secret")).unwrap(), b"s");
+        assert_eq!(fs::read(outside.path().join("secret")).unwrap(), b"s");
     }
 
     #[test]
     fn refuses_truncated_and_unsupported_archives() {
-        let tmp = TempDir::new();
+        let tmp = temp_dir();
         let whole = archive(&[entry("file", b'0', "", 0o644, 0, &[1u8; 700])]);
-        let err = unpack(&whole[..900], &tmp.0.join("a")).unwrap_err();
+        let err = unpack(&whole[..900], &tmp.path().join("a")).unwrap_err();
         assert!(err.contains("truncated"), "{err}");
-        let err = unpack(&whole[..512 + 1024], &tmp.0.join("b")).unwrap_err();
+        let err = unpack(&whole[..512 + 1024], &tmp.path().join("b")).unwrap_err();
         assert!(err.contains("truncated"), "{err}");
         let long = archive(&[entry("././@LongLink", b'L', "", 0o644, 0, b"name")]);
-        let err = unpack(&long[..], &tmp.0.join("c")).unwrap_err();
+        let err = unpack(&long[..], &tmp.path().join("c")).unwrap_err();
         assert!(err.contains("unsupported"), "{err}");
     }
 }

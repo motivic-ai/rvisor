@@ -1,6 +1,8 @@
-//! Minimal zero-dependency RFC 8259 JSON encoder for CLI output.
+//! RFC 8259 JSON encoder for CLI output, delegating string escaping to `rvisor-common`.
 
 use std::fmt::Write as _;
+
+use rvisor_common::json::{Value, to_string};
 
 /// Owned JSON value used to build deterministic CLI responses without external crates.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -133,21 +135,5 @@ fn push_indent(out: &mut String, spaces: usize) {
 }
 
 fn write_escaped_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    out.push_str(&to_string(&Value::String(s.to_owned())));
 }

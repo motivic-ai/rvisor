@@ -1,14 +1,13 @@
 //! Unit tests for xtask commands, fixture helpers, bench routing, and utilities.
 
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use crate::bench::{
-    STORAGE_BENCHES, build_bench_cargo_args, gpu_bench_packages, select_storage_benches,
+    STORAGE_BENCHES, build_bench_cargo_args, build_storage_bench_cargo_args, gpu_bench_packages,
+    select_storage_benches,
 };
 use crate::check::lockfile_behind_manifests;
 use crate::dashboard::{DashboardTestArgs, parse_dashboard_test_args};
@@ -22,26 +21,11 @@ use crate::test_runner::build_cargo_test_args;
 use crate::util::{sha256_bytes, stderr_tail_indicates_oom};
 use crate::{workspace_root, workspace_root_from};
 
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new(tag: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = env::temp_dir().join(format!(
-            "xtask-{tag}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn scratch_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("xtask-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 #[test]
@@ -60,8 +44,8 @@ fn oom_detection_catches_rustc_sigkill_and_killed_lines() {
 
 #[test]
 fn lockfile_is_behind_only_when_it_alone_has_an_uncommitted_change() {
-    let scratch = ScratchDir::new("lockfile");
-    let dir = scratch.0.join("repo");
+    let scratch = scratch_dir("lockfile");
+    let dir = scratch.path().join("repo");
     fs::create_dir_all(dir.join("crates/a")).unwrap();
     fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
     fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -347,8 +331,8 @@ fn parse_dashboard_test_args_handles_flags() {
 
 #[test]
 fn download_pinned_from_takes_the_first_source_with_the_pinned_bytes() {
-    let scratch = ScratchDir::new("sources");
-    let dir = &scratch.0;
+    let scratch = scratch_dir("sources");
+    let dir = scratch.path();
     let url = |name: &str| format!("file://{}", dir.join(name).display());
     fs::write(dir.join("other"), b"other\n").unwrap();
     fs::write(dir.join("pinned"), b"hello\n").unwrap();
@@ -402,8 +386,8 @@ fn download_pinned_from_takes_the_first_source_with_the_pinned_bytes() {
 #[test]
 fn a_stale_download_is_not_removed_while_another_run_holds_its_lock() {
     use std::sync::mpsc::{self, RecvTimeoutError};
-    let scratch = ScratchDir::new("repair");
-    let dir = &scratch.0;
+    let scratch = scratch_dir("repair");
+    let dir = scratch.path();
     let sha256 = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
     let dst = &dir.join("dst");
     fs::write(dst, b"stale\n").unwrap();
@@ -511,22 +495,22 @@ fn select_storage_benches_defaults_filters_dedups_and_rejects_unknown() {
         vec![
             ("rvisor-image", "storage_runsc_bench"),
             ("rvisor-warden", "snapshot_runsc_bench"),
-            ("rvisor-infra-volume", "v7_workload_bench"),
+            ("rvisor-infra-volume", "volume_workload_bench"),
         ]
     );
     assert_eq!(
-        select(&["v7_workload_bench"]).unwrap(),
-        vec![("rvisor-infra-volume", "v7_workload_bench")]
+        select(&["volume_workload_bench"]).unwrap(),
+        vec![("rvisor-infra-volume", "volume_workload_bench")]
     );
     assert_eq!(
         select(&[
-            "v7_workload_bench",
+            "volume_workload_bench",
             "storage_runsc_bench",
-            "v7_workload_bench",
+            "volume_workload_bench",
         ])
         .unwrap(),
         vec![
-            ("rvisor-infra-volume", "v7_workload_bench"),
+            ("rvisor-infra-volume", "volume_workload_bench"),
             ("rvisor-image", "storage_runsc_bench"),
         ]
     );
@@ -538,6 +522,21 @@ fn select_storage_benches_defaults_filters_dedups_and_rejects_unknown() {
             err.contains(name),
             "expected error to list `{name}`, got: {err}"
         );
+    }
+}
+
+#[test]
+fn build_storage_bench_cargo_args_uses_cargo_bench_without_ignored() {
+    for (pkg, bench) in STORAGE_BENCHES {
+        let prebuild = build_storage_bench_cargo_args(pkg, bench, true);
+        assert_eq!(
+            prebuild,
+            vec!["bench", "-p", pkg, "--bench", bench, "--no-run"]
+        );
+
+        let run = build_storage_bench_cargo_args(pkg, bench, false);
+        assert_eq!(run, vec!["bench", "-p", pkg, "--bench", bench]);
+        assert!(!run.iter().any(|a| a == "--ignored" || a == "--test"));
     }
 }
 

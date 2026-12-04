@@ -1,16 +1,12 @@
 use super::*;
-use std::env;
-use std::sync::atomic::AtomicU64;
 
 #[test]
 fn write_manifest_atomic_merges_existing_targets_on_filtered_build() {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let dir = env::temp_dir().join(format!(
-        "rvisor-manifest-merge-{}-{}",
-        std::process::id(),
-        NEXT_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("rvisor-manifest-merge-")
+        .tempdir()
+        .unwrap();
+    let dir = tmp.path().to_path_buf();
     let manifest = dir.join("manifest.json");
 
     let make_report = |name: &str| BuildReport {
@@ -47,6 +43,5 @@ fn write_manifest_atomic_merges_existing_targets_on_filtered_build() {
         .iter()
         .filter_map(|v| v.get("name").and_then(JsonValue::as_str))
         .collect();
-    let _ = fs::remove_dir_all(&dir);
     assert_eq!(names, vec!["brk_test", "mmap_test"]);
 }

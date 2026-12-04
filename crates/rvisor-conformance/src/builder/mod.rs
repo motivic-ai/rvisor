@@ -462,15 +462,8 @@ pub(super) fn write_manifest_atomic(
         );
     }
 
-    let tmp_path =
-        manifest_path.with_file_name(format!(".manifest.json.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, final_json.to_json_pretty())
-        .map_err(|e| format!("write temp manifest {}: {e}", tmp_path.display()))?;
-    if let Err(e) = fs::rename(&tmp_path, manifest_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("rename manifest {}: {e}", manifest_path.display()));
-    }
-    Ok(())
+    rvisor_common::fs::atomic_write_file(manifest_path, final_json.to_json_pretty().as_bytes())
+        .map_err(|e| format!("write manifest {}: {e}", manifest_path.display()))
 }
 
 /// Format a human-readable duration string from milliseconds.
