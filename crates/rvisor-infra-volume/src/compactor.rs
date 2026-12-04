@@ -212,9 +212,13 @@ impl VolumeCompactor {
     {
         report.inodes_scanned += 1;
 
-        let (attr, extents) =
+        let (mut attr, mut extents, mut has_more) =
             match exec_session(service, session_id, seq, VolumeRequest::Getattr { inode }) {
-                Ok(VolumeResponse::Getattr { attr, extents }) => (attr, extents),
+                Ok(VolumeResponse::Getattr {
+                    attr,
+                    extents,
+                    has_more_extents,
+                }) => (attr, extents, has_more_extents),
                 Err(VolumeError::NotFound(_)) => return Ok(()),
                 Ok(other) => {
                     return Err(VolumeError::InvalidArgument(format!(
@@ -223,6 +227,45 @@ impl VolumeCompactor {
                 }
                 Err(e) => return Err(e),
             };
+        while has_more {
+            let Some(after_offset) = extents.last().map(|e| e.file_offset) else {
+                return Err(VolumeError::InvalidArgument(
+                    "Getattr/GetExtents returned empty page with has_more=true".into(),
+                ));
+            };
+            match exec_session(
+                service,
+                session_id,
+                seq,
+                VolumeRequest::GetExtents {
+                    inode,
+                    after_offset: Some(after_offset),
+                    max_bytes: 0,
+                },
+            ) {
+                Ok(VolumeResponse::Extents {
+                    size,
+                    extents: page,
+                    has_more: next_has_more,
+                }) => {
+                    if page.is_empty() && next_has_more {
+                        return Err(VolumeError::InvalidArgument(
+                            "GetExtents returned empty page with has_more=true".into(),
+                        ));
+                    }
+                    attr.size = size;
+                    extents.extend(page);
+                    has_more = next_has_more;
+                }
+                Err(VolumeError::NotFound(_)) => return Ok(()),
+                Ok(other) => {
+                    return Err(VolumeError::InvalidArgument(format!(
+                        "unexpected response to GetExtents: {other:?}"
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
 
         if attr.kind != FileKind::Regular || !should_compact(&extents, &self.config) {
             return Ok(());

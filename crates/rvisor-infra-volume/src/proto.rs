@@ -15,13 +15,27 @@ use crate::error::VolumeError;
 pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 5;
+pub const VOLUME_PROTO_VERSION: u16 = 6;
 
 /// Oldest volume wire protocol version accepted by this build.
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 5;
+pub const MIN_VOLUME_PROTO_VERSION: u16 = 6;
 
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
+
+/// Default and maximum byte budget for inline extent lists returned in [`VolumeResponse::Getattr`],
+/// [`VolumeResponse::LeaseGranted`], and [`VolumeResponse::Extents`] (112 KiB).
+///
+/// Leaves 8 KiB of headroom below the 120 KiB pager relay frame ceiling for frame headers and
+/// inode metadata (~1,737 blob-backed extents per page).
+pub const DEFAULT_EXTENT_PAGE_BYTES: usize = 112 * 1024;
+
+/// Maximum server-honored byte budget per [`VolumeRequest::GetExtents`] page.
+pub const MAX_EXTENT_PAGE_BYTES: usize = DEFAULT_EXTENT_PAGE_BYTES;
+
+/// Maximum number of `(file_offset, version)` entries returned inline in [`VolumeResponse::Lock`]
+/// (16 bytes each = 112 KiB) before setting `extent_versions_truncated = true`.
+pub const MAX_LOCK_EXTENT_VERSIONS: usize = DEFAULT_EXTENT_PAGE_BYTES / 16;
 
 /// Maximum number of [`BlobId`]s returned by a single [`VolumeRequest::QueryAllGcRoots`] page
 /// (33 bytes each, ~2.16 MiB per frame).
@@ -750,6 +764,11 @@ pub enum VolumeRequest {
     CheckWritableSharedMmap {
         inode: InodeId,
     },
+    GetExtents {
+        inode: InodeId,
+        after_offset: Option<u64>,
+        max_bytes: u32,
+    },
 }
 
 /// RPC response payloads returned by `rvisor-infra-volume`.
@@ -781,15 +800,16 @@ pub enum VolumeResponse {
     Getattr {
         attr: InodeAttr,
         extents: Vec<Extent>,
+        has_more_extents: bool,
     },
     Readdir {
         entries: Vec<DirEntry>,
     },
     LeaseGranted {
         epoch: LeaseEpoch,
-        extent_versions: Vec<(u64, u64)>,
         size: u64,
         extents: Vec<Extent>,
+        has_more_extents: bool,
     },
     LeasePendingRecall {
         holder_job_id: JobId,
@@ -802,6 +822,7 @@ pub enum VolumeResponse {
         result: LockResult,
         revalidated_size: u64,
         extent_versions: Vec<(u64, u64)>,
+        extent_versions_truncated: bool,
     },
     DirLeaseGranted {
         epoch: DirLeaseEpoch,
@@ -854,6 +875,11 @@ pub enum VolumeResponse {
     Renamed {
         attr: InodeAttr,
         replaced_inode: Option<InodeId>,
+    },
+    Extents {
+        size: u64,
+        extents: Vec<Extent>,
+        has_more: bool,
     },
 }
 
@@ -1530,7 +1556,7 @@ pub(crate) fn validate_response_wire_limits(resp: &VolumeResponse) -> Result<(),
         VolumeResponse::Attr { attr } | VolumeResponse::Renamed { attr, .. } => {
             attr.checked_target()?;
         }
-        VolumeResponse::Getattr { attr, extents } => {
+        VolumeResponse::Getattr { attr, extents, .. } => {
             attr.checked_target()?;
             validate_wire_len(extents.len())?;
             for e in extents {
@@ -1543,12 +1569,13 @@ pub(crate) fn validate_response_wire_limits(resp: &VolumeResponse) -> Result<(),
                 validate_wire_str(&e.name)?;
             }
         }
-        VolumeResponse::LeaseGranted {
-            extent_versions,
-            extents,
-            ..
-        } => {
-            validate_wire_len(extent_versions.len())?;
+        VolumeResponse::LeaseGranted { extents, .. } => {
+            validate_wire_len(extents.len())?;
+            for e in extents {
+                validate_extent_wire_limits(e)?;
+            }
+        }
+        VolumeResponse::Extents { extents, .. } => {
             validate_wire_len(extents.len())?;
             for e in extents {
                 validate_extent_wire_limits(e)?;
@@ -1583,6 +1610,45 @@ pub(crate) fn validate_response_wire_limits(resp: &VolumeResponse) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Exact encoded wire byte length of a single [`Extent`].
+pub fn extent_wire_len(ext: &Extent) -> usize {
+    // file_offset (8) + len (8) + backing_tag (1) + version (8) = 25.
+    const FIXED: usize = 8 + 8 + 1 + 8;
+    let backing_len = match &ext.backing {
+        // blob_id (BlobId::WIRE_LEN) + offset (4) + len (4).
+        ExtentBacking::Blob(_) => BlobId::WIRE_LEN + 4 + 4,
+        // grant_id (8) + bucket (4 + len) + key (4 + len) + pin (1 + 4 + len) + offset (8) + len (8).
+        ExtentBacking::External(eref) => {
+            let pin_len = match &eref.pin {
+                ExternalPin::VersionId(s) | ExternalPin::ETag(s) => s.len(),
+            };
+            8 + 4 + eref.bucket.len() + 4 + eref.key.len() + 1 + 4 + pin_len + 8 + 8
+        }
+    };
+    FIXED.saturating_add(backing_len)
+}
+
+/// Pack a prefix of strictly ascending extents whose total encoded wire length stays within
+/// `max_bytes`, always taking at least one extent when `iter` is non-empty to guarantee forward
+/// progress. Returns `(page, has_more)`.
+pub fn pack_extent_page<'a>(
+    iter: impl IntoIterator<Item = &'a Extent>,
+    max_bytes: usize,
+) -> (Vec<Extent>, bool) {
+    let mut page = Vec::new();
+    let mut used = 0usize;
+    let mut it = iter.into_iter();
+    for ext in it.by_ref() {
+        let len = extent_wire_len(ext);
+        if !page.is_empty() && used.saturating_add(len) > max_bytes {
+            return (page, true);
+        }
+        used = used.saturating_add(len);
+        page.push(ext.clone());
+    }
+    (page, false)
 }
 
 pub(crate) fn encode_extent(w: &mut BinWriter, ext: &Extent) -> Result<(), WireError> {
@@ -2298,6 +2364,16 @@ pub(crate) fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(
             }
             w.put_u32(*limit);
         }
+        VolumeRequest::GetExtents {
+            inode,
+            after_offset,
+            max_bytes,
+        } => {
+            w.put_u16(32);
+            w.put_u64(*inode);
+            w.put_opt_u64(*after_offset);
+            w.put_u32(*max_bytes);
+        }
     }
     Ok(())
 }
@@ -2542,6 +2618,11 @@ pub(crate) fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, Wir
             let limit = r.get_u32()?;
             Ok(VolumeRequest::QueryAllGcRoots { cursor, limit })
         }
+        32 => Ok(VolumeRequest::GetExtents {
+            inode: r.get_u64()?,
+            after_offset: r.get_opt_u64()?,
+            max_bytes: r.get_u32()?,
+        }),
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_request",
             value: u64::from(other),
@@ -2597,13 +2678,18 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
             w.put_u16(5);
             encode_inode_attr(w, attr)?;
         }
-        VolumeResponse::Getattr { attr, extents } => {
+        VolumeResponse::Getattr {
+            attr,
+            extents,
+            has_more_extents,
+        } => {
             w.put_u16(6);
             encode_inode_attr(w, attr)?;
             w.put_len(extents.len())?;
             for e in extents {
                 encode_extent(w, e)?;
             }
+            w.put_bool(*has_more_extents);
         }
         VolumeResponse::Readdir { entries } => {
             w.put_u16(7);
@@ -2616,18 +2702,18 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
         }
         VolumeResponse::LeaseGranted {
             epoch,
-            extent_versions,
             size,
             extents,
+            has_more_extents,
         } => {
             w.put_u16(8);
             w.put_u64(*epoch);
-            w.put_u64_pairs(extent_versions)?;
             w.put_u64(*size);
             w.put_len(extents.len())?;
             for e in extents {
                 encode_extent(w, e)?;
             }
+            w.put_bool(*has_more_extents);
         }
         VolumeResponse::LeasePendingRecall { holder_job_id } => {
             w.put_u16(9);
@@ -2645,11 +2731,13 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
             result,
             revalidated_size,
             extent_versions,
+            extent_versions_truncated,
         } => {
             w.put_u16(11);
             w.put_u8(*result as u8);
             w.put_u64(*revalidated_size);
             w.put_u64_pairs(extent_versions)?;
+            w.put_bool(*extent_versions_truncated);
         }
         VolumeResponse::DirLeaseGranted {
             epoch,
@@ -2768,6 +2856,19 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
             encode_inode_attr(w, attr)?;
             w.put_opt_u64(*replaced_inode);
         }
+        VolumeResponse::Extents {
+            size,
+            extents,
+            has_more,
+        } => {
+            w.put_u16(25);
+            w.put_u64(*size);
+            w.put_len(extents.len())?;
+            for e in extents {
+                encode_extent(w, e)?;
+            }
+            w.put_bool(*has_more);
+        }
     }
     Ok(())
 }
@@ -2813,7 +2914,12 @@ pub(crate) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
             for _ in 0..n {
                 extents.push(decode_extent(r)?);
             }
-            Ok(VolumeResponse::Getattr { attr, extents })
+            let has_more_extents = r.get_bool()?;
+            Ok(VolumeResponse::Getattr {
+                attr,
+                extents,
+                has_more_extents,
+            })
         }
         7 => {
             let n = r.get_len(13)?;
@@ -2829,18 +2935,18 @@ pub(crate) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
         }
         8 => {
             let epoch = r.get_u64()?;
-            let extent_versions = r.get_u64_pairs()?;
             let size = r.get_u64()?;
             let n = r.get_len(25)?;
             let mut extents = Vec::with_capacity(n);
             for _ in 0..n {
                 extents.push(decode_extent(r)?);
             }
+            let has_more_extents = r.get_bool()?;
             Ok(VolumeResponse::LeaseGranted {
                 epoch,
-                extent_versions,
                 size,
                 extents,
+                has_more_extents,
             })
         }
         9 => Ok(VolumeResponse::LeasePendingRecall {
@@ -2854,6 +2960,7 @@ pub(crate) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
             result: LockResult::from_u8(r.get_u8()?)?,
             revalidated_size: r.get_u64()?,
             extent_versions: r.get_u64_pairs()?,
+            extent_versions_truncated: r.get_bool()?,
         }),
         12 => Ok(VolumeResponse::DirLeaseGranted {
             epoch: r.get_u64()?,
@@ -2948,6 +3055,20 @@ pub(crate) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
             attr: decode_inode_attr(r)?,
             replaced_inode: r.get_opt_u64()?,
         }),
+        25 => {
+            let size = r.get_u64()?;
+            let n = r.get_len(25)?;
+            let mut extents = Vec::with_capacity(n);
+            for _ in 0..n {
+                extents.push(decode_extent(r)?);
+            }
+            let has_more = r.get_bool()?;
+            Ok(VolumeResponse::Extents {
+                size,
+                extents,
+                has_more,
+            })
+        }
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_response",
             value: u64::from(other),
@@ -2963,14 +3084,15 @@ mod tests {
 
     #[test]
     fn version_negotiation_handles_valid_and_disjoint_ranges() {
-        assert_eq!(negotiate_volume_version(5, 5), Some(VOLUME_PROTO_VERSION));
-        assert_eq!(negotiate_volume_version(4, 5), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(6, 6), Some(VOLUME_PROTO_VERSION));
         assert_eq!(negotiate_volume_version(5, 6), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(6, 7), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(5, 5), None);
         assert_eq!(negotiate_volume_version(4, 4), None);
         assert_eq!(negotiate_volume_version(3, 3), None);
         assert_eq!(negotiate_volume_version(1, 2), None);
-        assert_eq!(negotiate_volume_version(6, 5), None);
-        assert_eq!(negotiate_volume_version(6, 7), None);
+        assert_eq!(negotiate_volume_version(7, 6), None);
+        assert_eq!(negotiate_volume_version(7, 8), None);
     }
 
     #[test]
@@ -3075,6 +3197,50 @@ mod tests {
                 },
                 replaced_inode: None,
             })),
+            VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: 42,
+                seq: 8,
+                request: VolumeRequest::GetExtents {
+                    inode: 100,
+                    after_offset: Some(8192),
+                    max_bytes: 65_536,
+                },
+            }),
+            VolumeMessage::Response(Ok(VolumeResponse::Extents {
+                size: 16_384,
+                extents: vec![Extent {
+                    file_offset: 12_288,
+                    len: 4096,
+                    backing: ExtentBacking::Blob(BlobSlice {
+                        blob_id,
+                        offset: 0,
+                        len: 4096,
+                    }),
+                    version: 3,
+                }],
+                has_more: true,
+            })),
+            VolumeMessage::Response(Ok(VolumeResponse::LeaseGranted {
+                epoch: 5,
+                size: 8192,
+                extents: vec![Extent {
+                    file_offset: 0,
+                    len: 4096,
+                    backing: ExtentBacking::Blob(BlobSlice {
+                        blob_id,
+                        offset: 0,
+                        len: 4096,
+                    }),
+                    version: 1,
+                }],
+                has_more_extents: true,
+            })),
+            VolumeMessage::Response(Ok(VolumeResponse::Lock {
+                result: LockResult::Acquired,
+                revalidated_size: 4096,
+                extent_versions: vec![(0, 1)],
+                extent_versions_truncated: true,
+            })),
             VolumeMessage::Response(Err(WireVolumeError {
                 code: 11,
                 message: "stale lease epoch".into(),
@@ -3125,5 +3291,53 @@ mod tests {
                 term: LeaderTerm(9),
             }
         ));
+    }
+
+    #[test]
+    fn extent_wire_len_matches_encoded_bytes_and_pack_extent_page_respects_budget() {
+        let blob_id = hash_data(b"extent-len");
+        let blob_ext = Extent {
+            file_offset: 0,
+            len: 4096,
+            backing: ExtentBacking::Blob(BlobSlice {
+                blob_id,
+                offset: 128,
+                len: 4096,
+            }),
+            version: 7,
+        };
+        let ext_ext = Extent {
+            file_offset: 4096,
+            len: 4096,
+            backing: ExtentBacking::External(ExternalExtentRef {
+                grant_id: 9,
+                bucket: "test-bucket".into(),
+                key: "dir/file.bin".into(),
+                pin: ExternalPin::VersionId("v42".into()),
+                offset: 0,
+                len: 4096,
+            }),
+            version: 2,
+        };
+        for ext in [&blob_ext, &ext_ext] {
+            let mut w = BinWriter::new();
+            encode_extent(&mut w, ext).unwrap();
+            assert_eq!(w.buf.len(), extent_wire_len(ext));
+        }
+
+        // Packing with a tight budget takes at least 1 extent for forward progress and splits cleanly.
+        let list = vec![blob_ext.clone(), ext_ext.clone(), blob_ext.clone()];
+        let (p1, more1) = pack_extent_page(&list, 1);
+        assert_eq!(p1.len(), 1);
+        assert!(more1);
+
+        let exact_two = extent_wire_len(&blob_ext) + extent_wire_len(&ext_ext);
+        let (p2, more2) = pack_extent_page(&list, exact_two);
+        assert_eq!(p2.len(), 2);
+        assert!(more2);
+
+        let (p3, more3) = pack_extent_page(&list, exact_two + extent_wire_len(&blob_ext));
+        assert_eq!(p3.len(), 3);
+        assert!(!more3);
     }
 }

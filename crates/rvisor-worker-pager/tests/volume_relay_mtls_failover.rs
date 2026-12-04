@@ -1331,16 +1331,16 @@ fn volume_relay_stamps_authoritative_tenant_and_guards_non_session_rpcs() {
         Ok(VolumeResponse::Unit)
     ));
 
-    // 5. Legacy RVVM v1 through v4 frames are rejected cleanly by the relay (no compatibility branch).
-    for legacy_ver in [1u16, 2u16, 3u16, 4u16] {
+    // 5. Legacy RVVM v1 through v5 frames are rejected cleanly by the relay (no compatibility branch).
+    for legacy_ver in [1u16, 2u16, 3u16, 4u16, 5u16] {
         let mut legacy_open = open_t7.clone();
         legacy_open[4..6].copy_from_slice(&legacy_ver.to_le_bytes());
         assert!(matches!(
             relay.forward(job_t7, 7, epoch, vol_t7, 0, &legacy_open),
             Err(PagerError::UnsupportedVersion {
                 found,
-                min: 5,
-                max: 5,
+                min: 6,
+                max: 6,
             }) if found == legacy_ver
         ));
     }

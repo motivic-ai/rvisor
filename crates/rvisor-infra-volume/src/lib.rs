@@ -36,14 +36,15 @@ pub use mtls::{
     load_svid_from_pem_files,
 };
 pub use proto::{
-    ByteRangeLock, CompactSwap, DEFAULT_MAX_VOLUME_GC_ROOTS, DirBatchOp, DirEntry, DirLeaseEpoch,
-    EXTENT_ALIGN, Extent, ExtentBacking, ExtentDelta, ExtentVersion, ExternalExtentRef,
-    ExternalPin, FileKind, HeldLease, ImportedBucketObject, InodeAttr, InodeId, LeaseEpoch,
-    LeaseMode, LockKind, LockResult, MAX_GC_ROOTS_PAGE, MAX_VOLUME_FRAME_LEN,
-    MIN_VOLUME_PROTO_VERSION, OwnershipMap, ROOT_INODE, RecallNotice, RecallReason, SessionId,
-    SnapshotId, VOLUME_FRAME_MAGIC, VOLUME_PROTO_VERSION, VolumeConfig, VolumeFrameHeader,
-    VolumeGcRoots, VolumeId, VolumeMessage, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
-    WireVolumeError, is_supported_volume_version, negotiate_volume_version,
+    ByteRangeLock, CompactSwap, DEFAULT_EXTENT_PAGE_BYTES, DEFAULT_MAX_VOLUME_GC_ROOTS, DirBatchOp,
+    DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent, ExtentBacking, ExtentDelta, ExtentVersion,
+    ExternalExtentRef, ExternalPin, FileKind, HeldLease, ImportedBucketObject, InodeAttr, InodeId,
+    LeaseEpoch, LeaseMode, LockKind, LockResult, MAX_EXTENT_PAGE_BYTES, MAX_GC_ROOTS_PAGE,
+    MAX_LOCK_EXTENT_VERSIONS, MAX_VOLUME_FRAME_LEN, MIN_VOLUME_PROTO_VERSION, OwnershipMap,
+    ROOT_INODE, RecallNotice, RecallReason, SessionId, SnapshotId, VOLUME_FRAME_MAGIC,
+    VOLUME_PROTO_VERSION, VolumeConfig, VolumeFrameHeader, VolumeGcRoots, VolumeId, VolumeMessage,
+    VolumeRequest, VolumeRequestEnvelope, VolumeResponse, WireVolumeError, extent_wire_len,
+    is_supported_volume_version, negotiate_volume_version, pack_extent_page,
 };
 pub use raft_sm::{VolumeRaftFatalHandle, VolumeRaftStateMachine, validate_raft_state_dir};
 pub use server::{BoundAddress, ListenEndpoint, VolumeClient, VolumeServer, VolumeServerHandle};

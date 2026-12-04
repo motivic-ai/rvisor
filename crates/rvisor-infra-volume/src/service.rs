@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -19,16 +20,17 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::{QuotaKind, VolumeError};
 use crate::log::{VolumeLog, crc32c_update};
 use crate::proto::{
-    BinReader, BinWriter, ByteRangeLock, DirBatchOp, DirEntry, DirLeaseEpoch, EXTENT_ALIGN, Extent,
-    ExtentBacking, ExtentDelta, ExternalExtentRef, FileKind, HeldLease, ImportedBucketObject,
-    InodeAttr, InodeId, LeaseEpoch, LeaseMode, LockKind, LockResult, MAX_GC_ROOTS_PAGE, ROOT_INODE,
+    BinReader, BinWriter, ByteRangeLock, DEFAULT_EXTENT_PAGE_BYTES, DirBatchOp, DirEntry,
+    DirLeaseEpoch, EXTENT_ALIGN, Extent, ExtentBacking, ExtentDelta, ExternalExtentRef, FileKind,
+    HeldLease, ImportedBucketObject, InodeAttr, InodeId, LeaseEpoch, LeaseMode, LockKind,
+    LockResult, MAX_EXTENT_PAGE_BYTES, MAX_GC_ROOTS_PAGE, MAX_LOCK_EXTENT_VERSIONS, ROOT_INODE,
     RecallNotice, RecallReason, SessionId, SnapshotId, VolumeConfig, VolumeGcRoots, VolumeId,
     VolumeRequest, VolumeRequestEnvelope, VolumeResponse, decode_extent, decode_extent_backing,
     decode_extent_delta, decode_held_lease, decode_inode_attr, decode_request, decode_response,
     decode_volume_config, encode_extent, encode_extent_backing, encode_extent_delta,
     encode_held_lease, encode_inode_attr, encode_request, encode_response, encode_volume_config,
-    validate_extent_wire_limits, validate_response_wire_limits, validate_wire_len,
-    validate_wire_str,
+    pack_extent_page, validate_extent_wire_limits, validate_response_wire_limits,
+    validate_wire_len, validate_wire_str,
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
@@ -2756,7 +2758,7 @@ impl VolumeService {
                 }
                 return apply_read_only_request(state, volume_id, job_id, &req);
             }
-            VolumeRequest::CheckWritableSharedMmap { .. } => {
+            VolumeRequest::CheckWritableSharedMmap { .. } | VolumeRequest::GetExtents { .. } => {
                 return apply_read_only_request(state, volume_id, job_id, &req);
             }
             _ => {}
@@ -3644,9 +3646,41 @@ fn apply_read_only_request(
                 .inodes
                 .get(inode)
                 .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            let (extents, has_more_extents) =
+                pack_extent_page(node.extents.values(), DEFAULT_EXTENT_PAGE_BYTES);
             Ok(VolumeResponse::Getattr {
                 attr: node.attr.clone(),
-                extents: node.extents.values().cloned().collect(),
+                extents,
+                has_more_extents,
+            })
+        }
+        VolumeRequest::GetExtents {
+            inode,
+            after_offset,
+            max_bytes,
+        } => {
+            let node = vol
+                .inodes
+                .get(inode)
+                .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?;
+            let budget = if *max_bytes == 0 {
+                DEFAULT_EXTENT_PAGE_BYTES
+            } else {
+                (*max_bytes as usize).min(MAX_EXTENT_PAGE_BYTES)
+            };
+            let (extents, has_more) = match after_offset {
+                None => pack_extent_page(node.extents.values(), budget),
+                Some(off) => pack_extent_page(
+                    node.extents
+                        .range((Bound::Excluded(*off), Bound::Unbounded))
+                        .map(|(_, e)| e),
+                    budget,
+                ),
+            };
+            Ok(VolumeResponse::Extents {
+                size: node.attr.size,
+                extents,
+                has_more,
             })
         }
         VolumeRequest::CheckWritableSharedMmap { inode } => {
@@ -4847,9 +4881,8 @@ fn apply_volume_mutation(
                 return Err(VolumeError::IsDir(*inode));
             }
             let size = node.attr.size;
-            let extents: Vec<Extent> = node.extents.values().cloned().collect();
-            let extent_versions: Vec<(u64, u64)> =
-                extents.iter().map(|e| (e.file_offset, e.version)).collect();
+            let (extents, has_more_extents) =
+                pack_extent_page(node.extents.values(), DEFAULT_EXTENT_PAGE_BYTES);
 
             // Check if caller already holds a compatible lease.
             if let Some(existing) = vol.file_leases.get(inode).and_then(|m| m.get(&job_id))
@@ -4857,9 +4890,9 @@ fn apply_volume_mutation(
             {
                 return Ok(VolumeResponse::LeaseGranted {
                     epoch: existing.epoch,
-                    extent_versions,
                     size,
                     extents,
+                    has_more_extents,
                 });
             }
 
@@ -4875,9 +4908,9 @@ fn apply_volume_mutation(
             );
             Ok(VolumeResponse::LeaseGranted {
                 epoch,
-                extent_versions,
                 size,
                 extents,
+                has_more_extents,
             })
         }
         VolumeRequest::ReleaseLease { inode, epoch } => {
@@ -5000,11 +5033,18 @@ fn apply_volume_mutation(
                 return Err(VolumeError::IsDir(*inode));
             }
             let revalidated_size = node.attr.size;
-            let extent_versions: Vec<(u64, u64)> = node
-                .extents
-                .values()
-                .map(|e| (e.file_offset, e.version))
-                .collect();
+            let (extent_versions, extent_versions_truncated) =
+                if node.extents.len() <= MAX_LOCK_EXTENT_VERSIONS {
+                    (
+                        node.extents
+                            .values()
+                            .map(|e| (e.file_offset, e.version))
+                            .collect(),
+                        false,
+                    )
+                } else {
+                    (Vec::new(), true)
+                };
 
             let (lo, hi) = lock_range_inclusive(*start, *len);
             let key = (job_id, *owner);
@@ -5015,6 +5055,7 @@ fn apply_volume_mutation(
                     result: LockResult::Contended,
                     revalidated_size,
                     extent_versions,
+                    extent_versions_truncated,
                 });
             }
 
@@ -5031,6 +5072,7 @@ fn apply_volume_mutation(
                 result: LockResult::Acquired,
                 revalidated_size,
                 extent_versions,
+                extent_versions_truncated,
             })
         }
         VolumeRequest::HandoverLocks {
@@ -5611,7 +5653,7 @@ fn apply_volume_mutation(
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 6;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 7;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;

@@ -480,6 +480,28 @@ impl BenchVolumeService {
                 Ok(VolumeResponse::Getattr {
                     attr: node.attr.clone(),
                     extents: node.extents.values().cloned().collect(),
+                    has_more_extents: false,
+                })
+            }
+            VolumeRequest::GetExtents {
+                inode,
+                after_offset,
+                ..
+            } => {
+                let node = st
+                    .inodes
+                    .get(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                let extents = node
+                    .extents
+                    .values()
+                    .filter(|e| after_offset.is_none_or(|off| e.file_offset > off))
+                    .cloned()
+                    .collect();
+                Ok(VolumeResponse::Extents {
+                    size: node.attr.size,
+                    extents,
+                    has_more: false,
                 })
             }
 
@@ -737,12 +759,11 @@ impl BenchVolumeService {
                     .entry(inode)
                     .or_default()
                     .insert(job_id, (mode, epoch));
-                let extent_versions = extents.iter().map(|e| (e.file_offset, e.version)).collect();
                 Ok(VolumeResponse::LeaseGranted {
                     epoch,
-                    extent_versions,
                     size,
                     extents,
+                    has_more_extents: false,
                 })
             }
 
@@ -801,6 +822,7 @@ impl BenchVolumeService {
                     result,
                     revalidated_size: node.attr.size,
                     extent_versions: vers,
+                    extent_versions_truncated: false,
                 })
             }
 

@@ -2942,6 +2942,28 @@ mod tests {
                     Ok(VolumeResponse::Getattr {
                         attr: node.attr.clone(),
                         extents: node.extents.clone(),
+                        has_more_extents: false,
+                    })
+                }
+                VolumeRequest::GetExtents {
+                    inode,
+                    after_offset,
+                    ..
+                } => {
+                    let node = st
+                        .inodes
+                        .get(&inode)
+                        .ok_or_else(|| VolumeClientError::NotFound(inode.to_string()))?;
+                    let extents = node
+                        .extents
+                        .iter()
+                        .filter(|e| after_offset.is_none_or(|off| e.file_offset > off))
+                        .cloned()
+                        .collect();
+                    Ok(VolumeResponse::Extents {
+                        size: node.attr.size,
+                        extents,
+                        has_more: false,
                     })
                 }
                 VolumeRequest::Readdir { dir } => {
@@ -2972,16 +2994,11 @@ mod tests {
                         .inodes
                         .get(&inode)
                         .ok_or_else(|| VolumeClientError::NotFound(inode.to_string()))?;
-                    let extent_versions = node
-                        .extents
-                        .iter()
-                        .map(|e| (e.file_offset, e.version))
-                        .collect();
                     Ok(VolumeResponse::LeaseGranted {
                         epoch,
-                        extent_versions,
                         size: node.attr.size,
                         extents: node.extents.clone(),
+                        has_more_extents: false,
                     })
                 }
                 VolumeRequest::ReleaseLease { .. } => Ok(VolumeResponse::Unit),

@@ -10,10 +10,10 @@ use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireE
 pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 5;
+pub const VOLUME_PROTO_VERSION: u16 = 6;
 
 /// Oldest volume wire protocol version accepted by this build.
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 5;
+pub const MIN_VOLUME_PROTO_VERSION: u16 = 6;
 
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
@@ -639,6 +639,11 @@ pub enum VolumeRequest {
     CheckWritableSharedMmap {
         inode: InodeId,
     },
+    GetExtents {
+        inode: InodeId,
+        after_offset: Option<u64>,
+        max_bytes: u32,
+    },
 }
 
 /// RPC response payloads returned by the volume metadata service or relay.
@@ -656,15 +661,16 @@ pub enum VolumeResponse {
     Getattr {
         attr: InodeAttr,
         extents: Vec<Extent>,
+        has_more_extents: bool,
     },
     Readdir {
         entries: Vec<DirEntry>,
     },
     LeaseGranted {
         epoch: LeaseEpoch,
-        extent_versions: Vec<(u64, u64)>,
         size: u64,
         extents: Vec<Extent>,
+        has_more_extents: bool,
     },
     LeasePendingRecall {
         holder_job_id: JobId,
@@ -677,6 +683,7 @@ pub enum VolumeResponse {
         result: LockResult,
         revalidated_size: u64,
         extent_versions: Vec<(u64, u64)>,
+        extent_versions_truncated: bool,
     },
     DirLeaseGranted {
         epoch: DirLeaseEpoch,
@@ -703,6 +710,11 @@ pub enum VolumeResponse {
     Renamed {
         attr: InodeAttr,
         replaced_inode: Option<InodeId>,
+    },
+    Extents {
+        size: u64,
+        extents: Vec<Extent>,
+        has_more: bool,
     },
 }
 
@@ -2003,6 +2015,16 @@ fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(), WireErro
             w.put_u16(29);
             w.put_u64(*inode);
         }
+        VolumeRequest::GetExtents {
+            inode,
+            after_offset,
+            max_bytes,
+        } => {
+            w.put_u16(32);
+            w.put_u64(*inode);
+            w.put_opt_u64(*after_offset);
+            w.put_u32(*max_bytes);
+        }
     }
     Ok(())
 }
@@ -2183,6 +2205,11 @@ fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, WireError> {
         29 => Ok(VolumeRequest::CheckWritableSharedMmap {
             inode: r.get_u64()?,
         }),
+        32 => Ok(VolumeRequest::GetExtents {
+            inode: r.get_u64()?,
+            after_offset: r.get_opt_u64()?,
+            max_bytes: r.get_u32()?,
+        }),
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_request",
             value: u64::from(other),
@@ -2210,13 +2237,18 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
             w.put_u16(5);
             encode_inode_attr(w, attr)?;
         }
-        VolumeResponse::Getattr { attr, extents } => {
+        VolumeResponse::Getattr {
+            attr,
+            extents,
+            has_more_extents,
+        } => {
             w.put_u16(6);
             encode_inode_attr(w, attr)?;
             w.put_len(extents.len())?;
             for e in extents {
                 encode_extent(w, e)?;
             }
+            w.put_bool(*has_more_extents);
         }
         VolumeResponse::Readdir { entries } => {
             w.put_u16(7);
@@ -2229,18 +2261,18 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
         }
         VolumeResponse::LeaseGranted {
             epoch,
-            extent_versions,
             size,
             extents,
+            has_more_extents,
         } => {
             w.put_u16(8);
             w.put_u64(*epoch);
-            w.put_u64_pairs(extent_versions)?;
             w.put_u64(*size);
             w.put_len(extents.len())?;
             for e in extents {
                 encode_extent(w, e)?;
             }
+            w.put_bool(*has_more_extents);
         }
         VolumeResponse::LeasePendingRecall { holder_job_id } => {
             w.put_u16(9);
@@ -2258,11 +2290,13 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
             result,
             revalidated_size,
             extent_versions,
+            extent_versions_truncated,
         } => {
             w.put_u16(11);
             w.put_u8(*result as u8);
             w.put_u64(*revalidated_size);
             w.put_u64_pairs(extent_versions)?;
+            w.put_bool(*extent_versions_truncated);
         }
         VolumeResponse::DirLeaseGranted {
             epoch,
@@ -2311,6 +2345,19 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
             encode_inode_attr(w, attr)?;
             w.put_opt_u64(*replaced_inode);
         }
+        VolumeResponse::Extents {
+            size,
+            extents,
+            has_more,
+        } => {
+            w.put_u16(25);
+            w.put_u64(*size);
+            w.put_len(extents.len())?;
+            for e in extents {
+                encode_extent(w, e)?;
+            }
+            w.put_bool(*has_more);
+        }
     }
     Ok(())
 }
@@ -2342,7 +2389,12 @@ fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, WireError> {
             for _ in 0..n {
                 extents.push(decode_extent(r)?);
             }
-            Ok(VolumeResponse::Getattr { attr, extents })
+            let has_more_extents = r.get_bool()?;
+            Ok(VolumeResponse::Getattr {
+                attr,
+                extents,
+                has_more_extents,
+            })
         }
         7 => {
             let n = r.get_len(13)?;
@@ -2357,18 +2409,18 @@ fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, WireError> {
         }
         8 => {
             let epoch = r.get_u64()?;
-            let extent_versions = r.get_u64_pairs()?;
             let size = r.get_u64()?;
             let n = r.get_len(25)?;
             let mut extents = Vec::with_capacity(n);
             for _ in 0..n {
                 extents.push(decode_extent(r)?);
             }
+            let has_more_extents = r.get_bool()?;
             Ok(VolumeResponse::LeaseGranted {
                 epoch,
-                extent_versions,
                 size,
                 extents,
+                has_more_extents,
             })
         }
         9 => Ok(VolumeResponse::LeasePendingRecall {
@@ -2382,6 +2434,7 @@ fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, WireError> {
             result: LockResult::from_u8(r.get_u8()?)?,
             revalidated_size: r.get_u64()?,
             extent_versions: r.get_u64_pairs()?,
+            extent_versions_truncated: r.get_bool()?,
         }),
         12 => Ok(VolumeResponse::DirLeaseGranted {
             epoch: r.get_u64()?,
@@ -2414,6 +2467,20 @@ fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, WireError> {
             attr: decode_inode_attr(r)?,
             replaced_inode: r.get_opt_u64()?,
         }),
+        25 => {
+            let size = r.get_u64()?;
+            let n = r.get_len(25)?;
+            let mut extents = Vec::with_capacity(n);
+            for _ in 0..n {
+                extents.push(decode_extent(r)?);
+            }
+            let has_more = r.get_bool()?;
+            Ok(VolumeResponse::Extents {
+                size,
+                extents,
+                has_more,
+            })
+        }
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_response",
             value: u64::from(other),

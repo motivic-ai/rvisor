@@ -1195,7 +1195,7 @@ fn raft_3node_volume_server_tcp_failover_client_retries_to_new_leader() {
         .call_with_retry(VolumeRequest::Getattr { inode: ino1 })
         .expect("getattr after TCP failover")
     {
-        VolumeResponse::Getattr { attr, extents } => {
+        VolumeResponse::Getattr { attr, extents, .. } => {
             assert_eq!(attr.size, before_bytes.len() as u64);
             assert_eq!(extents.len(), 1);
             assert_eq!(extents[0].len, before_bytes.len() as u64);
