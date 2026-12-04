@@ -53,7 +53,8 @@ pub struct WardenControlConfig {
     pub write_timeout: Duration,
     /// Maximum number of concurrently connected control clients.
     pub max_clients: usize,
-    /// Maximum number of Exec and Snapshot commands waiting for the runtime across all clients.
+    /// Maximum number of queued runtime commands (`Exec*`, `Fs*`, `Snapshot`, and
+    /// `NotifyMaintenance`) waiting across all clients.
     pub max_pending_commands: usize,
     /// Optional per-connection `SO_SNDBUF` size (in bytes) applied to accepted client sockets
     /// on Linux; `None` leaves the host's default buffer size untouched.

@@ -38,7 +38,8 @@ impl ControlHandle {
         self.shared.terminate_requested.load(Ordering::Acquire)
     }
 
-    /// Stop admitting Exec and Snapshot while the runtime drains commands before exit.
+    /// Stop admitting new `Exec*`, `Fs*`, and `Snapshot` commands while the runtime drains
+    /// before exit (`NotifyMaintenance` remains accepted while `Running`).
     /// Has no effect before Ready or after Exited.
     pub fn close_admission(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());

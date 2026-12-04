@@ -13,7 +13,10 @@ pub const MAX_FS_NAME_BYTES: usize = 255;
 pub const MAX_FS_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Maximum directory entries returned in a single [`WardenFsResponse::Entries`] message.
-pub const MAX_FS_DIR_ENTRIES: usize = 16_384;
+///
+/// Bounded so even worst-case 255-byte names (`5 + 4096 * 286 = 1,171,461` bytes) stay
+/// comfortably within the 2 MiB control-socket and Vivid guest-agent frame payload limit.
+pub const MAX_FS_DIR_ENTRIES: usize = 4_096;
 
 /// Minimum encoded byte size of a valid [`WardenFsDirEntry`] (used to bound pre-allocation).
 const MIN_DIR_ENTRY_WIRE_LEN: usize = 2 + 1 + 1 + 8 + 8 + 4 + 8;
