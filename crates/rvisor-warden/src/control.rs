@@ -1195,6 +1195,35 @@ fn take_snapshot(
         Ok(store) => Arc::new(store),
         Err(err) => return reply(Err(wire_error(&WardenError::from(err)))),
     };
+    take_snapshot_with_store(
+        store,
+        snapshotter,
+        executor,
+        gpus,
+        installed_gpus,
+        job_id,
+        request,
+        ending,
+        wake,
+        console_output,
+        reply,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_snapshot_with_store(
+    store: Arc<dyn BlobStore>,
+    snapshotter: &LiveSnapshotter,
+    executor: &GuestExecutor,
+    gpus: Option<&SandboxGpus>,
+    installed_gpus: &Option<Weak<InstalledSandboxGpus>>,
+    job_id: JobId,
+    request: WardenSnapshot,
+    ending: &SandboxEnding,
+    wake: &SupervisorWake,
+    console_output: &ConsoleOutputPump,
+    reply: &mut dyn FnMut(SnapshotReply),
+) {
     let mut options = CaptureOptions::durable_full(job_id, HOST_ARCH);
     options.min_build = SNAPSHOT_BUILD;
     options.parts = rvisor_warden_snapshot::SnapshotParts(u32::from(request.parts.0));
@@ -1260,6 +1289,54 @@ fn take_snapshot(
         false
     };
 
+    if !stops_sandbox && gpu_quiesced {
+        // Live GPU snapshot (`SnapshotMode::Fork`): resume the GPU immediately
+        // after Phase 1 CoW freeze, overlapping `cuCheckpointProcessRestore` and
+        // subsequent guest execution with Phase 2 blob hashing and disk writes.
+        let outcome = snapshotter.snapshot_live_with_after_phase1(
+            &store,
+            options,
+            &mut || crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None),
+            &mut || fence_and_terminate_sandbox(executor, installed_gpus, wake),
+        );
+        match outcome {
+            crate::snapshot::LiveSnapshotWithHookOutcome::Committed(committed) => {
+                reply(committed_message(&committed).map_err(|err| wire_error(&err)));
+            }
+            crate::snapshot::LiveSnapshotWithHookOutcome::Phase2FailedAfterHook(snap_err) => {
+                // GPU already resumed cleanly after Phase 1; report the Phase 2
+                // error without double-resuming or fencing the running sandbox.
+                reply(Err(wire_error(&snap_err)));
+            }
+            crate::snapshot::LiveSnapshotWithHookOutcome::HookFailed(resume_err) => {
+                // `after_phase1` already fenced and terminated the sandbox, and
+                // Phase 2 was cancelled/discarded without advancing lineage.
+                reply(Err((
+                    warden_error_codes::SNAPSHOT_FAILED,
+                    truncate_wire_error(&resume_err, MAX_WIRE_ERROR_BYTES),
+                )));
+            }
+            crate::snapshot::LiveSnapshotWithHookOutcome::Phase1Failed(snap_err) => {
+                // Phase 1 failed before the post-Phase-1 hook ran; GPU is still
+                // quiesced and needs a rollback resume.
+                match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
+                    Ok(()) => reply(Err(wire_error(&snap_err))),
+                    Err(resume_err) => {
+                        fence_and_terminate_sandbox(executor, installed_gpus, wake);
+                        reply(Err((
+                            warden_error_codes::SNAPSHOT_FAILED,
+                            truncate_wire_error(
+                                &format!("{snap_err}; rollback {resume_err}"),
+                                MAX_WIRE_ERROR_BYTES,
+                            ),
+                        )));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     let result =
         if stops_sandbox {
             let mut replied = false;
@@ -1296,6 +1373,8 @@ fn take_snapshot(
         };
 
     if gpu_quiesced {
+        // `stops_sandbox` failed before replying (`replied == false`); roll back
+        // the GPU quiesce so the sandbox can continue running or fence on error.
         match result {
             Ok(message) => match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
                 Ok(()) => reply(Ok(message)),
