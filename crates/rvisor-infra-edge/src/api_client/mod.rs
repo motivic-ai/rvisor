@@ -29,6 +29,7 @@ mod parsers;
 mod remote_signer;
 mod service_auth;
 mod types;
+mod variants;
 mod watcher;
 
 #[cfg(test)]
@@ -57,6 +58,9 @@ pub use service_auth::{
 pub use types::{
     ApiClientError, ApiDomainKind, ApiIngressLookup, ApiIngressTarget, ApiOwnershipState,
     ApiReplicaEntry, ApiReplicaPoolTarget, ApiReplicaState, ApiSingleJobTarget, ApiTlsMode,
+};
+pub use variants::{
+    ApiVariantPoolEntry, ApiVariantRouting, ApiVariantRule, to_service_router_rule,
 };
 pub use watcher::{
     ApiReplicaWakeup, DirectoryRefreshCallback, DirectoryVersionWatcher, INGRESS_VERSION_PATH,

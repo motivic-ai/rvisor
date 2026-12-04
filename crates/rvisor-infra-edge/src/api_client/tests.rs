@@ -741,6 +741,7 @@ fn make_replica_pool_lookup(spec: TestPoolLookup<'_>) -> ApiIngressLookup {
                     reported_load_score: None,
                 })
                 .collect(),
+            variant_routing: None,
         }),
     }
 }

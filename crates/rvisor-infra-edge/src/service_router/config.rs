@@ -12,6 +12,7 @@ use crate::proxy_tier::{
 };
 
 use super::auth::ServiceAuthConfig;
+use super::variant::VariantRoutingConfig;
 
 /// Boxed error type returned by streaming HTTP bodies.
 pub type RouterError = Box<dyn std::error::Error + Send + Sync>;
@@ -201,6 +202,9 @@ pub struct ServiceRouterConfig {
     /// lookup draws on the known-host budget so a cold-start flood of junk hostnames cannot
     /// delay them. Normalized, deduplicated, and capped at 64 entries.
     pub known_hosts: Vec<String>,
+    /// Optional declarative multi-variant pool routing (`ServerTemplate.pool(...)`, Issue #2900).
+    /// When `None`, all requests route directly to the router's primary `ServicePool`.
+    pub variant_routing: Option<VariantRoutingConfig>,
 }
 
 impl ServiceRouterConfig {
@@ -234,6 +238,12 @@ impl ServiceRouterConfig {
         self.known_hosts = hosts.into_iter().map(Into::into).collect();
         self
     }
+
+    /// Configure declarative multi-variant pool routing (header and/or path-prefix rules).
+    pub fn with_variant_routing(mut self, cfg: VariantRoutingConfig) -> Self {
+        self.variant_routing = Some(cfg);
+        self
+    }
 }
 
 impl Default for ServiceRouterConfig {
@@ -256,6 +266,7 @@ impl Default for ServiceRouterConfig {
             load_ttl: Duration::from_secs(30),
             host_lookups_per_sec: 50,
             known_hosts: Vec::new(),
+            variant_routing: None,
         }
     }
 }
@@ -283,6 +294,7 @@ impl fmt::Debug for ServiceRouterConfig {
             .field("load_ttl", &self.load_ttl)
             .field("host_lookups_per_sec", &self.host_lookups_per_sec)
             .field("known_hosts", &self.known_hosts)
+            .field("variant_routing", &self.variant_routing)
             .finish()
     }
 }

@@ -29,6 +29,7 @@ use super::http_helpers::GatedHosts;
 use super::tls::{ServiceCertResolver, build_rustls_server_config, read_proxy_v2_async};
 use super::tracking::ActiveRegistry;
 use super::upstream_pool::UpstreamPool;
+use super::variant::{VariantRouterState, VariantRule, VariantSignals};
 
 /// Default cap on concurrent client TCP connections accepted by [`ServiceRouter`].
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
@@ -84,6 +85,12 @@ impl ServiceRouter {
             None => (None, None),
         };
 
+        let variants = match &config.variant_routing {
+            Some(vr_cfg) => VariantRouterState::from_config(vr_cfg, config.tenant_id)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
+            None => VariantRouterState::disabled(),
+        };
+
         let worker_threads = config.worker_threads.max(1);
         let listen_bind = config.listen_addr;
         let connect_timeout = config.upstream_connect_timeout;
@@ -92,6 +99,7 @@ impl ServiceRouter {
         let core = Arc::new(RouterCore {
             config,
             pool,
+            variants,
             upstream: Arc::new(UpstreamPool::new(connect_timeout)),
             active: Arc::new(ActiveRegistry::new()),
             counters: RouterCounters::new(),
@@ -160,6 +168,47 @@ impl ServiceRouter {
         &self.core.pool
     }
 
+    /// Hot-register or replace a named variant [`ServicePool`] on this running router.
+    ///
+    /// Validates `variant` name and requires `pool.tenant_id() == config.tenant_id`.
+    pub fn upsert_variant(
+        &self,
+        variant: impl Into<String>,
+        pool: Arc<ServicePool>,
+    ) -> io::Result<()> {
+        self.core
+            .variants
+            .upsert_variant(variant.into(), pool, self.core.config.tenant_id)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))
+    }
+
+    /// Remove a named variant pool from this running router.
+    pub fn remove_variant(&self, variant: &str) -> bool {
+        self.core.variants.remove_variant(variant)
+    }
+
+    /// Atomically replace the ordered [`VariantRule`] list and optional `default_variant`.
+    pub fn set_variant_rules(
+        &self,
+        rules: Vec<VariantRule>,
+        default_variant: Option<String>,
+    ) -> io::Result<()> {
+        self.core
+            .variants
+            .set_rules(rules, default_variant)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))
+    }
+
+    /// Snapshot live observability counters for one named variant.
+    pub fn variant_signals(&self, variant: &str) -> Option<VariantSignals> {
+        self.core.variants.variant_signals(variant)
+    }
+
+    /// Snapshot live observability counters for every configured variant, sorted by variant name.
+    pub fn all_variant_signals(&self) -> Vec<VariantSignals> {
+        self.core.variants.all_variant_signals()
+    }
+
     /// Dynamically install or rotate a per-domain TLS certificate ([`TlsKeySource::LocalDer`]
     /// or [`TlsKeySource::RemoteSigner`]) for `hostname` on this running TLS router.
     ///
@@ -191,9 +240,13 @@ impl ServiceRouter {
     /// Snapshot live autoscaler & operational signals.
     pub fn signals(&self) -> ServiceAutoscalerSignals {
         let (p50, p99) = self.core.counters.queue_wait.percentiles_us();
+        let pools = self.core.all_unique_pools();
+        let in_flight_requests: u64 = pools.iter().map(|p| p.total_in_flight()).sum();
+        let ready_replicas: usize = pools.iter().map(|p| p.eligible_replica_count()).sum();
+        let draining_replicas: usize = pools.iter().map(|p| p.draining_replica_count()).sum();
         ServiceAutoscalerSignals {
             service_id: self.core.config.service_id.clone(),
-            in_flight_requests: self.core.pool.total_in_flight(),
+            in_flight_requests,
             held_requests: self.core.counters.held_requests.load(Ordering::Acquire),
             held_total: self.core.counters.held_total.load(Ordering::Acquire),
             held_served: self.core.counters.held_served.load(Ordering::Acquire),
@@ -206,8 +259,8 @@ impl ServiceRouter {
                 .counters
                 .active_connections
                 .load(Ordering::Acquire),
-            ready_replicas: self.core.pool.eligible_replica_count(),
-            draining_replicas: self.core.pool.draining_replica_count(),
+            ready_replicas,
+            draining_replicas,
             total_requests: self.core.counters.total_requests.load(Ordering::Acquire),
             rejected_auth: self.core.counters.rejected_auth.load(Ordering::Acquire),
             rejected_503: self.core.counters.rejected_503.load(Ordering::Acquire),
@@ -231,7 +284,9 @@ impl ServiceRouter {
         let start = Instant::now();
         let deadline = start + drain_timeout;
 
-        self.core.pool.mark_replica_draining(replica_id, deadline);
+        for pool in self.core.all_unique_pools() {
+            pool.mark_replica_draining(replica_id, deadline);
+        }
         self.core.upstream.evict_replica(replica_id);
 
         let initial = {
@@ -268,7 +323,9 @@ impl ServiceRouter {
             }
         }
 
-        self.core.pool.remove_replica(replica_id);
+        for pool in self.core.all_unique_pools() {
+            pool.remove_replica(replica_id);
+        }
         self.core.upstream.evict_replica(replica_id);
 
         ReplicaDrainReport {
@@ -289,7 +346,9 @@ impl ServiceRouter {
         let start = Instant::now();
         let deadline = start + drain_timeout;
 
-        self.core.pool.mark_replica_draining(replica_id, deadline);
+        for pool in self.core.all_unique_pools() {
+            pool.mark_replica_draining(replica_id, deadline);
+        }
         self.core.upstream.evict_replica(replica_id);
 
         let initial = self.core.active.count_for_replica(replica_id);
@@ -326,7 +385,9 @@ impl ServiceRouter {
             }
         }
 
-        self.core.pool.remove_replica(replica_id);
+        for pool in self.core.all_unique_pools() {
+            pool.remove_replica(replica_id);
+        }
         self.core.upstream.evict_replica(replica_id);
 
         ReplicaDrainReport {

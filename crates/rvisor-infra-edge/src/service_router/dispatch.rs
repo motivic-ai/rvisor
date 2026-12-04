@@ -26,6 +26,7 @@ use super::http_helpers::{
 };
 use super::tracking::{ActiveItemGuard, ActiveRegistry, RouterBody, TrackedStreamBody};
 use super::upstream_pool::{ReplicaKey, UpstreamPool, connect_tcp_with_timeout};
+use super::variant::{VariantResolveError, VariantRouterState};
 
 pub(super) struct RouterCounters {
     pub(super) active_connections: AtomicU64,
@@ -64,9 +65,22 @@ impl RouterCounters {
 pub(super) struct RouterCore {
     pub(super) config: ServiceRouterConfig,
     pub(super) pool: Arc<ServicePool>,
+    pub(super) variants: VariantRouterState,
     pub(super) upstream: Arc<UpstreamPool>,
     pub(super) active: Arc<ActiveRegistry>,
     pub(super) counters: RouterCounters,
+}
+
+impl RouterCore {
+    pub(super) fn all_unique_pools(&self) -> Vec<Arc<ServicePool>> {
+        let mut pools = vec![Arc::clone(&self.pool)];
+        for vp in self.variants.all_pools() {
+            if !pools.iter().any(|p| Arc::ptr_eq(p, &vp)) {
+                pools.push(vp);
+            }
+        }
+        pools
+    }
 }
 
 #[derive(Clone)]
@@ -92,6 +106,7 @@ impl Drop for ActiveConnGuard {
 
 struct HeldRequestGuard<'a> {
     counter: &'a AtomicU64,
+    variant_counter: Option<&'a AtomicU64>,
     outcome: &'a AtomicU64,
 }
 
@@ -99,6 +114,9 @@ impl Drop for HeldRequestGuard<'_> {
     fn drop(&mut self) {
         self.outcome.fetch_add(1, Ordering::AcqRel);
         self.counter.fetch_sub(1, Ordering::AcqRel);
+        if let Some(vc) = self.variant_counter {
+            vc.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -176,12 +194,50 @@ impl RouterCore {
             req.headers_mut().remove(header::AUTHORIZATION);
         }
 
-        // 2. Build RequestContext lazily (zero header allocations unless BoundedConsistentHash needs them).
-        let ctx = build_request_context(&self.pool, meta.client_addr, req.headers());
+        // 2. Variant selection (when configured) — AFTER auth, BEFORE pool acquisition or wakeup!
+        let (target_pool, variant_counters) = if self.variants.is_enabled() {
+            match self.variants.resolve(req.headers(), req.uri(), &self.pool) {
+                Ok(resolved) => {
+                    if let Some(uri) = resolved.rewritten_uri {
+                        *req.uri_mut() = uri;
+                    }
+                    if let Some(ref vc) = resolved.counters {
+                        vc.total_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (resolved.pool, resolved.counters)
+                }
+                Err(VariantResolveError::AmbiguousHeader) => {
+                    return build_error_response(
+                        StatusCode::BAD_REQUEST,
+                        None,
+                        "ambiguous variant header",
+                    );
+                }
+                Err(VariantResolveError::InvalidRewrittenUri) => {
+                    return build_error_response(
+                        StatusCode::BAD_REQUEST,
+                        None,
+                        "invalid request path",
+                    );
+                }
+                Err(VariantResolveError::UnknownVariant) => {
+                    return build_error_response(StatusCode::NOT_FOUND, None, "unknown variant");
+                }
+            }
+        } else {
+            (Arc::clone(&self.pool), None)
+        };
 
-        // 3. Acquire an eligible replica via ServicePool (with optional per-request/stream scale-from-zero hold).
+        // 3. Build RequestContext lazily (zero header allocations unless BoundedConsistentHash needs them).
+        let ctx = build_request_context(&target_pool, meta.client_addr, req.headers());
+
+        // 4. Acquire an eligible replica via the target ServicePool (with optional scale-from-zero hold).
         let acquire_start = Instant::now();
-        let lease = match self.acquire_replica_or_hold(&req, &ctx).await {
+        let variant_held = variant_counters.as_deref().map(|vc| &vc.held_requests);
+        let lease = match self
+            .acquire_replica_or_hold(&target_pool, variant_held, &req, &ctx)
+            .await
+        {
             Ok(l) => l,
             Err((status, retry_after, reason)) => {
                 if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -194,7 +250,7 @@ impl RouterCore {
             .queue_wait
             .record_us(acquire_start.elapsed().as_micros() as u64);
 
-        // 4. Register active stream/request BEFORE connecting upstream so replica/router drain sees it immediately.
+        // 5. Register active stream/request BEFORE connecting upstream so replica/router drain sees it immediately.
         let replica_id = lease.replica_id();
         let replica_addr = lease.addr();
         let (item_guard, cancel) = self.active.register(replica_id);
@@ -220,12 +276,19 @@ impl RouterCore {
 
     async fn acquire_replica_or_hold(
         &self,
+        pool: &ServicePool,
+        variant_held: Option<&AtomicU64>,
         req: &Request<Incoming>,
         ctx: &RequestContext,
     ) -> Result<InFlightLease, (StatusCode, Option<u64>, &'static str)> {
-        self.upstream.sync_with_pool(&self.pool);
+        if self.variants.is_enabled() {
+            let pools = self.all_unique_pools();
+            self.upstream.sync_with_pools(&pools);
+        } else {
+            self.upstream.sync_with_pool(pool);
+        }
         let load_ttl = Some(self.config.load_ttl);
-        if let Some(lease) = self.pool.acquire_replica_with_load_ttl(ctx, load_ttl) {
+        if let Some(lease) = pool.acquire_replica_with_load_ttl(ctx, load_ttl) {
             return Ok(lease);
         }
 
@@ -237,7 +300,7 @@ impl RouterCore {
             ));
         };
 
-        if !self.pool.scale_from_zero() {
+        if !pool.scale_from_zero() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 Some(1),
@@ -246,15 +309,19 @@ impl RouterCore {
         }
 
         self.counters.held_requests.fetch_add(1, Ordering::AcqRel);
+        if let Some(vh) = variant_held {
+            vh.fetch_add(1, Ordering::AcqRel);
+        }
         self.counters.held_total.fetch_add(1, Ordering::Relaxed);
         let mut held = HeldRequestGuard {
             counter: &self.counters.held_requests,
+            variant_counter: variant_held,
             outcome: &self.counters.held_abandoned,
         };
         let head_bytes = estimate_request_head_bytes(req);
 
         match coord
-            .acquire_or_hold_async(&self.pool, head_bytes, ctx, load_ttl, Some(wakeup))
+            .acquire_or_hold_async(pool, head_bytes, ctx, load_ttl, Some(wakeup))
             .await
         {
             Ok(lease) => {

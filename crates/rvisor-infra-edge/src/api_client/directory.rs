@@ -8,6 +8,7 @@ use crate::proxy_tier::{
     AcmeChallengeLookup, BalancingPolicy, IngressDirectory, IngressResolveError, ReplicaHealth,
     ResolvedService, ServicePool, is_valid_acme_token, normalize_hostname,
 };
+use crate::service_router::VariantRoutingConfig;
 
 use super::codec::json;
 use super::config::ApiIngressDirectoryConfig;
@@ -20,6 +21,7 @@ use super::types::{
     ApiClientError, ApiDomainKind, ApiIngressLookup, ApiIngressTarget, ApiOwnershipState,
     ApiReplicaPoolTarget, ApiReplicaState, ApiSingleJobTarget,
 };
+use super::variants::to_service_router_rule;
 use super::watcher::{WatcherShared, on_directory_restart};
 
 /// Above this many cached hostnames, expired entries are swept on insert, and a new negative
@@ -82,6 +84,8 @@ struct DirectoryCacheState {
     applied_version_by_service: HashMap<String, u64>,
     /// Reverse index `service_id -> known normalized hostnames` for targeted invalidation.
     hostnames_by_service: HashMap<String, HashSet<String>>,
+    /// Live multi-variant routing configs keyed by parent `service_id`.
+    variant_routing_by_service: HashMap<String, VariantRoutingConfig>,
     /// Current `directory_epoch` observed from `rvisor-infra-api` (`None` before any stamped
     /// answer has been observed).
     directory_epoch: Option<u64>,
@@ -167,6 +171,7 @@ impl ApiIngressDirectory {
                 single_job_services: HashSet::new(),
                 applied_version_by_service: HashMap::new(),
                 hostnames_by_service: HashMap::new(),
+                variant_routing_by_service: HashMap::new(),
                 directory_epoch: None,
                 directory_version: 0,
                 directory_restarts_observed: 0,
@@ -261,6 +266,17 @@ impl ApiIngressDirectory {
         drop(st);
         ids.sort();
         ids
+    }
+
+    /// Return the latest reconciled [`VariantRoutingConfig`] for `service_id`, if the service
+    /// has multi-variant routing configured in `GET /v1/ingress/lookup`.
+    pub fn variant_routing_for_service(&self, service_id: &str) -> Option<VariantRoutingConfig> {
+        self.state
+            .read()
+            .unwrap()
+            .variant_routing_by_service
+            .get(service_id)
+            .cloned()
     }
 
     /// Return the number of currently cached hostname entries (positive + negative).
@@ -569,11 +585,27 @@ impl ApiIngressDirectory {
                 ),
             };
 
-            if st
+            let mut tenant_mismatch = st
                 .pools_by_service
                 .get(&service_id)
-                .is_some_and(|existing| existing.tenant_id() != tenant_id)
+                .is_some_and(|existing| existing.tenant_id() != tenant_id);
+            if !tenant_mismatch
+                && let ApiIngressTarget::ReplicaPool(ref target) = lookup.target
+                && let Some(ref vr) = target.variant_routing
             {
+                for entry in &vr.variants {
+                    if entry.target.tenant_id != target.tenant_id
+                        || st
+                            .pools_by_service
+                            .get(&entry.target.service_id)
+                            .is_some_and(|existing| existing.tenant_id() != entry.target.tenant_id)
+                    {
+                        tenant_mismatch = true;
+                        break;
+                    }
+                }
+            }
+            if tenant_mismatch {
                 // Fail closed without mutating the existing pool, recording `cache_key` under
                 // `hostnames_by_service`, or advancing `applied_version_by_service`.
                 if !host_has_newer && make_room(&mut st.by_host, cache_key, now) {
@@ -659,6 +691,53 @@ impl ApiIngressDirectory {
                         );
                         reconcile_replica_pool(&pool, target, now_ms);
                         st.single_job_services.remove(&service_id);
+                        if let Some(ref vr) = target.variant_routing {
+                            let mut vr_cfg = VariantRoutingConfig {
+                                rules: vr.rules.iter().map(to_service_router_rule).collect(),
+                                variants: HashMap::with_capacity(vr.variants.len()),
+                                default_variant: vr.default_variant.clone(),
+                                fallback_to_primary_pool: false,
+                            };
+                            for entry in &vr.variants {
+                                let v_svc_id = &entry.target.service_id;
+                                let vpool = match st.pools_by_service.get(v_svc_id) {
+                                    Some(existing) => {
+                                        let p = Arc::clone(existing);
+                                        p.set_policy(entry.target.balancing_policy.clone());
+                                        p.set_scale_from_zero(entry.target.scale_from_zero);
+                                        p
+                                    }
+                                    None => {
+                                        let p = Arc::new(ServicePool::new(
+                                            v_svc_id.clone(),
+                                            entry.target.tenant_id,
+                                            entry.target.balancing_policy.clone(),
+                                            entry.target.scale_from_zero,
+                                        ));
+                                        st.pools_by_service
+                                            .insert(v_svc_id.clone(), Arc::clone(&p));
+                                        p
+                                    }
+                                };
+                                vpool.set_hold_settings(
+                                    entry.target.hold_timeout_ms.map(Duration::from_millis),
+                                    entry.target.max_held.map(|n| n as usize),
+                                );
+                                reconcile_replica_pool(&vpool, &entry.target, now_ms);
+                                st.single_job_services.remove(v_svc_id);
+                                st.hostnames_by_service
+                                    .entry(v_svc_id.clone())
+                                    .or_default()
+                                    .insert(cache_key.to_owned());
+                                st.applied_version_by_service
+                                    .insert(v_svc_id.clone(), lookup.directory_version);
+                                vr_cfg.variants.insert(entry.variant.clone(), vpool);
+                            }
+                            st.variant_routing_by_service
+                                .insert(service_id.clone(), vr_cfg);
+                        } else {
+                            st.variant_routing_by_service.remove(&service_id);
+                        }
                     }
                     ApiIngressTarget::SingleJob(target) => {
                         reconcile_single_job_pool(&pool, target);

@@ -39,6 +39,7 @@ mod tests;
 mod tls;
 mod tracking;
 mod upstream_pool;
+pub(crate) mod variant;
 
 pub use auth::{
     DEFAULT_SERVICE_AUTH_REQUIRED, HashedServiceAuth, HashedServiceToken,
@@ -50,3 +51,4 @@ pub use config::{
     ServiceTlsConfig, TlsKeySource,
 };
 pub use server::{DEFAULT_MAX_CONNECTIONS, ServiceRouter};
+pub use variant::{VariantRoutingConfig, VariantRule, VariantSignals};
