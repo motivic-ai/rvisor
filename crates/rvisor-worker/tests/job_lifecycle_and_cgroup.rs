@@ -262,6 +262,8 @@ fn make_worker_config(
         nvidia_driver_layer: None,
         net: None,
         vivid: None,
+        tls: None,
+        upgrade_handover_sock: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
