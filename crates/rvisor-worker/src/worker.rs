@@ -4869,6 +4869,7 @@ struct SnapshotSlotGuard(Arc<WorkerShared>);
 impl Drop for SnapshotSlotGuard {
     fn drop(&mut self) {
         self.0.in_flight_snapshots.fetch_sub(1, Ordering::AcqRel);
+        self.0.notify_lease_updated();
     }
 }
 
@@ -5054,22 +5055,25 @@ fn handle_snapshot_request(
             let exec_shared = Arc::clone(shared);
             let exec_writer = Arc::clone(writer);
             let thread_name = format!("snap-{}-{}", req.job_id.shard, req.job_id.sequence);
-            if let Err(err) = thread::Builder::new().name(thread_name).spawn(move || {
+            match thread::Builder::new().name(thread_name).spawn(move || {
                 let _slot = slot_guard;
                 let resp =
                     execute_snapshot_fenced(&exec_shared, worker_id, req, dirty_bytes, &control);
                 let _ = exec_writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
             }) {
-                let resp = SnapshotResponse {
-                    job_id: req.job_id,
-                    epoch: req.epoch,
-                    status: SnapshotStatus::Failed,
-                    captured_parts: SnapshotParts::NONE,
-                    manifest: BlobId::ZERO,
-                    dirty_bytes: 0,
-                    message: format!("failed to spawn snapshot executor: {err}"),
-                };
-                let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
+                Ok(handle) => shared.track_session_thread(handle),
+                Err(err) => {
+                    let resp = SnapshotResponse {
+                        job_id: req.job_id,
+                        epoch: req.epoch,
+                        status: SnapshotStatus::Failed,
+                        captured_parts: SnapshotParts::NONE,
+                        manifest: BlobId::ZERO,
+                        dirty_bytes: 0,
+                        message: format!("failed to spawn snapshot executor: {err}"),
+                    };
+                    let _ = writer.send(&WorkerMessage::SnapshotResponse(resp), correlation_id);
+                }
             }
         }
     }
@@ -5379,6 +5383,7 @@ fn run_lease_monitor(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
                     && state.sandboxes.is_empty()
                     && shared.active_supervisors.load(Ordering::Acquire) == 0
                     && shared.self_fence_cleanup_active.load(Ordering::Acquire) == 0
+                    && shared.in_flight_snapshots.load(Ordering::Acquire) == 0
                 {
                     Action::CloseToRejoin
                 } else {
