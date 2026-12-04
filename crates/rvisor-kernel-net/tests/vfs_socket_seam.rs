@@ -43,9 +43,8 @@ use rvisor_kernel_net::netlink::wire::{
 use rvisor_kernel_net::sockabi::{
     CMSG_HDR_LEN, FIONBIO, FIONREAD, IFREQ_LEN, LinuxCmsg, LinuxIovec, LinuxMsgHdr, LinuxSockAddr,
     SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFNETMASK,
-    SOCK_CLOEXEC, SOCK_NONBLOCK, abi_errno_to_net, cmsg_align, cmsg_space, decode_accept4_flags,
-    decode_cmsgs, decode_sock_type, decode_sockaddr, encode_cmsgs, encode_sockaddr,
-    max_rights_for_cmsg_buf, net_errno_to_abi,
+    SOCK_CLOEXEC, SOCK_NONBLOCK, cmsg_align, cmsg_space, decode_accept4_flags, decode_cmsgs,
+    decode_sock_type, decode_sockaddr, encode_cmsgs, encode_sockaddr, max_rights_for_cmsg_buf,
 };
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::unix::types::UnixAddr;
@@ -1967,23 +1966,6 @@ fn proc_net_and_proc_sys_net_attr_files_through_vfs() {
 
 #[test]
 fn sockabi_codecs_truncation_alignment_and_bounds() {
-    // Errno lossless conversion across standard & socket errnos
-    for e in [
-        Errno::EPERM,
-        Errno::EBADF,
-        Errno::EAGAIN,
-        Errno::EINVAL,
-        net_errno::ENOTSOCK,
-        net_errno::EADDRINUSE,
-        net_errno::ECONNRESET,
-        net_errno::EISCONN,
-        net_errno::ENOTCONN,
-        net_errno::EINPROGRESS,
-    ] {
-        let abi = net_errno_to_abi(e);
-        assert_eq!(abi_errno_to_net(abi), e);
-    }
-
     // SOCK_NONBLOCK / SOCK_CLOEXEC extraction
     let dt = decode_sock_type(SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC).unwrap();
     assert_eq!(dt.sock_type, SOCK_DGRAM);

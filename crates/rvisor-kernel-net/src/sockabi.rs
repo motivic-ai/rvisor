@@ -1,6 +1,6 @@
 //! Linux socket binary wire codecs (little-endian 64-bit arm64 & x86-64),
 //! socket type/flag extractors, ancillary control message (`cmsghdr`) codecs,
-//! errno conversion helpers, and standard socket `ioctl` constants.
+//! and standard socket `ioctl` constants.
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`) so `rvisor-kernel-sys` socket
 //! syscall handlers can decode/encode guest memory buffers with zero `unsafe`.
@@ -12,22 +12,6 @@ use crate::abi::{
     SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET, net_errno,
 };
 use crate::unix::types::{UNIX_PATH_MAX, UnixAddr};
-
-// ============================================================================
-// Lossless Errno Conversion
-// ============================================================================
-
-/// Losslessly convert a `rvisor-kernel-net` [`Errno`] to `rvisor_kernel_abi::errno::Errno`.
-#[inline]
-pub const fn net_errno_to_abi(e: Errno) -> rvisor_kernel_abi::errno::Errno {
-    rvisor_kernel_abi::errno::Errno(e.0)
-}
-
-/// Losslessly convert a `rvisor_kernel_abi::errno::Errno` to a `rvisor-kernel-net` [`Errno`].
-#[inline]
-pub const fn abi_errno_to_net(e: rvisor_kernel_abi::errno::Errno) -> Errno {
-    Errno(e.0)
-}
 
 // ============================================================================
 // Socket Creation & `accept4` Flags (`include/linux/net.h`)
@@ -633,16 +617,6 @@ pub const fn max_rights_for_cmsg_buf(buf_len: usize, with_creds: bool) -> usize 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn errno_roundtrip_is_lossless() {
-        for raw in [1, 2, 9, 11, 22, 32, 88, 95, 98, 104, 107, 111, 115] {
-            let e = Errno(raw);
-            let abi = net_errno_to_abi(e);
-            assert_eq!(abi.0, raw);
-            assert_eq!(abi_errno_to_net(abi), e);
-        }
-    }
 
     #[test]
     fn sock_type_and_accept4_flag_decoding() {

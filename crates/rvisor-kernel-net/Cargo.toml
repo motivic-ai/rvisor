@@ -12,7 +12,6 @@ rvisor-kernel-abi = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-table = { workspace = true }
 rvisor-kernel-task = { workspace = true }
-rvisor-kernel-mm = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
 ring = { workspace = true }
 
@@ -29,4 +28,8 @@ harness = false
 
 [[bench]]
 name = "unix_gc"
+harness = false
+
+[[bench]]
+name = "timer_deadlines"
 harness = false
